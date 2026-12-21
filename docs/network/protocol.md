@@ -609,7 +609,7 @@ sequenceDiagram
     SE-->>CE: DATA(reply), pkt m (class lat)
     Note over CE: reply arrival acks pkt n, frees credit
     CE-->>CL: completion
-    Note over CL,CE: On deadline: TimedOut; late reply dropped
+    Note over CL,CE: On deadline: TimedOut, late reply dropped
 ```
 
 **Request path:**
