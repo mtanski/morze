@@ -1,0 +1,33 @@
+[package]
+name = "snode"
+version = "0.1.0"
+edition = "2021"
+description = "The toy snode: a reactor-driven filesystem backend behind put/get/list"
+
+[features]
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+hdrhistogram = "7"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shinkansen = { path = "../shinkansen" }
+diskio = { path = "../diskio" }
+# The lane's one ring: the segment store's device attaches to it
+# (compile-time tie with the bearer's shared ring; see the
+# `device_ring_reserve_mirrors_the_store_ring_depth` test).
+laneio = { path = "../laneio" }
+tikv-jemallocator = "0.6"
+
+[dev-dependencies]
+# The lane-ring unit test pushes a probe SQE; io-uring is already
+# in the dependency graph (laneio/shinkansen/diskio), this only
+# names it for tests.
+io-uring = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
