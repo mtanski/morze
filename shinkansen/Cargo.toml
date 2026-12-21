@@ -1,0 +1,60 @@
+[package]
+name = "shinkansen"
+version = "0.1.0"
+edition = "2021"
+description = "The network engine: transport, RPC and client library, one wire format over UDP and RDMA bearers"
+
+[features]
+default = []
+# DPDK bindings are optional and off by default. Enabling this feature
+# pulls `dpdk-stdlib` and `dpdk-stdlib-sys` (with bindgen) and requires
+# libdpdk and libclang to be installed.
+#   cargo build --features dpdk
+dpdk = ["dep:dpdk-stdlib", "dep:dep-dpdk-sys"]
+[dependencies]
+bytes = "1"
+slotmap = "1"
+rustc-hash = "2"
+io-uring = "0.7"
+libc = "0.2"
+etherparse = "0.21"
+zerocopy = { version = "0.8", features = ["derive"] }
+thiserror = "2"
+socket2 = "0.5"
+# One io_uring ring per lane, borrowable by completion sources: the
+# batch bearer runs on (and hands out) the lane's shared ring.
+laneio = { path = "../laneio" }
+# The reactor runtime (executor, timer wheel, SPSC rings, run loop) is its
+# own crate; shinkansen builds the session-driven pieces on top of it.
+# Renamed to reactor_core: shinkansen has a `reactor` module of its own.
+reactor_core = { package = "reactor", path = "../reactor" }
+# The default UDP build is dependency-free: the reactor (thread-per-core
+# loop, timer wheel, SPSC rings) and the UDP bearer are implemented in
+# this crate, per docs/reactor/reactor.md and docs/network/design.md.
+# The DPDK bearer is optional, above.
+
+[dependencies.dpdk-stdlib]
+version = "0.3.2"
+optional = true
+
+[dependencies.dep-dpdk-sys]
+package = "dpdk-stdlib-sys"
+version = "0.3.2"
+optional = true
+features = ["bindgen"]
+
+[dev-dependencies]
+# The interface tests read the kernel's answer directly
+# (getifaddrs): the same crate the bearer itself uses, so no new
+# dependency enters the build.
+libc = "0.2"
+
+[[example]]
+name = "dpdk_pingpong"
+required-features = ["dpdk"]
+
+[profile.release]
+opt-level = 3
+debug = true
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,641 @@
+//! Client-side bearer multiplexer: many client sessions
+//! (sub-sessions) over ONE underlying bearer/socket.
+//!
+//! Each sub-session is a `Session<MuxBearer<B>>` holding one slot
+//! handle (`MuxBearer::slot`). The shared inner bearer is drained
+//! by whichever slot polls first; every inbound datagram is routed
+//! to a slot queue by (source peer, header session id) -- the id
+//! the server assigned that sub-session at HELLO (protocol.md,
+//! section 5), namespaced by which server sent it (distinct
+//! servers allocate overlapping id spaces). Outbound datagrams
+//! pass straight to the inner bearer. A slot whose session
+//! re-HELLOs after a seq wrap keeps its old binding too, so
+//! replies to in-flight requests under the old id still reach it.
+//!
+//! Handshakes serialize through the mux: HELLO_ACK carries no
+//! nonce, so while one slot awaits its ACK, other slots' HELLOs
+//! are swallowed at send (their sessions retry on the 100 ms
+//! handshake clock and pass once the gate clears). The ACK, when
+//! drained, binds its header session id to the awaiting slot.
+//!
+//! Queues are capped (`MUX_QUEUE_CAP` datagrams per slot); overflow
+//! and unroutable datagrams (unknown session, dead slot) are
+//! dropped and counted (`dropped_datagrams`). Dropping a slot
+//! handle unregisters it: its bindings, queue and any outstanding
+//! handshake gate are released.
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use crate::bearer::Bearer;
+use crate::rpc::frame::{FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK};
+
+/// Per-slot inbound queue cap, in datagrams. A slot that is not
+/// being polled while its peer floods it sheds past this; the
+/// session's resend/repair machinery recovers the loss (the same
+/// contract as kernel socket-buffer overflow).
+pub const MUX_QUEUE_CAP: usize = 256;
+
+/// Header offsets the mux reads (protocol.md, section 2): the type
+/// byte and the session id. The mux routes on these without
+/// validating the datagram; the session still checks magic, CRC
+/// and lengths on delivery and drops garbage itself.
+const TYPE_OFFSET: usize = 5;
+const SESSION_OFFSET: usize = 16;
+
+fn datagram_type(bytes: &[u8]) -> u8 {
+    bytes.get(TYPE_OFFSET).copied().unwrap_or(0)
+}
+
+fn datagram_session(bytes: &[u8]) -> u64 {
+    match bytes.get(SESSION_OFFSET..SESSION_OFFSET + 8) {
+        Some(raw) => u64::from_le_bytes(raw.try_into().expect("8-byte session id")),
+        None => 0,
+    }
+}
+
+struct Slot<B: Bearer> {
+    queue: VecDeque<(Vec<u8>, B::Peer)>,
+    live: bool,
+}
+
+struct MuxShared<B: Bearer> {
+    inner: B,
+    scratch: Vec<u8>,
+    slots: Vec<Slot<B>>,
+    /// (source peer, assigned session id) -> slot index. Keyed by
+    /// peer too: distinct servers (lanes) allocate overlapping id
+    /// spaces (each starts at 1), so the session id alone is not
+    /// unique across destinations. Bindings accumulate: a
+    /// re-HELLOd slot keeps its old ids so late replies under them
+    /// still route (the session matches by full request id).
+    by_session: HashMap<(B::Peer, u64), usize>,
+    /// The slot whose HELLO is out and whose ACK has not drained
+    /// yet; gates other slots' HELLOs (see module docs).
+    awaiting: Option<usize>,
+    /// Total queued bytes across slots (the recv-fill signal).
+    queued_bytes: usize,
+    /// Datagrams dropped: queue overflow, unknown session, dead
+    /// slot, or too short to route.
+    dropped: u64,
+}
+
+/// Enqueue one datagram into `slot`'s queue (the one copy on the
+/// mux hop). Free function over disjoint fields so `drain` can
+/// route straight from the scratch buffer without an intermediate
+/// clone.
+fn route_enqueue<B: Bearer>(
+    slots: &mut [Slot<B>],
+    dropped: &mut u64,
+    queued_bytes: &mut usize,
+    slot: usize,
+    bytes: &[u8],
+    src: B::Peer,
+) {
+    let state = &mut slots[slot];
+    if !state.live || state.queue.len() >= MUX_QUEUE_CAP {
+        *dropped += 1;
+        return;
+    }
+    *queued_bytes += bytes.len();
+    state.queue.push_back((bytes.to_vec(), src));
+}
+
+/// Route one inbound datagram: bind-on-ACK for the HELLO gate,
+/// else by (source, session) binding.
+fn route_datagram<B: Bearer>(
+    slots: &mut [Slot<B>],
+    by_session: &mut HashMap<(B::Peer, u64), usize>,
+    awaiting: &mut Option<usize>,
+    dropped: &mut u64,
+    queued_bytes: &mut usize,
+    bytes: &[u8],
+    src: B::Peer,
+) {
+    if bytes.len() < SESSION_OFFSET + 8 {
+        *dropped += 1;
+        return;
+    }
+    let session = datagram_session(bytes);
+    if datagram_type(bytes) == FRAME_TYPE_HELLO_ACK {
+        if let Some(slot) = awaiting.take() {
+            by_session.insert((src.clone(), session), slot);
+            route_enqueue(slots, dropped, queued_bytes, slot, bytes, src);
+            return;
+        }
+    }
+    match by_session.get(&(src.clone(), session)) {
+        Some(&slot) => route_enqueue(slots, dropped, queued_bytes, slot, bytes, src),
+        None => *dropped += 1,
+    }
+}
+
+impl<B: Bearer> MuxShared<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            scratch: Vec::new(),
+            slots: vec![Slot {
+                queue: VecDeque::new(),
+                live: true,
+            }],
+            by_session: HashMap::new(),
+            awaiting: None,
+            queued_bytes: 0,
+            dropped: 0,
+        }
+    }
+
+    /// True when this HELLO must be swallowed: another slot's
+    /// handshake is outstanding.
+    fn hello_gated(&self, from: usize, bytes: &[u8]) -> bool {
+        datagram_type(bytes) == FRAME_TYPE_HELLO
+            && matches!(self.awaiting, Some(s) if s != from)
+    }
+
+    /// Record a passing HELLO as the outstanding handshake.
+    fn note_hello(&mut self, from: usize, bytes: &[u8]) {
+        if datagram_type(bytes) == FRAME_TYPE_HELLO && self.awaiting.is_none() {
+            self.awaiting = Some(from);
+        }
+    }
+
+    /// Drain the inner bearer into slot queues. Bounded per call
+    /// (`DRAIN_BATCH`): the shared lock is held throughout, and an
+    /// unbounded drain by one slot would stall every other slot's
+    /// poll behind it; the remainder drains on the next calls.
+    /// Datagrams route straight from the scratch buffer (the
+    /// enqueue clone is the only copy on this hop).
+    fn drain(&mut self) -> io::Result<()> {
+        const DRAIN_BATCH: usize = 64;
+        let max_packet = self.inner.max_packet();
+        if self.scratch.len() < max_packet {
+            self.scratch.resize(max_packet, 0);
+        }
+        for _ in 0..DRAIN_BATCH {
+            match self.inner.poll_recv(&mut self.scratch) {
+                Ok(Some((n, src))) => {
+                    route_datagram(
+                        &mut self.slots,
+                        &mut self.by_session,
+                        &mut self.awaiting,
+                        &mut self.dropped,
+                        &mut self.queued_bytes,
+                        &self.scratch[..n],
+                        src,
+                    );
+                }
+                Ok(None) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One sub-session's handle on a shared bearer. Create the root
+/// with `MuxBearer::new(inner)` (slot 0, directly usable as a
+/// session's bearer) and further slots with `slot()`.
+pub struct MuxBearer<B: Bearer> {
+    shared: Arc<Mutex<MuxShared<B>>>,
+    slot: usize,
+}
+
+impl<B: Bearer> MuxBearer<B> {
+    /// Wrap `inner` as a mux whose first slot is this handle.
+    pub fn new(inner: B) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(MuxShared::new(inner))),
+            slot: 0,
+        }
+    }
+
+    /// A fresh slot handle on the same shared bearer (reuses a
+    /// dropped slot's index when one is free).
+    pub fn slot(&self) -> Self {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        let idx = match shared.slots.iter().position(|s| !s.live) {
+            Some(idx) => idx,
+            None => {
+                shared.slots.push(Slot {
+                    queue: VecDeque::new(),
+                    live: true,
+                });
+                shared.slots.len() - 1
+            }
+        };
+        shared.slots[idx].live = true;
+        Self {
+            shared: Arc::clone(&self.shared),
+            slot: idx,
+        }
+    }
+
+    /// Datagrams dropped by the mux so far (all slots): queue
+    /// overflow, unknown sessions, dead slots, unroutable shorts.
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.shared.lock().expect("mux lock poisoned").dropped
+    }
+
+    /// Datagrams currently queued for THIS slot.
+    pub fn queued_datagrams(&self) -> usize {
+        let shared = self.shared.lock().expect("mux lock poisoned");
+        shared.slots[self.slot].queue.len()
+    }
+}
+
+impl<B: Bearer> Drop for MuxBearer<B> {
+    fn drop(&mut self) {
+        // Best-effort unregister: a poisoned lock (panic elsewhere
+        // in a session) must not turn this drop into a second panic.
+        if let Ok(mut shared) = self.shared.lock() {
+            let drained = match shared.slots.get_mut(self.slot) {
+                Some(state) if state.live => {
+                    let drained: usize =
+                        state.queue.iter().map(|(b, _)| b.len()).sum();
+                    state.queue.clear();
+                    state.live = false;
+                    drained
+                }
+                _ => 0,
+            };
+            shared.queued_bytes -= drained;
+            shared.by_session.retain(|_, s| *s != self.slot);
+            if shared.awaiting == Some(self.slot) {
+                shared.awaiting = None;
+            }
+        }
+    }
+}
+
+impl<B: Bearer> Bearer for MuxBearer<B> {
+    type Peer = B::Peer;
+
+    fn send(&mut self, bytes: &[u8], peer: &Self::Peer) -> io::Result<usize> {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        if shared.hello_gated(self.slot, bytes) {
+            // Swallowed: the owning session retries on its
+            // handshake clock once the outstanding ACK lands.
+            return Ok(bytes.len());
+        }
+        shared.note_hello(self.slot, bytes);
+        shared.inner.send(bytes, peer)
+    }
+
+    fn send_batch(&mut self, batch: &[(Self::Peer, &[u8])]) -> io::Result<usize> {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        let gated = batch
+            .iter()
+            .any(|(_, bytes)| shared.hello_gated(self.slot, bytes));
+        if !gated {
+            for (_, bytes) in batch {
+                shared.note_hello(self.slot, bytes);
+            }
+            return shared.inner.send_batch(batch);
+        }
+        // Rare path (a handshake shares a batch with another
+        // slot's gate): per-datagram sends preserve production
+        // order; swallowed HELLOs count as accepted so the
+        // session's prefix accounting stays exact.
+        let mut n = 0;
+        for (peer, bytes) in batch {
+            if shared.hello_gated(self.slot, bytes) {
+                n += 1;
+                continue;
+            }
+            shared.note_hello(self.slot, bytes);
+            match shared.inner.send(bytes, peer) {
+                Ok(_) => n += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if n == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    fn submit_tx(&mut self) -> io::Result<()> {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        // SAFETY of the forward: queued SQEs belong to whichever
+        // slot queued them; submitting the shared ring from any
+        // slot's thread is exactly what the pre-deferred code did
+        // inside send_batch.
+        shared.inner.submit_tx()
+    }
+
+    fn deferred_submit(&mut self, on: bool) {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        shared.inner.deferred_submit(on);
+    }
+
+    fn poll_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Self::Peer)>> {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        // Drain only when this slot has nothing queued: a poll
+        // round pops many datagrams, and re-draining the inner
+        // bearer per pop would re-poll the ring and re-copy other
+        // slots' traffic on every call.
+        if shared.slots[self.slot].queue.is_empty() {
+            shared.drain()?;
+        }
+        loop {
+            let state = &mut shared.slots[self.slot];
+            if !state.live {
+                return Ok(None);
+            }
+            match state.queue.pop_front() {
+                Some((bytes, src)) => {
+                    shared.queued_bytes -= bytes.len();
+                    if bytes.len() > buf.len() {
+                        // Cannot happen with a session buffer sized
+                        // by max_packet; count and shed regardless.
+                        shared.dropped += 1;
+                        continue;
+                    }
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    return Ok(Some((bytes.len(), src)));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn capabilities(&self) -> crate::bearer::Capabilities {
+        let shared = self.shared.lock().expect("mux lock poisoned");
+        shared.inner.capabilities()
+    }
+
+    fn sent_packets(&self) -> usize {
+        self.shared
+            .lock()
+            .expect("mux lock poisoned")
+            .inner
+            .sent_packets()
+    }
+
+    fn received_packets(&self) -> usize {
+        self.shared
+            .lock()
+            .expect("mux lock poisoned")
+            .inner
+            .received_packets()
+    }
+
+    fn recv_queue_bytes(&self) -> usize {
+        let shared = self.shared.lock().expect("mux lock poisoned");
+        shared.queued_bytes + shared.inner.recv_queue_bytes()
+    }
+
+    /// The inner bearer's shared ring (a `BatchIoUring` inside hands
+    /// it out; one short lock scope, no ring call inside the lock).
+    fn shared_ring(&self) -> Option<std::sync::Arc<laneio::Ring>> {
+        self.shared
+            .lock()
+            .expect("mux lock poisoned")
+            .inner
+            .shared_ring()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::frame::FRAME_TYPE_DATA;
+    use crate::rpc::header::{Header, HeaderSpec, HEADER_LEN, VER};
+    use crate::rpc::wire::encode_datagram;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A fake inner bearer with test-visible queues (Peer = u32).
+    #[derive(Clone, Default)]
+    struct FakeInner {
+        shared: Arc<Mutex<FakeShared>>,
+    }
+
+    #[derive(Default)]
+    struct FakeShared {
+        inbox: VecDeque<(Vec<u8>, u32)>,
+        sent: Vec<(Vec<u8>, u32)>,
+    }
+
+    impl Bearer for FakeInner {
+        type Peer = u32;
+        fn send(&mut self, bytes: &[u8], peer: &u32) -> io::Result<usize> {
+            self.shared.lock().unwrap().sent.push((bytes.to_vec(), *peer));
+            Ok(bytes.len())
+        }
+        fn poll_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, u32)>> {
+            match self.shared.lock().unwrap().inbox.pop_front() {
+                Some((datagram, src)) => {
+                    buf[..datagram.len()].copy_from_slice(&datagram);
+                    Ok(Some((datagram.len(), src)))
+                }
+                None => Ok(None),
+            }
+        }
+        fn capabilities(&self) -> crate::bearer::Capabilities {
+            crate::bearer::Capabilities::default()
+        }
+        fn sent_packets(&self) -> usize {
+            self.shared.lock().unwrap().sent.len()
+        }
+        fn received_packets(&self) -> usize {
+            0
+        }
+    }
+
+    static PACKET: AtomicUsize = AtomicUsize::new(0);
+
+    fn datagram(type_: u8, session_id: u64) -> Vec<u8> {
+        let header = Header::new(HeaderSpec {
+            ver: VER,
+            type_,
+            flags: 0,
+            length: HEADER_LEN as u32,
+            class: 0,
+            hlen: 0,
+            session_id,
+            packet_number: PACKET.fetch_add(1, Ordering::SeqCst) as u64,
+        });
+        let mut out = Vec::new();
+        encode_datagram(&header, &[], &mut out);
+        out
+    }
+
+    fn push_inbound(inner: &FakeInner, type_: u8, session_id: u64) {
+        push_inbound_from(inner, type_, session_id, 99);
+    }
+
+    fn push_inbound_from(inner: &FakeInner, type_: u8, session_id: u64, src: u32) {
+        inner
+            .shared
+            .lock()
+            .unwrap()
+            .inbox
+            .push_back((datagram(type_, session_id), src));
+    }
+
+    fn sent_count(inner: &FakeInner) -> usize {
+        inner.shared.lock().unwrap().sent.len()
+    }
+
+    /// HELLO from slot 0 passes and gates slot 1; the drained ACK
+    /// binds slot 0 to its assigned session, clears the gate, and
+    /// later datagrams demux by header session id.
+    #[test]
+    fn hello_gate_serializes_and_ack_binds() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let mut b = a.slot();
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+
+        assert_eq!(a.send(&hello, &7).unwrap(), hello.len());
+        assert_eq!(sent_count(&inner), 1, "slot 0's HELLO went out");
+        assert_eq!(b.send(&hello, &7).unwrap(), hello.len());
+        assert_eq!(sent_count(&inner), 1, "slot 1's HELLO is gated (swallowed)");
+
+        // ACK for slot 0 (header session = the assignment).
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 41);
+        let mut buf = [0u8; 65536];
+        let (n, _) = a.poll_recv(&mut buf).unwrap().expect("ACK routed to slot 0");
+        assert_eq!(n, HEADER_LEN);
+        assert_eq!(datagram_type(&buf[..n]), FRAME_TYPE_HELLO_ACK);
+
+        // Gate cleared: slot 1's HELLO passes now.
+        assert_eq!(b.send(&hello, &7).unwrap(), hello.len());
+        assert_eq!(sent_count(&inner), 2, "slot 1's HELLO passes after the ACK");
+
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 42);
+        let _ = b.poll_recv(&mut buf).unwrap().expect("ACK routed to slot 1");
+
+        // DATA demuxes by assigned session.
+        push_inbound(&inner, FRAME_TYPE_DATA, 42);
+        push_inbound(&inner, FRAME_TYPE_DATA, 41);
+        let (n, _) = b.poll_recv(&mut buf).unwrap().expect("session-42 datagram");
+        assert_eq!(datagram_session(&buf[..n]), 42);
+        let (n, _) = a.poll_recv(&mut buf).unwrap().expect("session-41 datagram");
+        assert_eq!(datagram_session(&buf[..n]), 41);
+    }
+
+    /// A slot's queue caps at MUX_QUEUE_CAP; overflow drops are
+    /// counted and do not disturb the other slot.
+    #[test]
+    fn queue_cap_drops_and_counts() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let mut b = a.slot();
+        // Bind both slots to sessions 1 and 2 via HELLO/ACK cycles.
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        let mut buf = [0u8; 65536];
+        let _ = a.send(&hello, &7).unwrap();
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 1);
+        let _ = a.poll_recv(&mut buf).unwrap();
+        let _ = b.send(&hello, &7).unwrap();
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 2);
+        let _ = b.poll_recv(&mut buf).unwrap();
+
+        // Flood session 1 far past the cap; slot 1's poll drains.
+        for _ in 0..MUX_QUEUE_CAP + 50 {
+            push_inbound(&inner, FRAME_TYPE_DATA, 1);
+        }
+        push_inbound(&inner, FRAME_TYPE_DATA, 2);
+        // Bounded drains (64/call): poll until the tail datagram
+        // routes through.
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(Some((n, _))) = b.poll_recv(&mut buf) {
+                got = Some(n);
+                break;
+            }
+        }
+        let n = got.expect("slot 1 datagram intact");
+        assert_eq!(datagram_session(&buf[..n]), 2);
+        assert_eq!(a.queued_datagrams(), MUX_QUEUE_CAP);
+        assert_eq!(a.dropped_datagrams(), 50, "overflow beyond the cap is counted");
+    }
+
+    /// After a re-HELLO binds a fresh session id, datagrams under
+    /// the OLD id still route to the slot (in-flight replies).
+    #[test]
+    fn old_session_binding_survives_rebind() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        let mut buf = [0u8; 65536];
+        let _ = a.send(&hello, &7).unwrap();
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 7);
+        let _ = a.poll_recv(&mut buf).unwrap();
+
+        // Re-HELLO (seq wrap): fresh ACK binds session 8.
+        let _ = a.send(&hello, &7).unwrap();
+        push_inbound(&inner, FRAME_TYPE_HELLO_ACK, 8);
+        let _ = a.poll_recv(&mut buf).unwrap();
+
+        push_inbound(&inner, FRAME_TYPE_DATA, 7);
+        push_inbound(&inner, FRAME_TYPE_DATA, 8);
+        let (n, _) = a.poll_recv(&mut buf).unwrap().expect("old-session datagram routes");
+        assert_eq!(datagram_session(&buf[..n]), 7);
+        let (n, _) = a.poll_recv(&mut buf).unwrap().expect("new-session datagram routes");
+        assert_eq!(datagram_session(&buf[..n]), 8);
+        assert_eq!(a.dropped_datagrams(), 0);
+    }
+
+    /// Distinct servers allocate overlapping session ids (each
+    /// starts at 1): bindings are namespaced by source peer, so
+    /// session 1 from server 99 and session 1 from server 100
+    /// demux to different slots.
+    #[test]
+    fn same_session_id_from_two_peers_demuxes_by_source() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let mut b = a.slot();
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        let mut buf = [0u8; 65536];
+
+        let _ = a.send(&hello, &99).unwrap();
+        push_inbound_from(&inner, FRAME_TYPE_HELLO_ACK, 1, 99);
+        let _ = a.poll_recv(&mut buf).unwrap().expect("ACK for a");
+        let _ = b.send(&hello, &100).unwrap();
+        push_inbound_from(&inner, FRAME_TYPE_HELLO_ACK, 1, 100);
+        let _ = b.poll_recv(&mut buf).unwrap().expect("ACK for b");
+
+        push_inbound_from(&inner, FRAME_TYPE_DATA, 1, 100);
+        push_inbound_from(&inner, FRAME_TYPE_DATA, 1, 99);
+        let (n, src) = b.poll_recv(&mut buf).unwrap().expect("server-100 datagram to b");
+        assert_eq!(src, 100);
+        assert_eq!(n, HEADER_LEN);
+        let (n, src) = a.poll_recv(&mut buf).unwrap().expect("server-99 datagram to a");
+        assert_eq!(src, 99);
+        assert_eq!(n, HEADER_LEN);
+        assert_eq!(a.dropped_datagrams(), 0);
+    }
+
+    /// Dropping a slot handle unregisters it: its session's
+    /// datagrams drop (counted), and a gated handshake it owned
+    /// stops blocking the next slot.
+    #[test]
+    fn drop_unregisters_and_releases_gate() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let b = a.slot();
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        let _ = a.send(&hello, &7).unwrap(); // a awaits its ACK
+        drop(a);
+
+        // The gate is released with the slot.
+        let mut b = b;
+        let _ = b.send(&hello, &7).unwrap();
+        assert_eq!(sent_count(&inner), 2, "slot 1 HELLO passes after slot 0 dropped");
+
+        // Session 41 (never bound; slot 0 died before its ACK)
+        // drops as unroutable.
+        push_inbound(&inner, FRAME_TYPE_DATA, 41);
+        let mut buf = [0u8; 65536];
+        assert!(b.poll_recv(&mut buf).unwrap().is_none());
+        assert_eq!(b.dropped_datagrams(), 1);
+    }
+}
