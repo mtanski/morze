@@ -46,6 +46,7 @@ filegroup(
     ]) + [
         "//blocks/http:doc_sources",
         "//blocks/logging:doc_sources",
+        "//blocks/metrics:doc_sources",
         "//laneio:doc_sources",
         "//reactor:doc_sources",
         "//shinkansen:doc_sources",

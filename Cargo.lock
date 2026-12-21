@@ -311,6 +311,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-metrics"
+version = "0.1.0"
+dependencies = [
+ "morze-http",
+ "morze-logging",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

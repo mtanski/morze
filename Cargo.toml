@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "blocks/http",
     "blocks/logging",
+    "blocks/metrics",
     "laneio",
     "reactor",
     "shinkansen",
