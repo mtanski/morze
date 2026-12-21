@@ -413,6 +413,16 @@ impl MetaStore for RedbMetaStore {
         from_rel_offset: u32,
         limit: usize,
     ) -> io::Result<Vec<(ChunkId, ChunkMeta)>> {
+        self.scan_segment_from(seg, from_rel_offset, [0u8; 16], limit)
+    }
+
+    fn scan_segment_from(
+        &self,
+        seg: u32,
+        from_rel_offset: u32,
+        from_id: ChunkId,
+        limit: usize,
+    ) -> io::Result<Vec<(ChunkId, ChunkMeta)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -428,7 +438,7 @@ impl MetaStore for RedbMetaStore {
             Err(e) => return Err(map_err(e)),
         };
 
-        let start = (seg, from_rel_offset, [0u8; 16]);
+        let start = (seg, from_rel_offset, from_id);
         let end = (seg, u32::MAX, [u8::MAX; 16]);
         let mut out = Vec::new();
         for item in seg_entries.range(start..=end).map_err(map_err)? {

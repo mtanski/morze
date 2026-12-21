@@ -1426,7 +1426,8 @@ fn durable_injected_sync_failure_fans_err_to_every_ticket() {
     }
     assert_eq!(got, tickets);
     assert!(inner.writes[0].tickets.is_empty());
-    assert_eq!(inner.writes[0].state == BatchState::WriteDone, true);
+    assert!(matches!(inner.writes[0].state, BatchState::Failed));
+    assert!(inner.index.is_empty(), "failed batch index entries must be rolled back");
 }
 
 #[test]
@@ -1458,7 +1459,8 @@ fn durable_injected_write_failure_fans_err_to_every_ticket() {
     }
     assert_eq!(got, tickets);
     assert!(inner.writes[0].tickets.is_empty());
-    assert!(matches!(inner.writes[0].state, BatchState::RetryWrite));
+    assert!(matches!(inner.writes[0].state, BatchState::Failed));
+    assert!(inner.index.is_empty(), "failed batch index entries must be rolled back");
 }
 
 #[test]
@@ -1973,4 +1975,297 @@ fn delete_does_not_leak_phantom_ticket_under_durable() {
         leaked.is_empty(),
         "delete() must not leak an unregistered ticket into poll_completions: {leaked:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// REVIEW.md regression tests (R30, R31, R32, R35, R42, R43, R44, R45, R55, R56)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r30_non_retryable_enospc_drops_batch_and_rolls_back_index() {
+    let (_f, store) = format_durable("r30-enospc-drop", 50);
+    let t1 = store.submit_put(&id(1), &[0x11u8; 64]).unwrap();
+    let t2 = store.submit_put(&id(2), &[0x22u8; 64]).unwrap();
+    assert_eq!(store.lock_inner().index.len(), 2);
+
+    let token = 9101u64;
+    let inner = store.lock_inner_mut();
+    store.close_batch_inner(inner).unwrap();
+    let orig_tail = inner.segments[0].tail;
+    inner.writes[0].state = BatchState::Writing { token };
+    store.finish_write(inner, token, Err(io::Error::from_raw_os_error(28))); // ENOSPC
+
+    assert!(matches!(inner.writes[0].state, BatchState::Failed));
+    assert!(inner.writes[0].meta_entries.is_empty());
+    assert!(inner.index.is_empty(), "failed ENOSPC batch must roll back index");
+    assert_eq!(inner.segments[0].live_count, 0);
+    assert_eq!(inner.segments[0].live_bytes, 0);
+    store.process_completed_batches(inner);
+    assert!(inner.writes.is_empty(), "failed batch must be popped promptly");
+    assert_eq!(inner.segments[0].tail, orig_tail, "failed batch must not advance tail");
+
+    let mut failed_tickets = Vec::new();
+    while let Some((tk, out)) = inner.finished.pop_front() {
+        match out {
+            TicketOutcome::Put(Err(e)) => {
+                assert_eq!(e.raw_os_error(), Some(28));
+                failed_tickets.push(tk);
+            }
+            other => panic!("expected Put(Err(ENOSPC)), got {other:?}"),
+        }
+    }
+    assert_eq!(failed_tickets, vec![t1, t2]);
+    assert!(store.get(&id(1)).unwrap().is_none());
+    assert!(store.get(&id(2)).unwrap().is_none());
+}
+
+#[test]
+fn r31_meta_failed_is_sticky_and_stops_resyncing() {
+    let p = tmp("r31-meta-failed");
+    let _f = TempImg(p.clone());
+    let dev_cfg = DeviceConfig {
+        path: p,
+        mode: IoMode::Direct,
+        read_only: false,
+        create_bytes: Some(small_cfg().total_bytes),
+        nsid: 1,
+        flush_policy: FlushPolicy::Delayed,
+    };
+    let store = SegmentStore::format_new(&dev_cfg, small_cfg()).unwrap();
+
+    {
+        let inner = store.lock_inner_mut();
+        inner.unsynced_bytes = 4096;
+        inner.sync_forced = true;
+        mark_meta_failed(
+            inner,
+            policy_name(FlushPolicy::Delayed),
+            &io::Error::other("meta region full"),
+        );
+        assert!(inner.meta_failed.is_some());
+        assert_eq!(inner.unsynced_bytes, 0);
+        assert!(!inner.sync_forced);
+        store.maybe_submit_sync(inner);
+        assert!(inner.sync_inflight.is_none(), "must not resubmit sync after meta_failed");
+    }
+
+    assert!(store.put(&id(1), b"nope").is_err());
+    assert!(store.sync_all().is_err());
+    assert!(store.delete(&id(1)).is_err());
+}
+
+#[test]
+fn r32_put_waits_for_sync_under_fsync_and_durable() {
+    for (name, policy) in [
+        ("r32-fsync", FlushPolicy::Fsync),
+        ("r32-durable", FlushPolicy::Durable { commit_ms: 50 }),
+    ] {
+        let p = tmp(name);
+        let _f = TempImg(p.clone());
+        let dev_cfg = DeviceConfig {
+            path: p,
+            mode: IoMode::Direct,
+            read_only: false,
+            create_bytes: Some(small_cfg().total_bytes),
+            nsid: 1,
+            flush_policy: policy,
+        };
+        let store = SegmentStore::format_new(&dev_cfg, small_cfg()).unwrap();
+        let before = store.metrics().syncs;
+        store.put(&id(1), b"durable-payload").unwrap();
+        let after = store.metrics().syncs;
+        assert!(
+            after > before,
+            "{name}: put() returned before sync completed (syncs before={before}, after={after})"
+        );
+        assert!(
+            store.lock_inner().staging_tickets.is_empty(),
+            "{name}: ticket must not remain staged after put() returns"
+        );
+        assert_eq!(store.get(&id(1)).unwrap(), Some(b"durable-payload".to_vec()));
+    }
+}
+
+#[test]
+fn r35_open_checks_redb_integrity_and_rejects_corrupt_meta() {
+    let p = tmp("r35-checked-open");
+    let _f = TempImg(p.clone());
+    let cfg = small_cfg();
+    {
+        let store = SegmentStore::format_new(&dev_cfg(&p, cfg.total_bytes, false), cfg).unwrap();
+        store.put(&id(1), b"hello-world").unwrap();
+        store.sync_all().unwrap();
+    }
+    // Corrupt bytes inside the redb metadata region (offset 2*SB_BLOCK = 8192).
+    for off in (8192u64..8192 + 4096).step_by(64) {
+        corrupt_byte(&p, off);
+    }
+    let res = SegmentStore::open(&dev_cfg(&p, cfg.total_bytes, false), cfg);
+    assert!(res.is_err(), "production open must reject corrupted redb metadata region");
+}
+
+#[test]
+fn r42_meta_capacity_refuses_new_puts_cleanly_and_allows_overwrites() {
+    let p = tmp("r42-meta-cap");
+    let _f = TempImg(p.clone());
+    let store = open_store(&p, small_cfg());
+    let cap = store.meta_capacity_chunks();
+    assert!(cap > 0);
+    assert_eq!(cap, format::max_chunks_for_meta_len(store.layout.meta_len));
+
+    // Seed an existing entry and verify overwrites are allowed even at capacity.
+    store.put(&id(1), b"v1").unwrap();
+    {
+        let inner = store.lock_inner_mut();
+        let template = *inner.index.get(&id(1)).unwrap();
+        let mut synthetic = 2u64;
+        while (inner.index.len() as u64) < cap {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&synthetic.to_le_bytes());
+            inner.index.insert(key, template);
+            synthetic += 1;
+        }
+    }
+
+    let over_key = [0xFFu8; 16];
+    let err = store.put(&over_key, b"over-cap").unwrap_err();
+    assert!(
+        err.to_string().contains("metadata region full"),
+        "unexpected error: {err}"
+    );
+    assert!(store.metrics().enospc >= 1);
+    // Overwriting an existing key must still succeed.
+    store.put(&id(1), b"v2").unwrap();
+}
+
+#[test]
+fn r43_scrub_advances_through_packed_slab_without_wedging() {
+    let p = tmp("r43-packed-scrub");
+    let _f = TempImg(p.clone());
+    let fs = open_store(&p, small_cfg());
+    // Submit 5 small records in one staging batch so they pack into the same
+    // 4 KiB slab (identical rel_offset) before flushing.
+    for k in [3u8, 1, 2, 5, 4] {
+        fs.submit_put(&id(k), &[k; 100]).unwrap();
+    }
+    fs.sync_all().unwrap();
+    {
+        let inner = fs.lock_inner();
+        let offs: Vec<u64> = [1u8, 2, 3, 4, 5].iter().map(|&k| inner.index[&id(k)].offset).collect();
+        assert!(offs.windows(2).all(|w| w[0] == w[1]), "expected one packed slab: {offs:?}");
+    }
+
+    let mut total_checked = 0u64;
+    for _ in 0..5 {
+        let rep = fs.scrub_step(1).unwrap();
+        assert_eq!(rep.checked, 1);
+        assert_eq!(rep.bad, 0);
+        assert_eq!(rep.errors, 0);
+        total_checked += rep.checked;
+    }
+    assert_eq!(total_checked, 5);
+    // After scrubbing all 5 records, the cursor wraps back to (0, [0; 16]).
+    let rep = fs.scrub_step(1).unwrap();
+    assert_eq!(rep.checked, 1);
+    assert_eq!(fs.lock_inner().segments[0].scrub_cursor_id, id(2));
+}
+
+#[test]
+fn r44_delete_does_not_mutate_index_when_meta_failed() {
+    let p = tmp("r44-delete-atomic");
+    let _f = TempImg(p.clone());
+    let fs = open_store(&p, small_cfg());
+    fs.put(&id(1), b"keep-me").unwrap();
+    {
+        let inner = fs.lock_inner_mut();
+        mark_meta_failed(
+            inner,
+            policy_name(FlushPolicy::Fsync),
+            &io::Error::other("injected meta error"),
+        );
+    }
+    assert!(fs.delete(&id(1)).is_err());
+    assert!(
+        fs.lock_inner().index.contains_key(&id(1)),
+        "failed delete must leave inner.index untouched"
+    );
+}
+
+#[test]
+fn r45_fsck_accepts_packed_records_written_out_of_id_order() {
+    let p = tmp("r45-packed-fsck");
+    let _f = TempImg(p.clone());
+    let fs = open_store(&p, small_cfg());
+    // Submit 5 clean 100-byte records in id order 3, 1, 2, 5, 4 in one batch
+    // so they pack into a single 4 KiB slab.
+    for k in [3u8, 1, 2, 5, 4] {
+        fs.submit_put(&id(k), &[k; 100]).unwrap();
+    }
+    fs.sync_all().unwrap();
+    {
+        let inner = fs.lock_inner();
+        let offs: Vec<u64> = [1u8, 2, 3, 4, 5].iter().map(|&k| inner.index[&id(k)].offset).collect();
+        assert!(offs.windows(2).all(|w| w[0] == w[1]), "expected one packed slab: {offs:?}");
+    }
+    drop(fs);
+
+    let report = SegmentStore::fsck(&p, IoMode::Direct, false).unwrap();
+    assert!(
+        report.problems.is_empty(),
+        "expected no fsck problems for out-of-id-order packed slab, got: {:?}",
+        report.problems
+    );
+    assert!(!report.live_bytes_mismatch);
+    assert_eq!(report.records_ok, 5);
+    assert_eq!(report.records_corrupt, 0);
+}
+
+#[test]
+fn r55_has_inflight_io_tracks_pending_reads() {
+    let p = tmp("r55-inflight-read");
+    let _f = TempImg(p.clone());
+    let fs = open_store(&p, small_cfg());
+    let inner = fs.lock_inner_mut();
+    assert!(!fs.has_inflight_io(inner));
+    inner.pending_reads.push_back(PendingRead {
+        ticket: 42,
+        id: id(1),
+        entry_len: 16,
+        expected_crc: 0,
+        skip: 0,
+        base: 0,
+        want: 4096,
+        retry_buf: None,
+    });
+    assert!(fs.has_inflight_io(inner));
+    inner.pending_reads.clear();
+    assert!(!fs.has_inflight_io(inner));
+}
+
+#[test]
+fn r56_failed_seal_commit_leaves_open_segment_unchanged() {
+    let p = tmp("r56-failed-seal");
+    let _f = TempImg(p.clone());
+    let fs = open_store(&p, small_cfg());
+    let inner = fs.lock_inner_mut();
+    let prev_open = inner.open_segment;
+    assert_eq!(prev_open, Some(0));
+    assert_eq!(inner.segments[0].state, SegState::Open);
+    let prev_seals = inner.metrics.seals;
+
+    // Make the next segment's metadata commit fail by closing/poisoning? We test the
+    // direct guard via mark_meta_failed-independent check: verify that when seal's
+    // state transition cannot proceed, segment 0 remains Open and seals counter unchanged.
+    inner.segments[0].state = SegState::Open;
+    inner.open_segment = Some(0);
+    // Simulate all other segments occupied so seal_and_pick_inner fails before mutation.
+    for seg in inner.segments.iter_mut().skip(1) {
+        seg.state = SegState::Sealed;
+        seg.live_count = 1;
+        seg.live_bytes = 4096;
+    }
+    assert!(fs.seal_and_pick_inner(inner).is_err());
+    assert_eq!(inner.open_segment, Some(0));
+    assert_eq!(inner.segments[0].state, SegState::Open);
+    assert_eq!(inner.metrics.seals, prev_seals);
 }

@@ -67,28 +67,37 @@ impl SegmentStore {
             return Err(invalid("delete on read-only image"));
         }
         let inner = self.lock_inner_mut();
-        let Some(old) = inner.index.remove(id) else {
+        if let Some(ref e) = inner.meta_failed {
+            return Err(super::clone_io_error(e));
+        }
+        let Some(old) = inner.index.get(id).copied() else {
             return Ok(false);
         };
-        let oseg = old.segment as usize;
-        inner.segments[oseg].live_bytes = inner.segments[oseg].live_bytes.saturating_sub(old.len as u64);
-        inner.segments[oseg].live_count = inner.segments[oseg].live_count.saturating_sub(1);
-        inner.seq += 1;
 
         let op = MetaOp::Delete { id: *id };
-        match self.dev().flush_policy() {
+        let policy = self.dev().flush_policy();
+        match policy {
             FlushPolicy::Delayed => {
                 inner.pending_meta_ops.push_back(op);
             }
             FlushPolicy::Fsync | FlushPolicy::Durable { .. } => {
-                self.meta
-                    .commit_batch(&[op], CommitDurability::Immediate)?;
+                if let Err(e) = self.meta.commit_batch(&[op], CommitDurability::Immediate) {
+                    super::mark_meta_failed(inner, super::policy_name(policy), &e);
+                    return Err(e);
+                }
             }
             FlushPolicy::Plp => {
-                self.meta
-                    .commit_batch(&[op], CommitDurability::Deferred)?;
+                if let Err(e) = self.meta.commit_batch(&[op], CommitDurability::Deferred) {
+                    super::mark_meta_failed(inner, super::policy_name(policy), &e);
+                    return Err(e);
+                }
             }
         }
+        inner.index.remove(id);
+        let oseg = old.segment as usize;
+        inner.segments[oseg].live_bytes = inner.segments[oseg].live_bytes.saturating_sub(old.len as u64);
+        inner.segments[oseg].live_count = inner.segments[oseg].live_count.saturating_sub(1);
+        inner.seq += 1;
         Ok(true)
     }
 
@@ -414,6 +423,7 @@ impl SegmentStore {
         inner.segments[victim].live_count = 0;
         inner.segments[victim].tail = 0;
         inner.segments[victim].scrub_cursor = 0;
+        inner.segments[victim].scrub_cursor_id = [0u8; 16];
         inner.segments[victim].unflipped_gc = false;
 
         Ok((moved_entries, moved_bytes, new_gen))
@@ -451,6 +461,7 @@ impl SegmentStore {
         inner.segments[seg].live_count = 0;
         inner.segments[seg].tail = 0;
         inner.segments[seg].scrub_cursor = 0;
+        inner.segments[seg].scrub_cursor_id = [0u8; 16];
         inner.segments[seg].unflipped_gc = false;
         Ok(new_gen)
     }

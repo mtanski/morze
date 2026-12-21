@@ -124,7 +124,10 @@ impl SegmentStore {
             let seg_meta = seg_metas.get(&seg_u32).copied().unwrap_or_default();
             let seg_base = layout.data_offset + seg * layout.segment_size;
 
-            let entries = meta.scan_segment(seg_u32, 0, usize::MAX)?;
+            // Sort by (rel_offset, sub_offset, id) so packed small records in a
+            // slab are checked in physical write order rather than id order.
+            let mut entries = meta.scan_segment(seg_u32, 0, usize::MAX)?;
+            entries.sort_by_key(|(id, cm)| (cm.rel_offset, cm.sub_offset, *id));
             if seg_meta.state == SEGMENT_STATE_FREE && !entries.is_empty() {
                 report.live_bytes_mismatch = true;
                 report.problems.push(format!(

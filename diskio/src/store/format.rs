@@ -22,6 +22,12 @@ pub(super) const MAX_META_LEN: u64 = 512 * 1024 * 1024;
 pub(super) const TINY_IMAGE_THRESHOLD: u64 = 8 * 1024 * 1024;
 pub(super) const TINY_MIN_META_LEN: u64 = 512 * 1024;
 pub(super) const TINY_MAX_META_LEN: u64 = 512 * 1024;
+/// Conservative per-chunk metadata budget in bytes (measured 178-195 B/chunk
+/// in `redb 5` including COW/B-tree overhead).
+pub(super) const META_BYTES_PER_CHUNK_BUDGET: u64 = 256;
+/// Minimum headroom reserved in the metadata region for final sync/delete/seal
+/// commits before new chunk inserts are refused.
+pub(super) const META_HEADROOM_MIN: u64 = 64 * 1024;
 
 // Entry flags stored in `ChunkMeta::flags` / `IndexEntry::flags`.
 // `ENTRY_FLAG_SCRUB_BAD` matches `crate::meta::CHUNK_FLAG_SCRUB_BAD`.
@@ -83,9 +89,9 @@ pub(super) struct Layout {
 
 /// Compute `meta_len` for an image of `total` bytes.
 ///
-/// Uses `((total / 32) & !(ALIGN - 1)).clamp(256 KiB, 512 MiB)` for normal
-/// images, and scales down to `64 KiB..=128 KiB` for tiny unit-test images
-/// under 8 MiB so small-image tests still fit cleanly.
+/// Uses `((total / 32) & !(ALIGN - 1)).clamp(512 KiB, 512 MiB)` for normal
+/// images, and pins tiny unit-test images under 8 MiB to `512 KiB` so
+/// small-image tests still fit cleanly.
 pub(super) fn compute_meta_len(total: u64) -> u64 {
     let raw = (total / 32) & !(ALIGN - 1);
     if total < TINY_IMAGE_THRESHOLD {
@@ -93,6 +99,13 @@ pub(super) fn compute_meta_len(total: u64) -> u64 {
     } else {
         raw.clamp(MIN_META_LEN, MAX_META_LEN)
     }
+}
+
+/// Conservative maximum number of live chunks guaranteed to fit in a metadata
+/// region of `meta_len` bytes before refusing new inserts.
+pub(super) fn max_chunks_for_meta_len(meta_len: u64) -> u64 {
+    let headroom = (meta_len / 16).max(META_HEADROOM_MIN);
+    meta_len.saturating_sub(headroom) / META_BYTES_PER_CHUNK_BUDGET
 }
 
 pub(super) fn encode_superblock(layout: &Layout) -> [u8; SB_BLOCK as usize] {

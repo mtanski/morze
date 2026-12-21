@@ -47,8 +47,11 @@ impl SegmentStore {
                 break;
             }
             if inner.segments[seg].state == SegState::Free {
-                if inner.segments[seg].scrub_cursor != 0 {
+                if inner.segments[seg].scrub_cursor != 0
+                    || inner.segments[seg].scrub_cursor_id != [0u8; 16]
+                {
                     inner.segments[seg].scrub_cursor = 0;
+                    inner.segments[seg].scrub_cursor_id = [0u8; 16];
                     if !self.read_only {
                         let st = &inner.segments[seg];
                         seg_updates.push((
@@ -65,18 +68,24 @@ impl SegmentStore {
 
             let seg_base = self.layout.data_offset + seg as u64 * self.layout.segment_size;
             let cursor = inner.segments[seg].scrub_cursor;
+            let cursor_id = inner.segments[seg].scrub_cursor_id;
 
             // Fetch live entries from redb ordered by (rel_offset, id).
             // Request one extra entry to know whether we wrapped or have a next cursor.
-            let mut entries = self.meta.scan_segment(seg as u32, cursor, remaining + 1)?;
+            let mut entries =
+                self.meta
+                    .scan_segment_from(seg as u32, cursor, cursor_id, remaining + 1)?;
             let mut wrapped = false;
             if entries.is_empty() {
-                if cursor != 0 {
-                    entries = self.meta.scan_segment(seg as u32, 0, remaining + 1)?;
+                if cursor != 0 || cursor_id != [0u8; 16] {
+                    entries = self
+                        .meta
+                        .scan_segment_from(seg as u32, 0, [0u8; 16], remaining + 1)?;
                 }
                 if entries.is_empty() {
-                    if cursor != 0 {
+                    if cursor != 0 || cursor_id != [0u8; 16] {
                         inner.segments[seg].scrub_cursor = 0;
+                        inner.segments[seg].scrub_cursor_id = [0u8; 16];
                         if !self.read_only {
                             let st = &inner.segments[seg];
                             seg_updates.push((
@@ -141,14 +150,18 @@ impl SegmentStore {
             if idx >= entries.len() {
                 wrapped = true;
             }
-            let next_cursor = if wrapped {
-                0
+            let (next_cursor, next_cursor_id) = if wrapped {
+                (0, [0u8; 16])
             } else {
-                entries[idx].1.rel_offset
+                (entries[idx].1.rel_offset, entries[idx].0)
             };
-            if next_cursor != inner.segments[seg].scrub_cursor {
+            if next_cursor != inner.segments[seg].scrub_cursor
+                || next_cursor_id != inner.segments[seg].scrub_cursor_id
+            {
+                let rel_changed = next_cursor != inner.segments[seg].scrub_cursor;
                 inner.segments[seg].scrub_cursor = next_cursor;
-                if !self.read_only {
+                inner.segments[seg].scrub_cursor_id = next_cursor_id;
+                if rel_changed && !self.read_only {
                     let st = &inner.segments[seg];
                     seg_updates.push((
                         seg as u32,

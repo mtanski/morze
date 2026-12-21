@@ -57,8 +57,8 @@ pub use gc::{GcState, GcStepResult};
 pub use scrub::ScrubReport;
 
 use format::{
-    compute_meta_len, crc32, encode_superblock, parse_superblock, Layout, ALIGN, ENTRY_FLAG_PUT,
-    ENTRY_FLAG_SMALL_PACKED, SB_BLOCK, SB_FLAG_DIRECT,
+    compute_meta_len, crc32, encode_superblock, max_chunks_for_meta_len, parse_superblock,
+    Layout, ALIGN, ENTRY_FLAG_PUT, ENTRY_FLAG_SMALL_PACKED, SB_BLOCK, SB_FLAG_DIRECT,
 };
 
 /// Staging capacity: one batch write carries at most this many
@@ -70,6 +70,10 @@ const FLUSH_BYTES: u64 = 64 * 1024 * 1024;
 /// Closed-but-unfinished write batches tolerated before
 /// `submit_put` applies backpressure (harvests until below).
 const MAX_WRITE_BATCHES: usize = 16;
+/// Maximum retries for a transient (retryable) write error before dropping the batch.
+const MAX_WRITE_RETRIES: u32 = 3;
+/// Maximum consecutive error rounds in `drive_until` before surfacing `last_error`.
+const MAX_DRIVE_ERROR_ROUNDS: u32 = 4;
 /// Delayed-flush sync window: batch writes become visible at once,
 /// but the device sync is coalesced until this much data or time
 /// has accumulated.
@@ -118,7 +122,7 @@ struct IndexEntry {
     transform: u8,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SegState {
     Free,
     Open,
@@ -151,6 +155,8 @@ struct SegmentState {
     tail: u32,
     /// Per-segment idle scrub cursor (segment-relative offset, persisted in `RedbMetaStore`).
     scrub_cursor: u32,
+    /// In-memory tie-breaker chunk id for packed slabs sharing `scrub_cursor` (R43).
+    scrub_cursor_id: [u8; 16],
     /// Volatile guard: true while unflipped GC copy-forward records targeting
     /// this segment are awaiting flush/index-flip.
     unflipped_gc: bool,
@@ -228,6 +234,7 @@ struct WriteBatch {
     /// with `MoveIfMatches` after `fdatasync`.
     commit_meta: bool,
     state: BatchState,
+    retries: u32,
     last_error: Option<io::Error>,
 }
 
@@ -240,6 +247,7 @@ enum BatchState {
     Syncing { token: u64, t0: Instant },
     WriteDone,
     SyncDone,
+    Failed,
 }
 
 /// A get's device read queued in the store (SQ-full backpressure)
@@ -278,7 +286,7 @@ pub enum TicketOutcome {
 
 type ReadToken = (u64, [u8; 16], usize, u32, u32);
 
-struct StoreInner {
+pub(super) struct StoreInner {
     index: HashMap<[u8; 16], IndexEntry>,
     segments: Vec<SegmentState>,
     open_segment: Option<usize>,
@@ -299,6 +307,13 @@ struct StoreInner {
     in_gc_flush: bool,
     sync_inflight: Option<SyncInflight>,
     sync_forced: bool,
+    /// Sticky failure set when a metadata commit fails (R31). Once set, new
+    /// puts and deletes are refused and coalesced sync retries stop.
+    meta_failed: Option<io::Error>,
+    /// Last write error from a dropped batch (R30) and monotonic counter so
+    /// `drive_until` can detect errors that occurred during its own wait.
+    last_write_error: Option<io::Error>,
+    write_error_gen: u64,
     next_ticket: u64,
     dirty_puts: u32,
     dirty_bytes: u64,
@@ -355,6 +370,49 @@ fn clone_io_error(e: &io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),
         None => io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
+pub(super) fn policy_name(policy: FlushPolicy) -> &'static str {
+    match policy {
+        FlushPolicy::Delayed => "delayed",
+        FlushPolicy::Fsync => "fsync",
+        FlushPolicy::Durable { .. } => "durable",
+        FlushPolicy::Plp => "plp",
+    }
+}
+
+fn is_retryable_write_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ResourceBusy
+    ) || matches!(e.raw_os_error(), Some(11 | 4 | 16))
+}
+
+pub(super) fn mark_meta_failed(inner: &mut StoreInner, policy: &str, err: &io::Error) {
+    if inner.meta_failed.is_none() {
+        eprintln!("store: {policy} metadata commit failed (store marked failed): {err}");
+    }
+    inner.meta_failed = Some(clone_io_error(err));
+    inner.sync_forced = false;
+    inner.unsynced_bytes = 0;
+}
+
+fn rollback_batch_entries(inner: &mut StoreInner, seg: u32, entries: &[StagedEntry]) {
+    for e in entries {
+        let should_remove = inner
+            .index
+            .get(&e.id)
+            .is_some_and(|cur| cur.segment == seg && cur.seq == e.seq);
+        if should_remove {
+            inner.index.remove(&e.id);
+            let st = &mut inner.segments[seg as usize];
+            st.live_bytes = st.live_bytes.saturating_sub(e.payload_len as u64);
+            st.live_count = st.live_count.saturating_sub(1);
+        }
     }
 }
 
@@ -439,6 +497,9 @@ fn new_inner() -> StoreInner {
         in_gc_flush: false,
         sync_inflight: None,
         sync_forced: false,
+        meta_failed: None,
+        last_write_error: None,
+        write_error_gen: 0,
         next_ticket: 1,
         dirty_puts: 0,
         dirty_bytes: 0,
@@ -506,6 +567,7 @@ fn format_device(
             live_count: 0,
             tail: 0,
             scrub_cursor: 0,
+            scrub_cursor_id: [0u8; 16],
             unflipped_gc: false,
         })
         .collect();
@@ -536,6 +598,7 @@ fn load_from_meta(
             live_count: 0,
             tail: 0,
             scrub_cursor: 0,
+            scrub_cursor_id: [0u8; 16],
             unflipped_gc: false,
         })
         .collect();
@@ -636,9 +699,12 @@ impl SegmentStore {
                         layout.meta_len,
                     )?;
                     let meta = if cfg.read_only {
-                        RedbMetaStore::open_read_only_with_backend(backend, DEFAULT_CACHE_SIZE)?
+                        RedbMetaStore::open_read_only_with_backend_checked(
+                            backend,
+                            DEFAULT_CACHE_SIZE,
+                        )?
                     } else {
-                        RedbMetaStore::create_with_backend(backend, DEFAULT_CACHE_SIZE)?
+                        RedbMetaStore::open_with_backend_checked(backend, DEFAULT_CACHE_SIZE)?
                     };
                     let inner = load_from_meta(&layout, &meta, cfg.read_only)?;
                     (layout, meta, inner)
@@ -655,12 +721,15 @@ impl SegmentStore {
                                 layout.meta_len,
                             )?;
                             let meta = if cfg.read_only {
-                                RedbMetaStore::open_read_only_with_backend(
+                                RedbMetaStore::open_read_only_with_backend_checked(
                                     backend,
                                     DEFAULT_CACHE_SIZE,
                                 )?
                             } else {
-                                RedbMetaStore::create_with_backend(backend, DEFAULT_CACHE_SIZE)?
+                                RedbMetaStore::open_with_backend_checked(
+                                    backend,
+                                    DEFAULT_CACHE_SIZE,
+                                )?
                             };
                             let inner = load_from_meta(&layout, &meta, cfg.read_only)?;
                             (layout, meta, inner)
@@ -683,11 +752,20 @@ impl SegmentStore {
                     }
                 }
             },
-            Err(_) => {
-                if cfg.read_only {
-                    return Err(invalid("read-only open of empty image"));
+            Err(e) => {
+                if e.kind() == io::ErrorKind::UnexpectedEof && device.size() == 0 {
+                    if cfg.read_only {
+                        return Err(invalid("read-only open of empty image"));
+                    }
+                    if device.is_block_device() {
+                        return Err(invalid(
+                            "unformatted block device: use SegmentStore::format_new",
+                        ));
+                    }
+                    format_device(&device, &cfg.path, store_cfg.segment_size)?
+                } else {
+                    return Err(e);
                 }
-                format_device(&device, &cfg.path, store_cfg.segment_size)?
             }
         };
         Ok(Self {
@@ -803,8 +881,17 @@ impl SegmentStore {
         Ok(true)
     }
 
+    /// Conservative maximum number of live chunks that fit in this store's
+    /// metadata region before new inserts are refused (R42).
+    pub fn meta_capacity_chunks(&self) -> u64 {
+        max_chunks_for_meta_len(self.layout.meta_len)
+    }
+
     fn maybe_submit_sync(&self, inner: &mut StoreInner) {
-        if inner.sync_inflight.is_some() || inner.unsynced_bytes == 0 {
+        if inner.meta_failed.is_some()
+            || inner.sync_inflight.is_some()
+            || inner.unsynced_bytes == 0
+        {
             return;
         }
         match self.dev().flush_policy() {
@@ -863,6 +950,7 @@ impl SegmentStore {
             meta_entries,
             commit_meta: !inner.in_gc_flush,
             state: BatchState::Queued,
+            retries: 0,
             last_error: None,
         });
         inner.staging.start_offset += padded as u64;
@@ -876,7 +964,8 @@ impl SegmentStore {
     }
 
     fn try_submit_writes(&self, inner: &mut StoreInner) {
-        let durable = matches!(self.dev().flush_policy(), FlushPolicy::Durable { .. });
+        let policy = self.dev().flush_policy();
+        let durable = matches!(policy, FlushPolicy::Durable { .. });
         let mut sync_already_inflight = durable
             && inner
                 .writes
@@ -884,6 +973,8 @@ impl SegmentStore {
                 .any(|b| matches!(b.state, BatchState::Syncing { .. }));
         let mut submitted_new_sync: Option<(u64, Instant)> = None;
         let mut fires: Vec<(u64, TicketOutcome)> = Vec::new();
+        let mut rollbacks: Vec<(u32, Vec<StagedEntry>)> = Vec::new();
+        let mut last_drop_err: Option<io::Error> = None;
         let mut stop = false;
         for batch in inner.writes.iter_mut() {
             if stop {
@@ -898,11 +989,32 @@ impl SegmentStore {
                         Ok(token) => batch.state = BatchState::Writing { token },
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => stop = true,
                         Err(e) => {
-                            for t in batch.tickets.drain(..) {
-                                fires.push((t, TicketOutcome::Put(Err(clone_io_error(&e)))));
+                            let drop_batch =
+                                !is_retryable_write_error(&e) || batch.retries >= MAX_WRITE_RETRIES;
+                            if drop_batch {
+                                if batch.tickets.is_empty() && last_drop_err.is_none() {
+                                    eprintln!(
+                                        "store: {} write submit failed after ack (dropping batch): {e}",
+                                        policy_name(policy)
+                                    );
+                                }
+                                for t in batch.tickets.drain(..) {
+                                    fires.push((t, TicketOutcome::Put(Err(clone_io_error(&e)))));
+                                }
+                                if batch.commit_meta && !batch.meta_entries.is_empty() {
+                                    rollbacks.push((
+                                        batch.seg,
+                                        std::mem::take(&mut batch.meta_entries),
+                                    ));
+                                }
+                                last_drop_err = Some(clone_io_error(&e));
+                                batch.last_error = Some(e);
+                                batch.state = BatchState::Failed;
+                            } else {
+                                batch.retries += 1;
+                                batch.last_error = Some(e);
+                                batch.state = BatchState::RetryWrite;
                             }
-                            batch.last_error = Some(e);
-                            batch.state = BatchState::RetryWrite;
                         }
                     }
                 }
@@ -930,13 +1042,27 @@ impl SegmentStore {
                             for t in batch.tickets.drain(..) {
                                 fires.push((t, TicketOutcome::Put(Err(clone_io_error(&e)))));
                             }
+                            if batch.commit_meta && !batch.meta_entries.is_empty() {
+                                rollbacks.push((
+                                    batch.seg,
+                                    std::mem::take(&mut batch.meta_entries),
+                                ));
+                            }
+                            last_drop_err = Some(clone_io_error(&e));
                             batch.last_error = Some(e);
-                            batch.state = BatchState::WriteDone;
+                            batch.state = BatchState::Failed;
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        for (seg, entries) in rollbacks {
+            rollback_batch_entries(inner, seg, &entries);
+        }
+        if let Some(e) = last_drop_err {
+            inner.last_write_error = Some(e);
+            inner.write_error_gen = inner.write_error_gen.wrapping_add(1);
         }
         inner.finished.extend(fires);
     }
@@ -974,18 +1100,31 @@ impl SegmentStore {
         loop {
             let ready = matches!(
                 inner.writes.front().map(|b| b.state),
-                Some(BatchState::WriteDone | BatchState::SyncDone)
+                Some(BatchState::WriteDone | BatchState::SyncDone | BatchState::Failed)
             );
             if !ready {
                 break;
             }
             let batch = inner.writes.pop_front().unwrap();
-            inner.segments[batch.seg as usize].tail =
-                (batch.offset + batch.padded as u64 - batch.seg_base) as u32;
-            for t in batch.tickets {
-                inner
-                    .finished
-                    .push_back((t, TicketOutcome::Put(Ok(()))));
+            if batch.state == BatchState::Failed {
+                let err = batch
+                    .last_error
+                    .as_ref()
+                    .map(clone_io_error)
+                    .unwrap_or_else(|| io::Error::other("write batch failed"));
+                for t in batch.tickets {
+                    inner
+                        .finished
+                        .push_back((t, TicketOutcome::Put(Err(clone_io_error(&err)))));
+                }
+            } else {
+                inner.segments[batch.seg as usize].tail =
+                    (batch.offset + batch.padded as u64 - batch.seg_base) as u32;
+                for t in batch.tickets {
+                    inner
+                        .finished
+                        .push_back((t, TicketOutcome::Put(Ok(()))));
+                }
             }
             if inner.buf_pool.len() < MAX_WRITE_BATCHES {
                 if let Ok(buf) = Arc::try_unwrap(batch.buf) {
@@ -1061,7 +1200,7 @@ impl SegmentStore {
                             &seg_upd,
                             CommitDurability::Deferred,
                         ) {
-                            eprintln!("store: plp deferred metadata commit failed: {e}");
+                            mark_meta_failed(inner, policy_name(policy), &e);
                         }
                     }
                     inner.writes[pos].state = BatchState::WriteDone;
@@ -1070,17 +1209,42 @@ impl SegmentStore {
                 }
             },
             Err(e) => {
-                let b = &mut inner.writes[pos];
-                if b.tickets.is_empty() {
-                    eprintln!("store: delayed write failed after ack: {e}");
+                let (drop_batch, seg, rollback_entries) = {
+                    let b = &mut inner.writes[pos];
+                    let drop_batch =
+                        !is_retryable_write_error(&e) || b.retries >= MAX_WRITE_RETRIES;
+                    if drop_batch {
+                        if b.tickets.is_empty() && inner.last_write_error.is_none() {
+                            eprintln!(
+                                "store: {} write failed after ack (dropping batch): {e}",
+                                policy_name(policy)
+                            );
+                        }
+                        for t in b.tickets.drain(..) {
+                            inner
+                                .finished
+                                .push_back((t, TicketOutcome::Put(Err(clone_io_error(&e)))));
+                        }
+                        let entries = if b.commit_meta {
+                            std::mem::take(&mut b.meta_entries)
+                        } else {
+                            Vec::new()
+                        };
+                        b.last_error = Some(clone_io_error(&e));
+                        b.state = BatchState::Failed;
+                        (true, b.seg, entries)
+                    } else {
+                        b.retries += 1;
+                        b.last_error = Some(clone_io_error(&e));
+                        b.state = BatchState::RetryWrite;
+                        (false, 0, Vec::new())
+                    }
+                };
+                if drop_batch {
+                    rollback_batch_entries(inner, seg, &rollback_entries);
+                    inner.last_write_error = Some(e);
+                    inner.write_error_gen = inner.write_error_gen.wrapping_add(1);
                 }
-                for t in b.tickets.drain(..) {
-                    inner
-                        .finished
-                        .push_back((t, TicketOutcome::Put(Err(clone_io_error(&e)))));
-                }
-                b.last_error = Some(e);
-                b.state = BatchState::RetryWrite;
             }
         }
     }
@@ -1101,6 +1265,7 @@ impl SegmentStore {
             }
         }
         if !matched_indices.is_empty() {
+            let data_sync_ok = result.is_ok();
             let final_res: io::Result<()> = match result {
                 Err(e) => Err(e),
                 Ok(()) => {
@@ -1158,6 +1323,10 @@ impl SegmentStore {
                     inner.sync_forced = false;
                 }
                 Err(e) => {
+                    if data_sync_ok {
+                        mark_meta_failed(inner, policy_name(self.dev().flush_policy()), &e);
+                    }
+                    let mut rollbacks: Vec<(u32, Vec<StagedEntry>)> = Vec::new();
                     for &idx in &matched_indices {
                         let b = &mut inner.writes[idx];
                         for tk in b.tickets.drain(..) {
@@ -1165,10 +1334,17 @@ impl SegmentStore {
                                 .finished
                                 .push_back((tk, TicketOutcome::Put(Err(clone_io_error(&e)))));
                         }
+                        if b.commit_meta && !b.meta_entries.is_empty() {
+                            rollbacks.push((b.seg, std::mem::take(&mut b.meta_entries)));
+                        }
                         b.last_error = Some(clone_io_error(&e));
-                        b.state = BatchState::WriteDone;
-                        inner.unsynced_bytes += b.padded as u64;
+                        b.state = BatchState::Failed;
                     }
+                    for (seg, entries) in rollbacks {
+                        rollback_batch_entries(inner, seg, &entries);
+                    }
+                    inner.last_write_error = Some(e);
+                    inner.write_error_gen = inner.write_error_gen.wrapping_add(1);
                 }
             }
             return;
@@ -1209,13 +1385,13 @@ impl SegmentStore {
                         }
                     }
                     Err(e) => {
-                        eprintln!("store: delayed metadata commit failed after data sync: {e}");
                         for op in ops.into_iter().rev() {
                             inner.pending_meta_ops.push_front(op);
                         }
                         for su in seg_updates.into_iter().rev() {
                             inner.pending_seg_updates.push_front(su);
                         }
+                        mark_meta_failed(inner, policy_name(self.dev().flush_policy()), &e);
                     }
                 }
             }
@@ -1366,29 +1542,64 @@ impl SegmentStore {
         mut done: impl FnMut(&StoreInner) -> bool,
     ) -> io::Result<()> {
         let mut zero_rounds = 0u32;
+        let mut error_rounds = 0u32;
+        let mut last_err: Option<io::Error> = None;
+        let start_write_err_gen = inner.write_error_gen;
         loop {
             if done(inner) {
+                if inner.write_error_gen != start_write_err_gen {
+                    if let Some(ref e) = inner.last_write_error {
+                        return Err(clone_io_error(e));
+                    }
+                }
+                if let Some(ref e) = inner.meta_failed {
+                    return Err(clone_io_error(e));
+                }
                 return Ok(());
             }
             let processed = self.harvest_inner(inner, true)?;
             if done(inner) {
+                if inner.write_error_gen != start_write_err_gen {
+                    if let Some(ref e) = inner.last_write_error {
+                        return Err(clone_io_error(e));
+                    }
+                }
+                if let Some(ref e) = inner.meta_failed {
+                    return Err(clone_io_error(e));
+                }
                 return Ok(());
+            }
+            if let Some(err) = inner.writes.front().and_then(|b| b.last_error.as_ref()) {
+                last_err = Some(clone_io_error(err));
+                error_rounds += 1;
+                if error_rounds >= MAX_DRIVE_ERROR_ROUNDS {
+                    return Err(last_err.unwrap());
+                }
+            } else if let Some(ref e) = inner.meta_failed {
+                return Err(clone_io_error(e));
+            } else {
+                error_rounds = 0;
             }
             if processed == 0 {
                 zero_rounds += 1;
-                if let Some(err) = inner.writes.front().and_then(|b| b.last_error.as_ref()) {
+                if let Some(ref e) = last_err {
                     if zero_rounds >= 2 {
-                        return Err(clone_io_error(err));
+                        return Err(clone_io_error(e));
                     }
                 }
                 if inner.writes.is_empty()
                     && inner.sync_inflight.is_none()
                     && !(inner.sync_forced && inner.unsynced_bytes > 0)
                 {
+                    if inner.write_error_gen != start_write_err_gen {
+                        if let Some(ref e) = inner.last_write_error {
+                            return Err(clone_io_error(e));
+                        }
+                    }
                     return Ok(());
                 }
                 if zero_rounds >= 4 {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    return Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)));
                 }
             } else {
                 zero_rounds = 0;
@@ -1403,11 +1614,13 @@ impl SegmentStore {
     }
 
     /// Seal the open segment (if any) and pick the next free segment.
+    ///
+    /// Commits metadata transitions before mutating in-memory state (R56) so a
+    /// failed seal commit never leaves the open segment marked sealed in memory.
     fn seal_and_pick_inner(&self, inner: &mut StoreInner) -> io::Result<()> {
         let mut seg_updates: Vec<(u32, u8, u32, u32, u32)> = Vec::new();
-        if let Some(cur) = inner.open_segment {
-            inner.segments[cur].state = SegState::Sealed;
-            inner.metrics.seals += 1;
+        let prev_open = inner.open_segment;
+        if let Some(cur) = prev_open {
             let st = &inner.segments[cur];
             seg_updates.push((
                 cur as u32,
@@ -1436,12 +1649,51 @@ impl SegmentStore {
                 return Err(full("disk full: no free segment"));
             }
         };
+        let next_gen = inner.segments[next].gen.wrapping_add(1);
+        seg_updates.push((next as u32, SEGMENT_STATE_OPEN, next_gen, 0, 0));
+
+        let policy = self.dev().flush_policy();
+        if !inner.in_gc_flush {
+            match policy {
+                FlushPolicy::Delayed => {
+                    for su in seg_updates {
+                        inner.pending_seg_updates.push_back(su);
+                    }
+                }
+                FlushPolicy::Fsync | FlushPolicy::Durable { .. } => {
+                    if let Err(e) = self.meta.commit_batch_with_tails(
+                        &[],
+                        &seg_updates,
+                        CommitDurability::Immediate,
+                    ) {
+                        mark_meta_failed(inner, policy_name(policy), &e);
+                        return Err(e);
+                    }
+                }
+                FlushPolicy::Plp => {
+                    if let Err(e) = self.meta.commit_batch_with_tails(
+                        &[],
+                        &seg_updates,
+                        CommitDurability::Deferred,
+                    ) {
+                        mark_meta_failed(inner, policy_name(policy), &e);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(cur) = prev_open {
+            inner.segments[cur].state = SegState::Sealed;
+            inner.metrics.seals += 1;
+        }
         inner.segments[next].state = SegState::Open;
-        inner.segments[next].gen = inner.segments[next].gen.wrapping_add(1);
+        inner.segments[next].gen = next_gen;
         inner.segments[next].tail = 0;
         inner.segments[next].live_count = 0;
         inner.segments[next].live_bytes = 0;
         inner.segments[next].scrub_cursor = 0;
+        inner.segments[next].scrub_cursor_id = [0u8; 16];
         inner.segments[next].unflipped_gc = false;
         inner.open_segment = Some(next);
         inner.staging.seg = next as u32;
@@ -1451,33 +1703,6 @@ impl SegmentStore {
         inner.staging.len = 0;
         inner.staging.small_slab_base = None;
         inner.staging.small_slab_used = 0;
-
-        let nst = &inner.segments[next];
-        seg_updates.push((next as u32, SEGMENT_STATE_OPEN, nst.gen, 0, 0));
-
-        if !inner.in_gc_flush {
-            match self.dev().flush_policy() {
-                FlushPolicy::Delayed => {
-                    for su in seg_updates {
-                        inner.pending_seg_updates.push_back(su);
-                    }
-                }
-                FlushPolicy::Fsync | FlushPolicy::Durable { .. } => {
-                    self.meta.commit_batch_with_tails(
-                        &[],
-                        &seg_updates,
-                        CommitDurability::Immediate,
-                    )?;
-                }
-                FlushPolicy::Plp => {
-                    self.meta.commit_batch_with_tails(
-                        &[],
-                        &seg_updates,
-                        CommitDurability::Deferred,
-                    )?;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1656,6 +1881,15 @@ impl SegmentStore {
             return Err(invalid("record larger than a segment"));
         }
         let inner = self.lock_inner_mut();
+        if let Some(ref e) = inner.meta_failed {
+            return Err(clone_io_error(e));
+        }
+        if !inner.index.contains_key(id)
+            && (inner.index.len() as u64) >= max_chunks_for_meta_len(self.layout.meta_len)
+        {
+            inner.metrics.enospc += 1;
+            return Err(full("metadata region full: chunk capacity reached"));
+        }
         if inner.writes.len() >= MAX_WRITE_BATCHES {
             if !block {
                 return Ok(None);
@@ -1727,10 +1961,26 @@ impl SegmentStore {
 
     pub fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
         let ticket = self.submit_put(id, body)?;
+        self.wait_put_ticket(ticket)
+    }
+
+    pub fn put_gather(&self, id: &[u8; 16], segments: &[bytes::Bytes]) -> io::Result<()> {
+        let ticket = self.submit_put_gather(id, segments)?;
+        self.wait_put_ticket(ticket)
+    }
+
+    fn wait_put_ticket(&self, ticket: u64) -> io::Result<()> {
         {
-            let inner = self.lock_inner();
+            let inner = self.lock_inner_mut();
+            if let Some(pos) = inner.finished.iter().position(|(t, _)| *t == ticket) {
+                return match inner.finished.remove(pos).unwrap().1 {
+                    TicketOutcome::Put(r) => r,
+                    TicketOutcome::Get(_) => Err(invalid("ticket outcome kind mismatch")),
+                };
+            }
             if inner.staging_tickets.contains(&ticket) {
-                return Ok(());
+                self.close_batch_inner(inner)?;
+                self.try_submit_writes(inner);
             }
         }
         match self.wait_ticket(ticket) {
@@ -1739,18 +1989,12 @@ impl SegmentStore {
         }
     }
 
-    pub fn put_gather(&self, id: &[u8; 16], segments: &[bytes::Bytes]) -> io::Result<()> {
-        let ticket = self.submit_put_gather(id, segments)?;
-        {
-            let inner = self.lock_inner();
-            if inner.staging_tickets.contains(&ticket) {
-                return Ok(());
-            }
-        }
-        match self.wait_ticket(ticket) {
-            TicketOutcome::Put(r) => r,
-            TicketOutcome::Get(_) => Err(invalid("ticket outcome kind mismatch")),
-        }
+    fn has_inflight_io(&self, inner: &StoreInner) -> bool {
+        !inner.writes.is_empty()
+            || !inner.pending_reads.is_empty()
+            || inner.read_tokens.iter().any(Option::is_some)
+            || inner.sync_inflight.is_some()
+            || self.dev().has_inflight()
     }
 
     fn wait_ticket(&self, ticket: u64) -> TicketOutcome {
@@ -1762,6 +2006,10 @@ impl SegmentStore {
             }
             match self.harvest_inner(inner, true) {
                 Ok(0) => {
+                    if self.has_inflight_io(inner) {
+                        zero_rounds = 0;
+                        continue;
+                    }
                     zero_rounds += 1;
                     if zero_rounds >= 4 {
                         return TicketOutcome::Put(Err(io::Error::from(
@@ -1933,24 +2181,43 @@ impl SegmentStore {
 
     pub fn sync_all(&self) -> io::Result<()> {
         let inner = self.lock_inner_mut();
+        if let Some(ref e) = inner.meta_failed {
+            return Err(clone_io_error(e));
+        }
         self.close_batch_inner(inner)?;
         inner.sync_forced = true;
         self.try_submit_writes(inner);
         self.drive_until(inner, |i| {
             i.writes.is_empty() && i.sync_inflight.is_none() && i.unsynced_bytes == 0
         })?;
+        if let Some(ref e) = inner.meta_failed {
+            return Err(clone_io_error(e));
+        }
         if !self.read_only {
+            let policy = self.dev().flush_policy();
             if !inner.pending_meta_ops.is_empty() || !inner.pending_seg_updates.is_empty() {
                 let ops: Vec<MetaOp> = inner.pending_meta_ops.drain(..).collect();
                 let seg_updates: Vec<(u32, u8, u32, u32, u32)> =
                     inner.pending_seg_updates.drain(..).collect();
-                self.meta.commit_batch_with_tails(
+                if let Err(e) = self.meta.commit_batch_with_tails(
                     &ops,
                     &seg_updates,
                     CommitDurability::Immediate,
-                )?;
-            } else if matches!(self.dev().flush_policy(), FlushPolicy::Plp) {
-                self.meta.sync()?;
+                ) {
+                    for op in ops.into_iter().rev() {
+                        inner.pending_meta_ops.push_front(op);
+                    }
+                    for su in seg_updates.into_iter().rev() {
+                        inner.pending_seg_updates.push_front(su);
+                    }
+                    mark_meta_failed(inner, policy_name(policy), &e);
+                    return Err(e);
+                }
+            } else if matches!(policy, FlushPolicy::Plp) {
+                if let Err(e) = self.meta.sync() {
+                    mark_meta_failed(inner, policy_name(policy), &e);
+                    return Err(e);
+                }
             }
         }
         Ok(())

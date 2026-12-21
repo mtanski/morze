@@ -120,6 +120,18 @@ pub trait MetaStore: Send + Sync {
         limit: usize,
     ) -> io::Result<Vec<(ChunkId, ChunkMeta)>>;
 
+    /// Scan live chunks in `seg` starting at `(from_rel_offset, from_id)` inclusive,
+    /// ordered by `(rel_offset, id)`, returning at most `limit` entries.
+    fn scan_segment_from(
+        &self,
+        seg: u32,
+        from_rel_offset: u32,
+        _from_id: ChunkId,
+        limit: usize,
+    ) -> io::Result<Vec<(ChunkId, ChunkMeta)>> {
+        self.scan_segment(seg, from_rel_offset, limit)
+    }
+
     /// Load all stored `(seg, SegmentMeta)` records ordered by `seg`.
     fn load_segments(&self) -> io::Result<Vec<(u32, SegmentMeta)>>;
 
