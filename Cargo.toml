@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "blocks/cache",
     "blocks/http",
     "blocks/logging",
     "blocks/metrics",

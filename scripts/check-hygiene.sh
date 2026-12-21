@@ -37,7 +37,12 @@ def strip_cfg_test_tail(lines):
         result.append((idx, line))
     return result
 
-hot_dirs = ("reactor/src/", "laneio/src/", "shinkansen/src/")
+hot_dirs = (
+    "reactor/src/",
+    "laneio/src/",
+    "shinkansen/src/",
+    "blocks/cache/src/",
+)
 forbidden_re = re.compile(r"\b(Mutex|RwLock|std::fs|eprintln!)\b")
 comment_re = re.compile(r"^\s*(//|/\*|\*)")
 

@@ -1,0 +1,36 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "morze_cache",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_cache",
+    deps = [
+        "@crates//:rustc-hash",
+    ],
+)
+
+rust_test(
+    name = "morze_cache_unit_test",
+    crate = ":morze_cache",
+)
+
+rust_test(
+    name = "cache_tests",
+    srcs = ["tests/cache_tests.rs"],
+    deps = [
+        ":morze_cache",
+        "@crates//:fastrand",
+    ],
+)
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)

@@ -1,0 +1,12 @@
+[package]
+name = "morze-cache"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Generic scan-resistant S3-FIFO slab and ghost-queue cache"
+
+[dependencies]
+rustc-hash = "2"
+
+[dev-dependencies]
+fastrand = "2"
