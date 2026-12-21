@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "laneio",
+    "reactor",
+]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,37 @@
+load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# gazelle:prefix morze
+# gazelle:exclude target
+# gazelle:exclude tmp
+# gazelle:exclude docker
+# gazelle:exclude models
+# gazelle:rust_mode generate_from_cargo
+# gazelle:rust_cargo_lockfile Cargo.lock
+
+gazelle_binary(
+    name = "gazelle_bin",
+    languages = [
+        "@gazelle//language/go",
+        "@gazelle_rust//rust_language",
+    ],
+)
+
+gazelle(
+    name = "gazelle",
+    gazelle = ":gazelle_bin",
+)
+
+gazelle(
+    name = "gazelle_check",
+    command = "fix",
+    extra_args = ["-mode=diff"],
+    gazelle = ":gazelle_bin",
+)
+
+exports_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+])

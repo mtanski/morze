@@ -1,0 +1,20 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "reactor",
+    srcs = glob(["src/**/*.rs"]),
+    deps = [
+        "@crates//:bytes",
+        "@crates//:corosensei",
+        "@crates//:libc",
+    ],
+)
+
+rust_test(
+    name = "reactor_unit_test",
+    crate = ":reactor",
+)
