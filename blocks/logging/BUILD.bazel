@@ -1,0 +1,41 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "logging",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_logging",
+    deps = [
+        "//reactor",
+        "@crates//:itoa",
+        "@crates//:rtrb",
+        "@crates//:serde",
+        "@crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "morze_logging_unit_test",
+    crate = ":logging",
+)
+
+rust_test(
+    name = "logging_tests",
+    srcs = ["tests/logging_tests.rs"],
+    deps = [
+        ":logging",
+        "//reactor",
+        "@crates//:tempfile",
+    ],
+)
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)

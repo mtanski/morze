@@ -44,6 +44,7 @@ filegroup(
         "models/shinkansen/README.md",
         "models/shinkansen/*.qnt",
     ]) + [
+        "//blocks/logging:doc_sources",
         "//laneio:doc_sources",
         "//reactor:doc_sources",
         "//shinkansen:doc_sources",

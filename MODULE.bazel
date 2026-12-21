@@ -28,6 +28,7 @@ crate.from_cargo(
     cargo_lockfile = "//:Cargo.lock",
     manifests = [
         "//:Cargo.toml",
+        "//blocks/logging:Cargo.toml",
         "//laneio:Cargo.toml",
         "//reactor:Cargo.toml",
         "//shinkansen:Cargo.toml",
