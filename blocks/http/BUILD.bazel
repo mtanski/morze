@@ -1,0 +1,57 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "morze_http",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_http",
+    deps = [
+        "//reactor",
+        "@crates//:httparse",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:tokio",
+        "@crates//:tokio-rustls",
+    ],
+)
+
+rust_test(
+    name = "morze_http_unit_test",
+    crate = ":morze_http",
+)
+
+morze_integration_test(
+    name = "http_tests",
+    srcs = ["tests/http_tests.rs"],
+    deps = [
+        ":morze_http",
+        "//reactor",
+        "@crates//:fastrand",
+        "@crates//:libc",
+        "@crates//:tokio",
+    ],
+)
+
+morze_integration_test(
+    name = "tls_tests",
+    srcs = ["tests/tls_tests.rs"],
+    deps = [
+        ":morze_http",
+        "@crates//:rustls",
+        "@crates//:rustls-pki-types",
+        "@crates//:tokio",
+        "@crates//:tokio-rustls",
+    ],
+)
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
