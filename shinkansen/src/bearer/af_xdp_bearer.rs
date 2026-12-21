@@ -791,7 +791,9 @@ impl AfXdpBearer {
         let sqe = opcode::PollAdd::new(types::Fd(self.sock.raw_fd()), libc::POLLIN as u32)
             .build()
             .user_data(ud);
-        if self.ring.push_for(laneio::DOMAIN_NETWORK, sqe) {
+        // SAFETY: `PollAdd` references no userspace buffers, and `self.sock`
+        // keeps the polled fd valid for the lifetime of `AfXdpBearer`.
+        if unsafe { self.ring.push_for(laneio::DOMAIN_NETWORK, sqe) } {
             self.poll_armed = true;
         }
     }
@@ -801,6 +803,10 @@ use std::sync::atomic::Ordering;
 
 impl Bearer for AfXdpBearer {
     type Peer = SocketAddr;
+
+    fn same_peer_host(a: &SocketAddr, b: &SocketAddr) -> bool {
+        a.ip() == b.ip()
+    }
 
     fn capabilities(&self) -> Capabilities {
         let l3_l4 = match self.local {
@@ -1197,11 +1203,11 @@ impl laneio::Source for AfXdpBearer {
         laneio::DOMAIN_NETWORK
     }
 
-    fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool {
-        self.ring.push_for(laneio::DOMAIN_NETWORK, entry)
+    unsafe fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool {
+        unsafe { self.ring.push_for(laneio::DOMAIN_NETWORK, entry) }
     }
 
-    fn push_sqes(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+    unsafe fn push_sqes(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
         self.ring.push_many_for(laneio::DOMAIN_NETWORK, entries)
     }
 

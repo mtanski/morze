@@ -14,10 +14,16 @@
 #![deny(unused_must_use)]
 
 pub mod config;
+#[cfg(feature = "fiber")]
+pub mod reactor;
 pub mod transport;
 pub mod rpc;
 pub mod bearer;
+pub mod client;
 
 pub use config::Limits;
+#[cfg(feature = "fiber")]
+pub use reactor::{drive, Engine, Executor};
 pub use transport::{Flow, Stream, Budget};
 pub use rpc::{Frame, Header, Mutability, Op, Reply, Request, StatusCode};
+pub use client::Session;

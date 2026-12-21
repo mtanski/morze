@@ -16,6 +16,8 @@ pub struct StreamMessage {
     /// (offset, payload) frames in any order; the caller merges them
     /// back into the final byte stream.
     pub frames: Vec<(usize, bytes::Bytes)>,
+    /// Sorted, disjoint, non-adjacent `[start, end)` byte ranges covered by `frames`.
+    covered: Vec<(usize, usize)>,
 }
 
 impl StreamMessage {
@@ -24,9 +26,57 @@ impl StreamMessage {
         self.frames.iter().map(|(_, p)| p.len()).sum()
     }
 
+    fn insert_covered(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        if let Some(last) = self.covered.last_mut() {
+            if last.1 < start {
+                self.covered.push((start, end));
+                return;
+            }
+            if last.0 <= start && start <= last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                return;
+            }
+        }
+        let pos = self.covered.partition_point(|&(_, e)| e < start);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut merge_end = pos;
+        let len = self.covered.len();
+        while merge_end < len && self.covered[merge_end].0 <= merged_end {
+            merged_start = merged_start.min(self.covered[merge_end].0);
+            merged_end = merged_end.max(self.covered[merge_end].1);
+            merge_end += 1;
+        }
+        if merge_end > pos {
+            self.covered[pos] = (merged_start, merged_end);
+            if merge_end > pos + 1 {
+                self.covered.drain(pos + 1..merge_end);
+            }
+        } else {
+            self.covered.insert(pos, (merged_start, merged_end));
+        }
+    }
+
+    fn clip_covered(&mut self, total: usize) {
+        self.covered.retain_mut(|(s, e)| {
+            if *s >= total {
+                return false;
+            }
+            if *e > total {
+                *e = total;
+            }
+            *e > *s
+        });
+    }
+
     /// True when the message's total is known AND the frames, taken
     /// as a union of ranges, cover every byte of the message from 0
-    /// to `size`. A known-empty message (total 0, R24) is complete
+    /// to `size`. A known-empty message (total 0) is complete
     /// with no stored frames: zero bytes are covered by zero frames.
     pub fn is_complete(&self) -> bool {
         if !self.size_known {
@@ -35,31 +85,7 @@ impl StreamMessage {
         if self.size == 0 {
             return true;
         }
-        if self.frames.is_empty() {
-            return false;
-        }
-        // Build coverage intervals, clipped to [0, size), sorted by start.
-        let mut intervals: Vec<(usize, usize)> = self
-            .frames
-            .iter()
-            .filter_map(|(off, p)| {
-                let start = *off;
-                let end = (*off + p.len()).min(self.size);
-                if end > start { Some((start, end)) } else { None }
-            })
-            .collect();
-        intervals.sort_by_key(|&(o, _)| o);
-        let mut covered = 0usize;
-        for (offset, end) in intervals {
-            if offset > covered {
-                // Bytes `covered..offset` never arrived.
-                return false;
-            }
-            if end > covered {
-                covered = end;
-            }
-        }
-        covered >= self.size
+        matches!(self.covered.first(), Some(&(0, end)) if end >= self.size)
     }
 }
 
@@ -67,7 +93,7 @@ impl StreamMessage {
 pub struct Stream {
     pub id: u32,
     pub next_seq: u32,
-    messages: Vec<StreamMessage>,
+    messages: std::collections::BTreeMap<u32, StreamMessage>,
 }
 
 impl Stream {
@@ -75,7 +101,7 @@ impl Stream {
         Self {
             id,
             next_seq: 1,
-            messages: Vec::new(),
+            messages: std::collections::BTreeMap::new(),
         }
     }
 
@@ -93,19 +119,24 @@ impl Stream {
         if seq < self.next_seq {
             return;
         }
-        if let Some(m) = self.messages.iter_mut().find(|m| m.seq == seq) {
-            if !m.size_known && total_size > 0 {
-                m.size = total_size;
-                m.size_known = true;
+        match self.messages.entry(seq) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let m = e.get_mut();
+                if !m.size_known && total_size > 0 {
+                    m.size = total_size;
+                    m.size_known = true;
+                }
             }
-            return;
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(StreamMessage {
+                    seq,
+                    size: total_size,
+                    size_known: total_size > 0,
+                    frames: Vec::new(),
+                    covered: Vec::new(),
+                });
+            }
         }
-        self.messages.push(StreamMessage {
-            seq,
-            size: total_size,
-            size_known: total_size > 0,
-            frames: Vec::new(),
-        });
     }
 
     /// The unit-end fragment's authoritative total for a message: its
@@ -117,22 +148,16 @@ impl Stream {
         if seq < self.next_seq {
             return;
         }
-        let idx = match self.messages.iter().position(|m| m.seq == seq) {
-            Some(i) => i,
-            None => {
-                self.messages.push(StreamMessage {
-                    seq,
-                    size: total,
-                    size_known: true,
-                    frames: Vec::new(),
-                });
-                return;
-            }
-        };
-        let m = &mut self.messages[idx];
+        let m = self.messages.entry(seq).or_insert_with(|| StreamMessage {
+            seq,
+            size: total,
+            size_known: true,
+            frames: Vec::new(),
+            covered: Vec::new(),
+        });
         m.size = total;
         m.size_known = true;
-        // R15: clip any already-stored frames to [0, total).
+        // Clip any already-stored frames and coverage intervals to [0, total).
         m.frames.retain_mut(|(off, payload)| {
             if *off >= total {
                 return false;
@@ -143,6 +168,7 @@ impl Stream {
             }
             true
         });
+        m.clip_covered(total);
     }
 
     /// Record a frame of a message. A frame fully contained in an
@@ -158,19 +184,13 @@ impl Stream {
             return;
         }
         let payload = payload.into();
-        let idx = match self.messages.iter().position(|m| m.seq == seq) {
-            Some(i) => i,
-            None => {
-                self.messages.push(StreamMessage {
-                    seq,
-                    size: 0,
-                    size_known: false,
-                    frames: Vec::new(),
-                });
-                self.messages.len() - 1
-            }
-        };
-        let msg = &mut self.messages[idx];
+        let msg = self.messages.entry(seq).or_insert_with(|| StreamMessage {
+            seq,
+            size: 0,
+            size_known: false,
+            frames: Vec::new(),
+            covered: Vec::new(),
+        });
         let payload = if msg.size_known {
             if offset >= msg.size {
                 return;
@@ -192,7 +212,34 @@ impl Stream {
             offset >= *o && offset + payload.len() <= *o + p.len()
         });
         if !contained {
+            msg.insert_covered(offset, offset + len);
             msg.frames.push((offset, payload));
+        }
+    }
+
+    /// Drain completed messages in stream order into `out`. Only messages
+    /// at the head of the stream that are complete are delivered; a
+    /// non-complete message blocks the head and is not delivered.
+    pub fn poll_completed_into(&mut self, out: &mut Vec<StreamMessage>) {
+        while let Some((&seq, _)) = self.messages.first_key_value() {
+            if seq < self.next_seq {
+                self.messages.pop_first();
+            } else {
+                break;
+            }
+        }
+        while let Some((_, first)) = self.messages.first_key_value() {
+            if first.seq != self.next_seq {
+                break; // out-of-order head: stop and keep it
+            }
+            if !first.is_complete() {
+                break; // head is incomplete; stall
+            }
+            let Some((_, msg)) = self.messages.pop_first() else {
+                break;
+            };
+            self.next_seq = msg.seq + 1;
+            out.push(msg);
         }
     }
 
@@ -200,20 +247,8 @@ impl Stream {
     /// head of the stream that are complete are delivered; a
     /// non-complete message blocks the head and is not delivered.
     pub fn poll_completed(&mut self) -> Vec<StreamMessage> {
-        self.messages.retain(|m| m.seq >= self.next_seq);
-        self.messages.sort_by_key(|m| m.seq);
         let mut delivered = Vec::new();
-        while let Some(first) = self.messages.first() {
-            if first.seq != self.next_seq {
-                break; // out-of-order head: stop and keep it
-            }
-            if !first.is_complete() {
-                break; // head is incomplete; stall
-            }
-            let msg = self.messages.remove(0);
-            self.next_seq = msg.seq + 1;
-            delivered.push(msg);
-        }
+        self.poll_completed_into(&mut delivered);
         delivered
     }
 }
@@ -406,5 +441,53 @@ mod tests {
         assert_eq!(done.len(), 1, "ghost seq 1 must not head-of-line block seq 2");
         assert_eq!(done[0].seq, 2);
         assert_eq!(done[0].received(), 2);
+    }
+
+    #[test]
+    fn overlapping_out_of_order_and_bridging_intervals_complete() {
+        let mut stream = Stream::new(1);
+        stream.start_message(1, 10);
+        stream.add_frame(1, 6, vec![6, 7, 8, 9]);
+        assert!(stream.poll_completed().is_empty());
+        stream.add_frame(1, 0, vec![0, 1, 2]);
+        assert!(stream.poll_completed().is_empty());
+        stream.add_frame(1, 2, vec![2, 3, 4]);
+        assert!(stream.poll_completed().is_empty());
+        // Bridge [4, 7) overlapping both [0, 5) and [6, 10).
+        stream.add_frame(1, 4, vec![4, 5, 6]);
+        let done = stream.poll_completed();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].seq, 1);
+        assert_eq!(done[0].covered, vec![(0, 10)]);
+    }
+
+    #[test]
+    fn set_total_clips_pre_arrived_frames_and_covered_ranges() {
+        let mut stream = Stream::new(1);
+        stream.add_frame(1, 0, vec![0, 1, 2, 3]);
+        stream.add_frame(1, 3, vec![3, 4, 5, 6]);
+        stream.add_frame(1, 8, vec![8, 9]);
+        assert!(stream.poll_completed().is_empty());
+
+        stream.set_total(1, 5);
+        let done = stream.poll_completed();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].size, 5);
+        assert_eq!(done[0].covered, vec![(0, 5)]);
+        assert!(done[0].frames.iter().all(|(o, p)| o + p.len() <= 5));
+    }
+
+    #[test]
+    fn duplicate_and_contained_frames_preserve_covered_state() {
+        let mut stream = Stream::new(1);
+        stream.start_message(1, 8);
+        stream.add_frame(1, 0, vec![0, 1, 2, 3, 4]);
+        stream.add_frame(1, 1, vec![1, 2, 3]);
+        stream.add_frame(1, 0, vec![0, 1, 2, 3, 4]);
+        assert!(stream.poll_completed().is_empty());
+        stream.add_frame(1, 5, vec![5, 6, 7]);
+        let done = stream.poll_completed();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].covered, vec![(0, 8)]);
     }
 }

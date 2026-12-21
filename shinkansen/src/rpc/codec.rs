@@ -22,7 +22,7 @@
 use super::{Frame};
 use super::frame::{
     FRAME_TYPE_DATA, FRAME_TYPE_ACK, FRAME_TYPE_GRANT, FRAME_TYPE_PING, FRAME_TYPE_PONG,
-    FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK, FRAME_TYPE_LIMIT, FRAME_TYPE_REPORT,
+    FRAME_TYPE_GOODBYE, FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK, FRAME_TYPE_LIMIT, FRAME_TYPE_REPORT,
     FRAME_TYPE_RESEND, FRAME_TYPE_ASM_REPORT, MAX_HELLO_AUTH_TOKEN_BYTES,
 };
 use super::header::VER;
@@ -150,6 +150,7 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
         Frame::Pong { nonce } => {
             out.extend_from_slice(&nonce.to_le_bytes());
         }
+        Frame::Goodbye => {}
         // Other frames may exist in the enum but are not part of the
         // wire codec (no caller emits them).
         _ => {}
@@ -349,6 +350,10 @@ pub fn decode_body(frame_type: u8, bytes: &[u8]) -> Option<(Frame, &[u8])> {
                 bytes[15],
             ]);
             Some((Frame::AsmReport { request_id, bitmap }, &[]))
+        }
+        FRAME_TYPE_GOODBYE => {
+            if !bytes.is_empty() { return None; }
+            Some((Frame::Goodbye, &[]))
         }
         FRAME_TYPE_PING | FRAME_TYPE_PONG => {
             if bytes.len() != 8 { return None; }

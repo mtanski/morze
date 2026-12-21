@@ -26,6 +26,10 @@
 pub(crate) type FxHashMap<K, V> =
     std::collections::HashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
+/// Fast internal set (rustc-hash FxHasher) matching `FxHashMap`.
+pub(crate) type FxHashSet<K> =
+    std::collections::HashSet<K, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
+
 /// Streaming outboxes with a deadline expire at deadline + this (ms)
 /// only while the deadline is AHEAD (the release-probe path and the
 /// client may still be mid-exchange); once the request's deadline

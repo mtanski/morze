@@ -66,6 +66,10 @@ impl<A: Bearer, B: Bearer<Peer = A::Peer>> DualBearer<A, B> {
 impl<A: Bearer, B: Bearer<Peer = A::Peer>> Bearer for DualBearer<A, B> {
     type Peer = A::Peer;
 
+    fn same_peer_host(a: &Self::Peer, b: &Self::Peer) -> bool {
+        A::same_peer_host(a, b)
+    }
+
     fn send(&mut self, bytes: &[u8], peer: &Self::Peer) -> std::io::Result<usize> {
         if Self::is_bulk(bytes) {
             self.blk.send(bytes, peer)
@@ -160,6 +164,14 @@ impl<A: Bearer, B: Bearer<Peer = A::Peer>> Bearer for DualBearer<A, B> {
     }
 
     fn wait_for_completion(&mut self, cap_us: u64) -> std::io::Result<usize> {
+        // Service the bulk bearer without blocking first so TX flushes and
+        // fill-ring refills run and ready bulk completions return immediately
+        // instead of parking on the latency bearer.
+        let blk_n = self.blk.wait_for_completion(0)?;
+        if blk_n > 0 {
+            let lat_n = self.lat.wait_for_completion(0)?;
+            return Ok(lat_n + blk_n);
+        }
         self.lat.wait_for_completion(cap_us)
     }
 
@@ -205,6 +217,7 @@ impl<A: Bearer, B: Bearer<Peer = A::Peer>> Bearer for DualBearer<A, B> {
     /// The shared ring of whichever side runs on the lane's ring
     /// (the latency side first): a `BatchIoUring` inside either
     /// bearer hands its ring out, a non-ring bearer reports `None`.
+    #[cfg(feature = "iouring")]
     fn shared_ring(&self) -> Option<std::sync::Arc<laneio::Ring>> {
         self.lat.shared_ring().or_else(|| self.blk.shared_ring())
     }
@@ -223,6 +236,8 @@ mod tests {
     struct Mem {
         inbox: VecDeque<Vec<u8>>,
         outbox: Vec<Vec<u8>>,
+        wait_caps: Vec<u64>,
+        wait_ready: usize,
     }
 
     impl Bearer for Mem {
@@ -230,6 +245,10 @@ mod tests {
         fn send(&mut self, bytes: &[u8], _: &()) -> std::io::Result<usize> {
             self.outbox.push(bytes.to_vec());
             Ok(bytes.len())
+        }
+        fn wait_for_completion(&mut self, cap_us: u64) -> std::io::Result<usize> {
+            self.wait_caps.push(cap_us);
+            Ok(self.wait_ready)
         }
         fn poll_recv(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, ())>> {
             Ok(self.inbox.pop_front().map(|d| {
@@ -312,5 +331,36 @@ mod tests {
             .collect();
         assert_eq!(order, vec![1, 2, 9], "both latency datagrams, then bulk");
         assert!(dual.poll_recv(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn wait_for_completion_services_bulk_without_blocking() {
+        let mut dual = DualBearer::new(
+            Mem {
+                wait_ready: 2,
+                ..Mem::default()
+            },
+            Mem {
+                wait_ready: 3,
+                ..Mem::default()
+            },
+        );
+        let n = dual.wait_for_completion(10_000).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(dual.blk.wait_caps, vec![0]);
+        assert_eq!(
+            dual.lat.wait_caps,
+            vec![0],
+            "must not park on lat when bulk already has ready completions"
+        );
+
+        dual.blk.wait_ready = 0;
+        dual.lat.wait_ready = 1;
+        dual.blk.wait_caps.clear();
+        dual.lat.wait_caps.clear();
+        let n = dual.wait_for_completion(10_000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(dual.blk.wait_caps, vec![0]);
+        assert_eq!(dual.lat.wait_caps, vec![10_000]);
     }
 }

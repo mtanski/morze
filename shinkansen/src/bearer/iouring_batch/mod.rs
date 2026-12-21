@@ -25,8 +25,9 @@
 //! a `RecvMsgOut` header (source address included) to each
 //! datagram in its provided buffer, so one ring demultiplexes any
 //! number of peers -- a lane serves many clients, each with its
-//! own session state in the layer above. The payload is compacted
-//! to the buffer start on reap (out-header reclaimed in place);
+//! own session state in the layer above. Each ready entry stores
+//! `(buf, payload_off, payload_len, peer)` so the payload is read in
+//! place without compacting bytes past the `RecvMsgOut` header;
 //! everything else (ring recycling, zero-copy owned receives) is
 //! unchanged from the plain multishot shape. See
 //! docs/network/design.md for where this bearer sits.
@@ -49,25 +50,16 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::sync::Arc;
 
-use crate::bearer::Capabilities;
+use crate::bearer::{udp_payload_limit_error, Capabilities, UDP_PAYLOAD_MAX};
 use laneio::enters;
 use reactor_core::buf::{Buf, BufArena, SlotTable};
 use tx::TxSlot;
 
-/// Provided-buffer-ring slots (and buffers). Powers of two are not
-/// required by the interface, 64 comfortably exceeds any burst the
-/// socket buffer absorbs before the lane drains it.
-/// Default receive-buffer count (`bind`), see
-/// `Limits::rx_buffers` for the knob.
+/// Default provided-buffer-ring slots (and buffers). `io_uring`
+/// requires a power-of-two count in `1..=32768`; 256 comfortably
+/// exceeds any burst the socket buffer absorbs before the lane
+/// drains it. See `Limits::rx_buffers` for the knob.
 pub(super) const DEFAULT_RX_BUFFERS: usize = 256;
-/// The largest UDP payload one datagram can carry over IPv4: 65 535
-/// minus the 20-byte IP and 8-byte UDP headers. A larger datagram is
-/// refused by the kernel at completion time (`EMSGSIZE`) and the
-/// session can only see it as wire loss, so EVERY send path checks
-/// against this before queueing. `max_packet` (the arena buffer
-/// size) is larger than this: the ring's slots are 64 KiB, so a
-/// datagram that fits the slot can still exceed the wire.
-pub const UDP_PAYLOAD_MAX: usize = 65507;
 
 /// The largest datagram total a MULTI-iovec GSO run may use (one
 /// segmented sendmsg, two iovecs per segment: packed header + held
@@ -77,16 +69,6 @@ pub const MULTI_IOVEC_GSO_SEG_MAX: usize = 16384;
 /// The largest TOTAL bytes one segmented multi-iovec GSO send may
 /// carry (the run's equal pieces summed).
 pub const MULTI_IOVEC_GSO_RUN_MAX_BYTES: usize = 61_440;
-
-/// The payload-limit refusal's marker payload.
-#[derive(Debug, thiserror::Error)]
-#[error("datagram of {0} bytes exceeds the UDP payload limit ({UDP_PAYLOAD_MAX})")]
-struct UdpPayloadLimit(usize);
-
-/// The one error an oversize datagram produces (`len > UDP_PAYLOAD_MAX`).
-pub(super) fn udp_payload_limit_error(len: usize) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, UdpPayloadLimit(len))
-}
 
 /// The buffer group id standalone bearers register their ring under.
 pub(super) const BGID: u16 = 1;
@@ -265,22 +247,18 @@ impl Drop for BatchIoUring {
         let mut cancel_expected = 0usize;
         let mut rx_done = matches!(self.multishot_state, MultishotState::Idle);
         if !rx_done {
-            let rx_cancel = io_uring::opcode::AsyncCancel2::new(
-                io_uring::types::CancelBuilder::user_data(self.recv_user_data),
-            )
-            .build()
-            .user_data(self.rx_cancel_user_data);
-            if self.ring.push(rx_cancel) {
+            if self
+                .ring
+                .push_async_cancel_ud(self.recv_user_data, self.rx_cancel_user_data)
+            {
                 cancel_expected += 1;
             }
         }
         if self.tx_pending > 0 {
-            let tx_cancel = io_uring::opcode::AsyncCancel2::new(
-                io_uring::types::CancelBuilder::fd(self.fd).all(),
-            )
-            .build()
-            .user_data(self.tx_cancel_user_data);
-            if self.ring.push(tx_cancel) {
+            if self
+                .ring
+                .push_async_cancel_fd_all(self.fd.0, self.tx_cancel_user_data)
+            {
                 cancel_expected += 1;
             }
         }
@@ -385,6 +363,10 @@ impl Drop for BatchIoUring {
 
 impl super::Bearer for BatchIoUring {
     type Peer = SocketAddr;
+
+    fn same_peer_host(a: &SocketAddr, b: &SocketAddr) -> bool {
+        a.ip() == b.ip()
+    }
 
     fn send(&mut self, bytes: &[u8], peer: &Self::Peer) -> io::Result<usize> {
         BatchIoUring::send(self, bytes, peer)

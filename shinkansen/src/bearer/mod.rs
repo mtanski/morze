@@ -21,27 +21,67 @@
 //! owns the flows, streams, grants and credits; the bearer only moves
 //! bytes and tells the upper layer where a datagram came from.
 
+#[cfg(feature = "iouring")]
 pub mod af_xdp;
+#[cfg(feature = "iouring")]
 pub mod af_xdp_bearer;
 pub mod dual;
+#[cfg(feature = "iouring")]
 pub mod iouring_batch;
 pub mod metrics;
+pub mod mux;
+pub mod queue;
+#[cfg(feature = "iouring")]
 pub mod reuseport_bpf;
+pub mod udp;
+#[cfg(feature = "iouring")]
 pub mod xdp_pkt;
 
+#[cfg(feature = "iouring")]
 pub use af_xdp::{raise_memlock, AfXdpError, UmemConfig, XdpBindMode, XdpSocket};
+#[cfg(feature = "iouring")]
 pub use af_xdp_bearer::{
     AfXdpBearer, AfXdpConfig, NeighborResolver, XdpAttachMode, XskMapProgram, XDP_FLAGS_SKB_MODE,
 };
 pub use dual::DualBearer;
+#[cfg(feature = "iouring")]
 pub use iouring_batch::{
     path_mtu_to, BatchIoUring, MULTI_IOVEC_GSO_RUN_MAX_BYTES, MULTI_IOVEC_GSO_SEG_MAX,
-    UDP_PAYLOAD_MAX,
 };
+pub use mux::{MuxBearer, MUX_QUEUE_CAP};
+pub use queue::QueueBearer;
+#[cfg(feature = "iouring")]
 pub use reuseport_bpf::{
     attach_reuseport_cbpf, bind_reuseport_udp, build_reuseport_cbpf, validate_lane_count,
     MAX_REUSEPORT_LANES, SESSION_ID_BYTE_OFFSET, UDP_HEADER_LEN,
 };
+pub use udp::StdUdpBearer;
+
+/// The largest UDP payload one datagram can carry over IPv4: 65 535
+/// minus the 20-byte IP and 8-byte UDP headers. A larger datagram is
+/// refused by the kernel at completion time (`EMSGSIZE`) and the
+/// session can only see it as wire loss, so EVERY send path checks
+/// against this before queueing. `max_packet` (the arena buffer
+/// size) is larger than this: the ring's slots are 64 KiB, so a
+/// datagram that fits the slot can still exceed the wire.
+pub const UDP_PAYLOAD_MAX: usize = 65507;
+
+/// The payload-limit refusal's marker payload.
+#[derive(Debug, thiserror::Error)]
+#[error("datagram of {0} bytes exceeds the UDP payload limit ({UDP_PAYLOAD_MAX})")]
+struct UdpPayloadLimit(usize);
+
+/// The one error an oversize datagram produces (`len > UDP_PAYLOAD_MAX`).
+pub(crate) fn udp_payload_limit_error(len: usize) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, UdpPayloadLimit(len))
+}
+
+/// True exactly when `e` is [`udp_payload_limit_error`]: the one
+/// refusal that must never wedge the TX outbox.
+pub(crate) fn is_udp_payload_limit_error(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<UdpPayloadLimit>().is_some())
+}
 
 /// Request a larger kernel socket buffer for a UDP bearer's socket.
 ///
@@ -84,6 +124,7 @@ pub(crate) fn size_socket_buffers(socket: &std::net::UdpSocket) {
 /// handle here; the single owning lane thread drains and republishes
 /// them together. Holding the full `Buf` prevents freeing the arena
 /// slot before the kernel ring receives the buffer id again.
+#[cfg(feature = "iouring")]
 struct RecycleQueueInner {
     slots: Box<[std::cell::UnsafeCell<Option<reactor_core::buf::Buf>>]>,
     next: Box<[std::sync::atomic::AtomicU32]>,
@@ -100,14 +141,19 @@ struct RecycleQueueInner {
 // `head`, reads `next[cur]` and takes `slots[cur]` before decrementing
 // `len` or invoking `f` (which is the only thing that may republish
 // `cur`).
+#[cfg(feature = "iouring")]
 unsafe impl Send for RecycleQueueInner {}
+#[cfg(feature = "iouring")]
 unsafe impl Sync for RecycleQueueInner {}
 
+#[cfg(feature = "iouring")]
 const RECYCLE_EMPTY: u32 = u32::MAX;
 
+#[cfg(feature = "iouring")]
 #[derive(Clone)]
 pub struct RecycleQueue(std::sync::Arc<RecycleQueueInner>);
 
+#[cfg(feature = "iouring")]
 impl RecycleQueue {
     /// Allocate a lock-free indexed MPSC recycle queue covering buffer IDs `0..capacity`.
     pub fn new(capacity: usize) -> Self {
@@ -231,6 +277,7 @@ impl RecycleQueue {
 }
 
 enum RecvBacking {
+    #[cfg(feature = "iouring")]
     Arena(reactor_core::buf::Buf),
     Owned(Vec<u8>),
 }
@@ -239,6 +286,7 @@ pub struct OwnedRecv {
     /// Backing storage. `None` only between `Drop` queueing it and
     /// the struct being torn down, so `Drop` can move it out safely.
     buf: Option<RecvBacking>,
+    #[cfg(feature = "iouring")]
     recycle: Option<RecycleQueue>,
     /// `bytes::Buf` read cursor (from_owner consumers only; the
     /// inherent `as_slice` always reads the whole datagram).
@@ -254,6 +302,7 @@ impl OwnedRecv {
     /// Wrap one filled arena buffer for handoff to the session.
     /// The bearer sets the buffer's used length before handing it
     /// out; `as_slice` reads exactly the datagram.
+    #[cfg(feature = "iouring")]
     pub fn new(buf: reactor_core::buf::Buf) -> Self {
         Self {
             buf: Some(RecvBacking::Arena(buf)),
@@ -267,6 +316,7 @@ impl OwnedRecv {
     /// `start` (bearer receive-header prefix). The buffer's used
     /// length covers prefix + datagram; `as_slice` reads only the
     /// datagram span.
+    #[cfg(feature = "iouring")]
     pub fn new_at(buf: reactor_core::buf::Buf, start: usize) -> Self {
         Self {
             buf: Some(RecvBacking::Arena(buf)),
@@ -283,6 +333,7 @@ impl OwnedRecv {
     pub fn from_vec(buf: Vec<u8>, start: usize) -> Self {
         Self {
             buf: Some(RecvBacking::Owned(buf)),
+            #[cfg(feature = "iouring")]
             recycle: None,
             pos: 0,
             start,
@@ -292,6 +343,7 @@ impl OwnedRecv {
     /// Attach the drop-recycle queue (client frame owners only;
     /// see the type doc). On drop the WHOLE buffer handle moves to
     /// the queue; the lane frees and republishes it in one step.
+    #[cfg(feature = "iouring")]
     pub(crate) fn set_recycle_queue(&mut self, q: RecycleQueue) {
         self.recycle = Some(q);
     }
@@ -299,6 +351,7 @@ impl OwnedRecv {
     /// Take the arena buffer handle out of this `OwnedRecv` for
     /// `recycle_owned`: returns `None` for heap-owned buffers whose
     /// UMEM chunks were already recycled.
+    #[cfg(feature = "iouring")]
     pub(crate) fn try_into_buf(mut self) -> Option<reactor_core::buf::Buf> {
         match self.buf.take() {
             Some(RecvBacking::Arena(buf)) => Some(buf),
@@ -309,6 +362,7 @@ impl OwnedRecv {
     /// Take the backing buffer for `recycle_owned`: returns `Ok(buf)`
     /// for arena buffers or `Err(Some(vec))` for heap-owned buffers so
     /// bearers can reclaim reassembly scratch storage.
+    #[cfg(feature = "iouring")]
     pub(crate) fn into_buf_or_vec(mut self) -> Result<reactor_core::buf::Buf, Option<Vec<u8>>> {
         match self.buf.take() {
             Some(RecvBacking::Arena(buf)) => Ok(buf),
@@ -320,6 +374,7 @@ impl OwnedRecv {
     /// Take the buffer handle out of this `OwnedRecv` for
     /// `recycle_owned`: the handle is returned on the caller's
     /// thread, where freeing and republishing happen together.
+    #[cfg(feature = "iouring")]
     pub(crate) fn into_buf(self) -> reactor_core::buf::Buf {
         self.try_into_buf()
             .expect("OwnedRecv holds an arena buffer until drop")
@@ -330,6 +385,7 @@ impl OwnedRecv {
     /// datagram-relative exactly as after a header-strip copy.
     pub fn as_slice(&self) -> &[u8] {
         match self.buf.as_ref().expect("buffer present until drop") {
+            #[cfg(feature = "iouring")]
             RecvBacking::Arena(buf) => &buf.as_slice()[self.start..],
             RecvBacking::Owned(buf) => &buf[self.start..],
         }
@@ -347,6 +403,7 @@ impl Drop for OwnedRecv {
         // buffer was on the free list but not yet in the ring, so the
         // next completion naming it was taken as a fresh buffer and
         // the buffer ended up owned twice and published twice.
+        #[cfg(feature = "iouring")]
         if let Some(q) = &self.recycle {
             if let Some(RecvBacking::Arena(buf)) = self.buf.take() {
                 q.push(buf);
@@ -443,6 +500,13 @@ pub trait Bearer: Send {
 
     /// The address that identifies one peer.
     type Peer: Clone + PartialEq + Eq + std::hash::Hash + Send + 'static;
+
+    /// True when `a` and `b` belong to the same remote host (used to accept
+    /// `CLASS_BLK` streaming replies from a `DualBearer`'s bulk port on the
+    /// same IP while still rejecting off-host spoofed packets).
+    fn same_peer_host(a: &Self::Peer, b: &Self::Peer) -> bool {
+        a == b
+    }
 
     /// Send one datagram to `peer`; returns how many bytes were sent.
     fn send(&mut self, bytes: &[u8], peer: &Self::Peer) -> std::io::Result<usize>;
@@ -601,6 +665,7 @@ pub trait Bearer: Send {
     /// `Bytes` frames (client reassembly): the slot republishes
     /// when the frame's `Bytes` drops. `None` (default) means
     /// frame owners must not be built from this bearer's handles.
+    #[cfg(feature = "iouring")]
     fn frame_recycle_queue(&self) -> Option<RecycleQueue> {
         None
     }
@@ -712,6 +777,7 @@ pub trait Bearer: Send {
     /// idle wait is woken by all of them (a completion from another
     /// domain is parked by the bearer's reap for its owner, never
     /// dropped).
+    #[cfg(feature = "iouring")]
     fn shared_ring(&self) -> Option<std::sync::Arc<laneio::Ring>> {
         None
     }

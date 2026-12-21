@@ -36,3 +36,16 @@ exports_files([
     "LICENSE",
     "docs/network/config.md",
 ])
+
+filegroup(
+    name = "docs_files",
+    srcs = glob([
+        "docs/**/*.md",
+        "models/shinkansen/README.md",
+        "models/shinkansen/*.qnt",
+    ]) + [
+        "//laneio:doc_sources",
+        "//reactor:doc_sources",
+        "//shinkansen:doc_sources",
+    ],
+)

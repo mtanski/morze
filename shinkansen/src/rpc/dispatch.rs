@@ -8,7 +8,7 @@
 //! - the client-side in-flight table (request id -> deadline),
 //! - the handler registry, keyed by op tag, so a new op is one line.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::config::{
     ASSEMBLY_EXPIRY_GRACE_MS, ASM_BITMAP_FRESH_MS, DEDUP_BYTES_PER_PEER,
@@ -413,6 +413,7 @@ pub struct DedupTable {
     /// (`take_expired_repairing`); a completing re-send clears the
     /// mark (the record fns).
     repairing: FxHashMap<(u64, u32, u32), u64>,
+    repairing_expiry: BTreeSet<(u64, (u64, u32, u32))>,
 }
 
 impl Default for DedupTable {
@@ -428,6 +429,7 @@ impl Default for DedupTable {
             max_entries_per_peer: DEDUP_MAX_ENTRIES_PER_PEER,
             max_bytes_per_peer: DEDUP_BYTES_PER_PEER,
             repairing: FxHashMap::default(),
+            repairing_expiry: BTreeSet::new(),
         }
     }
 }
@@ -659,7 +661,16 @@ impl DedupTable {
         };
         let key = (peer, session, seq);
         if self.repairing.len() < 4096 || self.repairing.contains_key(&key) {
-            self.repairing.insert(key, give_up_at);
+            if let Some(old_give_up) = self.repairing.insert(key, give_up_at) {
+                self.repairing_expiry.remove(&(old_give_up, key));
+            }
+            self.repairing_expiry.insert((give_up_at, key));
+        }
+    }
+
+    fn clear_repairing(&mut self, key: (u64, u32, u32)) {
+        if let Some(give_up_at) = self.repairing.remove(&key) {
+            self.repairing_expiry.remove(&(give_up_at, key));
         }
     }
 
@@ -687,18 +698,16 @@ impl DedupTable {
     /// forever, and nothing converts while the client may still
     /// land the repair.
     pub fn take_expired_repairing(&mut self, now_ms: u64) -> Vec<(u64, u32, u32)> {
-        if self.repairing.is_empty() {
-            return Vec::new();
-        }
         let mut expired = Vec::new();
-        self.repairing.retain(|k, give_up_at| {
-            if now_ms >= *give_up_at {
-                expired.push(*k);
-                false
-            } else {
-                true
+        while let Some(&(give_up_at, key)) = self.repairing_expiry.first() {
+            if give_up_at > now_ms {
+                break;
             }
-        });
+            self.repairing_expiry.pop_first();
+            if self.repairing.remove(&key).is_some() {
+                expired.push(key);
+            }
+        }
         expired
     }
 
@@ -959,7 +968,7 @@ impl DedupTable {
         let (session, seq) = split_id(request_id);
         // (R16) The repair landed: the seq executes live again, the
         // base may pass it.
-        self.repairing.remove(&(peer, session, seq));
+        self.clear_repairing((peer, session, seq));
         if let Some(existing) = self.sessions.get(&(peer, session)).and_then(|w| w.get(seq)) {
             return match existing {
                 StoredReply::Single(r) => r.clone(),
@@ -1011,7 +1020,7 @@ impl DedupTable {
         deadline_ms: u64,
     ) -> Reply {
         let (session, seq) = split_id(request_id);
-        self.repairing.remove(&(peer, session, seq));
+        self.clear_repairing((peer, session, seq));
         let Some(win) = self.ensure_window(peer, session) else {
             return reply;
         };
@@ -1043,7 +1052,7 @@ impl DedupTable {
     /// inside its deadline be answered at all.
     pub fn record_stream(&mut self, peer: u64, request_id: u64, deadline_ms: u64) {
         let (session, seq) = split_id(request_id);
-        self.repairing.remove(&(peer, session, seq));
+        self.clear_repairing((peer, session, seq));
         let Some(win) = self.ensure_window(peer, session) else {
             return;
         };
@@ -1097,7 +1106,7 @@ impl DedupTable {
         // Same live-span guard `admit` applies (a seq a full ring
         // ahead of the base would alias another seq's bit).
         seq >= win.base
-            && (seq - win.base) as usize <= win.admitted.len()
+            && ((seq - win.base) as usize) < win.admitted.len()
             && win.admitted[(seq as usize) % win.admitted.len()]
     }
 
@@ -1128,7 +1137,7 @@ pub struct InFlight {
     pub op: Op,
     /// Absolute deadline in ms; 0 means no deadline (never expires).
     pub deadline_ms: u64,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     pub message_seq: u32,
     /// The request header's flags byte: carried so the retransmit
     /// rebuilds the datagram with the same idempotency marking.

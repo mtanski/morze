@@ -13,6 +13,15 @@ Reading order:
   sessions, dedup, small and streaming RPCs, flow control, failures.
 - docs/network/config.md -- every knob and constant, defaults, ranges,
   and machine-class profiles.
+- docs/network/client.md -- layered client design on `Session`,
+  `MuxBearer`, and `QueueBearer`.
+- docs/network/sequential-ids.md -- sequential request ids and dedup.
+- docs/network/models.md -- Quint specifications and invariants.
+- docs/network/simulator.md -- deterministic seed-driven simulator.
+- docs/network/af-xdp.md -- AF_XDP zero-copy bearer design.
+- docs/reactor/reactor.md -- thread-per-core reactor runtime.
+- docs/reactor/coroutines.md -- stackless `PollTask` and stackful
+  fiber drivers.
 
 **Guiding rule:** every limit is a knob (or justified wire constant)
 with implemented behavior and a reference row in config.md.
@@ -369,14 +378,20 @@ Core properties:
 | Delivery | Without loss and with fair scheduling, every message delivers or the session resets. |
 | Session integrity | A restarted peer never accepts packets from an old session. |
 
-Three Quint specs under `models/shinkansen/` check these properties via
-`quint run`, model mutants, and Apalache (`quint verify`, depth 12):
-- `shinkansen.qnt` (12 invariants): latency class lifecycle, frame and
-  byte budgets, dedup, deadlines, and admission rules.
-- `blk.qnt` (19 invariants): bulk grants, slot ownership, step-bitmap
+Six Quint specs under `models/shinkansen/` check these properties via
+`quint run`, model mutants, and Apalache/TLC (`quint verify`; see
+[models.md](models.md)):
+- `models/shinkansen/smalls.qnt` (and shrunk verify variant
+  `models/shinkansen/smalls_shrunk.qnt`): latency class lifecycle,
+  frame and byte budgets, dedup, deadlines, and admission rules.
+- `models/shinkansen/blk.qnt`: bulk grants, slot ownership, step-bitmap
   repair, replay resume, and grant-ahead.
-- `peer.qnt` (7 invariants): pool watermarks, per-peer ceilings, bulk
+- `models/shinkansen/peer.qnt`: pool watermarks, per-peer ceilings, bulk
   shedding, and hysteresis.
+- `models/shinkansen/hello.qnt`: `HELLO` session assignment, single-use
+  nonces, wrap recovery, and dynamic-threshold advertised cap.
+- `models/shinkansen/lanering.qnt`: shared `io_uring` ring SQ/CQ sizing,
+  completion conservation, and liveness.
 
 ## N12. Open questions
 

@@ -9,8 +9,17 @@ The Rust implementation is the authority for every byte layout, length,
 and bound. If this document and the code disagree, the code wins.
 
 Related documents:
-- design.md, N3 through N24, for architectural rationale.
-- config.md for knob defaults, ranges, and constants.
+- [design.md](design.md), N3 through N24, for architectural rationale.
+- [config.md](config.md) for knob defaults, ranges, and constants.
+- [client.md](client.md) for the layered client design.
+- [sequential-ids.md](sequential-ids.md) for request id allocation and
+  the per-session dedup window.
+- [models.md](models.md) for the Quint models checking these rules.
+- [simulator.md](simulator.md) for deterministic loss/stall testing.
+- [af-xdp.md](af-xdp.md) for the AF_XDP zero-copy bearer.
+- [../reactor/reactor.md](../reactor/reactor.md) and
+  [../reactor/coroutines.md](../reactor/coroutines.md) for the reactor
+  and two-tier task model.
 
 Key properties enforced across the protocol:
 - Ordered delivery within each stream.
