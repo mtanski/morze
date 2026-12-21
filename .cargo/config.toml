@@ -1,0 +1,8 @@
+# Baseline target: x86-64-v3 (AVX2 + BMI1/2 + FMA + SSE4.2) -- every
+# server CPU since ~2013 (Haswell+). Lets LLVM auto-vectorize hot
+# loops and emit PCLMULQDQ/SSE4.2 sequences without runtime checks
+# on generic paths. crc32fast and the header CRC32C still dispatch
+# at runtime, but a v3 binary requires v3 hardware regardless.
+# Non-x86_64 targets are unaffected.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -1,0 +1,20 @@
+# Build artifacts and local installs
+# The shared cargo target dir (`CARGO_TARGET_DIR`, see the justfile).
+/target/
+# Per-crate dirs from runs without the target override.
+/shinkansen/target/
+/snode/target/
+node_modules/
+_apalache-out/
+
+# Local data, not part of the repo
+/toy-osd/
+/client/
+/docs/plan/
+/docs/archive/
+/CHANGELOG.md
+
+# Harness state
+/.kilo/
+/.pi/
+/bugs.md
