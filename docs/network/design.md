@@ -71,19 +71,19 @@ services without touching the node.
 Every packet starts with a 36-byte common header, then a frame of one
 type. Integers are little-endian.
 
-```
-  0                   1                   2                   3
-  +---------------+-------+-------+---------------------------------------+
-  | magic "SK"    | ver   | type  | flags                                 |
-  +---------------+-------+-------+-------------------+-------------------+
-  | length        | class | hlen  | reserved          | session id         |
-  +---------------+-------+-------+-------------------+                   |
-  | session id (continued)                                            |
-  +-------------------------------------------------------------------+
-  | packet number                                                     |
-  +-------------------------------------------------------------------+
-  | header CRC32C                                                     |
-  +-------------------------------------------------------------------+
+```mermaid
+packet-beta
+0-31: "magic (SK\\0\\0)"
+32-39: "ver (2)"
+40-47: "type"
+48-63: "flags (0)"
+64-95: "length (total bytes)"
+96-103: "class"
+104-111: "hlen (0)"
+112-127: "reserved (0)"
+128-191: "session_id (u64)"
+192-255: "packet_number (u64)"
+256-287: "header_crc32c (u32)"
 ```
 
 - `magic`, `ver`: a receiver drops anything else in O(1).
@@ -115,15 +115,14 @@ Frame bodies:
            then rpt_count x 8-byte step bitmaps (a contiguous run
            from rpt_first_unit; bit k SET = step k of the unit -- 16
            KiB, REPAIR_STEP_BYTES -- fully held)
-           (n_units 0 = pure release: frontier only; type 5 CREDIT
-           retired when the frontier folded into this frame)
+           (n_units 0 = pure release: frontier only)
   REPORT   request id (8)   count (1)
            then count x (unit_seq (4), bitmap (8))
-  HELLO    nonce (8)   versions (2)   feature bits (8)   time (8)
-           max message (4)   frame size (4)   -- 34 bytes total
-  HELLO_ACK  session id (8)   version (1)   feature bits (8)
-           initial packet number (8)   time (8)   reset token (16)
-           -- 49 bytes total
+  HELLO    nonce (8)   versions (2)   features (8)   max_message (4)
+           frame_size (4)   time (8)   -- 34 bytes total
+  HELLO_ACK  session_id (8)   version (1)   features (8)
+             initial_packet_number (8)   time (8)   reset_token (16)
+             frame_size (4)   -- 53 bytes total
 ```
 
 Feature bits: `RDMA_RC`, `AF_XDP`, `ECN`, `HW_TIMESTAMPS`, `PAYLOAD_CRC`,
@@ -321,16 +320,17 @@ server re-sends exactly the missing fragments.
 Figure S2. One RPC, both bearers. Frames are descriptors, never copies.
 
 ```
- client lane      client engine          server engine        server lane
-    |  op           |                                   |                   |
-    |------------->| request + reply grant             |                   |
-    |               |-- DATA(req), pkt n, class lat ---->|                   |
-    |               |                                   | request complete  |
-    |               |                                   |------------------>|
-    |               |                     reply message |<------------------|
-    |               |<-- DATA(reply) + ACK(n), pkt m ----|                   |
-    |  completion   |--- ACK(m) ----------------------->|                   |
-    |<--------------|                                   |                   |
+ client lane      client engine          server engine          server lane
+    |  op            |                      |                      |
+    |--------------->| request + grant      |                      |
+    |                |-- DATA(req), pkt n ->|                      |
+    |                |   (class lat)        | request complete     |
+    |                |                      |--------------------->|
+    |                |                      |        reply message |
+    |                |                      |<---------------------|
+    |                |<-- DATA(reply) ------| pkt m (implicit ack) |
+    |  completion    |   (frees pkt n)      |                      |
+    |<---------------|                      |                      |
 
  UDP: the server engine copies each packet into a frame it owns.
  RDMA: the server engine gets slots (address, rkey) in the grant and
@@ -1338,11 +1338,10 @@ Each decision, what was chosen, and why:
    bulk class: one ACK datagram per data frame and a window counted in
    frames cannot reach the rate the design asks for; the per-unit step
    bitmap is 8 bytes piggybacked and the slot release is O(1).
-2. **Wire v2 in this build**: 64-bit packet numbers, two frame sizes,
-   GRANT live (window + released frontier in one frame; the separate
-   CREDIT frame was deleted when the frontier folded in). The header
-   is 36 bytes with `ver` 1. No deployed
-   peer exists, so the bump is free.
+2. **Wire v2 in this build**: 64-bit packet numbers, negotiated
+   frame sizes, and a single GRANT control frame carrying window,
+   released frontier, and piggybacked step bitmaps. The header is
+   36 bytes with `ver` 2.
 3. **The frame follows the path; the unit and the step do not**
    (decisions D1 and D6, REVIEW.md -- the normative record). The blk
    frame is negotiated per session in HELLO/HELLO_ACK as the smaller
@@ -1351,11 +1350,10 @@ Each decision, what was chosen, and why:
    fit a UDP datagram with the headers, whose limit is 65 507 bytes):
    64512 on loopback, 8908 at MTU 9000, 1408 at MTU 1500, so a frame
    never exceeds the path and nothing is IP-fragmented. The unit is
-   1 MiB at every MTU (`UNIT_BYTES`; the old 32-fragment cap and its
-   constant are gone) and the repair bitmap is 64 bits over fixed
-   16 KiB steps (`REPAIR_STEP_BYTES`) on BOTH repair paths, so nothing
-   on the wire is denominated in frames. A dedicated `UNIT_END` flag
-   bit remains. One `LAST` flag cannot mark
+   1 MiB at every MTU (`UNIT_BYTES`) and the repair bitmap is 64 bits
+   over fixed 16 KiB steps (`REPAIR_STEP_BYTES`) on BOTH repair paths,
+   so nothing on the wire is denominated in frames. A dedicated
+   `UNIT_END` flag bit remains. One `LAST` flag cannot mark
    both the end of a unit and the end of a stream: a non-final
    multi-fragment unit would never complete, so units end with their
    own flag bit (`UNIT_END`); `LAST` keeps the end of the stream.
@@ -1396,9 +1394,8 @@ Each decision, what was chosen, and why:
     half the grant is delivered, each re-grant also carrying the
     released frontier; and it sends a final pure-release GRANT
     (`n_units == 0`) at completion. One frame carries window,
-    frontier and piggybacked bitmaps -- the separate CREDIT frame was
-    deleted. The server sends only granted units; a frame for an
-    ungranted unit is dropped and counted.
+    frontier and piggybacked bitmaps. The server sends only granted
+    units; a frame for an ungranted unit is dropped and counted.
 
 ## N23. Planned and deferred work
 

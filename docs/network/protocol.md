@@ -68,15 +68,19 @@ The two bulk-flow frames are:
 
 Every datagram is a 36-byte header followed by the frame body.
 
-```
-  0..4    magic "SK\0\0"      16..24  session id (u64)
-  4..5    ver (1)             24..32  packet number (u64)
-  5..6    type                  32..36  header CRC32C (u32)
-  6..8    flags (u16)
-  8..12   length (u32, total datagram bytes)
-  12      class
-  13      hlen
-  14..16  reserved
+```mermaid
+packet-beta
+0-31: "magic (SK\\0\\0)"
+32-39: "ver (2)"
+40-47: "type"
+48-63: "flags (0)"
+64-95: "length (total bytes)"
+96-103: "class"
+104-111: "hlen (0)"
+112-127: "reserved (0)"
+128-191: "session_id (u64)"
+192-255: "packet_number (u64)"
+256-287: "header_crc32c (u32)"
 ```
 
 The offsets are pinned by the header codec: the packet number sits at
@@ -96,11 +100,9 @@ bytes 24..32 and the CRC at bytes 32..36.
 | `packet number` | 8 | 64 bits, monotonically increasing, never reused inside a session. Compared serially (RFC 1982 style): `a` is strictly before `b` when the wrapping distance from `a` to `b` is in (0, 2^63), so the ambiguous zone is 2^63 packets apart, which never arises inside a session's life. |
 | `header CRC32C` | 4 | CRC-32C of the header with the CRC field zeroed. Always computed and always checked. |
 
-The header is 36 bytes: bytes 0..24 keep their v0 meaning (magic,
-version, type, flags, length, class, hlen, reserved, session id),
-the 64-bit packet number sits at bytes 24..32, and the CRC-32C
-sits behind it at bytes 32..36. The packet number never wraps
-inside a session's life.
+The header is 36 bytes: the 64-bit packet number sits at bytes
+24..32 and the CRC-32C sits at bytes 32..36. The packet number never
+wraps inside a session's life.
 
 **The frame size is negotiated per session.** A bulk frame never
 exceeds the path MTU, so nothing is IP-fragmented (decision D1,
@@ -130,7 +132,7 @@ Unknown frame types are dropped silently.
 ## 3. Frame types
 
 One frame per datagram, identified by the header `type` byte. The
-wire carries frame types 0 to 14 (type 5 retired, see below); a body
+wire carries frame types 0 to 15 (type 5 is reserved); a body
 decodes to nothing
 for the two frames without a codec. The client sends GRANT,
 REPORT and LIMIT (on submit, on re-grant, on the repair timer, and
@@ -150,7 +152,7 @@ but no caller on the default path.
 | 2 | DATA | 17 + payload bytes |
 | 3 | ACK | 21 + 2 x count |
 | 4 | GRANT | 24 + 8 x rpt_count |
-| 5 | (retired; was CREDIT) | none |
+| 5 | (reserved) | none |
 | 6 | PING | 8 |
 | 7 | PONG | 8 |
 | 8 | FIN | 4 |
@@ -167,10 +169,17 @@ counted as malformed and released nothing.
 
 ### DATA (type 2)
 
+```mermaid
+packet-beta
+0-31: "stream_id (u32)"
+32-63: "message_seq (u32)"
+64-95: "offset (u32)"
+96-127: "size (u32)"
+128-135: "flags (u8)"
 ```
-  stream id (4)   message seq (4)   offset (4)
-  size (4)      flags (1: 1 = FIRST, 2 = LAST, 4 = UNIT_END)   payload...
-```
+
+Followed by `size` payload bytes (`flags`: `1` = FIRST, `2` = LAST,
+`4` = UNIT_END).
 
 - `stream id`: 4 bytes. Odd ids are opened by the client; even ids
   are opened by the server (pushes). The default path is
@@ -233,11 +242,19 @@ no separate ACK frame is exchanged on the request path.
 
 ### GRANT (type 4)
 
+```mermaid
+packet-beta
+0-63: "request_id (u64)"
+64-95: "first_unit (u32)"
+96-111: "n_units (u16)"
+112-119: "kind (u8)"
+120-151: "rpt_first_unit (u32)"
+152-159: "rpt_count (u8)"
+160-191: "released_to (u32)"
 ```
-  request id (8)   first_unit (4)   n_units (2)   kind (1)
-  rpt_first_unit (4)   rpt_count (1)   released_to (4)
-  bitmaps (8 x rpt_count)
-```
+
+Followed by `rpt_count` x 8-byte step bitmaps (`u64` little-endian,
+contiguous from `rpt_first_unit`).
 
 A grant authorises a sender to write units of one streaming RPC. It
 travels client to server on the latency class and is scoped by
@@ -247,10 +264,9 @@ piggybacked bitmaps of every unit heard of since the last report, so
 a re-grant doubles as bulk's acknowledgement. The server sends only
 granted units. The same frame also carries the released frontier
 (`released_to`): the highest unit the application has delivered, so
-the sender may drop every unit at or below it from its ring. This
-folded frontier replaced the separate CREDIT frame (type 5,
-retired): one client-to-server control frame per stream carries
-window, frontier and bitmaps.
+the sender may drop every unit at or below it from its ring. One
+client-to-server control frame per stream carries window, frontier
+and bitmaps.
 
 - `first_unit`, `n_units`: the server may send units
   `first_unit .. first_unit + n_units`. `n_units` may be 0: a pure
@@ -279,22 +295,21 @@ Malformed (rejected): body length not exactly `24 + 8 x rpt_count`;
 rpt_count` overflowing u32. (`n_units == 0` is a valid pure
 release, not malformed.)
 
-### CREDIT (type 5) -- retired
+### Type 5 (reserved)
 
-Type 5 was CREDIT: a client-to-server frame naming released units
-(`request id (16) first_unit (4) n_units (2)`, body length 22),
-sent on each re-grant and once finally at completion. It was
-deleted when the released frontier folded into GRANT's
-`released_to` field (above): the frontier now rides every re-grant,
-and stream completion sends a pure-release GRANT (`n_units == 0`)
-instead. Type 5 is reserved and never reused; a datagram of type 5
-is now an unknown frame type (dropped silently, section 2).
+Type 5 is reserved and never reused; a datagram of type 5 is dropped
+silently as an unknown frame type (section 2).
 
 ### REPORT (type 12)
 
+```mermaid
+packet-beta
+0-63: "request_id (u64)"
+64-71: "count (u8)"
 ```
-  request id (8)   count (1)   (unit_seq (4)   bitmap (8)) x count
-```
+
+Followed by `count` entries (1..=32), each `(unit_seq: u32,
+bitmap: u64)` (12 bytes).
 
 The receiver's step reports for one streaming RPC: `bitmap` of unit
 `unit_seq` has bit k set when step k of the unit -- every byte of
@@ -328,9 +343,14 @@ codec exists; no caller sends them.
 
 ### HELLO (type 0)
 
-```
-  nonce (8)   versions (2)   features (8)   max_message (4)
-  frame_size (4)   time (8)
+```mermaid
+packet-beta
+0-63: "nonce (u64)"
+64-79: "versions (u16)"
+80-143: "features (u64)"
+144-175: "max_message (u32)"
+176-207: "frame_size (u32)"
+208-271: "time (u64)"
 ```
 
 The client's opening frame of the handshake: `nonce` is a fresh
@@ -346,10 +366,15 @@ The exact body length is 34 bytes; anything else is malformed.
 
 ### HELLO_ACK (type 1)
 
-```
-  session_id (8)   version (1)   features (8)
-  initial_packet_number (8)   time (8)   reset_token (16)
-  frame_size (4)
+```mermaid
+packet-beta
+0-63: "session_id (u64)"
+64-71: "version (2)"
+72-135: "features (u64)"
+136-199: "initial_packet_number (u64)"
+200-263: "time (u64)"
+264-391: "reset_token (u128)"
+392-423: "frame_size (u32)"
 ```
 
 The responder's answer: `session_id` is the 64-bit id it assigns,
@@ -362,6 +387,33 @@ bits for stateless reset, and `frame_size` is the negotiated frame
 size in bytes -- the smaller of the client's HELLO offer and the
 server's own (both sides cut every frame at it; section 2). The
 exact body length is 53 bytes; anything else is malformed.
+
+### RESEND (type 13)
+
+```mermaid
+packet-beta
+0-63: "request_id (u64)"
+64-127: "have_packet (u64)"
+128-191: "first_packet (u64)"
+192-255: "last_packet (u64)"
+```
+
+Client-to-server resend request for the latency class (32 bytes
+fixed). `have_packet` names the largest reply packet already seen
+(0 = none); `[first_packet, last_packet]` is the inclusive re-send
+window.
+
+### ASM_REPORT (type 15)
+
+```mermaid
+packet-beta
+0-63: "request_id (u64)"
+64-127: "bitmap (u64)"
+```
+
+Server-to-client assembly coverage report for fragmented streamed
+requests (16 bytes fixed). Bit `k` set means the server assembly
+holds the full 16 KiB step `k` (`REPAIR_STEP_BYTES`).
 
 ### FIN / RESET_STREAM
 
@@ -408,37 +460,48 @@ once, and only when complete.
 The request header is a 64-byte struct (op, flags, tenant, epoch,
 request id, deadline, length, digest):
 
+```mermaid
+packet-beta
+0-7: "op (u8)"
+8-15: "flags (u8)"
+16-31: "reserved (0)"
+32-95: "tenant (u64)"
+96-159: "epoch (u64)"
+160-223: "request_id (u64)"
+224-287: "request_id_reserved (0)"
+288-351: "deadline_ms (u64)"
+352-383: "length (u32)"
+384-511: "digest / resume_point (16B)"
 ```
-  0  op           u8      Small=1, Streaming=2, Staged=3, app tags >= 0x80
-  1  flags        u8      (bit 0: echo; bit 1: reply expected; reserved)
-  2  reserved     u16     must be zero
-  4  tenant       u64     tenant id
-  12 epoch        u64     epoch of the request
-  20 request_id   u64     sequential id: session (high 32 bits) +
-                          per-session seq (low 32); bytes 28-35
-                          reserved, zero (sequential-ids.md)
-  36 deadline_ms  u64     absolute deadline in ms (0 = none)
-  44 length       u32    payload length in bytes
-  48 digest       [u8;16]  replay resume point: first 8 bytes = u64 LE,
-                          the units the client has delivered, on a
-                          retransmitted streaming request; zero on a
-                          first request and on small requests
-  64 total
-```
+
+- `op`: `Small=1`, `Streaming=2`, `Staged=3`, app tags `>= 0x80`.
+- `flags`: bit 0 echo; bit 1 reply expected; bit 2 `FLAG_IDEMPOTENT`
+  (0x04); bit 3 `FLAG_IMPLICIT_GRANT` (0x08).
+- `request_id`: sequential id -- session (4) + per-session seq (4),
+  bytes 28..36 reserved zero (sequential-ids.md).
+- `deadline_ms`: absolute deadline in ms (0 = none).
+- `length`: payload length in bytes.
+- `digest`: replay resume point -- first 8 bytes = `u64` LE count of
+  units delivered on a retransmitted streaming request; zero on a
+  first request and on small requests.
 
 `deadline_ms` is absolute milliseconds; the client writes
 `now + relative deadline` before it sends. A request is valid only if
 its length and digest parse and the header CRC parses (the CRC-32C
 covers the full 36-byte header with the CRC field zeroed).
 
-The reply header is 11 bytes:
+The reply header is 11 bytes (carried on every DATA fragment):
 
+```mermaid
+packet-beta
+0-7: "status (u8)"
+8-23: "code (u16)"
+24-87: "request_id (u64)"
 ```
-  0   status      u8     0 = Ok, 1 = Error, 2 = UnknownOp
-  1   code        u16    numeric code; 0xFFFF = unknown op
-  3   request_id  u64    echoed from the request
-  11  body               the reply's payload
-```
+
+- `status`: `0` = Ok, `1` = Error, `2` = UnknownOp.
+- `code`: numeric code (`0xFFFF` = unknown op / empty stream).
+- `request_id`: echoed from the request; reply body follows byte 11.
 
 A reply's stream id, message seq and offset are echoed from the
 request; the reply carries the same stream and message sequence
@@ -481,7 +544,25 @@ deadline is never read by the engine from a different clock.
 
 ## 5. Sessions
 
-**Handshake.** The client's opening frame of the handshake is HELLO:
+**Handshake.**
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    Note over C: First poll (unassigned)
+    C->>S: HELLO (nonce, versions=2, frame_size_c)
+    alt Wire version != 2
+        S-->>C: drop (or different ver header)
+        Note over C: Event::HandshakeFailed { VersionMismatch }
+    else Valid HELLO
+        Note over S: Allocate session_id by (peer, nonce)<br/>frame_size = min(frame_size_c, frame_size_s)
+        S-->>C: HELLO_ACK (session_id, ver=2, frame_size, reset_token)
+        Note over C,S: Both sides cut frames at negotiated frame_size
+    end
+```
+
+The client's opening frame of the handshake is HELLO:
 a fresh 64-bit random nonce, a bitmask of supported wire versions
 (a body with `versions == 0` is malformed and rejected; the mask
 must contain the wire version, 2), a bitmask of features, the
@@ -628,19 +709,20 @@ touches another client's stream.
 
 The exchange:
 
-```
-  client lane     client engine      server engine     server lane
-     |  submit         |                  |                |
-     |--------------->|                  |                |
-     |               |-- DATA(req) ----->|                |
-     |               |                  | dispatch handler|
-     |               |                  |  reply (handler) |
-     |               |                  |                |
-     |               |<--------- DATA(reply), pkt m -------------|
-     |  completion  | (reply arrival acks pkt n; credit freed)  |
-     |<-------------|                                          |
-     | on deadline: TimedOut event; the request is abandoned.   |
-     | A reply that arrives late is dropped.                    |
+```mermaid
+sequenceDiagram
+    participant CL as Client Lane
+    participant CE as Client Engine
+    participant SE as Server Engine
+    participant SL as Server Lane
+    CL->>CE: submit(req)
+    CE->>SE: DATA(req), pkt n (class lat)
+    SE->>SL: dispatch handler
+    SL-->>SE: reply
+    SE-->>CE: DATA(reply), pkt m (class lat)
+    Note over CE: reply arrival acks pkt n, frees credit
+    CE-->>CL: completion
+    Note over CL,CE: On deadline: TimedOut; late reply dropped
 ```
 
 The client builds the request: it assigns a `request_id` (the next
@@ -731,20 +813,23 @@ flag is delivered.
 One streaming RPC is one stream: request id R, stream id 1, client
 to server, then n reply messages back.
 
-```
-  client                                server
-     | submit_stream(op, payload)          |
-     |-- DATA(req, msg 1, FIRST|LAST) ---->|
-     |                                    | handler produces messages
-     |                                    | m1, m2, ... mn (buffered
-     |                                    | until its frames are released)
-     |<-- DATA(reply m1, msg 1, LAST=0) --|-- pkt a
-     |<-- DATA(reply m2, msg 2, LAST=0) --|-- pkt b
-     |  StreamChunk(R, m1)                |
-     |  StreamChunk(R, m2)                |
-     |<-- DATA(reply mn, msg n, LAST=1) --|-- pkt c
-     |  StreamChunk(R, mn)                |
-     |  StreamCompleted(R)                |
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    C->>S: DATA(req, msg 1, FIRST|LAST) [class lat]
+    C->>S: GRANT(first=1, n_units, released_to=0) [class lat]
+    S-->>C: DATA(reply m1, msg 1, UNIT_END) [class blk]
+    S-->>C: DATA(reply m2, msg 2, UNIT_END) [class blk]
+    Note over C: StreamChunk(R, m1), StreamChunk(R, m2)
+    opt Missing step detected after repair timer
+        C->>S: REPORT(unit, step bitmap) [class lat]
+        S-->>C: re-sent fragments for clear steps [class blk]
+    end
+    C->>S: GRANT(re-grant + bitmaps + released_to) [class lat]
+    S-->>C: DATA(reply mn, msg n, UNIT_END|LAST) [class blk]
+    Note over C: StreamChunk(R, mn), StreamCompleted(R)
+    C->>S: GRANT(n_units=0, released_to=n) [class lat]
 ```
 
 - The request is exactly the small-RPC request: the 64-byte header
@@ -1061,7 +1146,7 @@ share the same rows; no row is duplicated.
 | Unknown frame type | - | drop silently | - |
 | Fragment past the unit bound (offset + body > 1 MiB), FIRST off zero, or LAST without UNIT_END | - | drop, count malformed before any state change; never delivered | nothing |
 | GRANT with kind > 1, rpt_count > 64, overflowing report range, or body length != 24 + 8 x rpt_count | - | drop, count malformed | - |
-| Datagram of retired type 5 (was CREDIT) | - | drop silently (unknown frame type) | - |
+| Datagram of reserved type 5 | - | drop silently (unknown frame type) | - |
 | REPORT with count == 0, count > 32, or body length != 9 + 12 x count | - | drop, count malformed | - |
 | ACK with body length != 21 + 2 x count or a run of 0 | - | drop, count malformed | - |
 | HELLO with body != 34 or versions == 0 | - | drop, count malformed | - |

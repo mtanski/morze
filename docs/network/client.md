@@ -152,24 +152,24 @@ Figure 9. The deadline path of the failure policy; the other rows of the
 table are single steps.
 
 ```
-           send; start the deadline of the op class
-                                  |
-                                  v
-                  +---------------------------------+
-                  | reply before the deadline?      |
-                  +--------+-------------------+----+
-                      yes  |                   | no
-                           v                   v
-                   verify the digest   +----------------------+
-                    |       |          | attempt 1?           |
-              +----+       | ok       | yes: retry the same target
-              | bad        |          | no: replicated read? |--- yes ---+
-              v            v          +----------+-----------+           |
-    read: another replica  done                  | no                    v
-    write: not at W                            v            hedge: same request
-      strict: fail                      fail to the caller to another replica,
-      relaxed: accept, repair           mark peer suspect  first verified reply
-      report for repair                 report suspicion   wins; verify it
+             send; start the deadline of the op class
+                                |
+                                v
+               +---------------------------------+
+               | reply before the deadline?      |
+               +--------+---------------+--------+
+                    yes |               | no
+                        v               v
+                verify digest    +-----------------------+
+                 |         |     | attempt 1?            |
+            bad  |      ok |     | yes: retry same target|
+                 v         v     | no: replicated read?  |-- yes --+
+     read: other replica  done   +-----------+-----------+         |
+     write: not at W                         | no                  v
+       strict: fail                          v            hedge: same request
+       relaxed: accept, repair   fail to the caller       to another replica;
+       report for repair         mark peer suspect        first verified reply
+                                 report suspicion         wins; verify it
 ```
 
 **SPDK does the offload where it is off the shelf.**

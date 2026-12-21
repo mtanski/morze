@@ -187,10 +187,8 @@ storms from a client retrying at window-full).
 The reply cache cannot hold a 1 MiB body, and does not need to.
 Every op declares idempotent or not (a bit at op registration):
 
-- idempotent (all reads; put-by-content-id): the slot stores a
-  TOMBSTONE. Update (REVIEW.md R3, closed 2026-12-19): a duplicate
-  no longer re-runs just because it is idempotent -- a held single
-  reply replays for BOTH idempotency classes, the handler does not
+- idempotent (all reads; put-by-content-id): a held single reply
+  replays for BOTH idempotency classes and the handler does not
   re-run; a streamed marker, which holds no payload, re-runs only
   for an idempotent op, and a non-idempotent one with nothing held
   is refused `CODE_REPAIR_UNAVAILABLE`, never run twice. An
@@ -203,19 +201,17 @@ Every op declares idempotent or not (a bit at op registration):
   large non-idempotent reply is a design error to surface early, not
   to work around at runtime.
 
-### Migration
+### Wire layout
 
-- The 16-byte request id field in the request header becomes
-  session(4) + seq(4) + reserved(8) -- the wire field stays 16 bytes
-  wide this revision, so header offsets do not move; the semantic is
-  what changes.
-- HELLO_ACK's session_id(8) narrows to session(4) + epoch(4), or the
-  low half is used and the upper half reserved; either fits without
-  moving offsets.
-- Client: mint_request_id (hash/salt loop) becomes seq += 1.
-- The old DedupTable (HashMap, caps, grace, sweeps) is deleted; the
-  peer-keyed pending map keeps its shape (it answers "which request
-  is this reply for", not "have I seen this request").
+- The 16-byte request id field in the request header carries
+  `session(4) + seq(4) + reserved(8)`.
+- `HELLO_ACK`'s `session_id(8)` carries the server-assigned session
+  number.
+- Client request id generation is a monotonic per-session counter
+  (`seq += 1`).
+- The peer-keyed pending map answers "which request is this reply
+  for", while the per-session dedup window answers "have I seen this
+  request".
 
 ## Testing
 
