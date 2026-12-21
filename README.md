@@ -28,6 +28,25 @@ See [REVIEW.md](REVIEW.md) for the current queue of open work.
 
 ## Architecture Overview
 
+### High-Level Stack
+
+```text
++-------------------------------------------------------------------+
+|  snode (storage daemon) | snode-bench (driver) | snode-fsck       |
++-------------------------------------------------------------------+
+|  shinkansen (network engine)                                      |
+|  RPC / streams / flows / credit / loss recovery / dedup           |
+|  bearers: BatchIoUring UDP (default) | AF_XDP                     |
++---------------------------------+---------------------------------+
+|  reactor (thread-per-core loop) |  laneio (io_uring mux + budget) |
+|  rtrb SPSC rings, timer wheel   |  shared ring per lane           |
++---------------------------------+---------------------------------+
+|  diskio (SegmentStore + RedbMetaStore)                            |
+|  SB A/B (v6) | redb RegionBackend | O_DIRECT 4K data segments     |
+|  strict data_fsync -> meta_sync   | ReadFixed 128 x 64 KiB pool   |
++-------------------------------------------------------------------+
+```
+
 ### Four Engine Layers
 
 ```

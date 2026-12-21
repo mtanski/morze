@@ -25,15 +25,23 @@ and SPSC rings.
 ## R1. The loop, both roles
 
 ```text
-          one thread per core
++--------------------------------------------------------------------+
+|                One Thread per Core (Single-Lane Loop)              |
+|                                                                    |
+|  1. Poll CQs          ->  2. Drain SPSC queues ->  3. Run tasks    |
+|     - io_uring CQ            - cmd in (descs)         - token      |
+|     - bearer CQ              - cpl out (descs)          bucket     |
+|     - cross-role SPSC                                   budgets    |
+|         ^                                                  |       |
+|         |                                                  v       |
+|  6. Advance timers    <-  5. Reap CQEs         <-  4. Submit SQEs  |
+|     - deadlines/leases       - return buffers         - fg batch   |
+|     - idle wake via          - advance streams        - bg batch   |
+|       io_uring_enter         - check deadlines        (isolated)   |
++--------------------------------------------------------------------+
 
-   poll CQs  ->  drain cross-role queues  ->  run ready tasks
-     ^                                          |
-     | timer wheel                              v
-   reap CQEs  <-  submit io_uring SQEs  <-  schedule ops
-
-   lane reactor: polls io_uring rings and lane SPSC rings
-   engine:       polls socket/RDMA CQs and lane SPSC rings
+  lane reactor: polls io_uring rings (NVMe/diskio) and lane SPSC rings
+  engine:       polls bearer CQs (UDP/AF_XDP/RDMA) and lane SPSC rings
 ```
 
 Both roles execute the same six steps in order:

@@ -75,6 +75,30 @@ threads or cross-thread wakes:
   through the idempotency/dedup layer. A failed sync never silently
   retries while client acks wait.
 
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L as Lane (WriteBatch)
+    participant D as Data fd (O_DIRECT)
+    participant M as RedbMetaStore
+
+    C->>L: PUT request
+    L->>L: stage payload + park Submit::Ticket
+    Note over L: Batch closes on 64 MiB, 4 MiB cap, or commit timer
+    L->>D: write extents (4 KiB-aligned)
+    D-->>L: write CQEs complete
+    L->>D: fdatasync (data_fsync)
+    D-->>L: data durable on stable media
+    Note over L,M: Strict barrier: meta never persists before data
+    L->>M: commit_batch + sync (meta_sync)
+    alt data_fsync and meta_sync succeed
+        M-->>L: metadata durable
+        L->>C: OK reply (fire parked tickets)
+    else any write or sync fails
+        L->>C: 0x0002 put failed (fail all batch tickets)
+    end
+```
+
 ## 4. Wire and API
 
 Two options exist:

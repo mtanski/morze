@@ -32,11 +32,12 @@ Measured I/O characteristics:
 ## 2. On-Disk Layout
 
 ```text
-+-------------+-------------+------------------------+---------------+-----+
-| superblock  | superblock  | redb metadata region   | data segment  | ... |
-| slot A (4K) | slot B (4K) | (RegionBackend,        | 0 (4K-aligned |     |
-|             |             |  non-O_DIRECT fd)      |  O_DIRECT)    |     |
-+-------------+-------------+------------------------+---------------+-----+
+0           4096        meta_offset              data_offset
++-----------+-----------+------------------------+---------------+-----+
+| SB A (4K) | SB B (4K) | Redb RegionBackend     | Data Seg 0    | ... |
+| MZSB v6   | MZSB v6   | non-O_DIRECT fd        | 4K-aligned    |     |
+| (96 B hdr)| (backup)  | [meta_offset..+len)    | O_DIRECT      |     |
++-----------+-----------+------------------------+---------------+-----+
 ```
 
 - Opening a store reads the A/B superblock slots and opens `redb`
@@ -45,6 +46,58 @@ Measured I/O characteristics:
   properly.
 - `snode-fsck` (`diskio/src/store/fsck.rs`) validates the superblock,
   segment table, and index entries against disk.
+
+### Wire Structs
+
+Byte and bit offsets match `diskio/src/store/format.rs`
+(`SuperblockV6`, 96 B, little-endian) and `diskio/src/meta/mod.rs`
+(`ChunkMeta`, 48 B; `SegmentMeta`, 32 B).
+
+```mermaid
+packet-beta
+title SuperblockV6 (96 B, little-endian, slots A=0 and B=4096)
+0-31: "magic (U32, 0x4D5A5342 MZSB)"
+32-63: "version (U32, 6)"
+64-127: "segment_size (U64)"
+128-191: "segment_count (U64)"
+192-255: "meta_offset (U64)"
+256-319: "meta_len (U64)"
+320-383: "data_offset (U64)"
+384-415: "flags (U32)"
+416-543: "cluster_uuid ([u8; 16])"
+544-671: "device_uuid ([u8; 16])"
+672-735: "owner_epoch (U64)"
+736-767: "crc (U32, IEEE CRC-32)"
+```
+
+```mermaid
+packet-beta
+title ChunkMeta (48 B, repr(C))
+0-31: "segment (u32)"
+32-63: "rel_offset (u32)"
+64-95: "len (u32)"
+96-127: "payload_crc (u32)"
+128-191: "seq (u64)"
+192-255: "gen (u64)"
+256-271: "sub_offset (u16)"
+272-287: "flags (u16)"
+288-295: "shard_idx (u8)"
+296-303: "encoding (u8)"
+304-311: "transform (u8)"
+312-383: "reserved ([u8; 9])"
+```
+
+```mermaid
+packet-beta
+title SegmentMeta (32 B, repr(C))
+0-7: "state (u8)"
+8-31: "_pad ([u8; 3])"
+32-63: "gen (u32)"
+64-127: "live_bytes (u64)"
+128-191: "live_count (u64)"
+192-223: "tail (u32)"
+224-255: "scrub_cursor (u32)"
+```
 
 ## 3. Durability and Flush Barrier Ordering
 

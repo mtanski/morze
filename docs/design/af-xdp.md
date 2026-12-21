@@ -104,6 +104,39 @@ Total bytes before payload:
 - **Reply frame**: 106 B (IPv4) / 126 B (IPv6).
 - **Request frame**: 159 B (IPv4) / 179 B (IPv6).
 
+### UMEM and 4-ring layout
+
+```text
++-------------------------------------------------------------------+
+|                        UMEM (mmap, page-aligned)                  |
+|   [chunk 0][chunk 1][chunk 2] ... [chunk N-1]                     |
+|   (4096 B @ MTU 1500, 16384 B @ MTU 9000)                         |
++-------------------------------------------------------------------+
+        |  frame addrs    ^  rx descs     |  tx descs     ^  done
+        v                 |               v               |  addrs
+  +-----------+     +-----------+   +-----------+   +-----------+
+  | Fill (fq) |     |  RX (rq)  |   |  TX (tx)  |   | Comp (cq) |
+  | U -> K    |     |  K -> U   |   |  U -> K   |   |  K -> U   |
+  +-----------+     +-----------+   +-----------+   +-----------+
+        |                 ^               |               ^
+        v                 |               v               |
+  +-----------------------------------------------------------------+
+  |              Kernel XSK / NIC queue (sxdp_queue_id)             |
+  |              XDP redirect -> BPF_MAP_TYPE_XSKMAP                |
+  +-----------------------------------------------------------------+
+
+U = userspace (AfXdpBearer)     K = kernel / NIC driver
+Note: io_uring SQ/CQ carries only POLL_ADD on the AF_XDP fd
+      (Budget: sq = 1, cq = 2) alongside diskio SQEs.
+
+Single UMEM chunk (TX/RX headroom layout):
++--------------------+--------------+-------------+-----------------+
+| XDP_PACKET_HEADROOM| L2 + L3 + L4 | Shinkansen  | Payload         |
+| (256 B / >=128 B)  | 42 B (v4) /  | hdr + frame | bytes           |
+|                    | 62 B (v6)    |             |                 |
++--------------------+--------------+-------------+-----------------+
+```
+
 ### UMEM chunk and headroom
 
 - **MTU 1500**: 4096 B chunk (`256 B` `XDP_PACKET_HEADROOM` + `1514 B`
