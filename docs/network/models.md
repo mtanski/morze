@@ -9,7 +9,7 @@ concern the engine and its store have:
   (Successor to the retired `shinkansen.qnt`.)
 - `blk.qnt` -- the bulk class: unit-and-grant streaming.
 - `peer.qnt` -- the node's memory hierarchy: two peers over one pool.
-- `diskstore.qnt` -- the on-disk segment store: append, group
+- `models/snode/diskstore.qnt` -- the on-disk segment store: append, group
   commit, crash recovery (section 9).
 - `hello.qnt` -- HELLO session assignment and the dynamic-threshold
   advertised cap (section 10). Its shrunk sibling for the
@@ -41,7 +41,7 @@ runs the specs and the Rust suite together. The three specs cover:
 - the memory hierarchy: the pool, the floors and ceilings, the
   watermark ladder, and the shed;
 - the disk store: append-only records, commit blocks, flush
-  watermark, crash recovery by scan (diskstore.qnt; section 9).
+  watermark, crash recovery by scan (`models/snode/diskstore.qnt`; section 9).
 
 ## 2. The latency class: smalls.qnt
 
@@ -358,7 +358,7 @@ invariant that guards it:
 - `h3_mint_before_ack` (submit without the Established guard) --
   broke `minted_only_established`.
 
-`diskstore.qnt` (seed 42, 3000 samples):
+`models/snode/diskstore.qnt` (seed 42, 3000 samples):
 
 - `m1_flush_noop` (flush records ghost intent but never advances
   the watermark) -- broke `flushed_present`: a crash loses
@@ -443,7 +443,7 @@ places; keep them in sync.
   depth 12, so `quint verify` is run in the background and kept
   working, not joined.
 
-## 9. The disk store: diskstore.qnt
+## 9. The disk store: models/snode/diskstore.qnt
 
 `snode/src/disk_fs.rs` is modelled at record granularity: append
 to the open segment, commit blocks, group-commit flush (watermark

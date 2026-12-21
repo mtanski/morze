@@ -61,7 +61,7 @@ ordering so metadata never points to unpersisted data extents:
   contract.
 
 The barrier protocol is formally modeled in
-`models/shinkansen/flush.qnt` and verified with Apalache (invariants
+`models/snode/flush.qnt` and verified with Apalache (invariants
 F1-F5).
 
 ## 4. MetaStore Contract
@@ -111,5 +111,5 @@ implemented by `RedbMetaStore`:
     meta_sync` never exposes dangling metadata.
   - 4R+1W concurrent reader/writer stress test.
   - `RegionBackend` boundary canary and `ENOSPC` handling.
-- **Formal model**: `models/shinkansen/flush.qnt` verified with
+- **Formal model**: `models/snode/flush.qnt` verified with
   Apalache for F1-F5.

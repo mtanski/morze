@@ -87,6 +87,7 @@ fn documents(root: &Path) -> BTreeMap<PathBuf, Doc> {
         "README.md",
         "REVIEW.md",
         "models/shinkansen/README.md",
+        "models/snode/README.md",
         "shinkansen/README.md",
     ] {
         paths.push(root.join(extra));

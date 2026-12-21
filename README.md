@@ -94,9 +94,10 @@ The full figures table, with every design doc, is in
   bearers, transport, RPC, client library): src, tests, examples.
 - `snode/` -- storage node daemon (`snode`), benchmark driver
   (`snode-bench`), and offline checker (`snode-fsck`).
-- `models/shinkansen/` -- the Quint specs (including `flush.qnt`,
-  verified with Apalache for F1-F5) and
+- `models/shinkansen/` -- the transport Quint specs and
   [validate.sh](models/shinkansen/validate.sh).
+- `models/snode/` -- the storage Quint specs (`flush.qnt`, verified
+  with Apalache for F1-F5, and `diskstore.qnt`).
 - `docs/` -- the design docs: start at [docs/README.md](docs/README.md),
   which carries the reading order, the figures table, and the terminology.
 - `justfile` -- the command runner (`just --list`).

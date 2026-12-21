@@ -30,8 +30,9 @@ WORK="${QUINT_WORK:-/tmp/quint-shinkansen}"
 
 # 0. Mirror model + harness to the native FS.
 rm -rf "$WORK"
-mkdir -p "$WORK"
+mkdir -p "$WORK" "$WORK/snode"
 cp -r "$REPO"/*.qnt "$REPO/package.json" "$REPO/validate.sh" "$WORK/"
+cp "$REPO"/../snode/*.qnt "$WORK/snode/"
 if [ ! -d "$WORK/node_modules" ]; then
   ln -s "$REPO/node_modules" "$WORK/node_modules"
 fi
@@ -40,12 +41,12 @@ Q="node node_modules/@informalsystems/quint/dist/src/cli.js"
 
 echo "=== 1. quint typecheck + run, per spec, in parallel ==="
 pids=()
-for spec in smalls blk peer diskstore hello lanering flush; do
+for spec in smalls.qnt blk.qnt peer.qnt hello.qnt lanering.qnt snode/diskstore.qnt snode/flush.qnt; do
   (
-    echo "--- $spec.qnt: typecheck"
-    $Q typecheck "$spec.qnt"
-    echo "--- $spec.qnt: run (all declared invariants)"
-    $Q run "$spec.qnt"
+    echo "--- $spec: typecheck"
+    $Q typecheck "$spec"
+    echo "--- $spec: run (all declared invariants)"
+    $Q run "$spec"
   ) &
   pids+=($!)
 done

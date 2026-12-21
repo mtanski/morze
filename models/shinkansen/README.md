@@ -35,8 +35,10 @@ The declarative model of the transport engine and the validation suite.
 
 `npm install --no-save @informalsystems/quint` in this directory gets
 the CLI (local, never committed); then `bash validate.sh` runs
-`quint typecheck` + `quint run` of all six specs (in parallel --
-each call is a fresh node process), then the Rust suite
+`quint typecheck` + `quint run` of the specs in this directory and in
+`../snode/` (`diskstore.qnt`, `flush.qnt`, documented in
+`../snode/README.md`), in parallel -- each call is a fresh node
+process, then the Rust suite
 (`cargo test` in `../../shinkansen/`, with a shared tmpfs
 `CARGO_TARGET_DIR` -- overridable via the environment). The exhaustive check
 (`quint verify`) is not part of `validate.sh`; it is run by hand
