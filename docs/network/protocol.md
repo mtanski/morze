@@ -550,7 +550,7 @@ sequential IDs (session in high 32 bits, seq in low 32 bits) lets the
 window base advance over the contiguous admitted prefix and bounds
 state by deadline plus memory budgets (sequential-ids.md).
 
-**Decision order at the server gate (REVIEW.md R3):**
+**Decision order at the server gate:**
 1. **Deadline check (first):** If past `deadline_ms` + skew grace,
    refuse with `CODE_ID_EXPIRED` (`0x0FF6`) regardless of table state.
 2. **Held entry:** Replay the stored reply for both idempotent and
@@ -565,7 +565,7 @@ state by deadline plus memory budgets (sequential-ids.md).
 5. **Ahead of head inside window:** Park behind the gap. Never re-run
    silently.
 
-**What the table stores (REVIEW.md R5):**
+**What the table stores:**
 - Small RPCs: the full reply payload.
 - Streaming RPCs: only the executed ID (no payload). Live stream frames
   live in the outbox, never duplicated in the dedup table.
@@ -778,8 +778,8 @@ each completed unit is acknowledged once.
 
 **Why fixed 16 KiB steps:** Both reply (`REPORT` / `GRANT` piggyback)
 and request (`ASM_REPORT`) bitmaps cover the 1 MiB unit in 64 fixed
-16 KiB steps (`REPAIR_STEP_BYTES`), independent of MTU (decision D6,
-REVIEW.md). Nothing on the wire is denominated in fragment counts.
+16 KiB steps (`REPAIR_STEP_BYTES`), independent of MTU. Nothing on the
+wire is denominated in fragment counts.
 - A **SET** bit means every byte of that 16 KiB step has arrived. The
   server frees pooled frames lying wholly inside it.
 - A **CLEAR** bit requests retransmission of already-sent pieces
@@ -815,7 +815,7 @@ outbox rotates each poll. Sending one fragment per turn prevents a full
 
 **Retention.** Sent fragments remain in pooled frame slots until freed
 by a step bitmap, the `GRANT` frontier, or expiry. The dedup table
-holds no payload for streaming RPCs (REVIEW.md R5).
+holds no payload for streaming RPCs.
 
 **Expiry.** An outbox is freed when either:
 - **Done:** every sent fragment is released and every unit is covered

@@ -24,7 +24,6 @@ This repository contains the `shinkansen` network engine, the `snode` storage no
 - `snode/` -- Storage node daemon (`snode`), benchmark driver (`snode-bench`), and offline checker (`snode-fsck`).
 
 Replication, erasure coding, and the NVMe passthrough backend are specified in the design docs and are not built yet.
-See [REVIEW.md](REVIEW.md) for the current queue of open work.
 
 ## Architecture Overview
 

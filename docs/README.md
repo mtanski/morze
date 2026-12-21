@@ -24,7 +24,6 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/metadata-store-v2.md](design/metadata-store-v2.md) | `SegmentStore` + `RedbMetaStore`: layout, barrier ordering, `MetaStore` trait, GC/scrub, torture suite T1-T7, and `flush.qnt` | 1-6 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
-| [REVIEW.md](../REVIEW.md) | Open work queue in burn-down order, standing decisions, and closed log | |
 
 Section numbers are stable within each document:
 - `design/platform.md`: system story (`1-9`), node engine (`4.x`), durability (`D1-D7`), node protocol (`P1-P11`), cluster contracts (`5.x`).

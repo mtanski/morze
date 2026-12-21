@@ -152,7 +152,7 @@ never pay slow start.
 - Server `StreamOutbox` (`client/session.rs`): pooled-frame retention
   cache freed by `REPORT`/`GRANT` bitmaps, `released_to`, or expiry.
 - `DedupTable`: replays stored small replies without re-running
-  handlers. Streaming entries hold no payload (REVIEW.md R5); in-flight
+  handlers. Streaming entries hold no payload; in-flight
   replays resume from the outbox and finished replays return
   `CODE_REPAIR_UNAVAILABLE`.
 - `InFlight`: holds small request payload and packet number until the
@@ -299,7 +299,7 @@ Per-datagram copy and payload-sized allocation accounting:
   `transport::pool`. Retransmits re-stamp packet number and CRC in
   place (`datagram_clones == 0`).
 - **Payload-free stream dedup:** streaming dedup entries store only the
-  executed ID (REVIEW.md R5).
+  executed ID.
 - **Reusable receive and scratch buffers:** eliminating per-round
   allocations removed glibc trim/fault churn completely.
 
@@ -508,9 +508,9 @@ overhead and bounded receive memory.
 - No per-frame ACKs and no per-frame loss detection.
 - Fixed 1 MiB units (`UNIT_BYTES`), fragmented to the session's
   negotiated frame size (17 fragments on loopback, 118 at MTU 9000,
-  745 at MTU 1500; decision D1, REVIEW.md).
+  745 at MTU 1500).
 - Fixed 64-bit repair bitmaps over 16 KiB steps (`REPAIR_STEP_BYTES`),
-  independent of MTU (decision D6, REVIEW.md).
+  independent of MTU.
 - Receivers grant units via `GRANT(request_id, first_unit, n_units,
   released_to)` on UDP or explicit slots on RDMA.
 - Grant-ahead re-grants when half the grant is consumed; completion
@@ -546,7 +546,7 @@ One accountant, four ownership levels:
 - Every credit-charged send accounts for its real datagram length. Full
   windows return `NoCredit`; single datagrams exceeding the window
   return `OverBudget`.
-- Streaming dedup entries hold no payload (REVIEW.md R5); outboxes hold
+- Streaming dedup entries hold no payload; outboxes hold
   pooled frames for sent fragments and bytes only for unsent pieces.
 - `StreamCompleted` returns only the delivered count; chunks were moved
   out by value as they completed.
@@ -704,7 +704,7 @@ Batching breaks through it in layers:
    release.
 2. **Wire v2:** 64-bit packet numbers, negotiated frame sizes, and a
    unified `GRANT` frame carrying window, frontier, and bitmaps.
-3. **Path-sized frames, fixed units and steps (D1, D6, REVIEW.md):**
+3. **Path-sized frames, fixed units and steps:**
    bulk frames negotiate to `min(63 KiB, mtu - 92)` so nothing
    IP-fragments, while units stay 1 MiB and repair bitmaps stay 64 bits
    over 16 KiB steps. `UNIT_END` stays distinct from `LAST` so

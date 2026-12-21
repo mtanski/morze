@@ -85,7 +85,6 @@ fn documents(root: &Path) -> BTreeMap<PathBuf, Doc> {
     let mut paths = under(&root.join("docs"), ".md");
     for extra in [
         "README.md",
-        "REVIEW.md",
         "models/shinkansen/README.md",
         "models/snode/README.md",
         "shinkansen/README.md",
@@ -148,6 +147,9 @@ fn resolve<'a>(
     let base = t.rsplit('/').next().unwrap_or("").to_owned();
     if !has_dir && base == "README.md" {
         return Ok(None); // ambiguous by design: many directories have one
+    }
+    if base == "REVIEW.md" {
+        return Ok(None); // local-only work queue, not tracked in the repo
     }
     if has_dir && !first_component_is_ours(root, &t) {
         return Ok(None); // another project's documentation
