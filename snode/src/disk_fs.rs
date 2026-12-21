@@ -219,15 +219,17 @@ impl DiskFs {
                 None => return,
                 Some(front) => match self.store.try_submit_put_gather(&front.id, &front.segments) {
                     Ok(Some(t)) => Step::Submitted(t),
-                    // Seal-blocked front record: submit blocking.
-                    // The seal drain is rare (once per segment) and
-                    // the FIFO queue cannot move until it seals.
-                    // ATTACHED mode never waits on the store: with
-                    // write-queue room the attached admission is
-                    // non-blocking (the seal's log frame leaves
-                    // fire-and-forget through the lane ring, see
-                    // diskio's `append_log_inner`); without room it
-                    // queues for a later round like any Full.
+                    // Seal-blocked front record: submit blocking so
+                    // the FIFO queue can seal and move on (rare:
+                    // once per segment). Without write-queue room in
+                    // attached mode, queue for a later round like any
+                    // Full. Note (R59): under `FlushPolicy::Delayed`
+                    // and `Plp` this does not synchronously fsync
+                    // metadata; under `Fsync` and `Durable`, diskio's
+                    // `seal_and_pick_inner` currently commits the
+                    // segment-state update with
+                    // `CommitDurability::Immediate` on the caller
+                    // (lane) thread.
                     Ok(None) if self.store.would_seal(front.bytes as usize) => {
                         if !self.attached.load(Ordering::Relaxed)
                             || !self.store.write_queue_full()

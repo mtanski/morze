@@ -74,6 +74,12 @@ enum DeviceFlushArg {
     Durable,
 }
 
+fn parse_bind_ip(s: &str) -> Result<String, String> {
+    s.parse::<std::net::IpAddr>()
+        .map(|_| s.to_string())
+        .map_err(|_| format!("bad --bind-ip: {s}"))
+}
+
 fn parse_qd(s: &str) -> Result<usize, String> {
     let qd: usize = s.parse().map_err(|_| format!("bad --qd: {s}"))?;
     if qd == 0 {
@@ -102,7 +108,7 @@ struct Cli {
     port: u16,
 
     /// Local bind address
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, default_value = "127.0.0.1", value_parser = parse_bind_ip)]
     bind_ip: String,
 
     /// Packet bearer: udp (BatchIoUring, default) or afxdp (AF_XDP)
@@ -917,7 +923,13 @@ fn main() {
     let counters_at_start = backend.fs.io_counters();
     let started = std::time::Instant::now();
 
-    let local: SocketAddr = format!("{}:{}", cfg.bind_ip, cfg.port).parse().unwrap();
+    let local: SocketAddr = match cfg.bind_ip.parse::<std::net::IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, cfg.port),
+        Err(e) => {
+            eprintln!("snode: bad --bind-ip {:?}: {e}", cfg.bind_ip);
+            std::process::exit(2);
+        }
+    };
 
     let limits = shinkansen::config::Limits {
         max_outstanding_smalls: cfg.qd,
@@ -1328,6 +1340,21 @@ mod tests {
         assert!(!cfg.trace, "--trace must default off");
         assert_eq!(mtu, None, "--mtu must default off (discover)");
         assert_eq!(bearer, BearerKind::Udp, "--bearer must default to udp");
+    }
+
+    #[test]
+    fn bind_ip_flag_parses_and_validates() {
+        let (cfg, _, _) = parse_args(&args(&["--mem", "--bind-ip", "127.0.0.1"])).unwrap();
+        assert_eq!(cfg.bind_ip, "127.0.0.1");
+        let (cfg, _, _) = parse_args(&args(&["--mem", "--bind-ip", "::1"])).unwrap();
+        assert_eq!(cfg.bind_ip, "::1");
+        for bad in ["not-an-ip", "999.0.0.1", "127.0.0.1:4242", ""] {
+            let err = match parse_args(&args(&["--mem", "--bind-ip", bad])) {
+                Err(e) => e,
+                Ok(_) => panic!("--bind-ip {bad:?} must be rejected"),
+            };
+            assert!(err.contains("--bind-ip"), "{err}");
+        }
     }
 
     #[test]
