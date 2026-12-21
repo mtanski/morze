@@ -4,6 +4,7 @@ members = [
     "blocks/cache",
     "blocks/http",
     "blocks/logging",
+    "blocks/mdb",
     "blocks/metrics",
     "laneio",
     "reactor",

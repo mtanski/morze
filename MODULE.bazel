@@ -31,6 +31,7 @@ crate.from_cargo(
         "//blocks/cache:Cargo.toml",
         "//blocks/http:Cargo.toml",
         "//blocks/logging:Cargo.toml",
+        "//blocks/mdb:Cargo.toml",
         "//blocks/metrics:Cargo.toml",
         "//laneio:Cargo.toml",
         "//reactor:Cargo.toml",

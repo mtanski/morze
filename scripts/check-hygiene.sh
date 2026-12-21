@@ -42,6 +42,7 @@ hot_dirs = (
     "laneio/src/",
     "shinkansen/src/",
     "blocks/cache/src/",
+    "blocks/mdb/src/",
 )
 forbidden_re = re.compile(r"\b(Mutex|RwLock|std::fs|eprintln!)\b")
 comment_re = re.compile(r"^\s*(//|/\*|\*)")

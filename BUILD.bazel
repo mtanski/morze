@@ -41,12 +41,14 @@ filegroup(
     name = "docs_files",
     srcs = glob([
         "docs/**/*.md",
+        "models/mdb.qnt",
         "models/shinkansen/README.md",
         "models/shinkansen/*.qnt",
     ]) + [
         "//blocks/cache:doc_sources",
         "//blocks/http:doc_sources",
         "//blocks/logging:doc_sources",
+        "//blocks/mdb:doc_sources",
         "//blocks/metrics:doc_sources",
         "//laneio:doc_sources",
         "//reactor:doc_sources",
