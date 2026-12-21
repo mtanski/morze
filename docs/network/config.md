@@ -1,449 +1,278 @@
 # Configuration reference
 
-The engine's enforceable limits: one struct (`shinkansen::config::
-Limits`), applied to a session with `Session::set_limits`, plus the
-flow window (`shinkansen::transport::Budget`), passed at session
-construction. Numbers that are not knobs are named constants in
-`shinkansen::config` (the table at the bottom). This file is the
-reference for the knobs and constants that exist; the reference
-test
-(`config_reference_lists_every_knob`, src/config.rs) reads this file
-and fails when a field or a constant name is missing, so it cannot
-drift from the code. The rule: a number is a knob
-only if the class of machine changes it and the wire does not depend
-on it; everything else is a constant.
+Every enforceable limit lives in `shinkansen::config::Limits` (applied
+with `Session::set_limits`) or `shinkansen::transport::Budget` (passed
+at session construction). Policy and wire values that do not vary by
+machine class are named `pub const` values in `shinkansen::config`.
+
+The unit test `config_reference_lists_every_knob` in `src/config.rs`
+reads this file and fails if any field or constant name is missing, so
+this reference cannot drift from the code.
 
 ## Knob or constant
 
-Two questions decide where a number lives:
+Why separate them: exposing wire-coupled or universal policy numbers
+as runtime knobs lets operators misconfigure nodes into incompatible
+wire shapes or unsafe behavior.
 
-- Does the class of machine change it? If no two machine classes
-  would set it differently, it is a constant.
-- Does the wire depend on it? If the wire depends on it, it is a
-  constant too: the unit size and the repair step fix the wire
-  layout -- 64 repair bits over 16 KiB steps cover the 1 MiB unit --
-  so a knob there would make the wire shape machine-dependent. The
-  frame size is no longer in this list: it is negotiated per session
-  from the path MTU (REVIEW.md R1, decision D1) under the wire cap below.
-
-Everything else is a knob: memory sizes (pool, windows, grants,
-floors, dedup), per-peer caps and rates, and the peer-table bound.
-Constants are named values in `shinkansen::config`, documented below,
-and covered by the drift test like knobs, so a constant is never a
-hidden limit either.
-
-design.md, N19
+- **Knob**: varies with machine class and does not change wire layout
+  (pool size, windows, grants, per-peer caps, ring depths).
+- **Constant**: identical on every machine class or fixed by the wire
+  (unit size, repair step, watermark percentages, blackhole limits).
 
 Rules:
 
-- A knob ships with the behaviour it configures. The frame pool,
-  grants, grant-ahead and watermarks are part of the bulk data path;
-  batch rings belong to the batched bearer.
-- `Limits::validate()` is called by `set_limits` and panics on an
-  inconsistent configuration: fail closed at startup, not under
-  load. It refuses `pool_bytes` below `SLOT_BYTES_BLK` +
-  `SLOT_BYTES_LAT` (one bulk slot plus one small slot: 65 536 +
-  4224 bytes), `pool_bytes` of zero, a `pool_bytes` below 8 x
-  `peer_floor_bytes` (the pool must fund eight peers' reserved
-  shares), a `peer_floor_bytes` above the peer ceiling
-  (`peer_ceiling_num` x `pool_bytes` / `peer_ceiling_den`: a
-  reserved share above the contested ceiling contradicts it), and
-  `grant_bytes_max` below
-  `UNIT_BYTES` x `GRANT_MIN_UNITS` (a grant must carry at least one
-  whole unit), `window_bytes_blk` below `FRAME_BYTES_MAX` + 72
-  (smaller than one bulk datagram at the wire cap: the window could
-  not carry even a single fragment). No rule ties the grant to the bulk window: the
-  window is the server's pacing budget across all streams, the grant
-  a per-stream setting on the client, and the pump paces any pairing.
-- The engine reports its effective limits (`Session::limits`) and
-  its counters (`flow_outstanding`, `flow_bytes_outstanding`,
-  `refused`, `dropped`, `unknown_stream_acks`, `tracked_peers`,
-  `is_blackholed`).
-- Loading from file is the node daemon's job (design/platform.md,
-  section 4.10); the crate's contract is the struct and `validate()`. A
-  loader must reject unknown keys: a typo must not silently keep a
-  default.
-- Precedence: built-in default, then the machine-class profile, then
-  the node's file, then per-node overrides.
+- `Limits::validate()` runs inside `set_limits` and panics on
+  inconsistent values so misconfigurations fail closed at startup.
+- Loading from disk is the node daemon's job
+  ([../design/platform.md](../design/platform.md), section 4.10).
+  Loaders must reject unknown keys.
+- Precedence: built-in default, machine-class profile, config file,
+  per-node overrides.
+- Effective values and counters are exposed via `Session::limits`,
+  `flow_outstanding`, `flow_bytes_outstanding`, `refused`, `dropped`,
+  `unknown_stream_acks`, `tracked_peers`, and `is_blackholed`.
+
+### Validation rules
+
+`validate()` rejects:
+
+- `pool_bytes == 0` or `pool_bytes < SLOT_BYTES_BLK + SLOT_BYTES_LAT`
+  (must hold at least one bulk slot and one small slot).
+- `pool_bytes < 8 * peer_floor_bytes` (must fund eight peer floors).
+- `peer_floor_bytes > peer_ceiling_num * pool_bytes / peer_ceiling_den`
+  (a reserved floor cannot exceed the contested ceiling).
+- `grant_bytes_max < UNIT_BYTES * GRANT_MIN_UNITS` (a grant must cover
+  at least one whole unit).
+- `window_bytes_blk < FRAME_BYTES_MAX + 72` (must carry at least one
+  bulk fragment at the wire cap).
+- `rx_buffers` outside `16..=4096` or `tx_slots` outside `1..=1024`.
+
+No rule ties `grant_bytes_max` to `window_bytes_blk`: the window is
+the server's pacing budget across all streams, while the grant is a
+per-stream client setting.
 
 ## The flow window: `Budget`
 
-| Field | Unit | `Budget::new(frames, size)` sets it to | What it bounds |
+Why bytes as well as frames: one frame can be as large as the bearer's
+`max_packet`, not just the nominal `frame_size`. Counting frames alone
+under-counts the window by up to `max_packet / frame_size`.
+
+| Field | Unit | `Budget::new(frames, size)` | What it bounds |
 | --- | --- | --- | --- |
-| `max_unacked_frames` | frames | the first argument | frames (datagrams) in flight on the flow |
-| `frame_size` | bytes | the second argument | the nominal frame size (the accounting unit of record) |
-| `max_bytes` | bytes | `max_unacked_frames` x `frame_size` | the sum of the datagram lengths in flight, headers included. Set it explicitly with `Budget::with_max_bytes` |
+| `max_unacked_frames` | frames | first argument | Frames (datagrams) in flight on the flow. |
+| `frame_size` | bytes | second argument | Nominal frame size (accounting unit). |
+| `max_bytes` | bytes | `max_unacked_frames * frame_size` | Sum of in-flight datagram lengths, headers included. Override with `Budget::with_max_bytes`. |
 
-Why bytes as well as frames: one message is one
-frame and a frame may be as large as the bearer's `max_packet`, not
-the nominal `frame_size`, so a frame count alone under-counts the
-window by up to `max_packet / frame_size`. Every credit-charged send
-(requests, streaming messages, their retransmits) charges its real
-datagram length and returns it with the credit; small replies and
-ACKs are numbering-only and charge nothing.
-
-A datagram that alone exceeds `max_bytes` can never be sent:
-`SubmitError::OverBudget` (a misconfigured window; nothing is
-charged). A full window is `SubmitError::NoCredit` (transient).
-
-`Budget::new` therefore bounds bytes at frames x frame_size. If your
-datagrams are larger than `frame_size` (a stream message may be as
-large as the bearer's `max_packet`), set `max_bytes` explicitly with
-`Budget::with_max_bytes`; otherwise the window is smaller in bytes
-than the frame count suggests, and a datagram larger than the whole
-byte window is refused with `OverBudget`.
+Every credit-charged send charges its real datagram length and returns
+it when released. Small replies and ACKs are numbering-only. A
+datagram exceeding `max_bytes` returns `SubmitError::OverBudget`; a
+full window returns `SubmitError::NoCredit`.
 
 ## Session limits: `Limits`
-
-Defaults below; the "Protects" column says what happens when the
-limit is hit.
 
 ### Per peer
 
 | Field | Unit | Default | Range | Protects |
 | --- | --- | --- | --- | --- |
-| `peer_ceiling_num` | numerator | 1 | 1..=`peer_ceiling_den` | one client's share of the POOL, in bytes of held frames: with another peer holding frames, a client may hold at most `num/den` of `pool_bytes` in held frames (bulk holds no shared-window frames any more, so the ceiling is a byte budget, not a frame count) |
-| `peer_ceiling_den` | denominator | 4 | >= 1 | the same fraction's scale |
-| `peer_max_streams` | count | 64 | >= 1 | server memory: concurrent streaming RPCs per peer. A stream past the cap is refused with `RESOURCE_EXHAUSTED` (0x0FF3), not queued |
-| `peer_max_pending` | count | 64 | >= 1 | the deferred-request table a client can pin; past the cap a request is refused with `RESOURCE_EXHAUSTED` |
-| `max_tracked_peers` | peers | 4096 | >= 1 | the per-peer table itself (windows, blackholes). Past it, the least recently active peer that holds nothing is evicted; if every peer holds something, a new peer's datagrams are dropped and counted |
-| `pool_bytes` | bytes | 1 GiB (1073741824) | >= `SLOT_BYTES_BLK` + `SLOT_BYTES_LAT` | node RAM: every frame comes from here. The frame pool (`transport::pool`) funds its slots from this budget; slots commit storage on first use, so the default is not resident until traffic runs. A pool that cannot fund one bulk slot plus one small slot is refused. The streaming outbox caches each sent fragment in a pooled bulk slot, so the budget must cover a stream's window; a pool too small for the window stalls the pump until acks release frames (a window of one frame needs one bulk slot). Retention is charged in bytes: a sent piece's bytes return to its peer's account when its frame is released, charged at the piece's REAL datagram length (was a flat 64 KiB slot quantum, which over-charged small frames 40x at MTU 1500) |
-| `grant_bytes_max` | bytes | 16 MiB (16777216) | >= `UNIT_BYTES` x `GRANT_MIN_UNITS` | client memory: one stream's outstanding units, in bytes. A whole number of units is granted; the client sends the grant (a GRANT frame) when it submits a streaming RPC, drops a fragment of an ungranted unit, and tops the grant up once half of it has been delivered, so a stream is unbounded in length while its outstanding units stay within the grant |
-| `window_bytes_blk` | bytes | 16 MiB (16777216) | >= `FRAME_BYTES_MAX` + 72 | server memory: the bulk class's own window -- the bytes of sent-but-not-released streaming fragments across all streams. Separate from the shared packet window, so a full bulk window is bounded in bytes and small RPCs are never behind it; the pump holds a fragment back while its datagram would not fit. A fragment's bytes return when its pooled frame is released (a bitmap, the GRANT-carried frontier, or expiry) |
-| `peer_floor_bytes` | bytes | 2 MiB (2097152) | pool >= 8 x this, and this <= the peer ceiling (`peer_ceiling_num` x `pool_bytes` / `peer_ceiling_den`) | one client's reserved share of the pool: at the pause watermark level a peer that holds less than this keeps being served while other peers' new streams are refused. A pool that cannot fund eight floors, or a floor above the contested ceiling, is refused |
-| `rx_buffers` | count | 256 | 16..=4096 | bearer receive arena depth (provided-buffer ring entries = arena buffers): the aggregate in-flight datagram window per bearer, shared by all peers on the lane. Size to the environment: buffers x max_packet should cover bandwidth x assembly hold time (~1 ms at saturation); on fast devices that is tens of MiB per lane. Too small starves the ring (kernel drops, ENOBUFS re-arm churn); validated at bind. On a path-aware bind (`BatchIoUring::bind_for_path`) this is the FLOOR, not the count: the ring is sized from the discovered path MTU -- slot = `round_up(frame + 64, 4096)`, count = `max(rx_buffers, ceil(max(UNIT_BYTES, window_bytes) / frame))` rounded up to the power of two, capped 4096 (a receiver holds each fragment as a zero-copy ring view until its unit completes, so the WINDOW's frames must fit the ring, not one unit's -- REVIEW.md R16: at depth 64 the bench held 512 reply fragments against a one-unit 256-slot ring and overflowed it). `window_bytes` is each caller's own legal in-flight byte ceiling: the bench passes `clients x inflight x size` (its reply depth), the snode server passes `min(peer_max_streams x UNIT_BYTES, assembly_bytes_per_peer)` (its request-assembly bound); windows at or under one unit keep the one-unit numbers: 256 x 64 KiB on loopback, 256 x 12 KiB at MTU 9000, 1024 x 4 KiB at MTU 1500 -- the bench's 4 MiB window asks 512 x 12 KiB at MTU 9000 and the server's 16 MiB bound 2048 x 12 KiB there, 512 x 64 KiB on loopback |
-| `tx_slots` | count | 64 | 1..=1024 | bearer TX pipeline depth: send runs in flight in the kernel. Pipeline depth, not a client count (slots recycle per completion; a slot carries a whole GSO run) |
-| `assembly_bytes_per_peer` | bytes | 16 MiB (16777216) | >= 0 (0 = unlimited) | per-peer cap on assembly-held bytes (fragmented requests awaiting completion): bounds how much of the RX arena one peer can pin. Over-cap admission expires the peer's oldest assembly (admit-skip records the expiry error); the client retransmits and repair resumes |
-| `dedup_max_entries_per_peer` | count | 65,536 | >= 0 (0 = unlimited) | dedup-table memory per peer: the most live entries (stored replies and executed-id markers together) one peer may hold. Over the cap the oldest entry is evicted (REVIEW.md R3); a re-send of an evicted id inside its deadline is never `CODE_ID_EXPIRED` -- a held reply replays, an idempotent op re-runs once, a non-idempotent one is refused `CODE_REPAIR_UNAVAILABLE` |
-| `dedup_bytes_per_peer` | bytes | 64 MiB (67108864) | >= 0 (0 = unlimited) | dedup-table memory per peer: the most reply-body bytes one peer's stored single replies may hold, evicted oldest first. Payload-less streamed markers count zero bytes and are bounded by the entry cap instead |
+| `peer_ceiling_num` | numerator | 1 | `1..=peer_ceiling_den` | Contested share of `pool_bytes` held by one peer when another peer also holds frames. |
+| `peer_ceiling_den` | denominator | 4 | `>= 1` | Scale of the contested ceiling fraction. |
+| `peer_max_streams` | count | 64 | `>= 1` | Concurrent streaming RPCs per peer. Excess streams return `RESOURCE_EXHAUSTED` (0x0FF3). |
+| `peer_max_pending` | count | 64 | `>= 1` | Deferred requests one peer may pin. Excess requests return `RESOURCE_EXHAUSTED`. |
+| `max_outstanding_smalls` | count | 32 | `>= 1` | Hard ceiling on un-replied small requests per session. Sizes the dedup ring. |
+| `max_tracked_peers` | peers | 4096 | `>= 1` | Per-peer state table bound. Evicts the least-active idle peer; drops new peers if all hold state. |
+| `pool_bytes` | bytes | 1 GiB | `>= SLOT_BYTES_BLK + SLOT_BYTES_LAT` | Total frame-pool RAM. Slots commit on first use and account real datagram length. |
+| `grant_bytes_max` | bytes | 16 MiB | `>= UNIT_BYTES * GRANT_MIN_UNITS` | Client memory for one stream's outstanding units. Re-granted once half is delivered. |
+| `window_bytes_blk` | bytes | 16 MiB | `>= FRAME_BYTES_MAX + 72` | Server bulk window: sent-but-unreleased streaming fragment bytes across all streams. Separate from the latency window. |
+| `peer_floor_bytes` | bytes | 2 MiB | `pool >= 8 * floor`, `floor <= ceiling` | Reserved pool share per peer. Peers under their floor keep admitting at the pause watermark. |
+| `rx_buffers` | count | 256 | `16..=4096` | Bearer RX provided-buffer ring depth. On `BatchIoUring::bind_for_path`, acts as a floor scaled up to fit the path MTU and legal in-flight window. |
+| `tx_slots` | count | 64 | `1..=1024` | Bearer TX pipeline depth (in-flight kernel send runs, each carrying a GSO run). |
+| `assembly_bytes_per_peer` | bytes | 16 MiB | `>= 0` (0 = unlimited) | Per-peer cap on fragmented-request assembly bytes. Over-cap expires the oldest assembly. |
+| `dedup_max_entries_per_peer` | count | 65,536 | `>= 0` (0 = unlimited) | Max live dedup entries per peer (stored replies plus payload-less markers), evicted oldest first. |
+| `dedup_bytes_per_peer` | bytes | 64 MiB | `>= 0` (0 = unlimited) | Max reply-body bytes held in a peer's dedup table, evicted oldest first. |
 
-Notes on the admission rules:
+Key admission rules:
 
-- The peer ceiling is *contested*: a peer that is the only one with
-  frames outstanding may use the whole pool. The cap bites only
-  when a second peer also holds frames, which is exactly when
-  fairness matters. The ceiling is in BYTES of held frames:
-  `peer_ceiling_num x pool_bytes / peer_ceiling_den`. The gate is
-  checked per fragment, so a unit that crosses the ceiling mid-unit
-  still drains: a contested peer holds at most the ceiling plus one
-  unit's fragments. Retransmits bypass it: repair traffic must
-  never be blocked by it.
-- Admission is receiver-paced by dynamic-threshold caps
-  (design.md N24): the server advertises occupancy + shared
-  free window per peer. There is no static rate bucket and no
-  per-client balance: idle window capacity is burstable by
-  whoever is active, and contention converges everyone to
-  their occupancy + allowance floor. Replays of recorded
-  replies spend nothing (their slot is already held).
-- Refusals ARE recorded in the dedup window (the base must advance
-  over a refused seq, or every successor parks); a refused
-  request's handler does not run, and a re-send of the same id
-  replays the recorded refusal -- callers retry under a fresh id
-  (sequential-ids.md).
-- `peer_max_streams` is applied when dispatch learns the reply is a
-  stream (from the handler's outcome), so the handler has run for a
-  refused stream; what the cap bounds is the outbox memory, and no
-  message is sent for it.
-- Clients track nothing per peer: a client has one peer, its server.
-  The counters and blackhole state are server-side.
-- An ACK for a streaming RPC the server does not hold is ignored and
-  counted in `unknown_stream_acks`, never in `errors`: a correct
-  client sends those too (the ACK for a refused stream, a late
-  duplicate). It releases nothing and is not part of the garbage
-  window.
-- The garbage thresholds that blackhole a peer are constants, not
-  knobs -- see the table below.
+- **Contested ceiling**: an uncontested peer may use the whole pool.
+  The ceiling applies only when a second peer also holds frames.
+  Retransmits bypass it so repair never stalls.
+- **Dynamic-threshold admission**: the server advertises occupancy
+  plus shared free window per peer (design.md, N24). There is no
+  static rate bucket. Replays spend nothing.
+- **Refusals are recorded**: a refusal must advance the dedup base so
+  later seqs do not park forever (sequential-ids.md). Re-sends replay
+  the refusal; callers retry under a fresh id.
+- **Stream cap timing**: `peer_max_streams` is checked when dispatch
+  sees a streaming outcome, bounding outbox memory and preventing
+  data transmission.
+- **Unknown stream ACKs**: ignored and counted in
+  `unknown_stream_acks`, never as errors.
 
 ### Dedup and expiry
 
-Dedup retention is not a knob (REVIEW.md R3): an entry lives until
-its request's own deadline plus `OUTBOX_DEADLINE_GRACE_MS` (the
-skew grace), and within that by two per-peer budgets evicted
-oldest first -- `dedup_max_entries_per_peer` entries whatever
-their payload, `dedup_bytes_per_peer` of stored reply bodies
-(payload-less streamed markers count zero bytes and are bounded
-by the entry cap instead). The gate's order of decisions: the
-request's own deadline decides first -- past it the request is
-refused `CODE_ID_EXPIRED` whatever the table holds; inside it a
-held entry replays for both idempotency classes, below the base
-with nothing held an idempotent request re-runs once and a
-non-idempotent one is answered `CODE_REPAIR_UNAVAILABLE`, never
-run twice (protocol.md section 6, sequential-ids.md).
+An entry lives until its request deadline plus
+`OUTBOX_DEADLINE_GRACE_MS`, bounded earlier by
+`dedup_max_entries_per_peer` and `dedup_bytes_per_peer`. Gate order:
 
-### Too small / too large
+1. Past the request deadline: return `CODE_ID_EXPIRED`.
+2. Inside the deadline with a held entry: replay the stored reply.
+3. Below the base with nothing held: re-run idempotent ops once;
+   refuse non-idempotent ops with `CODE_REPAIR_UNAVAILABLE`.
 
-For each memory knob: too small is what the operator sees, too large
-is RAM the node does not have.
+### Sizing guidance (too small vs too large)
 
-- `pool_bytes`: too small -- `validate()` refuses at startup (a pool
-  that cannot fund one bulk slot plus one small slot, a pool below 8 x
-  `peer_floor_bytes`), and a pool too small for the window stalls the
-  pump until acks release frames; at the pause watermark level
-  (70%) peers over their floor see new streams refused with OVERLOADED,
-  at 85 the pump admits nothing new, at 95 every live bulk stream is
-  ended with an OVERLOADED final unit. Too large: RAM the node does not
-  have -- pages commit on first use, so a big number is not resident
-  until traffic runs, but the OS can still be asked to page it in.
-- `window_bytes_blk`: too small: the pump holds a fragment back while
-  its datagram would not fit -- the stream stalls, and the repair
-  timer paces it (the 50 ms report fires every time the window is
-  freed early), which raises the control-frame ratio on the bulk
-  class. Too large: sent-but-not-released fragments are bounded by
-  it -- bytes the node does not have.
-- `grant_bytes_max`: too small -- validation refuses a grant below
-  one whole unit, and a small grant re-grants constantly (once half
-  of it is delivered, the client sends a new GRANT); the stream
-  stalls between re-grants and the client holds fewer outstanding
-  units. Too large: RAM the client does not have -- every unit it
-  granted and has not acked is up to 1 MiB of client state.
-- `peer_floor_bytes`: too small: a near-empty floor means the
-  pause level admits new streams for nearly every peer, so the pool
-  is pushed past its watermarks and refused streams arrive as
-  OVERLOADED replies; the reserved share is what eight peers can
-  each claim, so a pool that cannot fund eight floors is refused at
-  startup. Too large: a floor above the contested ceiling is
-  refused at startup (and a big reserved share shrinks the pool's
-  free bytes while many peers hold it).
-- The peer ceiling (`peer_ceiling_num` x `pool_bytes` / `peer_ceiling_den`):
-  too small is not a refusal -- it is the fairness cap biting: with
-  another peer holding frames, a peer is held to the ceiling no
-  matter what it needs, so it stalls at the ceiling mid-unit; the
-  repair timer paces the stream. Too large means a peer can hold
-  nearly the whole pool and other clients lose frames.
+| Knob | Too small | Too large |
+| --- | --- | --- |
+| `pool_bytes` | Refused by `validate()`, or stalls pump until ACKs arrive; watermarks trip early (`OVERLOADED`). | Reserves more virtual capacity than node RAM (pages commit lazily). |
+| `window_bytes_blk` | Pump holds fragments back; 50 ms repair timer drives progress and raises control/data ratio. | More RAM pinned by sent-but-unreleased fragments. |
+| `grant_bytes_max` | Constant re-grants stall the stream between round trips. | More client memory per granted unit (up to 1 MiB each). |
+| `peer_floor_bytes` | Pause level admits almost everyone, pushing the pool into shrink/shed. | Refused above ceiling; shrinks free pool under multi-peer load. |
+| Peer ceiling | Contested peer stalls mid-unit; repair timer paces it. | One peer can starve other clients of pool frames. |
+
 ## Constants
 
-Named `pub const` values in `shinkansen::config`. They are not knobs
-and no profile sets them: either the class of machine would not
-change the number, or the wire or a policy depends on it.
+Named `pub const` values in `shinkansen::config`. Profiles never
+override these.
 
-| Constant | Value | What it fixes | Why it is a constant |
+| Constant | Value | Purpose | Why constant |
 | --- | --- | --- | --- |
-| `OUTBOX_GRACE_MS` | 60 000 | the long outbox/queue clock for state with no deadline of its own: deadline-less (0) streaming outboxes idle out on `OUTBOX_IDLE_MS`, and parked-request and deferred-pending queue entries age out this long after they were parked or submitted (their unacked credits and bytes release with them). A streamed outbox whose request deadline has PASSED no longer waits on this: it retires at `OUTBOX_DEADLINE_GRACE_MS` | a dead client's bytes should not outlive a minute anywhere |
-| `OUTBOX_DEADLINE_GRACE_MS` | 1 000 | a streamed reply outbox whose request deadline has passed retires at deadline + this, not deadline + `OUTBOX_GRACE_MS` (REVIEW.md R16): a streamed reply is never replayed (the dedup entry is `StoredReply::Streamed`, payload-less), so a timed-out client's outbox serves nothing -- it only holds the peer's window frames and its `peer_max_streams` slot, and holding those 60 s turned a 10 s deadline stall into a ~60 s `CODE_RESOURCE_EXHAUSTED` outage (field, 2026-12-18). The client drops every fragment of a request it has timed out, so nothing it would have taken is lost. The grace is the clock-skew bound: the deadline is absolute on the wire, in the client's clock; a server whose clock runs behind its client's holds the outbox up to the skew past the client's own timeout, and 1 s covers NTP-disciplined skew (single-digit ms) a hundred times over | short: the deadline is the client's own, and replies after it are dropped at the client anyway; the same bound the request-assembly path already applies |
-| `OUTBOX_IDLE_MS` | 60 000 | streaming outboxes with no deadline (0): expiry this long after the last send, retransmit, or ACK that newly acked something, so a dead client cannot hold the window forever. Not activity: a poll, or an ACK that acks nothing new. An outbox that has not sent yet is never expired by idleness (it holds no credits; a stream queued behind a full window still goes out when the window frees) | the same policy |
-| `ASSEMBLY_EXPIRY_GRACE_MS` | 1 000 | fragmented-request assemblies expire at header deadline + this; on expiry the seq is admitted as failed (`CODE_ID_EXPIRED` recorded) and parked successors drain, so one lost fragment cannot wedge the session window forever (retransmit usually fills the gap first; expiry is the backstop) | short: the deadline is the client's own, and replies after it are dropped at the client anyway |
-| `REPAIR_AGE_BOUND_MS` | 60 000 | a seq whose assembly silence-expired while the client was still repairing it parks the window base until the repair lands or the client gives up: with a header deadline on record the give-up is that deadline + `ASSEMBLY_EXPIRY_GRACE_MS`, without one (the header was lost with the first fragment) it is the assembly's expiry + this; at the give-up the session's expiry sweep records the fatal and the window drains past | a minute of lost repairs in a row is not a repairable path, and a client without a header deadline on record cannot be timed out by its own deadline |
-| `LIMIT_REPEAT_MS` | 1 000 | while a peer's advertised cap is below the ceiling, its LIMIT frame repeats at this interval (a single lost LIMIT would otherwise leave the client on a stale higher cap, overrunning the receiver) | 1 Hz per limited peer is negligible traffic; faster repeats buy little |
-| `PEER_MALFORMED_MIN_PER_S` | 1000 | malformed datagrams in one second that blackhole a peer | a bigger box is not more tolerant of garbage |
-| `PEER_MALFORMED_PCT` | 1 | the garbage share (percent) that blackholes a peer, once it has sent at least 10 000 datagrams in the second (a percentage needs a sample) | the same |
-| `PEER_BLACKHOLE_MS` | 1000 | how long a blackholed peer's datagrams are dropped at the door. Each repeat doubles the penalty up to 60 s; a clean second restores the base | the same |
-| `UNIT_BYTES` | 1 MiB | the largest streaming unit (one reply message) body, at every MTU; a fragment claiming `offset + body` past it is malformed, and the server's splitter refuses larger bodies | the wire depends on it: 64 repair steps of 16 KiB (`REPAIR_STEP_BYTES`) cover it, so no class of machine changes it |
-| `FRAME_BYTES_MAX` | 63 KiB | the wire cap on one blk DATA frame payload (one fragment); 63, not 64 KiB: with the 36-byte datagram header, the 17-byte frame header and the 11-byte reply header, 64 KiB would exceed UDP's 65 507-byte datagram limit. The LIVE frame size is a per-session value, negotiated in HELLO/HELLO_ACK as the smaller offer (D1): `min(63 KiB, mtu - 92)`, bounds 1024..=64512 -- 64512 on loopback, 8908 at MTU 9000, 1408 at MTU 1500. `FRAME_BYTES_BLK` survives as a deprecated alias equal to this; new code that means "the size of a frame" reads the session | the cap is a wire bound; the live size follows the path |
-| `PATH_MTU_DEFAULT` | 65536 | the path MTU a session assumes when nothing better is known (the loopback MTU: a 64 KiB frame is one datagram, no IP fragments). A path-aware bearer reports better (`BatchIoUring::bind_for_path`: loopback 65536; a bound interface's MTU; an unspecified bind reads the `SNODE_MTU` environment variable (1280..=65536) or defaults to 1500). `Session::set_path_mtu` may set it before the handshake; the binaries' `--mtu` flag overrides discovery | the frame derives from it (D1); the loopback default is what a test bench means |
-| `FRAME_BYTES_LAT` | 4 KiB (4096) | the wire's small (latency) frame: the largest DATA payload a `lat` datagram carries. The pool's small slot (`transport::pool::SLOT_BYTES_LAT`) is sized from it | the wire depends on it: every `lat` frame is one slot |
-| `GRANT_MIN_UNITS` | 1 | grants are whole units: the minimum a grant carries is one unit | the wire's unit granularity, not hardware |
-| `REPAIR_STEP_BYTES` | 16 KiB | the bytes one bit of a repair bitmap stands for (D6): both repair bitmaps -- the request's (ASM_REPORT) and the reply's (REPORT and the GRANT piggyback) -- are 64 bits over steps of this many bytes of a unit, whatever the frame size; bit k SET = every byte of step k is held. A repair re-sends whole steps, so the step is the amplification under loss: at MTU 1500 one lost 1.4 KiB frame re-sends the 12-13 frames of its step (16-18 KiB) | the wire depends on it: 64 x 16 KiB is the whole 1 MiB unit, and the bitmap is 64 bits on the wire |
-| `PUSH_BACKLOG_BYTES` | 4 MiB | push backpressure in bytes of UNSENT body: `drain_push` stops draining a producer's channel once the outbox's unsent backlog (held batch included) reaches this. Was 64 pieces, which meant 4 MiB at the loopback frame but 90 KiB at MTU 1500 | the bound that must reach a producer before its memory grows; loopback behaviour unchanged (64 x ~64 KiB = 4 MiB) |
-| `GRANT_AHEAD_NUM` / `GRANT_AHEAD_DEN` | 1 / 2 | the re-grant trigger: the client re-grants once at least this fraction of its outstanding grant has been delivered | a liveness rule so the sender does not run dry; not hardware |
-| `RING_SETUP_RETRY_DELAYS_MS` | 10, 20, 40, 80, 160, then 250 x6 (1.81 s total) | the bearer bind's transient-ENOMEM retry ladder (REVIEW.md R18): on `ErrorKind::OutOfMemory` the ring / provided-buffer-ring setup shared by `BatchIoUring::bind`, `bind_with_sizing` and `bind_for_path` retries whole after each delay -- 12 attempts, ~2 s -- and returns the error as-is past the ladder; every other error returns at once. io_uring setup returns ENOMEM transiently under kernel memory pressure (captured killing 15 of 15 guard binds and 3 of 8 negotiation runs under load 5-10), so a bounded retry turns a startup kill into a short wait | the bound must be stated and small: the constructors run at startup on the caller's thread, a blocked start is visible, and pressure outlasting 2 s is not this engine's problem to wait out |
-
-`FRAGMENTS_MAX` (32, the old cap on fragments per unit and the width
-of the 32-bit repair bitmap) is deleted: a unit has as many fragments
-as its frame size implies (17 / 118 / 745 at the three MTUs above),
-and repair is denominated in 16 KiB steps (`REPAIR_STEP_BYTES`), not
-frames (REVIEW.md R1 step 4, decision D6).
-| `UNIT_REPAIR_AFTER_MS` | 50 | the repair timer: how long an incomplete unit waits before the client reports its fragment bitmap so the server can re-send exactly the missing fragments | a conservative default until RTT sampling exists |
-| `REPAIR_BACKOFF_MAX_SHIFT` | 6 | the shift cap of the two repair backoff ladders (REVIEW.md R25): the client's repeated-report interval and the server's repeat-suppression window double per unchanged repeat and stop growing here; the intervals themselves are bounded by the PTO ceiling (250 ms) regardless, so this only bounds the shift arithmetic | a liveness rule: a repair that never lands must still be retried, so the ladder saturates instead of growing forever |
-| `WATERMARK_PAUSE_PERCENT` / `WATERMARK_SHRINK_PERCENT` / `WATERMARK_SHED_PERCENT` / `WATERMARK_RESUME_PERCENT` | 70 / 85 / 95 / 50 | the pool watermarks, in percent of `pool_bytes` in use: at 70 the pause level admits new streams only from peers under their floor, at 85 the shrink level admits no new streams, at 95 the shed level ends every live bulk stream with an OVERLOADED final unit; the level falls back to none only below the 50 percent resume mark (hysteresis) | overload policy, not hardware |
-| `SOCKET_BUFFER_BYTES` | 4 MiB | kernel socket buffer requested at bearer bind (`SO_RCVBUF`/`SO_SNDBUF`): burst absorption past the io_uring provided-buffer ring. The kernel doubles the request and caps it at `net.core.rmem_max`/`wmem_max` | measured no benefit above 4 MiB at current inflight windows (outstanding traffic cannot fill more, and zero receive drops occur at 4 MiB in clean runs); deeper queues worsen stall recovery; `SNODE_SOCKBUF_BYTES` env override (clamped [64KiB, 256MiB]) for deeper-inflight A/B |
-| `DEDUP_MAX_ENTRIES_PER_PEER` | 65 536 | the dedup table's per-peer ENTRY budget (REVIEW.md R3): the most live entries one peer holds, stored replies and executed-id markers together, whatever their payload. Over the cap the oldest entry is evicted; a re-send of an evicted id inside its deadline is never `CODE_ID_EXPIRED` -- a held reply replays, an idempotent op re-runs once, a non-idempotent one is refused `CODE_REPAIR_UNAVAILABLE` | retention must be bounded: at 80K ops/s a 10 s deadline alone would be 800K entries per peer |
-| `DEDUP_BYTES_PER_PEER` | 64 MiB (67108864) | the dedup table's per-peer BYTE budget (REVIEW.md R3): the most reply-body bytes one peer's stored single replies hold, evicted oldest first. Payload-less markers (`StoredReply::Streamed`) account zero bytes and are bounded by `DEDUP_MAX_ENTRIES_PER_PEER` instead | the same: reply bodies are the bytes the table actually holds |
+| `OUTBOX_GRACE_MS` | 60 000 | Lifetime for deadline-less queues, parked requests, and deferred entries. | A dead client's bytes should not outlive a minute. |
+| `OUTBOX_DEADLINE_GRACE_MS` | 1 000 | Grace past a streamed reply's expired deadline before retiring its outbox. | Streamed replies are never replayed; 1 s covers NTP clock skew while freeing the slot promptly. |
+| `OUTBOX_IDLE_MS` | 60 000 | Idle expiry for deadline-less streaming outboxes (since last send, retransmit, or advancing ACK). | Same dead-client bound. |
+| `ASSEMBLY_EXPIRY_GRACE_MS` | 1 000 | Grace past header deadline before expiring an incomplete request assembly. | Client drops replies past its deadline anyway. |
+| `REPAIR_AGE_BOUND_MS` | 60 000 | Max age for a headerless repairing assembly before fatal conversion. | Prevents a wedged base when no deadline is on record. |
+| `LIMIT_REPEAT_MS` | 1 000 | Repeat interval for `LIMIT` frames while a peer is capped below ceiling. | Recovers from a lost `LIMIT` at negligible 1 Hz cost. |
+| `PEER_MALFORMED_MIN_PER_S` | 1 000 | Malformed datagrams per second that trigger a peer blackhole. | Hardware size does not change garbage tolerance. |
+| `PEER_MALFORMED_PCT` | 1 | Malformed percentage (over >= 10 000 datagrams/s) that triggers a blackhole. | Same policy. |
+| `PEER_BLACKHOLE_MS` | 1 000 | Base drop duration for a blackholed peer (doubles per repeat up to 60 s). | Same policy. |
+| `UNIT_BYTES` | 1 MiB | Maximum streaming unit body size at every MTU. | Fixed by wire: 64 repair bits x 16 KiB steps = 1 MiB. |
+| `FRAME_BYTES_MAX` | 63 KiB | Wire cap on one bulk `DATA` fragment payload (fits UDP 65 507-byte limit with headers). | Wire bound; live frame size derives from path MTU. |
+| `FRAME_BYTES_BLK` | `FRAME_BYTES_MAX` | Deprecated alias for `FRAME_BYTES_MAX`; read live size from the session. | Compatibility alias. |
+| `PATH_MTU_DEFAULT` | 65 536 | Assumed path MTU when none is discovered (loopback). Override via `SNODE_MTU` or `--mtu`. | Safe default for local tests. |
+| `FRAME_BYTES_LAT` | 4 KiB | Max `DATA` payload for a latency-class datagram; sizes `SLOT_BYTES_LAT`. | Every `lat` frame is one slot. |
+| `GRANT_MIN_UNITS` | 1 | Minimum grant size in whole units. | Wire unit granularity. |
+| `REPAIR_STEP_BYTES` | 16 KiB | Bytes represented by one bit in a 64-bit repair bitmap (`REPORT` / `ASM_REPORT`). | Fixed by wire: 64 x 16 KiB covers 1 MiB. |
+| `PUSH_BACKLOG_BYTES` | 4 MiB | Unsent-body backpressure threshold for `drain_push` channels. | Keeps producer memory bounded independently of MTU. |
+| `GRANT_AHEAD_NUM` / `GRANT_AHEAD_DEN` | 1 / 2 | Fraction of outstanding grant delivered before the client re-grants. | Liveness rule so the sender does not run dry. |
+| `RING_SETUP_RETRY_DELAYS_MS` | 10..250 (1.81 s total) | Retry ladder for transient `ENOMEM` during `io_uring` ring setup. | Bounded startup retry under kernel memory pressure. |
+| `UNIT_REPAIR_AFTER_MS` | 50 | Delay before reporting an incomplete unit's repair bitmap. | Conservative default until RTT sampling lands. |
+| `REPAIR_BACKOFF_MAX_SHIFT` | 6 | Shift cap for repeated-report and repeat-suppression backoff ladders. | Prevents unbounded shift arithmetic; capped by PTO ceiling. |
+| `WATERMARK_PAUSE_PERCENT` / `WATERMARK_SHRINK_PERCENT` / `WATERMARK_SHED_PERCENT` / `WATERMARK_RESUME_PERCENT` | 70 / 85 / 95 / 50 | Pool watermark thresholds with hysteresis: pause (70%), shrink (85%), shed (95%), resume (< 50%). | Overload policy, not hardware. |
+| `SOCKET_BUFFER_BYTES` | 4 MiB | Requested `SO_RCVBUF`/`SO_SNDBUF` at bind (override with `SNODE_SOCKBUF_BYTES`, 64 KiB..=256 MiB). | Deeper queues worsen stall recovery without clean-run gain. |
+| `DEDUP_MAX_ENTRIES_PER_PEER` | 65 536 | Default per-peer dedup entry budget. | Bounds retention at high op rates. |
+| `DEDUP_BYTES_PER_PEER` | 64 MiB | Default per-peer dedup reply-body byte budget. | Bounds stored reply bytes. |
 
 ## Server flags: the read-side CRC gate
 
-The store checksums every record's payload on WRITE, always; the
-server binary exposes one flag for the READ side, where the same
-checksum is re-verified as each record comes back off the device
-(`diskio::store::StoreConfig::verify_on_read`). The effective value
-is on the ready line as `"verify_read_crc":true|false`.
+Writes always checksum every record. One flag controls whether reads
+re-verify that payload checksum off disk
+(`verify_on_read`), printed on the ready line as `verify_read_crc`.
 
-| Flag | Default | Disables | Does not touch | Measured cost | Direction |
-| --- | --- | --- | --- | --- | --- |
-| `--no-verify-read-crc` (off form; `--verify-read-crc` forces it on; `SNODE_VERIFY_READ_CRC` = 1/true/on or 0/false/off as the environment fallback, a flag on the command line wins) | on | the payload CRC re-verification on the READ path only -- with it off, a payload corrupted after the write reads back Ok and no CRC error is counted (REVIEW.md R13) | the write-path checksum, which is still computed for every record; the read-side header/id/length checks, which stay | the verify is 1.66 us per 64 KiB read, 8% of the single lane thread (REVIEW.md R5) | the CLIENT will verify the checksum of what it receives, taking the verify off the lane thread without losing integrity; until then the read-side check is the only one that catches corruption after the write -- there is no scrub, and with the gate off the fallback is the offline `snode-fsck` |
+| Flag | Default | Effect | Cost |
+| --- | --- | --- | --- |
+| `--no-verify-read-crc` / `--verify-read-crc` (env: `SNODE_VERIFY_READ_CRC`) | on | Disables payload CRC verification on read only; write checksums and header checks stay on. | ~1.66 us per 64 KiB read (~8% of one lane thread). |
+
+Without read-side verification, corruption after write is only caught
+by offline `snode-fsck`.
 
 ## Error codes and submit errors
 
 | Where | Value | Meaning |
 | --- | --- | --- |
-| reply code `OVERLOADED` | 0x0FF2 | the peer's new-RPC bucket is empty: retry later |
-| reply code `RESOURCE_EXHAUSTED` | 0x0FF3 | the peer is over `peer_max_streams` or `peer_max_pending`: retry elsewhere or later |
-| `SubmitError::NoCredit` | local | the flow window is full, in frames or bytes: transient |
-| `SubmitError::OverBudget` | local | the datagram alone exceeds the window's `max_bytes`: fix the configuration |
-| `SubmitError::TooLarge` | local | the datagram exceeds the bearer's `max_packet` |
+| Reply code `OVERLOADED` | 0x0FF2 | Peer or pool overload; retry later. |
+| Reply code `RESOURCE_EXHAUSTED` | 0x0FF3 | Peer exceeded `peer_max_streams` or `peer_max_pending`. |
+| Reply code `TOO_LARGE` | 0x0FF4 | Streaming body exceeded `UNIT_BYTES`. |
+| Reply code `CODE_REPAIR_UNAVAILABLE` | 0x0FF5 | Requested unit or completed stream is no longer retained. |
+| `SubmitError::NoCredit` | local | Flow window full in frames or bytes (transient). |
+| `SubmitError::OverBudget` | local | Single datagram exceeds `Budget::max_bytes` (misconfigured). |
+| `SubmitError::TooLarge` | local | Single datagram exceeds bearer `max_packet`. |
 
 ## What happens at each cap
 
-One line per limit: what trips it and what the client sees. Error
-replies travel in the code field of a small reply; a local submit
-error is returned to the caller.
-
-| Limit | What trips it | What the client sees |
+| Limit | Trigger | What the client sees |
 | --- | --- | --- |
-| `peer_max_streams` | a new streaming RPC from a peer already at the cap | `RESOURCE_EXHAUSTED` (0x0FF3) as an error reply, not queued; an already-running stream is untouched |
-| `peer_max_pending` | the deferred-request table is full for the peer | `RESOURCE_EXHAUSTED` (0x0FF3) as an error reply, not queued |
-| `pool_bytes` (watermarks) | the pool fill crosses 70% / 85% / 95% | at pause (70%) new streams for peers over their floor are refused (`OVERLOADED`); at shrink (85%) nothing new is admitted; at shed (95%) every live bulk stream is ended with an `OVERLOADED` final unit |
-| `window_bytes_blk` | a fragment's datagram would push the outstanding bulk window past the cap | the pump holds the fragment back; no sends, no stream progress (the repair timer paces it) |
-| `grant_bytes_max` | a fragment of a unit past the client's grant | the client drops the fragment; the stream stalls until the grant is topped up at half-delivery |
-| `max_tracked_peers` | the table is full of peers that all hold something | the least active peer that holds nothing is evicted; if every peer holds something, the new peer's datagrams are dropped at the door and counted |
-| malformed datagrams (`PEER_MALFORMED_MIN_PER_S`, `PEER_MALFORMED_PCT`) | the malformed rate over the threshold | the peer is blackholed (datagrams dropped at the door for one second, doubling per repeat) |
-| a report past the retention frontier | a REPORT naming a unit the server has already released, with any clear bit | the stream ends with `CODE_REPAIR_UNAVAILABLE` (0x0FF5) as that unit's single fragment; the outbox is freed |
-| a replay of a completed streaming RPC | no retained frames left to resume from | `CODE_REPAIR_UNAVAILABLE` (0x0FF5), the "stream no longer retained" message |
-| a streaming body past `UNIT_BYTES` | a fragment's `offset + size` past the unit size | the server refuses the stream with `TOO_LARGE` (0x0FF4); the client sees the error reply |
-| the flow window (`Budget`) | a credit-charged send finds no frame or no byte credit | the submit returns `SubmitError::NoCredit` (transient; the caller retries) |
-| the flow window (`Budget`) | a single datagram alone exceeds `max_bytes` | the submit returns `SubmitError::OverBudget` (misconfigured; nothing is charged) |
-| the bearer (`max_packet`) | a datagram alone exceeds the bearer's `max_packet` | the submit returns `SubmitError::TooLarge` (local) |
+| `peer_max_streams` | New stream from peer at cap | `RESOURCE_EXHAUSTED` (0x0FF3); existing streams untouched. |
+| `peer_max_pending` | Deferred table full for peer | `RESOURCE_EXHAUSTED` (0x0FF3). |
+| `pool_bytes` watermarks | Fill crosses 70% / 85% / 95% | Pause: `OVERLOADED` for peers over floor. Shrink: no new streams. Shed: active bulk streams end with `OVERLOADED`. |
+| `window_bytes_blk` | Fragment would exceed bulk window | Pump holds fragment back; repair timer paces it. |
+| `grant_bytes_max` | Fragment past client's grant | Client drops fragment until half-delivery re-grant. |
+| `max_tracked_peers` | Table full of active peers | Drops new peer's datagrams at the door and counts them. |
+| Malformed thresholds | Bad rate over threshold | Peer blackholed at the door (1 s base, doubling to 60 s). |
+| Report past retention | `REPORT` names released unit | Stream ends with `CODE_REPAIR_UNAVAILABLE` (0x0FF5). |
+| Replay of finished stream | No retained frames remain | `CODE_REPAIR_UNAVAILABLE` (0x0FF5). |
+| Streaming body > `UNIT_BYTES` | `offset + size > UNIT_BYTES` | `TOO_LARGE` (0x0FF4). |
+| Flow window (`Budget`) | No frame or byte credit | `SubmitError::NoCredit`. |
+| Flow window (`Budget`) | Datagram > `max_bytes` | `SubmitError::OverBudget`. |
+| Bearer `max_packet` | Datagram > `max_packet` | `SubmitError::TooLarge`. |
 
 ## Semantics kept by the model
 
-The Quint model (models/shinkansen) carries two properties
-these knobs rely on, checked by `quint run` and `quint verify`:
+The Quint specs (`models/shinkansen`) verify two properties these
+knobs depend on:
 
-- The byte budget: `bytes_within_budget` (the window is bounded in
-  bytes) and `bytes_match_frames` (the byte account always equals the
-  frames it counts). The implementation charges every credit-charged
-  send its real datagram length and returns it with the credit; a
-  unit test pins the charged length to the encoder.
-- Admission: `refuse_request` is guarded on the overload level and
-  on "no recorded reply"; `refused_not_answered` checks that a
-  refusal is never a recorded answer, and the exactly-once invariants
-  (`answers_match_replies`, `answered_requests_known`) hold with
-  refusals in the system.
+- **Byte budget**: `bytes_within_budget` and `bytes_match_frames`.
+- **Admission**: `refuse_request` guards against overload and existing
+  replies; `refused_not_answered`, `answers_match_replies`, and
+  `answered_requests_known` hold with refusals enabled.
 
-The model is the stricter one in a single place: it charges a packet
-credit for every small reply (the answer action), while the
-implementation keeps small replies numbering-only; the invariants
-above hold a fortiori for the implementation. The retransmit paths
-replace a lost frame's number in place (the frame and its bytes stay
-charged; no second copy is taken), which is also stricter than the
-model's retransmit action (that one adds a frame). StreamCompleted's
-shape, the pump order and socket routing are not modelled (events,
-scheduling, bearer).
+Where the implementation is stricter: small replies are numbering-only
+(no credit charged), and retransmits replace frame numbers in place
+without allocating a second copy.
 
 ## Machine classes
 
-Profiles are the named presets, one per
-class of machine. They set only the knobs that grow with the
-hardware -- nothing else; a profile never sets a constant. The
-defaults are the `storage-100g` profile (`Limits::default()`). Use a
-class with `Limits::for_profile(Profile::...)`; `Custom` is the
-defaults with every knob set by hand and is not exempt from
+Profiles set only hardware-scaled knobs, never constants.
+`Limits::default()` equals `Limits::for_profile(Profile::Storage100G)`.
+`Profile::Custom` starts from defaults and is still checked by
 `validate()`.
 
-| Profile | For | `pool_bytes` | `window_bytes_blk` | `grant_bytes_max` | `peer_floor_bytes` | peer ceiling (contested) | `peer_max_streams` |
+| Profile | For | `pool_bytes` | `window_bytes_blk` | `grant_bytes_max` | `peer_floor_bytes` | Contested ceiling | `peer_max_streams` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Client` | SDK hosts, one to a few flows (10-25 G) | 128 MiB | 4 MiB | 4 MiB | 1 MiB | 1/1 | 16 |
-| `Edge` | small nodes, VMs (10 G) | 256 MiB | 4 MiB | 4 MiB | 1 MiB | 1/2 | 32 |
-| `Storage100G` | storage nodes (2 x 100 G) | 1 GiB | 16 MiB | 16 MiB | 2 MiB | 1/4 | 64 |
-| `Storage400G` | dense storage nodes (400 G) | 4 GiB | 64 MiB | 64 MiB | 2 MiB | 1/10 | 64 |
-| `Custom` | anything else | every row set by hand | | | | | | |
+| `Client` | SDK hosts (10-25 G) | 128 MiB | 4 MiB | 4 MiB | 1 MiB | 1/1 | 16 |
+| `Edge` | Small nodes, VMs (10 G) | 256 MiB | 4 MiB | 4 MiB | 1 MiB | 1/2 | 32 |
+| `Storage100G` | Storage nodes (2 x 100 G) | 1 GiB | 16 MiB | 16 MiB | 2 MiB | 1/4 | 64 |
+| `Storage400G` | Dense storage (400 G) | 4 GiB | 64 MiB | 64 MiB | 2 MiB | 1/10 | 64 |
+| `Custom` | Override by hand | defaults | defaults | defaults | defaults | defaults | defaults |
 
-### How the columns are sized
+### Sizing recipe
 
-The recipe, with the profile defaults worked through as the example:
-
-1. `window_bytes_blk`: the next power of two at or above 2 x (one
-   flow's share of the line rate) x (the round trip). On the
-   storage-100g profile: four bulk flows at one ms round trip on
-   100 G, so 2 x 25 Gbit/s x 1 ms = 6 MiB, rounded up to 8 MiB; the
-   profile's 16 MiB leaves room for a slower round trip (and the
-   storage-400g profile's 64 MiB covers the same arithmetic with more
-   flows).
-2. `pool_bytes`: 64 x `window_bytes_blk` -- sixty-four full bulk
-   flows per node -- capped at 10% of RAM. Storage-100g: 64 x 16
-   MiB = 1 GiB. Storage-400g: 64 x 64 MiB = 4 GiB.
-3. The latency class's window: the shared packet window
-   (`Budget::new(frames, size)`) is kept comfortably above one
-   round trip of the whole flow count; small RPCs always fit, and
-   the bulk class never waits on it (it has its own byte window).
-4. `peer_floor_bytes`: about 2 x the small-RPC window, so small
-   RPCs always fit plus a few bulk frames; `peer_ceiling_num` /
-   `peer_ceiling_den`: 1 / the expected number of busy peers.
-   Storage-100g: a 2 MiB floor (small RPCs plus bulk) and 1/4,
-   which assumes four peers busy at once.
-5. `peer_max_streams`: what the node's cores can serve, not what
-   the NIC can carry. Storage-100g serves 64 streams; raising the
-   count past the cores' throughput just queues garbage. Admission
-   rate is not configured: grant-clocked credits pace at the
-   measured completion rate on any tier (design.md N24).
-
-Knobs the classes do not change keep the defaults (`peer_max_pending`,
-`max_tracked_peers`). `Storage100G` is the defaults; raising
-`peer_max_streams` beyond it is only right when a client
-legitimately holds more streams than the default allows. Admission
-rate follows the measured completion rate (grant-clocked credits,
-design.md N24), so no profile sets a rate. The profile names, not
-the table above, are the contract -- see `Profile::limits`.
+1. `window_bytes_blk`: next power of two >= `2 * flow_share_rate * rtt`.
+2. `pool_bytes`: `64 * window_bytes_blk`, capped at 10% of RAM.
+3. Latency window (`Budget`): comfortably above one RTT of expected
+   small-RPC concurrency.
+4. `peer_floor_bytes`: ~`2 *` small-RPC window. Contested ceiling:
+   `1 / expected_busy_peers`.
+5. `peer_max_streams`: sized to what node cores can serve, not NIC
+   line rate.
 
 ## Worked example
 
-A storage node on the `Storage400G` profile, with a larger
-outstanding ceiling than the profile sets:
-
-```
+```rust
 use shinkansen::config::{Limits, Profile};
 use shinkansen::client::Session;
 use shinkansen::transport::Budget;
 
-let mut session = Session::server(bearer, Budget::new(64, 65536).with_max_bytes(4 << 20));
+let mut session = Session::server(
+    bearer,
+    Budget::new(64, 65536).with_max_bytes(4 << 20),
+);
 session.set_limits(Limits {
     max_outstanding_smalls: 4096,
     ..Limits::for_profile(Profile::Storage400G)
 });
 ```
 
-## The gates the benchmark asserts
+## Benchmark gates
 
-`shinkansen/examples/bench_stream.rs` asserts after the sweep (a
-violation panics the run):
+`shinkansen/examples/bench_stream.rs` asserts after each sweep:
 
-- the server's `datagram_clones()` delta over the measured streams is
-  0 (no retransmit copy);
-- the client's `acks_sent()` delta is 0 (bulk sends no per-frame
-  ACK);
-- for the 1 MiB shape (`64x1MiB`) only, and only when the server's
-  bulk window is at least 8 MiB (half a grant with the default 16
-  MiB grant), `control/data` is below 0.02 -- below 8 MiB the number
-  is printed and reported, not gated (a smaller window lets the
-  50 ms repair timer free the window, so the ratio is a property of
-  the box, not the protocol).
+- Server `datagram_clones()` delta is 0 (no retransmit copy).
+- Client `acks_sent()` delta is 0 (bulk sends no per-frame ACK).
+- For `64x1MiB` with `window_bytes_blk >= 8 MiB`, `control/data < 0.02`.
 
-The allocation pin: `tests/alloc.rs` pins 68 allocations for the
-first measured stream of a 4-message stream (5 warm-up streams, then
-the measured sixth, which carries one retransmit); the counter is
-per process, so the tests must run with `-- --test-threads=1`. The
-zero-allocation gate is open: a 4-message stream is 68 allocations,
-not 0; the rework that would close the gate is deferred to a
-pooled-receive transport (io_uring, DPDK).
-
-Measured on this box, release build (`tests/probes.rs`,
-`p5_faults_udp_vs_inmem`: UDP loopback vs an in-memory bearer, minor
-page faults counted from `/proc/self/stat`, p50 over 3000 rounds
-after a 200-round warm-up):
-
-| Payload | UDP p50 | Faults / round | In-memory p50 |
-| --- | --- | --- | --- |
-| 5 B | 9.9 us | 0 | 2.1 us |
-| 4 KiB | 10.7 us | 0 | 2.8 us |
-| 8 KiB | 12.0 us | 0 | 3.0 us |
-| 16 KiB | 12.1 us | 0 | 3.9 us |
-| 32 KiB | 15.2 us | 0 | 5.5 us |
-| 60 KiB | 20.5 us | 0 | 9.4 us |
-
-60 KiB before the fix: 60.2 us, 26 faults (UDP); 64.2 us, 41 faults
-(in-memory). With the heap pre-warmed via
-`MALLOC_TRIM_THRESHOLD_=1073741824` the UDP round trip was 18.9 us --
-the same steady state the buffer reuse reaches without touching the
-allocator. Sizes up to 32 KiB were never affected. The 1 MiB-unit
-payloads the stream path moves sit above glibc's 128 KiB mmap
-threshold, where every allocation is a fresh mapping and no trim
-setting helps; the send path's scratch grows to the largest payload
-sent and is reused, so a long server that streams 1 MiB units pays
-the mapping cost once per buffer, not per message. Engines that want
-an explicit guarantee can still set `MALLOC_TRIM_THRESHOLD_` at
-start; it is a glibc-only belt-and-braces, not a dependency.
-
-At small windows the `control/data` shape reports rather than gates
-(its window sits far under half a grant; the 50 ms repair timer
-frees it).
+`tests/alloc.rs` pins 68 allocations for the measured 4-message stream
+(run with `-- --test-threads=1` because the counter is per process).
+Zero-allocation streaming is deferred until pooled-receive transports
+(`io_uring`, DPDK) justify the rework.
 
 design.md, N20

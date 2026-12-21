@@ -1,228 +1,139 @@
 # Sequential request ids and the per-session dedup window
 
-## Problem
+## Why not random ids?
 
-Request ids were 128 random bits, minted per submit. Dedup keyed a
-HashMap by (peer-hash, id), entries carried the client's request
-deadline (10 s) plus a 60 s grace, and the entry cap was 256. Under
-sustained load the table pinned at the cap within seconds, so:
+Random 128-bit request ids require a globally unique dedup space.
+Servers must keep a keyed hash map with arbitrary capacity caps and
+expiry sweeps. Under sustained load, the map fills quickly and evicts
+entries still inside the client's retransmit deadline. Exactly-once
+delivery silently collapses, and eviction plus sweeping consume a
+growing share of lane CPU.
 
-- The exactly-once window collapses: at 10K inserts/s an entry is
-  evicted in ~25 ms, while the client keeps retransmitting for 10 s.
-  A retransmit landing after eviction re-runs the handler -- the
-  guarantee silently degrades to "dedup for the last 25 ms".
-- Every insert at cap triggers the oldest-entry eviction, and every
-  poll round runs an expiry sweep. Both were measured as a growing
-  share of lane stage time (the sustained-throughput decay).
+Sequential per-session ids remove the capacity problem entirely:
 
-The root mistake is the id format: random ids need a globally unique
-space, so dedup needs a keyed table with capacity and expiry policy --
-an unbounded-safety problem bolted onto every server.
+- The server assigns a unique session number during `HELLO`/`HELLO_ACK`.
+- The client numbers its own requests monotonically (`0, 1, 2, ...`).
+- Flow control already bounds how many requests can be in flight.
+- That bound is the exact dedup window size. Entries older than the
+  window cannot be retransmitted because the client no longer holds
+  them.
 
 ## Design
 
-### Ids become (session, seq), server-assigned session
+### Wire format: `(session, seq)`
 
-The wire request id shrinks from 16 random bytes to 8 structured
-bytes:
+The 16-byte request id field carries an 8-byte structured id plus
+8 reserved zero bytes:
 
-    session: u32   server-assigned at HELLO, echoed by the client
-    seq:     u32   per-session counter, increments per request
+```
+session:  u32   server-assigned in HELLO_ACK (low 32 bits of session_id)
+seq:      u32   per-session monotonic counter starting at 0
+reserved: [u8; 8]
+```
 
-Randomness is unnecessary because the server ASSIGNS the session: the
-server hands out monotonically increasing session numbers on
-HELLO/HELLO_ACK (the handshake already exists on the wire; the codec
-carries session_id(8), which narrows to the low 32 bits used). The
-server never issues the same number twice, so cross-client collisions
-are impossible by construction -- the peer-hash discriminator and the
-128-bit space existed only to paper over random ids.
+Because the server never issues the same session id twice,
+cross-client collisions are impossible by construction. No peer-hash
+discriminator is needed in the id itself.
 
-seq is a plain counter starting at 0 per session.
+### Wrap rule
 
-### Wrap: u32 seq, re-HELLO
+A `u32` sequence number wraps after 4 billion requests. A collision
+could only occur if a client pushed 4 billion requests through a
+bounded window inside one retransmit deadline. When `seq` reaches
+`u32::MAX`, the client sends a fresh `HELLO` and starts a new session
+at `seq = 0`. The old session's window drains cleanly.
 
-seq repeats after 4 billion requests in one session. A repeat is only
-ambiguous inside the dedup window (32 entries), and a client cannot
-push 4 billion requests through a 32-deep window in a retransmit
-lifetime (the deadline is 10 s; that would be 400M ops/s from one
-session). The wrap rule is therefore trivial: when seq reaches
-u32::MAX, the client re-HELLOs and starts a fresh session at seq 0.
-The old session's ring entries drain; the new session number means
-the server's window for it starts clean. Cost: one round trip per 4
-billion requests.
+### The dedup window
 
-### The dedup window: ring of WINDOW slots, derived not configured
+Each session holds a ring of `WINDOW` slots, where `WINDOW` equals the
+advertised in-flight cap:
 
-The flow-control LIMIT already bounds how many requests a client may
-hold outstanding (advertised_smalls, currently 32). That bound is
-exactly the dedup window: a duplicate can only arrive for a seq the
-client is still permitted to hold, i.e. within the last WINDOW
-requests of its session. Entries older than that CANNOT be
-retransmitted -- the client no longer has them in flight.
+```
+base:  first seq NOT yet in the contiguous admitted prefix
+top:   highest seq parked or done (arrived behind a gap)
+ring:  [Slot; WINDOW]   // slot = { done: bool, reply: SmallReply | Tombstone }
+```
 
-The server keeps per session:
+Arrival decision for `seq = s`:
 
-    highest: u32                       // highest seq accepted
-    ring:   [Slot; WINDOW]             // WINDOW = advertised cap
+| Condition | Action |
+| --- | --- |
+| `s == base` | Process immediately. Advance `base` past every consecutive parked-and-done slot, releasing them in order. |
+| `base < s <= base + WINDOW` | Out-of-order arrival. Park in `ring[s % WINDOW]` until the gap fills. |
+| `s <= base - WINDOW` | Too old (slot reused). Return an explicit expired-id error; never silently re-run. |
+| `base <= s < base` (already seen) | If done, replay the stored reply (idempotent ops with no held payload re-run once). |
 
-    slot = { done: bool, reply: SmallReply | Tombstone }
+### Why `base` advances only over the contiguous prefix
 
-Dedup on arrival is an integer compare + ring index:
+Jumping `base` past an unreceived sequence number prematurely ages out
+earlier requests that are still within the client's retransmit window.
+Keeping `base` strictly behind the contiguous prefix guarantees every
+received seq stays in `[base - 1, top]` with at most `WINDOW` entries.
 
-    seq >  highest + 1        -> gap: the request PARKS in its ring
-                                 slot (done = false). `highest`
-                                 advances only over the CONTIGUOUS
-                                 prefix of received-and-answered seqs
-                                 (see below); the parked requests are
-                                 processed the moment the gap fills.
-                                 A gap means the leading requests'
-                                 sends were dropped -- the client's
-                                 PTO retransmit re-sends them.
-    seq == highest + 1        -> new: mark done, then advance
-                                 `highest` (and `base`) over the
-                                 contiguous prefix that follows --
-                                 any parked successors now process
-                                 in order.
-    base <= seq <= highest    -> already seen: done? replay reply
-                                 (idempotent ops re-run instead).
-    seq <  base (wrapped off) -> too old: explicit error reply
-                                 ("id expired, re-submit"), never a
-                                 silent re-run.
+Two implementation details extend the basic ring model:
 
-### The base advances over the contiguous prefix only
-
-`highest` never jumps past an unreceived seq. The two counters are:
-
-    base:      one past the last seq of the CONTIGUOUS received
-               prefix (everything below base has been admitted:
-               handler invoked, refused at admission, or answered)
-    top:       the highest seq PARKED or done (arrived, but behind a
-               gap)
-
-On arrival of seq s:
-
-    s == base                 -> process immediately; base advances
-                                 while ring[base] is parked-done,
-                                 releasing each parked request in
-                                 order as it processes
-    base < s <= base + WINDOW -> park in ring[s % WINDOW]
-    s <= base - WINDOW        -> too old (the ring slot was reused)
-    else                      -> out of order above the gap: park
-
-The window invariant the Quint spec checks
-(`received_within_window`): every received seq lies in
-[base - 1, top] with base <= top + 1, and the ring never holds more
-than WINDOW entries. The bug this rule prevents (found by the spec,
-2026-12-08): accepting seq 4 while 2, 3 were still in flight pushed
-`highest` to 4, moving the base past seq 1 -- which HAD been
-received and answered -- making its dedup entry "too old" before
-the client's retransmit clock had a chance to matter. The prefix
-rule keeps the base strictly behind the contiguous received run.
-
-No capacity policy, no grace constant, no expiry sweep: entries live
-exactly as long as they can possibly be retransmitted, which the
-flow-control contract enforces for us. Memory is WINDOW slots per
-session (32 x ~100 B), forever -- the 700K-entry table and its
-lifetime arithmetic cease to exist.
-
-Two refinements the Quint model does not draw (it answers atomically
-at the head):
-
-- The base advances on ADMIT (handler invoked, whatever the outcome
-  -- reply, refusal, deferred pending, live stream), not on answer.
-  Handler starts stay in seq order, but one slow deferred head does
-  not serialise every successor behind it. A deferred completion
-  landing behind the prune line is still sent, just not stored.
-- Admission refusals (window gates, per-peer caps, watermarks) are
-  RECORDED like any other answer. The base must advance over a
-  refused seq or every successor parks forever; a re-send of the
-  refused id replays the refusal, and the caller retries under a
-  fresh id. (Pre-window semantics -- "refusal not recorded, re-send
-  served later" -- cannot survive a contiguous base.)
+- **`base` advances on admit**, not on completion. Handler starts stay
+  in sequence order, while a slow deferred request does not block
+  later requests from starting. A deferred reply completing after the
+  prune line is still sent, just not stored.
+- **Admission refusals are recorded** like any other answer. Otherwise
+  `base` would stall at a refused seq and park every successor. A
+  re-send of a refused id replays the refusal; the caller retries with
+  a fresh id.
 
 ### Fragmented streamed requests (assembly below the gate)
 
-A streamed request larger than one datagram is fragmented
-client-side into 32 KiB bulk-class DATA datagrams (one unit:
-FIRST on the first fragment, UNIT_END|LAST on the last, body
-offsets; continuations carry the request id as an 8-byte prefix
-because frame headers carry none) and reassembled server-side
-BEFORE the window gate: the gate, dedup, parking and handler
-dispatch all operate on the completed request exactly as a
-one-datagram arrival, so the model above is unchanged (its
-`arrive` is a completed request). Assembly is offset-ordered
-(out-of-order fragments buffer by offset; a fragment arriving
-before the first creates a headerless placeholder), capped at
-unit bound + header slack (over-bound totals refused whole with
-CODE_TOO_LARGE), and swept by request deadline. The client
-retains no payload copy for fragmented submits (fragments encode
-straight from the caller's slice); recovery is the caller's
-deadline re-submit, safe for the idempotent ops blocks are used
-with. One flow charge covers the whole message (released at
-completion); later fragments are numbering-only.
+Requests larger than one datagram are split client-side into bulk-class
+`DATA` fragments and reassembled server-side before the dedup gate.
+The gate, parking logic, and handlers see only completed requests.
 
-Minting discipline (hard-won): a submit mints its id only AFTER
-the flow charge succeeds. Minting before a NoCredit refusal
-burns the sequence number, and the burned gap strands every
-later seq behind the server window (measured: CODE_ID_AHEAD
-storms from a client retrying at window-full).
+- Fragments carry `FIRST` on the first piece, `UNIT_END|LAST` on the
+  last, and byte offsets. Continuations carry the 8-byte request id
+  prefix.
+- Out-of-order fragments buffer by offset. Total size is capped at
+  the unit bound plus header slack; oversized requests return
+  `CODE_TOO_LARGE`.
+- Incomplete assemblies expire at the request deadline plus grace.
+- One flow charge covers the whole message until completion; later
+  fragments are numbering-only.
 
-### Sessions: creation, lifetime, eviction
+**Minting discipline**: a client must mint `seq` only *after* the flow
+charge succeeds. Minting before a `NoCredit` refusal burns a sequence
+number and stalls every subsequent request behind the gap.
 
-- HELLO from a new source address/port: allocate the next session
-  number, create the window, reply HELLO_ACK with it.
-- No per-request timeout on sessions: a session's window holds at
-  most WINDOW entries; a client that goes silent costs WINDOW slots
-  of memory until its entries age out of the retransmit horizon. An
-  idle-session sweep (once per second, bounded by tracked sessions)
-  may free whole windows; it is an optimization, not a correctness
-  need.
-- A client behind a NAT that remaps mid-session becomes a NEW source
-  -> new HELLO -> new session number. Its old window drains; the
-  client's new seq starts at 0 against a clean window. Correct
-  without any special handling.
+### Sessions and NAT
 
-### Payload size: ops declare idempotency, cache stores tombstones
+- A `HELLO` from a new source address/port allocates a new session id
+  and creates a fresh window.
+- Sessions need no per-request timeout for correctness because each
+  window is capped at `WINDOW` slots. An idle-session sweep reclaims
+  stale windows as a memory optimization.
+- If a NAT remaps a client mid-session, the client appears as a new
+  source, sends `HELLO`, and starts at `seq = 0` with a clean window.
 
-The reply cache cannot hold a 1 MiB body, and does not need to.
-Every op declares idempotent or not (a bit at op registration):
+### Idempotency and large replies
 
-- idempotent (all reads; put-by-content-id): a held single reply
-  replays for BOTH idempotency classes and the handler does not
-  re-run; a streamed marker, which holds no payload, re-runs only
-  for an idempotent op, and a non-idempotent one with nothing held
-  is refused `CODE_REPAIR_UNAVAILABLE`, never run twice. An
-  idempotent op with nothing held still re-runs (reads are cheap
-  and identical) or resumes the in-progress stream from its
-  retained frames. Cache cost per op: one bit, regardless of
-  payload size.
-- non-idempotent: the slot stores the full small reply; the contract
-  (checked at op registration) is that such replies are small. A
-  large non-idempotent reply is a design error to surface early, not
-  to work around at runtime.
+The dedup cache should not pin 1 MiB reply bodies. Every op declares
+an idempotency bit at registration:
 
-### Wire layout
+| Op class | Held single reply | No held payload (evicted or streamed) |
+| --- | --- | --- |
+| Idempotent (reads, content-addressed puts) | Replay stored reply | Re-run once (or resume live stream from retained frames) |
+| Non-idempotent | Replay stored small reply | Refuse with `CODE_REPAIR_UNAVAILABLE`; never run twice |
 
-- The 16-byte request id field in the request header carries
-  `session(4) + seq(4) + reserved(8)`.
-- `HELLO_ACK`'s `session_id(8)` carries the server-assigned session
-  number.
-- Client request id generation is a monotonic per-session counter
-  (`seq += 1`).
-- The peer-keyed pending map answers "which request is this reply
-  for", while the per-session dedup window answers "have I seen this
-  request".
+Non-idempotent ops must have small replies; this contract is checked
+at registration.
 
-## Testing
+## Verification
 
-- Ring wrap: seq walks past WINDOW twice; the too-old error fires.
-- Gap: seq jumps by 5; the gap requests are held for PTO.
-- Idempotent tombstone: a duplicate read with its reply held
-  replays it; with nothing held but its deadline alive, the
-  handler re-runs once and returns identical bytes.
-- Non-idempotent duplicate: replays the stored small reply, handler
-  runs once (counter).
-- Session wrap via re-HELLO: new session number, seq restarts, old
-  window does not leak into the new one.
-- Sustained run: dedup stage cost flat over 65K chunks (the decay
-  metric that motivated this note).
+- **Ring wrap**: advance `seq` past `WINDOW` twice and confirm the
+  too-old error fires.
+- **Gap parking**: jump `seq` ahead by 5 and confirm successors wait
+  until PTO fills the gap.
+- **Idempotent duplicate**: held reply replays; unheld reply inside
+  deadline re-runs once.
+- **Non-idempotent duplicate**: stored reply replays; handler executes
+  exactly once.
+- **Session wrap**: re-`HELLO` allocates a new session with clean
+  state at `seq = 0`.
+- **Sustained load**: dedup stage cost stays flat over 65K chunks.

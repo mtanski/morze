@@ -1,181 +1,136 @@
-# The RPC authoring layer: services that are hard to get wrong
+# The RPC authoring layer
 
-Part of the design docs, subordinate to [protocol.md](protocol.md)
-(the wire) and [design.md](design.md). The session layer
-(submit_small, submit_stream, poll) is correct but raw: op tags are
-bare bytes, payloads are bare byte slices, and nothing stops an app
-from submitting on a server session, mismatching a reply to a
-request, or reading half a message. This file fixes the typed layer
-on top: what a service author writes, what the compiler checks, and
-what remains runtime-checked.
+Subordinate to [protocol.md](protocol.md) and [design.md](design.md).
 
-The core requirement, stated once:
+Why this layer exists: the raw `Session` API (`submit_small`,
+`submit_stream`, `poll`) exposes bare byte tags and untyped byte
+slices. Without a typed layer, callers can easily submit on a server
+session, pair the wrong reply type with a request, or misread partial
+messages.
 
-> Adding one RPC means writing one function (or one async-looking
-> closure for streams) with typed request and reply values. The op
-> tag, the codec, the session plumbing, and the client call site are
-> generated. Wrong direction, unknown op, and malformed payloads are
-> compile errors or typed errors - never silent misbehavior.
+Goal: adding an RPC means writing one handler with typed request,
+reply, and error values. Tags, codecs, session plumbing, and client
+call sites are generated. Wrong directions, unknown ops, and malformed
+payloads become compile errors or typed runtime errors.
 
 ## 1. The shape
 
 ```rust
 shinkansen::service! {
     service Store {
-        // one small RPC: reply type implements Encodable, the error
-        // type implements ServiceError
         rpc get(tag = 0x10, error StoreError) -> (GetReq, GetReply);
-        // one streaming RPC: the hook returns the whole reply set
         stream list(tag = 0x11, error StoreError) -> (ListReq, ListReply);
     }
 }
 ```
 
-The macro generates, per service:
+The macro generates two handles per service:
 
-- a `Server` handle: one method per RPC that registers a
-  `TypedHandler`/`TypedStreamHandler` under the declared tag with
-  the declared request/reply/error types, then `add_to(&mut Session)`
-  closes the registration. Tags inside one declaration are checked
-  pairwise distinct at compile time (a `const` assert; a duplicate
-  tag fails the build).
-- a `Client` handle, built from a `&mut Session` (wrong direction is
-  a runtime `SubmitError::WrongDirection` at `new`):
-  - one method per RPC with the request and reply types baked in --
-    `get(&mut self, tenant, epoch, req: &GetReq, deadline,
-    now_ms) -> Result<GetReply, ClientError>` drives the session loop
-    itself (poll until the matching completion, with a deadline;
-    `now_ms` is the session's clock). A wrong type at the call site is
-    a compile error.
-  - `list(...) -> Result<Vec<ListReply>, ClientError>` - buffered;
-    the per-chunk surface stays on the session (section 6).
+- **`Server` handle**: registers a `TypedHandler` or
+  `TypedStreamHandler` per RPC using the declared tag and types.
+  Calling `add_to(&mut Session)` finishes registration. A `const`
+  assert rejects duplicate tags at compile time.
+- **`Client` handle**: wraps `&mut Session` and exposes one typed
+  method per RPC.
+  - `get(&mut self, tenant, epoch, req: &GetReq, deadline, now_ms) -> Result<GetReply, ClientError>`
+    drives `session.poll` until the matching completion or deadline.
+  - `list(...) -> Result<Vec<ListReply>, ClientError>` buffers all
+    stream replies. For per-chunk delivery, see section 6.
 
-## 2. The codec: one wire format, no serde
+## 2. The codec
 
-Payloads encode through the existing little-endian primitives
-(`Encodable`/`Decodable`, implemented for the integer types,
-`Vec<u8>`, `String`, and fixed-size arrays). A struct with a
-`Vec<u64>` field impls the traits by hand; a derive-macro is a
-follow-up change. The wire format itself is protocol.md, section 4 --
-this file covers only the typed layer's contract:
+Why no serde: the typed layer reuses the session's little-endian wire
+primitives (`Encodable` / `Decodable`), implemented for integers,
+`Vec<u8>`, `String`, and fixed-size arrays. There is one wire format
+and no extra serialization layer.
 
-- The wire format is the same one the session layer speaks; the
-  typed layer adds nothing to it. The codec is prefix-safe by
-  construction (fields in declaration order, lengths explicit), so a
-  malformed payload decodes to `ClientError::Decode` and an error
-  reply, never a partial value.
-- `Encodable`/`Decodable` are total: no panics on truncated input;
-  every decode failure is a typed error.
+- Fields encode in declaration order with explicit lengths.
+- Decodes are total and never panic on truncated input.
+- Malformed payloads return `ClientError::Decode` and an error reply,
+  never a partial struct.
+- Custom structs implement `Encodable` / `Decodable` by hand until a
+  derive macro is added.
 
-## 3. What the compiler checks (and what stays runtime)
+## 3. What the compiler checks
 
-- Wrong direction: a runtime check -- `Client::new` returns
-  `SubmitError::WrongDirection` for a server session (the macro
-  cannot look at the session's mode).
-- Tag collisions inside one service declaration: a compile error (the
-  macro's const block asserts the tags pairwise distinct).
-- Request/reply type pairing: the generated client methods take and
-  return the declared types; a wrong type at the call site is a
-  compile error. (Raw-byte APIs still exist one layer down, on
-  `Session`.)
-- The error type is fixed per service: handlers return
-  `Result<T, StoreError>`, and the wire error code is derived from
-  the error value through the `ServiceError` trait (`code()` +
-  `message()`), so a "not found" is distinguishable from "epoch
-  fenced" without parsing English. `String` implements `ServiceError`
-  with the shared `CODE_HANDLER`, so a service can start with
-  `String` and grow a real error enum without changing call shapes.
+| Check | Where enforced | Notes |
+| --- | --- | --- |
+| Tag collisions within a service | Compile time | `const` assert checks tags are pairwise distinct. |
+| Request / reply type pairing | Compile time | Generated client methods take and return the declared types. |
+| Error codes per service | Compile time / trait | Handlers return `Result<T, E>` where `E: ServiceError` maps errors to wire `code()` and `message()`. `String` implements `ServiceError` with `CODE_HANDLER`. |
+| Session direction | Runtime | `Client::new` returns `SubmitError::WrongDirection` on a server session because session mode is a runtime value. |
 
-## 4. What stays runtime-checked (and typed)
+Using `ServiceError` lets callers distinguish cases like "not found"
+from "epoch fenced" by code rather than parsing error text.
 
-- Unknown op on the wire: the session already answers
-  `CODE_UNKNOWN_OP`; the client surfaces
-  `ClientError::Server { code, message }`.
-- Payload decode failure on the server: an error reply
-  (`CODE_DECODE`), the handler is never called on garbage.
-- Deadline exceeded: `ClientError::TimedOut`; the entry is cleaned by
-  whoever fires first -- the session's expiry on `poll(now_ms)`, or
-  the call loop's own deadline, which cancels explicitly
-  (`Session::cancel` releases the entry and the credit; the session
-  keeps the retransmit decision, protocol.md, section 7).
-- Connection-level failures (bearer send error): a bearer error
-  inside the loop is swallowed by `poll` (the session counts it in
-  `errors()`), so the call reports `TimedOut`; a submit-time send
-  failure surfaces as `ClientError::Submit(SubmitError::Send)`.
+## 4. What stays runtime-checked
+
+| Condition | Result |
+| --- | --- |
+| Unknown op on the wire | Server answers `CODE_UNKNOWN_OP`; client sees `ClientError::Server { code, message }`. |
+| Payload decode failure | Server answers `CODE_DECODE` without calling the handler. |
+| Deadline exceeded | Client returns `ClientError::TimedOut`. Whichever fires first cleans up the entry: `poll(now_ms)` expiry or explicit `Session::cancel`. |
+| Bearer send error during `poll` | Swallowed by `poll` and counted in `errors()`; client call eventually returns `ClientError::TimedOut`. |
+| Bearer send error during `submit` | Returned immediately as `ClientError::Submit(SubmitError::Send)`. |
 
 ## 5. The client loop (single outstanding call)
 
-`StoreClient::get` submits, then drives `session.poll` in a loop
-until the completion event for its request id, its timeout, or an
-error. This is deliberately not async: the engine has no async
-runtime, and a blocking helper with a deadline is honest about that.
-Multi-outstanding calls live in the fiber tier above the session
-(section 8); the loop documents its single-outstanding limit in
-its doc comment.
+`StoreClient::get` submits one request and polls `session.poll` until
+completion, timeout, or error. This helper is intentionally synchronous
+because the engine has no async runtime.
 
-Loss honesty: one outstanding call means no later ack ever arrives,
-so the packet threshold (3 later acks) can never fire -- a lost
-request here is a timeout, not a retransmit. The session's
-request-retransmit path exists and works when the caller pipelines
-(protocol.md, section 7); the typed layer does not. A timer-based
-recovery for this layer is a design gap, not a promise.
+Loss limitation: with only one request in flight, no later ACK can
+arrive to trigger packet threshold 3. A lost request on this helper
+therefore times out instead of retransmitting. Pipelined recovery
+works at the session layer (protocol.md, section 7) and via fibers
+(section 8).
 
 ## 6. Streaming delivery
 
-A declared stream gives the client two methods:
+A declared `stream` RPC provides two client methods:
 
-- Buffered: `list(tenant, epoch, req, deadline, now_ms) ->
-  Result<Vec<ListReply>, ClientError>`. Every message is collected;
-  the `Vec` comes back when the stream completes. The natural call
-  is "give me everything".
-- Incremental: `list_each(..., on_chunk) -> Result<(),
-  ClientError>`. The stream declaration names it (`stream list as
-  list_each`) because `macro_rules!` cannot build identifiers.
-  `on_chunk(Rep, StreamChunkMeta) -> StreamNext` runs per delivered
-  message, in stream order: `message_seq` is the 1-based position,
-  `delivered` the count before it. Returning `StreamNext::Stop`
-  cancels the request (`Session::cancel`: the entry and the credit
-  are released, late messages dropped) and returns `Ok(())` -- the
-  consumer keeps what it collected in its own closure. A server error
-  mid-stream is the final message: `Err(ClientError::Server)` after
-  the chunks that were delivered. The raw-session `StreamChunk`
-  events remain underneath for callers who need the request_id or
-  want to drive polls themselves.
+- **Buffered**: `list(tenant, epoch, req, deadline, now_ms) -> Result<Vec<ListReply>, ClientError>`.
+  Collects every message and returns the `Vec` on completion.
+- **Incremental**: `list_each(..., on_chunk) -> Result<(), ClientError>`.
+  Declared as `stream list as list_each` because `macro_rules!` cannot
+  synthesize identifiers.
+  - `on_chunk(Rep, StreamChunkMeta) -> StreamNext` runs in stream order.
+  - `message_seq` is 1-based; `delivered` is the prior count.
+  - Returning `StreamNext::Stop` calls `Session::cancel` (releasing the
+    entry and credit, dropping late messages) and returns `Ok(())`.
+  - A mid-stream server error arrives after prior chunks as
+    `Err(ClientError::Server)`.
 
-## 7. What is deliberately not here
+Callers that need raw `request_id` control or custom polling use
+`StreamChunk` events directly on `Session`.
 
-- Derive macros for Encodable/Decodable (manual impls for the
-  standard payload primitives; a derive is mechanical if the
-  derive-macro work lands).
-- Versioned schemas, round-trip compatibility, IDL codegen.
-- Server-side cancellation wire message (client hangup mid-stream
-  cancels client-side state; telling the server to stop producing is
-  a RESET_STREAM follow-up).
-- Backpressure beyond the grant and incremental server push: a
-  streaming handler returns `HandlerOutcome::StreamPush(rx)` with a
-  bounded channel, and the pump drains it until 64 pieces are unsent.
-- An async facade / future adapter over raw sessions (the fiber
-  tier in section 8 is the async surface above the session).
+## 7. Deliberately out of scope
 
-Each of these gets its own design note when implemented.
+- Derive macros for `Encodable` / `Decodable`.
+- Versioned schemas, compatibility layers, and IDL codegen.
+- Wire-level server cancellation (`RESET_STREAM`). Client early stop
+  only cancels client-side state.
+- Backpressure beyond grants and incremental server push
+  (`HandlerOutcome::StreamPush(rx)`).
+- Async/await future adapters over raw sessions (use fibers in
+  section 8 instead).
 
 ## 8. Fiber drivers above the session
 
-Business logic that suspends -- client workflows, handlers that
-call upstream, producers that pace streams -- runs as stackful
-fibers over the session (docs/design/coroutines.md for the tier
-rules and the layering default). A fiber resume, a callback
-closure, and a stackless `PollTask` are the same executor citizen:
-the `SessionBridge` is one task per session (submit-chain drain,
-completion demux into per-fiber result slots, credit retry, stream
-buffers, one batched flush, spin-then-block wakeup) and each fiber
-is a `FiberTask` resumed per round when its slot fills.
+Business logic that must suspend (client workflows, handlers calling
+upstream, stream producers) runs as stackful fibers over the session
+(docs/design/coroutines.md).
 
-- `api.call(..)` / `api.call_stream(..)` + `api.next_chunk(..)` --
-  one RPC round trip / streamed collect per suspend. NoCredit
-  parks inside the bridge until its deadline; server error
-  statuses are data (`RpcReply.status`).
-- The typed layer above stays synchronous (section 5): fibers
-  call the raw session surface through the bridge, not the
-  blocking `StoreClient` loop. Multi-outstanding client work is
-  fibers; single-call blocking helpers stay as they are.
+- **`SessionBridge`** is one task per session. It drains submit chains,
+  demuxes completions into per-fiber result slots, retries credits,
+  buffers streams, flushes in batches, and handles spin-then-block
+  wakeup.
+- **`FiberTask`** is one task per fiber, resumed when its result slot
+  fills.
+- **`api.call(..)` / `api.call_stream(..)` + `api.next_chunk(..)`**
+  perform one RPC round trip or streamed collect per suspend.
+  `NoCredit` parks inside the bridge until its deadline. Server error
+  statuses are returned as data (`RpcReply.status`).
+
+The typed authoring layer stays synchronous (section 5). Multi-
+outstanding client work uses fibers over the raw session bridge.
