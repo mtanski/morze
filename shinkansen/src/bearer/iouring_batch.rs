@@ -165,13 +165,13 @@ pub(crate) fn parse_sockaddr(name: &[u8]) -> Option<SocketAddr> {
             port,
         )))
     } else if family == libc::AF_INET6 as u16 {
-        if name.len() < 32 {
+        if name.len() < 28 {
             return None;
         }
+        let flow = u32::from_be_bytes([name[4], name[5], name[6], name[7]]);
         let mut octets = [0u8; 16];
         octets.copy_from_slice(&name[8..24]);
-        let flow = u32::from_be_bytes([name[24], name[25], name[26], name[27]]);
-        let scope = u32::from_be_bytes([name[28], name[29], name[30], name[31]]);
+        let scope = u32::from_ne_bytes([name[24], name[25], name[26], name[27]]);
         Some(SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::from(octets),
             port,
@@ -1035,6 +1035,9 @@ impl BatchIoUring {
                 "submission queue full",
             ));
         }
+        // The SQE is now queued in the ring: clear `needs_rearm` before
+        // submitting so a failed submit does not double-arm on retry (R66).
+        self.needs_rearm = false;
         self.ring.submit_at(enters::ARM_MULTISHOT)?;
         Ok(())
     }
@@ -1658,7 +1661,12 @@ impl BatchIoUring {
             {
                 run += 1;
             }
-            self.push_sendmsg(peer, &batch[i..i + run], run >= 2)?;
+            if let Err(e) = self.push_sendmsg(peer, &batch[i..i + run], run >= 2) {
+                if accepted == 0 {
+                    return Err(e);
+                }
+                break;
+            }
             accepted += run;
             i += run;
         }
@@ -3121,5 +3129,24 @@ mod tests {
         let (q05, f05, _) = probe(13101, 5);
         assert!(matches!(q05, Ok(5)), "5x13101=65505 queued");
         assert_eq!(f05.0, 0, "5x13101=65505 <= UDP_PAYLOAD_MAX not refused");
+    }
+
+    #[test]
+    fn parse_sockaddr_ipv6_28_bytes() {
+        // Linux sockaddr_in6 is 28 bytes (R40).
+        let mut buf = [0u8; 28];
+        buf[0..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+        buf[2..4].copy_from_slice(&4433u16.to_be_bytes());
+        buf[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        buf[8..24].copy_from_slice(&ip.octets());
+        buf[24..28].copy_from_slice(&7u32.to_ne_bytes());
+
+        let parsed = parse_sockaddr(&buf).expect("28-byte AF_INET6 must parse");
+        assert_eq!(
+            parsed,
+            SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0x0102_0304, 7))
+        );
+        assert!(parse_sockaddr(&buf[..27]).is_none());
     }
 }

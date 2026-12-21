@@ -38,6 +38,7 @@ impl<B: Bearer> Session<B> {
                             && self.peer_bulk_bytes.get(p).copied().unwrap_or(0) == 0
                             && !self.pending.keys().any(|(k, _)| k == pk)
                             && !self.outbox.keys().any(|(k, _)| k == p)
+                            && !self.assembling.keys().any(|(k, _)| k == p)
                     })
                 .min_by_key(|(p, _)| self.peers[p].last_seen_ms)
                 .map(|(p, _)| p.clone());
@@ -205,7 +206,12 @@ impl<B: Bearer> Session<B> {
             // Client-side: the server advertised its outstanding
             // limit (design.md, N24, receiver-owned). Obey; no
             // congestion inference.
-            if self.direction == Direction::Client {
+            if self.direction == Direction::Client
+                && self
+                    .destination
+                    .as_ref()
+                    .is_none_or(|dest| dest == &source)
+            {
                 self.handle_limit(body);
             }
             return owned;
@@ -492,7 +498,7 @@ impl<B: Bearer> Session<B> {
         let Frame::Limit { max_outstanding_smalls } = frame else {
             return;
         };
-        self.advertised_smalls = max_outstanding_smalls as usize;
+        self.advertised_smalls = (max_outstanding_smalls as usize).max(1);
         if let Some(t) = &self.trace {
             trace!(t, Ev::Limit, 0, max_outstanding_smalls, 0);
         }

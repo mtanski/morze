@@ -203,8 +203,13 @@ impl<'a, B: crate::bearer::Bearer> ServiceClient<'a, B> {
                     Event::StreamChunk { request_id: id, reply, .. } if id == request_id => {
                         match reply {
                             Reply::Ok { body } | Reply::Chunk { body } => {
-                                let (value, _) =
-                                    Rep::decode(&body).ok_or(ClientError::Decode)?;
+                                let (value, _) = match Rep::decode(&body) {
+                                    Some(v) => v,
+                                    None => {
+                                        self.session.cancel(request_id);
+                                        return Err(ClientError::Decode);
+                                    }
+                                };
                                 out.push(value);
                             }
                             // A mid-stream error is the final message;

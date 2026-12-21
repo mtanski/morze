@@ -203,11 +203,7 @@ impl<B: Bearer> Session<B> {
         }
 
         // Absolute deadline on the wire; 0 means "none".
-        let absolute_deadline = if deadline_ms == 0 {
-            0
-        } else {
-            now_ms.saturating_add(deadline_ms)
-        };
+        let absolute_deadline = crate::config::absolute_deadline_ms(now_ms, deadline_ms);
 
         let datagram_len = request_datagram_len(payload.len());
         // One datagram, one frame: the request header and the payload

@@ -14,6 +14,20 @@ use crate::rpc::wire::decode_datagram;
 use reactor_core::trace;
 use reactor_core::trace::Ev;
 
+/// Maximum distance ahead of a request's admission time allowed for a
+/// wire `deadline_ms` (R51). Prevents `u64::MAX` from pinning reply
+/// outboxes or dedup entries forever.
+const MAX_REQUEST_DEADLINE_MS: u64 = 300_000;
+
+fn clamp_request_deadline(header: &mut RequestHeader, now_ms: u64) {
+    if header.deadline_ms != 0 {
+        let max_abs = now_ms.saturating_add(MAX_REQUEST_DEADLINE_MS);
+        if header.deadline_ms > max_abs {
+            header.deadline_ms = max_abs;
+        }
+    }
+}
+
 /// A deferred handler completion.
 #[derive(Clone, Debug)]
 pub(in crate::client::session) struct PendingEntry<P> {
@@ -390,14 +404,15 @@ impl<B: Bearer> Session<B> {
         if let Frame::Data { flags, offset, .. } = &frame {
             let flags = *flags;
             if flags & FRAME_FLAG_FIRST != 0 && flags & FRAME_FLAG_LAST == 0 {
-                if *offset != 0 || payload.len() < REQUEST_HEADER_LEN {
+                if *offset != 0 || payload.len() <= REQUEST_HEADER_LEN {
                     self.malformed += 1;
                     return owned;
                 }
-                let Some(header) = RequestHeader::decode(&payload[..REQUEST_HEADER_LEN]) else {
+                let Some(mut header) = RequestHeader::decode(&payload[..REQUEST_HEADER_LEN]) else {
                     self.malformed += 1;
                     return owned;
                 };
+                clamp_request_deadline(&mut header, now_ms);
                 let total = header.length as usize;
                 // The fragmented request must fit one unit (plus the
                 // request header) at this peer's negotiated frame
@@ -427,7 +442,7 @@ impl<B: Bearer> Session<B> {
                 );
             }
             if flags & FRAME_FLAG_FIRST == 0 {
-                if payload.len() < 8 {
+                if payload.len() <= 8 {
                     self.malformed += 1;
                     return owned;
                 }
@@ -447,10 +462,11 @@ impl<B: Bearer> Session<B> {
             self.malformed += 1;
             return owned;
         }
-        let Some(req_header) = RequestHeader::decode(&payload[..REQUEST_HEADER_LEN]) else {
+        let Some(mut req_header) = RequestHeader::decode(&payload[..REQUEST_HEADER_LEN]) else {
             self.malformed += 1;
             return owned;
         };
+        clamp_request_deadline(&mut req_header, now_ms);
         self.gate_and_process(payload, &req_header, source, now_ms, events, None);
         owned
     }

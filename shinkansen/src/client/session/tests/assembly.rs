@@ -232,3 +232,104 @@ fn assembly_does_not_pin_zero_copy_rx_handles() {
         .expect("assembly still open");
     assert_eq!(a.covered, 12);
 }
+
+#[test]
+fn r28_crafted_empty_first_and_continuation_are_malformed() {
+    use crate::client::session::wire::FRAME_FLAG_FIRST;
+    use crate::rpc::codec::encode_frame;
+    use crate::rpc::frame::{Frame, FRAME_TYPE_DATA};
+    use crate::rpc::header::{Header, HeaderSpec, HEADER_LEN, VER};
+    use crate::rpc::wire::encode_datagram;
+
+    let mut server = Session::server(NullBearer, Budget::new(64, 4096));
+    let mut events = Vec::new();
+    let req_header = RequestHeader {
+        op: 1,
+        flags: 0,
+        request_id: 77,
+        tenant: 0,
+        epoch: 0,
+        deadline_ms: 0,
+        length: 100,
+        digest: [0u8; 16],
+    };
+    let mut header_wire = Vec::with_capacity(REQUEST_HEADER_LEN);
+    req_header.encode(&mut header_wire);
+    let mut body0 = Vec::new();
+    encode_frame(
+        &Frame::Data {
+            stream_id: 1,
+            message_seq: 1,
+            offset: 0,
+            size: header_wire.len() as u32,
+            flags: FRAME_FLAG_FIRST,
+        },
+        &header_wire,
+        &mut body0,
+    );
+    let mut dg0 = Vec::new();
+    let h0 = Header::new(HeaderSpec {
+        ver: VER,
+        type_: FRAME_TYPE_DATA,
+        flags: 0,
+        length: body0.len() as u32,
+        class: 0,
+        hlen: HEADER_LEN as u8,
+        session_id: 1,
+        packet_number: 1,
+    });
+    encode_datagram(&h0, &body0, &mut dg0);
+    let before = server.malformed;
+    let _ = server.handle_datagram(&dg0, 7u32, 10, &mut events, None);
+    assert_eq!(server.malformed, before + 1);
+    assert!(server.assembling.is_empty());
+
+    // Continuation with 8-byte rid and zero body bytes at offset 0.
+    let rid_wire = 77u64.to_le_bytes();
+    let mut body1 = Vec::new();
+    encode_frame(
+        &Frame::Data {
+            stream_id: 1,
+            message_seq: 1,
+            offset: 0,
+            size: rid_wire.len() as u32,
+            flags: 0,
+        },
+        &rid_wire,
+        &mut body1,
+    );
+    let mut dg1 = Vec::new();
+    let h1 = Header::new(HeaderSpec {
+        ver: VER,
+        type_: FRAME_TYPE_DATA,
+        flags: 0,
+        length: body1.len() as u32,
+        class: 0,
+        hlen: HEADER_LEN as u8,
+        session_id: 1,
+        packet_number: 2,
+    });
+    encode_datagram(&h1, &body1, &mut dg1);
+    let before = server.malformed;
+    let _ = server.handle_datagram(&dg1, 7u32, 10, &mut events, None);
+    assert_eq!(server.malformed, before + 1);
+    assert!(server.assembling.is_empty());
+}
+
+#[test]
+fn r38_handle_limit_zero_clamps_to_one() {
+    use crate::rpc::codec::encode_frame;
+    use crate::rpc::frame::Frame;
+
+    let mut client = Session::client(NullBearer, Budget::new(64, 4096), 1u32);
+    let mut body = Vec::new();
+    encode_frame(
+        &Frame::Limit {
+            max_outstanding_smalls: 0,
+        },
+        &[],
+        &mut body,
+    );
+    client.handle_limit(&body);
+    assert_eq!(client.advertised_smalls, 1);
+}

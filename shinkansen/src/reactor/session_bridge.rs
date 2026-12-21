@@ -640,7 +640,7 @@ where
                 self.shared
                     .borrow_mut()
                     .pending
-                    .push((slot, op, now + deadline_ms));
+                    .push((slot, op, crate::config::absolute_deadline_ms(now, deadline_ms)));
                 progressed = true;
             }
         }
@@ -657,7 +657,7 @@ where
         let pending = std::mem::take(&mut self.shared.borrow_mut().pending);
         let mut still: Vec<(usize, FiberOp, u64)> = Vec::new();
         for (slot, op, deadline_abs) in pending {
-            if now >= deadline_abs {
+            if deadline_abs != 0 && now >= deadline_abs {
                 self.deliver(slot, FiberResult::TimedOut);
                 progressed = true;
                 continue;

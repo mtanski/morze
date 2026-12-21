@@ -571,6 +571,11 @@ struct SessionWindow {
     /// a fresh session window, so `seq - tail_seq` indexing below is
     /// exact within one window.
     tail_seq: u32,
+    /// Last poll-clock timestamp at which this window held or pruned
+    /// an entry (R34): an empty window with `base > 0` is kept briefly
+    /// so sequential retries don't reset `base` back to 0 and park,
+    /// then reclaimed once idle past `EMPTY_WINDOW_IDLE_MS`.
+    last_active_ms: u64,
 }
 
 /// One deque slot: either a live stored entry -- the reply (or the
@@ -591,13 +596,38 @@ enum DedupEntry {
     Live { reply: StoredReply, keep_until: u64 },
 }
 
+/// Maximum number of `DedupEntry::Empty` tombstone slots `SessionWindow::put`
+/// will allocate to bridge a gap between the current retained span and `seq`
+/// (R29). Caps worst-case padding against crafted out-of-window sequence IDs.
+const DEDUP_MAX_GAP_PAD: usize = 16_384;
+
+/// Maximum number of concurrent `(peer, session)` dedup windows retained per
+/// peer (R34). Prevents spoofed/flooded session IDs from growing memory
+/// without bound.
+const DEDUP_MAX_SESSIONS_PER_PEER: usize = 128;
+
+/// Idle time before an empty `SessionWindow` with `base > 0` is reclaimed
+/// by `prune_expired` (R34). Long enough that immediate sequential retries
+/// (e.g. G22) do not reset `base` to 0 and park behind a phantom gap.
+const EMPTY_WINDOW_IDLE_MS: u64 = 30_000;
+
 impl SessionWindow {
+    fn is_empty_window(&self) -> bool {
+        self.slots.is_empty() && !self.admitted.iter().any(|&b| b)
+    }
+
+    fn is_reclaimable(&self, now_ms: u64) -> bool {
+        self.is_empty_window()
+            && (self.base == 0 || now_ms.saturating_sub(self.last_active_ms) >= EMPTY_WINDOW_IDLE_MS)
+    }
+
     fn new(slots_len: usize) -> Self {
         Self {
             base: 0,
             admitted: vec![false; slots_len],
             slots: VecDeque::new(),
             tail_seq: 0,
+            last_active_ms: 0,
         }
     }
 
@@ -632,15 +662,28 @@ impl SessionWindow {
     /// addressing holds (each slot written once; through the gate a
     /// gap is unreachable -- only the head seq processes -- so this
     /// is defensive).
-    fn put(&mut self, seq: u32, reply: StoredReply, keep_until: u64) -> Option<DedupEntry> {
+    /// Store `reply` at seq. Returns `Ok(Some(displaced))` when `seq`
+    /// was already inside the span, `Ok(None)` when `seq` extended
+    /// the span, or `Err(())` when bridging the gap would exceed
+    /// `DEDUP_MAX_GAP_PAD` (R29).
+    fn put(
+        &mut self,
+        seq: u32,
+        reply: StoredReply,
+        keep_until: u64,
+    ) -> Result<Option<DedupEntry>, ()> {
         let entry = DedupEntry::Live { reply, keep_until };
         if let Some(idx) = self.index_of(seq) {
-            return Some(std::mem::replace(&mut self.slots[idx], entry));
+            return Ok(Some(std::mem::replace(&mut self.slots[idx], entry)));
         }
         if self.slots.is_empty() {
             self.tail_seq = seq;
             self.slots.push_back(entry);
         } else if seq < self.tail_seq {
+            let gap = self.tail_seq.wrapping_sub(seq).saturating_sub(1) as usize;
+            if gap > DEDUP_MAX_GAP_PAD {
+                return Err(());
+            }
             // Tombstones fill down to seq + 1; the entry lands at the
             // new front.
             while self.tail_seq.wrapping_sub(1) != seq {
@@ -650,12 +693,17 @@ impl SessionWindow {
             self.tail_seq = seq;
             self.slots.push_front(entry);
         } else {
+            let end = self.tail_seq.wrapping_add(self.slots.len() as u32);
+            let gap = seq.wrapping_sub(end) as usize;
+            if gap > DEDUP_MAX_GAP_PAD {
+                return Err(());
+            }
             while self.tail_seq.wrapping_add(self.slots.len() as u32) != seq {
                 self.slots.push_back(DedupEntry::Empty);
             }
             self.slots.push_back(entry);
         }
-        None
+        Ok(None)
     }
 
     /// Take seq's live entry out, leaving the EMPTY tombstone in its
@@ -968,13 +1016,40 @@ impl DedupTable {
     /// Mark a seq admitted (the session calls this once a request
     /// passes the gate, before the handler/replay/refusal paths).
     /// A seq below the base is a replay duplicate and is ignored.
+    /// Ensure a `(peer, session)` window exists, reclaiming an empty
+    /// window for `peer` or refusing new windows past
+    /// `DEDUP_MAX_SESSIONS_PER_PEER` (R34).
+    fn ensure_window(&mut self, peer: u64, session: u32) -> Option<&mut SessionWindow> {
+        if !self.sessions.contains_key(&(peer, session)) {
+            let mut peer_count = 0usize;
+            let mut empty_victim: Option<u32> = None;
+            for (&(p, s), win) in &self.sessions {
+                if p == peer {
+                    peer_count += 1;
+                    if empty_victim.is_none() && win.is_empty_window() {
+                        empty_victim = Some(s);
+                    }
+                }
+            }
+            if peer_count >= DEDUP_MAX_SESSIONS_PER_PEER {
+                if let Some(s) = empty_victim {
+                    self.sessions.remove(&(peer, s));
+                } else {
+                    return None;
+                }
+            }
+            let len = self.slots_len();
+            self.sessions
+                .insert((peer, session), SessionWindow::new(len));
+        }
+        self.sessions.get_mut(&(peer, session))
+    }
+
     pub fn admit(&mut self, peer: u64, request_id: u64) {
         let (session, seq) = split_id(request_id);
-        let len = self.slots_len();
-        let win = self
-            .sessions
-            .entry((peer, session))
-            .or_insert_with(|| SessionWindow::new(len));
+        let Some(win) = self.ensure_window(peer, session) else {
+            return;
+        };
         // Only the live span: a seq a full ring ahead of the base
         // would alias another seq's bit (the gate admits nothing
         // there; the guard keeps the table total anyway).
@@ -1117,12 +1192,12 @@ impl DedupTable {
         keep_until: u64,
     ) -> bool {
         let added = stored_bytes(&reply);
-        let len = self.slots_len();
-        let win = self
-            .sessions
-            .entry((peer, session))
-            .or_insert_with(|| SessionWindow::new(len));
-        let replaced = win.put(seq, reply, keep_until);
+        let Some(win) = self.ensure_window(peer, session) else {
+            return false;
+        };
+        let Ok(replaced) = win.put(seq, reply, keep_until) else {
+            return false;
+        };
         match replaced {
             // A live occupant: the counts stay as they were, the held
             // bytes swap.
@@ -1231,6 +1306,7 @@ impl DedupTable {
                 }
                 let removed = win.pop_front_slot();
                 if let Some(DedupEntry::Live { reply, .. }) = removed {
+                    win.last_active_ms = now_ms;
                     let bytes = stored_bytes(&reply);
                     self.total_entries -= 1;
                     self.total_held -= bytes;
@@ -1255,6 +1331,10 @@ impl DedupTable {
                 win.slots.shrink_to_fit();
             }
         }
+        // Reclaim completely empty windows (R34): immediately when
+        // `base == 0`, or after `EMPTY_WINDOW_IDLE_MS` when `base > 0`
+        // so immediate sequential retries don't park at a reset base.
+        self.sessions.retain(|_, win| !win.is_reclaimable(now_ms));
     }
 
     /// Record the reply for a request. Replays return the stored
@@ -1276,12 +1356,7 @@ impl DedupTable {
         // (R16) The repair landed: the seq executes live again, the
         // base may pass it.
         self.repairing.remove(&(peer, session, seq));
-        let len = self.slots_len();
-        let win = self
-            .sessions
-            .entry((peer, session))
-            .or_insert_with(|| SessionWindow::new(len));
-        if let Some(existing) = win.get(seq) {
+        if let Some(existing) = self.sessions.get(&(peer, session)).and_then(|w| w.get(seq)) {
             return match existing {
                 StoredReply::Single(r) => r.clone(),
                 // A stream entry answers without its (nonexistent)
@@ -1333,11 +1408,9 @@ impl DedupTable {
     ) -> Reply {
         let (session, seq) = split_id(request_id);
         self.repairing.remove(&(peer, session, seq));
-        let len = self.slots_len();
-        let win = self
-            .sessions
-            .entry((peer, session))
-            .or_insert_with(|| SessionWindow::new(len));
+        let Some(win) = self.ensure_window(peer, session) else {
+            return reply;
+        };
         if let Some(old) = win.take(seq) {
             // Replace in place: take + re-put keeps the counters
             // honest through one account path (the entry's retention
@@ -1367,11 +1440,9 @@ impl DedupTable {
     pub fn record_stream(&mut self, peer: u64, request_id: u64, deadline_ms: u64) {
         let (session, seq) = split_id(request_id);
         self.repairing.remove(&(peer, session, seq));
-        let len = self.slots_len();
-        let win = self
-            .sessions
-            .entry((peer, session))
-            .or_insert_with(|| SessionWindow::new(len));
+        let Some(win) = self.ensure_window(peer, session) else {
+            return;
+        };
         if win.get(seq).is_some() {
             // Already recorded: a Single must not be overwritten by
             // a payload-less marker.
@@ -2283,5 +2354,40 @@ mod tests {
             assert_eq!(StatusCode::try_from(code.as_u16()), Ok(code));
         }
         assert_eq!(StatusCode::try_from(0x1234), Err(0x1234));
+    }
+
+    #[test]
+    fn r29_huge_gap_seq_does_not_pad_unbounded() {
+        let mut t = DedupTable::new();
+        let peer = 42u64;
+        let s = 1u64;
+        let id0 = (s << 32) | 0;
+        let id_huge = (s << 32) | 0x7fff_ffff;
+        t.record_or_replay(peer, id0, Reply::ok(b"a".to_vec()), 100);
+        t.record_or_replay(peer, id_huge, Reply::ok(b"b".to_vec()), 100);
+        assert_eq!(t.occupied(), 1);
+    }
+
+    #[test]
+    fn r34_prune_reclaims_empty_windows_and_caps_sessions_per_peer() {
+        let mut t = DedupTable::new();
+        let peer = 7u64;
+        for s in 0..(DEDUP_MAX_SESSIONS_PER_PEER as u64 + 10) {
+            let rid = s << 32;
+            t.admit(peer, rid);
+            t.record_or_replay(peer, rid, Reply::ok(b"x".to_vec()), 10);
+            t.advance_window(peer, s as u32);
+        }
+        assert!(
+            t.sessions.len() <= DEDUP_MAX_SESSIONS_PER_PEER,
+            "sessions per peer exceeded cap: {}",
+            t.sessions.len()
+        );
+        // Advance past deadline+grace to prune entries; window stays
+        // until idle TTL when `base > 0`, then is reclaimed.
+        let pruned_at = 10 + OUTBOX_DEADLINE_GRACE_MS + 1;
+        t.prune_expired(pruned_at);
+        t.prune_expired(pruned_at + EMPTY_WINDOW_IDLE_MS);
+        assert_eq!(t.sessions.len(), 0, "empty windows must be reclaimed");
     }
 }

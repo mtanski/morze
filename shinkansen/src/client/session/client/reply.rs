@@ -160,8 +160,7 @@ impl<B: Bearer> Session<B> {
             // caller (the original completion was already delivered),
             // so free the slot and swallow it.
             if self.in_flight.get(request_id).is_none() {
-                self.small_in_flight = self.small_in_flight.saturating_sub(1);
-                return owned; // replay of a re-submitted request: slot freed
+                return owned;
             }
             // The reply is the acknowledgement (N15): it frees the
             // request's outstanding-cap slot (N24), so a parked
@@ -199,7 +198,8 @@ impl<B: Bearer> Session<B> {
         // is this session's unit size: it follows the negotiated frame
         // size, the same bound the server's splitter enforced.
         let body_len = frame_bytes.len();
-        let past_unit = offset.saturating_add(body_len) > self.unit_bytes();
+        let past_unit = offset.saturating_add(body_len) > self.unit_bytes()
+            || (body_len == 0 && offset >= self.unit_bytes());
         if past_unit || (first && offset != 0) || (last && !unit_end) {
             self.malformed += 1;
             return owned;
@@ -281,11 +281,10 @@ impl<B: Bearer> Session<B> {
         // fragment also fixes the unit's total byte length.
         {
             let idx = offset / self.link.frame_bytes();
-            debug_assert!(
-                idx < 1024,
-                "unit fragment index {idx} beyond the 1024-bit arrival \
-                 bitmap (more than 1024 fragments in one unit)"
-            );
+            if idx >= 1024 {
+                self.malformed += 1;
+                return owned;
+            }
             let recv = self.receiving.get_mut(&request_id).unwrap();
             let st = recv
                 .units

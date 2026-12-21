@@ -369,9 +369,6 @@ impl Flow {
         let (pkt, bytes) = self.unacked.remove(i);
         self.unacked_count -= 1;
         self.bytes_in_flight -= bytes;
-        if self.max_acked == 0 || before(self.max_acked, pkt) {
-            self.max_acked = pkt;
-        }
         pkt
     }
 
@@ -381,7 +378,10 @@ impl Flow {
     pub fn on_ack_packet(&mut self, packet_number: u64) -> bool {
         match self.find(packet_number) {
             Ok(i) => {
-                self.remove_at(i);
+                let pkt = self.remove_at(i);
+                if self.max_acked == 0 || before(self.max_acked, pkt) {
+                    self.max_acked = pkt;
+                }
                 true
             }
             Err(_) => false,
@@ -1060,5 +1060,20 @@ mod swift_tests {
         for _ in 0..8 {
             assert!(f.send(1).is_some());
         }
+    }
+
+    #[test]
+    fn undo_and_retire_do_not_raise_max_acked() {
+        let mut f = Flow::new(1, Budget::new(8, 128));
+        let p1 = f.send(1).unwrap();
+        let p2 = f.send(1).unwrap();
+        let p3 = f.send(1).unwrap();
+        assert_eq!(f.max_acked(), 0);
+        f.undo_send(p3);
+        assert_eq!(f.max_acked(), 0, "undo_send must not advance max_acked (R36)");
+        f.retire_send(p2);
+        assert_eq!(f.max_acked(), 0, "retire_send must not advance max_acked (R36)");
+        assert!(f.on_ack_packet(p1));
+        assert_eq!(f.max_acked(), p1);
     }
 }

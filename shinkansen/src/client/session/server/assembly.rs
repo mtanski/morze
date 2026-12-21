@@ -108,6 +108,9 @@ impl RequestAssembly {
         offset: u32,
         seg: bytes::Bytes,
     ) -> Option<bytes::Bytes> {
+        if seg.is_empty() {
+            return Some(seg);
+        }
         // `[start, end)` is what the segment still adds; `seg` always
         // spans exactly that range.
         let mut start = offset as usize;
@@ -143,6 +146,9 @@ impl RequestAssembly {
             self.covered += seg.len();
             self.segs.insert(start as u32, seg);
             while let Some(s) = self.segs.get(&(self.covered as u32)) {
+                if s.is_empty() {
+                    break;
+                }
                 self.covered += s.len();
                 self.pending -= 1;
             }
@@ -447,17 +453,22 @@ impl<B: Bearer> Session<B> {
         let peer = self.peer_key_cached(&key.0);
         let rid = key.1;
         if deadline_passed {
-            self.dedup.admit(peer, rid);
-            self.dedup.record_or_replay(
-                peer,
-                rid,
-                Reply::err(
-                    CODE_ID_EXPIRED,
-                    "request expired before assembly completed",
-                ),
-                header_deadline,
-            );
-            self.window_advance(peer, (rid >> 32) as u32, now_ms, events);
+            if !matches!(
+                self.dedup.window_decide(peer, rid, 0, now_ms),
+                crate::rpc::dispatch::WindowGate::TooFar
+            ) {
+                self.dedup.admit(peer, rid);
+                self.dedup.record_or_replay(
+                    peer,
+                    rid,
+                    Reply::err(
+                        CODE_ID_EXPIRED,
+                        "request expired before assembly completed",
+                    ),
+                    header_deadline,
+                );
+                self.window_advance(peer, (rid >> 32) as u32, now_ms, events);
+            }
         } else {
             // Still repairing (r2 + R16): admit the seq so the dedup
             // table holds (peer, id) -- a probe's fresh assembly
@@ -552,11 +563,32 @@ impl<B: Bearer> Session<B> {
             self.gate_and_process(&[], &header, source, now_ms, events, Some(&seg_bytes));
             return;
         }
-        let mut payload = Vec::with_capacity(header_wire.len() + a.covered);
+        let declared = a.total.unwrap_or(a.covered);
+        let mut payload = Vec::with_capacity(header_wire.len() + declared);
         payload.extend_from_slice(&header_wire);
+        let mut remaining = declared;
         for seg in a.segs.values() {
-            payload.extend_from_slice(seg);
+            if remaining == 0 {
+                break;
+            }
+            let take = seg.len().min(remaining);
+            payload.extend_from_slice(&seg[..take]);
+            remaining -= take;
         }
         self.gate_and_process(&payload, &header, source, now_ms, events, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r28_insert_segment_ignores_empty_segment() {
+        let mut a = RequestAssembly::new(0);
+        assert!(a.insert_segment(0, bytes::Bytes::new()).is_some());
+        assert_eq!(a.covered, 0);
+        assert_eq!(a.pending, 0);
+        assert!(a.segs.is_empty());
     }
 }

@@ -109,9 +109,8 @@ impl RttEstimator {
         let delta = diff / 8;
         self.srtt = (self.srtt as i64).saturating_add(delta).max(0) as u64;
         let rttvar_sample = self.srtt.abs_diff(sample_us);
-        self.rttvar = self
-            .rttvar
-            .saturating_add(rttvar_sample.saturating_sub(self.rttvar) / 4);
+        let var_delta = (rttvar_sample as i128 - self.rttvar as i128) / 4;
+        self.rttvar = (self.rttvar as i128).saturating_add(var_delta).max(0) as u64;
     }
 
     /// The smoothed RTT in microseconds (0 before the first sample).
@@ -193,19 +192,25 @@ mod tests {
     fn ewma_drives_toward_new_samples() {
         let mut r = RttEstimator::unseeded();
         r.update(10_000);
+        assert_eq!(r.rttvar_us(), 5_000);
         for _ in 0..20 {
             r.update(10_000);
         }
         assert_eq!(r.srtt_us(), 10_000);
-        assert_eq!(r.rttvar_us(), 5_000);
+        // R37: steady samples decrease rttvar per RFC 9002 5.3.
+        assert!(r.rttvar_us() < 100, "rttvar did not decay: {}", r.rttvar_us());
+        let before = r.rttvar_us();
         // One high sample: srtt moves ~1/8 toward it.
         r.update(90_000);
         assert!(r.srtt_us() > 10_000 && r.srtt_us() < 90_000, "srtt {}", r.srtt_us());
         assert_eq!(r.min_rtt_us(), 10_000);
         // rttvar uses |new_srtt - sample| (RFC 9002 5.3): srtt = 20_000,
-        // sample 90_000, so rttvar = 5_000 + (70_000 - 5_000) / 4 = 21_250.
+        // sample 90_000, so rttvar = before + (70_000 - before) / 4.
         assert_eq!(r.srtt_us(), 20_000);
-        assert_eq!(r.rttvar_us(), 21_250);
+        assert_eq!(
+            r.rttvar_us(),
+            before + (70_000 - before) / 4
+        );
     }
 
     #[test]

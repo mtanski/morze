@@ -367,7 +367,9 @@ impl<B: Bearer> Bearer for MuxBearer<B> {
 
     fn capabilities(&self) -> crate::bearer::Capabilities {
         let shared = self.shared.lock().expect("mux lock poisoned");
-        shared.inner.capabilities()
+        let mut caps = shared.inner.capabilities();
+        caps.zero_copy_recv = false;
+        caps
     }
 
     fn sent_packets(&self) -> usize {

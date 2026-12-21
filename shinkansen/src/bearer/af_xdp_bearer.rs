@@ -139,22 +139,25 @@ impl NeighborResolver {
     }
 
     /// Resolve `ip` to its next-hop Ethernet MAC address.
+    ///
+    /// Prefers static entries, then the kernel `/proc/net/arp` table
+    /// (so unsolicited inbound frames cannot hijack a known IPv4
+    /// neighbor), and finally the dynamically learned cache (R47).
     pub fn resolve(&mut self, ip: IpAddr) -> io::Result<[u8; 6]> {
         if let Some(&mac) = self.static_table.get(&ip) {
-            return Ok(mac);
-        }
-        if let Some(&mac) = self.cache.get(&ip) {
             return Ok(mac);
         }
         if let IpAddr::V4(v4) = ip {
             if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
                 for line in content.lines().skip(1) {
                     if let Some(mac) = parse_proc_net_arp_line(line, v4) {
-                        self.cache.insert(ip, mac);
                         return Ok(mac);
                     }
                 }
             }
+        }
+        if let Some(&mac) = self.cache.get(&ip) {
+            return Ok(mac);
         }
         Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -813,7 +816,9 @@ impl AfXdpBearer {
         verify_ipv4_udp_checksum: bool,
         compute_ipv4_udp_checksum: bool,
     ) -> Self {
-        let total_frames = sock.umem.frame_count();
+        // Cap to u16::MAX so `frame_count == 65536` never truncates to 0
+        // when converted to `u16` buffer IDs (R61).
+        let total_frames = sock.umem.frame_count().min(u16::MAX as u32);
         let rx_count = (total_frames / 2).max(1);
         let mut rx_slots = SlotTable::new(rx_count as usize);
         let mut rx_recycle = Vec::new();

@@ -51,12 +51,14 @@ impl Bearer for Distinct {
     }
 }
 
-/// `MuxBearer` forwards its inner's capabilities untouched: a
-/// `BatchIoUring` under a mux still takes the gather path.
+/// `MuxBearer` forwards its inner's capabilities except
+/// `zero_copy_recv`, which stays off because `MuxBearer` does not
+/// implement `poll_recv_owned` (REVIEW.md R48).
 #[test]
 fn mux_reports_the_inner_s_capabilities() {
     let inner = Distinct::new(4096, 9000, Some(9000), true);
-    let want = inner.capabilities();
+    let mut want = inner.capabilities();
+    want.zero_copy_recv = false;
     let mux = shinkansen::bearer::MuxBearer::new(inner);
     assert_eq!(mux.capabilities(), want);
 }

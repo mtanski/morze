@@ -512,6 +512,17 @@ impl Limits {
     }
 }
 
+/// Convert a relative `deadline_ms` (`0` = no deadline) into an
+/// absolute deadline anchored at `now_ms`, saturating on overflow.
+#[inline]
+pub fn absolute_deadline_ms(now_ms: u64, deadline_ms: u64) -> u64 {
+    if deadline_ms == 0 {
+        0
+    } else {
+        now_ms.saturating_add(deadline_ms)
+    }
+}
+
 /// Why `Limits::validate` refused a configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -531,6 +542,7 @@ impl Limits {
             || self.peer_max_streams == 0
             || self.peer_max_pending == 0
             || self.max_tracked_peers == 0
+            || self.max_outstanding_smalls == 0
             || self.pool_bytes == 0
         {
             return Err(ConfigError::Zero);
@@ -802,5 +814,21 @@ mod tests {
             datagram_fits,
             "a full blk fragment datagram must stay within UDP's limit"
         );
+    }
+
+    #[test]
+    fn validate_rejects_zero_max_outstanding_smalls() {
+        let l = Limits {
+            max_outstanding_smalls: 0,
+            ..Limits::default()
+        };
+        assert_eq!(l.validate(), Err(ConfigError::Zero));
+    }
+
+    #[test]
+    fn absolute_deadline_helper_matches_contract() {
+        assert_eq!(absolute_deadline_ms(1234, 0), 0);
+        assert_eq!(absolute_deadline_ms(1234, 500), 1734);
+        assert_eq!(absolute_deadline_ms(u64::MAX - 5, 10), u64::MAX);
     }
 }
