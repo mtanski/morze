@@ -1,0 +1,24 @@
+[package]
+name = "reactor"
+version = "0.1.0"
+edition = "2021"
+description = "The reactor: thread-per-core task runtime -- executor, SPSC rings, self-owned run loop"
+
+[dependencies]
+# Fiber reply bodies are shared `Bytes` (zero-copy chunk slicing
+# from the producer down to the fiber).
+bytes = "1"
+# Pure scheduling: std only. No transport, no protocol, no async runtime.
+# The buffer arena's mmap backing (unix only).
+libc = "0.2"
+# The stackful fibers (`fiber`): business logic suspends on ops, the
+# lane reactor resumes with results. Default features (default stack,
+# unwind-on-drop).
+corosensei = "0.3.4"
+# Lock-free wait-free SPSC ring buffer backing `ring::SpscRing`.
+rtrb = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

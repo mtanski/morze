@@ -1,0 +1,299 @@
+//! Self-owned reactor runtime: one thread, `run()` loop, caller-owned shutdown.
+//!
+//! The loop is adaptive, not fixed-tick: while any task reports
+//! [`TaskStatus::Ready`] it re-polls immediately (a lane thread owns
+//! its core), a parked task's wake deadline is slept out to the
+//! microsecond, and only when every task is idle does it nap for
+//! [`IDLE_SLEEP_US`] instead of the old 1 ms floor. Wake deadlines
+//! live on the tasks themselves (`PollTask::wake_at`); there is no
+//! separate timer registry to keep in sync with them.
+//!
+//! Fibers are ordinary executor tasks via the bridge/fiber-task
+//! adapters in the shinkansen reactor module -- this runtime knows
+//! tasks, not fibers.
+
+use super::executor::{Executor, ExecutorPoll};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Pin the calling thread to `cpu` (best-effort): false on any
+/// failure (cgroup restrictions, invalid cpu) -- pinning is a
+/// performance preference, never a correctness requirement, so
+/// callers log-and-continue.
+pub fn pin_current_thread(cpu: usize) -> bool {
+    // cpu_set_t holds 1024 bits; libc's CPU_SET panics past that.
+    // Out-of-range (or simply offline) cpus fail here or in the
+    // syscall -- either way, gracefully.
+    if cpu >= 1024 {
+        return false;
+    }
+    // SAFETY: cpu_set_t is plain data; sched_setaffinity reads it
+    // synchronously during the call.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+static PIN_CPUS: OnceLock<Vec<usize>> = OnceLock::new();
+static PIN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn pin_cpu_set() -> &'static [usize] {
+    PIN_CPUS.get_or_init(|| {
+        if let Ok(list) = std::env::var("SNODE_PIN_CPUS") {
+            let cpus: Vec<usize> = list
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if !cpus.is_empty() {
+                return cpus;
+            }
+        }
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        // Core 0 stays for the OS/kernel; lane threads take 1..n.
+        if n > 1 {
+            (1..n).collect()
+        } else {
+            vec![0]
+        }
+    })
+}
+
+/// Pin the calling thread to the next core in the pin set
+/// (round-robin across spawns, so lanes spawned first take the
+/// first cores, workers the following ones). The set comes from
+/// `SNODE_PIN_CPUS` (comma list) or defaults to every core but 0.
+/// `SNODE_PIN=0` disables. True when the thread is now pinned.
+pub fn pin_next_thread() -> bool {
+    if std::env::var_os("SNODE_PIN").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let cpus = pin_cpu_set();
+    if cpus.is_empty() {
+        return false;
+    }
+    let i = PIN_NEXT.fetch_add(1, Ordering::Relaxed);
+    pin_current_thread(cpus[i % cpus.len()])
+}
+
+/// How long the run loop naps when every task is idle and no wake
+/// deadline is pending: an idle lane wakes the next event an order
+/// of magnitude sooner than the old 1 ms floor, without burning a
+/// core.
+const IDLE_SLEEP_US: u64 = 50;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Microsecond clock for sub-millisecond consumers (the RTT
+/// estimator): same epoch as `now_ms`, so millisecond deadlines
+/// and microsecond stamps stay comparable within a session.
+pub fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+/// How long the next round sleeps, in microseconds.
+///
+/// A task reporting [`TaskStatus::Ready`] means work happened this
+/// round and more may be queued: the loop re-polls immediately. A
+/// parked task's wake deadline is slept to exactly (0 = re-poll
+/// now). Only when everything is idle does the loop nap for
+/// [`IDLE_SLEEP_US`].
+fn sleep_for(poll: &ExecutorPoll, next_wake: Option<u64>, now: u64) -> u64 {
+    if poll.any_ready {
+        return 0;
+    }
+    match next_wake {
+        Some(d) => d.saturating_sub(now).saturating_mul(1000),
+        None => IDLE_SLEEP_US,
+    }
+}
+
+pub struct Reactor {
+    exec: Executor,
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for Reactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reactor {
+    /// Create a reactor with no tasks.
+    pub fn new() -> Self {
+        Self {
+            exec: Executor::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Create a reactor sharing an externally owned stop flag, so
+    /// another thread (the lane owner) can signal shutdown without
+    /// touching the reactor. Prefer [`Reactor::stop_handle`] clones
+    /// when the reactor is built on the signaling thread.
+    pub fn new_with_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            exec: Executor::new(),
+            stop,
+        }
+    }
+
+    /// A clone of this reactor's stop flag: store `true` from any
+    /// thread to make [`Reactor::run`] return after the current round.
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Signal the loop to exit; the loop returns when `stop` is set.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Add a task; returns the executor's task id.
+    pub fn spawn<F>(&mut self, task: F) -> usize
+    where
+        F: crate::executor::PollTask + 'static,
+    {
+        self.exec.spawn(task)
+    }
+
+    /// Run the reactor loop until `stop()` is set.
+    pub fn run(&mut self) {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = now_ms();
+            let poll = self.exec.poll(now);
+            let sleep_us = sleep_for(&poll, self.exec.next_wake(), now);
+            if sleep_us > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::TaskStatus;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    #[test]
+    fn task_returning_ready_is_polled_at_least_once() {
+        let mut r = Reactor::new();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = counter.clone();
+        r.spawn(move |_now| {
+            c.fetch_add(1, Ordering::Relaxed);
+            TaskStatus::Ready
+        });
+        let polled = r.exec.poll(0);
+        assert_eq!(polled.polled, 1);
+        assert!(polled.any_ready);
+        assert!(counter.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn done_returning_task_that_is_never_polled_leaves_no_trace() {
+        let mut r = Reactor::new();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = counter.clone();
+        r.spawn(move |_now| {
+            c.fetch_add(1, Ordering::Relaxed);
+            TaskStatus::Done
+        });
+        r.stop();
+        r.run();
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn run_after_stop_returns_without_polling() {
+        let mut r = Reactor::new();
+        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = counter.clone();
+        r.spawn(move |_now| {
+            c.fetch_add(1, Ordering::Relaxed);
+            TaskStatus::Ready
+        });
+        r.stop();
+        r.run();
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stop_flag_path_terminates_in_under_a_second() {
+        let mut r = Reactor::new();
+        r.spawn(move |_now| TaskStatus::Done);
+        r.stop();
+        let start = std::time::Instant::now();
+        r.run();
+        assert!(start.elapsed().as_millis() < 1000);
+    }
+
+    #[test]
+    fn stop_flag_from_another_thread_terminates_run() {
+        // The lane pattern: the reactor is built and run on its own
+        // thread sharing an externally owned flag; the owner thread
+        // signals stop and joins. Must terminate promptly (one
+        // idle-sleep round at most), never hang.
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_in = Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            Reactor::new_with_stop(flag_in).run();
+        });
+        flag.store(true, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        handle.join().expect("reactor thread joins after stop flag");
+        assert!(start.elapsed().as_millis() < 1000);
+    }
+
+    #[test]
+    fn pinning_to_an_invalid_cpu_fails_gracefully() {
+        // Best-effort contract: an out-of-range cpu reports false
+        // (kernel EINVAL), never panics or aborts.
+        assert!(!pin_current_thread(usize::MAX / 2));
+    }
+
+    #[test]
+    fn sleep_is_zero_while_a_task_is_ready() {
+        let ready = ExecutorPoll {
+            polled: 1,
+            any_ready: true,
+        };
+        let now = 1000;
+        // A due or distant wake does not stop the spin while work
+        // is happening: the next round re-polls immediately.
+        assert_eq!(sleep_for(&ready, Some(now + 100), now), 0);
+        assert_eq!(sleep_for(&ready, None, now), 0);
+    }
+
+    #[test]
+    fn sleep_follows_the_wake_and_naps_when_idle() {
+        let quiet = ExecutorPoll {
+            polled: 1,
+            any_ready: false,
+        };
+        let now = 1000;
+        // A wake 5 ms out is slept to the microsecond.
+        assert_eq!(sleep_for(&quiet, Some(now + 5), now), 5000);
+        // A due wake re-polls now.
+        assert_eq!(sleep_for(&quiet, Some(now), now), 0);
+        // Everything idle: the brief nap, not the old 1 ms floor.
+        assert_eq!(sleep_for(&quiet, None, now), IDLE_SLEEP_US);
+    }
+}

@@ -1,0 +1,1302 @@
+//! laneio: one io_uring ring per lane, borrowable by completion
+//! sources.
+//!
+//! A server lane drives ONE io_uring ring. Every producer of I/O on
+//! the lane -- the network bearer, the block device behind the
+//! segment store -- submits through this ring and reaps its OWN
+//! completions back by domain tag (the top 16 bits of `user_data`,
+//! see `domains`). Neither producer knows the other: each holds an
+//! `Arc<Ring>` and speaks to it through `Source` (the borrow) or the
+//! ring's own methods (the ownership). The ring is the completion
+//! source abstraction for one lane loop serving several I/O domains
+//! on one ring.
+//!
+//! THE LOOP CONTRACT (each round, on the one lane thread):
+//!
+//! 1. every source queues what it can via `Source::push_sqes` (or
+//!    `push_sqe` one at a time);
+//! 2. the LOOP calls `Ring::submit()` ONCE if `Ring::queued()` says
+//!    SQEs are sitting unsent on the ring -- one submit per round
+//!    covers every domain;
+//! 3. the loop reaps the completion queue and `Ring::park`s every
+//!    CQE it does not consume itself, then dispatches completions
+//!    in bulk by domain (`Ring::take`);
+//! 4. a source NEVER reads the ring's completion queue and NEVER
+//!    waits on it: blocking waits belong to the loop (`Ring::wait`).
+//!    A source may still call `submit()` on cold/standalone paths
+//!    (its own poll boundary, its deferred-submit boundary), just
+//!    not as the serving path of another source's round.
+//!
+//! ONE-WRITER DISCIPLINE (documented like `BufArena`/`TraceRing` in
+//! the reactor): the ring is driven from exactly one thread per
+//! lane, so the `Mutex` inside `Ring` is uncontended by
+//! construction. It exists so the `Arc<Ring>` can be held by both
+//! the bearer and the device and moved across the lane's thread
+//! spawn, and so a completion parked by the loop is never torn
+//! while a source takes it. Never hold the lock across a callback
+//! into other code (`with` is the short lock scope; `park`/`take`/
+//! `push`/`submit` lock briefly inside).
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub mod domains;
+pub mod enters;
+pub mod fixed_bufs;
+
+pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK};
+pub use fixed_bufs::{
+    FixedBufLease, FixedReadPool, DEFAULT_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE,
+};
+
+/// What one I/O domain (bearer, device) may do with the lane's
+/// ring: queue SQEs, submit them, and take back the completions
+/// its owner parked for it. A source never reads the ring's
+/// completion queue and never waits on the ring -- a completion it
+/// has not been handed (via `take_completions`) belongs to another
+/// domain, and blocking waits belong to the loop (`Ring::wait`).
+pub trait Source: Send + Sync {
+    /// The domain this source speaks for (see `domains`): the tag
+    /// its completions carry in the top 16 bits of `user_data`.
+    fn domain(&self) -> u16;
+
+    /// Queue ONE SQE on the lane ring. `false` = SQ full, nothing
+    /// pushed (the entry was consumed either way: clone before
+    /// retrying). The source must not submit as a side effect;
+    /// submission is the loop's or the source's own boundary.
+    fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool;
+
+    /// Queue as many of `entries` as the SQ accepts, oldest first,
+    /// in one lock scope. Returns how many were pushed and REMOVES
+    /// exactly those from the FRONT of `entries` (what remains is
+    /// the source's backlog, oldest first): the source retries the
+    /// remainder next round. Default: one `push_sqe` per entry.
+    fn push_sqes(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+        let mut n = 0;
+        while n < entries.len() && self.push_sqe(entries[n].clone()) {
+            n += 1;
+        }
+        entries.drain(..n);
+        n
+    }
+
+    /// Submit the ring's queued SQEs (all domains' -- the ring is
+    /// shared). Returns the kernel's submission count.
+    fn submit(&self) -> io::Result<usize>;
+
+    /// Append THIS source's completions as `(user_data, result)`,
+    /// draining them. Only completions tagged with this source's
+    /// domain (see `domains`) ever arrive here; the rest stay
+    /// parked for their own domain (or in the catch-all) -- a
+    /// source can neither consume nor drop another domain's
+    /// completion.
+    fn take_completions(&self, out: &mut Vec<(u64, i32)>);
+
+    /// Completions pending in this source's inbox: what
+    /// `take_completions` would hand over right now.
+    fn has_work(&self) -> bool;
+
+    /// True while this source has SQEs queued on the ring or work
+    /// of its own in flight (its own queued/in-flight state ORed
+    /// in). Default `false`: sources without queued SQEs of their
+    /// own. The loop uses this (and `Ring::queued`) to decide
+    /// whether the round still owes a submit.
+    fn has_queued(&self) -> bool {
+        let _ = self;
+        false
+    }
+
+    /// This source's ring enter counters as JSON (diagnostics; the
+    /// shutdown path only). `None` for a source without a census.
+    fn enters_json(&self) -> Option<String> {
+        None
+    }
+
+    /// Return the registered fixed read-buffer pool on the backing
+    /// ring, if one has been registered.
+    fn read_buf_pool(&self) -> Option<Arc<FixedReadPool>> {
+        None
+    }
+
+    /// Ensure a fixed read-buffer pool of `slots * slot_size` bytes is
+    /// registered on the backing ring. Returns `None` if unsupported
+    /// or registration fails (e.g., `ENOMEM`).
+    fn ensure_read_buf_pool(&self, _slots: usize, _slot_size: usize) -> Option<Arc<FixedReadPool>> {
+        None
+    }
+}
+
+/// What one I/O domain can have outstanding on the lane's ring at
+/// once: the budget its sizing declares (see `Budget`). `sq` is the
+/// most SQEs the source can have QUEUED-UNSENT on the ring at once
+/// (its own pushes sitting in the submission queue before a
+/// submit); `cq` is the most completions it can have
+/// issued-but-not-yet-taken at once (in flight in the kernel, or
+/// parked in its domain inbox awaiting `take_completions`). These
+/// are exactly the per-source demands the model prices
+/// (`models/shinkansen/lanering.qnt`: `NET_SQ_DEMAND` /
+/// `DEV_SQ_DEMAND` / `NET_CQ_DEMAND` / `DEV_CQ_DEMAND`) -- the ring
+/// is sized to the SUM of both domains' demands plus a margin, and
+/// `sized(sq, cq)` is `Budget::check`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Demand {
+    /// Most SQEs this source may have unsent on the ring at once.
+    pub sq: u32,
+    /// Most completions this source may have outstanding-and-
+    /// undispatched at once.
+    pub cq: u32,
+}
+
+/// The lane ring's sizing budget: each source declares its
+/// `Demand`, the budget sums them with a margin, and `check`
+/// enforces the model's `sized` predicate -- each queue covers BOTH
+/// domains' demands. `Ring::for_budget` refuses to build a ring
+/// whose queues could not hold the declared demand (an undersized
+/// CQ is not a slow ring: the kernel DROPS the overflow completion,
+/// and a dropped multishot `!MORE` leaves the ring permanently
+/// deaf -- see `Budget::check` and the model's
+/// `overflow_never_enabled`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    network: Demand,
+    device: Demand,
+    margin_sq: u32,
+    margin_cq: u32,
+}
+
+impl Budget {
+    /// A budget from both domains' demands and the SQ/CQ margins
+    /// (housekeeping SQEs such as cancels, and headroom against
+    /// completion bursts).
+    pub fn new(network: Demand, device: Demand, margin_sq: u32, margin_cq: u32) -> Self {
+        Self {
+            network,
+            device,
+            margin_sq,
+            margin_cq,
+        }
+    }
+
+    /// The network domain's demand.
+    pub fn network(&self) -> Demand {
+        self.network
+    }
+
+    /// The device domain's demand.
+    pub fn device(&self) -> Demand {
+        self.device
+    }
+
+    /// The SQ size this budget calls for: the summed SQ demand plus
+    /// the SQ margin. Saturating on overflow -- `check` is what
+    /// refuses a budget whose true sum exceeds `u32`.
+    pub fn sq(&self) -> u32 {
+        self.network
+            .sq
+            .saturating_add(self.device.sq)
+            .saturating_add(self.margin_sq)
+    }
+
+    /// The CQ size this budget calls for: the summed CQ demand plus
+    /// the CQ margin. Saturating on overflow -- `check` is what
+    /// refuses a budget whose true sum exceeds `u32`.
+    pub fn cq(&self) -> u32 {
+        self.network
+            .cq
+            .saturating_add(self.device.cq)
+            .saturating_add(self.margin_cq)
+    }
+
+    /// The model's `sized` predicate: the budget's sizes cover the
+    /// summed demands -- `sq >= sum(demands.sq)` and
+    /// `cq >= sum(demands.cq)`. `Err` names the side that falls
+    /// short. With a genuinely-built budget (demands + margins) this
+    /// can only fail on a demand sum that overflows `u32` (the
+    /// saturating `sq()`/`cq()` land below the true demand sum); the
+    /// error is still exact: name the side, refuse the build.
+    pub fn check(&self) -> Result<(), String> {
+        let sq_sum = self.network.sq as u64 + self.device.sq as u64;
+        if (self.sq() as u64) < sq_sum {
+            return Err(format!(
+                "ring budget too small: SQ {} < SQ demand sum {} (network {} + device {})",
+                self.sq(),
+                sq_sum,
+                self.network.sq,
+                self.device.sq
+            ));
+        }
+        let cq_sum = self.network.cq as u64 + self.device.cq as u64;
+        if (self.cq() as u64) < cq_sum {
+            return Err(format!(
+                "ring budget too small: CQ {} < CQ demand sum {} (network {} + device {})",
+                self.cq(),
+                cq_sum,
+                self.network.cq,
+                self.device.cq
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The lane's one io_uring ring plus one completion inbox per
+/// registered domain, behind ONE `Mutex` (see the one-writer
+/// discipline in the crate docs).
+pub struct Ring {
+    state: Mutex<RingState>,
+    /// SQ and CQ entry counts the ring was BUILT for (the values
+    /// `new`/`for_budget` were given; on the old-kernel plain-ring
+    /// fallback the SQ is actually sized at `cq_entries` -- the
+    /// recorded values stay the builder's intent, the read-back the
+    /// sizing callers report).
+    sq_entries: u32,
+    cq_entries: u32,
+    /// The budget this ring was built from (`for_budget`), if any:
+    /// lets an attacher learn the network's reserve without
+    /// re-deriving it (`network_sq_demand`). `None` for plain-
+    /// constructed rings (tests, standalone).
+    budget: Option<Budget>,
+    /// io_uring_enter counters, one per call site (see `enters`):
+    /// per-INSTANCE, so a snapshot names exactly what this ring
+    /// paid -- the server's shared lane ring is the one that
+    /// matters. Outside the state mutex: relaxed atomics, read
+    /// without locking (shutdown paths only).
+    sites: [enters::Site; enters::N_SITES],
+    /// CQEs harvested off this ring (drained out of the kernel CQ
+    /// by the bearer's reap or the device's standalone harvest).
+    cqes: std::sync::atomic::AtomicU64,
+    /// True when `IORING_SETUP_TASKRUN_FLAG` is enabled on this
+    /// ring (always paired with `IORING_SETUP_COOP_TASKRUN`), so
+    /// `submission().taskrun()` accurately reports whether pending
+    /// task-work requires an `io_uring_enter`.
+    has_taskrun_flag: bool,
+}
+
+struct RingState {
+    ring: io_uring::IoUring,
+    /// Registered fixed read-buffer pool for `opcode::ReadFixed`.
+    /// Declared *after* `ring` so Rust drops (closes/unregisters) the
+    /// `io_uring` fd before dropping this `Arc<FixedReadPool>`.
+    read_pool: Option<Arc<FixedReadPool>>,
+    /// One inbox per registered domain (see `new`): completions
+    /// parked by the loop, keyed by the domain their `user_data`
+    /// tag names.
+    inboxes: HashMap<u16, Vec<(u64, i32)>>,
+    /// Catch-all for untagged and unknown-domain completions: kept
+    /// readable via `take_unrouted` so nothing is ever dropped.
+    unrouted: Vec<(u64, i32)>,
+    /// Domains with an inbox, fixed at construction.
+    domains: Vec<u16>,
+    /// Per-domain count of QUEUED-UNSENT SQEs (the tag-tracking
+    /// behind `RingSource`'s fair-share cap and `queued_of`).
+    /// Incremented per counted push (see `push_for`), decremented
+    /// when the kernel consumes the entry.
+    sq_queued: HashMap<u16, u32>,
+    /// The SQ's contents in QUEUE ORDER, one element per unsent
+    /// entry: `Some(domain)` = counted toward that domain
+    /// (`push_for`/`push_many_for`), `None` = uncounted (the plain
+    /// `push`/`push_many` paths). Entries leave the SQ strictly in
+    /// FIFO order (the kernel advances the ring head sequentially),
+    /// so popping the front per consumed entry attributes every
+    /// decrement to the right domain even when two sources
+    /// interleave pushes. `sq_domains.len()` always equals the SQ's
+    /// `len()` (both change together: pushes append here, kernel
+    /// consumption is caught up by `resync_sq`) -- that equality is
+    /// the bookkeeping's invariant; `resync_sq` re-derives it from
+    /// the ring's own head/tail after every submit or wait.
+    sq_domains: VecDeque<Option<u16>>,
+}
+
+impl RingState {
+    /// Catch the per-domain bookkeeping up to the kernel's actual
+    /// SQ consumption: the ring's head may have advanced since the
+    /// last touch (any `submit`/`wait` enter consumes entries, and
+    /// the kernel may consume more than `min_complete`), so the
+    /// mirror is trimmed to the SQ's live length from the FRONT
+    /// (consumption is FIFO), decrementing each popped entry's
+    /// domain counter. THE BOOKKEEPING: `sq_queued[d]` == the
+    /// number of this domain's entries currently unsent on the
+    /// ring; pushes add `n` under `d` and append `n` mirrors;
+    /// consumption pops mirrors and decrements. Exact under
+    /// interleaved pushes of any number of sources, because both
+    /// sides follow the SQ's FIFO order. Entries pushed outside the
+    /// `push*` paths (raw `submission()` handles) would break the
+    /// mirror-length equality -- none exist on the lane ring; the
+    /// debug assert names the contract if one ever appears.
+    fn resync_sq(&mut self) {
+        let live = self.ring.submission().len();
+        while self.sq_domains.len() > live {
+            match self.sq_domains.pop_front() {
+                Some(Some(d)) => {
+                    let c = self
+                        .sq_queued
+                        .get_mut(&d)
+                        .expect("tag-tracked push recorded a counter");
+                    *c -= 1;
+                }
+                Some(None) => {}
+                None => break,
+            }
+        }
+        debug_assert_eq!(
+            self.sq_domains.len(),
+            live,
+            "SQ mirror out of sync: entries pushed outside Ring::push* are not tag-tracked"
+        );
+    }
+}
+
+impl Ring {
+    /// Build the ring with `sq_entries` submission and
+    /// `cq_entries` completion entries -- the same build sequence
+    /// the network bearer uses today (`setup_coop_taskrun` +
+    /// `setup_cqsize`, with the plain-ring fallback for older
+    /// kernels, where the CQ size doubles as the SQ size).
+    pub fn new(sq_entries: u32, cq_entries: u32) -> io::Result<Self> {
+        let (ring, has_taskrun_flag) = match io_uring::IoUring::builder()
+            .setup_coop_taskrun()
+            .setup_taskrun_flag()
+            .setup_cqsize(cq_entries)
+            .build(sq_entries)
+        {
+            Ok(r) => (r, true),
+            Err(_) => match io_uring::IoUring::builder()
+                .setup_coop_taskrun()
+                .setup_cqsize(cq_entries)
+                .build(sq_entries)
+            {
+                Ok(r) => (r, false),
+                // Older kernel without COOP_TASKRUN or CQSIZE: same large
+                // CQ, plain ring (io_uring::new sizes CQ = entries).
+                Err(_) => (io_uring::IoUring::new(cq_entries)?, false),
+            },
+        };
+        let domains = vec![DOMAIN_NETWORK, DOMAIN_DEVICE];
+        let inboxes = domains.iter().map(|&d| (d, Vec::new())).collect();
+        Ok(Self {
+            state: Mutex::new(RingState {
+                ring,
+                read_pool: None,
+                inboxes,
+                unrouted: Vec::new(),
+                domains,
+                sq_queued: HashMap::new(),
+                sq_domains: VecDeque::new(),
+            }),
+            sq_entries,
+            cq_entries,
+            budget: None,
+            sites: std::array::from_fn(|_| enters::Site::default()),
+            cqes: std::sync::atomic::AtomicU64::new(0),
+            has_taskrun_flag,
+        })
+    }
+
+    /// True when `IORING_SETUP_TASKRUN_FLAG` is active on this ring,
+    /// allowing userspace to skip empty `io_uring_enter` reap flushes
+    /// unless `submission().taskrun()` or `cq_overflow()` is set.
+    pub fn has_taskrun_flag(&self) -> bool {
+        self.has_taskrun_flag
+    }
+
+    /// Build the ring from a source-declared budget: `check` first
+    /// (the model's `sized`) -- an undersized budget is refused with
+    /// its reason, never built (a CQ below the summed demand drops
+    /// completions under load, and a dropped completion can be the
+    /// multishot's final `!MORE`: permanent deafness). The budget is
+    /// kept on the ring (`budget`, `network_sq_demand`) so an
+    /// attacher can size its fair share from the same numbers.
+    pub fn for_budget(b: &Budget) -> io::Result<Self> {
+        if let Err(why) = b.check() {
+            return Err(io::Error::other(why));
+        }
+        let mut ring = Self::new(b.sq(), b.cq())?;
+        ring.budget = Some(*b);
+        Ok(ring)
+    }
+
+    /// The SQ and CQ entry counts the ring was built for (what
+    /// `new`/`for_budget` were given). On the old-kernel plain-ring
+    /// fallback the SQ is actually sized at the CQ count; the
+    /// recorded values stay the builder's stated sizes.
+    pub fn budget(&self) -> (u32, u32) {
+        (self.sq_entries, self.cq_entries)
+    }
+
+    /// The budget's network SQ demand, when the ring was built via
+    /// `for_budget`: the reserve a fair-share cap must leave the
+    /// network (`RingSource::with_cap` callers). `None` for plain-
+    /// constructed rings -- the budget is unknown.
+    pub fn network_sq_demand(&self) -> Option<u32> {
+        self.budget.map(|b| b.network().sq)
+    }
+
+    /// Locked state for the ring's own methods. Never hold the
+    /// guard across a callback into other code.
+    fn lock(&self) -> MutexGuard<'_, RingState> {
+        self.state.lock().expect("lane ring lock poisoned")
+    }
+
+    /// Return the registered fixed read-buffer pool, if any.
+    pub fn read_buf_pool(&self) -> Option<Arc<FixedReadPool>> {
+        self.lock().read_pool.as_ref().map(Arc::clone)
+    }
+
+    /// Ensure a fixed read-buffer pool of `slots * slot_size` bytes is
+    /// registered on this ring via `register_buffers`. Gracefully returns
+    /// `None` on `ENOMEM` or if registration is unavailable.
+    pub fn ensure_read_buf_pool(&self, slots: usize, slot_size: usize) -> Option<Arc<FixedReadPool>> {
+        let mut state = self.lock();
+        if let Some(pool) = &state.read_pool {
+            return Some(Arc::clone(pool));
+        }
+        match FixedReadPool::register(&state.ring, slots, slot_size) {
+            Ok(pool) => {
+                state.read_pool = Some(Arc::clone(&pool));
+                Some(pool)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Short lock scope for the ring's owner (the bearer's ring-
+    /// level operations: buf-ring registration, the timed wait's
+    /// submitter, params reads). Never hold the guard across a
+    /// callback into other code.
+    pub fn with<R>(&self, f: impl FnOnce(&mut io_uring::IoUring) -> R) -> R {
+        let mut state = self.lock();
+        f(&mut state.ring)
+    }
+
+    /// Submit the ring's queued SQEs (every domain's). Per-domain
+    /// queued counts are caught up against what the kernel consumed
+    /// (see `RingState::resync_sq`).
+    pub fn submit(&self) -> io::Result<usize> {
+        let mut state = self.lock();
+        state.resync_sq();
+        let r = state.ring.submit();
+        state.resync_sq();
+        r
+    }
+
+    /// Counted submit: THE form every call site uses (`submit_at
+    /// (enters::SITE)` names who is entering). Counting happens
+    /// because the enter is issued -- never conditionally.
+    pub fn submit_at(&self, site: usize) -> io::Result<usize> {
+        self.sites[site].count(false);
+        self.submit()
+    }
+
+    /// Counted wait: `Ring::wait` is a submit-and-wait enter (the
+    /// enter submits queued SQEs on its way into the block), so the
+    /// site's `both` counter takes it.
+    pub fn wait_at(&self, min_complete: u32, timeout_us: u64, site: usize) -> io::Result<usize> {
+        self.sites[site].count(true);
+        self.wait(min_complete, timeout_us)
+    }
+
+    /// Record CQEs harvested off this ring's kernel CQ (call at
+    /// each drain site, with the count drained).
+    pub fn cqes_add(&self, n: u64) {
+        self.cqes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The ring's enter-counter snapshot (plus the process' global
+    /// plain-ring table). Shutdown-path / test reads only.
+    pub fn enters_snapshot(&self) -> enters::Snapshot {
+        enters::snapshot_for(&self.sites, &self.cqes)
+    }
+
+    /// Catch the per-domain bookkeeping up to the kernel's actual
+    /// SQ consumption, then read the queued count of ONE domain:
+    /// the freshness `RingSource`'s cap check needs.
+    pub fn queued_of(&self, domain: u16) -> u32 {
+        let mut state = self.lock();
+        state.resync_sq();
+        state.sq_queued.get(&domain).copied().unwrap_or(0)
+    }
+
+    /// Completions parked in ANY inbox or the catch-all (SQEs are
+    /// NOT covered -- see `queued`/`has_pending` for the combined
+    /// shapes): the watchdog's "completions parked" bit.
+    pub fn parked(&self) -> bool {
+        let state = self.lock();
+        state.inboxes.values().any(|inbox| !inbox.is_empty())
+            || !state.unrouted.is_empty()
+    }
+
+    /// The push core, under one lock scope: queue up to `limit`
+    /// entries (usize::MAX = no cap), stopping when the SQ is full,
+    /// oldest first, chunked over the io-uring crate's all-or-
+    /// nothing `SubmissionQueue::push_multiple`. `counted` names
+    /// the domain each pushed entry is tag-tracked under
+    /// (`Some(d)`), or `None` for the uncounted plain paths.
+    /// Returns how many were pushed and REMOVES exactly those from
+    /// the FRONT of `entries`. BACKPRESSURE CONTRACT: what remains
+    /// in `entries` (oldest first) is the caller's backlog -- retry
+    /// the remainder next round. Nothing is reordered or dropped.
+    fn push_core(
+        &self,
+        counted: Option<u16>,
+        limit: usize,
+        entries: &mut Vec<io_uring::squeue::Entry>,
+    ) -> usize {
+        let mut state = self.lock();
+        state.resync_sq();
+        let mut pushed = 0usize;
+        while pushed < limit && !entries.is_empty() {
+            let n = {
+                let mut sq = state.ring.submission();
+                let free = sq.capacity().saturating_sub(sq.len());
+                if free == 0 {
+                    break;
+                }
+                let n = free.min(entries.len()).min(limit - pushed);
+                // SAFETY: each entry's buffers are valid for the
+                // operation's duration (per-opcode contracts of the
+                // submitters; this call only copies entries into the
+                // ring). `free` was computed in this same lock scope
+                // and userspace is the only SQ producer, so the push
+                // below cannot overflow.
+                if unsafe { sq.push_multiple(&entries[..n]) }.is_err() {
+                    // A kernel-side surprise: stop, keep the backlog.
+                    break;
+                }
+                n
+            };
+            for _ in 0..n {
+                state.sq_domains.push_back(counted);
+            }
+            if let Some(d) = counted {
+                *state.sq_queued.entry(d).or_insert(0) += n as u32;
+            }
+            entries.drain(..n);
+            pushed += n;
+        }
+        pushed
+    }
+
+    /// Queue ONE SQE counted under `domain` (a `RingSource`'s tag-
+    /// tracked push). `false` = SQ full, nothing pushed.
+    pub fn push_for(&self, domain: u16, entry: io_uring::squeue::Entry) -> bool {
+        let mut one = Vec::with_capacity(1);
+        one.push(entry);
+        self.push_core(Some(domain), 1, &mut one) == 1
+    }
+
+    /// Queue entries counted under `domain` until the SQ is full,
+    /// oldest first, in ONE lock scope (see `push_core` for the
+    /// backpressure contract and the bookkeeping).
+    pub fn push_many_for(&self, domain: u16, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+        self.push_core(Some(domain), usize::MAX, entries)
+    }
+
+    /// Queue AT MOST `limit` entries counted under `domain` (the
+    /// fair-share cap's bounded push: what a capped source may
+    /// still queue), oldest first, in ONE lock scope. Returns how
+    /// many were pushed; the rest stays in `entries`, oldest first.
+    pub fn push_many_capped(
+        &self,
+        domain: u16,
+        limit: usize,
+        entries: &mut Vec<io_uring::squeue::Entry>,
+    ) -> usize {
+        self.push_core(Some(domain), limit, entries)
+    }
+
+    /// Queue ONE SQE. `false` = SQ full, nothing pushed. NOT
+    /// tag-tracked (counting is a source's own bookkeeping, see
+    /// `push_for`): the entry is recorded as uncounted in the SQ
+    /// mirror so the kernel's consumption stays attributable.
+    pub fn push(&self, entry: io_uring::squeue::Entry) -> bool {
+        let mut one = Vec::with_capacity(1);
+        one.push(entry);
+        self.push_core(None, 1, &mut one) == 1
+    }
+
+    /// Queue entries until the SQ is full, oldest first, in ONE
+    /// lock scope. NOT tag-tracked (see `push`). Returns how many
+    /// were pushed and REMOVES exactly those from the FRONT of
+    /// `entries`. BACKPRESSURE CONTRACT: what remains in `entries`
+    /// (oldest first) is the source's backlog -- the source retries
+    /// the remainder next round. Nothing is reordered or dropped.
+    pub fn push_many(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+        self.push_core(None, usize::MAX, entries)
+    }
+
+    /// True while SQEs sit unsent on the ring (any domain): the
+    /// crate's pending-SQE count (`SubmissionQueue::len`, ring tail
+    /// minus head -- entries pushed but not yet consumed by the
+    /// kernel). Cheap: one lock scope, two shared-memory loads.
+    pub fn queued(&self) -> bool {
+        self.with(|io| !io.submission().is_empty())
+    }
+
+    /// Route one completion into its domain's inbox: the top 16
+    /// bits of `user_data` name the domain (see `domains`); an
+    /// untagged or unknown-domain completion goes to the catch-all
+    /// (`take_unrouted`) so nothing is ever dropped.
+    pub fn park(&self, user_data: u64, result: i32) {
+        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        let d = domain_of(user_data);
+        if d != 0 && state.domains.contains(&d) {
+            state
+                .inboxes
+                .get_mut(&d)
+                .expect("registered domain has an inbox")
+                .push((user_data, result));
+        } else {
+            state.unrouted.push((user_data, result));
+        }
+    }
+
+    /// Append `domain`'s parked completions to `out`, draining its
+    /// inbox. Other domains' inboxes and the catch-all are untouched.
+    pub fn take(&self, domain: u16, out: &mut Vec<(u64, i32)>) {
+        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        if let Some(inbox) = state.inboxes.get_mut(&domain) {
+            out.append(inbox);
+        }
+    }
+
+    /// Completions pending in `domain`'s inbox.
+    pub fn pending(&self, domain: u16) -> bool {
+        let state = self.state.lock().expect("lane ring lock poisoned");
+        state
+            .inboxes
+            .get(&domain)
+            .is_some_and(|inbox| !inbox.is_empty())
+    }
+
+    /// Completions pending in ANY inbox (catch-all included) OR
+    /// SQEs queued on the ring: the round has outstanding work of
+    /// some kind. One lock scope.
+    pub fn has_pending(&self) -> bool {
+        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        state.inboxes.values().any(|inbox| !inbox.is_empty())
+            || !state.unrouted.is_empty()
+            || !state.ring.submission().is_empty()
+    }
+
+    /// Drain the catch-all (untagged and unknown-domain
+    /// completions the loop parked): diagnostics' window into
+    /// everything no registered source claims.
+    pub fn take_unrouted(&self, out: &mut Vec<(u64, i32)>) {
+        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        out.append(&mut state.unrouted);
+    }
+
+    /// The lane's blocking wait: one `io_uring_enter(min_complete,
+    /// getevents timeout)` -- the kernel wakes the caller in
+    /// microseconds when a CQE is ready, the timespec caps the
+    /// block so the lane's timers still run. NOTE: this returns for
+    /// ANY completion on the ring, whatever the domain -- device
+    /// completions wake the lane just like network ones (that is
+    /// the point of the one-ring lane). A timed-out enter reports
+    /// `Ok(0)` (zero completions in the window, not an error): the
+    /// kernel surfaces the cap as EAGAIN -- or ETIME on kernels
+    /// 6.12+ -- and EINTR on a signal; all three map to `Ok(0)`.
+    pub fn wait(&self, min_complete: u32, timeout_us: u64) -> io::Result<usize> {
+        let ts = io_uring::types::Timespec::new()
+            .sec(timeout_us / 1_000_000)
+            .nsec(((timeout_us % 1_000_000) * 1_000) as u32);
+        let args = io_uring::types::SubmitArgs::new().timespec(&ts);
+        // The enter SUBMITS as well as waits: catch the per-domain
+        // bookkeeping up on both sides of it.
+        let r = {
+            let mut state = self.lock();
+            state.resync_sq();
+            let r = state.ring.submitter().submit_with_args(min_complete as usize, &args);
+            state.resync_sq();
+            r
+        };
+        match r {
+            Ok(n) => Ok(n),
+            // A timed-out enter reports EAGAIN -- ETIME on kernels
+            // where the getevents timeout surfaces as such -- and
+            // EINTR on a signal: zero completions in the window, not
+            // an error.
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                    // ETIME (62) maps to Uncategorized in std's
+                    // ErrorKind table; match the raw errno.
+                    || e.raw_os_error() == Some(libc::ETIME) =>
+            {
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// One domain's borrow of the shared `Ring`: the `Source`
+/// implementation the bearer and the device attach with. Cloning
+/// the `Arc<Ring>` out is the owner's way in; everything else goes
+/// through `Source`.
+///
+/// FAIR SHARE: every push this source makes is tag-tracked in the
+/// ring under its domain (`Ring::queued_of`), and a source built
+/// with `with_cap` stops pushing once it holds `max_queued` unsent
+/// entries -- no source can squeeze another out of the SQ, even if
+/// a profile is misconfigured. `new` keeps today's behavior: the
+/// cap is the whole SQ.
+pub struct RingSource {
+    ring: Arc<Ring>,
+    domain: u16,
+    /// This source's unsent-SQE cap (`with_cap`); `None` = uncapped
+    /// (today's behavior: the cap is the whole SQ).
+    max_queued: Option<u32>,
+}
+
+impl RingSource {
+    /// Borrow `ring` for `domain`: `take_completions` yields only
+    /// completions tagged with this domain. Uncapped: the cap is
+    /// the whole SQ (the SQ-full backpressure contract only).
+    pub fn new(ring: Arc<Ring>, domain: u16) -> Self {
+        Self {
+            ring,
+            domain,
+            max_queued: None,
+        }
+    }
+
+    /// Borrow `ring` for `domain` with a fair-share cap: once this
+    /// source already has `max_queued` entries unsent on the ring,
+    /// `push_sqe`/`push_sqes` stop (the existing backpressure
+    /// contract: what was accepted is returned, the remainder stays
+    /// with the caller, oldest first). The cap counts ONLY this
+    /// domain's unsent entries (`Ring::queued_of`), so another
+    /// source's queue can never eat into it -- and this source can
+    /// never eat into another's reserve. Exact under the ring's
+    /// one-writer discipline (check and push happen on the one lane
+    /// thread).
+    pub fn with_cap(ring: Arc<Ring>, domain: u16, max_queued: u32) -> Self {
+        Self {
+            ring,
+            domain,
+            max_queued: Some(max_queued),
+        }
+    }
+
+    /// The ring this source borrows (the owner's handle).
+    pub fn ring(&self) -> &Arc<Ring> {
+        &self.ring
+    }
+
+    /// This source's unsent-SQE cap, when capped (`with_cap`).
+    pub fn max_queued(&self) -> Option<u32> {
+        self.max_queued
+    }
+
+    /// How many entries this source may still queue before its cap
+    /// binds (usize::MAX when uncapped).
+    fn cap_room(&self) -> usize {
+        match self.max_queued {
+            None => usize::MAX,
+            Some(cap) => cap.saturating_sub(self.ring.queued_of(self.domain)) as usize,
+        }
+    }
+}
+
+impl Source for RingSource {
+    fn domain(&self) -> u16 {
+        self.domain
+    }
+
+    fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool {
+        if self.cap_room() == 0 {
+            return false;
+        }
+        self.ring.push_for(self.domain, entry)
+    }
+
+    fn push_sqes(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+        let room = self.cap_room();
+        if room == 0 {
+            return 0;
+        }
+        if entries.len() <= room {
+            self.ring.push_many_for(self.domain, entries)
+        } else {
+            // The cap binds: push exactly the prefix that fits it,
+            // one batched call, leaving the backlog with the caller.
+            self.ring.push_many_capped(self.domain, room, entries)
+        }
+    }
+
+    fn submit(&self) -> io::Result<usize> {
+        // The device's deferred-submit boundary entering the shared
+        // ring: counted at its own site (see `enters::DEVICE_SUBMIT`).
+        self.ring.submit_at(enters::DEVICE_SUBMIT)
+    }
+
+    fn take_completions(&self, out: &mut Vec<(u64, i32)>) {
+        self.ring.take(self.domain, out)
+    }
+
+    fn has_work(&self) -> bool {
+        self.ring.pending(self.domain)
+    }
+
+    fn has_queued(&self) -> bool {
+        // THIS source's unsent entries only (the tag-tracked count),
+        // plus its own parked completions -- never another domain's.
+        self.ring.queued_of(self.domain) > 0 || self.ring.pending(self.domain)
+    }
+
+    fn enters_json(&self) -> Option<String> {
+        Some(enters::json(&self.ring.enters_snapshot()))
+    }
+
+    fn read_buf_pool(&self) -> Option<Arc<FixedReadPool>> {
+        self.ring.read_buf_pool()
+    }
+
+    fn ensure_read_buf_pool(&self, slots: usize, slot_size: usize) -> Option<Arc<FixedReadPool>> {
+        self.ring.ensure_read_buf_pool(slots, slot_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io_uring::opcode;
+
+    /// Reap the ring's CQ into the domain inboxes, the way the lane
+    /// loop does: submit first (coop-taskrun rings post completions
+    /// on the submitting thread's enter -- an SQE submitted in one
+    /// enter can complete on the NEXT one), then park every CQE.
+    /// Two consecutive quiet passes (each with its own enter) prove
+    /// the ring drained.
+    fn reap_and_park(ring: &Ring) {
+        let mut quiet_rounds = 0;
+        for _ in 0..10_000 {
+            let _ = ring.submit();
+            let mut got: Vec<(u64, i32)> = Vec::new();
+            ring.with(|io| {
+                for cqe in io.completion() {
+                    got.push((cqe.user_data(), cqe.result()));
+                }
+            });
+            for (user_data, result) in got {
+                ring.park(user_data, result);
+            }
+            let quiet = ring.with(|io| {
+                io.submission().is_empty() && io.completion().is_empty()
+            });
+            if quiet {
+                quiet_rounds += 1;
+                if quiet_rounds >= 2 {
+                    break;
+                }
+            } else {
+                quiet_rounds = 0;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn tag_and_domain_round_trip() {
+        assert_eq!(tag(DOMAIN_DEVICE), 0x4456_0000_0000_0000);
+        assert_eq!(tag(DOMAIN_NETWORK), 0x4E53_0000_0000_0000);
+        assert_eq!(domain_of(tag(DOMAIN_DEVICE)), DOMAIN_DEVICE);
+        assert_eq!(domain_of(tag(DOMAIN_NETWORK)), DOMAIN_NETWORK);
+        // Untagged shapes: an arbitrary scalar, and the bearer's
+        // existing RX/TX user_data values (top 16 bits zero --
+        // "SH" sits in the LOW bits, not the domain field).
+        assert_eq!(domain_of(0xABCD), 0);
+        assert_eq!(domain_of(0x0000_5348_494E_4B53), 0);
+        // The domain lives in the TOP 16 bits only.
+        assert_eq!(domain_of(tag(DOMAIN_DEVICE) | 0x1234_5678_9abc), DOMAIN_DEVICE);
+    }
+
+    #[test]
+    fn park_and_take_keep_domains_separate() {
+        let ring = Ring::new(8, 8).unwrap();
+        ring.park(tag(DOMAIN_DEVICE) | 1, 0);
+        ring.park(tag(DOMAIN_NETWORK) | 9, -5);
+        ring.park(0x1234, 7);
+        assert!(ring.pending(DOMAIN_DEVICE));
+        assert!(ring.pending(DOMAIN_NETWORK));
+        assert!(ring.has_pending());
+
+        let mut dev = Vec::new();
+        ring.take(DOMAIN_DEVICE, &mut dev);
+        assert_eq!(dev, vec![(tag(DOMAIN_DEVICE) | 1, 0)]);
+        assert!(!ring.pending(DOMAIN_DEVICE));
+
+        let mut net = Vec::new();
+        ring.take(DOMAIN_NETWORK, &mut net);
+        assert_eq!(net, vec![(tag(DOMAIN_NETWORK) | 9, -5)]);
+
+        let mut stray = Vec::new();
+        ring.take_unrouted(&mut stray);
+        assert_eq!(stray, vec![(0x1234, 7)]);
+
+        assert!(!ring.has_pending());
+    }
+
+    #[test]
+    fn unknown_domain_lands_in_the_catch_all() {
+        let ring = Ring::new(8, 8).unwrap();
+        // A tagged user_data for a domain with no inbox: parked,
+        // readable, never dropped.
+        ring.park(tag(0x9999) | 3, -22);
+        assert!(!ring.pending(0x9999));
+        assert!(ring.has_pending());
+        let mut out = Vec::new();
+        ring.take_unrouted(&mut out);
+        assert_eq!(out, vec![(tag(0x9999) | 3, -22)]);
+    }
+
+    #[test]
+    fn push_submit_nop_completes_and_parks() {
+        let ring = Ring::new(64, 64).unwrap();
+        let ud = tag(DOMAIN_DEVICE) | 7;
+        let entry = opcode::Nop::new().build().user_data(ud);
+        assert!(ring.push(entry));
+        assert!(ring.queued(), "pushed SQE sits unsent on the ring");
+        assert_eq!(ring.submit().unwrap(), 1);
+        assert!(!ring.queued(), "the kernel consumed the submitted SQE");
+
+        reap_and_park(&ring);
+        let mut out = Vec::new();
+        ring.take(DOMAIN_DEVICE, &mut out);
+        assert_eq!(out, vec![(ud, 0)]);
+        assert!(!ring.has_pending());
+    }
+
+    #[test]
+    fn wait_times_out_with_ok_zero() {
+        let ring = Ring::new(8, 8).unwrap();
+        let t0 = std::time::Instant::now();
+        let n = ring.wait(1, 20_000).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(n, 0, "nothing completed: the wait caps out");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(10),
+            "the wait honored the timeout, not a busy loop ({elapsed:?})"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the wait capped at the timeout ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn push_many_accepts_up_to_sq_capacity_and_keeps_the_backlog_in_order() {
+        let ring = Ring::new(16, 16).unwrap();
+        let mut entries: Vec<io_uring::squeue::Entry> = (1u64..=24)
+            .map(|i| opcode::Nop::new().build().user_data(i))
+            .collect();
+        // Round 1: the SQ takes exactly the first 16, in order.
+        assert_eq!(ring.push_many(&mut entries), 16);
+        assert!(ring.queued());
+        assert_eq!(entries.len(), 8);
+        for (k, e) in entries.iter().enumerate() {
+            assert_eq!(e.get_user_data(), 17 + k as u64);
+        }
+        // SQ is full now: nothing more fits, the backlog is kept.
+        assert_eq!(ring.push_many(&mut entries), 0);
+        assert_eq!(entries.len(), 8);
+
+        // Submit: the kernel consumes the 16, SQ space frees.
+        assert_eq!(ring.submit().unwrap(), 16);
+        assert!(!ring.queued());
+        // Round 2: the backlog goes in, in order, on the retry.
+        assert_eq!(ring.push_many(&mut entries), 8);
+        assert!(entries.is_empty());
+        assert_eq!(ring.submit().unwrap(), 8);
+
+        // Reap both rounds (untagged user_data -> catch-all): all
+        // 24 completions, none dropped, none reordered.
+        reap_and_park(&ring);
+        let mut parked = Vec::new();
+        ring.take_unrouted(&mut parked);
+        assert_eq!(parked.len(), 24);
+        let mut uds: Vec<u64> = parked.iter().map(|(ud, _)| *ud).collect();
+        uds.sort();
+        assert_eq!(uds, (1u64..=24).collect::<Vec<u64>>());
+        assert!(!ring.queued());
+        assert!(!ring.has_pending());
+    }
+
+    /// A minimal source that accepts only `limit` pushes, for the
+    /// default-`push_sqes` check.
+    struct TinySource {
+        accepted: Mutex<Vec<u64>>,
+        limit: usize,
+    }
+
+    impl Source for TinySource {
+        fn domain(&self) -> u16 {
+            DOMAIN_DEVICE
+        }
+        fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool {
+            let mut a = self.accepted.lock().unwrap();
+            if a.len() >= self.limit {
+                return false;
+            }
+            a.push(entry.get_user_data());
+            true
+        }
+        fn submit(&self) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn take_completions(&self, _out: &mut Vec<(u64, i32)>) {}
+        fn has_work(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn default_push_sqes_matches_single_pushes() {
+        let source = TinySource {
+            accepted: Mutex::new(Vec::new()),
+            limit: 4,
+        };
+        let mut entries: Vec<io_uring::squeue::Entry> = (1u64..=10)
+            .map(|i| opcode::Nop::new().build().user_data(i))
+            .collect();
+        assert_eq!(Source::push_sqes(&source, &mut entries), 4);
+        // Accepted entries removed from the front; the backlog is
+        // the remainder, in order.
+        assert_eq!(entries.len(), 6);
+        for (k, e) in entries.iter().enumerate() {
+            assert_eq!(e.get_user_data(), 5 + k as u64);
+        }
+        assert_eq!(
+            source.accepted.lock().unwrap().clone(),
+            vec![1, 2, 3, 4],
+            "the default pushed exactly the singles it accepted"
+        );
+        // A second round accepts nothing (limit reached).
+        assert_eq!(Source::push_sqes(&source, &mut entries), 0);
+        assert_eq!(entries.len(), 6);
+    }
+
+    #[test]
+    fn ring_source_push_sqes_batches_and_reports_backpressure() {
+        let ring = Arc::new(Ring::new(32, 32).unwrap());
+        let source = RingSource::new(Arc::clone(&ring), DOMAIN_DEVICE);
+        let mut entries: Vec<io_uring::squeue::Entry> = (1u64..=40)
+            .map(|i| opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | i))
+            .collect();
+        assert_eq!(source.push_sqes(&mut entries), 32);
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries[0].get_user_data(), tag(DOMAIN_DEVICE) | 33);
+        assert!(source.has_queued(), "SQEs queued on the ring");
+        assert_eq!(source.submit().unwrap(), 32);
+        reap_and_park(&ring);
+        // The inbox held only this domain's completions.
+        let mut out = Vec::new();
+        assert!(source.has_work(), "the round's completions parked");
+        source.take_completions(&mut out);
+        let uds: Vec<u64> = out.iter().map(|(ud, _)| *ud).collect();
+        assert_eq!(uds, (1u64..=32).map(|i| tag(DOMAIN_DEVICE) | i).collect::<Vec<u64>>());
+        assert!(!source.has_work());
+        // Now the backlog goes in, in order.
+        assert_eq!(source.push_sqes(&mut entries), 8);
+        assert!(entries.is_empty());
+        assert!(source.has_queued(), "SQEs queued again");
+        assert_eq!(source.submit().unwrap(), 8);
+        assert!(!source.has_queued(), "submit drained the SQ");
+        reap_and_park(&ring);
+        let mut out = Vec::new();
+        source.take_completions(&mut out);
+        let uds: Vec<u64> = out.iter().map(|(ud, _)| *ud).collect();
+        assert_eq!(uds, (33u64..=40).map(|i| tag(DOMAIN_DEVICE) | i).collect::<Vec<u64>>());
+        assert!(!source.has_queued());
+        assert!(!source.has_work());
+    }
+
+    // -- Budget + fair-share cap tests ----------------------------------
+
+    #[test]
+    fn budget_sums_demands_and_margins() {
+        let b = Budget::new(
+            Demand {
+                sq: 65,
+                cq: 320,
+            },
+            Demand {
+                sq: 1024,
+                cq: 1024,
+            },
+            16,
+            64,
+        );
+        assert_eq!(b.sq(), 65 + 1024 + 16);
+        assert_eq!(b.cq(), 320 + 1024 + 64);
+        assert_eq!(b.network(), Demand { sq: 65, cq: 320 });
+        assert_eq!(b.device(), Demand { sq: 1024, cq: 1024 });
+        assert!(b.check().is_ok(), "a real budget covers its demands");
+    }
+
+    #[test]
+    fn budget_check_accepts_equal_and_refuses_less_naming_the_side() {
+        // Equal: zero margins -- the sizes are exactly the sums of
+        // the demands, and `sized` accepts equality.
+        let b = Budget::new(Demand { sq: 5, cq: 6 }, Demand { sq: 0, cq: 0 }, 0, 0);
+        assert_eq!(b.sq(), 5);
+        assert_eq!(b.cq(), 6);
+        assert!(b.check().is_ok(), "equal sizes cover the demand sums");
+
+        // Less: a demand sum beyond u32 saturates the computed size
+        // below the true demand sum -- `check` refuses and names the
+        // side that falls short.
+        let sq_bad = Budget::new(
+            Demand {
+                sq: u32::MAX,
+                cq: 1,
+            },
+            Demand { sq: 2, cq: 1 },
+            0,
+            0,
+        );
+        let err = sq_bad.check().unwrap_err();
+        assert!(err.contains("SQ"), "must name the side: {err}");
+        let cq_bad = Budget::new(
+            Demand { sq: 1, cq: u32::MAX },
+            Demand { sq: 1, cq: 2 },
+            0,
+            0,
+        );
+        let err = cq_bad.check().unwrap_err();
+        assert!(err.contains("CQ"), "must name the side: {err}");
+    }
+
+    #[test]
+    fn for_budget_builds_a_ring_with_the_budget_sizes() {
+        let b = Budget::new(Demand { sq: 4, cq: 6 }, Demand { sq: 3, cq: 3 }, 16, 64);
+        let ring = Ring::for_budget(&b).unwrap();
+        assert_eq!(ring.budget(), (b.sq(), b.cq()));
+        assert_eq!(ring.budget().0, 23, "SQ = 4 + 3 + 16");
+        assert_eq!(ring.budget().1, 73, "CQ = 6 + 3 + 64");
+        assert_eq!(ring.network_sq_demand(), Some(4));
+
+        // An impossible budget is refused with its reason, never
+        // built.
+        let bad = Budget::new(
+            Demand {
+                sq: u32::MAX,
+                cq: 1,
+            },
+            Demand { sq: 2, cq: 1 },
+            0,
+            0,
+        );
+        let err = match Ring::for_budget(&bad) {
+            Err(e) => e,
+            Ok(_) => panic!("impossible budget must be refused"),
+        };
+        assert!(err.to_string().contains("SQ"), "{err}");
+    }
+
+    /// The fair-share shape: a capped device source filling its
+    /// queue still leaves room for the network; the network's
+    /// pushes succeed while the device's are refused; a submit
+    /// drops both per-domain counts to zero and the device can
+    /// push again.
+    #[test]
+    fn capped_source_leaves_room_for_another_source() {
+        let ring = Arc::new(Ring::new(8, 32).unwrap());
+        let dev = RingSource::with_cap(Arc::clone(&ring), DOMAIN_DEVICE, 6);
+        let net = RingSource::new(Arc::clone(&ring), DOMAIN_NETWORK);
+        assert_eq!(dev.max_queued(), Some(6));
+        assert_eq!(net.max_queued(), None, "new stays uncapped");
+
+        // The device fills up to its cap: 6 of its 8 accepted, the
+        // backlog kept with the caller, oldest first.
+        let mut entries: Vec<io_uring::squeue::Entry> = (1u64..=8)
+            .map(|i| opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | i))
+            .collect();
+        assert_eq!(dev.push_sqes(&mut entries), 6);
+        assert_eq!(entries.len(), 2, "the backlog is the tail");
+        assert_eq!(entries[0].get_user_data(), tag(DOMAIN_DEVICE) | 7);
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 6);
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 0);
+
+        // At the cap the device is refused -- 2 SQ slots stay free.
+        assert!(!dev.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | 9)));
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 6, "refusal pushed nothing");
+
+        // The network takes exactly the 2 free slots...
+        assert!(net.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_NETWORK) | 1)));
+        assert!(net.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_NETWORK) | 2)));
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 2);
+        // ...and then hits the plain SQ-full backpressure itself.
+        assert!(!net.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_NETWORK) | 3)));
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 2);
+
+        // Submit: the kernel consumes everything; both counts drop
+        // to zero and the device can push again.
+        assert_eq!(net.submit().unwrap(), 8);
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 0);
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 0);
+        assert!(!ring.queued());
+        assert!(dev.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | 10)));
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 1);
+
+        reap_and_park(&ring);
+        let mut out = Vec::new();
+        ring.take(DOMAIN_DEVICE, &mut out);
+        ring.take(DOMAIN_NETWORK, &mut out);
+        assert!(!ring.has_pending());
+    }
+
+    /// The per-domain counts are exact while the two sources
+    /// interleave pushes and across a submit (the kernel consumes
+    /// interleaved entries FIFO; each decrement lands on the right
+    /// domain).
+    #[test]
+    fn per_domain_queued_counts_stay_exact_under_interleaving() {
+        let ring = Arc::new(Ring::new(16, 64).unwrap());
+        let dev = RingSource::with_cap(Arc::clone(&ring), DOMAIN_DEVICE, 6);
+        let net = RingSource::new(Arc::clone(&ring), DOMAIN_NETWORK);
+
+        // Interleave d n d n ... twelve times: the device's cap
+        // binds after its 6th, the network keeps going.
+        for i in 0..12u64 {
+            let (source, domain) = if i % 2 == 0 {
+                (&dev, DOMAIN_DEVICE)
+            } else {
+                (&net, DOMAIN_NETWORK)
+            };
+            let pushed = source.push_sqe(opcode::Nop::new().build().user_data(tag(domain) | (100 + i)));
+            assert_eq!(pushed, i < 12, "entry {i}: nothing refused yet");
+        }
+        // The device's 7th push is refused by its cap; the network's
+        // next push still succeeds.
+        assert!(!dev.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | 999)));
+        assert!(net.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_NETWORK) | 998)));
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 6, "device: exactly its cap");
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 7, "network: every push counted");
+        assert!(ring.queued());
+
+        // Submit consumes all 13 (interleaved); both counters land
+        // on zero exactly.
+        assert_eq!(net.submit().unwrap(), 13);
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 0);
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 0);
+
+        // Another interleave across a reap + park: the counts stay
+        // exact through the completions.
+        assert!(dev.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | 1)));
+        assert!(net.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_NETWORK) | 2)));
+        assert!(dev.push_sqe(opcode::Nop::new().build().user_data(tag(DOMAIN_DEVICE) | 3)));
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 2);
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 1);
+        assert_eq!(dev.submit().unwrap(), 3);
+        assert_eq!(ring.queued_of(DOMAIN_DEVICE), 0);
+        assert_eq!(ring.queued_of(DOMAIN_NETWORK), 0);
+        reap_and_park(&ring);
+        let mut out = Vec::new();
+        ring.take(DOMAIN_DEVICE, &mut out);
+        ring.take(DOMAIN_NETWORK, &mut out);
+        assert!(!ring.has_pending());
+    }
+}
