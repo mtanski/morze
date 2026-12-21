@@ -34,4 +34,5 @@ exports_files([
     "Cargo.toml",
     "Cargo.lock",
     "LICENSE",
+    "docs/network/config.md",
 ])

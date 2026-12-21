@@ -1,0 +1,31 @@
+[package]
+name = "shinkansen"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+description = "The network engine: transport, RPC and client library, one wire format over UDP and RDMA bearers"
+
+[features]
+default = []
+[dependencies]
+bytes = "1"
+slotmap = "1"
+rustc-hash = "2"
+io-uring = "0.7"
+libc = "0.2"
+etherparse = "0.21"
+zerocopy = { version = "0.8", features = ["derive"] }
+thiserror = "2"
+socket2 = "0.5"
+# One io_uring ring per lane, borrowable by completion sources: the
+# batch bearer runs on (and hands out) the lane's shared ring.
+laneio = { path = "../laneio" }
+# The reactor runtime (executor, timer wheel, SPSC rings, run loop) is its
+# own crate; shinkansen builds the session-driven pieces on top of it.
+# Renamed to reactor_core: shinkansen has a `reactor` module of its own.
+reactor_core = { package = "reactor", path = "../reactor" }
+# The default UDP build is dependency-free: the reactor (thread-per-core
+# loop, timer wheel, SPSC rings) and the UDP bearer are implemented in
+# this crate, per docs/reactor/reactor.md and docs/network/design.md.
+
+[dev-dependencies]

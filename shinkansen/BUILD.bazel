@@ -1,0 +1,32 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "shinkansen",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//reactor": "reactor_core",
+    },
+    deps = [
+        "//laneio",
+        "//reactor",
+        "@crates//:bytes",
+        "@crates//:etherparse",
+        "@crates//:io-uring",
+        "@crates//:libc",
+        "@crates//:rustc-hash",
+        "@crates//:slotmap",
+        "@crates//:socket2",
+        "@crates//:thiserror",
+        "@crates//:zerocopy",
+    ],
+)
+
+rust_test(
+    name = "shinkansen_unit_test",
+    compile_data = ["//:docs/network/config.md"],
+    crate = ":shinkansen",
+)
