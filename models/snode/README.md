@@ -2,6 +2,11 @@
 
 Quint models for the `snode` storage node and its `diskio` segment store.
 
+## Why Model Storage Durability
+
+Power-loss reordering, volatile SSD caches, coalesced `fdatasync` calls, and GC copy-forward races are hard to reproduce deterministically in normal tests.
+These specs model the crash state space explicitly and verify invariants before relying on the T1-T7 torture suite alone.
+
 ## Specs
 
 | File | What it models |

@@ -3,6 +3,13 @@
 A distributed storage platform for neo-clouds.
 This repository contains the `shinkansen` network engine, the `snode` storage node, design documentation, and Quint models.
 
+## Why It Is Built This Way
+
+- **Custom UDP and `AF_XDP` transport (`shinkansen`)**: TCP couples unrelated streams with head-of-line blocking and kernel-managed buffering. A custom transport keeps small RPCs low-latency alongside bulk transfers and leaves a clean path to kernel bypass (`AF_XDP`, RDMA/DPDK).
+- **Thread-per-core reactor (`reactor`, `laneio`)**: Sharing locks or queues across threads hurts tail latency at NVMe speeds. One pinned loop per core polls both network completions and a single lane `io_uring` ring without cross-thread contention.
+- **`redb` metadata + `O_DIRECT` data segments (`diskio`)**: Storing chunk metadata in a dedicated `redb` region keeps small updates separate from bulk writes, while 4 KiB-aligned `O_DIRECT` data segments bypass page-cache copies and achieve exact `1.000x` write amplification.
+- **Quint models (`models/`)**: Slot leaks, ring overflows, and power-loss flush races happen only on rare interleavings. Formal state-machine checks catch those bugs before relying on stress tests alone.
+
 ## Components
 
 - `shinkansen/` -- Network engine built on `reactor`.

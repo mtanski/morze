@@ -7,6 +7,12 @@ Measured on the dev box:
 
 Throughput in GB/s counts chunk bytes in both directions for `rw` shapes, and the transferred direction for write-only or read-only shapes.
 
+## Why These Benchmarks Are Split This Way
+
+- **Veth-pair harness**: Tests real `snode` and `snode-bench` processes across a network namespace without needing multi-node hardware.
+- **Cold reads separate from pair runs**: Pair runs can hit the open segment's in-memory staging buffer; `--get-only` after a restart forces real device reads.
+- **Raw `fio` device ceilings**: Separates SSD hardware limits from network and userspace overhead.
+
 ## Integration harness
 
 `scripts/integration.sh` (`just integration`) drives the veth-pair test harness via `scripts/veth-test.sh`.

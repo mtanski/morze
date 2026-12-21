@@ -2,6 +2,12 @@
 
 Declarative Quint models for the `shinkansen` transport engine and its validation suite.
 
+## Why Model the Transport
+
+Slot leaks, window-base bugs, and `io_uring` SQ/CQ overflows only appear under rare packet-loss or ring-pressure interleavings.
+Unit tests rarely hit those exact schedules.
+These models state the safety and liveness invariants directly so Quint and TLC can search for counterexamples.
+
 ## Specs
 
 | File | What it models |

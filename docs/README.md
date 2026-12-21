@@ -6,6 +6,9 @@ The `shinkansen` network engine and `snode` storage node are built and tested.
 
 ## Reading order
 
+Start at the top for system context, then dive into the network engine, reactor, and storage store.
+Section numbers are checked automatically by `shinkansen --test docs` so code comments and docs cannot silently drift apart.
+
 | File | Summary | Sections |
 | --- | --- | --- |
 | [design/platform.md](design/platform.md) | System story, layering, principles, node engine, durability (D1-D7), node protocol (P1-P11), and cluster contracts (5.1-5.6) | 1-9, 2-3, 6, 4.1-4.10, 8, D1-D7, P1-P11, 5.1-5.6 |
