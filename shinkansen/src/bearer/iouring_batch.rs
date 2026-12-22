@@ -1731,8 +1731,22 @@ impl BatchIoUring {
         // mode (a poll round is in progress) the round's closing
         // `submit_tx` covers this batch and every other queued SQE.
         if !self.defer_submit {
-            self.ring.submit_at(enters::SEND_BATCH)?;
-            self.tx_unsent = 0;
+            let mut res = self.ring.submit_at(enters::SEND_BATCH);
+            while let Err(ref e) = res {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    res = self.ring.submit_at(enters::SEND_BATCH);
+                } else {
+                    break;
+                }
+            }
+            if res.is_ok() {
+                self.tx_unsent = 0;
+            } else {
+                // R39: `accepted > 0` SQEs are already pushed into the SQ;
+                // keep `tx_unsent` intact and report them accepted so
+                // `flush_outbox` never re-queues already-queued SQEs.
+                self.reap_kick_failed += 1;
+            }
         }
         self.sent += accepted;
         Ok(accepted)

@@ -110,6 +110,14 @@ const ARP_CACHE_TTL: Duration = Duration::from_secs(10);
 /// re-checking `/proc/net/arp`).
 const ARP_REFRESH_FLOOR: Duration = Duration::from_secs(1);
 
+/// Shorter `/proc/net/arp` refresh floor when an ARP probe is pending
+/// for the requested IP.
+const ARP_PENDING_REFRESH_FLOOR: Duration = Duration::from_millis(50);
+
+/// Minimum interval between kernel-assisted ARP/NDP probe datagrams
+/// sent for a given peer IP.
+const ARP_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Neighbor / MAC resolver for outbound Ethernet headers.
 ///
 /// Lookup order (R47): static table -> cached `/proc/net/arp` ->
@@ -119,6 +127,7 @@ pub struct NeighborResolver {
     static_table: FxHashMap<IpAddr, [u8; 6]>,
     arp_cache: FxHashMap<Ipv4Addr, ([u8; 6], Instant)>,
     arp_last_refresh: Option<Instant>,
+    arp_last_probe: FxHashMap<IpAddr, Instant>,
     cache: FxHashMap<IpAddr, [u8; 6]>,
     /// 1-entry inline fast-path cache: `(ip, mac, from_learned, inserted_at)`.
     last: Option<(IpAddr, [u8; 6], bool, Instant)>,
@@ -135,8 +144,25 @@ impl NeighborResolver {
             static_table,
             arp_cache: FxHashMap::default(),
             arp_last_refresh: None,
+            arp_last_probe: FxHashMap::default(),
             cache: FxHashMap::default(),
             last: None,
+        }
+    }
+
+    /// Return `true` (and record `now`) if a kernel-assisted ARP/NDP
+    /// probe should be emitted for `ip`, rate-limited to 1 probe/sec
+    /// per IP.
+    pub fn should_probe_arp(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let can_probe = match self.arp_last_probe.get(&ip) {
+            None => true,
+            Some(&last) => now.saturating_duration_since(last) >= ARP_PROBE_INTERVAL,
+        };
+        if can_probe {
+            self.arp_last_probe.insert(ip, now);
+            true
+        } else {
+            false
         }
     }
 
@@ -226,9 +252,14 @@ impl NeighborResolver {
                 return Some((mac, ts));
             }
         }
+        let refresh_floor = if self.arp_last_probe.contains_key(&IpAddr::V4(v4)) {
+            ARP_PENDING_REFRESH_FLOOR
+        } else {
+            ARP_REFRESH_FLOOR
+        };
         let can_refresh = match self.arp_last_refresh {
             None => true,
-            Some(last) => now.saturating_duration_since(last) >= ARP_REFRESH_FLOOR,
+            Some(last) => now.saturating_duration_since(last) >= refresh_floor,
         };
         if can_refresh {
             match read_arp() {
@@ -249,6 +280,7 @@ impl NeighborResolver {
         for line in content.lines().skip(1) {
             if let Some((ip, mac)) = parse_proc_net_arp_entry(line) {
                 self.arp_cache.insert(ip, (mac, now));
+                self.arp_last_probe.remove(&IpAddr::V4(ip));
             }
         }
         self.arp_last_refresh = Some(now);
@@ -621,16 +653,8 @@ fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>, lanes: u32) -> 
 
     // redirect:
     let redirect = prog.len();
-    if lanes > 1 {
-        // Bounds check udp_payload + 17 <= data_end (r4 is udp_hdr, 8 B + 17 B = 25 B).
-        prog.push(BpfInsn::new(0xbf, 3, 4, 0, 0)); // r3 = r4
-        prog.push(BpfInsn::new(0x07, 3, 0, 0, 25)); // r3 += 25
-        emit_jmp(&mut prog, &mut fixups, 0x2d, 3, 5, 0, "pass"); // if r3 > r5 goto pass
-        prog.push(BpfInsn::new(0x71, 2, 4, 24, 0)); // r2 = udp_payload[16] (session_id low byte)
-        prog.push(BpfInsn::new(0x57, 2, 0, 0, (lanes - 1) as i32)); // r2 &= (lanes - 1)
-    } else {
-        prog.push(BpfInsn::new(0x61, 2, 1, 16, 0)); // r2 = ctx->rx_queue_index
-    }
+    let _ = lanes;
+    prog.push(BpfInsn::new(0x61, 2, 1, 16, 0)); // r2 = ctx->rx_queue_index
     prog.push(BpfInsn::new(0x18, 1, 1, 0, map_fd)); // lddw r1, map_fd
     prog.push(BpfInsn::new(0x00, 0, 0, 0, 0)); // lddw second slot
     prog.push(BpfInsn::new(0xb7, 3, 0, 0, 2)); // r3 = XDP_PASS
@@ -889,6 +913,7 @@ pub struct AfXdpBearer {
     local: SocketAddr,
     src_mac: [u8; 6],
     neighbors: NeighborResolver,
+    probe_sock: Option<std::net::UdpSocket>,
     path_mtu: u32,
     verify_ipv4_udp_checksum: bool,
     compute_ipv4_udp_checksum: bool,
@@ -1070,6 +1095,7 @@ impl AfXdpBearer {
             local,
             src_mac,
             neighbors,
+            probe_sock: None,
             path_mtu,
             verify_ipv4_udp_checksum,
             compute_ipv4_udp_checksum,
@@ -1221,6 +1247,37 @@ impl AfXdpBearer {
         self.tx_last_segs = 1;
     }
 
+    fn trigger_arp_probe(&mut self, ip: IpAddr) {
+        if !self.neighbors.should_probe_arp(ip, Instant::now()) {
+            return;
+        }
+        if self.probe_sock.is_none() {
+            let bind_addr = match ip {
+                IpAddr::V4(_) => SocketAddr::new(
+                    match self.local.ip() {
+                        IpAddr::V4(v4) => IpAddr::V4(v4),
+                        IpAddr::V6(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    },
+                    0,
+                ),
+                IpAddr::V6(_) => SocketAddr::new(
+                    match self.local.ip() {
+                        IpAddr::V6(v6) => IpAddr::V6(v6),
+                        IpAddr::V4(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    },
+                    0,
+                ),
+            };
+            if let Ok(sock) = std::net::UdpSocket::bind(bind_addr) {
+                let _ = sock.set_nonblocking(true);
+                self.probe_sock = Some(sock);
+            }
+        }
+        if let Some(sock) = self.probe_sock.as_ref() {
+            let _ = sock.send_to(&[], SocketAddr::new(ip, 9));
+        }
+    }
+
     /// Encode one `(header, body)` pair into a free UMEM TX frame and
     /// write its descriptor to the TX ring without submitting yet.
     fn queue_tx_frame(
@@ -1250,6 +1307,7 @@ impl AfXdpBearer {
         let dst_mac = match self.neighbors.resolve(peer.ip()) {
             Ok(m) => m,
             Err(e) => {
+                self.trigger_arp_probe(peer.ip());
                 self.record_tx_fail(e.raw_os_error().unwrap_or(libc::ENETUNREACH), payload_len);
                 return Err(e);
             }
@@ -1363,6 +1421,7 @@ impl AfXdpBearer {
         let dst_mac = match self.neighbors.resolve(peer.ip()) {
             Ok(m) => m,
             Err(e) => {
+                self.trigger_arp_probe(peer.ip());
                 self.record_tx_fail(e.raw_os_error().unwrap_or(libc::ENETUNREACH), payload_len);
                 return Err(e);
             }
@@ -2402,37 +2461,76 @@ mod tests {
 
     #[test]
     fn xdp_redirect_prog_multilane_k1_and_k4() {
-        // K = 1 uses rx_queue_index (0x61, dst=2, src=1, off=16) and bpf_redirect_map.
-        let p1 = build_xdp_redirect_prog(7, Some(21248), 1);
-        assert!(p1
-            .iter()
-            .any(|i| i.code == 0x61 && i.regs == (2 | (1 << 4)) && i.off == 16));
-        assert!(p1.iter().any(|i| i.code == 0x85 && i.imm == 51));
-        assert!(!p1
-            .iter()
-            .any(|i| i.code == 0x71 && i.regs == (2 | (4 << 4)) && i.off == 24));
-
-        // K = 4 checks udp_payload + 17 <= data_end (r3 = r4 + 25; if r3 > r5 goto pass),
-        // loads udp_payload[16] (r2 = *(u8 *)(r4 + 24)), masks with (4 - 1) = 3,
-        // and calls bpf_redirect_map (helper 51).
-        let p4 = build_xdp_redirect_prog(7, Some(21248), 4);
-        assert!(p4.iter().any(|i| i.code == 0x07 && i.regs == 3 && i.imm == 25));
-        assert!(p4
-            .iter()
-            .any(|i| i.code == 0x71 && i.regs == (2 | (4 << 4)) && i.off == 24));
-        assert!(p4.iter().any(|i| i.code == 0x57 && i.regs == 2 && i.imm == 3));
-        assert!(p4.iter().any(|i| i.code == 0x85 && i.imm == 51));
-        for (i, insn) in p4.iter().enumerate() {
-            if matches!(insn.code, 0x05 | 0x15 | 0x2d | 0x55 | 0xa5) {
-                let target = i as isize + 1 + insn.off as isize;
-                assert!(
-                    target > i as isize && (target as usize) < p4.len(),
-                    "invalid jump at insn {i} (code=0x{:02x}, off={}) -> {target}",
-                    insn.code,
-                    insn.off
-                );
+        // Both K = 1 and K = 4 use ctx->rx_queue_index (0x61, dst=2, src=1, off=16)
+        // unmasked and call bpf_redirect_map (helper 51), with no udp_payload[16] load.
+        for lanes in [1u32, 4u32] {
+            let prog = build_xdp_redirect_prog(7, Some(21248), lanes);
+            assert!(prog
+                .iter()
+                .any(|i| i.code == 0x61 && i.regs == (2 | (1 << 4)) && i.off == 16));
+            assert!(prog.iter().any(|i| i.code == 0x85 && i.imm == 51));
+            assert!(!prog
+                .iter()
+                .any(|i| i.code == 0x71 && i.regs == (2 | (4 << 4)) && i.off == 24));
+            for (i, insn) in prog.iter().enumerate() {
+                if matches!(insn.code, 0x05 | 0x15 | 0x2d | 0x55 | 0xa5) {
+                    let target = i as isize + 1 + insn.off as isize;
+                    assert!(
+                        target > i as isize && (target as usize) < prog.len(),
+                        "invalid jump at insn {i} (code=0x{:02x}, off={}) -> {target}",
+                        insn.code,
+                        insn.off
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn neighbor_resolver_arp_probe_rate_limit_and_pending_refresh_floor() {
+        let target = Ipv4Addr::new(10, 0, 0, 42);
+        let ip = IpAddr::V4(target);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x42];
+        let t0 = Instant::now();
+        let mut res = NeighborResolver::default();
+
+        // First probe allowed; second within 1s suppressed; after 1s allowed again.
+        assert!(res.should_probe_arp(ip, t0));
+        assert!(!res.should_probe_arp(ip, t0 + Duration::from_millis(200)));
+        assert!(!res.should_probe_arp(ip, t0 + Duration::from_millis(999)));
+        assert!(res.should_probe_arp(ip, t0 + Duration::from_secs(1)));
+
+        // Pending probe lowers /proc/net/arp miss-refresh floor to 50 ms.
+        let mut reads = 0usize;
+        let empty = "IP address       HW type     Flags       HW address            Mask     Device\n";
+        let populated = format!(
+            "{empty}10.0.0.42        0x1         0x2         aa:bb:cc:dd:ee:42     *        veth0\n"
+        );
+        // Miss at t0+1s triggers initial read (reads = 1).
+        assert!(res.resolve_at(ip, t0 + Duration::from_secs(1), || {
+            reads += 1;
+            Ok(empty.to_string())
+        })
+        .is_err());
+        assert_eq!(reads, 1);
+        // Within 50 ms: no re-read.
+        assert!(res.resolve_at(ip, t0 + Duration::from_millis(1040), || {
+            reads += 1;
+            Ok(populated.clone())
+        })
+        .is_err());
+        assert_eq!(reads, 1);
+        // At >= 50 ms: re-read picks up newly populated ARP entry and clears pending flag.
+        assert_eq!(
+            res.resolve_at(ip, t0 + Duration::from_millis(1050), || {
+                reads += 1;
+                Ok(populated.clone())
+            })
+            .unwrap(),
+            mac
+        );
+        assert_eq!(reads, 2);
+        assert!(!res.arp_last_probe.contains_key(&ip));
     }
 
     #[test]
