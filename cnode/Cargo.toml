@@ -2,6 +2,7 @@
 name = "cnode"
 version = "0.1.0"
 edition = "2021"
+license-file = "../LICENSE"
 description = "Cluster control plane for morze: ClusterMap, Pools, ranked HRW placement, and raft-rs + redb storage"
 
 [dependencies]

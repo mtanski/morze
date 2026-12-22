@@ -2,6 +2,7 @@
 name = "morze-log"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../LICENSE"
 description = "Sans-IO replicated append-only log built on morze pool/chunk primitives"
 
 [dependencies]

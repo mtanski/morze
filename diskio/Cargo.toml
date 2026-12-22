@@ -3,7 +3,7 @@ name = "diskio"
 version = "0.1.0"
 edition = "2021"
 description = "Block-device abstraction for shinkansen nodes: io_uring O_DIRECT devices (NVMe passthrough interface reserved) with aligned batched IO."
-license = "MIT"
+license-file = "../LICENSE"
 
 [dependencies]
 bytes = "1"

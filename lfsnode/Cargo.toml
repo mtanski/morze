@@ -2,6 +2,7 @@
 name = "lfsnode"
 version = "0.1.0"
 edition = "2021"
+license-file = "../LICENSE"
 description = "Sans-IO low-level distributed filesystem metadata shard engine for morze"
 
 [dependencies]

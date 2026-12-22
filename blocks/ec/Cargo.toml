@@ -2,6 +2,7 @@
 name = "morze-ec"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../LICENSE"
 description = "Pure-Rust GF(2^8) Reed-Solomon codec, MZEC shard framing, and sans-IO re-encoding"
 
 [dependencies]

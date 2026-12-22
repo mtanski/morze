@@ -2,6 +2,7 @@
 name = "shinkansen"
 version = "0.1.0"
 edition = "2021"
+license-file = "../LICENSE"
 description = "The network engine: transport, RPC and client library, one wire format over UDP and RDMA bearers"
 
 [features]

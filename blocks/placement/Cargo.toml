@@ -2,6 +2,7 @@
 name = "morze-placement"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../LICENSE"
 description = "Sans-IO hierarchical and overlapping failure-domain placement"
 
 [dependencies]

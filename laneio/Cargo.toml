@@ -3,7 +3,7 @@ name = "laneio"
 version = "0.1.0"
 edition = "2021"
 description = "One io_uring ring per lane, borrowable by pluggable completion sources (network bearer, block device) that never know each other."
-license = "MIT"
+license-file = "../LICENSE"
 
 [dependencies]
 io-uring = "0.7"

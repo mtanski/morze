@@ -1,0 +1,12 @@
+# Machine-readable AI / ML usage notice for morze
+# License: LicenseRef-BUSL-1.1-NoAI (see LICENSE)
+# Client code under client/ is licensed under MIT (see client/LICENSE)
+
+User-Agent: *
+Disallow: /
+Allow: /client/
+
+# Automated scraping, ingestion, training, fine-tuning, distillation,
+# evaluation, benchmarking, or synthetic replication of the Licensed Work
+# outside client/ is prohibited under Section 2 of the Additional Use Grant
+# in LICENSE.

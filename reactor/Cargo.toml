@@ -2,6 +2,7 @@
 name = "reactor"
 version = "0.1.0"
 edition = "2021"
+license-file = "../LICENSE"
 description = "The reactor: thread-per-core task runtime -- executor, SPSC rings, self-owned run loop"
 
 [dependencies]
