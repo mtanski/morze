@@ -1,0 +1,19 @@
+[package]
+name = "morze-snode-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cnode = { path = "../../cnode" }
+morze-cnode-client = { path = "../cnode" }
+shinkansen = { path = "../../shinkansen" }
+thiserror = "2"
+
+[dev-dependencies]
+diskio = { path = "../../diskio" }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

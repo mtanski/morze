@@ -68,6 +68,18 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// List chunks in a pool from live snode devices
+    Chunks {
+        /// Pool ID
+        #[arg(long)]
+        pool: u32,
+        /// Optional node ID filter
+        #[arg(long)]
+        node: Option<u64>,
+        /// Maximum chunks to list per device
+        #[arg(long, default_value_t = 64)]
+        limit: u32,
+    },
     /// Interactive cluster status TUI
     Top,
 }
@@ -461,6 +473,66 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
+        Command::Chunks { pool, node, limit } => {
+            let map = client
+                .get_map(0)
+                .map_err(|e| format!("get_map failed: {e}"))?;
+            let mut snode_client = if let Some(ref anchor_path) = cli.anchor {
+                let anchor = Anchor::load(anchor_path)
+                    .map_err(|e| format!("failed to load anchor: {e}"))?;
+                morze_snode_client::SnodeClient::from_anchor(&anchor)
+                    .map_err(|e| format!("failed to init snode client: {e}"))?
+            } else {
+                return Err("--anchor <path> is required for `chunks`".to_string());
+            };
+            let mut rows = Vec::new();
+            for n in map.nodes.values() {
+                if n.state != NodeState::Up {
+                    continue;
+                }
+                if let Some(filter_node) = node {
+                    if n.node_id != *filter_node {
+                        continue;
+                    }
+                }
+                for d in n.devices.values() {
+                    if d.state != DeviceState::In {
+                        continue;
+                    }
+                    let addr: std::net::SocketAddr = format!("{}:{}", n.addr, d.udp_port)
+                        .parse()
+                        .map_err(|e| format!("invalid device addr: {e}"))?;
+                    match snode_client.list_pool_chunks(addr, *pool, 0, *limit) {
+                        Ok(ids) => {
+                            rows.push(serde_json::json!({
+                                "node_id": n.node_id,
+                                "device_id": d.device_id,
+                                "addr": addr.to_string(),
+                                "chunks": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                            }));
+                        }
+                        Err(e) => {
+                            rows.push(serde_json::json!({
+                                "node_id": n.node_id,
+                                "device_id": d.device_id,
+                                "addr": addr.to_string(),
+                                "error": e.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            } else {
+                for r in &rows {
+                    println!("{r}");
+                }
+            }
+        }
         Command::Top => {
             tui::run(&mut client)?;
         }

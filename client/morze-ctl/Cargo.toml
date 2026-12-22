@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 morze-cnode-client = { path = "../cnode" }
+morze-snode-client = { path = "../snode" }
 cnode = { path = "../../cnode" }
 diskio = { path = "../../diskio" }
 clap = { version = "4", features = ["derive"] }

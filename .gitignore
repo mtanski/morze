@@ -4,7 +4,7 @@
 # Per-crate dirs from runs without the target override.
 /shinkansen/target/
 /snode/target/
-*/target/
+**/target/
 /tmp/
 /models/shinkansen/tmp/
 node_modules/

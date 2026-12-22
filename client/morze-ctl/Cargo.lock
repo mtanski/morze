@@ -612,8 +612,19 @@ dependencies = [
  "crossterm",
  "diskio",
  "morze-cnode-client",
+ "morze-snode-client",
  "ratatui",
  "serde_json",
+]
+
+[[package]]
+name = "morze-snode-client"
+version = "0.1.0"
+dependencies = [
+ "cnode",
+ "morze-cnode-client",
+ "shinkansen",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

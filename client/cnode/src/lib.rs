@@ -124,7 +124,13 @@ impl CnodeClient {
     pub fn propose(&mut self, cmd: &CnodeCommand) -> Result<MapEpoch, CnodeClientError> {
         let payload = serde_json::to_vec(cmd)?;
         let body = self.call_leader(OP_PROPOSE, &payload)?;
-        Ok(serde_json::from_slice(&body)?)
+        if body.len() == 8 {
+            Ok(u64::from_le_bytes(body[..8].try_into().unwrap()))
+        } else if body.is_empty() {
+            Ok(0)
+        } else {
+            Ok(serde_json::from_slice(&body)?)
+        }
     }
 
     pub fn register_node(
@@ -260,26 +266,35 @@ impl CnodeClient {
         }
 
         let start_ms = now_ms();
-        let req_id = self
-            .session
-            .submit_small(op, 0, 0, payload, self.timeout_ms, start_ms, false)
-            .map_err(|e| CnodeClientError::Submit(format!("{e:?}")))?;
-
         let deadline_ms = start_ms.saturating_add(self.timeout_ms);
+        let mut req_id: Option<u64> = None;
         loop {
             let now = now_ms();
+            if req_id.is_none() {
+                match self
+                    .session
+                    .submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
+                {
+                    Ok(id) => req_id = Some(id),
+                    Err(_) => {
+                        // Handshake may still be in flight; poll and retry.
+                    }
+                }
+            }
             for event in self.session.poll(now) {
                 match event {
-                    Event::Completed { request_id, reply } if request_id == req_id => match reply {
-                        Reply::Ok { body } => return Ok(body.to_vec()),
-                        Reply::Err { code, message } => {
-                            return Err(CnodeClientError::Rpc { code, message });
+                    Event::Completed { request_id, reply } if Some(request_id) == req_id => {
+                        match reply {
+                            Reply::Ok { body } => return Ok(body.to_vec()),
+                            Reply::Err { code, message } => {
+                                return Err(CnodeClientError::Rpc { code, message });
+                            }
+                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                return Err(CnodeClientError::UnexpectedReply("chunk"));
+                            }
                         }
-                        Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
-                            return Err(CnodeClientError::UnexpectedReply("chunk"));
-                        }
-                    },
-                    Event::TimedOut { request_id, .. } if request_id == req_id => {
+                    }
+                    Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
                         return Err(CnodeClientError::Timeout(self.timeout_ms));
                     }
                     Event::HandshakeFailed { reason } => {
@@ -291,7 +306,7 @@ impl CnodeClient {
             if now >= deadline_ms {
                 return Err(CnodeClientError::Timeout(self.timeout_ms));
             }
-            std::thread::sleep(Duration::from_micros(200));
+            std::thread::sleep(Duration::from_micros(500));
         }
     }
 }
