@@ -1,0 +1,104 @@
+# `blocks/ec` Design
+
+Pure-Rust GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing, and sans-IO
+in-place re-encoding workflows for cold disk and LSM tiers.
+
+## 1. `EcCodec` Trait and `RsCodec`
+
+`blocks/ec` defines a minimal `EcCodec` trait so callers can swap erasure coding
+schemes without changing stripe framing or re-encoding logic:
+
+- `EcScheme`: describes the scheme parameters (`k` data shards, `m` parity shards).
+- `EcCodec`:
+  - `scheme() -> EcScheme`, `data_shards() -> usize`, `parity_shards() -> usize`.
+  - `encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<(), EcError>`.
+  - `reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), EcError>`.
+  - `plan_repair(&self, missing: &[usize], available: &[usize]) -> Result<RepairPlan, EcError>`.
+- `RsCodec`: systematic Cauchy Reed-Solomon over GF(2^8) for any `(k, m)` where
+  `k + m <= 255`. Data shards are stored verbatim; parity shards are computed via
+  Cauchy matrix multiplication. Any `k` surviving shards suffice to reconstruct
+  all `k + m` shards.
+
+## 2. `MZEC` 16-Byte Shard Framing
+
+Every shard produced by `encode_stripe` / `pack_stripe` is prefixed with a
+fixed 16-byte little-endian `MZEC` header (`ShardHeader`):
+
+```text
++---------------+---------------+---------------+---------------+
+| magic: MZEC   | version: u8   | k: u8         | m: u8         |
+| (4 bytes)     | (1 byte)      | (1 byte)      | (1 byte)      |
++---------------+---------------+---------------+---------------+
+| shard_idx: u8 | payload_len: u32 LE           | crc32: u32 LE |
+| (1 byte)      | (4 bytes)                     | (4 bytes)     |
++---------------+---------------+---------------+---------------+
+```
+
+- `magic`: ASCII bytes `MZEC` (`MZEC_MAGIC`).
+- `version`: framing format version (`MZEC_VERSION`).
+- `k`, `m`: data and parity shard counts for the stripe.
+- `shard_idx`: zero-based index in `0..(k + m)`.
+- `payload_len`: original unpadded payload byte length (so decode strips padding).
+- `crc32`: CRC32C checksum over the shard payload bytes for integrity checking.
+
+Helpers in `blocks/ec/src/stripe.rs`: `encode_stripe`, `decode_stripe`,
+`pack_stripe`, `unpack_stripe`, `parse_shard_header`, and
+`reconstruct_missing_shards`.
+
+## 3. Extensibility for LRC via `plan_repair`
+
+`EcCodec::plan_repair(missing, available)` decouples repair scheduling from
+GF(2^8) math. For `RsCodec`, repairing any missing shard requires reading `k`
+surviving shards. A future Local Reconstruction Code (LRC) implementation can
+return a `RepairPlan` that reads only a smaller local parity group for a single
+missing shard, falling back to global reconstruction when multiple shards in the
+same group are lost, without modifying `rnode` or client repair drivers.
+
+## 4. In-Place Re-Encoding Workflows
+
+Hot tiers write replicated (`r = 3`) extents/chunks for low write latency. Cold
+disk and LSM tiers compact to erasure coding using two sans-IO workflows in
+`blocks/ec/src/reencode.rs` backed by `ReencodeStore` and `ReencodeMeta`. Both
+enforce a strict **write-before-commit, drop-after-commit** ordering so a crash
+at any step leaves data durable and allows idempotent retry:
+
+### `transcode_extent`
+
+Re-encodes a single sealed extent (`old_chunk_id` -> `new_chunk_id`):
+
+1. Read sealed source chunk `old_chunk_id`.
+2. Encode and write the packed `MZEC` stripe under `new_chunk_id`.
+3. Atomically swap metadata (`old_chunk_id -> new_chunk_id`).
+4. Drop replicas of `old_chunk_id` only after step 3 commits.
+
+### `add_parity_in_place`
+
+Adds `m` parity chunks in place to `k` existing replicated data chunks
+(`D_0..D_{k-1}`):
+
+1. Read `D_0..D_{k-1}`.
+2. Compute and write `m` parity chunks `P_0..P_{m-1}`.
+3. Atomically commit the `EcStripeGroup` descriptor.
+4. Drop the extra `r - 1` replicas of each `D_i` (keeping 1 replica each).
+
+## 5. Dual Repair Paths
+
+Two complementary repair paths keep erasure-coded data durable without blocking
+the foreground read path:
+
+- **Background repair (`rnode`)**: `rnode` repair workers pull degraded EC
+  targets from `cnode`, prioritize by failure proximity (see
+  [rnode.md](rnode.md)), fetch the shards specified by `plan_repair`, reconstruct
+  missing shards, and write them back under lease fencing.
+- **Client-side repair (`SnodeClient::repair_ec`)**: When a client observes a
+  missing or corrupt shard during a read or scrub, it can decode the payload
+  from surviving shards and invoke `SnodeClient::repair_ec` to reconstruct and
+  re-upload the missing shard directly.
+
+## 6. Formal Model
+
+Both `Transcode` and `AddParity` state machines, including crash and idempotent
+retry transitions, are modeled in
+[../../models/blocks/ec_reencode.qnt](../../models/blocks/ec_reencode.qnt) and
+verified via `bash scripts/quint.sh` (`ReadableAtEveryStep`,
+`NoPrematureReplicaDrop`, `NoDanglingMeta`, `AllInvariants`).

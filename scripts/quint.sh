@@ -48,6 +48,7 @@ run_model() {
 }
 
 run_model "models/blocks/log.qnt" "AllInvariants"
+run_model "models/blocks/ec_reencode.qnt" "AllInvariants"
 run_model "models/cnode/cluster_map.qnt" "AllInvariants"
 run_model "models/lfsnode/subtree_split_merge.qnt" "AllInvariants"
 run_model "models/rnode/repair_queue.qnt" "AllInvariants"
