@@ -37,6 +37,7 @@ crate.from_cargo(
         "//laneio:Cargo.toml",
         "//reactor:Cargo.toml",
         "//shinkansen:Cargo.toml",
+        "//snode:Cargo.toml",
     ],
 )
 use_repo(crate, "crates")

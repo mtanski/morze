@@ -40,10 +40,14 @@ exports_files([
 filegroup(
     name = "docs_files",
     srcs = glob([
+        "README.md",
         "docs/**/*.md",
         "models/mdb.qnt",
         "models/shinkansen/README.md",
         "models/shinkansen/*.qnt",
+        "models/snode/README.md",
+        "models/snode/*.qnt",
+        "scripts/*.sh",
     ]) + [
         "//blocks/cache:doc_sources",
         "//blocks/http:doc_sources",
@@ -54,5 +58,6 @@ filegroup(
         "//laneio:doc_sources",
         "//reactor:doc_sources",
         "//shinkansen:doc_sources",
+        "//snode:doc_sources",
     ],
 )

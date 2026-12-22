@@ -48,6 +48,9 @@ hot_dirs = (
     "diskio/src/device/buf.rs",
     "diskio/src/sharded_extent/ops_async.rs",
     "diskio/src/sharded_extent/flush.rs",
+    "snode/src/lane.rs",
+    "snode/src/extent_fs.rs",
+    "snode/src/pool_table.rs",
 )
 forbidden_re = re.compile(r"\b(Mutex|RwLock|std::fs|eprintln!)\b")
 comment_re = re.compile(r"^\s*(//|/\*|\*)")

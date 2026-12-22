@@ -1,0 +1,160 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SNODE_DEPS = [
+    "//blocks/http:morze_http",
+    "//blocks/logging",
+    "//blocks/metrics",
+    "//diskio",
+    "//laneio",
+    "//reactor",
+    "//shinkansen",
+    "@crates//:bytes",
+    "@crates//:clap",
+    "@crates//:hdrhistogram",
+    "@crates//:libc",
+    "@crates//:rustc-hash",
+    "@crates//:rustix",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:signal-hook",
+    "@crates//:tikv-jemallocator",
+]
+
+_SNODE_DEV_DEPS = [
+    "@crates//:io-uring",
+    "@crates//:rustls",
+    "@crates//:rustls-pki-types",
+    "@crates//:tempfile",
+    "@crates//:tokio",
+    "@crates//:tokio-rustls",
+]
+
+rust_library(
+    name = "snode_lib",
+    crate_name = "snode",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/bin/**",
+        ],
+    ),
+    edition = "2021",
+    deps = _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode-bench",
+    srcs = glob([
+        "src/bin/snode-bench.rs",
+        "src/bin/bench/**/*.rs",
+    ]),
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode-fsck",
+    srcs = ["src/bin/snode-fsck.rs"],
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_test(
+    name = "snode_unit_test",
+    crate = ":snode_lib",
+    deps = _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "durable_acks_test",
+    srcs = ["tests/durable_acks.rs"],
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "metrics_and_trace_test",
+    srcs = ["tests/metrics_and_trace_test.rs"],
+    data = [
+        ":snode",
+        ":snode-fsck",
+    ],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+        "CARGO_BIN_EXE_snode-fsck": "$(rootpath :snode-fsck)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "multi_core_test",
+    srcs = ["tests/multi_core.rs"],
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "path_mtu_test",
+    srcs = ["tests/path_mtu.rs"],
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "shutdown_test",
+    srcs = ["tests/shutdown.rs"],
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "toy_snode_test",
+    srcs = ["tests/toy_snode.rs"],
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "trace_test",
+    srcs = ["tests/trace.rs"],
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)

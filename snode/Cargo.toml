@@ -1,0 +1,33 @@
+[package]
+name = "snode"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+description = "Reactor-driven storage node daemon, benchmark driver, and offline checker"
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+diskio = { path = "../diskio" }
+hdrhistogram = "7"
+laneio = { path = "../laneio" }
+libc = "0.2"
+morze-http = { path = "../blocks/http" }
+morze-logging = { path = "../blocks/logging" }
+morze-metrics = { path = "../blocks/metrics" }
+reactor = { path = "../reactor" }
+rustc-hash = "2"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shinkansen = { path = "../shinkansen" }
+signal-hook = "0.3"
+tikv-jemallocator = "0.6"
+
+[dev-dependencies]
+io-uring = "0.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
