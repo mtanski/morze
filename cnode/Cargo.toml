@@ -1,0 +1,25 @@
+[package]
+name = "cnode"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+description = "Cluster control plane for morze: ClusterMap, Pools, ranked HRW placement, and raft-rs + redb storage"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+diskio = { path = "../diskio" }
+morze-cnode-proto = { path = "../proto/cnode" }
+morze-logging = { path = "../blocks/logging" }
+morze-metrics = { path = "../blocks/metrics" }
+morze-placement = { path = "../blocks/placement" }
+prost = "0.11"
+raft = { version = "0.7", default-features = false, features = ["prost-codec"] }
+redb = "5"
+ring = "0.17"
+shinkansen = { path = "../shinkansen" }
+signal-hook = "0.3"
+slog = "2"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,62 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+_CNODE_DEPS = [
+    "//blocks/logging",
+    "//blocks/metrics",
+    "//blocks/placement",
+    "//diskio",
+    "//proto/cnode",
+    "//shinkansen",
+    "@crates//:clap",
+    "@crates//:prost",
+    "@crates//:raft",
+    "@crates//:redb",
+    "@crates//:ring",
+    "@crates//:signal-hook",
+    "@crates//:slog",
+    "@crates//:thiserror",
+]
+
+rust_library(
+    name = "cnode_lib",
+    crate_name = "cnode",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    edition = "2021",
+    deps = _CNODE_DEPS,
+)
+
+rust_binary(
+    name = "cnode",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":cnode_lib"] + _CNODE_DEPS,
+)
+
+rust_test(
+    name = "cnode_unit_test",
+    crate = ":cnode_lib",
+    deps = ["@crates//:tempfile"],
+)
+
+morze_integration_test(
+    name = "cluster_raft_test",
+    srcs = ["tests/cluster_raft.rs"],
+    edition = "2021",
+    deps = [":cnode_lib"] + _CNODE_DEPS + ["@crates//:tempfile"],
+)

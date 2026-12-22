@@ -42,6 +42,8 @@ filegroup(
     srcs = glob([
         "README.md",
         "docs/**/*.md",
+        "models/cnode/README.md",
+        "models/cnode/*.qnt",
         "models/mdb.qnt",
         "models/shinkansen/README.md",
         "models/shinkansen/*.qnt",
@@ -55,6 +57,7 @@ filegroup(
         "//blocks/mdb:doc_sources",
         "//blocks/metrics:doc_sources",
         "//blocks/placement:doc_sources",
+        "//cnode:doc_sources",
         "//diskio:doc_sources",
         "//laneio:doc_sources",
         "//proto/cnode:doc_sources",
