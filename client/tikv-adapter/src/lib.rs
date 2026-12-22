@@ -259,10 +259,10 @@ impl MorzeRaftFs {
 }
 
 struct WriteState {
+    pinned_client: Option<FsClient>,
     append_handle: Option<AppendHandle>,
     pending: Vec<u8>,
     flushed_len: usize,
-    dirty_meta: bool,
 }
 
 /// File handle for a Raft log file stored in Morze LFS.
@@ -305,18 +305,79 @@ impl MorzeRaftHandle {
         &self.local_path
     }
 
-    fn ensure_append_handle<'a>(
-        &self,
-        client: &mut FsClient,
-        st: &'a mut WriteState,
-    ) -> IoResult<&'a mut AppendHandle> {
-        if st.append_handle.is_none() {
-            let h = client
-                .open_append(&self.lfs_path, self.append_opts())
+    fn ensure_pinned_client(&self, st: &mut WriteState) -> IoResult<()> {
+        if st.pinned_client.is_none() {
+            let anchor = self
+                .pool
+                .with_client(|c| Ok(c.anchor().clone()))
                 .map_err(to_io_err)?;
-            st.append_handle = Some(h);
+            let client = FsClient::from_anchor(&anchor).map_err(to_io_err)?;
+            st.pinned_client = Some(client);
         }
-        Ok(st.append_handle.as_mut().expect("append handle set"))
+        Ok(())
+    }
+
+    fn read_flushed_range(
+        &self,
+        st: &mut WriteState,
+        offset: usize,
+        len: usize,
+    ) -> IoResult<Vec<u8>> {
+        if len == 0 || offset >= st.flushed_len {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(len).min(st.flushed_len);
+        let tail_info = st.append_handle.as_ref().map(|h| {
+            (
+                h.file_offset as usize,
+                (h.file_offset.saturating_add(h.chunk_offset)) as usize,
+                h.pool_id,
+                h.chunk_id,
+                h.protection,
+            )
+        });
+        let Some((tail_start, tail_end, pool_id, chunk_id, protection)) = tail_info else {
+            return self
+                .pool
+                .read_range_cached(&self.lfs_path, offset as u64, end - offset)
+                .map_err(to_io_err);
+        };
+
+        let mut out = Vec::with_capacity(end - offset);
+        if offset < tail_start {
+            let prefix_end = end.min(tail_start);
+            let prefix_len = prefix_end - offset;
+            let prefix = self
+                .pool
+                .read_range_cached(&self.lfs_path, offset as u64, prefix_len)
+                .map_err(to_io_err)?;
+            out.extend_from_slice(&prefix);
+            if prefix.len() < prefix_len {
+                return Ok(out);
+            }
+        }
+        if end > tail_start && tail_end > tail_start {
+            let req_start = offset.max(tail_start);
+            let req_end = end.min(tail_end);
+            if req_end > req_start {
+                let chunk_off = (req_start - tail_start) as u64;
+                let req_len = req_end - req_start;
+                let req_len_u32 = u32::try_from(req_len).map_err(|_| {
+                    IoError::new(
+                        ErrorKind::InvalidInput,
+                        format!("range read length {req_len} exceeds u32::MAX"),
+                    )
+                })?;
+                self.ensure_pinned_client(st)?;
+                let client = st.pinned_client.as_mut().expect("pinned client set");
+                let tail_bytes = client
+                    .snode_mut()
+                    .get_range_protected(pool_id, chunk_id, chunk_off, req_len_u32, &protection)
+                    .map_err(|e| to_io_err(e.into()))?;
+                out.extend_from_slice(&tail_bytes[..tail_bytes.len().min(req_len)]);
+            }
+        }
+        Ok(out)
     }
 
     fn rewrite_all(
@@ -324,7 +385,8 @@ impl MorzeRaftHandle {
         st: &mut WriteState,
         new_data: &[u8],
     ) -> IoResult<()> {
-        let mut client = self.pool.acquire().map_err(to_io_err)?;
+        self.ensure_pinned_client(st)?;
+        let client = st.pinned_client.as_mut().expect("pinned client set");
         st.append_handle = None;
         self.pool.invalidate(&self.lfs_path);
         match client.stat(&self.lfs_path) {
@@ -341,13 +403,11 @@ impl MorzeRaftHandle {
             let mut h = client
                 .open_append(&self.lfs_path, self.append_opts())
                 .map_err(to_io_err)?;
-            h.append(&mut client, new_data).map_err(to_io_err)?;
-            h.flush_meta(&mut client).map_err(to_io_err)?;
+            h.append(client, new_data).map_err(to_io_err)?;
             st.append_handle = Some(h);
         }
         st.pending.clear();
         st.flushed_len = new_data.len();
-        st.dirty_meta = false;
         self.logical_size.store(new_data.len(), Ordering::Release);
         self.pool.invalidate(&self.lfs_path);
         Ok(())
@@ -357,7 +417,7 @@ impl MorzeRaftHandle {
         if buf.is_empty() {
             return Ok(0);
         }
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let total_size = st.flushed_len + st.pending.len();
         if offset >= total_size {
             return Ok(0);
@@ -370,12 +430,10 @@ impl MorzeRaftHandle {
         if offset < flushed_len {
             let lfs_end = want_end.min(flushed_len);
             let lfs_len = lfs_end - offset;
-            // Read flushed portion from snode while holding state lock so a
-            // concurrent truncate/rewrite cannot race with the offset window.
-            let data = self
-                .pool
-                .read_range_cached(&self.lfs_path, offset as u64, lfs_len)
-                .map_err(to_io_err)?;
+            // Read flushed portion (sealed prefix on lfsnode + unsealed tail on
+            // snode) while holding state lock so a concurrent truncate/rewrite
+            // cannot race with the offset window.
+            let data = self.read_flushed_range(&mut st, offset, lfs_len)?;
             let n = data.len().min(lfs_len);
             buf[..n].copy_from_slice(&data[..n]);
             copied += n;
@@ -430,10 +488,7 @@ impl MorzeRaftHandle {
         let new_len = cur_len.max(offset + buf.len());
         let mut full = vec![0u8; new_len];
         if flushed_len > 0 {
-            let existing = self
-                .pool
-                .read_range_cached(&self.lfs_path, 0, flushed_len)
-                .map_err(to_io_err)?;
+            let existing = self.read_flushed_range(&mut st, 0, flushed_len)?;
             let copy_len = existing.len().min(flushed_len);
             full[..copy_len].copy_from_slice(&existing[..copy_len]);
         }
@@ -475,9 +530,7 @@ impl Handle for MorzeRaftHandle {
         let prefix = if offset == 0 {
             Vec::new()
         } else {
-            self.pool
-                .read_range_cached(&self.lfs_path, 0, offset)
-                .map_err(to_io_err)?
+            self.read_flushed_range(&mut st, 0, offset)?
         };
         if prefix.len() < offset {
             return Err(IoError::new(
@@ -497,23 +550,31 @@ impl Handle for MorzeRaftHandle {
             return Ok(());
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending.is_empty() && !st.dirty_meta {
+        if st.pending.is_empty() {
             return Ok(());
         }
         let pending = std::mem::take(&mut st.pending);
-        let mut client = self.pool.acquire().map_err(to_io_err)?;
         let res = (|| -> IoResult<()> {
-            if !pending.is_empty() {
-                let h = self.ensure_append_handle(&mut client, &mut st)?;
-                h.append(&mut client, &pending).map_err(to_io_err)?;
-                st.flushed_len += pending.len();
-                st.dirty_meta = true;
+            self.ensure_pinned_client(&mut st)?;
+            let WriteState {
+                pinned_client,
+                append_handle,
+                flushed_len,
+                ..
+            } = &mut *st;
+            let client = pinned_client.as_mut().expect("pinned client set");
+            if append_handle.is_none() {
+                let h = client
+                    .open_append(&self.lfs_path, self.append_opts())
+                    .map_err(to_io_err)?;
+                *append_handle = Some(h);
             }
-            if st.dirty_meta {
-                let h = self.ensure_append_handle(&mut client, &mut st)?;
-                h.flush_meta(&mut client).map_err(to_io_err)?;
-                st.dirty_meta = false;
-            }
+            let h = append_handle.as_mut().expect("append handle set");
+            // 1-RTT fast path: append directly to snode quorum with zero
+            // lfsnode flush_meta RPCs. Unsealed tail length is recovered via
+            // seal_replicated on cold reopen.
+            h.append(client, &pending).map_err(to_io_err)?;
+            *flushed_len += pending.len();
             Ok(())
         })();
         if res.is_err() {
@@ -524,7 +585,6 @@ impl Handle for MorzeRaftHandle {
             return res;
         }
         self.logical_size.store(st.flushed_len, Ordering::Release);
-        self.pool.invalidate(&self.lfs_path);
         Ok(())
     }
 }
@@ -618,9 +678,13 @@ impl FileSystem for MorzeRaftFs {
     fn create<P: AsRef<Path>>(&self, path: P) -> IoResult<Self::Handle> {
         let local_path = path.as_ref().to_path_buf();
         let lfs_path = self.map_path(&local_path);
-        let mut client = self.pool.acquire().map_err(to_io_err)?;
-        self.create_empty_lfs_file(&mut client, &lfs_path)?;
-        let append_handle = client
+        let anchor = {
+            let mut client = self.pool.acquire().map_err(to_io_err)?;
+            self.create_empty_lfs_file(&mut client, &lfs_path)?;
+            client.anchor().clone()
+        };
+        let mut writer_client = FsClient::from_anchor(&anchor).map_err(to_io_err)?;
+        let append_handle = writer_client
             .open_append(&lfs_path, self.append_opts())
             .map_err(to_io_err)?;
         Self::create_local_stub(&local_path)?;
@@ -635,10 +699,10 @@ impl FileSystem for MorzeRaftFs {
             read_only: false,
             logical_size: AtomicUsize::new(0),
             state: Mutex::new(WriteState {
+                pinned_client: Some(writer_client),
                 append_handle: Some(append_handle),
                 pending: Vec::new(),
                 flushed_len: 0,
-                dirty_meta: false,
             }),
         })
     }
@@ -647,8 +711,9 @@ impl FileSystem for MorzeRaftFs {
         let local_path = path.as_ref().to_path_buf();
         let lfs_path = self.map_path(&local_path);
         let mut client = self.pool.acquire().map_err(to_io_err)?;
-        let inode = client.stat(&lfs_path).map_err(to_io_err)?;
-        let size = usize::try_from(inode.meta.size)
+        let recovered_size = client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?;
+        self.pool.invalidate(&lfs_path);
+        let size = usize::try_from(recovered_size)
             .map_err(|_| IoError::new(ErrorKind::InvalidData, "file size exceeds usize"))?;
 
         Ok(MorzeRaftHandle {
@@ -661,10 +726,10 @@ impl FileSystem for MorzeRaftFs {
             read_only: perm == Permission::ReadOnly,
             logical_size: AtomicUsize::new(size),
             state: Mutex::new(WriteState {
+                pinned_client: None,
                 append_handle: None,
                 pending: Vec::new(),
                 flushed_len: size,
-                dirty_meta: false,
             }),
         })
     }

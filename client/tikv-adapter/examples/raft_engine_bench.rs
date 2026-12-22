@@ -328,8 +328,10 @@ fn main() {
     };
 
     let morze_fs = Arc::new(MorzeRaftFs::new(Arc::clone(&pool)));
-    let engine = Engine::open_with_file_system(cfg, morze_fs)
-        .expect("open raft-engine with MorzeRaftFs");
+    let engine = Arc::new(
+        Engine::open_with_file_system(cfg, morze_fs)
+            .expect("open raft-engine with MorzeRaftFs"),
+    );
 
     let mut next_idx = vec![1u64; num_regions as usize];
 
@@ -383,7 +385,7 @@ fn main() {
     let p50_us = percentile_us(&latencies_us, 0.50);
     let p99_us = percentile_us(&latencies_us, 0.99);
 
-    println!("=== raft-engine + MorzeRaftFs benchmark ===");
+    println!("=== raft-engine + MorzeRaftFs benchmark (1 thread) ===");
     println!("regions:          {num_regions}");
     println!("payload_bytes:    {payload_size}");
     println!("batches:          {measure_batches}");
@@ -393,6 +395,83 @@ fn main() {
     println!("MB/s:             {mb_per_sec:.2}");
     println!("p50_us:           {p50_us:.1}");
     println!("p99_us:           {p99_us:.1}");
+
+    // 6. Benchmark 8-thread concurrent synced LogBatch writes (PipeLog group commit).
+    let num_threads = 8usize;
+    let batches_per_thread = 500u64;
+    let total_mt_batches = batches_per_thread * num_threads as u64;
+    let barrier = Arc::new(std::sync::Barrier::new(num_threads));
+    let mut handles = Vec::with_capacity(num_threads);
+
+    let mt_start = Instant::now();
+    for t in 0..num_threads {
+        let eng = Arc::clone(&engine);
+        let bar = Arc::clone(&barrier);
+        let p = payload.clone();
+        let region_a = (t * 2 + 1) as u64;
+        let region_b = (t * 2 + 2) as u64;
+        let mut idx_a = next_idx[(region_a - 1) as usize];
+        let mut idx_b = next_idx[(region_b - 1) as usize];
+        handles.push(std::thread::spawn(move || {
+            let mut lats = Vec::with_capacity(batches_per_thread as usize);
+            let mut bytes = 0usize;
+            bar.wait();
+            for b in 0..batches_per_thread {
+                let (region, idx) = if b % 2 == 0 {
+                    let i = idx_a;
+                    idx_a += 1;
+                    (region_a, i)
+                } else {
+                    let i = idx_b;
+                    idx_b += 1;
+                    (region_b, i)
+                };
+                let entry = BenchEntry {
+                    index: idx,
+                    term: 1,
+                    data: p.clone(),
+                    ..Default::default()
+                };
+                let mut batch = LogBatch::with_capacity(2);
+                batch
+                    .add_entries::<BenchEntryExt>(region, &[entry])
+                    .expect("add_entries");
+                let t0 = Instant::now();
+                let written = eng.write(&mut batch, true).expect("mt bench write");
+                let dt = t0.elapsed();
+                lats.push(dt.as_secs_f64() * 1_000_000.0);
+                bytes += written;
+            }
+            (lats, bytes)
+        }));
+    }
+
+    let mut mt_latencies_us = Vec::with_capacity(total_mt_batches as usize);
+    let mut mt_total_bytes = 0usize;
+    for h in handles {
+        let (mut lats, bytes) = h.join().expect("bench worker thread panicked");
+        mt_latencies_us.append(&mut lats);
+        mt_total_bytes += bytes;
+    }
+    let mt_elapsed = mt_start.elapsed().as_secs_f64();
+    mt_latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    let mt_ops_per_sec = total_mt_batches as f64 / mt_elapsed;
+    let mt_mb_per_sec = (mt_total_bytes as f64 / (1024.0 * 1024.0)) / mt_elapsed;
+    let mt_p50_us = percentile_us(&mt_latencies_us, 0.50);
+    let mt_p99_us = percentile_us(&mt_latencies_us, 0.99);
+
+    println!("=== raft-engine + MorzeRaftFs benchmark (8 threads, group commit) ===");
+    println!("threads:          {num_threads}");
+    println!("regions:          {num_regions}");
+    println!("payload_bytes:    {payload_size}");
+    println!("batches:          {total_mt_batches}");
+    println!("total_bytes:      {mt_total_bytes}");
+    println!("elapsed_s:        {mt_elapsed:.3}");
+    println!("ops/s:            {mt_ops_per_sec:.1}");
+    println!("MB/s:             {mt_mb_per_sec:.2}");
+    println!("p50_us:           {mt_p50_us:.1}");
+    println!("p99_us:           {mt_p99_us:.1}");
 
     drop(engine);
     lfs.join();

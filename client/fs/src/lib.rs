@@ -338,6 +338,11 @@ impl FsClient {
         self
     }
 
+    /// Return this client's cluster [`Anchor`].
+    pub fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
     /// Mutable access to the underlying `SnodeClient`.
     pub fn snode_mut(&mut self) -> &mut SnodeClient {
         &mut self.snode
@@ -963,6 +968,68 @@ impl FsClient {
         }
     }
 
+    /// Recover an unsealed tail extent written via the 1-RTT `sync()` fast path.
+    ///
+    /// Seals the last unsealed extent on `snode` to obtain its durable length,
+    /// commits any growth via `CommitTailAppend`, and seals the file on `lfsnode`.
+    pub fn recover_unsealed_tail(&mut self, path: &str) -> Result<u64, FsClientError> {
+        let (shard_id, inode_id) = self.resolve_path(path)?;
+        let inode = match self.call_shard(
+            shard_id,
+            FsRequest::Stat {
+                shard_id,
+                inode: inode_id,
+            },
+        )? {
+            FsResponse::Stat(ino) => ino,
+            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
+        };
+        let Some(ext) = inode.extents.last() else {
+            return Ok(inode.meta.size);
+        };
+        if ext.sealed {
+            return Ok(inode.meta.size);
+        }
+        let prot = fs_prot_to_snode(&ext.protection);
+        self.snode.refresh_map()?;
+        let durable_len = match self.snode.seal_replicated(ext.pool_id, ext.chunk_id, &prot) {
+            Ok(len) => len,
+            Err(ref e) if is_not_found_snode_err(e) => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let recovered_size = ext.file_offset.saturating_add(durable_len);
+        if recovered_size > inode.meta.size {
+            match self.call_shard(
+                shard_id,
+                FsRequest::CommitTailAppend {
+                    shard_id,
+                    inode: inode.id,
+                    new_size: recovered_size,
+                    mtime_ms: now_ms(),
+                },
+            )? {
+                FsResponse::CommitTailAppend => {}
+                _ => {
+                    return Err(FsClientError::UnexpectedReply(
+                        "expected CommitTailAppend",
+                    ));
+                }
+            }
+            match self.call_shard(
+                shard_id,
+                FsRequest::SealFile {
+                    shard_id,
+                    inode: inode.id,
+                    mtime_ms: now_ms(),
+                },
+            )? {
+                FsResponse::SealFile => {}
+                _ => return Err(FsClientError::UnexpectedReply("expected SealFile")),
+            }
+        }
+        Ok(recovered_size.max(inode.meta.size))
+    }
+
     /// Open a [`ReadHandle`] caching the file's inode and extent list for
     /// zero-`lfsnode`-RPC range reads directly from `snode`.
     pub fn open_read(&mut self, path: &str) -> Result<ReadHandle, FsClientError> {
@@ -1467,7 +1534,12 @@ pub(crate) fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
 
 fn is_not_found_snode_err(err: &SnodeClientError) -> bool {
     match err {
-        SnodeClientError::AllReplicasFailed { last_error, .. } => {
+        SnodeClientError::AllReplicasFailed { last_error, .. }
+        | SnodeClientError::QuorumNotReached {
+            acked: 0,
+            last_error,
+            ..
+        } => {
             last_error.contains("not found")
                 || last_error.contains("NotFound")
                 || last_error.contains("0x2")
