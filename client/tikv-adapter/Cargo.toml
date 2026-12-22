@@ -1,0 +1,22 @@
+[package]
+name = "morze-tikv-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+cnode = { path = "../../cnode" }
+lfsnode = { path = "../../lfsnode" }
+morze-fs-client = { path = "../fs" }
+raft-engine = { version = "0.4.2", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+diskio = { path = "../../diskio" }
+morze-cnode-client = { path = "../cnode" }
+protobuf = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

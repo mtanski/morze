@@ -145,6 +145,26 @@ descendants unless overridden:
 - **Go (`morze`)**: the Go wrapper serializes access to the underlying handle
   with a `sync.Mutex`.
 
+### Pooled Client (`FsClientPool` / `MorzeFsPool`)
+
+For multi-threaded readers and writers, use `FsClientPool` (Rust) or
+`MorzeFsPool` / `morze::FsPool` (C / C++):
+
+- Maintains a bounded pool of `FsClient` connections created lazily up to
+  `max_clients`.
+- Caches immutable (all-sealed) file extent manifests (`FileExtent` lists and
+  size) so `read_range_cached` / `morze_pool_read_range` serves concurrent
+  reads directly from `snode` in 1 RTT without hitting `lfsnode`.
+- Automatically invalidates cached entries on `put_file`, `unlink`, `rename`,
+  and `reencode_file`.
+
+### TiKV `raft-engine` Adapter (`client/tikv-adapter`)
+
+`client/tikv-adapter` provides `MorzeRaftFs`, an adapter that backs TiKV's
+`raft-engine` `FileSystem` trait on top of Morze LFS. It maps `raft-engine`
+log file operations onto `client/fs` append and range-read APIs for
+durable, replicated Raft log storage.
+
 ## 7. Builder Recipes
 
 Choose the lowest layer that matches your durability and metadata needs:
