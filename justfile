@@ -63,9 +63,13 @@ dpdk:
 bench-rpc:
     cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --release --example bench_rpc
 
-# Verify the models (delegates to validate.sh).
-model:
-    just validate
+# Run Quint models across cnode, lfsnode, snode (and shinkansen unless --quick).
+quint *ARGS:
+    bash scripts/quint.sh {{ARGS}}
+
+# Verify the models (delegates to quint gate).
+model *ARGS:
+    just quint {{ARGS}}
 
 # Full validation: the Quint model (all invariants) and the Rust suite.
 validate:

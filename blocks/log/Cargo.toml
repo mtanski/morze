@@ -1,0 +1,20 @@
+[package]
+name = "morze-log"
+version = "0.1.0"
+edition = "2021"
+description = "Sans-IO replicated append-only log built on morze pool/chunk primitives"
+
+[dependencies]
+cnode = { path = "../../cnode" }
+crc32fast = "1"
+lfsnode = { path = "../../lfsnode" }
+morze-cnode-client = { path = "../../client/cnode" }
+morze-fs-client = { path = "../../client/fs" }
+morze-snode-client = { path = "../../client/snode" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+diskio = { path = "../../diskio" }
+snode = { path = "../../snode" }

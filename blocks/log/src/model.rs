@@ -1,0 +1,88 @@
+//! Core types, errors, and manifest model for `morze-log`.
+
+use cnode::{ChunkId, PoolId, ProtectionSpec};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_RPC_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum LogError {
+    #[error("segment is sealed")]
+    Sealed,
+    #[error("append offset mismatch: expected {expected}, actual {actual}")]
+    OffsetMismatch { expected: u64, actual: u64 },
+    #[error("stale writer epoch: expected {expected}, actual {actual}")]
+    StaleEpoch { expected: u64, actual: u64 },
+    #[error("lease is currently held by owner {owner} until {expires_at_ms}ms")]
+    LeaseHeld { owner: u64, expires_at_ms: u64 },
+    #[error("corrupt log data: {0}")]
+    Corrupt(String),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("requested lsn {requested} has been trimmed (trimmed_lsn {trimmed_lsn})")]
+    Trimmed { requested: u64, trimmed_lsn: u64 },
+    #[error("missing segment {seg_id} (chunk {chunk_id})")]
+    MissingSegment { seg_id: u64, chunk_id: ChunkId },
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogConfig {
+    pub pool_id: PoolId,
+    pub protection: ProtectionSpec,
+    pub max_segment_bytes: u64,
+    pub max_rpc_bytes: usize,
+}
+
+impl LogConfig {
+    pub fn new(pool_id: PoolId, protection: ProtectionSpec) -> Self {
+        Self {
+            pool_id,
+            protection,
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            max_rpc_bytes: DEFAULT_MAX_RPC_BYTES,
+        }
+    }
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self::new(0, ProtectionSpec::Replicate { n: 3, w: 2 })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentMeta {
+    pub seg_id: u64,
+    pub pool_id: PoolId,
+    pub chunk_id: ChunkId,
+    pub start_lsn: u64,
+    pub end_lsn: Option<u64>,
+    pub byte_len: u64,
+    pub sealed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogManifest {
+    pub log_name: String,
+    pub epoch: u64,
+    pub next_seg_id: u64,
+    pub trimmed_lsn: u64,
+    pub segments: Vec<SegmentMeta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairHint {
+    pub pool_id: PoolId,
+    pub chunk_id: ChunkId,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppendOutcome {
+    pub new_len: u64,
+    pub degraded: bool,
+}

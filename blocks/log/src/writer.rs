@@ -1,0 +1,370 @@
+//! Sans-IO single-writer append log (`LogWriter`).
+
+use cnode::{ChunkId, PoolId};
+
+use crate::codec::{decode_stream, encode_into};
+use crate::model::{LogConfig, LogError, LogManifest, RepairHint, SegmentMeta};
+use crate::traits::{LogChunkStore, LogManifestStore};
+
+pub struct LogWriter {
+    owner_id: u64,
+    epoch: u64,
+    cfg: LogConfig,
+    manifest: LogManifest,
+    next_lsn: u64,
+    active_offset: u64,
+    scratch: Vec<u8>,
+    repair_hints: Vec<RepairHint>,
+}
+
+impl LogWriter {
+    /// Acquire a fenced writer epoch, seal/reconcile any unsealed tail segment,
+    /// open a fresh active segment, and commit the updated manifest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        log_name: &str,
+        owner_id: u64,
+        cfg: LogConfig,
+        ttl_ms: u64,
+        now_ms: u64,
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<Self, LogError> {
+        if log_name.is_empty() {
+            return Err(LogError::InvalidArg("log_name must not be empty".to_owned()));
+        }
+        if cfg.max_segment_bytes == 0 {
+            return Err(LogError::InvalidArg(
+                "max_segment_bytes must be > 0".to_owned(),
+            ));
+        }
+        if cfg.max_rpc_bytes == 0 {
+            return Err(LogError::InvalidArg("max_rpc_bytes must be > 0".to_owned()));
+        }
+
+        let epoch = manifest_store.acquire_epoch(log_name, owner_id, ttl_ms, now_ms)?;
+        let mut manifest = match manifest_store.load_manifest(log_name)? {
+            Some(m) => m,
+            None => LogManifest {
+                log_name: log_name.to_owned(),
+                epoch,
+                next_seg_id: 0,
+                trimmed_lsn: 0,
+                segments: Vec::new(),
+            },
+        };
+        manifest.epoch = epoch;
+
+        let mut next_lsn = manifest.trimmed_lsn;
+
+        for seg in &mut manifest.segments {
+            if !seg.sealed {
+                let sealed_len = match chunk_store.seal_chunk(seg.pool_id, seg.chunk_id, epoch) {
+                    Ok(len) => len,
+                    Err(LogError::Io(ref msg)) if msg.to_ascii_lowercase().contains("not found") => {
+                        0
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let (valid_len, last_lsn) =
+                    reconcile_segment(seg.pool_id, seg.chunk_id, sealed_len, cfg.max_rpc_bytes, chunk_store)?;
+                seg.byte_len = valid_len;
+                seg.sealed = true;
+                if let Some(last) = last_lsn {
+                    seg.end_lsn = Some(last);
+                }
+            }
+
+            let seg_next = seg.end_lsn.map(|e| e + 1).unwrap_or(seg.start_lsn);
+            if seg_next > next_lsn {
+                next_lsn = seg_next;
+            }
+        }
+
+        let seg_id = manifest.next_seg_id;
+        manifest.next_seg_id = manifest.next_seg_id.checked_add(1).ok_or_else(|| {
+            LogError::InvalidArg("next_seg_id overflow".to_owned())
+        })?;
+        let chunk_id = derive_chunk_id(owner_id, epoch, seg_id, log_name);
+
+        manifest.segments.push(SegmentMeta {
+            seg_id,
+            pool_id: cfg.pool_id,
+            chunk_id,
+            start_lsn: next_lsn,
+            end_lsn: None,
+            byte_len: 0,
+            sealed: false,
+        });
+
+        manifest_store.cas_manifest(epoch, &manifest)?;
+
+        Ok(Self {
+            owner_id,
+            epoch,
+            cfg,
+            manifest,
+            next_lsn,
+            active_offset: 0,
+            scratch: Vec::new(),
+            repair_hints: Vec::new(),
+        })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn next_lsn(&self) -> u64 {
+        self.next_lsn
+    }
+
+    pub fn manifest(&self) -> &LogManifest {
+        &self.manifest
+    }
+
+    /// Append a single payload, returning its assigned LSN.
+    pub fn append<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        &mut self,
+        payload: &[u8],
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<u64, LogError> {
+        let (first, _) = self.append_batch(&[payload], manifest_store, chunk_store)?;
+        Ok(first)
+    }
+
+    /// Append a batch of payloads as consecutive LSNs, returning `(first_lsn, last_lsn)`.
+    ///
+    /// Performs zero manifest RPCs on the steady-state hot path. Rolls to a fresh
+    /// segment (and commits the manifest) only when a write completes degraded (`W < N`)
+    /// or `active_offset >= max_segment_bytes`.
+    pub fn append_batch<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        &mut self,
+        payloads: &[&[u8]],
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<(u64, u64), LogError> {
+        if payloads.is_empty() {
+            return Err(LogError::InvalidArg(
+                "append_batch requires at least one payload".to_owned(),
+            ));
+        }
+
+        let first_lsn = self.next_lsn;
+        self.scratch.clear();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let lsn = first_lsn + idx as u64;
+            encode_into(&mut self.scratch, self.epoch, lsn, payload);
+        }
+        let last_lsn = first_lsn + (payloads.len() as u64) - 1;
+
+        let active_idx = self.active_segment_index()?;
+        let pool_id = self.manifest.segments[active_idx].pool_id;
+        let chunk_id = self.manifest.segments[active_idx].chunk_id;
+
+        let mut degraded = false;
+        let mut sent = 0usize;
+        while sent < self.scratch.len() {
+            let end = (sent + self.cfg.max_rpc_bytes).min(self.scratch.len());
+            let outcome = chunk_store.append_chunk(
+                pool_id,
+                chunk_id,
+                self.active_offset,
+                &self.scratch[sent..end],
+            )?;
+            self.active_offset = outcome.new_len;
+            degraded |= outcome.degraded;
+            sent = end;
+        }
+
+        self.manifest.segments[active_idx].byte_len = self.active_offset;
+        self.manifest.segments[active_idx].end_lsn = Some(last_lsn);
+        self.next_lsn = last_lsn + 1;
+
+        if degraded || self.active_offset >= self.cfg.max_segment_bytes {
+            let reason = if degraded {
+                Some("degraded append quorum".to_owned())
+            } else {
+                None
+            };
+            self.roll_segment(reason, manifest_store, chunk_store)?;
+        }
+
+        Ok((first_lsn, last_lsn))
+    }
+
+    /// Drop sealed segments strictly before `lsn` (`end_lsn < lsn`).
+    ///
+    /// Durability invariant: commits `cas_manifest` FIRST, and only deletes
+    /// underlying chunks after the manifest CAS succeeds.
+    pub fn trim_before<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        &mut self,
+        lsn: u64,
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<usize, LogError> {
+        let mut candidate = self.manifest.clone();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(candidate.segments.len());
+
+        for seg in candidate.segments {
+            if seg.sealed && seg.end_lsn.is_some_and(|e| e < lsn) {
+                removed.push(seg);
+            } else {
+                kept.push(seg);
+            }
+        }
+
+        if removed.is_empty() {
+            return Ok(0);
+        }
+
+        candidate.segments = kept;
+        if lsn > candidate.trimmed_lsn {
+            candidate.trimmed_lsn = lsn;
+        }
+
+        // Manifest-first durability: never delete chunks if CAS fails.
+        manifest_store.cas_manifest(self.epoch, &candidate)?;
+        self.manifest = candidate;
+
+        for seg in &removed {
+            chunk_store.delete_chunk(seg.pool_id, seg.chunk_id)?;
+        }
+
+        Ok(removed.len())
+    }
+
+    /// Drain repair hints emitted during degraded rollovers.
+    pub fn drain_repair_hints(&mut self) -> Vec<RepairHint> {
+        std::mem::take(&mut self.repair_hints)
+    }
+
+    /// Seal the active segment, commit the manifest, and return the final manifest.
+    pub fn close<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        mut self,
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<LogManifest, LogError> {
+        let active_idx = self.active_segment_index()?;
+        let seg = &mut self.manifest.segments[active_idx];
+        if !seg.sealed {
+            let sealed_len = chunk_store.seal_chunk(seg.pool_id, seg.chunk_id, self.epoch)?;
+            seg.byte_len = sealed_len;
+            seg.sealed = true;
+        }
+        manifest_store.cas_manifest(self.epoch, &self.manifest)?;
+        Ok(self.manifest)
+    }
+
+    fn active_segment_index(&self) -> Result<usize, LogError> {
+        self.manifest
+            .segments
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| LogError::Corrupt("manifest has no active segment".to_owned()))
+    }
+
+    fn roll_segment<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        &mut self,
+        degraded_reason: Option<String>,
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<(), LogError> {
+        let active_idx = self.active_segment_index()?;
+        let pool_id = self.manifest.segments[active_idx].pool_id;
+        let chunk_id = self.manifest.segments[active_idx].chunk_id;
+
+        let sealed_len = chunk_store.seal_chunk(pool_id, chunk_id, self.epoch)?;
+        self.manifest.segments[active_idx].byte_len = sealed_len;
+        self.manifest.segments[active_idx].sealed = true;
+
+        if let Some(reason) = degraded_reason {
+            self.repair_hints.push(RepairHint {
+                pool_id,
+                chunk_id,
+                reason,
+            });
+        }
+
+        let new_seg_id = self.manifest.next_seg_id;
+        self.manifest.next_seg_id = self.manifest.next_seg_id.checked_add(1).ok_or_else(|| {
+            LogError::InvalidArg("next_seg_id overflow".to_owned())
+        })?;
+        let new_chunk_id = derive_chunk_id(
+            self.owner_id,
+            self.epoch,
+            new_seg_id,
+            &self.manifest.log_name,
+        );
+
+        self.manifest.segments.push(SegmentMeta {
+            seg_id: new_seg_id,
+            pool_id: self.cfg.pool_id,
+            chunk_id: new_chunk_id,
+            start_lsn: self.next_lsn,
+            end_lsn: None,
+            byte_len: 0,
+            sealed: false,
+        });
+        self.active_offset = 0;
+
+        manifest_store.cas_manifest(self.epoch, &self.manifest)?;
+        Ok(())
+    }
+}
+
+fn reconcile_segment<C: LogChunkStore + ?Sized>(
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    sealed_len: u64,
+    max_rpc_bytes: usize,
+    chunk_store: &C,
+) -> Result<(u64, Option<u64>), LogError> {
+    if sealed_len == 0 {
+        return Ok((0, None));
+    }
+
+    let mut data = Vec::with_capacity(sealed_len as usize);
+    let mut offset = 0u64;
+    while offset < sealed_len {
+        let remaining = (sealed_len - offset).min(max_rpc_bytes as u64) as usize;
+        let part = chunk_store.get_range(pool_id, chunk_id, offset, remaining)?;
+        if part.is_empty() {
+            break;
+        }
+        offset += part.len() as u64;
+        data.extend_from_slice(&part);
+    }
+
+    let (records, valid_len) = decode_stream(&data);
+    let last_lsn = records.last().map(|r| r.lsn);
+    Ok((valid_len as u64, last_lsn))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Deterministic unique `ChunkId` derived from `(owner_id, epoch, seg_id, hash(log_name))`.
+pub fn derive_chunk_id(owner_id: u64, epoch: u64, seg_id: u64, log_name: &str) -> ChunkId {
+    let name_hash = fnv1a_64(log_name.as_bytes());
+    let hi = splitmix64(name_hash ^ owner_id.rotate_left(17) ^ epoch.rotate_left(33));
+    let lo = splitmix64(seg_id ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash.rotate_left(7));
+    ((hi as u128) << 64) | (lo as u128)
+}
