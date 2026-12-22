@@ -37,7 +37,9 @@ dependencies = [
  "crc32fast",
  "io-uring",
  "laneio",
+ "libc",
  "redb",
+ "rtrb",
  "zerocopy",
 ]
 
@@ -92,6 +94,12 @@ checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "syn"

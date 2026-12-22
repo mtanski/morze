@@ -1,0 +1,486 @@
+//! Asynchronous fixed-unit pool manager (`UnitManager`) and per-lane
+//! lock-free standby cache (`LaneUnitCache`).
+//!
+//! Each lane owns a private `LaneUnitCache` backed by a pair of `rtrb` SPSC
+//! ring buffers connected to a single background `UnitManager` thread:
+//! - Unit rollover on the lane hot path is `local_standby.pop_front()` (~2 ns),
+//!   zero locks and zero atomics.
+//! - When `local_standby` is empty, `try_alloc()` returns `None` immediately
+//!   so the lane can fast-fail writes with `ENOSPC` without blocking reads or
+//!   deletes.
+//! - Returned `UnitId`s are discarded off-lane (`fallocate`, `BLKDISCARD`,
+//!   `BLKRESETZONE`, or no-op on CMR) before re-entering the free pool.
+
+use std::collections::VecDeque;
+use std::io;
+use std::os::unix::io::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Fixed-size storage unit identifier.
+pub type UnitId = u32;
+
+/// Physical device class, controlling unit sizing and discard semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceClass {
+    Nvme,
+    Zns,
+    CmrHdd,
+    HmSmr,
+}
+
+/// Messages sent from a lane reactor to `UnitManager` over `rtrb` SPSC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneToMgr {
+    Refill { lane: usize, want: usize },
+    Release { lane: usize, units: Vec<UnitId> },
+}
+
+/// Messages sent from `UnitManager` to a lane reactor over `rtrb` SPSC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MgrToLane {
+    Grant { units: Vec<UnitId> },
+}
+
+/// Off-lane unit discard strategy executed by the `UnitManager` thread before
+/// returning freed `UnitId`s to the free pool.
+pub trait Discarder: Send + 'static {
+    fn discard_range(&mut self, unit: UnitId, offset: u64, len: u64) -> io::Result<()>;
+}
+
+/// Production discarder backed by OS syscalls/ioctls.
+pub struct OsDiscarder {
+    fd: RawFd,
+    device_class: DeviceClass,
+    is_block_device: bool,
+}
+
+// SAFETY: `OsDiscarder` is moved exclusively to the single `UnitManager` thread.
+unsafe impl Send for OsDiscarder {}
+
+impl OsDiscarder {
+    pub fn new(fd: RawFd, device_class: DeviceClass, is_block_device: bool) -> Self {
+        Self {
+            fd,
+            device_class,
+            is_block_device,
+        }
+    }
+}
+
+// Linux block ioctl numbers (`_IO(0x12, 119)` and `_IOW(0x12, 134, [u64; 2])`).
+const BLKDISCARD: libc::c_ulong = 0x1277;
+const BLKRESETZONE: libc::c_ulong = 0x4010_1286;
+
+impl Discarder for OsDiscarder {
+    fn discard_range(&mut self, _unit: UnitId, offset: u64, len: u64) -> io::Result<()> {
+        if !self.is_block_device {
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            loop {
+                let rc = unsafe { libc::fallocate(self.fd, mode, offset as i64, len as i64) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+
+        let req = match self.device_class {
+            DeviceClass::CmrHdd => return Ok(()),
+            DeviceClass::Nvme => BLKDISCARD,
+            DeviceClass::Zns | DeviceClass::HmSmr => BLKRESETZONE,
+        };
+        let range: [u64; 2] = [offset, len];
+        loop {
+            let rc = unsafe { libc::ioctl(self.fd, req, range.as_ptr()) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+/// Configuration for spawning a `UnitManager`.
+#[derive(Clone, Debug)]
+pub struct UnitManagerConfig {
+    pub lane_count: usize,
+    pub unit_count: u32,
+    pub alloc_unit_bytes: u64,
+    pub data_offset: u64,
+    pub standby_target: usize,
+    pub ring_capacity: usize,
+}
+
+impl Default for UnitManagerConfig {
+    fn default() -> Self {
+        Self {
+            lane_count: 1,
+            unit_count: 0,
+            alloc_unit_bytes: 4 * 1024 * 1024,
+            data_offset: 0,
+            standby_target: 8,
+            ring_capacity: 256,
+        }
+    }
+}
+
+/// Per-lane lock-free standby unit cache fed by `UnitManager` via `rtrb` SPSC.
+pub struct LaneUnitCache {
+    lane: usize,
+    local_standby: VecDeque<UnitId>,
+    standby_target: usize,
+    pending_releases: Vec<UnitId>,
+    spilled_releases: u64,
+    tx: rtrb::Producer<LaneToMgr>,
+    rx: rtrb::Consumer<MgrToLane>,
+}
+
+impl LaneUnitCache {
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    pub fn standby_len(&self) -> usize {
+        self.local_standby.len()
+    }
+
+    pub fn pending_release_len(&self) -> usize {
+        self.pending_releases.len()
+    }
+
+    pub fn spilled_releases(&self) -> u64 {
+        self.spilled_releases
+    }
+
+    /// Flush any spilled ring-full releases to `UnitManager` without blocking.
+    pub fn drain_releases(&mut self) {
+        if self.pending_releases.is_empty() {
+            return;
+        }
+        let units = std::mem::take(&mut self.pending_releases);
+        match self.tx.push(LaneToMgr::Release {
+            lane: self.lane,
+            units,
+        }) {
+            Ok(()) => {}
+            Err(rtrb::PushError::Full(LaneToMgr::Release { units, .. })) => {
+                self.pending_releases = units;
+            }
+            Err(rtrb::PushError::Full(_)) => unreachable!(),
+        }
+    }
+
+    /// Drain all currently available grants from `UnitManager` without blocking.
+    pub fn drain_grants(&mut self) {
+        self.drain_releases();
+        while let Ok(MgrToLane::Grant { units }) = self.rx.pop() {
+            self.local_standby.extend(units);
+        }
+    }
+
+    /// Non-blocking refill request to `UnitManager`.
+    /// Returns `true` if the message was enqueued.
+    pub fn request_refill(&mut self, want: usize) -> bool {
+        if want == 0 {
+            return true;
+        }
+        self.tx
+            .push(LaneToMgr::Refill {
+                lane: self.lane,
+                want,
+            })
+            .is_ok()
+    }
+
+    /// Pop one free `UnitId` from the local standby cache without blocking.
+    /// Returns `None` immediately when no standby units are available.
+    pub fn try_alloc(&mut self) -> Option<UnitId> {
+        self.drain_grants();
+        let unit = self.local_standby.pop_front();
+        if self.local_standby.len() < self.standby_target {
+            let want = self.standby_target - self.local_standby.len();
+            let _ = self.request_refill(want);
+        }
+        unit
+    }
+
+    /// Return freed `UnitId`s to `UnitManager` for off-lane discard and reuse.
+    /// Never blocks or silently drops: if the SPSC ring is full, units are
+    /// spilled to the lane-local `pending_releases` buffer and drained on
+    /// subsequent calls.
+    pub fn release(&mut self, units: Vec<UnitId>) -> Result<(), Vec<UnitId>> {
+        self.drain_releases();
+        if units.is_empty() {
+            return Ok(());
+        }
+        match self.tx.push(LaneToMgr::Release {
+            lane: self.lane,
+            units,
+        }) {
+            Ok(()) => Ok(()),
+            Err(rtrb::PushError::Full(LaneToMgr::Release { units, .. })) => {
+                self.spilled_releases += units.len() as u64;
+                self.pending_releases.extend(units);
+                Ok(())
+            }
+            Err(rtrb::PushError::Full(_)) => unreachable!(),
+        }
+    }
+}
+
+struct LaneChannel {
+    rx: rtrb::Consumer<LaneToMgr>,
+    tx: rtrb::Producer<MgrToLane>,
+}
+
+/// Flat bitmap + FIFO free queue owned exclusively by the `UnitManager` thread.
+struct FreeUnitPool {
+    bitmap: Vec<u64>,
+    free_queue: VecDeque<UnitId>,
+    unit_count: u32,
+}
+
+impl FreeUnitPool {
+    fn new(unit_count: u32, pre_used: &[UnitId]) -> Self {
+        let words = (unit_count as usize).div_ceil(64);
+        let mut bitmap = vec![0u64; words];
+        for &u in pre_used {
+            if u < unit_count {
+                bitmap[(u / 64) as usize] |= 1u64 << (u % 64);
+            }
+        }
+        let mut free_queue = VecDeque::with_capacity(unit_count as usize);
+        for u in 0..unit_count {
+            if (bitmap[(u / 64) as usize] & (1u64 << (u % 64))) == 0 {
+                free_queue.push_back(u);
+            }
+        }
+        Self {
+            bitmap,
+            free_queue,
+            unit_count,
+        }
+    }
+
+    fn alloc_batch(&mut self, want: usize) -> Vec<UnitId> {
+        let n = want.min(self.free_queue.len());
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(u) = self.free_queue.pop_front() {
+                self.bitmap[(u / 64) as usize] |= 1u64 << (u % 64);
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    fn mark_free(&mut self, u: UnitId) {
+        if u >= self.unit_count {
+            return;
+        }
+        let word = &mut self.bitmap[(u / 64) as usize];
+        let mask = 1u64 << (u % 64);
+        if (*word & mask) != 0 {
+            *word &= !mask;
+            self.free_queue.push_back(u);
+        }
+    }
+}
+
+/// Handle to the running background `UnitManager` thread.
+pub struct UnitManagerHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl UnitManagerHandle {
+    /// Spawn the background `UnitManager` thread and return one
+    /// `LaneUnitCache` per lane.
+    pub fn spawn(
+        cfg: UnitManagerConfig,
+        mut discarder: Box<dyn Discarder>,
+        pre_used: &[UnitId],
+    ) -> (Self, Vec<LaneUnitCache>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let mut pool = FreeUnitPool::new(cfg.unit_count, pre_used);
+        let mut mgr_channels = Vec::with_capacity(cfg.lane_count);
+        let mut lane_caches = Vec::with_capacity(cfg.lane_count);
+
+        let ring_cap = cfg.ring_capacity.max(2);
+        for lane in 0..cfg.lane_count {
+            let (to_mgr_tx, to_mgr_rx) = rtrb::RingBuffer::new(ring_cap);
+            let (to_lane_tx, to_lane_rx) = rtrb::RingBuffer::new(ring_cap);
+
+            // Seed each lane's standby cache directly at startup so the first
+            // allocation hits local memory without waiting for a round-trip.
+            let initial = pool.alloc_batch(cfg.standby_target);
+            let mut local_standby = VecDeque::with_capacity(cfg.standby_target);
+            local_standby.extend(initial);
+
+            lane_caches.push(LaneUnitCache {
+                lane,
+                local_standby,
+                standby_target: cfg.standby_target,
+                pending_releases: Vec::new(),
+                spilled_releases: 0,
+                tx: to_mgr_tx,
+                rx: to_lane_rx,
+            });
+            mgr_channels.push(LaneChannel {
+                rx: to_mgr_rx,
+                tx: to_lane_tx,
+            });
+        }
+
+        let alloc_unit_bytes = cfg.alloc_unit_bytes;
+        let data_offset = cfg.data_offset;
+
+        let join = thread::Builder::new()
+            .name("unit-manager".to_string())
+            .spawn(move || {
+                let mut pending_releases: Vec<UnitId> = Vec::new();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let mut did_work = false;
+                    for ch in &mut mgr_channels {
+                        while let Ok(msg) = ch.rx.pop() {
+                            did_work = true;
+                            match msg {
+                                LaneToMgr::Release { lane: _, units } => {
+                                    pending_releases.extend(units);
+                                }
+                                LaneToMgr::Refill { lane: _, want } => {
+                                    let granted = pool.alloc_batch(want);
+                                    if !granted.is_empty() {
+                                        let _ = ch.tx.push(MgrToLane::Grant { units: granted });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Run discard off-lane before returning units to the free list.
+                    if !pending_releases.is_empty() {
+                        did_work = true;
+                        for unit in pending_releases.drain(..) {
+                            let offset = data_offset + unit as u64 * alloc_unit_bytes;
+                            if discarder.discard_range(unit, offset, alloc_unit_bytes).is_ok() {
+                                pool.mark_free(unit);
+                            }
+                        }
+                    }
+
+                    if !did_work {
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            })
+            .expect("spawn unit-manager thread");
+
+        (
+            Self {
+                stop,
+                join: Some(join),
+            },
+            lane_caches,
+        )
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for UnitManagerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockDiscarder {
+        discarded: Arc<Mutex<Vec<(UnitId, u64, u64)>>>,
+    }
+
+    impl Discarder for MockDiscarder {
+        fn discard_range(&mut self, unit: UnitId, offset: u64, len: u64) -> io::Result<()> {
+            self.discarded.lock().unwrap().push((unit, offset, len));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn alloc_release_and_discard_roundtrip() {
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let cfg = UnitManagerConfig {
+            lane_count: 1,
+            unit_count: 4,
+            alloc_unit_bytes: 4096,
+            data_offset: 8192,
+            standby_target: 2,
+            ring_capacity: 16,
+        };
+        let (mgr, mut caches) = UnitManagerHandle::spawn(
+            cfg,
+            Box::new(MockDiscarder {
+                discarded: Arc::clone(&discarded),
+            }),
+            &[],
+        );
+        let cache = &mut caches[0];
+
+        let u0 = cache.try_alloc().expect("u0");
+        let u1 = cache.try_alloc().expect("u1");
+        assert_ne!(u0, u1);
+
+        // Wait briefly for refill to grant remaining 2 units.
+        let mut u2 = None;
+        for _ in 0..100 {
+            if let Some(u) = cache.try_alloc() {
+                u2 = Some(u);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let u2 = u2.expect("u2 refilled");
+        assert_ne!(u2, u0);
+        assert_ne!(u2, u1);
+
+        // Release u0 and verify off-lane discard happened with exact offset/len.
+        cache.release(vec![u0]).expect("release");
+        for _ in 0..100 {
+            if !discarded.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            *discarded.lock().unwrap(),
+            vec![(u0, 8192 + u0 as u64 * 4096, 4096)]
+        );
+
+        mgr.shutdown();
+    }
+}

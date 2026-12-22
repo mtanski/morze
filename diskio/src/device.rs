@@ -47,6 +47,16 @@ use io_uring::{IoUring, opcode, types};
 pub use laneio::{DEFAULT_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE};
 use laneio::{Source, domain_of, tag, DOMAIN_DEVICE};
 
+/// Default number of registered fixed read-buffer slots requested when
+/// attaching to a shared lane ring (512 * 64 KiB = 32 MiB/lane when
+/// `RLIMIT_MEMLOCK` is unlimited; `laneio::Ring::ensure_read_buf_pool`
+/// steps down automatically to 256/128/64/32/16 under tighter limits).
+pub const ATTACHED_FIXED_READ_SLOTS: usize = 512;
+
+/// Default tiered fixed read-buffer pool budget in MiB per lane when
+/// attaching to a shared lane ring (`SNODE_FIXED_READ_MIB`, clamped `1..=64`).
+pub const DEFAULT_ATTACHED_READ_POOL_MIB: usize = 32;
+
 /// Alignment unit for every device transfer (4 KiB logical blocks).
 pub const ALIGN: u64 = 4096;
 const O_DIRECT: i32 = 0o40000;
@@ -121,6 +131,22 @@ pub struct DeviceConfig {
     pub flush_policy: FlushPolicy,
 }
 
+fn register_read_pool_adaptive(
+    ring: &IoUring,
+    max_slots: usize,
+    slot_size: usize,
+) -> Option<Arc<laneio::FixedReadPool>> {
+    for slots in [max_slots, 64, 32, 16] {
+        if slots > max_slots {
+            continue;
+        }
+        if let Ok(pool) = laneio::FixedReadPool::register(ring, slots, slot_size) {
+            return Some(pool);
+        }
+    }
+    None
+}
+
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
@@ -174,10 +200,58 @@ pub struct BatchWrite<'a> {
     pub data: &'a [u8],
 }
 
+/// Bounded per-device freelist of `AlignedBuf`s so fallback `opcode::Read`
+/// paths reuse already-faulted 4 KiB-aligned pages instead of calling
+/// `alloc`/`dealloc` (and triggering kernel page faults) on every read.
+pub struct AlignedBufPool {
+    slot_size: usize,
+    max_cached: usize,
+    free: std::sync::Mutex<Vec<AlignedBuf>>,
+}
+
+impl AlignedBufPool {
+    pub fn new(slot_size: usize, max_cached: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slot_size,
+            max_cached,
+            free: std::sync::Mutex::new(Vec::with_capacity(max_cached.min(64))),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>, len: usize) -> AlignedBuf {
+        if len == self.slot_size {
+            if let Ok(mut guard) = self.free.lock() {
+                if let Some(mut buf) = guard.pop() {
+                    buf.pool = Some(Arc::clone(self));
+                    return buf;
+                }
+            }
+        }
+        let mut buf = AlignedBuf::uninit(len);
+        if len == self.slot_size {
+            buf.pool = Some(Arc::clone(self));
+        }
+        buf
+    }
+
+    fn recycle(&self, mut buf: AlignedBuf) {
+        buf.pool = None;
+        if buf.layout.size() != self.slot_size {
+            return;
+        }
+        if let Ok(mut guard) = self.free.lock() {
+            if guard.len() < self.max_cached {
+                guard.push(buf);
+            }
+        }
+    }
+}
+
 /// 4096-aligned heap buffer for direct IO staging.
 pub struct AlignedBuf {
     ptr: *mut u8,
     layout: std::alloc::Layout,
+    pool: Option<Arc<AlignedBufPool>>,
 }
 
 impl AlignedBuf {
@@ -186,7 +260,7 @@ impl AlignedBuf {
             std::alloc::Layout::from_size_align(len.max(1), ALIGN as usize).expect("aligned layout");
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "aligned allocation failed");
-        Self { ptr, layout }
+        Self { ptr, layout, pool: None }
     }
 
     /// Uninitialized allocation for device-read targets: the
@@ -200,7 +274,7 @@ impl AlignedBuf {
         // device before any read (see above).
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null(), "aligned allocation failed");
-        Self { ptr, layout }
+        Self { ptr, layout, pool: None }
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -227,7 +301,20 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        if let Some(pool) = self.pool.take() {
+            let recycled = Self {
+                ptr: self.ptr,
+                layout: self.layout,
+                pool: None,
+            };
+            // Mark self as empty before passing ownership to pool.
+            self.ptr = std::ptr::null_mut();
+            pool.recycle(recycled);
+            return;
+        }
+        if !self.ptr.is_null() {
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
     }
 }
 
@@ -421,6 +508,9 @@ struct DevState {
     /// so Rust closes/unregisters the `io_uring` fd before dropping
     /// this `Arc<FixedReadPool>`.
     read_pool: Option<Arc<laneio::FixedReadPool>>,
+    /// Per-device recycle freelist for fallback `AlignedBuf` reads
+    /// (`opcode::Read` when `read_pool` is absent or exhausted).
+    fallback_pool: Arc<AlignedBufPool>,
     /// The attached lane completion source (see `attach_lane`):
     /// while present the device owns NO ring -- submissions leave
     /// through it, completions arrive only via
@@ -564,12 +654,23 @@ impl BlockDevice {
     /// sized (`create_bytes`); block devices are never resized.
     pub fn open(cfg: &DeviceConfig) -> io::Result<Self> {
         match cfg.mode {
-            IoMode::Direct => Self::open_direct(cfg),
+            IoMode::Direct => Self::open_direct(cfg, true),
             IoMode::Passthrough => Self::open_passthrough(cfg),
         }
     }
 
-    fn open_direct(cfg: &DeviceConfig) -> io::Result<Self> {
+    /// Open the device for attached lane mode: skips registering a
+    /// standalone `FixedReadPool` on the temporary owned ring so
+    /// multiple lanes do not compete for `RLIMIT_MEMLOCK` before
+    /// `attach_lane` runs.
+    pub fn open_for_lane(cfg: &DeviceConfig) -> io::Result<Self> {
+        match cfg.mode {
+            IoMode::Direct => Self::open_direct(cfg, false),
+            IoMode::Passthrough => Self::open_passthrough(cfg),
+        }
+    }
+
+    fn open_direct(cfg: &DeviceConfig, register_pool: bool) -> io::Result<Self> {
         let mut oo = OpenOptions::new();
         oo.read(true)
             .write(!cfg.read_only)
@@ -601,18 +702,23 @@ impl BlockDevice {
             Ok(r) => r,
             Err(_) => IoUring::new(RING_DEPTH)?,
         };
-        let read_pool = laneio::FixedReadPool::register(
-            &ring,
-            DEFAULT_FIXED_READ_SLOTS,
-            DEFAULT_FIXED_READ_SLOT_SIZE,
-        )
-        .ok();
+        let read_pool = if register_pool {
+            register_read_pool_adaptive(
+                &ring,
+                DEFAULT_FIXED_READ_SLOTS,
+                DEFAULT_FIXED_READ_SLOT_SIZE,
+            )
+        } else {
+            None
+        };
+        let fallback_pool = AlignedBufPool::new(DEFAULT_FIXED_READ_SLOT_SIZE, 256);
         Ok(Self {
             inner: Backend::Direct(Box::new(DirectDev {
                 file,
                 state: std::cell::UnsafeCell::new(DevState {
                     ring,
                     read_pool,
+                    fallback_pool,
                     source: None,
                     source_scratch: Vec::new(),
                     ring_scratch: Vec::new(),
@@ -976,10 +1082,14 @@ impl DirectDev {
         // Drop standalone pool *after* the owned ring is closed so
         // the kernel unregisters the buffers before any possible free.
         state.read_pool = None;
-        state.read_pool = source.ensure_read_buf_pool(
-            DEFAULT_FIXED_READ_SLOTS,
-            DEFAULT_FIXED_READ_SLOT_SIZE,
-        );
+        let pool_mib = std::env::var("SNODE_FIXED_READ_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|m| m.clamp(1, 64))
+            .unwrap_or(DEFAULT_ATTACHED_READ_POOL_MIB);
+        state.read_pool = source.ensure_tiered_read_buf_pool(pool_mib).or_else(|| {
+            source.ensure_read_buf_pool(ATTACHED_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE)
+        });
         state.source = Some(source);
         Ok(())
     }
@@ -1001,12 +1111,11 @@ impl DirectDev {
                 // (the lane ring itself still owns it until dropped).
                 state.read_pool = None;
                 drop(source);
-                state.read_pool = laneio::FixedReadPool::register(
+                state.read_pool = register_read_pool_adaptive(
                     &state.ring,
                     DEFAULT_FIXED_READ_SLOTS,
                     DEFAULT_FIXED_READ_SLOT_SIZE,
-                )
-                .ok();
+                );
                 Ok(())
             }
             None => Err(invalid("device is not attached to a lane source")),
@@ -1497,7 +1606,7 @@ impl DirectDev {
                 Err((e, _)) => Err((e, fallback_buf)),
             };
         }
-        let buf = fallback_buf.unwrap_or_else(|| AlignedBuf::uninit(want));
+        let buf = fallback_buf.unwrap_or_else(|| self.state_mut().fallback_pool.acquire(want));
         let token = self.submit_read(offset, buf)?;
         self.state_mut().read_fixed_fallback_ops += 1;
         Ok(token)
@@ -2619,9 +2728,9 @@ mod tests {
             eprintln!("skipping read_fixed_hit_path_and_bytes_match: register_buffers unavailable");
             return;
         };
-        assert_eq!(pool.slots(), DEFAULT_FIXED_READ_SLOTS);
+        assert!(pool.slots() >= 16 && pool.slots() <= DEFAULT_FIXED_READ_SLOTS);
         assert_eq!(pool.slot_size(), DEFAULT_FIXED_READ_SLOT_SIZE);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS);
+        assert_eq!(pool.free_slots(), pool.slots());
 
         // Seed 4 KiB and 64 KiB blocks.
         let mut blk4 = vec![0x3Cu8; 4096];
@@ -2735,7 +2844,17 @@ mod tests {
             eprintln!("skipping read_fixed_attached test: register_buffers unavailable");
             return;
         };
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS);
+        if pool.small_slots() > 0 {
+            assert!(
+                pool.small_slots() >= 64 && pool.large_slots() >= 12 && pool.slots() <= 4864,
+                "unexpected tiered pool geometry: small={}, large={}",
+                pool.small_slots(),
+                pool.large_slots()
+            );
+        } else {
+            assert!(pool.slots() >= 16 && pool.slots() <= ATTACHED_FIXED_READ_SLOTS);
+        }
+        assert_eq!(pool.free_slots(), pool.slots());
 
         let tok = dev.submit_read_auto(0, 4096, None).map_err(|(e, _)| e).unwrap();
         assert_eq!(dev.read_fixed_ops(), 1);
@@ -2761,8 +2880,96 @@ mod tests {
 
         // Backing memory must remain valid until `bytes` drops.
         assert_eq!(&bytes[..], &seed[..]);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS - 1);
+        assert_eq!(pool.free_slots(), pool.slots() - 1);
         drop(bytes);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS);
+        assert_eq!(pool.free_slots(), pool.slots());
+    }
+
+    #[test]
+    fn read_fixed_tiered_attached_subslice_offsets_match() {
+        let p = tmp("read-fixed-tiered");
+        let _clean = Cleanup(p.clone());
+        let dev = BlockDevice::open(&attached_dev_cfg(&p)).unwrap();
+
+        // Write 20 distinct 4 KiB blocks (fills all 16 sub-slots of iovec 0 plus
+        // 4 sub-slots of iovec 1) followed by a distinct 64 KiB block.
+        const SMALL_READS: usize = 20;
+        let mut expected_small = Vec::with_capacity(SMALL_READS);
+        for i in 0..SMALL_READS {
+            let mut blk = vec![(0x20 + i) as u8; 4096];
+            blk[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            dev.write_all_sync((i as u64) * 4096, &blk).unwrap();
+            expected_small.push(blk);
+        }
+        let large_off = (SMALL_READS as u64) * 4096;
+        let mut expected_large = vec![0x9Du8; 64 * 1024];
+        expected_large[0..5].copy_from_slice(b"TIERL");
+        expected_large[64 * 1024 - 4..].copy_from_slice(b"END!");
+        dev.write_all_sync(large_off, &expected_large).unwrap();
+
+        let (ring, source) = lane_ring();
+        let Some(pool) = ring.ensure_tiered_read_buf_pool(1) else {
+            eprintln!("skipping read_fixed_tiered test: register_buffers unavailable");
+            return;
+        };
+        assert_eq!(pool.small_slots(), 64);
+        assert_eq!(pool.large_slots(), 12);
+        dev.attach_lane(Arc::clone(&source) as Arc<dyn Source>).unwrap();
+
+        let mut small_tokens = Vec::with_capacity(SMALL_READS);
+        for i in 0..SMALL_READS {
+            let tok = dev
+                .submit_read_auto((i as u64) * 4096, 4096, None)
+                .map_err(|(e, _)| e)
+                .unwrap();
+            small_tokens.push((tok, i));
+        }
+        let large_tok = dev
+            .submit_read_auto(large_off, 64 * 1024, None)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        assert_eq!(dev.read_fixed_ops(), (SMALL_READS + 1) as u64);
+        assert_eq!(pool.small_free_slots(), 64 - SMALL_READS);
+        assert_eq!(pool.large_free_slots(), 11);
+
+        dev.submit_pending_now();
+        drive_until_device_cqes(&ring, SMALL_READS + 1);
+        let completions = dev.poll_completions();
+        assert_eq!(completions.len(), SMALL_READS + 1);
+
+        let mut seen_small = vec![false; SMALL_READS];
+        let mut seen_large = false;
+        let mut seen_nonzero_offset = false;
+        for c in completions {
+            match c {
+                DevCompletion::ReadFixed { token, result } => {
+                    let lease = result.unwrap();
+                    if token == large_tok {
+                        assert!(!lease.is_small());
+                        assert_eq!(lease.iov_offset(), 0);
+                        assert_eq!(lease.slot(), 4);
+                        assert_eq!(lease.as_slice(), &expected_large[..]);
+                        seen_large = true;
+                    } else {
+                        let &(_, idx) = small_tokens.iter().find(|(t, _)| *t == token).unwrap();
+                        assert!(lease.is_small());
+                        assert_eq!(lease.slot(), (idx / 16) as u16);
+                        assert_eq!(lease.iov_offset(), (idx % 16) * 4096);
+                        if lease.iov_offset() > 0 {
+                            seen_nonzero_offset = true;
+                        }
+                        assert_eq!(lease.as_slice(), &expected_small[idx][..]);
+                        seen_small[idx] = true;
+                    }
+                }
+                other => panic!("expected ReadFixed completion, got {other:?}"),
+            }
+        }
+        assert!(seen_nonzero_offset);
+        assert!(seen_large);
+        assert!(seen_small.into_iter().all(|v| v));
+        assert_eq!(pool.small_free_slots(), 64);
+        assert_eq!(pool.large_free_slots(), 12);
+        dev.detach_lane().unwrap();
     }
 }

@@ -93,6 +93,12 @@ impl SegmentStore {
                 }
             }
         }
+        // R9: Purge any staged or in-flight Put entries for this id so a later
+        // batch completion cannot commit Delete-then-Put and resurrect it.
+        inner.staging.entries.retain(|e| &e.id != id);
+        for batch in inner.writes.iter_mut() {
+            batch.meta_entries.retain(|e| &e.id != id);
+        }
         inner.index.remove(id);
         let oseg = old.segment as usize;
         inner.segments[oseg].live_bytes = inner.segments[oseg].live_bytes.saturating_sub(old.len as u64);

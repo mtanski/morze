@@ -10,7 +10,9 @@ bytes = "1"
 crc32fast = "1.5"
 io-uring = "0.7"
 laneio = { path = "../laneio" }
+libc = "0.2"
 redb = "5"
+rtrb = "0.3"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [profile.release]

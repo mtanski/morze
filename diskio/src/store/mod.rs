@@ -177,6 +177,8 @@ struct StagedEntry {
     shard_idx: u8,
     encoding: u8,
     transform: u8,
+    /// Prior index entry overwritten by this staged put (restored on rollback).
+    prev_entry: Option<IndexEntry>,
 }
 
 impl StagedEntry {
@@ -403,15 +405,22 @@ pub(super) fn mark_meta_failed(inner: &mut StoreInner, policy: &str, err: &io::E
 
 fn rollback_batch_entries(inner: &mut StoreInner, seg: u32, entries: &[StagedEntry]) {
     for e in entries {
-        let should_remove = inner
+        let should_rollback = inner
             .index
             .get(&e.id)
             .is_some_and(|cur| cur.segment == seg && cur.seq == e.seq);
-        if should_remove {
-            inner.index.remove(&e.id);
+        if should_rollback {
             let st = &mut inner.segments[seg as usize];
             st.live_bytes = st.live_bytes.saturating_sub(e.payload_len as u64);
             st.live_count = st.live_count.saturating_sub(1);
+            if let Some(prev) = e.prev_entry {
+                let ost = &mut inner.segments[prev.segment as usize];
+                ost.live_bytes += prev.len as u64;
+                ost.live_count += 1;
+                inner.index.insert(e.id, prev);
+            } else {
+                inner.index.remove(&e.id);
+            }
         }
     }
 }
@@ -1796,6 +1805,7 @@ impl SegmentStore {
         let seg_rel_extent =
             (inner.staging.start_offset - inner.staging.seg_base) as u32 + extent_rel as u32;
         let extent_abs = inner.staging.start_offset + extent_rel as u64;
+        let prev_entry = inner.index.get(id).copied();
         inner.staging.entries.push(StagedEntry {
             id: *id,
             gen: seq,
@@ -1808,6 +1818,7 @@ impl SegmentStore {
             shard_idx: 0,
             encoding: 0,
             transform: 0,
+            prev_entry,
         });
         inner.staging.len = write_base + payload_len;
         match next_slab {
