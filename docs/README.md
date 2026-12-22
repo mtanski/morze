@@ -25,6 +25,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/multi-lane-storage.md](design/multi-lane-storage.md) | Multi-lane fixed-unit storage: `M` shard regions, async `UnitManager`, `DriveCaps`, single-port steering, and chunk RPC | 1-7 |
 | [design/cnode.md](design/cnode.md) | Control plane (`cnode`): hierarchies, `Pool`, ranked HRW with per-stripe `ProtectionSpec`, `raft-rs` + `redb`, and `(pool_id, chunk_id)` | 1-6 |
 | [design/lfsnode.md](design/lfsnode.md) | Low-level filesystem node (`lfsnode`): non-POSIX namespace, append manifests, `snode` WAL/checkpoints, split/merge sharding, and harness | 1-7 |
+| [design/lfs-client-guide.md](design/lfs-client-guide.md) | LFS client & builder guide: non-POSIX contract, single-shard rename, append modes, sharding/failover, policies, thread-safety, and recipes | 1-7 |
 | [design/rnode.md](design/rnode.md) | Repair node (`rnode`): stateless `cnode`-KV worker fleet, PG/chunk targets, EC-aware failure-proximity priority, rate limiting, and `LeaseEpochEq` fencing | 1-6 |
 | [design/blocks-log.md](design/blocks-log.md) | `blocks/log`: 3-layer sans-IO/direct/manifest log, `MZLG` framing, `OP_POOL_SEAL` fencing, degraded rollover, manifest-first GC, and `OP_POOL_GET_RANGE` | 1-7 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |

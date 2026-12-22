@@ -3,6 +3,9 @@
 Design for `lfsnode/`, the stateless distributed filesystem metadata layer that
 sits above `cnode` (coordination and Raft) and `snode` (chunk storage).
 
+For application usage and builder recipes, see
+[lfs-client-guide.md](lfs-client-guide.md).
+
 ## 1. Role and architecture
 
 `lfsnode` servers own the low-level filesystem namespace: paths, directories,
@@ -212,8 +215,10 @@ epoch mismatch or redirect).
 Because `lfsnode` combines lease fencing, replicated WAL/checkpoints, and live
 split/merge transitions, its core state machine is built sans-IO behind two
 thin traits: `ShardStore` (chunk I/O) and `CoordClient` (`cnode` leases and
-`FsShardTable`). The exact same production code runs inside simulation and
-inside the real `lfsnode` binary.
+`FsShardTable`). `lfsnode` uses `blocks/log` Layer 1 (`morze-log`) as its
+shard WAL, storing the WAL manifest at `fs/shards/{shard_id}/wal_manifest` in
+`cnode`. The exact same production code runs inside simulation and inside the
+real `lfsnode` binary.
 
 Validation is organized into five tiers:
 
