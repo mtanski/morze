@@ -7,7 +7,13 @@ use clap::{Parser, Subcommand};
 use cnode::wire::Anchor;
 use cnode::{place_chunk, DeviceState, NodeState, PoolPolicy, ProtectionSpec};
 use diskio::FlushPolicy;
+use lfsnode::model::{CompressionMode, DirEntry, DirSettings, FsProtectionSpec, WriteMode};
 use morze_cnode_client::CnodeClient;
+use morze_fs_client::FsClient;
+use rnode::{
+    enqueue_or_escalate_job, list_jobs_by_priority, scan_cluster_map_for_degraded_pgs,
+    CnodeRepairCoord, RepairTarget,
+};
 
 #[derive(Parser)]
 #[command(name = "morze-ctl", about = "Cluster control-plane CLI and TUI for morze")]
@@ -80,8 +86,113 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         limit: u32,
     },
+    /// Distributed filesystem commands
+    Fs {
+        #[command(subcommand)]
+        action: FsAction,
+    },
+    /// Repair queue and scan commands
+    Repair {
+        #[command(subcommand)]
+        action: RepairAction,
+    },
     /// Interactive cluster status TUI
     Top,
+}
+
+#[derive(Subcommand)]
+enum RepairAction {
+    /// List repair jobs sorted by priority
+    Queue,
+    /// Scan cluster map for degraded PGs and enqueue repair jobs
+    Scan,
+    /// Report a corrupt/missing chunk on a specific device
+    ReportCorrupt {
+        /// Pool ID
+        #[arg(long)]
+        pool: u32,
+        /// Chunk ID (u128)
+        #[arg(long)]
+        chunk: u128,
+        /// Damaged device ID
+        #[arg(long)]
+        device: u64,
+        /// Surviving shard count (optional; defaults to total_shards - 1)
+        #[arg(long)]
+        surviving: Option<u8>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FsAction {
+    /// Initialize the root filesystem shard
+    Init {
+        /// Metadata pool ID
+        #[arg(long)]
+        meta_pool: u32,
+    },
+    /// List directory entries
+    Ls {
+        /// Absolute directory path
+        path: String,
+    },
+    /// Show inode metadata and extents
+    Stat {
+        /// Absolute path
+        path: String,
+    },
+    /// Create a directory
+    Mkdir {
+        /// Absolute directory path
+        path: String,
+    },
+    /// Create a file and write data to it
+    Put {
+        /// Absolute file path
+        path: String,
+        /// Local file to upload
+        #[arg(long, conflicts_with = "data")]
+        file: Option<PathBuf>,
+        /// Inline UTF-8 data to write
+        #[arg(long)]
+        data: Option<String>,
+    },
+    /// Read a file's contents to stdout
+    Cat {
+        /// Absolute file path
+        path: String,
+    },
+    /// Remove a file
+    Rm {
+        /// Absolute file path
+        path: String,
+    },
+    /// Remove an empty directory
+    Rmdir {
+        /// Absolute directory path
+        path: String,
+    },
+    /// Get or set directory settings
+    Settings {
+        /// Absolute path
+        path: String,
+        /// Pool ID override
+        #[arg(long)]
+        pool: Option<u32>,
+        /// Replication spec N/W (e.g. 3/2)
+        #[arg(long)]
+        rep: Option<String>,
+        /// Write mode: rolling or tail
+        #[arg(long)]
+        write_mode: Option<String>,
+        /// Compression mode: none, lz4, or zstd
+        #[arg(long)]
+        compression: Option<String>,
+    },
+    /// List filesystem shards
+    Shards,
+    /// Run cluster-wide filesystem consistency check
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -106,6 +217,9 @@ enum PoolAction {
         /// Erasure coding spec K+M (e.g. 8+2)
         #[arg(long)]
         ec: Option<String>,
+        /// Comma-separated allowed protection specs (e.g. 3/2,3/3,8+2)
+        #[arg(long, value_delimiter = ',')]
+        allowed: Vec<String>,
     },
 }
 
@@ -343,15 +457,36 @@ fn run(cli: Cli) -> Result<(), String> {
                 domain,
                 rep,
                 ec,
+                allowed,
             } => {
                 let protection = parse_protection(rep, ec)?
                     .unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 });
+                let mut allowed_protections = Vec::new();
+                for spec_str in allowed {
+                    let s = spec_str.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let parsed = if s.contains('+') {
+                        parse_protection(&None, &Some(s.to_string()))?
+                    } else {
+                        parse_protection(&Some(s.to_string()), &None)?
+                    };
+                    if let Some(p) = parsed {
+                        if !allowed_protections.contains(&p) {
+                            allowed_protections.push(p);
+                        }
+                    }
+                }
+                if !allowed_protections.contains(&protection) {
+                    allowed_protections.insert(0, protection);
+                }
                 let policy = PoolPolicy {
                     device_class: None,
                     failure_domain_level: domain.clone(),
                     flush_policy: FlushPolicy::Fsync,
                     default_protection: protection,
-                    allowed_protections: vec![protection],
+                    allowed_protections,
                     max_bytes: None,
                 };
                 let epoch = client
@@ -533,11 +668,483 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+        Command::Fs { action } => {
+            let anchor_path = cli
+                .anchor
+                .as_ref()
+                .ok_or_else(|| "--anchor <path> is required for `fs` commands".to_string())?;
+            let anchor =
+                Anchor::load(anchor_path).map_err(|e| format!("failed to load anchor: {e}"))?;
+            let mut fs_client = FsClient::from_anchor(&anchor)
+                .map_err(|e| format!("failed to init fs client: {e}"))?;
+            run_fs(action, &mut fs_client, cli.json)?;
+        }
+        Command::Repair { action } => {
+            let mut coord = CnodeRepairCoord::new(client)
+                .map_err(|e| format!("failed to init repair coord: {e}"))?;
+            run_repair(action, &mut coord, cli.json)?;
+            return Ok(());
+        }
         Command::Top => {
             tui::run(&mut client)?;
         }
     }
 
+    Ok(())
+}
+
+fn parse_fs_rep(s: &str) -> Result<FsProtectionSpec, String> {
+    let spec = parse_rep(s)?;
+    match spec {
+        ProtectionSpec::Replicate { n, w } => Ok(FsProtectionSpec::Replicate { n, w }),
+        ProtectionSpec::Ec { k, m, stripe_unit } => Ok(FsProtectionSpec::Ec { k, m, stripe_unit }),
+    }
+}
+
+fn parse_write_mode(s: &str) -> Result<WriteMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "rolling" => Ok(WriteMode::RollingAppend {
+            target_chunk_bytes: 64 * 1024 * 1024,
+        }),
+        "tail" => Ok(WriteMode::TailAppend {
+            max_chunk_bytes: 64 * 1024 * 1024,
+        }),
+        _ => Err(format!(
+            "invalid --write-mode '{s}': expected rolling or tail"
+        )),
+    }
+}
+
+fn parse_compression(s: &str) -> Result<CompressionMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "none" => Ok(CompressionMode::None),
+        "lz4" => Ok(CompressionMode::Lz4),
+        "zstd" => Ok(CompressionMode::Zstd),
+        _ => Err(format!(
+            "invalid --compression '{s}': expected none, lz4, or zstd"
+        )),
+    }
+}
+
+fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(), String> {
+    match action {
+        FsAction::Init { meta_pool } => {
+            fs_client
+                .init_root(*meta_pool)
+                .map_err(|e| format!("fs init failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "initialized": true,
+                        "meta_pool": meta_pool,
+                    })
+                );
+            } else {
+                println!("initialized filesystem root shard on pool {meta_pool}");
+            }
+        }
+        FsAction::Ls { path } => {
+            let entries = fs_client
+                .readdir(path)
+                .map_err(|e| format!("fs ls failed: {e}"))?;
+            if json {
+                let out: Vec<_> = entries
+                    .iter()
+                    .map(|(name, entry)| match entry {
+                        DirEntry::Inode(id) => serde_json::json!({
+                            "name": name,
+                            "type": "inode",
+                            "inode": id,
+                        }),
+                        DirEntry::Delegation {
+                            child_shard,
+                            child_root_inode,
+                        } => serde_json::json!({
+                            "name": name,
+                            "type": "delegation",
+                            "child_shard": child_shard,
+                            "child_root_inode": child_root_inode,
+                        }),
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                for (name, entry) in entries {
+                    match entry {
+                        DirEntry::Inode(id) => println!("{name}\t(inode {id})"),
+                        DirEntry::Delegation {
+                            child_shard,
+                            child_root_inode,
+                        } => {
+                            println!("{name}\t(delegation shard={child_shard} root={child_root_inode})")
+                        }
+                    }
+                }
+            }
+        }
+        FsAction::Stat { path } => {
+            let ino = fs_client
+                .stat(path)
+                .map_err(|e| format!("fs stat failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&ino).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("inode:   {}", ino.id);
+                println!("kind:    {:?}", ino.kind);
+                println!("parent:  {:?}", ino.parent);
+                println!("mode:    {:o}", ino.meta.mode);
+                println!("uid:     {}", ino.meta.uid);
+                println!("gid:     {}", ino.meta.gid);
+                println!("size:    {}", ino.meta.size);
+                println!("extents: {}", ino.extents.len());
+            }
+        }
+        FsAction::Mkdir { path } => {
+            let id = fs_client
+                .mkdir(path, None)
+                .map_err(|e| format!("fs mkdir failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "inode": id,
+                    })
+                );
+            } else {
+                println!("created directory {path} (inode {id})");
+            }
+        }
+        FsAction::Put { path, file, data } => {
+            let bytes = if let Some(ref f) = file {
+                std::fs::read(f).map_err(|e| format!("failed to read '{}': {e}", f.display()))?
+            } else if let Some(ref d) = data {
+                d.as_bytes().to_vec()
+            } else {
+                return Err("either --file <path> or --data <string> must be provided".to_string());
+            };
+            let inode = fs_client
+                .create(path, None)
+                .map_err(|e| format!("fs put create failed: {e}"))?;
+            let size = fs_client
+                .write_append(path, &bytes)
+                .map_err(|e| format!("fs put write failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "inode": inode,
+                        "size": size,
+                    })
+                );
+            } else {
+                println!("wrote {size} bytes to {path} (inode {inode})");
+            }
+        }
+        FsAction::Cat { path } => {
+            let bytes = fs_client
+                .read_file(path)
+                .map_err(|e| format!("fs cat failed: {e}"))?;
+            if json {
+                let text = String::from_utf8_lossy(&bytes);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "size": bytes.len(),
+                        "data": text,
+                    })
+                );
+            } else {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(&bytes)
+                    .map_err(|e| format!("stdout write failed: {e}"))?;
+                stdout
+                    .flush()
+                    .map_err(|e| format!("stdout flush failed: {e}"))?;
+            }
+        }
+        FsAction::Rm { path } => {
+            let deleted_chunks = fs_client
+                .unlink_and_gc(path)
+                .map_err(|e| format!("fs rm failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "deleted_chunks": deleted_chunks,
+                    })
+                );
+            } else {
+                println!("removed {path} ({deleted_chunks} chunks deleted)");
+            }
+        }
+        FsAction::Rmdir { path } => {
+            fs_client
+                .rmdir(path)
+                .map_err(|e| format!("fs rmdir failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "removed": true,
+                    })
+                );
+            } else {
+                println!("removed directory {path}");
+            }
+        }
+        FsAction::Settings {
+            path,
+            pool,
+            rep,
+            write_mode,
+            compression,
+        } => {
+            let has_override =
+                pool.is_some() || rep.is_some() || write_mode.is_some() || compression.is_some();
+            if has_override {
+                let settings = DirSettings {
+                    pool_id: *pool,
+                    default_protection: match rep {
+                        Some(r) => Some(parse_fs_rep(r)?),
+                        None => None,
+                    },
+                    default_write_mode: match write_mode {
+                        Some(m) => Some(parse_write_mode(m)?),
+                        None => None,
+                    },
+                    commit_mode: None,
+                    compression: match compression {
+                        Some(c) => Some(parse_compression(c)?),
+                        None => None,
+                    },
+                    split_threshold: None,
+                    merge_threshold: None,
+                };
+                fs_client
+                    .set_dir_settings(path, settings.clone())
+                    .map_err(|e| format!("fs set_dir_settings failed: {e}"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("updated settings for {path}");
+                }
+            } else {
+                let resolved = fs_client
+                    .get_dir_settings(path)
+                    .map_err(|e| format!("fs get_dir_settings failed: {e}"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resolved).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("pool_id:            {:?}", resolved.pool_id);
+                    println!("default_protection: {:?}", resolved.default_protection);
+                    println!("default_write_mode: {:?}", resolved.default_write_mode);
+                    println!("compression:        {:?}", resolved.compression);
+                    println!("split_threshold:    {:?}", resolved.split_threshold);
+                    println!("merge_threshold:    {:?}", resolved.merge_threshold);
+                }
+            }
+        }
+        FsAction::Shards => {
+            let shards = fs_client
+                .list_shards()
+                .map_err(|e| format!("fs shards failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&shards).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{:<8} {:<10} {:<10} {:<10} {:<12} {}",
+                    "SHARD", "PARENT", "ROOT_INO", "META_POOL", "STATE", "LEADER"
+                );
+                for s in shards {
+                    println!(
+                        "{:<8} {:<10} {:<10} {:<10} {:<12} {:?}",
+                        s.shard_id,
+                        s.parent_shard
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        s.root_inode,
+                        s.meta_pool_id,
+                        format!("{:?}", s.state),
+                        s.leader_lfsnode
+                    );
+                }
+            }
+        }
+        FsAction::Check => {
+            let report = fs_client
+                .fsck()
+                .map_err(|e| format!("fs check failed: {e}"))?;
+            let clean = report.is_clean();
+            if json {
+                let issues: Vec<String> = report.issues.iter().map(|i| format!("{i:?}")).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "clean": clean,
+                        "shards_checked": report.shards_checked,
+                        "inodes_checked": report.inodes_checked,
+                        "issues": issues,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "fsck: {} (shards_checked={}, inodes_checked={}, issues={})",
+                    if clean { "CLEAN" } else { "ISSUES FOUND" },
+                    report.shards_checked,
+                    report.inodes_checked,
+                    report.issues.len()
+                );
+                for issue in &report.issues {
+                    println!("  - {issue:?}");
+                }
+            }
+            if !clean {
+                return Err(format!("fs check found {} issue(s)", report.issues.len()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_repair(
+    action: &RepairAction,
+    coord: &mut CnodeRepairCoord,
+    json: bool,
+) -> Result<(), String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    match action {
+        RepairAction::Queue => {
+            let jobs = list_jobs_by_priority(rnode::RepairCoord::get_map(coord))
+                .map_err(|e| format!("repair queue failed: {e}"))?;
+            if json {
+                let out: Vec<_> = jobs
+                    .iter()
+                    .map(|(job, prio)| {
+                        serde_json::json!({
+                            "job": job,
+                            "priority": prio.map(|p| format!("{p:?}")),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else if jobs.is_empty() {
+                println!("repair queue is empty");
+            } else {
+                println!(
+                    "{:<28} {:<14} {:<10} {:<10} {}",
+                    "JOB_ID", "STATUS", "SURVIVING", "REPAIRED", "PRIORITY"
+                );
+                for (job, prio) in jobs {
+                    let prio_str = prio
+                        .map(|p| format!("{:?}", p.urgency()))
+                        .unwrap_or_else(|| "UNRECOVERABLE".to_string());
+                    println!(
+                        "{:<28} {:<14} {:<10} {:<10} {}",
+                        job.job_id,
+                        format!("{:?}", job.status),
+                        job.surviving_shards,
+                        job.repaired_chunks,
+                        prio_str
+                    );
+                }
+            }
+        }
+        RepairAction::Scan => {
+            let jobs = scan_cluster_map_for_degraded_pgs(coord, now_ms)
+                .map_err(|e| format!("repair scan failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&jobs).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("enqueued/updated {} degraded PG repair job(s)", jobs.len());
+                for job in jobs {
+                    println!(
+                        "  {} status={:?} surviving={}",
+                        job.job_id, job.status, job.surviving_shards
+                    );
+                }
+            }
+        }
+        RepairAction::ReportCorrupt {
+            pool,
+            chunk,
+            device,
+            surviving,
+        } => {
+            let map = rnode::RepairCoord::get_map(coord);
+            let pool_rec = map
+                .pools
+                .get(pool)
+                .ok_or_else(|| format!("pool {pool} not found"))?;
+            let protection = pool_rec.policy.default_protection;
+            let pg_id = cnode::placement::chunk_pg(*chunk, pool_rec.pg_count);
+            let is_meta_pool = pool_rec.name.contains("meta");
+            let total = protection.total_shards() as u8;
+            let surviving_shards = surviving.unwrap_or_else(|| total.saturating_sub(1));
+            let target = RepairTarget::Chunk {
+                pool_id: *pool,
+                chunk_id: *chunk,
+                pg_id,
+                bad_devices: vec![*device],
+                protection,
+            };
+            let job_id = format!("chunk-{pool}-{chunk}");
+            let job = enqueue_or_escalate_job(
+                coord,
+                job_id,
+                target,
+                surviving_shards,
+                0,
+                is_meta_pool,
+                now_ms,
+            )
+            .map_err(|e| format!("report-corrupt failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&job).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "enqueued {} (status={:?}, surviving={}, device={})",
+                    job.job_id, job.status, job.surviving_shards, device
+                );
+            }
+        }
+    }
     Ok(())
 }
 

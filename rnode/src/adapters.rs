@@ -1,0 +1,215 @@
+//! Concrete `cnode` and `snode` adapters for the sans-IO `rnode` repair engine.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+
+use cnode::wire::Anchor;
+use cnode::{ChunkId, ClusterMap, CnodeCommand, DeviceId, MapEpoch, PoolId};
+use morze_cnode_client::CnodeClient;
+use morze_snode_client::SnodeClient;
+
+use crate::queue::{RepairCoord, RepairError};
+use crate::worker::RepairStore;
+
+const DEFAULT_LIST_LIMIT: u32 = 1024;
+
+/// `RepairCoord` adapter backed by a live `CnodeClient`.
+pub struct CnodeRepairCoord {
+    client: RefCell<CnodeClient>,
+    map: ClusterMap,
+}
+
+impl CnodeRepairCoord {
+    pub fn new(mut client: CnodeClient) -> Result<Self, RepairError> {
+        let map = client
+            .get_map(0)
+            .map_err(|e| RepairError::Execution(format!("cnode get_map failed: {e}")))?;
+        Ok(Self {
+            client: RefCell::new(client),
+            map,
+        })
+    }
+
+    pub fn from_anchor(anchor: &Anchor) -> Result<Self, RepairError> {
+        let client = CnodeClient::from_anchor(anchor)
+            .map_err(|e| RepairError::Execution(format!("cnode connect failed: {e}")))?;
+        Self::new(client)
+    }
+
+    pub fn refresh(&mut self) -> Result<&ClusterMap, RepairError> {
+        self.map = self
+            .client
+            .borrow_mut()
+            .get_map(0)
+            .map_err(|e| RepairError::Execution(format!("cnode get_map failed: {e}")))?;
+        Ok(&self.map)
+    }
+
+    pub fn client(&self) -> &RefCell<CnodeClient> {
+        &self.client
+    }
+}
+
+impl RepairCoord for CnodeRepairCoord {
+    fn get_map(&self) -> &ClusterMap {
+        &self.map
+    }
+
+    fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
+        let epoch = self
+            .client
+            .borrow_mut()
+            .propose(&cmd)
+            .map_err(|e| RepairError::Execution(format!("cnode propose failed: {e}")))?;
+        // Refresh cached ClusterMap so subsequent lease epoch reads and KV compares see committed state.
+        self.map = self
+            .client
+            .borrow_mut()
+            .get_map(0)
+            .map_err(|e| RepairError::Execution(format!("cnode get_map after propose failed: {e}")))?;
+        Ok(epoch)
+    }
+}
+
+/// `RepairStore` adapter backed by a live `SnodeClient`.
+pub struct SnodeRepairStore {
+    client: RefCell<SnodeClient>,
+    pool_id: PoolId,
+    device_addrs: BTreeMap<DeviceId, SocketAddr>,
+}
+
+impl SnodeRepairStore {
+    pub fn new(client: SnodeClient, pool_id: PoolId) -> Self {
+        let device_addrs = collect_device_addrs(client.map());
+        Self {
+            client: RefCell::new(client),
+            pool_id,
+            device_addrs,
+        }
+    }
+
+    pub fn from_anchor(anchor: &Anchor, pool_id: PoolId) -> Result<Self, RepairError> {
+        let client = SnodeClient::from_anchor(anchor)
+            .map_err(|e| RepairError::Execution(format!("snode client init failed: {e}")))?;
+        Ok(Self::new(client, pool_id))
+    }
+
+    pub fn pool_id(&self) -> PoolId {
+        self.pool_id
+    }
+
+    pub fn update_from_map(&mut self, map: &ClusterMap) {
+        self.device_addrs = collect_device_addrs(map);
+    }
+
+    pub fn device_addr(&self, device_id: DeviceId) -> Option<SocketAddr> {
+        self.device_addrs.get(&device_id).copied()
+    }
+
+    pub fn client(&self) -> &RefCell<SnodeClient> {
+        &self.client
+    }
+}
+
+impl RepairStore for SnodeRepairStore {
+    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+        let Some(&addr) = self.device_addrs.get(&device_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cursor: ChunkId = 0;
+        loop {
+            match self
+                .client
+                .borrow_mut()
+                .list_device_chunks(addr, pool_id, cursor, DEFAULT_LIST_LIMIT)
+            {
+                Ok(batch) => {
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let last = *batch.last().expect("non-empty batch");
+                    let count = batch.len();
+                    out.extend(batch);
+                    if count < DEFAULT_LIST_LIMIT as usize {
+                        break;
+                    }
+                    cursor = last.saturating_add(1);
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn get_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+    ) -> Option<Vec<u8>> {
+        let &addr = self.device_addrs.get(&device_id)?;
+        self.client
+            .borrow_mut()
+            .get_from_device(addr, pool_id, chunk_id)
+            .ok()
+    }
+
+    fn put_to_device(
+        &mut self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<(), RepairError> {
+        let addr = *self
+            .device_addrs
+            .get(&device_id)
+            .ok_or_else(|| RepairError::Execution(format!("unknown device_id {device_id}")))?;
+        self.client
+            .borrow_mut()
+            .put_to_device(addr, pool_id, chunk_id, data)
+            .map_err(|e| {
+                RepairError::Execution(format!(
+                    "put_to_device failed for pool {pool_id} device {device_id} chunk {chunk_id}: {e}"
+                ))
+            })
+    }
+
+    fn verify_chunk(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        expected: &[u8],
+    ) -> bool {
+        match self.get_from_device(pool_id, device_id, chunk_id) {
+            Some(actual) => actual == expected,
+            None => false,
+        }
+    }
+}
+
+fn collect_device_addrs(map: &ClusterMap) -> BTreeMap<DeviceId, SocketAddr> {
+    let mut addrs = BTreeMap::new();
+    for node in map.nodes.values() {
+        for dev in node.devices.values() {
+            if let Some(addr) = parse_device_addr(&node.addr, dev.udp_port) {
+                addrs.insert(dev.device_id, addr);
+            }
+        }
+    }
+    addrs
+}
+
+fn parse_device_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    if let Ok(mut sock) = host.parse::<SocketAddr>() {
+        sock.set_port(port);
+        return Some(sock);
+    }
+    None
+}

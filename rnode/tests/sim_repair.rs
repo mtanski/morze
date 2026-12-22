@@ -1,0 +1,676 @@
+//! Deterministic multi-worker simulator tests for `rnode`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use cnode::placement::{chunk_pg, rank_drives};
+use cnode::{
+    ChunkId, ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, FailureDomain,
+    MapEpoch, MapError, NodeId, NodeState, PoolId, PoolPolicy, ProtectionSpec,
+};
+use diskio::FlushPolicy;
+use rnode::{
+    claim_next_job, complete_job, enqueue_or_escalate_job, job_lease_key, list_jobs_by_priority,
+    scan_cluster_map_for_degraded_pgs, RepairCoord, RepairError, RepairStatus, RepairStore,
+    RepairTarget, RepairWorker,
+};
+
+struct SimCoord {
+    map: ClusterMap,
+}
+
+impl SimCoord {
+    fn new(node_count: u64, devices_per_node: u64) -> Self {
+        let mut map = ClusterMap::new(1);
+        let mut dev_id = 1u64;
+        for n in 1..=node_count {
+            let mut devices = Vec::new();
+            for _ in 0..devices_per_node {
+                devices.push(DeviceRecord {
+                    device_id: dev_id,
+                    udp_port: 4000 + dev_id as u16,
+                    caps: serde_json::from_str(
+                        r#"{"device_class":"Nvme","alloc_unit_bytes":4096,"lanes":1}"#,
+                    )
+                    .unwrap(),
+                    shard_count: 1,
+                    capacity_bytes: 1_000_000,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                });
+                dev_id += 1;
+            }
+            map.apply(CnodeCommand::RegisterNode {
+                node_id: n,
+                addr: format!("127.0.0.1:{}", 5000 + n),
+                failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{n}"))]),
+                devices,
+                lease_until_ms: 100_000,
+            })
+            .unwrap();
+        }
+        Self { map }
+    }
+    fn add_pool(&mut self, pool_id: PoolId, name: &str, pg_count: u64, protection: ProtectionSpec) {
+        self.map
+            .apply(CnodeCommand::CreatePool {
+                pool_id,
+                name: name.to_string(),
+                pg_count,
+                policy: PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: "rack".to_string(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: protection,
+                    allowed_protections: vec![protection],
+                    max_bytes: None,
+                },
+            })
+            .unwrap();
+    }
+}
+
+impl RepairCoord for SimCoord {
+    fn get_map(&self) -> &ClusterMap {
+        &self.map
+    }
+
+    fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
+        Ok(self.map.apply(cmd)?)
+    }
+}
+
+struct SimStore {
+    devices: BTreeMap<(PoolId, DeviceId), BTreeMap<ChunkId, Vec<u8>>>,
+}
+
+impl SimStore {
+    fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+        }
+    }
+
+    fn seed(&mut self, pool_id: PoolId, device_id: DeviceId, chunk_id: ChunkId, data: Vec<u8>) {
+        self.devices
+            .entry((pool_id, device_id))
+            .or_default()
+            .insert(chunk_id, data);
+    }
+}
+
+impl RepairStore for SimStore {
+    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+        self.devices
+            .get(&(pool_id, device_id))
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn get_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+    ) -> Option<Vec<u8>> {
+        self.devices
+            .get(&(pool_id, device_id))
+            .and_then(|m| m.get(&chunk_id).cloned())
+    }
+
+    fn put_to_device(
+        &mut self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<(), RepairError> {
+        self.devices
+            .entry((pool_id, device_id))
+            .or_default()
+            .insert(chunk_id, data.to_vec());
+        Ok(())
+    }
+
+    fn verify_chunk(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        expected: &[u8],
+    ) -> bool {
+        self.devices
+            .get(&(pool_id, device_id))
+            .and_then(|m| m.get(&chunk_id))
+            .map(|b| b.as_slice() == expected)
+            .unwrap_or(false)
+    }
+}
+
+#[test]
+fn priority_ordering_and_dynamic_escalation() {
+    let mut coord = SimCoord::new(3, 1);
+    let ec_8_2 = ProtectionSpec::Ec {
+        k: 8,
+        m: 2,
+        stripe_unit: 4096,
+    };
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+    // Initially EC(8,2) has 9/10 surviving (slack=1) and Rep(3,2) has 1/3 surviving (slack=0).
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-job".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![1],
+            protection: ec_8_2,
+        },
+        9,
+        0,
+        false,
+        10,
+    )
+    .unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "rep-job".to_string(),
+        RepairTarget::Pg {
+            pool_id: 2,
+            pg_id: 0,
+            failed_devices: vec![1, 2],
+            protection: rep_3_2,
+        },
+        1,
+        0,
+        false,
+        20,
+    )
+    .unwrap();
+
+    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    assert_eq!(ordered[0].0.job_id, "rep-job");
+    assert_eq!(ordered[1].0.job_id, "ec-job");
+
+    // Second drive fails on EC(8,2) -> now 8/10 surviving (slack=0, hazard=8).
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-job".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![2],
+            protection: ec_8_2,
+        },
+        8,
+        0,
+        false,
+        30,
+    )
+    .unwrap();
+
+    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    assert_eq!(ordered[0].0.job_id, "ec-job");
+    assert_eq!(ordered[0].0.surviving_shards, 8);
+    assert_eq!(ordered[1].0.job_id, "rep-job");
+}
+
+#[test]
+fn three_workers_repair_distinct_jobs_without_double_completion() {
+    let mut coord = SimCoord::new(3, 1);
+    let mut store = SimStore::new();
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+    // Mark device 3 as Out so devices 1 and 2 remain healthy sources.
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: 3,
+            device_id: 3,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    for i in 1..=3u128 {
+        store.seed(1, 1, i, format!("payload-{i}").into_bytes());
+        enqueue_or_escalate_job(
+            &mut coord,
+            format!("chunk-{i}"),
+            RepairTarget::Chunk {
+                pool_id: 1,
+                chunk_id: i,
+                pg_id: 0,
+                bad_devices: vec![3],
+                protection: rep_3_2,
+            },
+            2,
+            0,
+            false,
+            i as u64,
+        )
+        .unwrap();
+    }
+
+    let mut workers = [
+        RepairWorker::new(101),
+        RepairWorker::new(102),
+        RepairWorker::new(103),
+    ];
+
+    let mut completed_ids = HashSet::new();
+    for w in &mut workers {
+        let done = w.tick(100, 1000, &mut coord, &mut store).unwrap().unwrap();
+        assert_eq!(done.status, RepairStatus::Completed);
+        assert_eq!(done.repaired_chunks, 1);
+        assert!(completed_ids.insert(done.job_id));
+    }
+    assert_eq!(completed_ids.len(), 3);
+
+    // No more work remains.
+    for w in &mut workers {
+        assert!(w.tick(150, 1000, &mut coord, &mut store).unwrap().is_none());
+    }
+
+    // Device 3 is Out so repair must NOT write to it; live replacement device 2 gets the copy.
+    for i in 1..=3u128 {
+        assert!(store.get_from_device(1, 3, i).is_none());
+        assert_eq!(
+            store.get_from_device(1, 2, i).unwrap(),
+            format!("payload-{i}").into_bytes()
+        );
+    }
+}
+
+#[test]
+fn worker_crash_lease_expiry_takeover_and_zombie_fencing() {
+    let mut coord = SimCoord::new(2, 1);
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-1".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id: 42,
+            pg_id: 0,
+            bad_devices: vec![2],
+            protection: rep_3_2,
+        },
+        2,
+        0,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let w1_claim = claim_next_job(&mut coord, 10, 100, 500, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(w1_claim.assigned_worker, Some(10));
+    assert_eq!(w1_claim.lease_epoch, 1);
+
+    // Before expiry, worker 20 cannot claim it.
+    assert!(claim_next_job(&mut coord, 20, 400, 500, None, false)
+        .unwrap()
+        .is_none());
+
+    // Lease expires; worker 20 takes over with epoch 2.
+    coord
+        .propose(CnodeCommand::ExpireLeases { now_ms: 600 })
+        .unwrap();
+    let w2_claim = claim_next_job(&mut coord, 20, 600, 500, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(w2_claim.assigned_worker, Some(20));
+    assert_eq!(w2_claim.lease_epoch, 2);
+
+    // Zombie worker 10 tries to complete with stale epoch 1 -> rejected with TxnFailed.
+    let err = complete_job(&mut coord, "job-1", w1_claim.lease_epoch, 1).unwrap_err();
+    assert!(matches!(err, RepairError::Map(MapError::TxnFailed(_))));
+
+    // Active worker 20 succeeds with epoch 2 and lease is released.
+    let done = complete_job(&mut coord, "job-1", w2_claim.lease_epoch, 1).unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.assigned_worker, Some(20));
+    assert_eq!(done.lease_epoch, 2);
+    let lease = coord
+        .get_map()
+        .leases
+        .get(&job_lease_key("job-1"))
+        .unwrap();
+    assert!(lease.owner.is_none());
+}
+
+#[test]
+fn unrecoverable_job_is_quarantined_without_spin_looping() {
+    let mut coord = SimCoord::new(2, 1);
+    let mut store = SimStore::new();
+    let ec_8_2 = ProtectionSpec::Ec {
+        k: 8,
+        m: 2,
+        stripe_unit: 4096,
+    };
+
+    // Only 7/10 surviving -> immediately Unrecoverable.
+    let job = enqueue_or_escalate_job(
+        &mut coord,
+        "lost-ec".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![1, 2, 3],
+            protection: ec_8_2,
+        },
+        7,
+        0,
+        false,
+        10,
+    )
+    .unwrap();
+    assert_eq!(job.status, RepairStatus::Unrecoverable);
+
+    // Keep node 1 up so cluster map has healthy nodes; worker must not claim lost-ec.
+    assert_eq!(coord.get_map().nodes[&1].state, NodeState::Up);
+    let mut worker = RepairWorker::new(99 as NodeId);
+    assert!(worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .is_none());
+
+    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    assert_eq!(ordered.len(), 1);
+    assert_eq!(ordered[0].0.job_id, "lost-ec");
+    assert!(ordered[0].1.is_none());
+}
+
+#[test]
+fn pg_scanner_only_enqueues_affected_pgs_per_placement() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let mut coord = SimCoord::new(6, 1);
+    coord.add_pool(1, "data-a", 64, rep_3_2);
+    coord.add_pool(2, "data-b", 64, rep_3_2);
+
+    // Compute which (pool_id, pg_id) pairs actually include device 1 before failing it.
+    let mut expected: HashSet<(PoolId, u64)> = HashSet::new();
+    for pool_id in [1u32, 2u32] {
+        for pg_id in 0..64u64 {
+            let ranked = rank_drives(coord.get_map(), pool_id, pg_id).unwrap();
+            if ranked[..3].iter().any(|t| t.device_id == 1) {
+                expected.insert((pool_id, pg_id));
+            }
+        }
+    }
+    assert!(!expected.is_empty());
+    assert!(expected.len() < 128);
+
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: 1,
+            device_id: 1,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    let jobs = scan_cluster_map_for_degraded_pgs(&mut coord, 1000).unwrap();
+    let actual: HashSet<(PoolId, u64)> = jobs
+        .iter()
+        .map(|j| (j.target.pool_id(), j.target.pg_id()))
+        .collect();
+
+    assert_eq!(actual, expected);
+    for job in &jobs {
+        assert_eq!(job.surviving_shards, 2);
+        assert_eq!(job.domain_risk_bps, 3333);
+        match &job.target {
+            RepairTarget::Pg { failed_devices, .. } => assert_eq!(failed_devices, &vec![1]),
+            _ => panic!("expected PG repair target"),
+        }
+    }
+}
+
+#[test]
+fn pg_repair_scopes_chunks_by_chunk_pg_and_skips_dead_target() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let pg_count = 16u64;
+    let mut coord = SimCoord::new(4, 1);
+    coord.add_pool(1, "data", pg_count, rep_3_2);
+
+    let target_pg = 0u64;
+    let ranked = rank_drives(coord.get_map(), 1, target_pg).unwrap();
+    let failed_dev = ranked[2].device_id;
+    let healthy_src = ranked[0].device_id;
+
+    let c_in_pg = (1..1000u128)
+        .find(|&c| chunk_pg(c, pg_count) == target_pg)
+        .unwrap();
+    let c_other_pg = (1..1000u128)
+        .find(|&c| chunk_pg(c, pg_count) != target_pg)
+        .unwrap();
+
+    let mut store = SimStore::new();
+    store.seed(1, healthy_src, c_in_pg, b"in-pg".to_vec());
+    store.seed(1, healthy_src, c_other_pg, b"other-pg".to_vec());
+
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        format!("pg-1-{target_pg}"),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: target_pg,
+            failed_devices: vec![failed_dev],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(50).with_pool(1);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+
+    // Dead device must NOT have been written to.
+    assert!(store.get_from_device(1, failed_dev, c_in_pg).is_none());
+    assert!(store.get_from_device(1, failed_dev, c_other_pg).is_none());
+
+    // Live replacement device received c_in_pg, NOT c_other_pg.
+    let replacement_dev = (1..=4u64)
+        .find(|&d| d != failed_dev && d != healthy_src && store.get_from_device(1, d, c_in_pg).is_some())
+        .expect("replacement device should have c_in_pg");
+    assert_eq!(
+        store.get_from_device(1, replacement_dev, c_in_pg).unwrap(),
+        b"in-pg"
+    );
+    for d in 1..=4u64 {
+        if d != healthy_src {
+            assert!(
+                store.get_from_device(1, d, c_other_pg).is_none(),
+                "chunk from other PG must not be copied to device {d}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_pool_isolation_filters_claims_and_store_ops() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let mut coord = SimCoord::new(3, 1);
+    coord.add_pool(1, "pool-1", 16, rep_3_2);
+    coord.add_pool(2, "pool-2", 16, rep_3_2);
+
+    let mut store = SimStore::new();
+    store.seed(1, 1, 42, b"pool1-data".to_vec());
+    store.seed(2, 1, 42, b"pool2-data".to_vec());
+
+    // Higher-priority job on pool 2 (surviving=1) and lower-priority job on pool 1 (surviving=2).
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-pool-2".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 2,
+            chunk_id: 42,
+            pg_id: 0,
+            bad_devices: vec![2],
+            protection: rep_3_2,
+        },
+        1,
+        6666,
+        false,
+        10,
+    )
+    .unwrap();
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-pool-1".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id: 42,
+            pg_id: 0,
+            bad_devices: vec![2],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        20,
+    )
+    .unwrap();
+
+    // Worker bound to pool 1 must skip pool 2's job and only repair pool 1.
+    let mut worker = RepairWorker::new(77).with_pool(1);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.job_id, "job-pool-1");
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(store.get_from_device(1, 2, 42).unwrap(), b"pool1-data");
+    assert!(store.get_from_device(2, 2, 42).is_none());
+
+    // No more pool-1 work left for this worker.
+    assert!(worker
+        .tick(150, 1000, &mut coord, &mut store)
+        .unwrap()
+        .is_none());
+
+    // Pool-2 job remains Pending until a pool-2 worker claims it.
+    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    let p2 = ordered.iter().find(|(j, _)| j.job_id == "job-pool-2").unwrap();
+    assert_eq!(p2.0.status, RepairStatus::Pending);
+}
+
+#[test]
+fn replicate_quorum_read_picks_longest_on_mismatch() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let mut coord = SimCoord::new(3, 1);
+    coord.add_pool(1, "data", 16, rep_3_2);
+
+    let mut store = SimStore::new();
+    // Device 1 has a shorter/truncated replica; device 2 has the longer complete replica.
+    // With w=2, execute_replicate must read from up to 2 healthy sources and pick the longest.
+    store.put_to_device(1, 1, 77, b"short").unwrap();
+    store.put_to_device(1, 2, 77, b"complete-longer-payload").unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-quorum".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id: 77,
+            pg_id: 0,
+            bad_devices: vec![3],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(50);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(
+        store.get_from_device(1, 3, 77).unwrap(),
+        b"complete-longer-payload"
+    );
+}
+
+#[test]
+fn claim_next_job_skips_ec_for_replicate_only_worker() {
+    let mut coord = SimCoord::new(4, 1);
+    let ec_4_2 = ProtectionSpec::Ec {
+        k: 4,
+        m: 2,
+        stripe_unit: 4096,
+    };
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+    // Higher-urgency EC job must be skipped when supports_ec is false.
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-ec".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![1],
+            protection: ec_4_2,
+        },
+        4,
+        5000,
+        true,
+        1,
+    )
+    .unwrap();
+
+    assert!(claim_next_job(&mut coord, 10, 100, 500, None, false)
+        .unwrap()
+        .is_none());
+
+    // Add a lower-urgency replicate job; replicate-only worker claims it instead of EC.
+    enqueue_or_escalate_job(
+        &mut coord,
+        "job-rep".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id: 99,
+            pg_id: 0,
+            bad_devices: vec![2],
+            protection: rep_3_2,
+        },
+        2,
+        0,
+        false,
+        100,
+    )
+    .unwrap();
+
+    let claimed = claim_next_job(&mut coord, 10, 100, 500, None, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.job_id, "job-rep");
+
+    // A worker that supports EC can claim the EC job.
+    let ec_claimed = claim_next_job(&mut coord, 20, 100, 500, None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ec_claimed.job_id, "job-ec");
+}

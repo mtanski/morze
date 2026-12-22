@@ -1,0 +1,165 @@
+//! Failure-proximity repair prioritization for replicated and EC pools.
+
+use cnode::ProtectionSpec;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Coarse urgency tier derived from remaining shard failure slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepairUrgency {
+    /// Zero surviving slack: one more failure causes data loss.
+    Critical { slack: u8 },
+    /// One shard of slack remaining.
+    High { slack: u8 },
+    /// Two or more shards of slack remaining.
+    Normal { slack: u8 },
+}
+
+/// Returned when a job has fewer surviving shards than needed to reconstruct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[error("unrecoverable: {surviving} surviving shards < minimum recoverable {min_recoverable}")]
+pub struct UnrecoverableError {
+    pub surviving: u8,
+    pub min_recoverable: u8,
+}
+
+/// Total ordering where higher values represent more urgent repairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RepairPriority {
+    /// `u8::MAX - slack` (smaller slack => higher priority).
+    pub slack_inv: u8,
+    /// `min_recoverable` drives at risk (`k` for EC, `1` for Replicate).
+    pub hazard_drives: u8,
+    /// Failure-domain risk score in basis points (0..=10_000).
+    pub domain_risk_bps: u16,
+    /// Metadata pools break ties ahead of data pools.
+    pub is_meta_pool: bool,
+    /// `u64::MAX - created_at_ms` (older jobs => higher priority).
+    pub age_inv: u64,
+}
+
+impl RepairPriority {
+    /// Returns the remaining shard slack (`0` means critical).
+    pub fn slack(&self) -> u8 {
+        u8::MAX - self.slack_inv
+    }
+
+    /// Returns the coarse urgency tier for this priority.
+    pub fn urgency(&self) -> RepairUrgency {
+        let slack = self.slack();
+        match slack {
+            0 => RepairUrgency::Critical { slack },
+            1 => RepairUrgency::High { slack },
+            _ => RepairUrgency::Normal { slack },
+        }
+    }
+}
+
+/// Minimum number of surviving shards required to read/reconstruct data.
+pub fn min_recoverable_shards(spec: &ProtectionSpec) -> u8 {
+    match *spec {
+        ProtectionSpec::Replicate { .. } => 1,
+        ProtectionSpec::Ec { k, .. } => k,
+    }
+}
+
+/// Computes failure-proximity priority for a degraded PG or chunk.
+///
+/// Returns `Err(UnrecoverableError)` if `surviving_shards < min_recoverable_shards(spec)`.
+pub fn compute_priority(
+    spec: &ProtectionSpec,
+    surviving_shards: u8,
+    domain_risk_bps: u16,
+    is_meta_pool: bool,
+    created_at_ms: u64,
+) -> Result<RepairPriority, UnrecoverableError> {
+    let min_recoverable = min_recoverable_shards(spec);
+    if surviving_shards < min_recoverable {
+        return Err(UnrecoverableError {
+            surviving: surviving_shards,
+            min_recoverable,
+        });
+    }
+    let slack = surviving_shards - min_recoverable;
+    Ok(RepairPriority {
+        slack_inv: u8::MAX - slack,
+        hazard_drives: min_recoverable,
+        domain_risk_bps,
+        is_meta_pool,
+        age_inv: u64::MAX - created_at_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ec_and_replicate_priority_ordering() {
+        let ec_8_2 = ProtectionSpec::Ec {
+            k: 8,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let ec_8_3 = ProtectionSpec::Ec {
+            k: 8,
+            m: 3,
+            stripe_unit: 4096,
+        };
+        let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+        let p_ec82_8 = compute_priority(&ec_8_2, 8, 0, false, 100).unwrap();
+        let p_rep32_1 = compute_priority(&rep_3_2, 1, 0, false, 100).unwrap();
+        let p_ec83_9 = compute_priority(&ec_8_3, 9, 0, false, 100).unwrap();
+        let p_rep32_2 = compute_priority(&rep_3_2, 2, 0, false, 100).unwrap();
+        let p_ec83_10 = compute_priority(&ec_8_3, 10, 0, false, 100).unwrap();
+
+        assert_eq!(p_ec82_8.urgency(), RepairUrgency::Critical { slack: 0 });
+        assert_eq!(p_ec82_8.hazard_drives, 8);
+        assert_eq!(p_rep32_1.urgency(), RepairUrgency::Critical { slack: 0 });
+        assert_eq!(p_rep32_1.hazard_drives, 1);
+        assert_eq!(p_ec83_9.urgency(), RepairUrgency::High { slack: 1 });
+        assert_eq!(p_rep32_2.urgency(), RepairUrgency::High { slack: 1 });
+        assert_eq!(p_ec83_10.urgency(), RepairUrgency::Normal { slack: 2 });
+
+        assert!(p_ec82_8 > p_rep32_1);
+        assert!(p_rep32_1 > p_ec83_9);
+        assert!(p_ec83_9 > p_rep32_2);
+        assert!(p_rep32_2 > p_ec83_10);
+    }
+
+    #[test]
+    fn ec_8_2_with_7_surviving_is_unrecoverable() {
+        let ec_8_2 = ProtectionSpec::Ec {
+            k: 8,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let err = compute_priority(&ec_8_2, 7, 0, false, 100).unwrap_err();
+        assert_eq!(
+            err,
+            UnrecoverableError {
+                surviving: 7,
+                min_recoverable: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn dynamic_rescoring_escalates_on_second_failure() {
+        let ec_8_2 = ProtectionSpec::Ec {
+            k: 8,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+        let ec_one_lost = compute_priority(&ec_8_2, 9, 0, false, 50).unwrap();
+        let rep_two_lost = compute_priority(&rep_3_2, 1, 0, false, 60).unwrap();
+        assert!(rep_two_lost > ec_one_lost);
+
+        // Second drive fails on Ec(8,2) -> now 8/10 surviving (slack=0, hazard=8).
+        let ec_two_lost = compute_priority(&ec_8_2, 8, 0, false, 50).unwrap();
+        assert!(ec_two_lost > rep_two_lost);
+    }
+}

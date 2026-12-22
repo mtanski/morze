@@ -533,6 +533,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lfsnode"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cnode",
+ "morze-cnode-client",
+ "morze-snode-client",
+ "serde",
+ "serde_json",
+ "shinkansen",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -611,10 +625,27 @@ dependencies = [
  "cnode",
  "crossterm",
  "diskio",
+ "lfsnode",
  "morze-cnode-client",
+ "morze-fs-client",
  "morze-snode-client",
  "ratatui",
+ "rnode",
  "serde_json",
+]
+
+[[package]]
+name = "morze-fs-client"
+version = "0.1.0"
+dependencies = [
+ "cnode",
+ "lfsnode",
+ "morze-cnode-client",
+ "morze-snode-client",
+ "serde",
+ "serde_json",
+ "shinkansen",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -934,6 +965,20 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rnode"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cnode",
+ "morze-cnode-client",
+ "morze-snode-client",
+ "serde",
+ "serde_json",
+ "shinkansen",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "rtrb"
