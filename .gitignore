@@ -5,6 +5,7 @@
 /shinkansen/target/
 /snode/target/
 **/target/
+/client/lang/cpp/build/
 /tmp/
 /models/shinkansen/tmp/
 node_modules/

@@ -132,3 +132,15 @@ lane-ceiling *ARGS:
 # (toggles morze1 tx-udp-segmentation off during the run and restores).
 afxdp-bench:
     bash scripts/lane-ceiling.sh afxdp
+
+# --- Language bindings (FFI / C++ / Go) ---
+
+# Build the release C FFI static library and C++ test/bench binaries.
+lang-build:
+    cargo build --release --manifest-path client/lang/ffi/Cargo.toml
+    make -C client/lang/cpp
+
+# Run FFI unit tests and Go tests under a memory cap (scripts/capped.sh).
+lang-test: lang-build
+    bash scripts/capped.sh -m 4G -- cargo test --manifest-path client/lang/ffi/Cargo.toml
+    cd client/lang/go && bash ../../../scripts/capped.sh -m 4G -- go test -v ./...
