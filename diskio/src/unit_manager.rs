@@ -70,9 +70,23 @@ impl OsDiscarder {
     }
 }
 
-// Linux block ioctl numbers (`_IO(0x12, 119)` and `_IOW(0x12, 134, [u64; 2])`).
+// Linux block ioctl numbers:
+// - `BLKDISCARD`: `_IO(0x12, 119)` (range in bytes)
+// - `BLKRESETZONE`: `_IOW(0x12, 131, struct blk_zone_range)` (range in 512-byte sectors)
 const BLKDISCARD: libc::c_ulong = 0x1277;
-const BLKRESETZONE: libc::c_ulong = 0x4010_1286;
+const BLKRESETZONE: libc::c_ulong = 0x4010_1283;
+
+/// Convert a byte range to 512-byte sectors for `BLKRESETZONE`.
+/// Rejects ranges whose offset or length is not a multiple of 512 bytes.
+pub(crate) fn prepare_blk_zone_range(offset: u64, len: u64) -> io::Result<[u64; 2]> {
+    if offset % 512 != 0 || len % 512 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("BLKRESETZONE range must be 512-byte aligned: offset={offset} len={len}"),
+        ));
+    }
+    Ok([offset / 512, len / 512])
+}
 
 impl Discarder for OsDiscarder {
     fn discard_range(&mut self, _unit: UnitId, offset: u64, len: u64) -> io::Result<()> {
@@ -91,12 +105,13 @@ impl Discarder for OsDiscarder {
             }
         }
 
-        let req = match self.device_class {
+        let (req, range) = match self.device_class {
             DeviceClass::CmrHdd => return Ok(()),
-            DeviceClass::Nvme => BLKDISCARD,
-            DeviceClass::Zns | DeviceClass::HmSmr => BLKRESETZONE,
+            DeviceClass::Nvme => (BLKDISCARD, [offset, len]),
+            DeviceClass::Zns | DeviceClass::HmSmr => {
+                (BLKRESETZONE, prepare_blk_zone_range(offset, len)?)
+            }
         };
-        let range: [u64; 2] = [offset, len];
         loop {
             let rc = unsafe { libc::ioctl(self.fd, req, range.as_ptr()) };
             if rc == 0 {
@@ -482,5 +497,31 @@ mod tests {
         );
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn blkresetzone_ioctl_number_is_131() {
+        // _IOW(0x12, 131, struct blk_zone_range) where sizeof(blk_zone_range) == 16
+        assert_eq!(BLKRESETZONE, 0x4010_1283);
+    }
+
+    #[test]
+    fn prepare_blk_zone_range_converts_to_512b_sectors() {
+        assert_eq!(
+            prepare_blk_zone_range(0, 4096).unwrap(),
+            [0, 8]
+        );
+        assert_eq!(
+            prepare_blk_zone_range(1024 * 1024, 4 * 1024 * 1024).unwrap(),
+            [2048, 8192]
+        );
+    }
+
+    #[test]
+    fn prepare_blk_zone_range_rejects_unaligned() {
+        let err = prepare_blk_zone_range(1, 4096).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = prepare_blk_zone_range(4096, 513).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -114,3 +114,58 @@ fn t4_superblock_ab_fallback_and_fsck() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore]
+fn t_zns_null_blk_reset_zone_roundtrip() {
+    let dev = std::env::var("MORZE_ZNS_DEV")
+        .expect("set MORZE_ZNS_DEV to an ephemeral zoned null_blk device (e.g. /dev/nullb0)");
+    let path = std::path::Path::new(&dev);
+
+    let unit_bytes = 4 * 1024 * 1024u64;
+    let unit_count = 31u32;
+    format_extent_store(
+        path,
+        &ExtentFormatConfig {
+            device_class: DeviceClass::Zns,
+            shard_count: Some(4),
+            alloc_unit_bytes: unit_bytes,
+            unit_count,
+            shard_meta_len: 512 * 1024,
+        },
+    )
+    .expect("format ZNS null_blk");
+
+    let (mgr, mut stores) = open_lanes(path, 1).expect("open ZNS null_blk");
+    let store = &mut stores[0];
+    let payload = vec![0xA5u8; 4096];
+
+    // Write and read chunks across 4 sequential zones, then delete them to trigger BLKRESETZONE.
+    for i in 0..4u128 {
+        let cid = i + 1;
+        store.create_chunk(cid).expect("create chunk");
+        store.append(cid, &payload).expect("append chunk");
+        store.seal(cid).expect("seal chunk");
+        let got = store.read_range(cid, 0, payload.len() as u32).expect("read chunk");
+        assert_eq!(got, payload);
+        store.delete(cid).expect("delete chunk");
+    }
+
+    // Give background UnitManager time to issue BLKRESETZONE and refill standbys.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Re-allocate, write, and read again to confirm reset zones accept sequential writes.
+    for i in 0..4u128 {
+        let cid = i + 100;
+        store.create_chunk(cid).expect("re-create chunk");
+        store.append(cid, &payload).expect("re-append chunk");
+        store.seal(cid).expect("re-seal chunk");
+        let got = store.read_range(cid, 0, payload.len() as u32).expect("re-read chunk");
+        assert_eq!(got, payload);
+    }
+
+    drop(stores);
+    drop(mgr);
+    let report = fsck_extent_store(path).expect("fsck ZNS null_blk");
+    assert_eq!(report.superblock.device_class, DeviceClass::Zns);
+}

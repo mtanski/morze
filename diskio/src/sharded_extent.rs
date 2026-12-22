@@ -1016,15 +1016,12 @@ pub fn open_lanes(
     let discard_file = OpenOptions::new().read(true).write(true).open(path)?;
     let is_block = discard_file
         .metadata()
-        .map(|m| !m.file_type().is_file())
+        .map(|m| {
+            use std::os::unix::fs::FileTypeExt;
+            m.file_type().is_block_device()
+        })
         .unwrap_or(false);
-    let discarder = Box::new(OsDiscarder::new(
-        discard_file.as_raw_fd(),
-        device_class,
-        is_block,
-    ));
-    // Keep discard_file alive for the process lifetime or leak? Actually we can
-    // wrap OsDiscarder in a struct owning the File so it closes cleanly.
+    // Wrap OsDiscarder in a struct owning the File so it closes cleanly.
     struct OwnedOsDiscarder {
         _file: File,
         inner: OsDiscarder,
@@ -1034,7 +1031,6 @@ pub fn open_lanes(
             self.inner.discard_range(unit, offset, len)
         }
     }
-    let _ = discarder;
     let discarder = Box::new(OwnedOsDiscarder {
         inner: OsDiscarder::new(discard_file.as_raw_fd(), device_class, is_block),
         _file: discard_file,

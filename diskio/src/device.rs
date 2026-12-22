@@ -642,11 +642,298 @@ impl std::fmt::Debug for DevCompletion {
     }
 }
 
+/// `NVME_URING_CMD_IO` (`_IOWR('N', 0x80, struct nvme_uring_cmd)`).
+pub const NVME_URING_CMD_IO: u32 = 0xC050_4E80;
+/// NVMe NVM command set opcodes used by passthrough.
+pub const NVME_CMD_FLUSH: u8 = 0x00;
+pub const NVME_CMD_WRITE: u8 = 0x01;
+pub const NVME_CMD_READ: u8 = 0x02;
+
+/// Linux `struct nvme_uring_cmd` (80 bytes) passed via `opcode::UringCmd80`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvmeUringCmd {
+    pub opcode: u8,
+    pub flags: u8,
+    pub rsvd1: u16,
+    pub nsid: u32,
+    pub cdw2: u32,
+    pub cdw3: u32,
+    pub metadata: u64,
+    pub addr: u64,
+    pub metadata_len: u32,
+    pub data_len: u32,
+    pub cdw10: u32,
+    pub cdw11: u32,
+    pub cdw12: u32,
+    pub cdw13: u32,
+    pub cdw14: u32,
+    pub cdw15: u32,
+    pub timeout_ms: u32,
+    pub rsvd2: u32,
+    pub rsvd3: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<NvmeUringCmd>() == 80);
+
+impl NvmeUringCmd {
+    pub fn as_bytes(&self) -> [u8; 80] {
+        // SAFETY: `NvmeUringCmd` is `#[repr(C)]`, 80 bytes, all integer fields, no padding.
+        unsafe { std::mem::transmute_copy(self) }
+    }
+}
+
+/// Partition-scoped LBA guardrail for NVMe passthrough commands.
+/// All offsets passed to `check_range` are relative to the partition start (0-based).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartitionBounds {
+    pub start_lba: u64,
+    pub lba_count: u64,
+    pub lba_shift: u32,
+}
+
+impl PartitionBounds {
+    pub fn new(start_lba: u64, lba_count: u64, lba_shift: u32) -> io::Result<Self> {
+        if !(9..=16).contains(&lba_shift) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported logical block shift: {lba_shift}"),
+            ));
+        }
+        Ok(Self {
+            start_lba,
+            lba_count,
+            lba_shift,
+        })
+    }
+
+    /// Logical block size in bytes (`1 << lba_shift`).
+    pub fn logical_block_size(&self) -> u64 {
+        1u64 << self.lba_shift
+    }
+
+    /// Total partition capacity in bytes.
+    pub fn byte_len(&self) -> u64 {
+        self.lba_count.saturating_mul(1u64 << self.lba_shift)
+    }
+
+    /// Parse partition bounds from sysfs under `/sys/block/<disk>/<part>/{start,size}`
+    /// and `/sys/block/<disk>/queue/logical_block_size`.
+    /// Note: sysfs `start` and `size` are always in 512-byte sectors.
+    pub fn from_sysfs(disk: &str, part: &str) -> io::Result<Self> {
+        Self::from_sysfs_root(std::path::Path::new("/sys/block"), disk, part)
+    }
+
+    fn from_sysfs_root(root: &std::path::Path, disk: &str, part: &str) -> io::Result<Self> {
+        let base = root.join(disk);
+        let part_dir = base.join(part);
+        let start_s = std::fs::read_to_string(part_dir.join("start"))?;
+        let size_s = std::fs::read_to_string(part_dir.join("size"))?;
+        let lbs_s = std::fs::read_to_string(base.join("queue").join("logical_block_size"))?;
+        Self::parse_sysfs_values(&start_s, &size_s, &lbs_s)
+    }
+
+    fn parse_sysfs_values(start_s: &str, size_s: &str, lbs_s: &str) -> io::Result<Self> {
+        let start_512 = start_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| invalid(&format!("bad sysfs start: {e}")))?;
+        let size_512 = size_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| invalid(&format!("bad sysfs size: {e}")))?;
+        let lbs = lbs_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| invalid(&format!("bad sysfs logical_block_size: {e}")))?;
+        if !lbs.is_power_of_two() || !(512..=65536).contains(&lbs) {
+            return Err(invalid(&format!("unsupported logical_block_size: {lbs}")));
+        }
+        let lba_shift = lbs.trailing_zeros();
+        let sectors_per_lba = lbs / 512;
+        if start_512 % sectors_per_lba != 0 || size_512 % sectors_per_lba != 0 {
+            return Err(invalid(
+                "partition start/size is not aligned to logical_block_size",
+            ));
+        }
+        Self::new(
+            start_512 / sectors_per_lba,
+            size_512 / sectors_per_lba,
+            lba_shift,
+        )
+    }
+
+    /// Validate that `[offset, offset + len)` is strictly within `[0, byte_len())`
+    /// and aligned to `logical_block_size()`. Returns `(absolute_slba, nlb_minus_1)`.
+    pub fn check_range(&self, offset: u64, len: u64) -> io::Result<(u64, u16)> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "passthrough I/O length must be > 0",
+            ));
+        }
+        let lbs = self.logical_block_size();
+        if offset % lbs != 0 || len % lbs != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "passthrough I/O must be {lbs}-byte aligned: offset={offset} len={len}"
+                ),
+            ));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "passthrough I/O offset overflow")
+        })?;
+        if end > self.byte_len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "passthrough I/O out of partition bounds: end={end} > cap={}",
+                    self.byte_len()
+                ),
+            ));
+        }
+        let rel_lba = offset >> self.lba_shift;
+        let nlb = len >> self.lba_shift;
+        if nlb > (u16::MAX as u64) + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("passthrough I/O exceeds NVMe 16-bit NLB limit: nlb={nlb}"),
+            ));
+        }
+        let slba = self.start_lba.checked_add(rel_lba).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "passthrough SLBA overflow")
+        })?;
+        Ok((slba, (nlb - 1) as u16))
+    }
+
+    pub fn build_read_cmd(
+        &self,
+        nsid: u32,
+        offset: u64,
+        buf_ptr: u64,
+        len: u64,
+    ) -> io::Result<NvmeUringCmd> {
+        let (slba, nlb0) = self.check_range(offset, len)?;
+        Ok(NvmeUringCmd {
+            opcode: NVME_CMD_READ,
+            nsid,
+            addr: buf_ptr,
+            data_len: len as u32,
+            cdw10: slba as u32,
+            cdw11: (slba >> 32) as u32,
+            cdw12: nlb0 as u32,
+            ..Default::default()
+        })
+    }
+
+    pub fn build_write_cmd(
+        &self,
+        nsid: u32,
+        offset: u64,
+        buf_ptr: u64,
+        len: u64,
+    ) -> io::Result<NvmeUringCmd> {
+        let (slba, nlb0) = self.check_range(offset, len)?;
+        Ok(NvmeUringCmd {
+            opcode: NVME_CMD_WRITE,
+            nsid,
+            addr: buf_ptr,
+            data_len: len as u32,
+            cdw10: slba as u32,
+            cdw11: (slba >> 32) as u32,
+            cdw12: nlb0 as u32,
+            ..Default::default()
+        })
+    }
+
+    pub fn build_flush_cmd(&self, nsid: u32) -> NvmeUringCmd {
+        NvmeUringCmd {
+            opcode: NVME_CMD_FLUSH,
+            nsid,
+            ..Default::default()
+        }
+    }
+}
+
 struct PassthroughDev {
     #[allow(dead_code)]
     path: PathBuf,
-    #[allow(dead_code)]
+    file: File,
     nsid: u32,
+    bounds: Option<PartitionBounds>,
+    ring: std::cell::UnsafeCell<IoUring<io_uring::squeue::Entry128, io_uring::cqueue::Entry>>,
+}
+
+// SAFETY: same lane-thread ownership discipline as `DirectDev`.
+unsafe impl Sync for PassthroughDev {}
+
+impl PassthroughDev {
+    #[allow(dead_code)]
+    fn submit_and_wait(&self, cmd: &NvmeUringCmd, user_data: u64) -> io::Result<()> {
+        let sqe = opcode::UringCmd80::new(types::Fd(self.file.as_raw_fd()), NVME_URING_CMD_IO)
+            .cmd(cmd.as_bytes())
+            .build()
+            .user_data(user_data);
+        let ring = unsafe { &mut *self.ring.get() };
+        unsafe {
+            ring.submission()
+                .push(&sqe)
+                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "passthrough SQ full"))?;
+        }
+        ring.submit_and_wait(1)?;
+        let cqe = ring
+            .completion()
+            .next()
+            .ok_or_else(|| io::Error::other("missing passthrough CQE"))?;
+        if cqe.result() != 0 {
+            return Err(io::Error::other(format!(
+                "NVMe passthrough command failed: result={}",
+                cqe.result()
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn read_at_sync(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let bounds = self
+            .bounds
+            .as_ref()
+            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
+        let cmd = bounds.build_read_cmd(
+            self.nsid,
+            offset,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )?;
+        self.submit_and_wait(&cmd, 1)
+    }
+
+    #[allow(dead_code)]
+    fn write_at_sync(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let bounds = self
+            .bounds
+            .as_ref()
+            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
+        let cmd = bounds.build_write_cmd(
+            self.nsid,
+            offset,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+        )?;
+        self.submit_and_wait(&cmd, 2)
+    }
+
+    #[allow(dead_code)]
+    fn flush_sync(&self) -> io::Result<()> {
+        let bounds = self
+            .bounds
+            .as_ref()
+            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
+        let cmd = bounds.build_flush_cmd(self.nsid);
+        self.submit_and_wait(&cmd, 3)
+    }
 }
 
 impl BlockDevice {
@@ -748,12 +1035,20 @@ impl BlockDevice {
         if !meta.file_type().is_char_device() {
             return Err(invalid("passthrough requires a character device"));
         }
-        let file = std::fs::File::open(&cfg.path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!cfg.read_only)
+            .open(&cfg.path)?;
+        let ring = IoUring::<io_uring::squeue::Entry128, io_uring::cqueue::Entry>::builder()
+            .build(RING_DEPTH)?;
         let size = block_device_size(&file).unwrap_or(0);
         Ok(Self {
             inner: Backend::Passthrough(PassthroughDev {
                 path: cfg.path.clone(),
+                file,
                 nsid: cfg.nsid,
+                bounds: None,
+                ring: std::cell::UnsafeCell::new(ring),
             }),
             size,
         })
@@ -2971,5 +3266,62 @@ mod tests {
         assert_eq!(pool.small_free_slots(), 64);
         assert_eq!(pool.large_free_slots(), 12);
         dev.detach_lane().unwrap();
+    }
+
+    #[test]
+    fn nvme_uring_cmd_layout_and_encoding() {
+        assert_eq!(std::mem::size_of::<NvmeUringCmd>(), 80);
+        assert_eq!(NVME_URING_CMD_IO, 0xC050_4E80);
+
+        let bounds = PartitionBounds::new(100, 1024, 12).unwrap(); // 4 KiB blocks
+        let rcmd = bounds.build_read_cmd(1, 8192, 0x1000_0000, 4096).unwrap();
+        assert_eq!(rcmd.opcode, NVME_CMD_READ);
+        assert_eq!(rcmd.nsid, 1);
+        assert_eq!(rcmd.addr, 0x1000_0000);
+        assert_eq!(rcmd.data_len, 4096);
+        assert_eq!(rcmd.cdw10, 102); // start_lba (100) + offset/4096 (2)
+        assert_eq!(rcmd.cdw11, 0);
+        assert_eq!(rcmd.cdw12, 0); // nlb - 1 == 0 (1 block)
+
+        let wcmd = bounds.build_write_cmd(2, 0, 0x2000_0000, 8192).unwrap();
+        assert_eq!(wcmd.opcode, NVME_CMD_WRITE);
+        assert_eq!(wcmd.nsid, 2);
+        assert_eq!(wcmd.cdw10, 100);
+        assert_eq!(wcmd.cdw12, 1); // 2 blocks -> nlb - 1 == 1
+
+        let fcmd = bounds.build_flush_cmd(3);
+        assert_eq!(fcmd.opcode, NVME_CMD_FLUSH);
+        assert_eq!(fcmd.nsid, 3);
+        assert_eq!(fcmd.as_bytes().len(), 80);
+    }
+
+    #[test]
+    fn partition_bounds_rejects_out_of_range_and_unaligned() {
+        let bounds = PartitionBounds::new(2048, 16, 12).unwrap(); // 64 KiB partition
+        assert_eq!(bounds.byte_len(), 64 * 1024);
+
+        // Unaligned offset / len
+        assert!(bounds.check_range(512, 4096).is_err());
+        assert!(bounds.check_range(0, 1024).is_err());
+        // Zero len
+        assert!(bounds.check_range(0, 0).is_err());
+        // Out of range
+        assert!(bounds.check_range(64 * 1024, 4096).is_err());
+        assert!(bounds.check_range(60 * 1024, 8192).is_err());
+        // Exact end boundary ok
+        assert_eq!(bounds.check_range(60 * 1024, 4096).unwrap(), (2048 + 15, 0));
+    }
+
+    #[test]
+    fn partition_bounds_parses_sysfs_values() {
+        // start=8192 sectors (4 MiB), size=16384 sectors (8 MiB), lbs=4096
+        let b = PartitionBounds::parse_sysfs_values("8192\n", "16384\n", "4096\n").unwrap();
+        assert_eq!(b.start_lba, 1024);
+        assert_eq!(b.lba_count, 2048);
+        assert_eq!(b.lba_shift, 12);
+        assert_eq!(b.byte_len(), 8 * 1024 * 1024);
+
+        // Misaligned partition relative to 4 KiB LBS is rejected.
+        assert!(PartitionBounds::parse_sysfs_values("1\n", "16384\n", "4096\n").is_err());
     }
 }
