@@ -87,24 +87,6 @@ pub(in crate::client::session) fn piece_needs_repair<P>(
     })
 }
 
-/// Whether some piece of `unit` overlaps a CLEAR step in the step
-/// bitmap at all: bytes the client says it lacks, sent or not. Used
-/// for a unit at or below the released frontier, where every piece
-/// was necessarily sent (the client released it), so a clear step is
-/// a loss the released frames can no longer repair.
-#[allow(dead_code)]
-pub(in crate::client::session) fn unit_has_clear_step<P>(
-    bitmap: u64,
-    unit: u32,
-    outbox: &StreamOutbox<P>,
-    link: LinkParams,
-) -> bool {
-    unit_range(&outbox.index, unit).any(|i| {
-        let (_, off, len) = outbox.index[i];
-        !piece_held(bitmap, off, len, link)
-    })
-}
-
 impl<B: Bearer> Session<B> {
     /// Recompute the pool watermark level from the pool's fill
     /// (design.md, N16): the level rises at once to what the fill demands

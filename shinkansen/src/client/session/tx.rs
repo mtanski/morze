@@ -26,9 +26,6 @@ impl<B: Bearer> Session<B> {
         self.tx_outbox.push((peer.clone(), TxDatagram::Owned(datagram)));
     }
 
-    /// Queue a pooled-slot datagram for sending: the frame stays
-    /// in its slot (the outbox's retransmit cache owns it) and the
-    /// flush borrows its bytes -- no clone out of the slot.
     /// Queue a gather datagram: `handle`'s slot holds only the
     /// header bytes (released by the flush once the bearer
     /// accepts); the body travels as an iovec over `body`.

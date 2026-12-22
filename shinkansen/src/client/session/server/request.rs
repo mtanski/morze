@@ -69,6 +69,32 @@ pub(in crate::client::session) struct ParkedRequest<P> {
 }
 
 impl<B: Bearer> Session<B> {
+    /// Build, optionally record in the dedup table, and send an error reply.
+    ///
+    /// When `transient && idempotent`, the refusal is not cached so a retry
+    /// of an idempotent op can succeed once pressure clears.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refuse(
+        &mut self,
+        peer: u64,
+        source: &B::Peer,
+        request_id: u64,
+        deadline_ms: u64,
+        code: u16,
+        msg: &'static str,
+        idempotent: bool,
+        transient: bool,
+    ) {
+        let reply = Reply::err(code, msg);
+        let reply = if transient && idempotent {
+            reply
+        } else {
+            self.dedup.record_or_replay(peer, request_id, reply, deadline_ms)
+        };
+        let (_, _, body) = reply_fields(&reply);
+        self.send_reply(source, request_id, STATUS_ERROR, code, body.as_ref());
+    }
+
     /// Serve a deferred handler completion through the dedup window:
     /// the pending entry is consumed, the reply is recorded (a first
     /// completion stores it, a racing duplicate replays it) and sent
@@ -889,15 +915,16 @@ impl<B: Bearer> Session<B> {
                 // A stream with no messages never carries a LAST; refuse
                 // it rather than leave the client hanging.
                 if messages.is_empty() {
-                    let reply = Reply::err(CODE_EMPTY_STREAM, "empty stream");
-                    let reply = self.dedup.record_or_replay(
+                    self.refuse(
                         peer,
+                        &source,
                         request_id,
-                        reply,
                         req_header.deadline_ms,
+                        CODE_EMPTY_STREAM,
+                        "empty stream",
+                        false,
+                        false,
                     );
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(&source, request_id, STATUS_ERROR, CODE_EMPTY_STREAM, body.as_ref());
                     return;
                 }
         // The peer's stream cap: an outbox for a peer already at
@@ -905,19 +932,15 @@ impl<B: Bearer> Session<B> {
         // explicit error reply, not queued (design.md, N17; the
         // cap bounds the per-peer memory the outbox holds).
         if self.peer_stream_cap_reached(&source) {
-            let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many streams");
-            let reply = if req_header.idempotent() {
-                reply
-            } else {
-                self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
-            };
-            let (_, _, body) = reply_fields(&reply);
-            self.send_reply(
+            self.refuse(
+                peer,
                 &source,
                 request_id,
-                STATUS_ERROR,
+                req_header.deadline_ms,
                 CODE_RESOURCE_EXHAUSTED,
-                body.as_ref(),
+                "too many streams",
+                req_header.idempotent(),
+                true,
             );
             return;
         }
@@ -937,15 +960,16 @@ impl<B: Bearer> Session<B> {
                     .iter()
                     .any(|m| reply_fields(m).2.as_ref().len() > self.link_for(&source).unit_bytes())
                 {
-                    let reply = Reply::err(CODE_TOO_LARGE, "unit too large");
-                    let reply = self.dedup.record_or_replay(
+                    self.refuse(
                         peer,
+                        &source,
                         request_id,
-                        reply,
                         req_header.deadline_ms,
+                        CODE_TOO_LARGE,
+                        "unit too large",
+                        false,
+                        false,
                     );
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(&source, request_id, STATUS_ERROR, CODE_TOO_LARGE, body.as_ref());
                     return;
                 }
                 // Pool watermarks (design.md, N16): admission is re-checked at the
@@ -964,14 +988,16 @@ impl<B: Bearer> Session<B> {
                 };
                 if !admitted {
                     self.watermark_refusals += 1;
-                    let reply = Reply::err(CODE_OVERLOADED, "pool pressure");
-                    let reply = if req_header.idempotent() {
-                        reply
-                    } else {
-                        self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
-                    };
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(&source, request_id, STATUS_ERROR, CODE_OVERLOADED, body.as_ref());
+                    self.refuse(
+                        peer,
+                        &source,
+                        request_id,
+                        req_header.deadline_ms,
+                        CODE_OVERLOADED,
+                        "pool pressure",
+                        req_header.idempotent(),
+                        true,
+                    );
                     return;
                 }
                 self.dedup.record_stream(peer, request_id, req_header.deadline_ms);
@@ -1008,39 +1034,18 @@ impl<B: Bearer> Session<B> {
                 // empty-stream check of the Stream arm does not apply.
                 // Every cap check that comes BEFORE the outbox is created
                 // replicates the Stream arm exactly, refusing the same way;
-                // the TOO_LARGE check runs over the zero messages it has
-                // (never triggers); the dedup table is record-nothing.
+                // the dedup table is record-nothing.
                 if self.peer_stream_cap_reached(&source) {
-                    let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many streams");
-                    let reply = if req_header.idempotent() {
-                        self.dedup.record_idempotent(peer, request_id, reply, req_header.deadline_ms)
-                    } else {
-                        self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
-                    };
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(
+                    self.refuse(
+                        peer,
                         &source,
                         request_id,
-                        STATUS_ERROR,
-                        CODE_RESOURCE_EXHAUSTED,
-                        body.as_ref(),
-                    );
-                    return;
-                }
-                let messages: &[Reply] = &[];
-                if messages
-                    .iter()
-                    .any(|m| reply_fields(m).2.as_ref().len() > self.link_for(&source).unit_bytes())
-                {
-                    let reply = Reply::err(CODE_TOO_LARGE, "unit too large");
-                    let reply = self.dedup.record_or_replay(
-                        peer,
-                        request_id,
-                        reply,
                         req_header.deadline_ms,
+                        CODE_RESOURCE_EXHAUSTED,
+                        "too many streams",
+                        req_header.idempotent(),
+                        true,
                     );
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(&source, request_id, STATUS_ERROR, CODE_TOO_LARGE, body.as_ref());
                     return;
                 }
                 self.update_watermark();
@@ -1051,14 +1056,16 @@ impl<B: Bearer> Session<B> {
                 };
                 if !admitted {
                     self.watermark_refusals += 1;
-                    let reply = Reply::err(CODE_OVERLOADED, "pool pressure");
-                    let reply = if req_header.idempotent() {
-                        reply
-                    } else {
-                        self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
-                    };
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(&source, request_id, STATUS_ERROR, CODE_OVERLOADED, body.as_ref());
+                    self.refuse(
+                        peer,
+                        &source,
+                        request_id,
+                        req_header.deadline_ms,
+                        CODE_OVERLOADED,
+                        "pool pressure",
+                        req_header.idempotent(),
+                        true,
+                    );
                     return;
                 }
                 // No dedup record yet: there are no messages.
@@ -1096,19 +1103,15 @@ impl<B: Bearer> Session<B> {
                     .copied()
                     .unwrap_or(0);
                 if peer_pending >= self.limits.peer_max_pending {
-                    let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many pending requests");
-                    let reply = if req_header.idempotent() {
-                        reply
-                    } else {
-                        self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
-                    };
-                    let (_, _, body) = reply_fields(&reply);
-                    self.send_reply(
+                    self.refuse(
+                        peer,
                         &source,
                         request_id,
-                        STATUS_ERROR,
+                        req_header.deadline_ms,
                         CODE_RESOURCE_EXHAUSTED,
-                        body.as_ref(),
+                        "too many pending requests",
+                        req_header.idempotent(),
+                        true,
                     );
                     return;
                 }

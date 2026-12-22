@@ -84,15 +84,7 @@ impl<B: Bearer> Session<B> {
                         && crate::transport::flow::before(e.packet_number, max_acked)
                         && now_ms.saturating_sub(e.sent_ms) >= time_threshold)
             })
-            .map(|e| RetransmitRequest {
-                request_id: e.request_id,
-                op: e.op,
-                flags: e.flags,
-                tenant: e.tenant,
-                epoch: e.epoch,
-                payload: e.payload.clone(),
-                deadline_ms: e.deadline_ms,
-            })
+            .map(|e| RetransmitRequest::of_entry(e))
             .collect();
         for request in entries {
             // The retransmit replaces the lost frame in the window:
@@ -177,15 +169,7 @@ impl<B: Bearer> Session<B> {
                     }
                     && (e.deadline_ms == 0 || now_ms < e.deadline_ms)
             })
-            .map(|e| RetransmitRequest {
-                request_id: e.request_id,
-                op: e.op,
-                flags: e.flags,
-                tenant: e.tenant,
-                epoch: e.epoch,
-                payload: e.payload.clone(),
-                deadline_ms: e.deadline_ms,
-            })
+            .map(|e| RetransmitRequest::of_entry(e))
             .collect();
         for request in &entries {
             // Each entry is independent: a failed send is retried on a

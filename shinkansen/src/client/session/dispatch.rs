@@ -12,7 +12,8 @@ use reactor_core::trace;
 use reactor_core::trace::Ev;
 
 impl<B: Bearer> Session<B> {
-    /// tracked peer can be evicted): the table itself stays bounded.
+    /// Admit a datagram from `source`, evicting the least recently active
+    /// idle peer if `max_tracked_peers` is reached so the table stays bounded.
     pub(crate) fn admit_datagram(&mut self, source: &B::Peer, now_ms: u64) -> bool {
         if !self.peers.contains_key(source) && self.peers.len() >= self.limits.max_tracked_peers
         {
@@ -383,10 +384,6 @@ impl<B: Bearer> Session<B> {
         );
     }
 
-    /// Client-side: the server advertised a new outstanding limit
-    /// (N24). The client obeys -- no inference, no growth, no
-    /// halving. This can SHRINK or GROW the effective cap: the
-    /// receiver relaxes when its queue drains.
     /// Client-side: assembly coverage report for a fragmented
     /// streamed request (per-step repair): remember which
     /// REPAIR_STEP_BYTES steps the server assembly already holds;

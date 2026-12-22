@@ -12,6 +12,45 @@ use crate::rpc::{
     Op,
 };
 
+impl InFlight {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        request_id: u64,
+        packet_number: u64,
+        op: Op,
+        deadline_ms: u64,
+        payload: Vec<u8>,
+        flags: u8,
+        tenant: u64,
+        epoch: u64,
+        now_ms: u64,
+        stamp_us: u64,
+    ) -> Self {
+        Self {
+            request_id,
+            packet_number,
+            op,
+            deadline_ms,
+            payload,
+            message_seq: 1,
+            flags,
+            tenant,
+            epoch,
+            sent_ms: now_ms,
+            original_sent_ms: now_ms,
+            sent_us: stamp_us,
+            original_sent_us: stamp_us,
+            retransmitted: false,
+            asm_bitmap: None,
+            asm_prev_bitmap: None,
+            asm_probes: 0,
+            asm_bitmap_ms: 0,
+            asm_repeat_ms: 0,
+            asm_repeat_shift: 0,
+        }
+    }
+}
+
 impl<B: Bearer> Session<B> {
     /// Abandon one in-flight request: the in-flight entry and its flow
     /// credit go, a streaming RPC's receive state goes with them. A
@@ -259,28 +298,18 @@ impl<B: Bearer> Session<B> {
         );
 
         let stamp_us = self.stamp_us(now_ms);
-        self.in_flight.insert(InFlight {
+        self.in_flight.insert(InFlight::new(
             request_id,
             packet_number,
-            op: Op::Small(op),
-            deadline_ms: absolute_deadline,
-            payload: payload.to_vec(),
-            message_seq: 1,
+            Op::Small(op),
+            absolute_deadline,
+            payload.to_vec(),
             flags,
             tenant,
             epoch,
-            sent_ms: now_ms,
-            original_sent_ms: now_ms,
-            sent_us: stamp_us,
-            original_sent_us: stamp_us,
-            retransmitted: false,
-            asm_bitmap: None,
-            asm_prev_bitmap: None,
-            asm_probes: 0,
-            asm_bitmap_ms: 0,
-            asm_repeat_ms: 0,
-            asm_repeat_shift: 0,
-        });
+            now_ms,
+            stamp_us,
+        ));
 
         self.small_in_flight += 1;
         // Optimistic accounting: the datagram is queued,
@@ -415,32 +444,22 @@ impl<B: Bearer> Session<B> {
             };
 
         let stamp_us = self.stamp_us(now_ms);
-        self.in_flight.insert(InFlight {
+        self.in_flight.insert(InFlight::new(
             request_id,
             packet_number,
-            op: Op::Streaming(op),
-            flags: if idempotent {
+            Op::Streaming(op),
+            absolute_deadline,
+            stored_payload,
+            if idempotent {
                 RequestHeader::FLAG_IDEMPOTENT
             } else {
                 0
             },
-            deadline_ms: absolute_deadline,
-            payload: stored_payload,
-            message_seq: 1,
             tenant,
             epoch,
-            sent_ms: now_ms,
-            original_sent_ms: now_ms,
-            sent_us: stamp_us,
-            original_sent_us: stamp_us,
-            retransmitted: false,
-            asm_bitmap: None,
-            asm_prev_bitmap: None,
-            asm_probes: 0,
-            asm_bitmap_ms: 0,
-            asm_repeat_ms: 0,
-            asm_repeat_shift: 0,
-        });
+            now_ms,
+            stamp_us,
+        ));
 
         // The explicit grant for the reply stream lands with the
         // receive state (protocol.md, section 8.3). The per-unit fragment map

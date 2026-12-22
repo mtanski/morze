@@ -1,22 +1,12 @@
 use crate::client::session::wire::{FRAME_FLAG_FIRST, FRAME_FLAG_LAST, FRAME_FLAG_UNIT_END, REPLY_HEADER_LEN};
 use crate::client::session::Session;
 use crate::bearer::Bearer;
-use crate::rpc::dispatch::{CODE_EMPTY_STREAM, CODE_OVERLOADED, CODE_REPAIR_UNAVAILABLE, STATUS_ERROR};
+use crate::rpc::dispatch::{CODE_EMPTY_STREAM, CODE_OVERLOADED, STATUS_ERROR};
 use crate::rpc::header::CLASS_BLK;
 use reactor_core::trace;
 use reactor_core::trace::Ev;
 
 impl<B: Bearer> Session<B> {
-    /// Send the stream-ending error for one unit the client reported
-    /// a fragment of that the server has already released (protocol.md,
-    /// section 8.5): the error travels as that unit's single fragment (FIRST |
-    /// UNIT_END | LAST), numbered but uncharged -- the stream is
-    /// ending, so no window credit is taken and nothing is cached.
-    #[allow(dead_code)]
-    pub(in crate::client::session) fn send_unit_error(&mut self, source: &B::Peer, request_id: u64, unit: u32) {
-        self.send_unit_error_with(source, request_id, unit, CODE_REPAIR_UNAVAILABLE, b"unit no longer retained");
-    }
-
     /// A pushed stream whose producer closed its channel without ever
     /// sending (protocol.md, section 8.7): refused the way a finished empty list is, as the
     /// stream's single unit, so the client completes with the error
