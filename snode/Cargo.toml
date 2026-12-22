@@ -12,6 +12,9 @@ diskio = { path = "../diskio" }
 hdrhistogram = "7"
 laneio = { path = "../laneio" }
 libc = "0.2"
+morze-client-core = { path = "../client/core" }
+morze-cnode-client = { path = "../client/cnode" }
+morze-cnode-proto = { path = "../proto/cnode" }
 morze-http = { path = "../blocks/http" }
 morze-logging = { path = "../blocks/logging" }
 morze-metrics = { path = "../blocks/metrics" }

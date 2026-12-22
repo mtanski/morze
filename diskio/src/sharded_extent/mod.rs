@@ -45,6 +45,9 @@ pub struct ChunkExtentMeta {
     pub extents: Vec<UnitId>,
     /// Variable 4 KiB-aligned extents (empty for fixed-unit entries).
     pub block_extents: ExtentList,
+    /// Out-of-band chunk version `(epoch, seq)` for replicated pool writes.
+    /// `(0, 0)` is unversioned and adds zero bytes on disk.
+    pub version: (u64, u32),
 }
 
 pub const EXTENT_SB_MAGIC: [u8; 4] = *b"MZEX";
@@ -608,31 +611,44 @@ pub fn load_superblock(file: &File) -> io::Result<ExtentSuperblock> {
     }
 }
 
+/// Flag bit indicating an optional 12-byte `(epoch: u64 LE, seq: u32 LE)` tail.
+const FLAG_HAS_VERSION: u8 = 0x04;
+
 /// Encode `ChunkExtentMeta` into compact little-endian bytes.
 ///
 /// Flag byte 0/1 = fixed-unit (`extents: Vec<UnitId>`).
 /// Flag byte 2/3 = variable 4 KiB extents (`block_extents: ExtentList`).
+/// Flag bit `0x04` marks a trailing 12-byte `(epoch: u64 LE, seq: u32 LE)`.
 pub fn encode_extent_meta(meta: &ChunkExtentMeta) -> Vec<u8> {
-    if !meta.block_extents.is_empty() {
+    let has_version = meta.version != (0, 0);
+    let ver_len = if has_version { 12 } else { 0 };
+    let ver_bit = if has_version { FLAG_HAS_VERSION } else { 0 };
+    let mut out = if !meta.block_extents.is_empty() {
         let slice = meta.block_extents.as_slice();
-        let mut out = Vec::with_capacity(17 + slice.len() * 12);
-        out.extend_from_slice(&meta.len.to_le_bytes());
-        out.push(if meta.sealed { 3 } else { 2 });
-        out.extend_from_slice(&meta.crc.to_le_bytes());
-        out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        let mut buf = Vec::with_capacity(17 + slice.len() * 12 + ver_len);
+        buf.extend_from_slice(&meta.len.to_le_bytes());
+        buf.push((if meta.sealed { 3 } else { 2 }) | ver_bit);
+        buf.extend_from_slice(&meta.crc.to_le_bytes());
+        buf.extend_from_slice(&(slice.len() as u32).to_le_bytes());
         for ext in slice {
-            out.extend_from_slice(&ext.offset_blocks.to_le_bytes());
-            out.extend_from_slice(&ext.len_blocks.to_le_bytes());
+            buf.extend_from_slice(&ext.offset_blocks.to_le_bytes());
+            buf.extend_from_slice(&ext.len_blocks.to_le_bytes());
         }
-        return out;
-    }
-    let mut out = Vec::with_capacity(17 + meta.extents.len() * 4);
-    out.extend_from_slice(&meta.len.to_le_bytes());
-    out.push(if meta.sealed { 1 } else { 0 });
-    out.extend_from_slice(&meta.crc.to_le_bytes());
-    out.extend_from_slice(&(meta.extents.len() as u32).to_le_bytes());
-    for &u in &meta.extents {
-        out.extend_from_slice(&u.to_le_bytes());
+        buf
+    } else {
+        let mut buf = Vec::with_capacity(17 + meta.extents.len() * 4 + ver_len);
+        buf.extend_from_slice(&meta.len.to_le_bytes());
+        buf.push((if meta.sealed { 1 } else { 0 }) | ver_bit);
+        buf.extend_from_slice(&meta.crc.to_le_bytes());
+        buf.extend_from_slice(&(meta.extents.len() as u32).to_le_bytes());
+        for &u in &meta.extents {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf
+    };
+    if has_version {
+        out.extend_from_slice(&meta.version.0.to_le_bytes());
+        out.extend_from_slice(&meta.version.1.to_le_bytes());
     }
     out
 }
@@ -647,13 +663,26 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
     }
     let len = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let flag = bytes[8];
+    let has_version = (flag & FLAG_HAS_VERSION) != 0;
+    let kind_flag = flag & !FLAG_HAS_VERSION;
+    let ver_len = if has_version { 12 } else { 0 };
     let crc = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
     let ext_count = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
-    match flag {
+    let parse_version = |end: usize| -> (u64, u32) {
+        if has_version {
+            let epoch = u64::from_le_bytes(bytes[end - 12..end - 4].try_into().unwrap());
+            let seq = u32::from_le_bytes(bytes[end - 4..end].try_into().unwrap());
+            (epoch, seq)
+        } else {
+            (0, 0)
+        }
+    };
+    match kind_flag {
         0 | 1 => {
             let expected = ext_count
                 .checked_mul(4)
                 .and_then(|n| n.checked_add(17))
+                .and_then(|n| n.checked_add(ver_len))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -676,16 +705,18 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
             }
             Ok(ChunkExtentMeta {
                 len,
-                sealed: flag == 1,
+                sealed: kind_flag == 1,
                 crc,
                 extents,
                 block_extents: ExtentList::empty(),
+                version: parse_version(expected),
             })
         }
         2 | 3 => {
             let expected = ext_count
                 .checked_mul(12)
                 .and_then(|n| n.checked_add(17))
+                .and_then(|n| n.checked_add(ver_len))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -710,15 +741,16 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
             }
             Ok(ChunkExtentMeta {
                 len,
-                sealed: flag == 3,
+                sealed: kind_flag == 3,
                 crc,
                 extents: Vec::new(),
                 block_extents,
+                version: parse_version(expected),
             })
         }
-        other => Err(io::Error::new(
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid sealed flag: {other}"),
+            format!("invalid sealed flag: {flag}"),
         )),
     }
 }
@@ -977,6 +1009,17 @@ impl LaneExtentStore {
 
     pub fn chunk_len_in_pool(&self, shard: u16, pool_id: u32, chunk_id: ChunkId) -> Option<u64> {
         self.index.get(&(shard, pool_id, chunk_id)).map(|m| m.len)
+    }
+
+    pub fn chunk_version_in_pool(
+        &self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+    ) -> Option<(u64, u32)> {
+        self.index
+            .get(&(shard, pool_id, chunk_id))
+            .map(|m| m.version)
     }
 
     pub fn meta(&self, shard: u16, chunk_id: ChunkId) -> io::Result<Option<ChunkExtentMeta>> {

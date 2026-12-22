@@ -11,7 +11,8 @@ use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
 
 use crate::pool_table::{
-    PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolList, PoolPut, PoolSeal,
+    PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolGetRangeVersioned,
+    PoolGetVersioned, PoolList, PoolPut, PoolPutVersioned, PoolSeal,
 };
 use crate::{
     cluster_caps, get_outcome, rid_of, FsBackend, PendingReply, Submit, TicketOutcome,
@@ -376,6 +377,23 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         lane_count,
     }));
     server.add_handler(Box::new(PoolGetRange {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolPutVersioned {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        fence: Arc::clone(&fence),
+        lane_count,
+        seg_scratch: Vec::new(),
+    }));
+    server.add_handler(Box::new(PoolGetVersioned {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolGetRangeVersioned {
         fs,
         table: pool_table,
         lane_count,
@@ -783,7 +801,10 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
 
         if let (Some(shared), Some(fence)) = (&self.shared_epoch, &self.fence) {
             let ep = shared.load(Ordering::Acquire);
-            if ep > fence.installed() {
+            let installed = fence.installed();
+            if ep != cluster_caps::FENCE_UNINITIALIZED
+                && (installed == cluster_caps::FENCE_UNINITIALIZED || ep > installed)
+            {
                 let _ = fence.install(ep);
             }
         }
@@ -1048,7 +1069,12 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                     Err(_) => true,
                 };
                 if should_park {
-                    let _ = self.server.bearer_ref_mut().wait_for_completion(1_000);
+                    let wait_us = if self.fs.tickets_in_flight() > 0 {
+                        200
+                    } else {
+                        1_000
+                    };
+                    let _ = self.server.bearer_ref_mut().wait_for_completion(wait_us);
                     self.fs.finish_park();
                 }
             }

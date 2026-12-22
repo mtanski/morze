@@ -27,6 +27,7 @@ use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
 
 pub mod cluster_caps;
+pub mod cnode_ctrl;
 pub mod device_guard;
 pub mod extent_fs;
 pub mod lane;
@@ -43,8 +44,8 @@ pub use lane::{
 };
 pub use pool_table::{
     CODE_OFFSET_MISMATCH, CODE_RESOURCE_EXHAUSTED, CODE_SEALED, OP_POOL_APPEND, OP_POOL_DELETE,
-    OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_LIST, OP_POOL_PUT, OP_POOL_SEAL, RAM_POOL_CAP_BYTES,
-    RAM_POOL_MAX_ENTRIES,
+    OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER, OP_POOL_LIST,
+    OP_POOL_PUT, OP_POOL_PUT_VER, OP_POOL_SEAL, RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES,
 };
 
 /// Shared counter definitions for `snode` lane metrics.
@@ -173,6 +174,21 @@ pub trait FsBackend: Send + Sync + 'static {
             io::ErrorKind::Unsupported,
             "durable pools unsupported",
         ))
+    }
+    fn pool_put_versioned(
+        &self,
+        _pool_id: u32,
+        _id: &[u8; 16],
+        _version: (u64, u32),
+        _body: &[u8],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_chunk_version(&self, _pool_id: u32, _id: &[u8; 16]) -> (u64, u32) {
+        (0, 0)
     }
     fn pool_get(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
         Err(io::Error::new(
@@ -328,6 +344,36 @@ pub trait FsBackend: Send + Sync + 'static {
         self.submit_pool_put(pool_id, id, &buf)
     }
 
+    fn submit_pool_put_versioned(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        version: (u64, u32),
+        body: &[u8],
+    ) -> io::Result<Submit<()>> {
+        Ok(Submit::Done(
+            self.pool_put_versioned(pool_id, &id, version, body),
+        ))
+    }
+
+    fn submit_pool_put_segments_versioned(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        version: (u64, u32),
+        segments: &[bytes::Bytes],
+    ) -> io::Result<Submit<()>> {
+        if segments.len() == 1 {
+            return self.submit_pool_put_versioned(pool_id, id, version, &segments[0]);
+        }
+        let total: usize = segments.iter().map(|s| s.len()).sum();
+        let mut buf = Vec::with_capacity(total);
+        for s in segments {
+            buf.extend_from_slice(s);
+        }
+        self.submit_pool_put_versioned(pool_id, id, version, &buf)
+    }
+
     fn submit_pool_get_range(
         &self,
         pool_id: u32,
@@ -447,6 +493,11 @@ pub enum PendingReply {
         id: [u8; 16],
         trace: Option<Arc<TraceRing>>,
     },
+    GetVersioned {
+        id: [u8; 16],
+        version: (u64, u32),
+        trace: Option<Arc<TraceRing>>,
+    },
     PoolPut,
     PoolAppend,
     PoolSeal,
@@ -483,6 +534,9 @@ impl PendingReply {
                 )),
             },
             Self::Get { id, trace } => get_outcome(&trace, &id, outcome),
+            Self::GetVersioned { id, version, trace } => {
+                get_versioned_outcome(&trace, &id, version, outcome)
+            }
             Self::PoolPut => match outcome {
                 TicketOutcome::Put(Ok(())) | TicketOutcome::WriteLen(Ok(_)) => {
                     HandlerOutcome::Reply(Reply::ok_bytes(bytes::Bytes::from_static(b"ok")))
@@ -709,6 +763,37 @@ impl FsBackend for MemFs {
         Ok(res)
     }
 
+    fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        let inner = unsafe { self.cells.get() };
+        let res = inner.map.get(&id).cloned();
+        inner.gets = inner.gets.wrapping_add(1);
+        if let Some(ref b) = res {
+            inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
+        }
+        Ok(Submit::Done(Ok(res)))
+    }
+
+    fn submit_get_range(
+        &self,
+        id: [u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Submit<Option<bytes::Bytes>>> {
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        let inner = unsafe { self.cells.get() };
+        let res = inner.map.get(&id).map(|b| {
+            let start = (offset as usize).min(b.len());
+            let end = start.saturating_add(len).min(b.len());
+            b.slice(start..end)
+        });
+        inner.gets = inner.gets.wrapping_add(1);
+        if let Some(ref b) = res {
+            inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
+        }
+        Ok(Submit::Done(Ok(res)))
+    }
+
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
         // SAFETY: `MemFs` is owned by a single lane thread.
         let mut ids: Vec<[u8; 16]> = unsafe { self.cells.get() }.map.keys().copied().collect();
@@ -799,5 +884,42 @@ pub(crate) fn get_outcome(
             CODE_FS_ERR,
             "get failed: outcome kind mismatch".to_string(),
         )),
+    }
+}
+
+/// Map a versioned get outcome to its handler outcome, prepending the 12-byte
+/// `[ver_epoch: u64 LE][ver_seq: u32 LE]` header on the wire reply only.
+pub(crate) fn get_versioned_outcome(
+    trace: &Option<Arc<TraceRing>>,
+    id: &[u8; 16],
+    version: (u64, u32),
+    outcome: TicketOutcome,
+) -> shinkansen::rpc::dispatch::HandlerOutcome {
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply};
+    match outcome {
+        TicketOutcome::Get(Ok(Some(payload))) => {
+            if let Some(t) = trace {
+                trace!(t, Ev::Op, rid_of(id), OP_GET_FOUND, payload.len() as u64);
+            }
+            let fb = shinkansen::config::UNIT_BYTES;
+            let mut framed = Vec::with_capacity(12 + payload.len());
+            framed.extend_from_slice(&version.0.to_le_bytes());
+            framed.extend_from_slice(&version.1.to_le_bytes());
+            framed.extend_from_slice(&payload);
+            let mut rest = bytes::Bytes::from(framed);
+            if rest.len() <= fb {
+                HandlerOutcome::Reply(Reply::ok_bytes(rest))
+            } else {
+                let mut chunks = Vec::new();
+                while rest.len() > fb {
+                    let tail = rest.split_off(fb);
+                    chunks.push(Reply::ok_bytes(std::mem::take(&mut rest)));
+                    rest = tail;
+                }
+                chunks.push(Reply::ok_bytes(rest));
+                HandlerOutcome::Stream(chunks)
+            }
+        }
+        other => get_outcome(trace, id, other),
     }
 }

@@ -68,6 +68,12 @@ impl PoolPgTable {
         }
     }
 
+    /// Return `true` if `pool_id` has an explicit `pg_count` entry.
+    #[inline]
+    pub fn has_pool(&self, pool_id: u32) -> bool {
+        self.pools.contains_key(&pool_id)
+    }
+
     /// Return the configured `pg_count` for `pool_id`, or `DEFAULT_PG_COUNT`
     /// if `pool_id` is unknown (e.g. standalone mode).
     #[inline]
@@ -98,6 +104,8 @@ impl PoolPgTable {
 pub struct SharedPoolPgTable {
     version: std::sync::atomic::AtomicU64,
     entries: std::sync::Mutex<Vec<(u32, u64)>>,
+    ctrl_thread: std::sync::OnceLock<std::thread::Thread>,
+    refresh_requested: std::sync::atomic::AtomicBool,
 }
 
 impl Default for SharedPoolPgTable {
@@ -111,7 +119,34 @@ impl SharedPoolPgTable {
         Self {
             version: std::sync::atomic::AtomicU64::new(0),
             entries: std::sync::Mutex::new(Vec::new()),
+            ctrl_thread: std::sync::OnceLock::new(),
+            refresh_requested: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Register the background `snode-cnode-ctrl` thread for urgent refreshes.
+    pub fn register_ctrl_thread(&self, thread: std::thread::Thread) {
+        let _ = self.ctrl_thread.set(thread);
+    }
+
+    /// Request an immediate `cnode` map refresh and wake the control thread.
+    #[inline]
+    pub fn request_refresh(&self) {
+        if !self
+            .refresh_requested
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(t) = self.ctrl_thread.get() {
+                t.unpark();
+            }
+        }
+    }
+
+    /// Consume a pending refresh request, returning `true` if one was set.
+    #[inline]
+    pub fn take_refresh_requested(&self) -> bool {
+        self.refresh_requested
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Publish all valid `(pool_id, pg_count)` pairs.
@@ -163,6 +198,10 @@ pub struct DriveCaps {
 /// Monotonic cluster map epoch carried on writes for fencing.
 pub type MapEpoch = u64;
 
+/// Sentinel indicating that a node has not yet received an authoritative `map_epoch`
+/// from `cnode`. All writes are rejected until a real epoch is installed.
+pub const FENCE_UNINITIALIZED: MapEpoch = u64::MAX;
+
 /// Wire error code returned when a write or `install_epoch` carries a stale `map_epoch`.
 pub const CODE_STALE_EPOCH: u16 = 0x0005;
 
@@ -185,9 +224,10 @@ impl fmt::Display for StaleEpochError {
 
 impl std::error::Error for StaleEpochError {}
 
-/// Reject writes whose `map_epoch` is behind the node's installed epoch.
+/// Reject writes whose `map_epoch` is behind the node's installed epoch,
+/// or any write while the fence is [`FENCE_UNINITIALIZED`].
 pub fn check_write_epoch(incoming: MapEpoch, installed: MapEpoch) -> Result<(), StaleEpochError> {
-    if incoming < installed {
+    if installed == FENCE_UNINITIALIZED || incoming < installed {
         Err(StaleEpochError {
             incoming,
             installed,
@@ -212,9 +252,18 @@ impl EpochFence {
         self.installed
     }
 
-    /// Install a newer (or equal) epoch. Returns `Err` if `epoch < self.installed`.
+    /// Install a newer (or equal) epoch. Allows transitioning once from
+    /// [`FENCE_UNINITIALIZED`] to any epoch `!= FENCE_UNINITIALIZED`; thereafter
+    /// enforces monotonic `epoch >= self.installed` and rejects `FENCE_UNINITIALIZED`.
     pub fn install(&mut self, epoch: MapEpoch) -> Result<(), StaleEpochError> {
-        check_write_epoch(epoch, self.installed)?;
+        if epoch == FENCE_UNINITIALIZED
+            || (self.installed != FENCE_UNINITIALIZED && epoch < self.installed)
+        {
+            return Err(StaleEpochError {
+                incoming: epoch,
+                installed: self.installed,
+            });
+        }
         self.installed = epoch;
         Ok(())
     }
@@ -293,6 +342,43 @@ mod tests {
                 installed: 7
             })
         );
+    }
+
+    #[test]
+    fn epoch_fence_uninitialized_fails_closed_until_initialized() {
+        let mut fence = EpochFence::new(FENCE_UNINITIALIZED);
+        assert_eq!(fence.installed(), FENCE_UNINITIALIZED);
+        assert_eq!(
+            fence.check_write(0),
+            Err(StaleEpochError {
+                incoming: 0,
+                installed: FENCE_UNINITIALIZED
+            })
+        );
+        assert_eq!(
+            fence.check_write(u64::MAX),
+            Err(StaleEpochError {
+                incoming: u64::MAX,
+                installed: FENCE_UNINITIALIZED
+            })
+        );
+        assert_eq!(
+            fence.install(FENCE_UNINITIALIZED),
+            Err(StaleEpochError {
+                incoming: FENCE_UNINITIALIZED,
+                installed: FENCE_UNINITIALIZED
+            })
+        );
+        assert!(fence.install(5).is_ok());
+        assert_eq!(fence.installed(), 5);
+        assert!(fence.check_write(4).is_err());
+        assert!(fence.check_write(5).is_ok());
+        assert!(fence.check_write(6).is_ok());
+        assert!(fence.install(4).is_err());
+        assert!(fence.install(FENCE_UNINITIALIZED).is_err());
+        assert_eq!(fence.installed(), 5);
+        assert!(fence.install(8).is_ok());
+        assert_eq!(fence.installed(), 8);
     }
 
     #[test]

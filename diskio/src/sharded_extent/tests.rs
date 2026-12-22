@@ -182,6 +182,7 @@ fn fsck_detects_duplicate_unit_id() {
         crc: 0,
         extents: vec![0],
         block_extents: ExtentList::empty(),
+        version: (0, 0),
     };
     for s in [0u16, 1u16] {
         let mut sh = ShardHandle::open_checked(&file, &sb, s).unwrap();
@@ -1356,6 +1357,7 @@ fn failed_deferred_wal_apply_frees_newly_allocated_extents() {
         crc: 0,
         extents: Vec::new(),
         block_extents: blocks.clone(),
+        version: (0, 0),
     };
     let pw = PendingWrite {
         key: (0, 0, 1),
@@ -1424,5 +1426,137 @@ fn failed_deferred_wal_apply_frees_newly_allocated_extents() {
 
     drop(lanes);
     mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn extent_meta_version_roundtrip_and_validation() {
+    let mut block_extents = ExtentList::empty();
+    block_extents.push(Extent::new(12, 4));
+    block_extents.push(Extent::new(20, 2));
+
+    let fixed_unver = ChunkExtentMeta {
+        len: 4096,
+        sealed: true,
+        crc: 0x1122_3344,
+        extents: vec![3, 7],
+        block_extents: ExtentList::empty(),
+        version: (0, 0),
+    };
+    let enc_fu = encode_extent_meta(&fixed_unver);
+    assert_eq!(enc_fu.len(), 17 + 2 * 4);
+    assert_eq!(enc_fu[8], 1);
+    assert_eq!(decode_extent_meta(&enc_fu).unwrap(), fixed_unver);
+
+    let fixed_ver = ChunkExtentMeta {
+        version: (7, 42),
+        ..fixed_unver.clone()
+    };
+    let enc_fv = encode_extent_meta(&fixed_ver);
+    assert_eq!(enc_fv.len(), enc_fu.len() + 12);
+    assert_eq!(enc_fv[8], 1 | FLAG_HAS_VERSION);
+    assert_eq!(decode_extent_meta(&enc_fv).unwrap(), fixed_ver);
+
+    let block_unver = ChunkExtentMeta {
+        len: 24576,
+        sealed: false,
+        crc: 0x5566_7788,
+        extents: Vec::new(),
+        block_extents,
+        version: (0, 0),
+    };
+    let enc_bu = encode_extent_meta(&block_unver);
+    assert_eq!(enc_bu.len(), 17 + 2 * 12);
+    assert_eq!(enc_bu[8], 2);
+    assert_eq!(decode_extent_meta(&enc_bu).unwrap(), block_unver);
+
+    let block_ver = ChunkExtentMeta {
+        version: (7, 42),
+        ..block_unver.clone()
+    };
+    let enc_bv = encode_extent_meta(&block_ver);
+    assert_eq!(enc_bv.len(), enc_bu.len() + 12);
+    assert_eq!(enc_bv[8], 2 | FLAG_HAS_VERSION);
+    assert_eq!(decode_extent_meta(&enc_bv).unwrap(), block_ver);
+
+    // Truncated version tail must fail.
+    assert!(decode_extent_meta(&enc_fv[..enc_fv.len() - 1]).is_err());
+    assert!(decode_extent_meta(&enc_bv[..enc_bv.len() - 12]).is_err());
+    // Trailing garbage byte must fail.
+    let mut extra_fv = enc_fv.clone();
+    extra_fv.push(0);
+    assert!(decode_extent_meta(&extra_fv).is_err());
+    let mut extra_bv = enc_bv.clone();
+    extra_bv.push(0xaa);
+    assert!(decode_extent_meta(&extra_bv).is_err());
+    // Unknown flag bit must fail.
+    let mut bad_flag = enc_fv.clone();
+    bad_flag[8] |= 0x08;
+    assert!(decode_extent_meta(&bad_flag).is_err());
+}
+
+#[test]
+fn put_whole_versioned_in_pool_persists_and_resets_on_unversioned_overwrite() {
+    let path = temp_path("versioned_put_reopen");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(2),
+        alloc_unit_bytes: 64 * 1024,
+        unit_count: 16,
+        shard_meta_len: 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let payload = b"raw-unprefixed-user-payload".to_vec();
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        lanes[0].set_flush_policy(FlushPolicy::Fsync);
+        lanes[0]
+            .put_whole_versioned_in_pool(1, 5, 42, (7, 42), &payload)
+            .expect("versioned put");
+        assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((7, 42)));
+        assert_eq!(
+            lanes[0].chunk_len_in_pool(1, 5, 42),
+            Some(payload.len() as u64)
+        );
+        let got = lanes[0]
+            .read_range_in_pool(1, 5, 42, 0, payload.len())
+            .expect("read");
+        assert_eq!(got, payload);
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("reopen");
+        lanes[0].set_flush_policy(FlushPolicy::Fsync);
+        assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((7, 42)));
+        let got = lanes[0]
+            .read_range_in_pool(1, 5, 42, 0, payload.len())
+            .expect("read after reopen");
+        assert_eq!(got, payload);
+        assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 999), None);
+
+        // Overwrite with unversioned put resets version to (0, 0).
+        let replacement = b"plain-overwrite".to_vec();
+        lanes[0]
+            .put_whole_in_pool(1, 5, 42, &replacement)
+            .expect("unversioned overwrite");
+        assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((0, 0)));
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    {
+        let (mgr, lanes) = open_lanes(&path, 1).expect("reopen after overwrite");
+        assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((0, 0)));
+        let got = lanes[0]
+            .read_range_in_pool(1, 5, 42, 0, b"plain-overwrite".len())
+            .expect("read after overwrite reopen");
+        assert_eq!(got, b"plain-overwrite");
+        drop(lanes);
+        mgr.shutdown();
+    }
+
     let _ = std::fs::remove_file(path);
 }

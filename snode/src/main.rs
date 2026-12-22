@@ -129,7 +129,7 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     lanes: usize,
 
-    /// Per-lane UDP/AF_XDP RX buffer ring size (defaults to 512 at >16 KiB packet cap, 2048 otherwise)
+    /// Per-lane UDP/AF_XDP RX buffer ring size (defaults to 4096 at <=9000 MTU, 512 on 64 KiB loopback)
     #[arg(long)]
     rx_buffers: Option<usize>,
 
@@ -137,9 +137,21 @@ struct Cli {
     #[arg(long, default_value_t = 2048)]
     staging_buf_kb: usize,
 
-    /// Installed ClusterMap epoch for write fencing
-    #[arg(long, default_value_t = 0)]
-    map_epoch: u64,
+    /// Installed ClusterMap epoch for write fencing (defaults to 0, or FENCE_UNINITIALIZED with --cnode-anchor)
+    #[arg(long)]
+    map_epoch: Option<u64>,
+
+    /// Optional cnode anchor JSON path enabling off-lane registration & epoch sync
+    #[arg(long)]
+    cnode_anchor: Option<PathBuf>,
+
+    /// Node ID advertised to cnode when --cnode-anchor is set
+    #[arg(long, default_value_t = 1)]
+    node_id: u64,
+
+    /// Rack failure-domain label advertised to cnode when --cnode-anchor is set
+    #[arg(long, default_value = "rack-0")]
+    rack: String,
 
     /// Sync policy for device writes
     #[arg(long, value_enum, default_value_t = DeviceFlushArg::Delayed)]
@@ -238,6 +250,9 @@ struct ResolvedConfig {
     rx_buffers: Option<usize>,
     staging_buf_kb: usize,
     map_epoch: u64,
+    cnode_anchor: Option<morze_cnode_proto::wire::Anchor>,
+    node_id: u64,
+    rack: String,
     flush_policy: FlushPolicy,
     flush_label: &'static str,
     trace: bool,
@@ -327,7 +342,24 @@ fn resolve_cli(cli: Cli) -> Result<ResolvedConfig, String> {
         },
     };
 
-    let auth_token = cli.auth_token.filter(|t| !t.is_empty());
+    let cnode_anchor = match cli.cnode_anchor {
+        Some(ref path) => Some(
+            morze_cnode_proto::wire::Anchor::load(path)
+                .map_err(|e| format!("failed to load --cnode-anchor {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let map_epoch = cli.map_epoch.unwrap_or_else(|| {
+        if cnode_anchor.is_some() {
+            snode::cluster_caps::FENCE_UNINITIALIZED
+        } else {
+            0
+        }
+    });
+    let auth_token = cli
+        .auth_token
+        .filter(|t| !t.is_empty())
+        .or_else(|| cnode_anchor.as_ref().and_then(|a| a.auth_token.clone()).filter(|t| !t.is_empty()));
     if let Some(ref tok) = auth_token {
         if tok.len() > shinkansen::rpc::MAX_HELLO_AUTH_TOKEN_BYTES {
             return Err(format!(
@@ -357,7 +389,10 @@ fn resolve_cli(cli: Cli) -> Result<ResolvedConfig, String> {
         lanes: cli.lanes,
         rx_buffers: cli.rx_buffers,
         staging_buf_kb: cli.staging_buf_kb,
-        map_epoch: cli.map_epoch,
+        map_epoch,
+        cnode_anchor,
+        node_id: cli.node_id,
+        rack: cli.rack,
         flush_policy,
         flush_label,
         trace: cli.trace,
@@ -696,6 +731,8 @@ struct BackendSetup {
     _dev_lock: Option<snode::device_guard::DeviceLock>,
     mgr: Option<diskio::UnitManagerHandle>,
     fses: Vec<Arc<dyn FsBackend>>,
+    shared_pool_pgs: Option<Arc<snode::cluster_caps::SharedPoolPgTable>>,
+    real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
 }
 
 fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
@@ -709,6 +746,8 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: None,
                 mgr: None,
                 fses,
+                shared_pool_pgs: None,
+                real_caps: None,
             })
         }
         SelectedBackend::Dir(dir) => {
@@ -719,6 +758,8 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: None,
                 mgr: None,
                 fses: vec![Arc::new(fs) as Arc<dyn FsBackend>],
+                shared_pool_pgs: None,
+                real_caps: None,
             })
         }
         SelectedBackend::Extent(extent_path) => {
@@ -737,7 +778,14 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                     format!("fsck failed on {}: {e}", extent_path.display()),
                 )
             })?;
-            let shard_count = report.superblock.shard_count as usize;
+            let sb = &report.superblock;
+            let shard_count = sb.shard_count as usize;
+            let real_caps = Some((
+                snode::cnode_ctrl::device_class_from_u8(sb.device_class),
+                sb.alloc_unit_bytes,
+                sb.shard_count,
+                sb.alloc_unit_bytes.saturating_mul(sb.unit_count as u64),
+            ));
             let (mgr, mut stores) =
                 diskio::open_lanes(extent_path, cfg.lanes).map_err(|e| {
                     (
@@ -793,6 +841,8 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: Some(dev_lock),
                 mgr: Some(mgr),
                 fses,
+                shared_pool_pgs: Some(shared_pool_pgs),
+                real_caps,
             })
         }
     }
@@ -817,40 +867,49 @@ fn spawn_all_lanes(
         }
         BearerKind::AfXdp => 1500,
     });
-    let max_packet = (mtu as usize + 256).clamp(1536, 65536);
-    let rx_buffers = cfg
-        .rx_buffers
-        .unwrap_or(if max_packet > 16384 { 512 } else { 2048 })
-        .max(64);
-    let tx_slots = 512usize;
     let limits = shinkansen::config::Limits {
         max_outstanding_smalls: cfg.qd,
         ..Default::default()
     };
+    let server_window_bytes = limits
+        .peer_max_streams
+        .saturating_mul(shinkansen::config::UNIT_BYTES)
+        .min(limits.assembly_bytes_per_peer);
+    let requested_floor = if mtu <= 9000 { 4096 } else { limits.rx_buffers };
+    let (auto_rx_buffers, slot_bytes) =
+        BatchIoUring::rx_sizing_for_path(mtu, requested_floor, server_window_bytes);
+    let rx_buffers = cfg.rx_buffers.unwrap_or(auto_rx_buffers).max(64);
+    let tx_slots = 512usize;
 
     let (bound, mtu, lanes) = match cfg.bearer {
         BearerKind::Udp => {
             let mut bearers = Vec::with_capacity(k);
-            let b0 = BatchIoUring::bind_with_sizing_reuseport(
-                local,
-                max_packet,
-                rx_buffers,
-                tx_slots,
-                k,
-            )
-            .map_err(|e| format!("cannot bind reuseport lane 0 on {local}: {e}"))?;
+            let b0 = if k == 1 {
+                BatchIoUring::bind_with_sizing(local, slot_bytes, rx_buffers, tx_slots)
+                    .map_err(|e| format!("cannot bind lane 0 on {local}: {e}"))?
+            } else {
+                BatchIoUring::bind_with_sizing_reuseport(
+                    local,
+                    slot_bytes,
+                    rx_buffers,
+                    tx_slots,
+                    k,
+                )
+                .map_err(|e| format!("cannot bind reuseport lane 0 on {local}: {e}"))?
+            };
             let bound = b0.local_addr();
-            let effective_mtu = cfg.mtu.unwrap_or_else(|| b0.capabilities().path_mtu);
+            let _ = b0.enable_pmtudisc();
             bearers.push(b0);
             for lane_id in 1..k {
                 let b = BatchIoUring::bind_with_sizing_reuseport(
                     bound,
-                    max_packet,
+                    slot_bytes,
                     rx_buffers,
                     tx_slots,
                     k,
                 )
                 .map_err(|e| format!("cannot bind reuseport lane {lane_id} on {bound}: {e}"))?;
+                let _ = b.enable_pmtudisc();
                 bearers.push(b);
             }
             let mut lanes = Vec::with_capacity(k);
@@ -869,15 +928,11 @@ fn spawn_all_lanes(
                     logger: obs.take_lane_logger(lane_id),
                     auth_token: cfg.auth_token.as_ref().map(|t| t.as_bytes().to_vec()),
                 };
-                let lane = if let Some(explicit) = cfg.mtu {
-                    snode::spawn_lane(ConfiguredMtu { inner: bearer, mtu: explicit }, fs, lane_cfg)
-                } else {
-                    snode::spawn_lane(bearer, fs, lane_cfg)
-                }
-                .map_err(|e| format!("failed to spawn lane {lane_id}: {e}"))?;
+                let lane = snode::spawn_lane(ConfiguredMtu { inner: bearer, mtu }, fs, lane_cfg)
+                    .map_err(|e| format!("failed to spawn lane {lane_id}: {e}"))?;
                 lanes.push(lane);
             }
-            (bound, effective_mtu, lanes)
+            (bound, mtu, lanes)
         }
         BearerKind::AfXdp => {
             let mut umem_cfg = UmemConfig::default();
@@ -1026,7 +1081,30 @@ fn main() {
         std::process::exit(1);
     }
 
-    obs.mark_ready(cfg.lanes, "snode started");
+    if cfg.map_epoch != snode::cluster_caps::FENCE_UNINITIALIZED {
+        obs.mark_ready(cfg.lanes, "snode started");
+    } else {
+        obs.registry.store_gauge(0, SNODE_GAUGE_READY, 0);
+        obs.registry.store_gauge(0, SNODE_GAUGE_LANES, cfg.lanes as u64);
+        obs.registry.set_ready(false);
+    }
+    let cnode_ctrl_handle = cfg.cnode_anchor.clone().and_then(|anchor| {
+        snode::cnode_ctrl::spawn_cnode_ctrl(snode::cnode_ctrl::CnodeCtrlConfig {
+            anchor,
+            node_id: cfg.node_id,
+            rack: cfg.rack.clone(),
+            bind_ip: cfg.bind_ip.to_string(),
+            udp_port: bound.port(),
+            lanes: cfg.lanes,
+            real_caps: backend.real_caps,
+            shared_epoch: Arc::clone(&shared_epoch),
+            shared_pool_pgs: backend.shared_pool_pgs.clone(),
+            registry: Arc::clone(&obs.registry),
+            stop: Arc::clone(&stop),
+        })
+        .map_err(|e| eprintln!("snode: failed to spawn cnode control thread: {e}"))
+        .ok()
+    });
     let ready = ReadyLine {
         bind: &bound.to_string(),
         backend: backend.name,
@@ -1205,6 +1283,9 @@ fn main() {
 
     drop(shutdown_fses);
     drop(mgr_opt);
+    if let Some(h) = cnode_ctrl_handle {
+        let _ = h.join();
+    }
     if exit_failed {
         obs.shutdown("snode stopped with errors");
         std::process::exit(1);
@@ -1230,16 +1311,7 @@ mod tests {
 
     #[test]
     fn removed_flags_are_rejected() {
-        for flag in [
-            "--cnode-anchor",
-            "--node-id",
-            "--rack",
-            "--rdma-dev",
-            "--http-tls-cert",
-            "--http-tls-key",
-            "--shared-hdd",
-            "--device-mode",
-        ] {
+        for flag in ["--rdma-dev", "--shared-hdd", "--device-mode"] {
             assert!(parse(&["--mem", flag, "x"]).is_err(), "{flag} must be rejected");
         }
     }

@@ -495,6 +495,7 @@ impl LaneExtentStore {
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
+        version: (u64, u32),
         prev_meta: Option<ChunkExtentMeta>,
     ) -> io::Result<ExtentSubmit> {
         let key = (shard, pool_id, chunk_id);
@@ -504,6 +505,7 @@ impl LaneExtentStore {
             crc: 0,
             extents: Vec::new(),
             block_extents: ExtentList::empty(),
+            version,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -575,6 +577,7 @@ impl LaneExtentStore {
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
+        version: (u64, u32),
         data_len: usize,
         aligned_len: usize,
         want_blocks: u32,
@@ -634,6 +637,7 @@ impl LaneExtentStore {
             crc,
             extents: Vec::new(),
             block_extents,
+            version,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -683,12 +687,24 @@ impl LaneExtentStore {
         Ok(ExtentSubmit::Pending(op_token))
     }
 
-    /// Async gather whole-chunk put in `(shard, pool_id)`.
+    /// Async gather whole-chunk put in `(shard, pool_id)` with version `(0, 0)`.
     pub fn submit_put_gather_in_pool(
         &mut self,
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
+        segments: &[bytes::Bytes],
+    ) -> io::Result<ExtentSubmit> {
+        self.submit_put_gather_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), segments)
+    }
+
+    /// Async gather whole-chunk put in `(shard, pool_id)` with out-of-band version metadata.
+    pub fn submit_put_gather_versioned_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        version: (u64, u32),
         segments: &[bytes::Bytes],
     ) -> io::Result<ExtentSubmit> {
         self.shard(shard)?.check_headroom()?;
@@ -698,7 +714,7 @@ impl LaneExtentStore {
         self.tail_cache_remove(&key);
 
         if data_len == 0 {
-            return self.submit_empty_put(shard, pool_id, chunk_id, prev_meta);
+            return self.submit_empty_put(shard, pool_id, chunk_id, version, prev_meta);
         }
 
         let align_sz = ALIGN as usize;
@@ -711,6 +727,7 @@ impl LaneExtentStore {
                 shard,
                 pool_id,
                 chunk_id,
+                version,
                 data_len,
                 aligned_len,
                 want_blocks,
@@ -787,6 +804,7 @@ impl LaneExtentStore {
             crc,
             extents: Vec::new(),
             block_extents: block_extents.clone(),
+            version,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -838,12 +856,24 @@ impl LaneExtentStore {
         Ok(ExtentSubmit::Pending(op_token))
     }
 
-    /// Async whole-chunk put in `(shard, pool_id)`.
+    /// Async whole-chunk put in `(shard, pool_id)` with version `(0, 0)`.
     pub fn submit_put_whole_in_pool(
         &mut self,
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
+        data: &[u8],
+    ) -> io::Result<ExtentSubmit> {
+        self.submit_put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), data)
+    }
+
+    /// Async whole-chunk put in `(shard, pool_id)` with out-of-band version metadata.
+    pub fn submit_put_whole_versioned_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        version: (u64, u32),
         data: &[u8],
     ) -> io::Result<ExtentSubmit> {
         self.shard(shard)?.check_headroom()?;
@@ -853,7 +883,7 @@ impl LaneExtentStore {
         self.tail_cache_remove(&key);
 
         if data_len == 0 {
-            return self.submit_empty_put(shard, pool_id, chunk_id, prev_meta);
+            return self.submit_empty_put(shard, pool_id, chunk_id, version, prev_meta);
         }
 
         let align_sz = ALIGN as usize;
@@ -866,6 +896,7 @@ impl LaneExtentStore {
                 shard,
                 pool_id,
                 chunk_id,
+                version,
                 data_len,
                 aligned_len,
                 want_blocks,
@@ -883,6 +914,7 @@ impl LaneExtentStore {
             self.prepare_append_segments(shard, pool_id, chunk_id, 0, data, &mut meta, false)?;
         assert!(rmw_opt.is_none());
         meta.sealed = true;
+        meta.version = version;
         self.tail_cache_remove(&key);
         let new_len = meta.len;
         let old_legacy = prev_meta

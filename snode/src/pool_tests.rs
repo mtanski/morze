@@ -1,6 +1,7 @@
 use super::*;
 use crate::pool_table::{
-    PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolList, PoolPut, PoolSeal,
+    PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolGetRangeVersioned,
+    PoolGetVersioned, PoolList, PoolPut, PoolPutVersioned, PoolSeal,
 };
 
 #[test]
@@ -618,6 +619,396 @@ fn pool_get_range_ram_and_durable() {
         assert_range_cases(&mut put, &mut get_range);
         drop(put);
         drop(get_range);
+        mgr.shutdown();
+    }
+}
+
+#[test]
+fn list_numeric_le_order_and_cursor_pagination() {
+    let table = PoolChunkTable::new();
+    let id1 = 1u128.to_le_bytes();
+    let id256 = 256u128.to_le_bytes();
+    table.put(1, id256, b"b").unwrap();
+    table.put(1, id1, b"a").unwrap();
+
+    let page1 = table.list(1, &0u128.to_le_bytes(), 1);
+    assert_eq!(page1, vec![id1]);
+
+    let page2 = table.list(1, &2u128.to_le_bytes(), 1);
+    assert_eq!(page2, vec![id256]);
+}
+
+#[test]
+fn pool_put_and_append_multi_segment_zero_copy() {
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    let fs = Arc::new(crate::MemFs::new());
+    let table = Arc::new(PoolChunkTable::new());
+    let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+    let mut put = PoolPut {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        seg_scratch: Vec::new(),
+    };
+    let mut append = PoolAppend {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        scratch: Vec::new(),
+    };
+
+    let id = [0x55u8; 16];
+    let mut full_put = Vec::new();
+    full_put.extend_from_slice(&3u32.to_le_bytes());
+    full_put.extend_from_slice(&id);
+    full_put.extend_from_slice(b"hello-world-segments");
+
+    let put_segs = [
+        bytes::Bytes::copy_from_slice(&full_put[..10]),
+        bytes::Bytes::copy_from_slice(&full_put[10..26]),
+        bytes::Bytes::copy_from_slice(&full_put[26..]),
+    ];
+    let req = Request {
+        op: OP_POOL_PUT,
+        flags: 0,
+        tenant: 0,
+        epoch: 1,
+        deadline_ms: 0,
+        request_id: 1,
+        peer_key: 1,
+        payload: &[],
+        segments: Some(&put_segs),
+    };
+    match put.handle(&req) {
+        HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+        other => panic!("expected Ok on multi-segment pool_put, got {other:?}"),
+    }
+    assert_eq!(table.get(3, &id).unwrap(), b"hello-world-segments");
+
+    let id2 = [0x66u8; 16];
+    let mut full_app = Vec::new();
+    full_app.extend_from_slice(&3u32.to_le_bytes());
+    full_app.extend_from_slice(&id2);
+    full_app.extend_from_slice(&0u64.to_le_bytes());
+    full_app.extend_from_slice(b"part1-part2");
+    let app_segs = [
+        bytes::Bytes::copy_from_slice(&full_app[..14]),
+        bytes::Bytes::copy_from_slice(&full_app[14..32]),
+        bytes::Bytes::copy_from_slice(&full_app[32..]),
+    ];
+    let app_req = Request {
+        op: OP_POOL_APPEND,
+        flags: 0,
+        tenant: 0,
+        epoch: 1,
+        deadline_ms: 0,
+        request_id: 2,
+        peer_key: 1,
+        payload: &[],
+        segments: Some(&app_segs),
+    };
+    match append.handle(&app_req) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 11);
+        }
+        other => panic!("expected Ok(11) on multi-segment pool_append, got {other:?}"),
+    }
+    assert_eq!(table.get(3, &id2).unwrap(), b"part1-part2");
+    assert!(append.scratch.capacity() >= full_app.len());
+}
+
+fn decode_ver_reply(body: &[u8]) -> ((u64, u32), &[u8]) {
+    let epoch = u64::from_le_bytes(body[..8].try_into().unwrap());
+    let seq = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    ((epoch, seq), &body[12..])
+}
+
+#[test]
+fn pool_versioned_opcodes_ram_and_multi_segment() {
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    let fs = Arc::new(MemFs::new());
+    let table = Arc::new(PoolChunkTable::new());
+    let fence = Arc::new(cluster_caps::LaneEpochFence::new(2));
+    let mut put = PoolPut {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        seg_scratch: Vec::new(),
+    };
+    let mut put_ver = PoolPutVersioned {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        seg_scratch: Vec::new(),
+    };
+    let mut get = PoolGet {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        lane_count: 1,
+    };
+    let mut get_ver = PoolGetVersioned {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        lane_count: 1,
+    };
+    let mut get_range_ver = PoolGetRangeVersioned {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        lane_count: 1,
+    };
+    let mut del = PoolDelete {
+        fs,
+        table,
+        fence,
+        lane_count: 1,
+    };
+    let make_req = |op, epoch, payload| Request {
+        op,
+        flags: 0,
+        tenant: 0,
+        epoch,
+        deadline_ms: 0,
+        request_id: 1,
+        peer_key: 1,
+        payload,
+        segments: None,
+    };
+
+    let pool_id = 4u32;
+    let id = [0x33u8; 16];
+    let raw_payload = b"MZVR-raw-user-bytes-not-a-header";
+
+    let mut req_body = Vec::with_capacity(32 + raw_payload.len());
+    req_body.extend_from_slice(&pool_id.to_le_bytes());
+    req_body.extend_from_slice(&id);
+    req_body.extend_from_slice(&9u64.to_le_bytes());
+    req_body.extend_from_slice(&7u32.to_le_bytes());
+    req_body.extend_from_slice(raw_payload);
+
+    // Stale epoch rejected.
+    match put_ver.handle(&make_req(OP_POOL_PUT_VER, 1, &req_body)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+        }
+        other => panic!("expected CODE_STALE_EPOCH, got {other:?}"),
+    }
+
+    // Multi-segment versioned PUT succeeds.
+    let segs = [
+        bytes::Bytes::copy_from_slice(&req_body[..12]),
+        bytes::Bytes::copy_from_slice(&req_body[12..30]),
+        bytes::Bytes::copy_from_slice(&req_body[30..]),
+    ];
+    let seg_req = Request {
+        op: OP_POOL_PUT_VER,
+        flags: 0,
+        tenant: 0,
+        epoch: 2,
+        deadline_ms: 0,
+        request_id: 2,
+        peer_key: 1,
+        payload: &[],
+        segments: Some(&segs),
+    };
+    match put_ver.handle(&seg_req) {
+        HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+        other => panic!("expected Ok on multi-segment pool_put_ver, got {other:?}"),
+    }
+
+    // Unversioned GET returns raw unprefixed payload starting with b"MZVR...".
+    let mut key = Vec::with_capacity(20);
+    key.extend_from_slice(&pool_id.to_le_bytes());
+    key.extend_from_slice(&id);
+    match get.handle(&make_req(OP_POOL_GET, 0, &key)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), raw_payload),
+        other => panic!("expected raw bytes on pool_get, got {other:?}"),
+    }
+
+    // Versioned GET returns 12-byte version header + exact raw payload.
+    match get_ver.handle(&make_req(OP_POOL_GET_VER, 0, &key)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(decode_ver_reply(&body), ((9, 7), &raw_payload[..]));
+        }
+        other => panic!("expected versioned reply, got {other:?}"),
+    }
+
+    // Versioned GET_RANGE uses exact logical user byte offset.
+    let mut range_req = Vec::with_capacity(32);
+    range_req.extend_from_slice(&key);
+    range_req.extend_from_slice(&5u64.to_le_bytes());
+    range_req.extend_from_slice(&8u32.to_le_bytes());
+    match get_range_ver.handle(&make_req(OP_POOL_GET_RANGE_VER, 0, &range_req)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(decode_ver_reply(&body), ((9, 7), &raw_payload[5..13]));
+        }
+        other => panic!("expected versioned range reply, got {other:?}"),
+    }
+
+    // Unversioned overwrite resets version to (0, 0).
+    let mut overwrite = Vec::with_capacity(20 + 5);
+    overwrite.extend_from_slice(&key);
+    overwrite.extend_from_slice(b"fresh");
+    assert!(matches!(
+        put.handle(&make_req(OP_POOL_PUT, 2, &overwrite)),
+        HandlerOutcome::Reply(Reply::Ok { .. })
+    ));
+    match get_ver.handle(&make_req(OP_POOL_GET_VER, 0, &key)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(decode_ver_reply(&body), ((0, 0), &b"fresh"[..]));
+        }
+        other => panic!("expected reset version (0, 0), got {other:?}"),
+    }
+
+    // Delete clears entry and version.
+    assert!(matches!(
+        del.handle(&make_req(OP_POOL_DELETE, 2, &key)),
+        HandlerOutcome::Reply(Reply::Ok { .. })
+    ));
+    match get_ver.handle(&make_req(OP_POOL_GET_VER, 0, &key)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+        }
+        other => panic!("expected CODE_NOT_FOUND after delete, got {other:?}"),
+    }
+}
+
+#[test]
+fn pool_versioned_opcodes_extent_fs_durable_reopen() {
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extent_pool_ver.img");
+    let cfg = diskio::ExtentFormatConfig {
+        device_class: diskio::DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 8192,
+        unit_count: 8,
+        shard_meta_len: 1024 * 1024,
+    };
+    diskio::format_extent_store(&path, &cfg).expect("format extent store");
+
+    fn make_req(op: u8, epoch: u64, payload: &[u8]) -> Request<'_> {
+        Request {
+            op,
+            flags: 0,
+            tenant: 0,
+            epoch,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload,
+            segments: None,
+        }
+    }
+
+    let pool_id = 11u32;
+    let id = [0x77u8; 16];
+    let raw_payload = b"MZVR-durable-user-bytes-0123456789";
+    let mut key = Vec::with_capacity(20);
+    key.extend_from_slice(&pool_id.to_le_bytes());
+    key.extend_from_slice(&id);
+
+    {
+        let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("open extent store");
+        let fs = Arc::new(extent_fs::ExtentFs::new(lanes.pop().unwrap(), 1));
+        let table = Arc::new(PoolChunkTable::new());
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+        let mut put_ver = PoolPutVersioned {
+            fs: Arc::clone(&fs),
+            table,
+            fence,
+            lane_count: 1,
+            seg_scratch: Vec::new(),
+        };
+        let mut body = Vec::with_capacity(32 + raw_payload.len());
+        body.extend_from_slice(&key);
+        body.extend_from_slice(&42u64.to_le_bytes());
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(raw_payload);
+        assert!(matches!(
+            put_ver.handle(&make_req(OP_POOL_PUT_VER, 1, &body)),
+            HandlerOutcome::Reply(Reply::Ok { .. })
+        ));
+        drop(put_ver);
+        drop(fs);
+        mgr.shutdown();
+    }
+
+    {
+        let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("reopen extent store");
+        let fs = Arc::new(extent_fs::ExtentFs::new(lanes.pop().unwrap(), 1));
+        let table = Arc::new(PoolChunkTable::new());
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+        let mut get = PoolGet {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            lane_count: 1,
+        };
+        let mut get_ver = PoolGetVersioned {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            lane_count: 1,
+        };
+        let mut get_range_ver = PoolGetRangeVersioned {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            lane_count: 1,
+        };
+        let mut put = PoolPut {
+            fs: Arc::clone(&fs),
+            table,
+            fence,
+            lane_count: 1,
+            seg_scratch: Vec::new(),
+        };
+
+        // Raw GET returns exact unprefixed bytes.
+        match get.handle(&make_req(OP_POOL_GET, 0, &key)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), raw_payload),
+            other => panic!("expected raw bytes after reopen, got {other:?}"),
+        }
+        // Versioned GET returns persisted (42, 3) + raw bytes.
+        match get_ver.handle(&make_req(OP_POOL_GET_VER, 0, &key)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(decode_ver_reply(&body), ((42, 3), &raw_payload[..]));
+            }
+            other => panic!("expected versioned bytes after reopen, got {other:?}"),
+        }
+        // Versioned GET_RANGE uses exact logical user byte offset.
+        let mut range_req = Vec::with_capacity(32);
+        range_req.extend_from_slice(&key);
+        range_req.extend_from_slice(&0u64.to_le_bytes());
+        range_req.extend_from_slice(&4u32.to_le_bytes());
+        match get_range_ver.handle(&make_req(OP_POOL_GET_RANGE_VER, 0, &range_req)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(decode_ver_reply(&body), ((42, 3), b"MZVR".as_slice()));
+            }
+            other => panic!("expected versioned range reply after reopen, got {other:?}"),
+        }
+
+        // Unversioned overwrite resets version to (0, 0).
+        let mut overwrite = Vec::with_capacity(20 + 9);
+        overwrite.extend_from_slice(&key);
+        overwrite.extend_from_slice(b"overwrite");
+        assert!(matches!(
+            put.handle(&make_req(OP_POOL_PUT, 1, &overwrite)),
+            HandlerOutcome::Reply(Reply::Ok { .. })
+        ));
+        match get_ver.handle(&make_req(OP_POOL_GET_VER, 0, &key)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(decode_ver_reply(&body), ((0, 0), b"overwrite".as_slice()));
+            }
+            other => panic!("expected version reset to (0, 0), got {other:?}"),
+        }
+
+        drop(get);
+        drop(get_ver);
+        drop(get_range_ver);
+        drop(put);
+        drop(fs);
         mgr.shutdown();
     }
 }

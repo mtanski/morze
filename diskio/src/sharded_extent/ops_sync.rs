@@ -17,6 +17,25 @@ use super::{
 };
 
 impl LaneExtentStore {
+    /// Allocate a unit from a detached (non-lane) synchronous helper, briefly
+    /// waiting for an in-flight `UnitManager` refill instead of spuriously
+    /// returning `WouldBlock`.
+    fn alloc_unit_detached(&mut self) -> io::Result<UnitId> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.alloc_unit_no_spin() {
+                Ok(u) => return Ok(u),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::yield_now();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Create an empty chunk in `shard` (pool 0). Refuses with `StorageFull` if
     /// the shard's metadata allocation exceeds 90% of `shard_meta_len`.
     pub fn create(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
@@ -119,7 +138,7 @@ impl LaneExtentStore {
                 let ext_idx = (cur_off / unit_sz) as usize;
                 let in_unit = cur_off % unit_sz;
                 if ext_idx >= meta.extents.len() {
-                    let unit = self.alloc_unit_no_spin()?;
+                    let unit = self.alloc_unit_detached()?;
                     meta.extents.push(unit);
                     new_units.push(unit);
                 }
@@ -427,7 +446,7 @@ impl LaneExtentStore {
         self.put_whole_in_pool(shard, 0, chunk_id, data)
     }
 
-    /// Whole-chunk put helper in `(shard, pool_id)`.
+    /// Whole-chunk put helper in `(shard, pool_id)` with version `(0, 0)`.
     pub fn put_whole_in_pool(
         &mut self,
         shard: u16,
@@ -435,7 +454,19 @@ impl LaneExtentStore {
         chunk_id: ChunkId,
         data: &[u8],
     ) -> io::Result<()> {
-        reactor::assert_not_in_reactor_lane("LaneExtentStore::put_whole_in_pool");
+        self.put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), data)
+    }
+
+    /// Whole-chunk put helper in `(shard, pool_id)` with out-of-band version metadata.
+    pub fn put_whole_versioned_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        version: (u64, u32),
+        data: &[u8],
+    ) -> io::Result<()> {
+        reactor::assert_not_in_reactor_lane("LaneExtentStore::put_whole_versioned_in_pool");
         if self.dev.attached() {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
@@ -445,6 +476,11 @@ impl LaneExtentStore {
         self.create_in_pool(shard, pool_id, chunk_id)?;
         if !data.is_empty() {
             self.append_in_pool(shard, pool_id, chunk_id, 0, data)?;
+        }
+        if version != (0, 0) {
+            if let Some(meta) = self.index.get_mut(&(shard, pool_id, chunk_id)) {
+                meta.version = version;
+            }
         }
         self.seal_in_pool(shard, pool_id, chunk_id)
     }
