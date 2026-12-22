@@ -6,6 +6,7 @@ members = [
     "blocks/logging",
     "blocks/mdb",
     "blocks/metrics",
+    "blocks/placement",
     "diskio",
     "laneio",
     "reactor",
