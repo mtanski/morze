@@ -26,7 +26,7 @@ pub use server::{LfsConfig, LfsHandle, LfsServer};
 pub use shard::{ShardEngine, SubtreeSnapshot};
 pub use shard_table::{
     abort_split, acquire_shard_lease, begin_merge, begin_split, commit_merge, commit_split,
-    init_fs_root, lease_key, load_shard_table, node_key, rotate_wal_chunk, shard_key,
+    init_fs_root, lease_key, load_shard_table, node_key, shard_key,
     update_shard_checkpoint, FsShardId, FsShardRecord, InodeId, ShardState,
 };
 pub use snode_store::SnodeShardStore;

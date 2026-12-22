@@ -548,3 +548,83 @@ fn read_missing_sealed_segment_returns_missing_segment_error() {
         }
     );
 }
+
+#[test]
+fn missing_prior_unsealed_segment_fails_loudly_on_open_and_read() {
+    let mut ms = SimManifestStore::default();
+    let mut cs = SimChunkStore::default();
+    let cfg = test_cfg(64 * 1024, 4096);
+
+    let mut writer = LogWriter::open("lost-unsealed", 1, cfg.clone(), 1_000, 0, &mut ms, &mut cs)
+        .expect("open writer");
+    let seg0_id = writer.manifest().segments[0].seg_id;
+    let seg0_chunk = writer.manifest().segments[0].chunk_id;
+    assert_eq!(writer.append(b"committed-0", &mut ms, &mut cs).unwrap(), 0);
+
+    // Persist the updated manifest with byte_len > 0 and end_lsn = Some(0),
+    // still unsealed, then delete the underlying chunk to simulate data loss.
+    let persisted = writer.manifest().clone();
+    assert!(!persisted.segments[0].sealed);
+    assert!(persisted.segments[0].byte_len > 0);
+    assert_eq!(persisted.segments[0].end_lsn, Some(0));
+    ms.manifests.insert("lost-unsealed".to_owned(), persisted);
+    drop(writer);
+    cs.delete_chunk(7, seg0_chunk).unwrap();
+
+    // LogReader::read_from must fail loudly with MissingSegment.
+    let reader = LogReader::open("lost-unsealed", 4096, &ms).unwrap();
+    let read_err = reader.read_from(0, 10, &cs).unwrap_err();
+    assert_eq!(
+        read_err,
+        LogError::MissingSegment {
+            seg_id: seg0_id,
+            chunk_id: seg0_chunk,
+        }
+    );
+
+    // LogWriter::open must fail loudly with MissingSegment instead of sealing empty.
+    let open_err = match LogWriter::open("lost-unsealed", 2, cfg, 1_000, 2_000, &mut ms, &mut cs) {
+        Ok(_) => panic!("expected MissingSegment on LogWriter::open"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        open_err,
+        LogError::MissingSegment {
+            seg_id: seg0_id,
+            chunk_id: seg0_chunk,
+        }
+    );
+}
+
+#[test]
+fn empty_unwritten_tail_opens_and_reads_cleanly() {
+    let mut ms = SimManifestStore::default();
+    let mut cs = SimChunkStore::default();
+    let cfg = test_cfg(64 * 1024, 4096);
+
+    // Open a writer that never appends to its active segment (chunk never created).
+    let writer = LogWriter::open("empty-tail", 1, cfg.clone(), 1_000, 0, &mut ms, &mut cs)
+        .expect("open initial writer");
+    let seg0_chunk = writer.manifest().segments[0].chunk_id;
+    assert!(!writer.manifest().segments[0].sealed);
+    assert_eq!(writer.manifest().segments[0].byte_len, 0);
+    assert_eq!(writer.manifest().segments[0].end_lsn, None);
+    assert!(!cs.has_chunk(7, seg0_chunk));
+    drop(writer);
+
+    // Reader treats the never-written final unsealed segment as empty.
+    let reader = LogReader::open("empty-tail", 4096, &ms).unwrap();
+    assert!(reader.read_from(0, 10, &cs).unwrap().is_empty());
+
+    // A new writer after lease expiry still opens cleanly.
+    let mut recovered = LogWriter::open("empty-tail", 2, cfg, 1_000, 2_000, &mut ms, &mut cs)
+        .expect("open recovered writer on empty tail");
+    assert_eq!(recovered.next_lsn(), 0);
+    assert_eq!(recovered.append(b"first", &mut ms, &mut cs).unwrap(), 0);
+    recovered.close(&mut ms, &mut cs).unwrap();
+
+    let reader = LogReader::open("empty-tail", 4096, &ms).unwrap();
+    let recs = reader.read_from(0, 10, &cs).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].payload, b"first");
+}

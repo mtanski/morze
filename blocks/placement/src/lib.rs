@@ -161,7 +161,11 @@ pub fn rank_candidates(
     let mut scored: Vec<(f64, u64, usize)> = Vec::with_capacity(candidates.len());
     for (idx, cand) in candidates.iter().enumerate() {
         let u = hash_unit_open_01(seed_a, seed_b, cand.id);
-        let weight = cand.weight.max(1.0);
+        let weight = if cand.weight.is_finite() && cand.weight >= 1.0 {
+            cand.weight
+        } else {
+            1.0
+        };
         let score = weight / (-u.ln());
         scored.push((score, cand.id, idx));
     }
@@ -402,5 +406,31 @@ mod tests {
         assert!(audit.feasible);
         assert_eq!(audit.dimensions[0].max_observed, 1);
         assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn non_finite_and_sub_unit_weights_sanitized_to_one() {
+        let candidates = vec![
+            PlacementCandidate {
+                id: 1,
+                weight: f64::NAN,
+                domains: vec![],
+                fallback_domain: "d1".to_string(),
+            },
+            PlacementCandidate {
+                id: 2,
+                weight: f64::INFINITY,
+                domains: vec![],
+                fallback_domain: "d2".to_string(),
+            },
+            PlacementCandidate {
+                id: 3,
+                weight: -5.0,
+                domains: vec![],
+                fallback_domain: "d3".to_string(),
+            },
+        ];
+        let selected = rank_candidates(1, 0, &candidates, &[], None, Some(3));
+        assert_eq!(selected.len(), 3);
     }
 }

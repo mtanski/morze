@@ -115,7 +115,6 @@ impl RepairWorker {
                 pool_id,
                 chunk_id,
                 pg_id,
-                bad_devices,
                 ..
             } => repair_ec_chunk(
                 &codec,
@@ -126,14 +125,12 @@ impl RepairWorker {
                 *pool_id,
                 *chunk_id,
                 *pg_id,
-                bad_devices,
                 &source_devices,
                 &live_devices,
             ),
             RepairTarget::Pg {
                 pool_id,
                 pg_id,
-                failed_devices,
                 ..
             } => {
                 let pg_count = map
@@ -165,7 +162,6 @@ impl RepairWorker {
                         *pool_id,
                         cid,
                         *pg_id,
-                        failed_devices,
                         &source_devices,
                         &live_devices,
                     )?;
@@ -315,7 +311,6 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
     pool_id: PoolId,
     chunk_id: ChunkId,
     pg_id: PgId,
-    bad_devices: &[DeviceId],
     source_devices: &[DeviceId],
     live_devices: &[DeviceId],
 ) -> Result<u64, RepairError> {
@@ -358,17 +353,49 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
         ))
     })?;
 
-    let targets = select_repair_targets(
-        map,
-        pool_id,
-        pg_id,
-        bad_devices,
-        &existing_holders,
-        live_devices,
-    );
+    let ideal = rank_drives(map, pool_id, pg_id).map_err(|e| {
+        RepairError::Execution(format!(
+            "rank_drives failed for pool {pool_id} pg {pg_id}: {e}"
+        ))
+    })?;
+
+    let mut used: Vec<DeviceId> = existing_holders;
+    let mut assigned: Vec<(usize, Option<DeviceId>)> =
+        reconstructed.into_iter().map(|idx| (idx, None)).collect();
+
+    // First pass: place missing shards at their ideal placement slot if live and unused.
+    for (shard_idx, slot) in &mut assigned {
+        if let Some(target) = ideal.get(*shard_idx) {
+            if live_devices.contains(&target.device_id) && !used.contains(&target.device_id) {
+                used.push(target.device_id);
+                *slot = Some(target.device_id);
+            }
+        }
+    }
+
+    // Second pass: place remaining missing shards on the next unused live device.
+    let mut placements: Vec<(usize, DeviceId)> = Vec::with_capacity(assigned.len());
+    for (shard_idx, slot) in assigned {
+        let dst = match slot {
+            Some(d) => d,
+            None => live_devices
+                .iter()
+                .copied()
+                .find(|d| !used.contains(d))
+                .ok_or_else(|| {
+                    RepairError::Execution(format!(
+                        "EC({k},{m}) insufficient live targets for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
+                    ))
+                })?,
+        };
+        if !used.contains(&dst) {
+            used.push(dst);
+        }
+        placements.push((shard_idx, dst));
+    }
 
     let mut repaired = 0u64;
-    for (shard_idx, dst) in reconstructed.into_iter().zip(targets) {
+    for (shard_idx, dst) in placements {
         let shard_bytes = shards[shard_idx].as_deref().expect("reconstructed shard");
         store.put_to_device(pool_id, dst, chunk_id, shard_bytes)?;
         if !store.verify_chunk(pool_id, dst, chunk_id, shard_bytes) {

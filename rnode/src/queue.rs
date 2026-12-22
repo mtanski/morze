@@ -231,14 +231,15 @@ pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
             failed_devices.sort_unstable();
             failed_devices.dedup();
 
-            if failed_devices.is_empty() {
+            let missing_slots = total.saturating_sub(ideal_drives.len()) + failed_devices.len();
+            if missing_slots == 0 {
                 continue;
             }
 
-            let denom = ideal_drives.len().max(1);
-            let surviving = ideal_drives.len().saturating_sub(failed_devices.len()) as u8;
+            let denom = total.max(1);
+            let surviving = total.saturating_sub(missing_slots) as u8;
             let domain_risk_bps =
-                ((failed_devices.len() as u64 * 10_000) / denom as u64).min(10_000) as u16;
+                ((missing_slots as u64 * 10_000) / denom as u64).min(10_000) as u16;
             let job_id = format!("pg-{}-{pg_id}", pool.pool_id);
             let target = RepairTarget::Pg {
                 pool_id: pool.pool_id,

@@ -57,15 +57,40 @@ impl LogWriter {
 
         let mut next_lsn = manifest.trimmed_lsn;
 
-        for seg in &mut manifest.segments {
+        let seg_count = manifest.segments.len();
+        for (idx, seg) in manifest.segments.iter_mut().enumerate() {
+            let is_last = idx + 1 == seg_count;
+            let must_exist = seg.byte_len > 0 || seg.end_lsn.is_some() || !is_last;
             if !seg.sealed {
                 let sealed_len = match chunk_store.seal_chunk(seg.pool_id, seg.chunk_id, epoch) {
                     Ok(len) => len,
+                    Err(LogError::MissingSegment { .. }) => {
+                        if must_exist {
+                            return Err(LogError::MissingSegment {
+                                seg_id: seg.seg_id,
+                                chunk_id: seg.chunk_id,
+                            });
+                        }
+                        0
+                    }
                     Err(LogError::Io(ref msg)) if msg.to_ascii_lowercase().contains("not found") => {
+                        if must_exist {
+                            return Err(LogError::MissingSegment {
+                                seg_id: seg.seg_id,
+                                chunk_id: seg.chunk_id,
+                            });
+                        }
                         0
                     }
                     Err(e) => return Err(e),
                 };
+
+                if sealed_len == 0 && must_exist {
+                    return Err(LogError::MissingSegment {
+                        seg_id: seg.seg_id,
+                        chunk_id: seg.chunk_id,
+                    });
+                }
 
                 let (valid_len, last_lsn) =
                     reconcile_segment(seg.pool_id, seg.chunk_id, sealed_len, cfg.max_rpc_bytes, chunk_store)?;

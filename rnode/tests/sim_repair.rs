@@ -696,11 +696,16 @@ fn ec_5_2_repair_reconstructs_two_missing_shards() {
 
     let mut store = SimStore::new();
     let chunk_id: ChunkId = 5001;
-    let missing_devs = [2u64, 6u64]; // shard indices 1 and 5
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let missing_indices = [1usize, 5usize];
+    let missing_devs: Vec<DeviceId> = missing_indices
+        .iter()
+        .map(|&idx| ideal[idx].device_id)
+        .collect();
     for (idx, shard) in shards.iter().enumerate() {
-        let dev_id = (idx + 1) as u64;
-        if !missing_devs.contains(&dev_id) {
-            store.seed(1, dev_id, chunk_id, shard.clone());
+        if !missing_indices.contains(&idx) {
+            store.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
         }
     }
 
@@ -710,8 +715,8 @@ fn ec_5_2_repair_reconstructs_two_missing_shards() {
         RepairTarget::Chunk {
             pool_id: 1,
             chunk_id,
-            pg_id: chunk_pg(chunk_id, 16),
-            bad_devices: missing_devs.to_vec(),
+            pg_id,
+            bad_devices: missing_devs,
             protection: ec_5_2,
         },
         5,
@@ -729,8 +734,10 @@ fn ec_5_2_repair_reconstructs_two_missing_shards() {
     assert_eq!(done.status, RepairStatus::Completed);
     assert_eq!(done.repaired_chunks, 2);
 
-    let recovered: Vec<Option<Vec<u8>>> = (1..=total)
-        .map(|d| store.get_from_device(1, d, chunk_id))
+    let recovered: Vec<Option<Vec<u8>>> = ideal
+        .iter()
+        .take(total as usize)
+        .map(|t| store.get_from_device(1, t.device_id, chunk_id))
         .collect();
     assert!(recovered.iter().all(|s| s.is_some()));
     let decoded = decode_stripe(&codec, &recovered).unwrap();
@@ -756,11 +763,16 @@ fn ec_10_3_repair_reconstructs_three_missing_shards() {
 
     let mut store = SimStore::new();
     let chunk_id: ChunkId = 10_003;
-    let missing_devs = [1u64, 5u64, 12u64]; // shard indices 0, 4, 11
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let missing_indices = [0usize, 4usize, 11usize];
+    let missing_devs: Vec<DeviceId> = missing_indices
+        .iter()
+        .map(|&idx| ideal[idx].device_id)
+        .collect();
     for (idx, shard) in shards.iter().enumerate() {
-        let dev_id = (idx + 1) as u64;
-        if !missing_devs.contains(&dev_id) {
-            store.seed(1, dev_id, chunk_id, shard.clone());
+        if !missing_indices.contains(&idx) {
+            store.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
         }
     }
 
@@ -770,8 +782,8 @@ fn ec_10_3_repair_reconstructs_three_missing_shards() {
         RepairTarget::Chunk {
             pool_id: 1,
             chunk_id,
-            pg_id: chunk_pg(chunk_id, 16),
-            bad_devices: missing_devs.to_vec(),
+            pg_id,
+            bad_devices: missing_devs,
             protection: ec_10_3,
         },
         10,
@@ -789,8 +801,10 @@ fn ec_10_3_repair_reconstructs_three_missing_shards() {
     assert_eq!(done.status, RepairStatus::Completed);
     assert_eq!(done.repaired_chunks, 3);
 
-    let recovered: Vec<Option<Vec<u8>>> = (1..=total)
-        .map(|d| store.get_from_device(1, d, chunk_id))
+    let recovered: Vec<Option<Vec<u8>>> = ideal
+        .iter()
+        .take(total as usize)
+        .map(|t| store.get_from_device(1, t.device_id, chunk_id))
         .collect();
     assert!(recovered.iter().all(|s| s.is_some()));
     let decoded = decode_stripe(&codec, &recovered).unwrap();
@@ -845,4 +859,141 @@ fn ec_5_2_repair_fails_cleanly_with_three_missing_shards() {
     let mut worker = RepairWorker::new(3).with_pool(1).with_ec(true);
     let err = worker.tick(100, 1000, &mut coord, &mut store).unwrap_err();
     assert!(matches!(err, RepairError::Execution(_)), "got {err:?}");
+}
+
+#[test]
+fn ec_repair_errors_when_targets_insufficient_for_missing_shards() {
+    let k = 5u8;
+    let m = 2u8;
+    let total = (k + m) as u64;
+    let ec_5_2 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(total, 1);
+    coord.add_pool(1, "ec-5-2", 16, ec_5_2);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload = b"insufficient-targets-ec-5-2-payload".to_vec();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let mut store = SimStore::new();
+    let chunk_id: ChunkId = 5004;
+    let missing_devs = [2u64, 6u64]; // shard indices 1 and 5
+    for (idx, shard) in shards.iter().enumerate() {
+        let dev_id = (idx + 1) as u64;
+        if !missing_devs.contains(&dev_id) {
+            store.seed(1, dev_id, chunk_id, shard.clone());
+        }
+    }
+
+    // Mark the two missing devices Out so all 5 live devices already hold a shard
+    // and there are 0 unused live targets left for the 2 reconstructed shards.
+    for &dev_id in &missing_devs {
+        coord
+            .propose(CnodeCommand::SetDeviceState {
+                node_id: dev_id,
+                device_id: dev_id,
+                state: DeviceState::Out,
+            })
+            .unwrap();
+    }
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-5-2-no-targets".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id: chunk_pg(chunk_id, 16),
+            bad_devices: missing_devs.to_vec(),
+            protection: ec_5_2,
+        },
+        5,
+        2857,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(4).with_pool(1).with_ec(true);
+    let err = worker.tick(100, 1000, &mut coord, &mut store).unwrap_err();
+    assert!(matches!(err, RepairError::Execution(_)), "got {err:?}");
+}
+
+#[test]
+fn ec_repair_places_reconstructed_shard_at_placement_position() {
+    let k = 5u8;
+    let m = 2u8;
+    let total = (k + m) as usize;
+    let ec_5_2 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    // 9 nodes gives 2 spare live devices beyond the 7 placement slots.
+    let mut coord = SimCoord::new(9, 1);
+    coord.add_pool(1, "ec-5-2", 16, ec_5_2);
+
+    let chunk_id: ChunkId = 5005;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    assert!(ideal.len() >= total);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(13) & 0xFF) as u8).collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let missing_indices = [1usize, 5usize];
+    let mut store = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if !missing_indices.contains(&idx) {
+            store.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    let bad_devices: Vec<DeviceId> = missing_indices
+        .iter()
+        .map(|&idx| ideal[idx].device_id)
+        .collect();
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-5-2-placement".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices,
+            protection: ec_5_2,
+        },
+        5,
+        2857,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(5).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 2);
+
+    for &idx in &missing_indices {
+        let dev = ideal[idx].device_id;
+        let got = store
+            .get_from_device(1, dev, chunk_id)
+            .expect("missing shard should be restored at its ideal device");
+        assert_eq!(got, shards[idx], "shard {idx} landed on wrong device {dev}");
+    }
+    for spare in &ideal[total..] {
+        assert!(
+            store.get_from_device(1, spare.device_id, chunk_id).is_none(),
+            "spare device {} should not receive a shard when ideal slots are live",
+            spare.device_id
+        );
+    }
 }

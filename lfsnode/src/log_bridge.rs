@@ -82,10 +82,10 @@ impl LogChunkStore for ShardLogChunkStore<'_> {
     ) -> Result<Vec<u8>, LogError> {
         match self.0.get_range(pool_id, chunk_id, offset, len) {
             Ok(bytes) => Ok(bytes),
-            // Returning empty lets `LogReader` treat unwritten active segments as
-            // empty while still returning `LogError::MissingSegment` for sealed
-            // segments with `byte_len > 0`.
-            Err(StoreError::NotFound { .. }) => Ok(Vec::new()),
+            Err(StoreError::NotFound { .. }) => Err(LogError::MissingSegment {
+                seg_id: 0,
+                chunk_id,
+            }),
             Err(e) => Err(LogError::Io(e.to_string())),
         }
     }

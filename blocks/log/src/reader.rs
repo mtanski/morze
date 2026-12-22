@@ -70,13 +70,17 @@ impl LogReader {
         let mut out = Vec::new();
         let mut buf = Vec::new();
 
-        for seg in &manifest.segments {
+        let seg_count = manifest.segments.len();
+        for (idx, seg) in manifest.segments.iter().enumerate() {
             if out.len() >= max_records {
                 break;
             }
             if seg.end_lsn.is_some_and(|e| e < start_lsn) {
                 continue;
             }
+
+            let is_unwritten_tail =
+                !seg.sealed && seg.byte_len == 0 && seg.end_lsn.is_none() && idx + 1 == seg_count;
 
             buf.clear();
             let mut offset = 0u64;
@@ -90,9 +94,21 @@ impl LogReader {
                     self.max_rpc_bytes
                 };
 
-                let part = chunk_store.get_range(seg.pool_id, seg.chunk_id, offset, to_read)?;
+                let part = match chunk_store.get_range(seg.pool_id, seg.chunk_id, offset, to_read) {
+                    Ok(bytes) => bytes,
+                    Err(LogError::MissingSegment { .. }) => {
+                        if is_unwritten_tail && offset == 0 {
+                            break;
+                        }
+                        return Err(LogError::MissingSegment {
+                            seg_id: seg.seg_id,
+                            chunk_id: seg.chunk_id,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
                 if part.is_empty() {
-                    if seg.sealed && seg.byte_len > 0 {
+                    if (seg.sealed && seg.byte_len > 0) || (offset == 0 && !is_unwritten_tail) {
                         return Err(LogError::MissingSegment {
                             seg_id: seg.seg_id,
                             chunk_id: seg.chunk_id,

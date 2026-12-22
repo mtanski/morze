@@ -3,7 +3,7 @@
 pub mod log_adapter;
 pub use log_adapter::LfsManifestStore;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,7 @@ use lfsnode::shard_table::{self, FsShardId, FsShardRecord, InodeId};
 use lfsnode::wire::{
     FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_REQ, OP_LFS_STATUS,
 };
-use lfsnode::{check_cluster, CnodeCoordClient, FsckReport, SnodeShardStore};
+use lfsnode::{check_cluster, CnodeCoordClient, FsckIssue, FsckReport, SnodeShardStore};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_snode_client::{SnodeClient, SnodeClientError};
 use shinkansen::bearer::BatchIoUring;
@@ -392,6 +392,49 @@ impl FsClient {
         let coord = CnodeCoordClient::from_anchor(&self.anchor)?;
         let store = SnodeShardStore::from_anchor(&self.anchor)?;
         Ok(check_cluster(&coord, &store))
+    }
+
+    /// Reclaim leaked metadata and data chunks confirmed by two `fsck` passes.
+    ///
+    /// Runs a second `self.fsck()` pass, intersects `LeakedMetaChunk` and
+    /// `LeakedDataChunk` entries across both reports so in-flight writes are
+    /// not touched, and deletes each confirmed orphan via `delete_protected`
+    /// using the pool's `default_protection` from `ClusterMap`.
+    pub fn gc_leaked_chunks(&mut self, first_report: &FsckReport) -> Result<u64, FsClientError> {
+        let second_report = self.fsck()?;
+        let collect_leaked = |report: &FsckReport| -> BTreeSet<(PoolId, ChunkId)> {
+            report
+                .issues
+                .iter()
+                .filter_map(|issue| match *issue {
+                    FsckIssue::LeakedMetaChunk { pool_id, chunk_id }
+                    | FsckIssue::LeakedDataChunk { pool_id, chunk_id } => Some((pool_id, chunk_id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first_leaked = collect_leaked(first_report);
+        let second_leaked = collect_leaked(&second_report);
+        let confirmed: Vec<(PoolId, ChunkId)> = first_leaked
+            .intersection(&second_leaked)
+            .copied()
+            .collect();
+        if confirmed.is_empty() {
+            return Ok(0);
+        }
+
+        let map = self.cnode.get_map(0)?;
+        self.snode.refresh_map()?;
+        let mut deleted = 0u64;
+        for (pool_id, chunk_id) in confirmed {
+            let Some(pool) = map.pools.get(&pool_id) else {
+                continue;
+            };
+            self.snode
+                .delete_protected(pool_id, chunk_id, &pool.policy.default_protection)?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// Resolve a path to `(parent_shard, parent_inode, leaf_name)`.

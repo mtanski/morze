@@ -14,6 +14,9 @@ pub const MZEC_VERSION: u8 = 1;
 /// Fixed byte length of the `MZEC` shard header.
 pub const MZEC_HEADER_LEN: usize = 16;
 
+/// Maximum permitted payload size in bytes for a single encoded EC shard.
+pub const MAX_EC_SHARD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Parsed 16-byte `MZEC` shard header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardHeader {
@@ -93,6 +96,9 @@ pub fn encode_stripe(codec: &dyn EcCodec, data: &[u8]) -> Result<Vec<Vec<u8>>, E
     } else {
         data.len().div_ceil(k)
     };
+    if shard_len > MAX_EC_SHARD_BYTES {
+        return Err(EcError::BadHeader("shard size exceeds MAX_EC_SHARD_BYTES"));
+    }
 
     let mut data_bufs = Vec::with_capacity(k);
     for i in 0..k {

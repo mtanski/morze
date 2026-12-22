@@ -34,7 +34,6 @@ pub struct FsShardRecord {
     pub state: ShardState,
     pub meta_pool_id: PoolId,
     pub checkpoint_chunk: Option<ChunkId>,
-    pub wal_chunks: Vec<ChunkId>,
     pub applied_lsn: u64,
     pub next_inode_lo: InodeId,
     pub next_inode_hi: InodeId,
@@ -101,7 +100,6 @@ pub fn init_fs_root(
         state: ShardState::Active,
         meta_pool_id,
         checkpoint_chunk: None,
-        wal_chunks: Vec::new(),
         applied_lsn: 0,
         next_inode_lo: root_inode + 1,
         next_inode_hi: 1u64 << 32,
@@ -121,16 +119,16 @@ pub fn init_fs_root(
 ///
 /// If the lease epoch advances (new acquisition or takeover after expiry), uses a
 /// `KvTxn` gated on `LeaseEpochEq` to update `lease_epoch`, `leader_lfsnode`,
-/// `lease_until_ms`, and append `new_wal_chunk` to `wal_chunks`.
+/// and `lease_until_ms`.
 /// If the lease epoch is unchanged (renewal by the same owner), updates
-/// `lease_until_ms` if needed without rotating the WAL chunk.
+/// `lease_until_ms` if needed.
 pub fn acquire_shard_lease(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
     lfsnode_id: NodeId,
     lease_until_ms: u64,
     now_ms: u64,
-    new_wal_chunk: ChunkId,
+    _new_wal_chunk: ChunkId,
 ) -> Result<FsShardRecord, FsError> {
     let pre_map = coord.get_map()?;
     let pre_rec = get_shard_record(&pre_map, shard_id)?;
@@ -160,7 +158,6 @@ pub fn acquire_shard_lease(
         rec.lease_epoch = lease.lease_epoch;
         rec.leader_lfsnode = Some(lfsnode_id);
         rec.lease_until_ms = lease_until_ms;
-        rec.wal_chunks.push(new_wal_chunk);
         coord.propose(CnodeCommand::KvTxn {
             compares: vec![KvCompare::LeaseEpochEq {
                 lease_key: lkey.clone(),
@@ -190,25 +187,19 @@ pub fn acquire_shard_lease(
     Ok(rec)
 }
 
-/// Update a shard's checkpoint chunk, trim obsolete WAL chunks, and optionally
-/// append a new active WAL chunk. Fenced by `LeaseEpochEq`.
+/// Update a shard's checkpoint chunk and `applied_lsn`. Fenced by `LeaseEpochEq`.
 pub fn update_shard_checkpoint(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
     lease_epoch: u64,
     checkpoint_chunk: ChunkId,
-    trim_wal_count: usize,
-    new_wal_chunk: Option<ChunkId>,
+    _trim_wal_count: usize,
+    _new_wal_chunk: Option<ChunkId>,
     applied_lsn: u64,
 ) -> Result<(), FsError> {
     let map = coord.get_map()?;
     let mut rec = get_shard_record(&map, shard_id)?;
     rec.checkpoint_chunk = Some(checkpoint_chunk);
-    let trim = trim_wal_count.min(rec.wal_chunks.len());
-    rec.wal_chunks.drain(0..trim);
-    if let Some(w) = new_wal_chunk {
-        rec.wal_chunks.push(w);
-    }
     rec.applied_lsn = applied_lsn;
 
     let lkey = lease_key(shard_id);
@@ -252,32 +243,6 @@ pub fn begin_split(
         ops: vec![KvOp::Put {
             key: shard_key(parent_shard),
             value: encode_record(&parent)?,
-            lease_key: Some(lkey),
-        }],
-    })?;
-    Ok(())
-}
-
-/// Append a fresh WAL chunk to `shard_id`'s `wal_chunks` list (used when
-/// rotating past a torn WAL tail during same-epoch recovery).
-pub fn rotate_wal_chunk(
-    coord: &dyn CoordClient,
-    shard_id: FsShardId,
-    lease_epoch: u64,
-    new_wal_chunk: ChunkId,
-) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut rec = get_shard_record(&map, shard_id)?;
-    rec.wal_chunks.push(new_wal_chunk);
-    let lkey = lease_key(shard_id);
-    coord.propose(CnodeCommand::KvTxn {
-        compares: vec![KvCompare::LeaseEpochEq {
-            lease_key: lkey.clone(),
-            epoch: lease_epoch,
-        }],
-        ops: vec![KvOp::Put {
-            key: shard_key(shard_id),
-            value: encode_record(&rec)?,
             lease_key: Some(lkey),
         }],
     })?;
@@ -340,7 +305,6 @@ pub fn commit_split(
         state: ShardState::Active,
         meta_pool_id,
         checkpoint_chunk: Some(child_checkpoint_chunk),
-        wal_chunks: Vec::new(),
         applied_lsn: child_applied_lsn,
         next_inode_lo: child_inode_lo,
         next_inode_hi: child_inode_hi,
@@ -427,7 +391,6 @@ pub fn commit_merge(
     }
     child.state = ShardState::Dissolved;
     child.checkpoint_chunk = None;
-    child.wal_chunks.clear();
 
     let p_lkey = lease_key(parent_shard);
     let c_lkey = lease_key(child_shard);

@@ -291,7 +291,11 @@ enum FsAction {
         protection: String,
     },
     /// Run cluster-wide filesystem consistency check
-    Check,
+    Check {
+        /// Reclaim leaked chunks confirmed by a second fsck pass
+        #[arg(long)]
+        gc: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1186,10 +1190,17 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 println!("reencoded {path} to {}", format_protection(&spec));
             }
         }
-        FsAction::Check => {
+        FsAction::Check { gc } => {
             let report = fs_client
                 .fsck()
                 .map_err(|e| format!("fs check failed: {e}"))?;
+            let reclaimed = if *gc {
+                fs_client
+                    .gc_leaked_chunks(&report)
+                    .map_err(|e| format!("fs check gc failed: {e}"))?
+            } else {
+                0
+            };
             let clean = report.is_clean();
             if json {
                 let issues: Vec<String> = report.issues.iter().map(|i| format!("{i:?}")).collect();
@@ -1200,6 +1211,7 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                         "shards_checked": report.shards_checked,
                         "inodes_checked": report.inodes_checked,
                         "issues": issues,
+                        "reclaimed_chunks": reclaimed,
                     }))
                     .map_err(|e| e.to_string())?
                 );
@@ -1213,6 +1225,9 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 );
                 for issue in &report.issues {
                     println!("  - {issue:?}");
+                }
+                if *gc {
+                    println!("reclaimed {reclaimed} leaked chunk(s)");
                 }
             }
             if !clean {

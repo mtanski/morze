@@ -816,6 +816,22 @@ impl SnodeClient {
 
     /// Erasure-coded PUT: encodes `data` into `k + m` framed `MZEC` shards and
     /// writes shard `i` to `targets[i]` via `OP_POOL_PUT`. Succeeds once at least
+    /// `k` targets acknowledge. Returns `degraded = true` when `acked < k + m`.
+    pub fn put_ec_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<bool, SnodeClientError> {
+        let (_acked, degraded) = self.put_ec_inner(pool_id, chunk_id, data, k, m, stripe_unit)?;
+        Ok(degraded)
+    }
+
+    /// Erasure-coded PUT: encodes `data` into `k + m` framed `MZEC` shards and
+    /// writes shard `i` to `targets[i]` via `OP_POOL_PUT`. Succeeds once at least
     /// `k` targets acknowledge.
     pub fn put_ec(
         &mut self,
@@ -826,6 +842,19 @@ impl SnodeClient {
         m: u8,
         stripe_unit: u32,
     ) -> Result<usize, SnodeClientError> {
+        let (acked, _degraded) = self.put_ec_inner(pool_id, chunk_id, data, k, m, stripe_unit)?;
+        Ok(acked)
+    }
+
+    fn put_ec_inner(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<(usize, bool), SnodeClientError> {
         let codec = RsCodec::new(k, m)?;
         let shards = encode_stripe(&codec, data)?;
         let protection = ProtectionSpec::Ec { k, m, stripe_unit };
@@ -856,7 +885,7 @@ impl SnodeClient {
             }
 
             if acked >= need {
-                return Ok(acked);
+                return Ok((acked, acked < total));
             }
             if stale && !refreshed {
                 refreshed = true;
@@ -1078,6 +1107,27 @@ impl SnodeClient {
             }
         }
         Ok(repaired)
+    }
+
+    /// Dispatch PUT on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`],
+    /// returning `degraded = true` when fewer than `full_n` targets acknowledged.
+    pub fn put_protected_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<bool, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Replicate { .. } => {
+                let full_n = full_replica_count(protection);
+                let acked = self.put_replicated(pool_id, chunk_id, data, protection)?;
+                Ok(acked < full_n)
+            }
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.put_ec_checked(pool_id, chunk_id, data, k, m, stripe_unit)
+            }
+        }
     }
 
     /// Dispatch PUT on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].

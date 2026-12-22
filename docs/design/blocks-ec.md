@@ -49,6 +49,17 @@ Helpers in `blocks/ec/src/stripe.rs`: `encode_stripe`, `decode_stripe`,
 `pack_stripe`, `unpack_stripe`, `parse_shard_header`, and
 `reconstruct_missing_shards`.
 
+`encode_stripe` enforces `MAX_EC_SHARD_BYTES` (64 MiB per shard) to bound
+per-stripe memory allocations.
+
+### Planned Next Step: `stripe_unit` Sub-Chunk Packing
+
+Currently, `encode_stripe` splits each chunk payload evenly into `k` contiguous
+shards of `div_ceil(len, k)` bytes. Sub-chunk packing using `stripe_unit`
+(interleaving fixed-size `stripe_unit` blocks across data shards so large chunks
+can be encoded and read in bounded sub-stripes without buffering the entire
+chunk) is planned as the next step.
+
 ## 3. Extensibility for LRC via `plan_repair` and `xor_parity`
 
 `EcCodec::plan_repair(missing, available)` decouples repair scheduling from
