@@ -2,6 +2,7 @@
 
 use cnode::placement::{chunk_pg, rank_drives};
 use cnode::{ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec};
+use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, RsCodec};
 
 use crate::model::{RepairJob, RepairTarget};
 use crate::queue::{claim_next_job, complete_job, RepairCoord, RepairError};
@@ -92,10 +93,85 @@ impl RepairWorker {
     ) -> Result<u64, RepairError> {
         match *job.target.protection() {
             ProtectionSpec::Replicate { .. } => self.execute_replicate(&job.target, coord, store),
-            ProtectionSpec::Ec { k, m, .. } => Err(RepairError::Execution(format!(
-                "EC({k},{m}) shard reconstruction not yet implemented for job {:?}",
-                job.job_id
-            ))),
+            ProtectionSpec::Ec { k, m, .. } => self.execute_ec(&job.target, k, m, coord, store),
+        }
+    }
+
+    fn execute_ec<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
+        &self,
+        target: &RepairTarget,
+        k: u8,
+        m: u8,
+        coord: &C,
+        store: &mut S,
+    ) -> Result<u64, RepairError> {
+        let codec = RsCodec::new(k, m)
+            .map_err(|e| RepairError::Execution(format!("invalid EC({k},{m}): {e}")))?;
+        let map = coord.get_map();
+        let (source_devices, live_devices) = collect_devices(map);
+
+        match target {
+            RepairTarget::Chunk {
+                pool_id,
+                chunk_id,
+                pg_id,
+                bad_devices,
+                ..
+            } => repair_ec_chunk(
+                &codec,
+                k,
+                m,
+                map,
+                store,
+                *pool_id,
+                *chunk_id,
+                *pg_id,
+                bad_devices,
+                &source_devices,
+                &live_devices,
+            ),
+            RepairTarget::Pg {
+                pool_id,
+                pg_id,
+                failed_devices,
+                ..
+            } => {
+                let pg_count = map
+                    .pools
+                    .get(pool_id)
+                    .ok_or_else(|| {
+                        RepairError::Execution(format!("unknown pool {pool_id} for PG repair"))
+                    })?
+                    .pg_count;
+
+                let mut chunks: Vec<ChunkId> = Vec::new();
+                for &d in &source_devices {
+                    for cid in store.list_device_chunks(*pool_id, d) {
+                        if chunk_pg(cid, pg_count) == *pg_id && !chunks.contains(&cid) {
+                            chunks.push(cid);
+                        }
+                    }
+                }
+                chunks.sort_unstable();
+
+                let mut repaired = 0u64;
+                for cid in chunks {
+                    repaired += repair_ec_chunk(
+                        &codec,
+                        k,
+                        m,
+                        map,
+                        store,
+                        *pool_id,
+                        cid,
+                        *pg_id,
+                        failed_devices,
+                        &source_devices,
+                        &live_devices,
+                    )?;
+                }
+                Ok(repaired)
+            }
         }
     }
 
@@ -106,23 +182,7 @@ impl RepairWorker {
         store: &mut S,
     ) -> Result<u64, RepairError> {
         let map = coord.get_map();
-        let mut source_devices: Vec<DeviceId> = Vec::new();
-        let mut live_devices: Vec<DeviceId> = Vec::new();
-        for node in map.nodes.values() {
-            if node.state == NodeState::Down {
-                continue;
-            }
-            for dev in node.devices.values() {
-                if dev.state == DeviceState::In {
-                    source_devices.push(dev.device_id);
-                    if node.state == NodeState::Up {
-                        live_devices.push(dev.device_id);
-                    }
-                }
-            }
-        }
-        source_devices.sort_unstable();
-        live_devices.sort_unstable();
+        let (source_devices, live_devices) = collect_devices(map);
 
         let read_quorum = match *target.protection() {
             ProtectionSpec::Replicate { w, .. } if w >= 2 => 2,
@@ -222,6 +282,104 @@ impl RepairWorker {
             }
         }
     }
+}
+
+fn collect_devices(map: &ClusterMap) -> (Vec<DeviceId>, Vec<DeviceId>) {
+    let mut source_devices: Vec<DeviceId> = Vec::new();
+    let mut live_devices: Vec<DeviceId> = Vec::new();
+    for node in map.nodes.values() {
+        if node.state == NodeState::Down {
+            continue;
+        }
+        for dev in node.devices.values() {
+            if dev.state == DeviceState::In {
+                source_devices.push(dev.device_id);
+                if node.state == NodeState::Up {
+                    live_devices.push(dev.device_id);
+                }
+            }
+        }
+    }
+    source_devices.sort_unstable();
+    live_devices.sort_unstable();
+    (source_devices, live_devices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repair_ec_chunk<S: RepairStore + ?Sized>(
+    codec: &RsCodec,
+    k: u8,
+    m: u8,
+    map: &ClusterMap,
+    store: &mut S,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    pg_id: PgId,
+    bad_devices: &[DeviceId],
+    source_devices: &[DeviceId],
+    live_devices: &[DeviceId],
+) -> Result<u64, RepairError> {
+    let total = k as usize + m as usize;
+    let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+    let mut existing_holders: Vec<DeviceId> = Vec::new();
+
+    for &d in source_devices {
+        if let Some(bytes) = store.get_from_device(pool_id, d, chunk_id) {
+            if let Ok(hdr) = parse_shard_header(&bytes) {
+                let idx = hdr.shard_idx as usize;
+                if hdr.k == k && hdr.m == m && idx < total {
+                    existing_holders.push(d);
+                    if shards[idx].is_none() {
+                        shards[idx] = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let available: Vec<bool> = shards.iter().map(|s| s.is_some()).collect();
+    let missing: Vec<usize> = (0..total).filter(|&i| shards[i].is_none()).collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+
+    for &idx in &missing {
+        if codec.plan_repair(idx, &available).is_none() {
+            let have = available.iter().filter(|&&b| b).count();
+            return Err(RepairError::Execution(format!(
+                "EC({k},{m}) unrecoverable for pool {pool_id} chunk {chunk_id}: only {have}/{k} shards available"
+            )));
+        }
+    }
+
+    let reconstructed = reconstruct_missing_shards(codec, &mut shards).map_err(|e| {
+        RepairError::Execution(format!(
+            "EC({k},{m}) reconstruct failed for pool {pool_id} chunk {chunk_id}: {e}"
+        ))
+    })?;
+
+    let targets = select_repair_targets(
+        map,
+        pool_id,
+        pg_id,
+        bad_devices,
+        &existing_holders,
+        live_devices,
+    );
+
+    let mut repaired = 0u64;
+    for (shard_idx, dst) in reconstructed.into_iter().zip(targets) {
+        let shard_bytes = shards[shard_idx].as_deref().expect("reconstructed shard");
+        store.put_to_device(pool_id, dst, chunk_id, shard_bytes)?;
+        if !store.verify_chunk(pool_id, dst, chunk_id, shard_bytes) {
+            return Err(RepairError::Execution(format!(
+                "verify failed on device {dst} for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
+            )));
+        }
+        repaired += 1;
+    }
+
+    Ok(repaired)
 }
 
 fn read_replicate_quorum<S: RepairStore + ?Sized>(

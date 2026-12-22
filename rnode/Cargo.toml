@@ -8,6 +8,7 @@ description = "Sans-IO repair and rebalance engine for morze"
 clap = { version = "4", features = ["derive"] }
 cnode = { path = "../cnode" }
 morze-cnode-client = { path = "../client/cnode" }
+morze-ec = { path = "../blocks/ec" }
 morze-snode-client = { path = "../client/snode" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

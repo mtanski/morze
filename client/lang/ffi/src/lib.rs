@@ -285,6 +285,7 @@ fn map_snode_err(err: &SnodeClientError) -> i32 {
         | SnodeClientError::QuorumNotReached { .. } => MORZE_ERR_IO,
         SnodeClientError::InvalidAddr { .. } => MORZE_ERR_INVALID_ARG,
         SnodeClientError::Placement(_)
+        | SnodeClientError::Ec(_)
         | SnodeClientError::UnexpectedReply(_)
         | SnodeClientError::MalformedResponse(_) => MORZE_ERR_INTERNAL,
     }

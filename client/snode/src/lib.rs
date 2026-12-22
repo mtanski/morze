@@ -8,6 +8,10 @@ use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
 use cnode::placement::{chunk_pg, place_chunk, rank_drives, PlacementError, PlacementTarget};
 use cnode::wire::Anchor;
 use morze_cnode_client::{CnodeClient, CnodeClientError};
+use morze_ec::{
+    decode_stripe, encode_stripe, parse_shard_header, reconstruct_missing_shards, EcCodec, EcError,
+    RsCodec,
+};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply};
@@ -84,6 +88,8 @@ pub enum SnodeClientError {
         chunk_id: ChunkId,
         last_error: String,
     },
+    #[error("erasure coding error: {0}")]
+    Ec(#[from] EcError),
 }
 
 const VERSION_MAGIC: &[u8; 4] = b"MZVR";
@@ -808,6 +814,389 @@ impl SnodeClient {
         }
     }
 
+    /// Erasure-coded PUT: encodes `data` into `k + m` framed `MZEC` shards and
+    /// writes shard `i` to `targets[i]` via `OP_POOL_PUT`. Succeeds once at least
+    /// `k` targets acknowledge.
+    pub fn put_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let codec = RsCodec::new(k, m)?;
+        let shards = encode_stripe(&codec, data)?;
+        let protection = ProtectionSpec::Ec { k, m, stripe_unit };
+        let need = k as usize;
+        let total = k as usize + m as usize;
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut acked = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            for (i, addr) in addrs.iter().take(total).enumerate() {
+                let payload = encode_put_payload(pool_id, chunk_id, &shards[i]);
+                match self.call_addr(*addr, OP_POOL_PUT, epoch, &payload) {
+                    Ok(_) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            if acked >= need {
+                return Ok(acked);
+            }
+            if stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error,
+            });
+        }
+    }
+
+    /// Erasure-coded GET: fetches data targets `0..k` first; if any are missing
+    /// or fail, fetches parity targets `k..k+m` until `k` shards arrive, then
+    /// decodes the stripe back into the original payload.
+    pub fn get_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let codec = RsCodec::new(k, m)?;
+        let protection = ProtectionSpec::Ec { k, m, stripe_unit };
+        let need = k as usize;
+        let total = k as usize + m as usize;
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+            let mut have = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            // Fetch data shards 0..k first, then parity shards k..k+m only as needed.
+            for &addr in addrs.iter().take(total) {
+                if have >= need {
+                    break;
+                }
+                match self.call_addr(addr, OP_POOL_GET, epoch, &key_payload) {
+                    Ok(body) => match parse_shard_header(&body) {
+                        Ok(hdr)
+                            if hdr.k == k
+                                && hdr.m == m
+                                && (hdr.shard_idx as usize) < total =>
+                        {
+                            let idx = hdr.shard_idx as usize;
+                            if shards[idx].is_none() {
+                                shards[idx] = Some(body);
+                                have += 1;
+                            }
+                        }
+                        Ok(hdr) => {
+                            last_error = format!(
+                                "unexpected shard geometry RS({},{}) idx={}",
+                                hdr.k, hdr.m, hdr.shard_idx
+                            );
+                        }
+                        Err(e) => {
+                            last_error = e.to_string();
+                        }
+                    },
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            if have >= need {
+                return Ok(decode_stripe(&codec, &shards)?);
+            }
+            if stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked: have,
+                need,
+                last_error,
+            });
+        }
+    }
+
+    /// Erasure-coded byte-range GET: decodes the stripe and returns `[offset..offset+len]`.
+    pub fn get_range_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let data = self.get_ec(pool_id, chunk_id, k, m, stripe_unit)?;
+        let start = (offset as usize).min(data.len());
+        let end = start.saturating_add(len as usize).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+
+    /// Erasure-coded DELETE: sends `OP_POOL_DELETE` to all `k + m` targets.
+    pub fn delete_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let protection = ProtectionSpec::Ec { k, m, stripe_unit };
+        let need = k as usize;
+        let total = k as usize + m as usize;
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut acked = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            for &addr in addrs.iter().take(total) {
+                match self.call_addr(addr, OP_POOL_DELETE, epoch, &key_payload) {
+                    Ok(_) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            if acked >= need {
+                return Ok(acked);
+            }
+            if (stale || acked == 0) && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error,
+            });
+        }
+    }
+
+    /// Client-side erasure-coded repair: checks all `k + m` acting targets via
+    /// `OP_POOL_GET`, reconstructs any missing shards using `RsCodec::plan_repair`
+    /// and `reconstruct_missing_shards`, and writes them back via `OP_POOL_PUT`.
+    /// Returns the number of shards repaired.
+    pub fn repair_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let codec = RsCodec::new(k, m)?;
+        let protection = ProtectionSpec::Ec { k, m, stripe_unit };
+        let need = k as usize;
+        let total = k as usize + m as usize;
+        let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+        let addrs = self.placement_cache[cache_idx].1.clone();
+        let epoch = self.map.map_epoch;
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+        for &addr in addrs.iter().take(total) {
+            if let Ok(body) = self.call_addr(addr, OP_POOL_GET, epoch, &key_payload) {
+                if let Ok(hdr) = parse_shard_header(&body) {
+                    let idx = hdr.shard_idx as usize;
+                    if hdr.k == k && hdr.m == m && idx < total && shards[idx].is_none() {
+                        shards[idx] = Some(body);
+                    }
+                }
+            }
+        }
+
+        let available: Vec<bool> = shards.iter().map(|s| s.is_some()).collect();
+        let missing: Vec<usize> = (0..total).filter(|&i| shards[i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        for &idx in &missing {
+            if codec.plan_repair(idx, &available).is_none() {
+                return Err(SnodeClientError::Ec(EcError::TooFewShards {
+                    required: need,
+                    available: available.iter().filter(|&&b| b).count(),
+                }));
+            }
+        }
+
+        let reconstructed = reconstruct_missing_shards(&codec, &mut shards)?;
+        let mut repaired = 0usize;
+        for idx in reconstructed {
+            if let (Some(addr), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
+                self.put_to_device(*addr, pool_id, chunk_id, shard_bytes)?;
+                repaired += 1;
+            }
+        }
+        Ok(repaired)
+    }
+
+    /// Dispatch PUT on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    pub fn put_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Replicate { .. } => {
+                self.put_replicated(pool_id, chunk_id, data, protection)
+            }
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.put_ec(pool_id, chunk_id, data, k, m, stripe_unit)
+            }
+        }
+    }
+
+    /// Dispatch GET on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    pub fn get_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Replicate { .. } => {
+                self.get_replicated(pool_id, chunk_id, protection)
+            }
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.get_ec(pool_id, chunk_id, k, m, stripe_unit)
+            }
+        }
+    }
+
+    /// Dispatch byte-range GET on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    pub fn get_range_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Replicate { .. } => {
+                self.get_range_replicated(pool_id, chunk_id, offset, len, protection)
+            }
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.get_range_ec(pool_id, chunk_id, offset, len, k, m, stripe_unit)
+            }
+        }
+    }
+
+    /// Dispatch DELETE on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    pub fn delete_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Replicate { .. } => {
+                self.delete_replicated(pool_id, chunk_id, protection)
+            }
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.delete_ec(pool_id, chunk_id, k, m, stripe_unit)
+            }
+        }
+    }
+
+    /// Dispatch repair on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    pub fn repair_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match *protection {
+            ProtectionSpec::Ec { k, m, stripe_unit } => {
+                self.repair_ec(pool_id, chunk_id, k, m, stripe_unit)
+            }
+            ProtectionSpec::Replicate { .. } => {
+                let need = read_quorum(protection);
+                let cache_idx =
+                    self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+                let addrs = self.placement_cache[cache_idx].1.clone();
+                let mut present: Vec<((u64, u32), Vec<u8>)> = Vec::new();
+                let mut missing_addrs: Vec<SocketAddr> = Vec::new();
+                for &addr in &addrs {
+                    match self.get_from_device(addr, pool_id, chunk_id) {
+                        Ok(raw) => {
+                            let (ver, _) = decode_versioned_data(&raw);
+                            present.push((ver, raw));
+                        }
+                        Err(_) => missing_addrs.push(addr),
+                    }
+                }
+                if missing_addrs.is_empty() {
+                    return Ok(0);
+                }
+                let Some((_, best_raw)) = select_highest_version(present) else {
+                    return Err(SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error: "no healthy replica found for repair".to_string(),
+                    });
+                };
+                let mut repaired = 0usize;
+                for addr in missing_addrs {
+                    self.put_to_device(addr, pool_id, chunk_id, &best_raw)?;
+                    repaired += 1;
+                }
+                Ok(repaired)
+            }
+        }
+    }
+
     /// List chunk IDs in `pool_id` on a specific `snode` address starting at `cursor`.
     pub fn list_pool_chunks(
         &mut self,
@@ -951,6 +1340,7 @@ impl SnodeClient {
                         return Ok(stream_buf);
                     }
                     Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
+                        self.sessions.remove(&addr);
                         return Err(SnodeClientError::Timeout(self.timeout_ms));
                     }
                     Event::HandshakeFailed { reason } => {
@@ -961,6 +1351,7 @@ impl SnodeClient {
                 }
             }
             if now >= deadline_ms {
+                self.sessions.remove(&addr);
                 return Err(SnodeClientError::Timeout(self.timeout_ms));
             }
             if spin_iters < POLL_SPIN_ITERS {

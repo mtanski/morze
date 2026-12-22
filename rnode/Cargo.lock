@@ -504,11 +504,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-ec"
+version = "0.1.0"
+dependencies = [
+ "cnode",
+ "crc32fast",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
  "cnode",
  "morze-cnode-client",
+ "morze-ec",
  "shinkansen",
  "thiserror 2.0.21",
 ]
@@ -788,6 +799,7 @@ dependencies = [
  "cnode",
  "diskio",
  "morze-cnode-client",
+ "morze-ec",
  "morze-snode-client",
  "serde",
  "serde_json",

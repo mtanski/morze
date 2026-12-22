@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 cnode = { path = "../../cnode" }
 morze-cnode-client = { path = "../cnode" }
+morze-ec = { path = "../../blocks/ec" }
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
 

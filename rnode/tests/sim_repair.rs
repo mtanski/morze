@@ -8,6 +8,7 @@ use cnode::{
     MapEpoch, MapError, NodeId, NodeState, PoolId, PoolPolicy, ProtectionSpec,
 };
 use diskio::FlushPolicy;
+use morze_ec::{decode_stripe, encode_stripe, RsCodec};
 use rnode::{
     claim_next_job, complete_job, enqueue_or_escalate_job, job_lease_key, list_jobs_by_priority,
     scan_cluster_map_for_degraded_pgs, RepairCoord, RepairError, RepairStatus, RepairStore,
@@ -673,4 +674,174 @@ fn claim_next_job_skips_ec_for_replicate_only_worker() {
         .unwrap()
         .unwrap();
     assert_eq!(ec_claimed.job_id, "job-ec");
+}
+
+#[test]
+fn ec_5_2_repair_reconstructs_two_missing_shards() {
+    let k = 5u8;
+    let m = 2u8;
+    let total = (k + m) as u64;
+    let ec_5_2 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(total, 1);
+    coord.add_pool(1, "ec-5-2", 16, ec_5_2);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload: Vec<u8> = (0..12_345u32).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let mut store = SimStore::new();
+    let chunk_id: ChunkId = 5001;
+    let missing_devs = [2u64, 6u64]; // shard indices 1 and 5
+    for (idx, shard) in shards.iter().enumerate() {
+        let dev_id = (idx + 1) as u64;
+        if !missing_devs.contains(&dev_id) {
+            store.seed(1, dev_id, chunk_id, shard.clone());
+        }
+    }
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-5-2-chunk".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id: chunk_pg(chunk_id, 16),
+            bad_devices: missing_devs.to_vec(),
+            protection: ec_5_2,
+        },
+        5,
+        2857,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(1).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 2);
+
+    let recovered: Vec<Option<Vec<u8>>> = (1..=total)
+        .map(|d| store.get_from_device(1, d, chunk_id))
+        .collect();
+    assert!(recovered.iter().all(|s| s.is_some()));
+    let decoded = decode_stripe(&codec, &recovered).unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn ec_10_3_repair_reconstructs_three_missing_shards() {
+    let k = 10u8;
+    let m = 3u8;
+    let total = (k + m) as u64;
+    let ec_10_3 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(total, 1);
+    coord.add_pool(1, "ec-10-3", 16, ec_10_3);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload: Vec<u8> = (0..33_333u32).map(|i| (i.wrapping_mul(29) & 0xFF) as u8).collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let mut store = SimStore::new();
+    let chunk_id: ChunkId = 10_003;
+    let missing_devs = [1u64, 5u64, 12u64]; // shard indices 0, 4, 11
+    for (idx, shard) in shards.iter().enumerate() {
+        let dev_id = (idx + 1) as u64;
+        if !missing_devs.contains(&dev_id) {
+            store.seed(1, dev_id, chunk_id, shard.clone());
+        }
+    }
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-10-3-chunk".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id: chunk_pg(chunk_id, 16),
+            bad_devices: missing_devs.to_vec(),
+            protection: ec_10_3,
+        },
+        10,
+        2307,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(2).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 3);
+
+    let recovered: Vec<Option<Vec<u8>>> = (1..=total)
+        .map(|d| store.get_from_device(1, d, chunk_id))
+        .collect();
+    assert!(recovered.iter().all(|s| s.is_some()));
+    let decoded = decode_stripe(&codec, &recovered).unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn ec_5_2_repair_fails_cleanly_with_three_missing_shards() {
+    let k = 5u8;
+    let m = 2u8;
+    let total = (k + m) as u64;
+    let ec_5_2 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(total, 1);
+    coord.add_pool(1, "ec-5-2", 16, ec_5_2);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload = b"unrecoverable-ec-5-2-payload".to_vec();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let mut store = SimStore::new();
+    let chunk_id: ChunkId = 5003;
+    let missing_devs = [1u64, 2u64, 3u64]; // only 4 surviving < k=5
+    for (idx, shard) in shards.iter().enumerate() {
+        let dev_id = (idx + 1) as u64;
+        if !missing_devs.contains(&dev_id) {
+            store.seed(1, dev_id, chunk_id, shard.clone());
+        }
+    }
+
+    // Enqueue with surviving_shards=5 so the worker claims it and hits execute_ec's guard.
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-5-2-lost".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id: chunk_pg(chunk_id, 16),
+            bad_devices: missing_devs.to_vec(),
+            protection: ec_5_2,
+        },
+        5,
+        4285,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(3).with_pool(1).with_ec(true);
+    let err = worker.tick(100, 1000, &mut coord, &mut store).unwrap_err();
+    assert!(matches!(err, RepairError::Execution(_)), "got {err:?}");
 }

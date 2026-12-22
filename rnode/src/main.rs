@@ -115,7 +115,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let snode_client = SnodeClient::from_anchor(&anchor)
         .map_err(|e| format!("failed to initialize snode client: {e}"))?;
     let mut store = SnodeRepairStore::new(snode_client, cli.pool);
-    let mut worker = RepairWorker::new(cli.id).with_pool(cli.pool);
+    let mut worker = RepairWorker::new(cli.id).with_pool(cli.pool).with_ec(true);
     let mut backoff_ms: u64 = 0;
 
     loop {
