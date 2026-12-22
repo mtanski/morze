@@ -141,10 +141,21 @@ impl CoordClient for MemCoordClient {
     }
 }
 
-fn report(op: &str, count: usize, elapsed_secs: f64) {
+fn percentile_us(sorted_us: &[f64], p: f64) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_us.len() - 1) as f64 * p).round() as usize;
+    sorted_us[idx.min(sorted_us.len() - 1)]
+}
+
+fn report(op: &str, count: usize, elapsed_secs: f64, latencies_us: &mut [f64]) {
     let ops_per_sec = count as f64 / elapsed_secs;
+    latencies_us.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile_us(latencies_us, 0.50);
+    let p99 = percentile_us(latencies_us, 0.99);
     println!(
-        "{op:<10} ops={count:<6} elapsed={elapsed_secs:.4}s throughput={ops_per_sec:.0} ops/s"
+        "{op:<10} ops={count:<6} elapsed={elapsed_secs:.4}s throughput={ops_per_sec:.0} ops/s p50={p50:.2}us p99={p99:.2}us"
     );
 }
 
@@ -178,34 +189,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renamed_names.push(format!("r_{i:06}"));
     }
 
+    let mut latencies_us = Vec::with_capacity(N_FILES);
+
     let t0 = Instant::now();
     for name in &names {
+        let op_t0 = Instant::now();
         let ino = engine.create(root_inode, name, 0, 0, 0o644, None, NOW_MS, &store)?;
+        latencies_us.push(op_t0.elapsed().as_secs_f64() * 1e6);
         inodes.push(ino);
     }
-    report("create", N_FILES, t0.elapsed().as_secs_f64());
+    report("create", N_FILES, t0.elapsed().as_secs_f64(), &mut latencies_us);
 
+    latencies_us.clear();
     let t0 = Instant::now();
     let mut stat_sum = 0u64;
     for &ino in &inodes {
+        let op_t0 = Instant::now();
         let st = engine.stat(ino)?;
+        latencies_us.push(op_t0.elapsed().as_secs_f64() * 1e6);
         stat_sum = stat_sum.wrapping_add(st.id);
     }
-    report("stat", N_FILES, t0.elapsed().as_secs_f64());
+    report("stat", N_FILES, t0.elapsed().as_secs_f64(), &mut latencies_us);
 
+    latencies_us.clear();
     let t0 = Instant::now();
     let mut entry_sum = 0usize;
     for _ in 0..N_READDIR {
+        let op_t0 = Instant::now();
         let entries = engine.readdir(root_inode)?;
+        latencies_us.push(op_t0.elapsed().as_secs_f64() * 1e6);
         entry_sum += entries.len();
     }
-    report("readdir", N_READDIR, t0.elapsed().as_secs_f64());
+    report("readdir", N_READDIR, t0.elapsed().as_secs_f64(), &mut latencies_us);
 
+    latencies_us.clear();
     let t0 = Instant::now();
     for (src, dst) in names.iter().zip(renamed_names.iter()) {
+        let op_t0 = Instant::now();
         engine.rename(root_inode, src, root_inode, dst, NOW_MS, &store)?;
+        latencies_us.push(op_t0.elapsed().as_secs_f64() * 1e6);
     }
-    report("rename", N_FILES, t0.elapsed().as_secs_f64());
+    report("rename", N_FILES, t0.elapsed().as_secs_f64(), &mut latencies_us);
 
     println!("meta_bench complete (stat_sum={stat_sum}, entry_sum={entry_sum})");
     Ok(())

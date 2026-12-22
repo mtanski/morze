@@ -68,7 +68,10 @@ impl LogChunkStore for ShardLogChunkStore<'_> {
     ) -> Result<u64, LogError> {
         match self.0.seal_chunk(pool_id, chunk_id) {
             Ok(len) => Ok(len),
-            Err(StoreError::NotFound { .. }) => Ok(0),
+            Err(StoreError::NotFound { .. }) => Err(LogError::MissingSegment {
+                seg_id: 0,
+                chunk_id,
+            }),
             Err(e) => Err(LogError::Io(e.to_string())),
         }
     }

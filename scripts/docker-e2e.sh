@@ -259,6 +259,10 @@ sys.stdout.buffer.write(data)
 
     # Chaos 2: docker network disconnect 2 snodes
     log "CHAOS 2: docker network disconnect snode-1 and snode-2"
+    local snode1_ip snode2_ip
+    snode1_ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$NET\"}}{{.IPAddress}}{{end}}" "$RUN_TAG-snode-1")"
+    snode2_ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$NET\"}}{{.IPAddress}}{{end}}" "$RUN_TAG-snode-2")"
+    [[ -n "$snode1_ip" && -n "$snode2_ip" ]] || die "Could not inspect snode-1/snode-2 IPs"
     docker network disconnect "$NET" "$RUN_TAG-snode-1"
     docker network disconnect "$NET" "$RUN_TAG-snode-2"
 
@@ -266,8 +270,8 @@ sys.stdout.buffer.write(data)
     cmp -s "$TMPDIR_E2E/ec_payload.bin" "$TMPDIR_E2E/ec_degraded.out" || die "/ec.bin mismatch with 2 snodes disconnected"
     log "CHAOS 2 PASS: ec:5:2 file read back byte-for-byte with 2 snodes disconnected"
 
-    docker network connect --ip 172.30.0.21 "$NET" "$RUN_TAG-snode-1"
-    docker network connect --ip 172.30.0.22 "$NET" "$RUN_TAG-snode-2"
+    docker network connect --ip "$snode1_ip" "$NET" "$RUN_TAG-snode-1"
+    docker network connect --ip "$snode2_ip" "$NET" "$RUN_TAG-snode-2"
 
     # Chaos 3: docker pause the active lfsnode (real zombie freeze)
     local shards_json active_lfs
@@ -284,11 +288,9 @@ for s in d:
     log "CHAOS 3: docker pause lfsnode-$active_lfs (zombie freeze)"
     docker pause "$RUN_TAG-lfsnode-$active_lfs" >/dev/null
 
-    local wait_s=$(( (LEASE_TTL_MS / 1000) + 4 ))
-    log "Waiting ${wait_s}s past lease expiry for failover"
-    sleep "$wait_s"
-
-    wait_for "lfsnode failover to standby" 30 \
+    local timeout_s=$(( (LEASE_TTL_MS / 1000) + 30 ))
+    log "Polling up to ${timeout_s}s for lfsnode failover past lease expiry"
+    wait_for "lfsnode failover to standby" "$timeout_s" \
         bash -c "docker run --rm --memory 512m --security-opt seccomp=unconfined --ulimit memlock=-1 --network '$NET' -v '$BIN_DIR:/usr/local/bin:ro' -v '$TMPDIR_E2E:/cluster:ro' '$IMAGE' morze-ctl --anchor /cluster/anchor.json fs ls / >/dev/null 2>&1 && docker run --rm --memory 512m --security-opt seccomp=unconfined --ulimit memlock=-1 --network '$NET' -v '$BIN_DIR:/usr/local/bin:ro' -v '$TMPDIR_E2E:/cluster:ro' '$IMAGE' morze-ctl --anchor /cluster/anchor.json fs shards --json | python3 -c 'import json,sys; d=json.load(sys.stdin); owners={str(s.get(\"leader_lfsnode\")) for s in d if s.get(\"leader_lfsnode\")}; sys.exit(0 if any(o != \"$active_lfs\" for o in owners) else 1)'"
 
     local new_lfs
@@ -306,8 +308,17 @@ for s in d:
     docker unpause "$RUN_TAG-lfsnode-$active_lfs" >/dev/null
     sleep 2
 
-    log "Running morze-ctl fs check"
-    ctl fs check
+    log "Running morze-ctl fs check --json"
+    local check_json
+    check_json="$(ctl fs check --json)"
+    printf '%s' "$check_json" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+issues = data.get("issues", [])
+if len(issues) != 0:
+    print(f"fs check reported {len(issues)} issue(s): {issues}", file=sys.stderr)
+    sys.exit(1)
+' || die "morze-ctl fs check reported issues"
     log "CHAOS 3 PASS: failover and fs check succeeded"
 
     log "ALL DOCKER E2E CHECKS PASSED"

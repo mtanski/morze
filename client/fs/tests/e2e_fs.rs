@@ -386,7 +386,7 @@ fn e2e_fsck_gc_reclaims_stranded_chunks() {
 
     // 8. Run two-pass gc_leaked_chunks and assert reclaimed >= 1.
     let reclaimed = fs
-        .gc_leaked_chunks(&first_report)
+        .gc_leaked_chunks(&first_report, Duration::from_millis(50))
         .expect("gc_leaked_chunks");
     assert!(
         reclaimed >= 1,

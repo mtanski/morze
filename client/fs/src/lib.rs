@@ -396,12 +396,17 @@ impl FsClient {
 
     /// Reclaim leaked metadata and data chunks confirmed by two `fsck` passes.
     ///
-    /// Runs a second `self.fsck()` pass, intersects `LeakedMetaChunk` and
-    /// `LeakedDataChunk` entries across both reports so in-flight writes are
-    /// not touched, and deletes each confirmed orphan via `delete_protected`
-    /// using the pool's `default_protection` from `ClusterMap`.
-    pub fn gc_leaked_chunks(&mut self, first_report: &FsckReport) -> Result<u64, FsClientError> {
-        let second_report = self.fsck()?;
+    /// Runs a second `self.fsck()` pass after an optional `grace_period` (when
+    /// `first_report` contains any leaked chunk), intersects `LeakedMetaChunk`
+    /// and `LeakedDataChunk` entries across both reports so in-flight writes
+    /// are not touched, and deletes each confirmed orphan via
+    /// `delete_protected` using the pool's `default_protection` from
+    /// `ClusterMap`.
+    pub fn gc_leaked_chunks(
+        &mut self,
+        first_report: &FsckReport,
+        grace_period: Duration,
+    ) -> Result<u64, FsClientError> {
         let collect_leaked = |report: &FsckReport| -> BTreeSet<(PoolId, ChunkId)> {
             report
                 .issues
@@ -414,6 +419,10 @@ impl FsClient {
                 .collect()
         };
         let first_leaked = collect_leaked(first_report);
+        if !grace_period.is_zero() && !first_leaked.is_empty() {
+            std::thread::sleep(grace_period);
+        }
+        let second_report = self.fsck()?;
         let second_leaked = collect_leaked(&second_report);
         let confirmed: Vec<(PoolId, ChunkId)> = first_leaked
             .intersection(&second_leaked)

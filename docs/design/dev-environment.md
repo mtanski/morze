@@ -97,6 +97,18 @@ Current crates in the repository plus planned upper-layer crates:
   testing.
 - Keep `CARGO_TARGET_DIR` on local disk (`<repo>/target` by default).
 
+### Build prerequisites for `blocks/ec`
+
+The erasure-coding crate (`blocks/ec`) links against Intel ISA-L and
+generates C bindings with `bindgen`:
+
+- Install `libisal-dev` for Intel ISA-L headers and libraries.
+- Install `libclang-common-*-dev` so `bindgen` can locate standard
+  compiler headers (`stddef.h`, `stdint.h`), or set
+  `BINDGEN_EXTRA_CLANG_ARGS` to the host GCC include directory (for
+  example,
+  `BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/15/include`).
+
 ## Profiling
 
 `perf` is enabled for unprivileged users with resolved kernel symbols

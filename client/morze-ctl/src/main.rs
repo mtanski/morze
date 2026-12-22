@@ -295,6 +295,9 @@ enum FsAction {
         /// Reclaim leaked chunks confirmed by a second fsck pass
         #[arg(long)]
         gc: bool,
+        /// Grace period in milliseconds before the second fsck confirmation pass
+        #[arg(long, default_value_t = 5000)]
+        gc_grace_ms: u64,
     },
 }
 
@@ -1190,13 +1193,13 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 println!("reencoded {path} to {}", format_protection(&spec));
             }
         }
-        FsAction::Check { gc } => {
+        FsAction::Check { gc, gc_grace_ms } => {
             let report = fs_client
                 .fsck()
                 .map_err(|e| format!("fs check failed: {e}"))?;
             let reclaimed = if *gc {
                 fs_client
-                    .gc_leaked_chunks(&report)
+                    .gc_leaked_chunks(&report, std::time::Duration::from_millis(*gc_grace_ms))
                     .map_err(|e| format!("fs check gc failed: {e}"))?
             } else {
                 0

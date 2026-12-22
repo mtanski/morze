@@ -487,7 +487,7 @@ impl SnodeClient {
                     }
                 }
 
-                let mut handshake_failed_addrs: Vec<SocketAddr> = Vec::new();
+                let mut evict_addrs: Vec<SocketAddr> = Vec::new();
                 for &addr in &unique_addrs {
                     let has_active = slots
                         .iter()
@@ -511,7 +511,9 @@ impl SnodeClient {
                                         op.last_error = msg.clone();
                                     }
                                 }
-                                handshake_failed_addrs.push(addr);
+                                if !evict_addrs.contains(&addr) {
+                                    evict_addrs.push(addr);
+                                }
                             }
                             Event::Completed { request_id, reply } => {
                                 if let Some(slot) = slots.iter_mut().find(|s| {
@@ -579,21 +581,29 @@ impl SnodeClient {
                                 }
                             }
                             Event::TimedOut { request_id, .. } => {
-                                if let Some(slot) = slots.iter_mut().find(|s| {
+                                if slots.iter().any(|s| {
                                     s.addr == addr && s.state == SlotState::InFlight(request_id)
                                 }) {
-                                    slot.state = SlotState::Done;
-                                    let op = &mut op_states[slot.op_idx];
-                                    op.remaining = op.remaining.saturating_sub(1);
-                                    op.last_error =
+                                    let msg =
                                         SnodeClientError::Timeout(self.timeout_ms).to_string();
+                                    for slot in &mut slots {
+                                        if slot.addr == addr && slot.state != SlotState::Done {
+                                            slot.state = SlotState::Done;
+                                            let op = &mut op_states[slot.op_idx];
+                                            op.remaining = op.remaining.saturating_sub(1);
+                                            op.last_error = msg.clone();
+                                        }
+                                    }
+                                    if !evict_addrs.contains(&addr) {
+                                        evict_addrs.push(addr);
+                                    }
                                 }
                             }
                             _ => {}
                         }
                     }
                 }
-                for addr in handshake_failed_addrs {
+                for addr in evict_addrs {
                     self.sessions.remove(&addr);
                 }
 
@@ -616,6 +626,11 @@ impl SnodeClient {
                     }
                 }
                 if now >= deadline_ms {
+                    for slot in &slots {
+                        if slot.state != SlotState::Done {
+                            self.sessions.remove(&slot.addr);
+                        }
+                    }
                     for op in &op_states {
                         if op.acked < need {
                             if op.stale && !refreshed {
@@ -1528,7 +1543,7 @@ impl SnodeClient {
                 }
             }
 
-            let mut handshake_failed_addrs: Vec<SocketAddr> = Vec::new();
+            let mut evict_addrs: Vec<SocketAddr> = Vec::new();
             for &addr in &unique_addrs {
                 let has_active = active_slots
                     .iter()
@@ -1551,7 +1566,9 @@ impl SnodeClient {
                                     remaining = remaining.saturating_sub(1);
                                 }
                             }
-                            handshake_failed_addrs.push(addr);
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
+                            }
                         }
                         Event::Completed { request_id, reply } => {
                             if let Some(slot) = active_slots.iter_mut().find(|s| {
@@ -1604,21 +1621,28 @@ impl SnodeClient {
                             }
                         }
                         Event::TimedOut { request_id, .. } => {
-                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                            if active_slots.iter().any(|s| {
                                 s.addr == addr && s.state == SlotState::InFlight(request_id)
                             }) {
-                                slot.state = SlotState::Done;
-                                remaining = remaining.saturating_sub(1);
                                 result.degraded = true;
                                 result.last_error =
                                     SnodeClientError::Timeout(self.timeout_ms).to_string();
+                                for slot in active_slots.iter_mut() {
+                                    if slot.addr == addr && slot.state != SlotState::Done {
+                                        slot.state = SlotState::Done;
+                                        remaining = remaining.saturating_sub(1);
+                                    }
+                                }
+                                if !evict_addrs.contains(&addr) {
+                                    evict_addrs.push(addr);
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
             }
-            for addr in handshake_failed_addrs {
+            for addr in evict_addrs {
                 self.sessions.remove(&addr);
             }
 
@@ -1633,6 +1657,11 @@ impl SnodeClient {
                 return result;
             }
             if now >= deadline_ms {
+                for slot in active_slots.iter() {
+                    if slot.state != SlotState::Done {
+                        self.sessions.remove(&slot.addr);
+                    }
+                }
                 result.degraded = true;
                 if result.last_error.is_empty() {
                     result.last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();

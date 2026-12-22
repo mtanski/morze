@@ -63,6 +63,10 @@ dpdk:
 bench-rpc:
     cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --release --example bench_rpc
 
+# Run the in-memory metadata throughput/latency benchmark for lfsnode ShardEngine.
+meta-bench:
+    bash scripts/capped.sh -m 4G -- cargo run --release --manifest-path lfsnode/Cargo.toml --example meta_bench
+
 # Run Quint models across cnode, lfsnode, snode (and shinkansen unless --quick).
 quint *ARGS:
     bash scripts/quint.sh {{ARGS}}

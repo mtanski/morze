@@ -373,7 +373,9 @@ fn e2e_rnode_repairs_ec_5_2_after_two_snode_failures() {
         .expect("create pool 1");
 
     // 4. Write a chunk via SnodeClient::put_ec.
-    let mut snode_client = SnodeClient::from_anchor(&anchor).expect("snode client");
+    let mut snode_client = SnodeClient::from_anchor(&anchor)
+        .expect("snode client")
+        .with_timeout_ms(1_500);
     snode_client.refresh_map().expect("refresh map");
 
     let chunk_id: u128 = 0xEC52_1234_5678_9ABC;
@@ -401,16 +403,30 @@ fn e2e_rnode_repairs_ec_5_2_after_two_snode_failures() {
     // 5. Wipe/restart 2 snodes on the same ports (fresh empty --mem processes).
     let restarted = [0usize, 1usize];
     for &idx in &restarted {
-        let (node_id, _dev_id, _addr, _raw) = &placements[idx];
-        if let Some(mut child) = snodes.0[idx].take() {
+        let node_id = placements[idx].0;
+        let node_slot = (node_id - 1) as usize;
+        if let Some(mut child) = snodes.0[node_slot].take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let port = ports[(*node_id - 1) as usize];
-        snodes.0[idx] = Some(spawn_snode(
+    }
+    // Wait briefly for the kernel to release io_uring-backed UDP sockets after SIGKILL.
+    for &idx in &restarted {
+        let node_id = placements[idx].0;
+        let node_slot = (node_id - 1) as usize;
+        let port = ports[node_slot];
+        let bind_deadline = Instant::now() + Duration::from_secs(5);
+        while UdpSocket::bind(("127.0.0.1", port)).is_err() {
+            assert!(
+                Instant::now() < bind_deadline,
+                "port {port} for node {node_id} was not released after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        snodes.0[node_slot] = Some(spawn_snode(
             &snode_bin,
             &anchor_path,
-            *node_id,
+            node_id,
             port,
             &format!("rack-{node_id}"),
         ));
@@ -418,19 +434,30 @@ fn e2e_rnode_repairs_ec_5_2_after_two_snode_failures() {
 
     // Wait for restarted snodes to come up and confirm their shards are gone.
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_err = String::new();
     loop {
         let mut ready = 0;
         for &idx in &restarted {
             let addr = placements[idx].2;
             match snode_client.list_device_chunks(addr, pool_id, 0, 100) {
                 Ok(chunks) if chunks.is_empty() => ready += 1,
-                _ => break,
+                Ok(chunks) => {
+                    last_err = format!("node {} ({addr}) has {} chunks", placements[idx].0, chunks.len());
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("node {} ({addr}) error: {e}", placements[idx].0);
+                    break;
+                }
             }
         }
         if ready == restarted.len() {
             break;
         }
-        assert!(Instant::now() < deadline, "restarted snodes did not come back up");
+        assert!(
+            Instant::now() < deadline,
+            "restarted snodes did not come back up: {last_err}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     for &idx in &restarted {
@@ -488,7 +515,8 @@ fn e2e_rnode_repairs_ec_5_2_after_two_snode_failures() {
     // 8. Kill 2 *different* snodes and verify SnodeClient::get_ec reconstructs exact payload.
     let killed = [2usize, 3usize];
     for &idx in &killed {
-        if let Some(mut child) = snodes.0[idx].take() {
+        let node_slot = (placements[idx].0 - 1) as usize;
+        if let Some(mut child) = snodes.0[node_slot].take() {
             let _ = child.kill();
             let _ = child.wait();
         }
