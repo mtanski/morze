@@ -111,6 +111,25 @@ impl ShardStore for SimShardStore {
             .ok_or(StoreError::NotFound { pool_id, chunk_id })
     }
 
+    fn get_range(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        let map = self.chunks.borrow();
+        let buf = map
+            .get(&(pool_id, chunk_id))
+            .ok_or(StoreError::NotFound { pool_id, chunk_id })?;
+        let start = offset as usize;
+        if start >= buf.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len).min(buf.len());
+        Ok(buf[start..end].to_vec())
+    }
+
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
         self.chunks.borrow_mut().remove(&(pool_id, chunk_id));
         self.sealed.borrow_mut().remove(&(pool_id, chunk_id));
@@ -720,7 +739,7 @@ fn battle_store_failure_rollback() {
     let f1 = engine.create(dir, "f1", 0, 0, 0o644, None, 2, &store).unwrap();
     let lsn_before = engine.applied_lsn;
     let next_inode_before = engine.next_inode;
-    let wal_offset_before = engine.active_wal_offset;
+    let wal_offset_before = engine.active_wal_offset();
 
     // Inject transient append failures across several mutations.
     store.set_fail_next_appends(3);
@@ -740,7 +759,7 @@ fn battle_store_failure_rollback() {
     // In-memory state, applied_lsn, next_inode, and wal_offset must be untouched.
     assert_eq!(engine.applied_lsn, lsn_before);
     assert_eq!(engine.next_inode, next_inode_before);
-    assert_eq!(engine.active_wal_offset, wal_offset_before);
+    assert_eq!(engine.active_wal_offset(), wal_offset_before);
     assert_eq!(engine.lookup(dir, "f1").unwrap(), f1);
     assert!(matches!(engine.lookup(dir, "fail_dir"), Err(FsError::NotFound { .. })));
     assert!(matches!(engine.lookup(dir, "fail_file"), Err(FsError::NotFound { .. })));
@@ -902,7 +921,7 @@ fn battle_crash_zombie_and_torn_wal() {
     assert_eq!(leader1.lookup(1, "alive").unwrap(), f);
 
     // Corrupt WAL tail of leader1 before failover.
-    store.corrupt_tail(META_POOL, leader1.active_wal_chunk, &[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+    store.corrupt_tail(META_POOL, leader1.active_wal_chunk(), &[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
 
     // Expire leader1's lease and let leader2 take over.
     now_ms += 2_000;
@@ -949,7 +968,7 @@ fn battle_crash_zombie_and_torn_wal() {
     next_chunk += 2;
 
     // Another crash + torn WAL tail + failover to leader3.
-    store.corrupt_tail(META_POOL, leader2.active_wal_chunk, &[0xFF, 0x00, 0x11]);
+    store.corrupt_tail(META_POOL, leader2.active_wal_chunk(), &[0xFF, 0x00, 0x11]);
     now_ms += 10_000;
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms })
@@ -1098,13 +1117,15 @@ fn same_epoch_restart_preserves_acked_writes() {
         .create(1, "kept", 0, 0, 0o644, None, 1, &store)
         .unwrap();
     let epoch1 = engine1.lease_epoch;
-    let wal1 = engine1.active_wal_chunk;
+    let wal1 = engine1.active_wal_chunk();
     drop(engine1);
 
-    // Same owner restarts within the lease TTL (epoch unchanged, renewal branch).
+    // Same owner restarts within the lease TTL (epoch unchanged).
+    // `morze-log` seals the prior segment and opens a fresh active segment.
     let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, 11, &coord, &store).unwrap();
     assert_eq!(engine2.lease_epoch, epoch1);
-    assert_eq!(engine2.active_wal_chunk, wal1);
+    assert_ne!(engine2.active_wal_chunk(), wal1);
+    assert_eq!(engine2.active_wal_offset(), 0);
     assert_eq!(engine2.lookup(1, "kept").unwrap(), kept);
 
     // Appending after same-epoch restart continues cleanly at the valid offset.
@@ -1128,19 +1149,19 @@ fn same_epoch_torn_tail_rotates_wal_and_preserves_new_writes() {
     let before = engine1
         .create(1, "before", 0, 0, 0o644, None, 1, &store)
         .unwrap();
-    let torn_wal = engine1.active_wal_chunk;
+    let torn_wal = engine1.active_wal_chunk();
     drop(engine1);
 
     // Inject a torn WAL tail into the active chunk before same-epoch restart.
-    store.corrupt_tail(META_POOL, torn_wal, b"LFWL\x20\x00\x00\x00\xDE\xAD\xBE\xEFgarbage");
+    store.corrupt_tail(META_POOL, torn_wal, b"MZLG\x20\x00\x00\x00\xDE\xAD\xBE\xEFgarbage");
 
     let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, 11, &coord, &store).unwrap();
     assert_eq!(engine2.lease_epoch, 1);
     assert_ne!(
-        engine2.active_wal_chunk, torn_wal,
+        engine2.active_wal_chunk(), torn_wal,
         "torn tail must rotate to a fresh WAL chunk"
     );
-    assert_eq!(engine2.active_wal_offset, 0);
+    assert_eq!(engine2.active_wal_offset(), 0);
     assert_eq!(engine2.lookup(1, "before").unwrap(), before);
 
     // New writes land on the rotated chunk and remain replayable.
@@ -1164,6 +1185,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     let base_id = leader1
         .create(1, "base", 0, 0, 0o644, None, 1, &store)
         .unwrap();
+    let leader1_wal = leader1.active_wal_chunk();
     let lsn_before = leader1.applied_lsn;
 
     // Leader 1 pauses past TTL; leader 2 takes over (epoch 2).
@@ -1177,40 +1199,36 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     let zombie_err = leader1
         .create(1, "zombie_fenced", 0, 0, 0o644, None, 2_001, &store)
         .unwrap_err();
-    assert!(matches!(zombie_err, FsError::Store(StoreError::Io(_))));
+    assert!(matches!(zombie_err, FsError::StaleLease(_)));
 
-    // Leader 2 commits `owner2` at lsn_before + 1 (epoch 2).
+    // Leader 2 commits `owner2` at lsn_before (epoch 2).
     let owner2_id = leader2
         .create(1, "owner2", 0, 0, 0o644, None, 2_002, &store)
         .unwrap();
 
-    // 2) Even if a zombie record at the same lsn (epoch 1) had raced onto the
-    //    earlier WAL chunk before seal landed, replay MUST let epoch 2 win.
-    let zombie_rec = lfsnode::WalRecord {
-        lease_epoch: 1,
-        lsn: lsn_before + 1,
-        op: lfsnode::WalOp::Create {
-            parent: 1,
-            name: "zombie_shadow".into(),
-            inode: 999,
-            meta: lfsnode::InodeMeta::new(0, 0, 0o644, 2_001),
-            settings: None,
-        },
-    };
-    store.corrupt_tail(META_POOL, 10, &zombie_rec.encode().unwrap());
-    // Also inject a higher-lsn zombie record at epoch 1 that must be skipped.
-    let zombie_rec2 = lfsnode::WalRecord {
-        lease_epoch: 1,
-        lsn: lsn_before + 2,
-        op: lfsnode::WalOp::Create {
-            parent: 1,
-            name: "zombie_higher_lsn".into(),
-            inode: 1000,
-            meta: lfsnode::InodeMeta::new(0, 0, 0o644, 2_003),
-            settings: None,
-        },
-    };
-    store.corrupt_tail(META_POOL, 10, &zombie_rec2.encode().unwrap());
+    // 2) Even if a zombie record at the same lsn (epoch 1) had raced past the
+    //    sealed byte_len on leader1's segment, `morze-log` replay stops at the
+    //    sealed `byte_len` and never reads zombie entries.
+    let mut zombie_buf = Vec::new();
+    let zombie_op1 = serde_json::to_vec(&lfsnode::WalOp::Create {
+        parent: 1,
+        name: "zombie_shadow".into(),
+        inode: 999,
+        meta: lfsnode::InodeMeta::new(0, 0, 0o644, 2_001),
+        settings: None,
+    })
+    .unwrap();
+    morze_log::encode_into(&mut zombie_buf, 1, lsn_before, &zombie_op1);
+    let zombie_op2 = serde_json::to_vec(&lfsnode::WalOp::Create {
+        parent: 1,
+        name: "zombie_higher_lsn".into(),
+        inode: 1000,
+        meta: lfsnode::InodeMeta::new(0, 0, 0o644, 2_003),
+        settings: None,
+    })
+    .unwrap();
+    morze_log::encode_into(&mut zombie_buf, 1, lsn_before + 1, &zombie_op2);
+    store.corrupt_tail(META_POOL, leader1_wal, &zombie_buf);
 
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 6_000 })
@@ -1241,6 +1259,9 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
         fn get_chunk(&self, _: PoolId, _: ChunkId) -> Result<Vec<u8>, StoreError> {
             Err(StoreError::Io("transient snode outage".into()))
         }
+        fn get_range(&self, _: PoolId, _: ChunkId, _: u64, _: usize) -> Result<Vec<u8>, StoreError> {
+            Err(StoreError::Io("transient snode outage".into()))
+        }
         fn delete_chunk(&self, _: PoolId, _: ChunkId) -> Result<(), StoreError> {
             Ok(())
         }
@@ -1255,10 +1276,34 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
         }
     }
 
-    // #3: replay_readonly must propagate StoreError::Io rather than skipping.
-    let err = ShardEngine::replay_readonly(0, 1, META_POOL, None, &[42], 2, 1 << 32, &FailGetStore)
-        .err()
-        .expect("Io error must propagate");
+    // #3: replay_readonly_manifest must propagate StoreError::Io rather than skipping.
+    let manifest = morze_log::LogManifest {
+        log_name: "fs-shard-0".into(),
+        epoch: 1,
+        next_seg_id: 1,
+        trimmed_lsn: 0,
+        segments: vec![morze_log::SegmentMeta {
+            seg_id: 0,
+            pool_id: META_POOL,
+            chunk_id: 42,
+            start_lsn: 0,
+            end_lsn: None,
+            byte_len: 0,
+            sealed: false,
+        }],
+    };
+    let err = ShardEngine::replay_readonly_manifest(
+        0,
+        1,
+        META_POOL,
+        None,
+        Some(&manifest),
+        2,
+        1 << 32,
+        &FailGetStore,
+    )
+    .err()
+    .expect("Io error must propagate");
     assert!(matches!(err, FsError::Store(StoreError::Io(_))));
 
     let coord = SimCoord::new();
@@ -1390,22 +1435,21 @@ fn merge_crash_after_import_self_heals_on_reopen() {
 
     // Simulate crash right after parent writes RemoveDelegationAndImport WAL record,
     // before commit_merge marks the child Dissolved.
-    let wal_rec = lfsnode::WalRecord {
-        lease_epoch: root.lease_epoch,
-        lsn: root.applied_lsn + 1,
-        op: lfsnode::WalOp::RemoveDelegationAndImport {
-            parent: 1,
-            name: "sub".into(),
-            inodes: snap.inodes,
-            dir_entries: snap.dir_entries,
-        },
-    };
+    let mut encoded = Vec::new();
+    let op_bytes = serde_json::to_vec(&lfsnode::WalOp::RemoveDelegationAndImport {
+        parent: 1,
+        name: "sub".into(),
+        inodes: snap.inodes,
+        dir_entries: snap.dir_entries,
+    })
+    .unwrap();
+    morze_log::encode_into(&mut encoded, root.lease_epoch, root.applied_lsn, &op_bytes);
     store
         .append_chunk(
             META_POOL,
-            root.active_wal_chunk,
-            root.active_wal_offset,
-            &wal_rec.encode().unwrap(),
+            root.active_wal_chunk(),
+            root.active_wal_offset(),
+            &encoded,
         )
         .unwrap();
     drop(root);

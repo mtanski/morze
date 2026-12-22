@@ -618,3 +618,125 @@ fn e2e_fast_append_handle_policies() {
     let report = c.fs.fsck().expect("fsck after fast append tests");
     assert!(report.is_clean(), "fsck reported issues: {report:?}");
 }
+
+#[test]
+fn e2e_multi_lfsnode_active_active_shards() {
+    let lease_ttl_ms = 1200;
+    let mut c = TestCluster::spawn(2, lease_ttl_ms);
+
+    c.fs.init_root(1).expect("init_root");
+    c.fs.mkdir("/cold", None).expect("mkdir /cold");
+    c.fs.mkdir("/hot", None).expect("mkdir /hot");
+    c.fs.create("/cold/base.txt", None)
+        .expect("create /cold/base.txt");
+    c.fs.write_append("/cold/base.txt", b"cold-0")
+        .expect("write /cold/base.txt");
+    c.fs.create("/hot/seed.txt", None)
+        .expect("create /hot/seed.txt");
+    c.fs.write_append("/hot/seed.txt", b"hot-seed")
+        .expect("write /hot/seed.txt");
+
+    // Determine which lfsnode owns shard 0.
+    let shards = c.fs.list_shards().expect("list_shards");
+    let owner0 = shards
+        .iter()
+        .find(|s| s.shard_id == 0)
+        .and_then(|s| s.leader_lfsnode)
+        .expect("shard 0 should have an owner");
+    let owner1 = if owner0 == 1 { 2 } else { 1 };
+
+    // Split /hot into shard 1 and pin shard 1's lease to the other lfsnode.
+    c.fs.split_dir("/hot", 1).expect("split_dir /hot -> 1");
+    let now = now_ms();
+    c.cnode_client
+        .propose(&CnodeCommand::AcquireLease {
+            key: lfsnode::lease_key(1),
+            owner: owner1,
+            lease_until_ms: now + lease_ttl_ms,
+            now_ms: now,
+        })
+        .expect("pin shard 1 lease to other lfsnode");
+
+    // First op on /hot routes to owner1 via the cnode lease owner.
+    c.fs.create("/hot/a.txt", None).expect("create /hot/a.txt");
+    c.fs.write_append("/hot/a.txt", b"hot-a")
+        .expect("write /hot/a.txt");
+
+    // Confirm active-active ownership across both lfsnodes.
+    let shards = c.fs.list_shards().expect("list_shards after split");
+    let s0_owner = shards
+        .iter()
+        .find(|s| s.shard_id == 0)
+        .and_then(|s| s.leader_lfsnode);
+    let s1_owner = shards
+        .iter()
+        .find(|s| s.shard_id == 1)
+        .and_then(|s| s.leader_lfsnode);
+    assert_eq!(s0_owner, Some(owner0));
+    assert_eq!(s1_owner, Some(owner1));
+    assert_ne!(s0_owner, s1_owner);
+
+    // Interleaved reads & writes across both active shards.
+    for i in 0..5u32 {
+        let cold_path = format!("/cold/c{i}.txt");
+        let cold_data = format!("cold-payload-{i}");
+        c.fs.create(&cold_path, None).expect("create cold file");
+        c.fs.write_append(&cold_path, cold_data.as_bytes())
+            .expect("write cold file");
+
+        let hot_path = format!("/hot/h{i}.txt");
+        let hot_data = format!("hot-payload-{i}");
+        c.fs.create(&hot_path, None).expect("create hot file");
+        c.fs.write_append(&hot_path, hot_data.as_bytes())
+            .expect("write hot file");
+
+        assert_eq!(c.fs.read_file(&cold_path).unwrap(), cold_data.as_bytes());
+        assert_eq!(c.fs.read_file(&hot_path).unwrap(), hot_data.as_bytes());
+    }
+
+    // Kill the lfsnode owning shard 1 and let shard 1's lease expire.
+    let kill_idx = (owner1 - 1) as usize;
+    c.stop_lfs(kill_idx);
+    std::thread::sleep(Duration::from_millis(lease_ttl_ms + 300));
+    let _ = c.cnode_client.propose(&CnodeCommand::ExpireLeases {
+        now_ms: now_ms() + lease_ttl_ms,
+    });
+
+    // Shard 1 must fail over to owner0 with full morze-log WAL replay.
+    assert_eq!(c.fs.read_file("/hot/seed.txt").unwrap(), b"hot-seed");
+    assert_eq!(c.fs.read_file("/hot/a.txt").unwrap(), b"hot-a");
+    for i in 0..5u32 {
+        let hot_path = format!("/hot/h{i}.txt");
+        assert_eq!(
+            c.fs.read_file(&hot_path).unwrap(),
+            format!("hot-payload-{i}").as_bytes()
+        );
+        let cold_path = format!("/cold/c{i}.txt");
+        assert_eq!(
+            c.fs.read_file(&cold_path).unwrap(),
+            format!("cold-payload-{i}").as_bytes()
+        );
+    }
+
+    // New writes to shard 1 continue on owner0 after failover.
+    c.fs.create("/hot/after_failover.txt", None)
+        .expect("create /hot/after_failover.txt");
+    c.fs.write_append("/hot/after_failover.txt", b"recovered-by-owner0")
+        .expect("write /hot/after_failover.txt");
+    assert_eq!(
+        c.fs.read_file("/hot/after_failover.txt").unwrap(),
+        b"recovered-by-owner0"
+    );
+
+    let shards_after = c.fs.list_shards().expect("list_shards after failover");
+    assert_eq!(
+        shards_after
+            .iter()
+            .find(|s| s.shard_id == 1)
+            .and_then(|s| s.leader_lfsnode),
+        Some(owner0)
+    );
+
+    let report = c.fs.fsck().expect("fsck after active-active failover");
+    assert!(report.is_clean(), "fsck reported issues: {report:?}");
+}

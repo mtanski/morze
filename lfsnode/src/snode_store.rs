@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use cnode::wire::Anchor;
 use cnode::{ChunkId, NodeState, PoolId, ProtectionSpec};
-use morze_snode_client::{SnodeClient, SnodeClientError};
+use morze_snode_client::{SnodeClient, SnodeClientError, CODE_SEALED};
 
 use crate::traits::{ShardStore, StoreError};
 
@@ -45,7 +45,13 @@ impl SnodeShardStore {
     }
 
     fn map_err(err: SnodeClientError) -> StoreError {
-        StoreError::Io(err.to_string())
+        match err {
+            SnodeClientError::Rpc {
+                code: CODE_SEALED,
+                message,
+            } => StoreError::Io(format!("CODE_SEALED: {message}")),
+            other => StoreError::Io(other.to_string()),
+        }
     }
 
     fn is_not_found(err: &SnodeClientError) -> bool {
@@ -100,6 +106,29 @@ impl ShardStore for SnodeShardStore {
             .inner
             .borrow_mut()
             .get_replicated(pool_id, chunk_id, &prot)
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(ref e) if Self::is_not_found(e) => {
+                Err(StoreError::NotFound { pool_id, chunk_id })
+            }
+            Err(e) => Err(Self::map_err(e)),
+        }
+    }
+
+    fn get_range(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| StoreError::Io(format!("get_range len {len} exceeds u32::MAX")))?;
+        let prot = self.protection_for(pool_id);
+        match self
+            .inner
+            .borrow_mut()
+            .get_range_replicated(pool_id, chunk_id, offset, len_u32, &prot)
         {
             Ok(bytes) => Ok(bytes),
             Err(ref e) if Self::is_not_found(e) => {

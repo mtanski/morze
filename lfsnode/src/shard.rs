@@ -5,16 +5,72 @@
 
 use std::collections::BTreeMap;
 
-use cnode::{ChunkId, NodeId, PoolId};
+use cnode::{ChunkId, NodeId, PoolId, ProtectionSpec};
+use morze_log::{
+    LogConfig, LogError, LogManifest, LogManifestStore, LogReader, LogWriter,
+    DEFAULT_MAX_RPC_BYTES,
+};
 
+use crate::log_bridge::{
+    load_manifest_from_map, shard_log_name, ShardLogChunkStore, ShardLogManifestStore,
+};
 use crate::model::{
     DirEntry, DirSettings, FileExtent, FsError, Inode, InodeKind, InodeMeta, ResolvedDirSettings,
 };
-use crate::shard_table::{
-    self, FsShardId, InodeId, ShardState,
-};
-use crate::traits::{CoordClient, ShardStore, StoreError};
-use crate::wal::{decode_wal_stream, ShardCheckpoint, WalOp, WalRecord};
+use crate::shard_table::{self, FsShardId, InodeId, ShardState};
+use crate::traits::{CoordClient, ShardStore};
+use crate::wal::{ShardCheckpoint, WalOp};
+
+fn map_log_err(err: LogError) -> FsError {
+    match err {
+        LogError::Sealed => FsError::StaleLease("log segment sealed".into()),
+        LogError::StaleEpoch { expected, actual } => FsError::StaleLease(format!(
+            "stale writer epoch: expected {expected}, actual {actual}"
+        )),
+        LogError::LeaseHeld {
+            owner,
+            expires_at_ms,
+        } => FsError::StaleLease(format!(
+            "lease held by owner {owner} until {expires_at_ms}ms"
+        )),
+        LogError::Io(msg) => FsError::Store(crate::traits::StoreError::Io(msg)),
+        other => FsError::Corrupt(other.to_string()),
+    }
+}
+
+struct NoopManifestStore;
+
+impl LogManifestStore for NoopManifestStore {
+    fn acquire_epoch(&mut self, _: &str, _: u64, _: u64, _: u64) -> Result<u64, LogError> {
+        Err(LogError::Io("manifest store unavailable".into()))
+    }
+
+    fn load_manifest(&self, _: &str) -> Result<Option<LogManifest>, LogError> {
+        Err(LogError::Io("manifest store unavailable".into()))
+    }
+
+    fn cas_manifest(&mut self, _: u64, _: &LogManifest) -> Result<(), LogError> {
+        Err(LogError::Io(
+            "segment rollover requires checkpoint or coord".into(),
+        ))
+    }
+}
+
+struct StaticManifestStore<'a>(&'a LogManifest);
+
+impl LogManifestStore for StaticManifestStore<'_> {
+    fn acquire_epoch(&mut self, _: &str, _: u64, _: u64, _: u64) -> Result<u64, LogError> {
+        Ok(self.0.epoch)
+    }
+
+    fn load_manifest(&self, _: &str) -> Result<Option<LogManifest>, LogError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    fn cas_manifest(&mut self, _: u64, _: &LogManifest) -> Result<(), LogError> {
+        Err(LogError::Io("read-only manifest store".into()))
+    }
+}
 
 /// Exported subtree handed from child to parent during merge/dissolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +89,7 @@ pub struct ShardEngine {
     pub meta_pool_id: PoolId,
     pub leader_lfsnode: NodeId,
     pub lease_epoch: u64,
-    pub active_wal_chunk: ChunkId,
-    pub active_wal_offset: u64,
+    pub log_writer: Option<LogWriter>,
     pub applied_lsn: u64,
     pub next_inode: InodeId,
     pub inode_hi: InodeId,
@@ -43,9 +98,23 @@ pub struct ShardEngine {
 }
 
 impl ShardEngine {
-    /// Acquire a lease for `shard_id` via `cnode` (rotating to `new_wal_chunk`),
-    /// load the latest checkpoint chunk if present, and replay all WAL chunks
-    /// up to the last valid CRC-checked record.
+    pub fn active_wal_chunk(&self) -> ChunkId {
+        self.log_writer
+            .as_ref()
+            .and_then(|w| w.manifest().segments.last().map(|s| s.chunk_id))
+            .unwrap_or(0)
+    }
+
+    pub fn active_wal_offset(&self) -> u64 {
+        self.log_writer
+            .as_ref()
+            .and_then(|w| w.manifest().segments.last().map(|s| s.byte_len))
+            .unwrap_or(0)
+    }
+
+    /// Acquire a lease for `shard_id` via `cnode`, open the shard's `morze-log`
+    /// WAL (sealing prior unsealed segments and reconciling torn tails), load
+    /// the latest checkpoint chunk if present, and replay WAL records.
     pub fn open_from_store(
         shard_id: FsShardId,
         lfsnode_id: NodeId,
@@ -68,53 +137,35 @@ impl ShardEngine {
             shard_table::abort_split(coord, shard_id, rec.lease_epoch)?;
         }
 
-        let active_wal = *rec.wal_chunks.last().unwrap_or(&new_wal_chunk);
+        let log_name = shard_log_name(shard_id);
+        let cfg = LogConfig::new(rec.meta_pool_id, ProtectionSpec::Replicate { n: 3, w: 2 });
+        let mut manifest_store = ShardLogManifestStore::new(coord, shard_id, rec.lease_epoch);
+        let mut chunk_store = ShardLogChunkStore(store);
+        let ttl_ms = lease_until_ms.saturating_sub(now_ms);
+        let log_writer = LogWriter::open(
+            &log_name,
+            lfsnode_id,
+            cfg,
+            ttl_ms,
+            now_ms,
+            &mut manifest_store,
+            &mut chunk_store,
+        )
+        .map_err(map_log_err)?;
 
-        // On lease takeover (when prior WAL chunks precede the active one),
-        // seal all prior WAL chunks so any paused zombie writer is immediately
-        // fenced by `snode` (`CODE_SEALED`).
-        if rec.wal_chunks.len() > 1 && active_wal == new_wal_chunk {
-            for &prior_wal in &rec.wal_chunks[..rec.wal_chunks.len() - 1] {
-                match store.seal_chunk(rec.meta_pool_id, prior_wal) {
-                    Ok(_) | Err(StoreError::NotFound { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-
-        let (mut engine, last_wal_valid_len, last_wal_physical_len) =
-            Self::replay_readonly_with_tail(
-                rec.shard_id,
-                rec.root_inode,
-                rec.meta_pool_id,
-                rec.checkpoint_chunk,
-                &rec.wal_chunks,
-                rec.next_inode_lo,
-                rec.next_inode_hi,
-                store,
-            )?;
+        let mut engine = Self::replay_readonly_manifest(
+            rec.shard_id,
+            rec.root_inode,
+            rec.meta_pool_id,
+            rec.checkpoint_chunk,
+            Some(log_writer.manifest()),
+            rec.next_inode_lo,
+            rec.next_inode_hi,
+            store,
+        )?;
         engine.leader_lfsnode = lfsnode_id;
         engine.lease_epoch = rec.lease_epoch;
-
-        if last_wal_valid_len < last_wal_physical_len {
-            // Active WAL chunk has a torn tail: seal it and rotate to a fresh
-            // WAL chunk so new records are never appended after corrupt bytes.
-            match store.seal_chunk(rec.meta_pool_id, active_wal) {
-                Ok(_) | Err(StoreError::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-            let rotated_wal = if new_wal_chunk != active_wal {
-                new_wal_chunk
-            } else {
-                active_wal.wrapping_add(1)
-            };
-            shard_table::rotate_wal_chunk(coord, shard_id, rec.lease_epoch, rotated_wal)?;
-            engine.active_wal_chunk = rotated_wal;
-            engine.active_wal_offset = 0;
-        } else {
-            engine.active_wal_chunk = active_wal;
-            engine.active_wal_offset = last_wal_valid_len;
-        }
+        engine.log_writer = Some(log_writer);
 
         // Self-heal split/merge crash windows for children owned by this parent:
         // 1. Split window: `commit_split` created an Active child shard, but parent
@@ -154,7 +205,14 @@ impl ShardEngine {
             } else if child_rec.state == ShardState::Merging
                 && engine.inodes.contains_key(&child_rec.root_inode)
             {
-                let mut chunks_to_gc = child_rec.wal_chunks.clone();
+                let mut chunks_to_gc = Vec::new();
+                if let Ok(Some(child_manifest)) =
+                    load_manifest_from_map(&post_map, child_rec.shard_id)
+                {
+                    for seg in child_manifest.segments {
+                        chunks_to_gc.push(seg.chunk_id);
+                    }
+                }
                 if let Some(c) = child_rec.checkpoint_chunk {
                     chunks_to_gc.push(c);
                 }
@@ -172,45 +230,19 @@ impl ShardEngine {
         Ok(engine)
     }
 
-    /// Replay a shard's checkpoint + WAL chunks read-only (used by `open_from_store` and `fsck`).
+    /// Replay a shard's checkpoint + `morze-log` manifest read-only (used by
+    /// `open_from_store` and `fsck`).
     #[allow(clippy::too_many_arguments)]
-    pub fn replay_readonly(
+    pub fn replay_readonly_manifest(
         shard_id: FsShardId,
         root_inode: InodeId,
         meta_pool_id: PoolId,
         checkpoint_chunk: Option<ChunkId>,
-        wal_chunks: &[ChunkId],
+        manifest: Option<&LogManifest>,
         default_next_inode: InodeId,
         default_inode_hi: InodeId,
         store: &dyn ShardStore,
     ) -> Result<Self, FsError> {
-        let (engine, _, _) = Self::replay_readonly_with_tail(
-            shard_id,
-            root_inode,
-            meta_pool_id,
-            checkpoint_chunk,
-            wal_chunks,
-            default_next_inode,
-            default_inode_hi,
-            store,
-        )?;
-        Ok(engine)
-    }
-
-    /// Replay a shard's checkpoint + WAL chunks read-only, also returning the
-    /// `(valid_len, physical_len)` byte lengths of the last WAL chunk so
-    /// `open_from_store` can detect and rotate past torn tails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn replay_readonly_with_tail(
-        shard_id: FsShardId,
-        root_inode: InodeId,
-        meta_pool_id: PoolId,
-        checkpoint_chunk: Option<ChunkId>,
-        wal_chunks: &[ChunkId],
-        default_next_inode: InodeId,
-        default_inode_hi: InodeId,
-        store: &dyn ShardStore,
-    ) -> Result<(Self, u64, u64), FsError> {
         let mut engine = if let Some(ckpt_id) = checkpoint_chunk {
             let bytes = store.get_chunk(meta_pool_id, ckpt_id)?;
             let ckpt = ShardCheckpoint::decode(&bytes)?;
@@ -220,8 +252,7 @@ impl ShardEngine {
                 meta_pool_id,
                 leader_lfsnode: 0,
                 lease_epoch: 0,
-                active_wal_chunk: 0,
-                active_wal_offset: 0,
+                log_writer: None,
                 applied_lsn: ckpt.applied_lsn,
                 next_inode: ckpt.next_inode,
                 inode_hi: ckpt.inode_hi,
@@ -240,8 +271,7 @@ impl ShardEngine {
                 meta_pool_id,
                 leader_lfsnode: 0,
                 lease_epoch: 0,
-                active_wal_chunk: 0,
-                active_wal_offset: 0,
+                log_writer: None,
                 applied_lsn: 0,
                 next_inode: default_next_inode,
                 inode_hi: default_inode_hi,
@@ -250,47 +280,23 @@ impl ShardEngine {
             }
         };
 
-        let base_lsn = engine.applied_lsn;
-        let mut by_lsn: BTreeMap<u64, WalRecord> = BTreeMap::new();
-        let mut last_wal_valid_len: u64 = 0;
-        let mut last_wal_physical_len: u64 = 0;
-
-        for &wal_id in wal_chunks {
-            let buf = match store.get_chunk(meta_pool_id, wal_id) {
-                Ok(b) => b,
-                Err(StoreError::NotFound { .. }) => {
-                    last_wal_valid_len = 0;
-                    last_wal_physical_len = 0;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            last_wal_physical_len = buf.len() as u64;
-            let (records, valid_len) = decode_wal_stream(&buf);
-            last_wal_valid_len = valid_len as u64;
+        if let Some(m) = manifest {
+            let start_lsn = engine.applied_lsn.max(m.trimmed_lsn);
+            let static_manifest = StaticManifestStore(m);
+            let reader = LogReader::open(&m.log_name, DEFAULT_MAX_RPC_BYTES, &static_manifest)
+                .map_err(map_log_err)?;
+            let chunk_store = ShardLogChunkStore(store);
+            let records = reader
+                .read_from(start_lsn, usize::MAX, &chunk_store)
+                .map_err(map_log_err)?;
             for rec in records {
-                if rec.lsn <= base_lsn {
-                    continue;
-                }
-                match by_lsn.get(&rec.lsn) {
-                    Some(existing) if rec.lease_epoch < existing.lease_epoch => continue,
-                    _ => {
-                        by_lsn.insert(rec.lsn, rec);
-                    }
-                }
+                let op: WalOp = serde_json::from_slice(&rec.payload)
+                    .map_err(|e| FsError::Corrupt(format!("bad wal op json: {e}")))?;
+                engine.apply_op(&op)?;
+                engine.applied_lsn = rec.lsn + 1;
             }
         }
-
-        let mut applied_epoch: u64 = 0;
-        for rec in by_lsn.into_values() {
-            if rec.lease_epoch < applied_epoch {
-                continue;
-            }
-            engine.apply_op(&rec.op)?;
-            engine.applied_lsn = rec.lsn;
-            applied_epoch = rec.lease_epoch;
-        }
-        Ok((engine, last_wal_valid_len, last_wal_physical_len))
+        Ok(engine)
     }
 
     fn alloc_inode(&mut self) -> Result<InodeId, FsError> {
@@ -303,23 +309,19 @@ impl ShardEngine {
     }
 
     fn commit_wal(&mut self, op: WalOp, store: &dyn ShardStore) -> Result<u64, FsError> {
-        let next_lsn = self.applied_lsn + 1;
-        let rec = WalRecord {
-            lease_epoch: self.lease_epoch,
-            lsn: next_lsn,
-            op: op.clone(),
-        };
-        let encoded = rec.encode()?;
-        let new_offset = store.append_chunk(
-            self.meta_pool_id,
-            self.active_wal_chunk,
-            self.active_wal_offset,
-            &encoded,
-        )?;
+        let encoded = serde_json::to_vec(&op).map_err(|e| FsError::Corrupt(e.to_string()))?;
+        let writer = self
+            .log_writer
+            .as_mut()
+            .ok_or_else(|| FsError::InvalidState("shard log_writer is not open".into()))?;
+        let mut manifest_store = NoopManifestStore;
+        let mut chunk_store = ShardLogChunkStore(store);
+        let lsn = writer
+            .append(&encoded, &mut manifest_store, &mut chunk_store)
+            .map_err(map_log_err)?;
         self.apply_op(&op)?;
-        self.active_wal_offset = new_offset;
-        self.applied_lsn = next_lsn;
-        Ok(next_lsn)
+        self.applied_lsn = lsn + 1;
+        Ok(self.applied_lsn)
     }
 
     fn apply_op(&mut self, op: &WalOp) -> Result<(), FsError> {
@@ -865,11 +867,11 @@ impl ShardEngine {
     }
 
     /// Write an immutable checkpoint chunk, update `cnode` (fenced by `lease_epoch`),
-    /// rotate to `new_wal_chunk`, and delete obsolete checkpoint + WAL chunks.
+    /// trim obsolete WAL segments via `morze-log`, and delete the previous checkpoint.
     pub fn checkpoint_and_gc(
         &mut self,
         checkpoint_chunk: ChunkId,
-        new_wal_chunk: ChunkId,
+        _new_wal_chunk: ChunkId,
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<(), FsError> {
@@ -879,7 +881,6 @@ impl ShardEngine {
             .get(&self.shard_id)
             .ok_or_else(|| FsError::InvalidState(format!("shard {} missing", self.shard_id)))?;
         let old_ckpt = rec_before.checkpoint_chunk;
-        let old_wals = rec_before.wal_chunks.clone();
 
         let ckpt = ShardCheckpoint {
             shard_id: self.shard_id,
@@ -897,19 +898,25 @@ impl ShardEngine {
             self.shard_id,
             self.lease_epoch,
             checkpoint_chunk,
-            old_wals.len(),
-            Some(new_wal_chunk),
+            0,
+            None,
             self.applied_lsn,
         )?;
 
-        self.active_wal_chunk = new_wal_chunk;
-        self.active_wal_offset = 0;
+        if let Some(writer) = self.log_writer.as_mut() {
+            let mut manifest_store =
+                ShardLogManifestStore::new(coord, self.shard_id, self.lease_epoch);
+            let mut chunk_store = ShardLogChunkStore(store);
+            writer
+                .seal_and_roll(&mut manifest_store, &mut chunk_store)
+                .map_err(map_log_err)?;
+            writer
+                .trim_before(self.applied_lsn, &mut manifest_store, &mut chunk_store)
+                .map_err(map_log_err)?;
+        }
 
         if let Some(prev) = old_ckpt {
             let _ = store.delete_chunk(self.meta_pool_id, prev);
-        }
-        for wal in old_wals {
-            let _ = store.delete_chunk(self.meta_pool_id, wal);
         }
         Ok(())
     }
@@ -1028,7 +1035,12 @@ impl ShardEngine {
         let rec = shards
             .get(&self.shard_id)
             .ok_or_else(|| FsError::InvalidState(format!("shard {} missing", self.shard_id)))?;
-        let mut chunks_to_gc = rec.wal_chunks.clone();
+        let mut chunks_to_gc = Vec::new();
+        if let Ok(Some(manifest)) = load_manifest_from_map(&map, self.shard_id) {
+            for seg in manifest.segments {
+                chunks_to_gc.push(seg.chunk_id);
+            }
+        }
         if let Some(c) = rec.checkpoint_chunk {
             chunks_to_gc.push(c);
         }

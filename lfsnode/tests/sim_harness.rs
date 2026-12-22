@@ -89,6 +89,25 @@ impl ShardStore for SimShardStore {
             .ok_or(StoreError::NotFound { pool_id, chunk_id })
     }
 
+    fn get_range(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        let map = self.chunks.borrow();
+        let buf = map
+            .get(&(pool_id, chunk_id))
+            .ok_or(StoreError::NotFound { pool_id, chunk_id })?;
+        let start = offset as usize;
+        if start >= buf.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len).min(buf.len());
+        Ok(buf[start..end].to_vec())
+    }
+
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
         self.chunks.borrow_mut().remove(&(pool_id, chunk_id));
         self.sealed.borrow_mut().remove(&(pool_id, chunk_id));
@@ -361,7 +380,7 @@ fn sim_zombie_leader_fencing() {
         .unwrap();
     let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, 20, &coord, &store).unwrap();
     assert_eq!(leader2.lease_epoch, 2);
-    assert_ne!(leader2.active_wal_chunk, leader1.active_wal_chunk);
+    assert_ne!(leader2.active_wal_chunk(), leader1.active_wal_chunk());
     leader2
         .create(1, "after_failover", 0, 0, 0o644, None, 2_001, &store)
         .unwrap();

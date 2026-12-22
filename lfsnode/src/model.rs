@@ -257,6 +257,8 @@ pub enum FsError {
     InvalidAppendOffset { expected: u64, got: u64 },
     #[error("tail chunk is sealed or missing for file {0}")]
     TailSealed(InodeId),
+    #[error("stale lease: {0}")]
+    StaleLease(String),
     #[error("invalid state: {0}")]
     InvalidState(String),
     #[error("store error: {0}")]

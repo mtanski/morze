@@ -6,6 +6,7 @@
 
 pub mod cnode_coord;
 pub mod fsck;
+pub mod log_bridge;
 pub mod model;
 pub mod server;
 pub mod shard;
@@ -30,7 +31,7 @@ pub use shard_table::{
 };
 pub use snode_store::SnodeShardStore;
 pub use traits::{CoordClient, CoordError, ShardStore, StoreError};
-pub use wal::{ShardCheckpoint, WalOp, WalRecord};
+pub use wal::{ShardCheckpoint, WalOp};
 pub use wire::{
     FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_FS_ERR, CODE_NOT_OWNER, OP_LFS_REQ,
     OP_LFS_STATUS,

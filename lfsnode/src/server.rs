@@ -378,6 +378,9 @@ impl LfsServer {
                             cnode::MapError::LeaseHeld { .. },
                         )),
                     ) => Reply::err_owned(CODE_NOT_OWNER, e.to_string()),
+                    Err(e @ FsError::StaleLease(_)) => {
+                        Reply::err_owned(CODE_NOT_OWNER, e.to_string())
+                    }
                     Err(FsError::InvalidState(msg)) if msg.contains("lease") => {
                         Reply::err_owned(CODE_NOT_OWNER, msg)
                     }

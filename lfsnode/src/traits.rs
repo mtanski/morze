@@ -36,6 +36,13 @@ pub trait ShardStore {
         data: &[u8],
     ) -> Result<u64, StoreError>;
     fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError>;
+    fn get_range(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StoreError>;
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError>;
     fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
     fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;

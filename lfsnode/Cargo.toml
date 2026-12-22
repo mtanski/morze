@@ -7,7 +7,9 @@ description = "Sans-IO low-level distributed filesystem metadata shard engine fo
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cnode = { path = "../cnode" }
+crc32fast = "1"
 morze-cnode-client = { path = "../client/cnode" }
+morze-log = { path = "../blocks/log" }
 morze-snode-client = { path = "../client/snode" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, PoolId};
 
+use crate::log_bridge::load_manifest_from_map;
 use crate::model::{DirEntry, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
@@ -92,16 +93,31 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
         if let Some(c) = rec.checkpoint_chunk {
             meta_set.insert(c);
         }
-        for &w in &rec.wal_chunks {
-            meta_set.insert(w);
+        let manifest = match load_manifest_from_map(&map, shard_id) {
+            Ok(m) => m,
+            Err(e) => {
+                report.issues.push(FsckIssue::ReplayFailed {
+                    shard_id,
+                    err: e.to_string(),
+                });
+                continue;
+            }
+        };
+        if let Some(ref m) = manifest {
+            for seg in &m.segments {
+                referenced_meta
+                    .entry(seg.pool_id)
+                    .or_default()
+                    .insert(seg.chunk_id);
+            }
         }
 
-        let engine = match ShardEngine::replay_readonly(
+        let engine = match ShardEngine::replay_readonly_manifest(
             rec.shard_id,
             rec.root_inode,
             rec.meta_pool_id,
             rec.checkpoint_chunk,
-            &rec.wal_chunks,
+            manifest.as_ref(),
             rec.next_inode_lo,
             rec.next_inode_hi,
             store,
