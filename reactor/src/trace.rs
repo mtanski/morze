@@ -16,7 +16,7 @@
 //! LIVE process: `level` turns classes on, `scope_mask`/`scope_val`
 //! narrow recording to one request id (`(rid & mask) == val`).
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Event classes, ordered so that "level N" enables classes 0..=N.
@@ -80,9 +80,9 @@ pub struct TraceRing {
     mask: u64,
     cap: u64,
     /// Sequence counter; index = cursor & mask. Monotonic, never
-    /// reset. Private: the one-writer discipline behind the Sync impl
-    /// means no other thread may move it, and a pub Cell would let one.
-    cursor: Cell<u64>,
+    /// reset. Atomic so cross-thread readers (`iter`/`len`/`is_empty`)
+    /// never race a plain write.
+    cursor: AtomicU64,
     lane: u8,
     /// 0 = off (one branch, nothing else). Level N enables Ev <= N.
     pub level: AtomicU8,
@@ -122,7 +122,7 @@ impl TraceRing {
             ),
             mask: cap - 1,
             cap,
-            cursor: Cell::new(0),
+            cursor: AtomicU64::new(0),
             lane,
             level: AtomicU8::new(0),
             scope_mask: AtomicU64::new(0),
@@ -169,7 +169,7 @@ impl TraceRing {
         {
             return;
         }
-        let cur = self.cursor.get();
+        let cur = self.cursor.load(Ordering::Relaxed);
         // SAFETY: the owning lane thread is the only writer (struct
         // comment); cur & mask indexes inside the ring.
         unsafe {
@@ -182,14 +182,14 @@ impl TraceRing {
                 b,
             };
         }
-        self.cursor.set(cur.wrapping_add(1));
+        self.cursor.store(cur.wrapping_add(1), Ordering::Release);
     }
 
     /// Oldest live record to newest, as (absolute sequence, record),
     /// insertion order. RACES the lane's plain stores (struct
     /// comment): a record under the writer's pen may be torn.
     pub fn iter(&self) -> impl Iterator<Item = (u64, Rec)> + '_ {
-        let cur = self.cursor.get();
+        let cur = self.cursor.load(Ordering::Acquire);
         let start = cur - self.cap.min(cur);
         let buf = self.buf.get();
         let mask = self.mask;
@@ -201,11 +201,11 @@ impl TraceRing {
     }
 
     pub fn len(&self) -> usize {
-        self.cap.min(self.cursor.get()) as usize
+        self.cap.min(self.cursor.load(Ordering::Relaxed)) as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cursor.get() == 0
+        self.cursor.load(Ordering::Relaxed) == 0
     }
 
     pub fn capacity(&self) -> usize {

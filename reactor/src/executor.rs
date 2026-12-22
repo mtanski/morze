@@ -160,6 +160,15 @@ impl Executor {
             .min()
     }
 
+    /// True if any parked task has no timed wake deadline (`wake_at == None`),
+    /// meaning the run loop must cap its sleep at `IDLE_SLEEP_US` so it keeps
+    /// polling that task and checks `stop`.
+    pub fn has_untimed_parked(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.task.is_some() && s.parked && s.wake_at.is_none())
+    }
+
     pub fn len(&self) -> usize {
         self.slots.iter().filter(|s| s.task.is_some()).count()
     }

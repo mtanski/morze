@@ -85,21 +85,20 @@ pub fn pin_next_thread() -> bool {
 /// core.
 const IDLE_SLEEP_US: u64 = 50;
 
+fn epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    epoch().elapsed().as_millis() as u64
 }
 
 /// Microsecond clock for sub-millisecond consumers (the RTT
-/// estimator): same epoch as `now_ms`, so millisecond deadlines
-/// and microsecond stamps stay comparable within a session.
+/// estimator): same monotonic epoch as `now_ms`, so millisecond
+/// deadlines and microsecond stamps stay comparable within a session.
 pub fn now_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
+    epoch().elapsed().as_micros() as u64
 }
 
 /// How long the next round sleeps, in microseconds.
@@ -109,12 +108,24 @@ pub fn now_us() -> u64 {
 /// parked task's wake deadline is slept to exactly (0 = re-poll
 /// now). Only when everything is idle does the loop nap for
 /// [`IDLE_SLEEP_US`].
-fn sleep_for(poll: &ExecutorPoll, next_wake: Option<u64>, now: u64) -> u64 {
+fn sleep_for(
+    poll: &ExecutorPoll,
+    next_wake: Option<u64>,
+    has_untimed_parked: bool,
+    now: u64,
+) -> u64 {
     if poll.any_ready {
         return 0;
     }
     match next_wake {
-        Some(d) => d.saturating_sub(now).saturating_mul(1000),
+        Some(d) => {
+            let us = d.saturating_sub(now).saturating_mul(1000);
+            if has_untimed_parked {
+                us.min(IDLE_SLEEP_US)
+            } else {
+                us
+            }
+        }
         None => IDLE_SLEEP_US,
     }
 }
@@ -177,7 +188,12 @@ impl Reactor {
             }
             let now = now_ms();
             let poll = self.exec.poll(now);
-            let sleep_us = sleep_for(&poll, self.exec.next_wake(), now);
+            let sleep_us = sleep_for(
+                &poll,
+                self.exec.next_wake(),
+                self.exec.has_untimed_parked(),
+                now,
+            );
             if sleep_us > 0 {
                 std::thread::sleep(std::time::Duration::from_micros(sleep_us));
             }
@@ -278,8 +294,8 @@ mod tests {
         let now = 1000;
         // A due or distant wake does not stop the spin while work
         // is happening: the next round re-polls immediately.
-        assert_eq!(sleep_for(&ready, Some(now + 100), now), 0);
-        assert_eq!(sleep_for(&ready, None, now), 0);
+        assert_eq!(sleep_for(&ready, Some(now + 100), false, now), 0);
+        assert_eq!(sleep_for(&ready, None, false, now), 0);
     }
 
     #[test]
@@ -290,10 +306,12 @@ mod tests {
         };
         let now = 1000;
         // A wake 5 ms out is slept to the microsecond.
-        assert_eq!(sleep_for(&quiet, Some(now + 5), now), 5000);
+        assert_eq!(sleep_for(&quiet, Some(now + 5), false, now), 5000);
+        // Untimed parked task caps sleep at IDLE_SLEEP_US.
+        assert_eq!(sleep_for(&quiet, Some(now + 5), true, now), IDLE_SLEEP_US);
         // A due wake re-polls now.
-        assert_eq!(sleep_for(&quiet, Some(now), now), 0);
+        assert_eq!(sleep_for(&quiet, Some(now), false, now), 0);
         // Everything idle: the brief nap, not the old 1 ms floor.
-        assert_eq!(sleep_for(&quiet, None, now), IDLE_SLEEP_US);
+        assert_eq!(sleep_for(&quiet, None, false, now), IDLE_SLEEP_US);
     }
 }

@@ -14,7 +14,10 @@
 
 use std::cell::UnsafeCell;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+
+const RETURN_EMPTY: u32 = u32::MAX;
 
 pub struct BufArena {
     inner: Arc<Inner>,
@@ -34,6 +37,12 @@ struct Inner {
     /// O(depth) per returned slot on the lane's read path, worst at
     /// the just-returned bid sitting at the list tail.
     pos: UnsafeCell<Vec<u32>>,
+    /// Lock-free intrusive return stack (head = bid or `RETURN_EMPTY`,
+    /// `return_next[bid]` = next bid). `Buf::drop` pushes here from
+    /// any thread without a mutex; the lane thread drains the whole
+    /// stack with `swap(RETURN_EMPTY)` (no CAS pop, so no ABA).
+    return_head: AtomicU32,
+    return_next: Box<[AtomicU32]>,
 }
 
 // SAFETY: one lane thread owns the arena by reactor discipline (the
@@ -247,6 +256,10 @@ impl BufArena {
         for (i, &b) in free.iter().enumerate() {
             pos[b as usize] = i as u32;
         }
+        let return_next = (0..n_bufs)
+            .map(|_| AtomicU32::new(RETURN_EMPTY))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(BufArena {
             inner: Arc::new(Inner {
                 ptr: p.cast::<u8>(),
@@ -256,8 +269,36 @@ impl BufArena {
                 buf_len,
                 free: UnsafeCell::new(free),
                 pos: UnsafeCell::new(pos),
+                return_head: AtomicU32::new(RETURN_EMPTY),
+                return_next,
             }),
         })
+    }
+
+    /// Drain any buffers dropped since the last call onto the
+    /// lane-local `free` list. Fast path is a single relaxed load
+    /// when nothing is pending; otherwise one `swap(RETURN_EMPTY)`
+    /// detaches the entire list with no ABA risk.
+    #[inline]
+    fn drain_returns(&self) {
+        if self.inner.return_head.load(Ordering::Relaxed) == RETURN_EMPTY {
+            return;
+        }
+        let mut cur = self.inner.return_head.swap(RETURN_EMPTY, Ordering::Acquire);
+        if cur == RETURN_EMPTY {
+            return;
+        }
+        // SAFETY: lane-thread-confined `free`/`pos`; each `bid` in the
+        // detached chain was exclusively owned by the dropped `Buf`.
+        let list = unsafe { &mut *self.inner.free.get() };
+        let pos = unsafe { &mut *self.inner.pos.get() };
+        while cur != RETURN_EMPTY {
+            let next = self.inner.return_next[cur as usize].load(Ordering::Relaxed);
+            let bid = cur as u16;
+            pos[bid as usize] = list.len() as u32;
+            list.push(bid);
+            cur = next;
+        }
     }
 
     /// The reserved prefix at the front of the mapping (the mmap
@@ -275,6 +316,7 @@ impl BufArena {
     /// is the number lent out: the receive-starvation signal when
     /// it sits at the ring size.
     pub fn free_len(&self) -> usize {
+        self.drain_returns();
         // SAFETY: lane-thread-confined (see the Send/Sync note on
         // Inner); a read of the free list's length.
         unsafe { (*self.inner.free.get()).len() }
@@ -284,6 +326,7 @@ impl BufArena {
     /// (callers apply backpressure). Writes nothing: the memory keeps
     /// whatever the previous user left in it.
     pub fn alloc(&self) -> Option<Buf> {
+        self.drain_returns();
         // SAFETY: the free list is lane-thread-confined (see the
         // Send/Sync note on Inner); the pop is the only mutation.
         let bid = unsafe { (*self.inner.free.get()).pop() }?;
@@ -306,6 +349,7 @@ impl BufArena {
     /// The caller must know the id is on the list (the slot table
     /// says Posted); None if it is not found.
     pub fn take_bid(&self, bid: u16) -> Option<Buf> {
+        self.drain_returns();
         debug_assert!((bid as usize) < self.inner.n_bufs);
         // SAFETY: lane-thread-confined free list (see the Send/Sync
         // note on Inner); the mirror lookup + swap_remove is the only
@@ -377,12 +421,24 @@ impl Buf {
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        // SAFETY: lane-thread-confined free list (see Inner's
-        // Send/Sync note); the Arc keeps Inner (and the mapping)
-        // alive until this push lands, in any drop order.
-        let list = unsafe { &mut *self.inner.free.get() };
-        unsafe { (&mut *(*self.inner.pos.get()))[self.bid as usize] = list.len() as u32 };
-        list.push(self.bid);
+        // Lock-free push onto `Inner::return_head`. Sound from any
+        // thread: each `bid` is exclusively owned by this `Buf` while
+        // lent out, so no other thread touches `return_next[bid]`,
+        // and the `Arc` keeps `Inner` alive until the CAS succeeds.
+        let bid = self.bid as usize;
+        let mut head = self.inner.return_head.load(Ordering::Relaxed);
+        loop {
+            self.inner.return_next[bid].store(head, Ordering::Relaxed);
+            match self.inner.return_head.compare_exchange_weak(
+                head,
+                bid as u32,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(h) => head = h,
+            }
+        }
     }
 }
 
