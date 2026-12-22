@@ -1,0 +1,15 @@
+//! Pure-Rust GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing,
+//! and sans-IO in-place re-encoding helpers.
+
+pub mod codec;
+pub mod reencode;
+pub mod stripe;
+
+pub use codec::{EcCodec, EcError, EcScheme, RepairPlan, RsCodec};
+pub use reencode::{
+    add_parity_in_place, transcode_extent, EcStripeGroup, ReencodeMeta, ReencodeStore,
+};
+pub use stripe::{
+    decode_stripe, encode_stripe, pack_stripe, parse_shard_header, reconstruct_missing_shards,
+    unpack_stripe, ShardHeader, MZEC_HEADER_LEN, MZEC_MAGIC, MZEC_VERSION,
+};
