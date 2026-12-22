@@ -1,0 +1,27 @@
+[package]
+name = "morze-cnode-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
+laneio = { workspace = true, optional = true }
+morze-client-core = { path = "../core", default-features = false }
+reactor = { workspace = true, optional = true }
+shinkansen = { path = "../../shinkansen", default-features = false }
+thiserror = "2"
+tokio = { workspace = true, optional = true }
+
+[features]
+default = ["iouring", "fiber"]
+iouring = ["morze-client-core/iouring", "shinkansen/iouring", "dep:laneio"]
+fiber = ["iouring", "morze-client-core/fiber", "shinkansen/fiber", "dep:reactor"]
+tokio = ["dep:tokio"]
+
+[dev-dependencies]
+bytes = "1"
+cnode-server = { package = "cnode", path = "../../cnode" }
+diskio = { path = "../../diskio" }
+tempfile = "3"
+tokio = { workspace = true }

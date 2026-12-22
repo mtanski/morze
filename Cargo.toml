@@ -7,6 +7,9 @@ members = [
     "blocks/mdb",
     "blocks/metrics",
     "blocks/placement",
+    "client/cli-args",
+    "client/cnode",
+    "client/core",
     "cnode",
     "diskio",
     "laneio",
@@ -15,6 +18,11 @@ members = [
     "shinkansen",
     "snode",
 ]
+
+[workspace.dependencies]
+laneio = { path = "laneio" }
+reactor = { path = "reactor" }
+tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [profile.release]
 opt-level = 3

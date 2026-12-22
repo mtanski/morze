@@ -1,0 +1,67 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+)
+
+rust_library(
+    name = "cnode",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
+    crate_name = "morze_cnode_client",
+    edition = "2021",
+    deps = [
+        "//client/core",
+        "//laneio",
+        "//proto/cnode",
+        "//reactor",
+        "//shinkansen",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "cnode_unit_test",
+    crate = ":cnode",
+    deps = [
+        "//diskio",
+        "@crates//:bytes",
+    ],
+)
+
+rust_test(
+    name = "async_and_tokio_cnode",
+    srcs = ["tests/async_and_tokio_cnode.rs"],
+    aliases = {
+        "//cnode:cnode_lib": "cnode_server",
+        "//proto/cnode": "cnode",
+    },
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
+    edition = "2021",
+    deps = [
+        ":cnode",
+        "//client/core",
+        "//cnode:cnode_lib",
+        "//diskio",
+        "//proto/cnode",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+)

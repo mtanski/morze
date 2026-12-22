@@ -1,0 +1,31 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_library(
+    name = "core",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "iouring",
+        "fiber",
+    ],
+    crate_name = "morze_client_core",
+    edition = "2021",
+    deps = [
+        "//laneio",
+        "//shinkansen",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "core_unit_test",
+    crate = ":core",
+)

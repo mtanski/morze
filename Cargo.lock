@@ -644,6 +644,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-cli-args"
+version = "0.1.0"
+
+[[package]]
+name = "morze-client-core"
+version = "0.1.0"
+dependencies = [
+ "laneio",
+ "shinkansen",
+ "thiserror 2.0.27",
+]
+
+[[package]]
+name = "morze-cnode-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cnode",
+ "diskio",
+ "laneio",
+ "morze-client-core",
+ "morze-cnode-proto",
+ "reactor",
+ "shinkansen",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
 name = "morze-cnode-proto"
 version = "0.1.0"
 dependencies = [

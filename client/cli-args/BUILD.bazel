@@ -1,0 +1,22 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_library(
+    name = "cli_args",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_cli_args",
+    edition = "2021",
+)
+
+rust_test(
+    name = "cli_args_unit_test",
+    crate = ":cli_args",
+)

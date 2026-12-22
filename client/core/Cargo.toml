@@ -1,0 +1,15 @@
+[package]
+name = "morze-client-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[features]
+default = ["iouring", "fiber"]
+iouring = ["shinkansen/iouring", "dep:laneio"]
+fiber = ["iouring", "shinkansen/fiber"]
+
+[dependencies]
+laneio = { path = "../../laneio", optional = true }
+shinkansen = { path = "../../shinkansen", default-features = false }
+thiserror = "2"
