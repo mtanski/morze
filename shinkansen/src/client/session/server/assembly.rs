@@ -30,6 +30,8 @@ pub(in crate::client::session) struct RequestAssembly {
     pub(in crate::client::session) covered: usize,
     /// Pending (offset > covered) segment count.
     pending: usize,
+    /// Total buffered segment bytes across `segs` (R8).
+    pub(in crate::client::session) seg_bytes: usize,
     pub(in crate::client::session) segs: std::collections::BTreeMap<u32, bytes::Bytes>,
     /// The last ASM_REPORT this assembly answered with (REVIEW.md
     /// R25): the bitmap, its instant, and the suppression-window
@@ -85,6 +87,7 @@ impl RequestAssembly {
             last_seen_ms: first_seen_ms,
             covered: 0,
             pending: 0,
+            seg_bytes: 0,
             segs: Default::default(),
             last_asm_bitmap: None,
             last_asm_ms: 0,
@@ -143,7 +146,9 @@ impl RequestAssembly {
             }
         }
         if start == self.covered {
-            self.covered += seg.len();
+            let added = seg.len();
+            self.covered += added;
+            self.seg_bytes += added;
             self.segs.insert(start as u32, seg);
             while let Some(s) = self.segs.get(&(self.covered as u32)) {
                 if s.is_empty() {
@@ -156,6 +161,7 @@ impl RequestAssembly {
         } else if start < end {
             // Vacant by construction: a buffered segment at exactly
             // `start` would have ended the segment there (step 3).
+            self.seg_bytes += seg.len();
             self.segs.insert(start as u32, seg);
             self.pending += 1;
             None
@@ -348,6 +354,8 @@ impl<B: Bearer> Session<B> {
         }
         if complete {
             self.assembly_complete(source.clone(), request_id, now_ms, events);
+        } else {
+            self.enforce_assembly_cap(source, now_ms, events);
         }
         owned_back
     }
@@ -416,6 +424,8 @@ impl<B: Bearer> Session<B> {
         // fragments it holds.
         if complete {
             self.assembly_complete(source.clone(), rid, now_ms, events);
+        } else {
+            self.enforce_assembly_cap(source, now_ms, events);
         }
         owned_back
     }
@@ -516,7 +526,7 @@ impl<B: Bearer> Session<B> {
                     continue;
                 }
                 if let Some(a) = self.assembling.get(key) {
-                    total += a.segs.values().map(|s| s.len()).sum::<usize>();
+                    total += a.seg_bytes;
                     if oldest.as_ref().is_none_or(|(_, t)| a.first_seen_ms < *t) {
                         oldest = Some((key.clone(), a.first_seen_ms));
                     }

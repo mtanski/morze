@@ -618,7 +618,9 @@ impl SessionWindow {
 
     fn is_reclaimable(&self, now_ms: u64) -> bool {
         self.is_empty_window()
-            && (self.base == 0 || now_ms.saturating_sub(self.last_active_ms) >= EMPTY_WINDOW_IDLE_MS)
+            && (self.base == 0
+                || (self.last_active_ms != 0
+                    && now_ms.saturating_sub(self.last_active_ms) >= EMPTY_WINDOW_IDLE_MS))
     }
 
     fn new(slots_len: usize) -> Self {
@@ -2389,5 +2391,31 @@ mod tests {
         t.prune_expired(pruned_at);
         t.prune_expired(pruned_at + EMPTY_WINDOW_IDLE_MS);
         assert_eq!(t.sessions.len(), 0, "empty windows must be reclaimed");
+    }
+
+    #[test]
+    fn prune_keeps_in_flight_window_with_unset_last_active_ms() {
+        let mut t = DedupTable::new();
+        let peer = 1u64;
+        let session = 2u32;
+        // Admit and advance seq 0..16 without recording replies yet (deferred
+        // handlers): `slots` is empty, `admitted` is all false, `base == 16`,
+        // and `last_active_ms` is still 0.
+        for seq in 0u32..16 {
+            let rid = ((session as u64) << 32) | seq as u64;
+            t.admit(peer, rid);
+            assert_eq!(t.advance_window(peer, session), 1);
+        }
+        assert_eq!(t.window_base(peer, session), 16);
+
+        // Even when `now_ms >= EMPTY_WINDOW_IDLE_MS`, the live window must NOT
+        // be reclaimed and reset to base 0.
+        let now_ms = EMPTY_WINDOW_IDLE_MS + 1_000;
+        t.prune_expired(now_ms);
+        assert_eq!(t.window_base(peer, session), 16);
+        assert_eq!(
+            t.window_decide(peer, ((session as u64) << 32) | 16, 0, now_ms),
+            WindowGate::Process
+        );
     }
 }

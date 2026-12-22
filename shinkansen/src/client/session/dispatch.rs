@@ -182,7 +182,12 @@ impl<B: Bearer> Session<B> {
             // Client-side: the server assigned our session id.
             // (Header session here is the assigned id itself --
             // the body is authoritative; see handle_hello_ack.)
-            if self.direction == Direction::Client {
+            if self.direction == Direction::Client
+                && self
+                    .destination
+                    .as_ref()
+                    .is_none_or(|dest| dest == &source)
+            {
                 self.handle_hello_ack(body, now_ms);
             }
             return owned;
@@ -190,7 +195,7 @@ impl<B: Bearer> Session<B> {
         if header.type_ == FRAME_TYPE_GRANT {
             // Server-side: the client grants stream units.
             if self.direction == Direction::Server {
-                self.handle_grant(body, source);
+                self.handle_grant(body, source, now_ms);
             }
             return owned;
         }
@@ -219,7 +224,12 @@ impl<B: Bearer> Session<B> {
         if header.type_ == FRAME_TYPE_ASM_REPORT {
             // Server -> client: assembly coverage for a fragmented
             // streamed request (per-fragment repair, section 7.4).
-            if self.direction == Direction::Client {
+            if self.direction == Direction::Client
+                && self
+                    .destination
+                    .as_ref()
+                    .is_none_or(|dest| dest == &source)
+            {
                 self.handle_asm_report(body, now_ms);
             }
             return owned;
@@ -239,6 +249,13 @@ impl<B: Bearer> Session<B> {
         }
         match self.direction {
             Direction::Client => {
+                if self
+                    .destination
+                    .as_ref()
+                    .is_some_and(|dest| dest != &source)
+                {
+                    return owned;
+                }
                 self.handle_reply_path(plain, header.packet_number, now_ms, events, owned)
             }
             Direction::Server => self.handle_request_path(plain, source, now_ms, events, owned),

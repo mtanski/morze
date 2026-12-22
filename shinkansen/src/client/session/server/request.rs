@@ -19,6 +19,11 @@ use reactor_core::trace::Ev;
 /// outboxes or dedup entries forever.
 const MAX_REQUEST_DEADLINE_MS: u64 = 300_000;
 
+/// Maximum number of parked out-of-order requests held per peer (R2).
+const MAX_PARKED_PER_PEER: usize = 1024;
+/// Maximum buffered bytes of parked out-of-order requests per peer (R2).
+const MAX_PARKED_BYTES_PER_PEER: usize = 16 * 1024 * 1024;
+
 fn clamp_request_deadline(header: &mut RequestHeader, now_ms: u64) {
     if header.deadline_ms != 0 {
         let max_abs = now_ms.saturating_add(MAX_REQUEST_DEADLINE_MS);
@@ -217,8 +222,8 @@ impl<B: Bearer> Session<B> {
         source: &B::Peer,
         implicit_grant: bool,
     ) -> (u32, u32) {
-        if let Some(early) = self.early_grants.remove(outbox_key) {
-            early
+        if let Some((granted, released_to, _)) = self.early_grants.remove(outbox_key) {
+            (granted, released_to)
         } else if implicit_grant {
             (
                 self.link_for(source)
@@ -575,16 +580,50 @@ impl<B: Bearer> Session<B> {
                         trace!(t, Ev::Win, request_id, seq as u64, 1);
                     }
                     let key = (peer, session_id, seq);
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        self.parked.entry(key)
-                    {
-                        slot.insert(ParkedRequest {
-                            source: source.clone(),
-                            header: req_header.clone(),
-                            payload: payload.to_vec(),
-                            segments: segments.map(|s| s.to_vec()),
-                            parked_ms: now_ms,
-                        });
+                    if !self.parked.contains_key(&key) {
+                        let incoming_bytes = payload.len()
+                            + segments
+                                .map(|s| s.iter().map(|b| b.len()).sum::<usize>())
+                                .unwrap_or(0);
+                        let (mut peer_entries, mut peer_bytes) = (0usize, 0usize);
+                        for ((p, _, _), parked) in &self.parked {
+                            if *p == peer {
+                                peer_entries += 1;
+                                peer_bytes += parked.payload.len()
+                                    + parked
+                                        .segments
+                                        .as_ref()
+                                        .map(|s| s.iter().map(|b| b.len()).sum::<usize>())
+                                        .unwrap_or(0);
+                            }
+                        }
+                        if peer_entries >= MAX_PARKED_PER_PEER
+                            || peer_bytes.saturating_add(incoming_bytes) > MAX_PARKED_BYTES_PER_PEER
+                        {
+                            let reply = Reply::err(
+                                CODE_RESOURCE_EXHAUSTED,
+                                "too many parked requests",
+                            );
+                            let (_, _, msg) = reply_fields(&reply);
+                            self.send_reply(
+                                &source,
+                                request_id,
+                                STATUS_ERROR,
+                                CODE_RESOURCE_EXHAUSTED,
+                                msg.as_ref(),
+                            );
+                            return;
+                        }
+                        self.parked.insert(
+                            key,
+                            ParkedRequest {
+                                source: source.clone(),
+                                header: req_header.clone(),
+                                payload: payload.to_vec(),
+                                segments: segments.map(|s| s.to_vec()),
+                                parked_ms: now_ms,
+                            },
+                        );
                     }
                     return;
                 }

@@ -130,6 +130,7 @@ impl<'a, B: crate::bearer::Bearer> ServiceClient<'a, B> {
 
         let started = Instant::now();
         let mut events_buf: Vec<Event> = Vec::new();
+        let mut streamed_body: Option<Vec<u8>> = None;
         loop {
             self.session.poll_into(now_ms, &mut events_buf);
             for event in events_buf.drain(..) {
@@ -148,6 +149,23 @@ impl<'a, B: crate::bearer::Bearer> ServiceClient<'a, B> {
                                 }),
                             },
                         };
+                    }
+                    Event::StreamChunk { request_id: id, reply, .. } if id == request_id => {
+                        match reply {
+                            Reply::Ok { body } | Reply::Chunk { body } => {
+                                streamed_body
+                                    .get_or_insert_with(Vec::new)
+                                    .extend_from_slice(&body);
+                            }
+                            Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
+                                return Err(ClientError::Server { code, message });
+                            }
+                        }
+                    }
+                    Event::StreamCompleted { request_id: id, .. } if id == request_id => {
+                        let body = streamed_body.unwrap_or_default();
+                        let (value, _) = Rep::decode(&body).ok_or(ClientError::Decode)?;
+                        return Ok(value);
                     }
                     Event::TimedOut { request_id: id } if id == request_id => {
                         return Err(ClientError::TimedOut);

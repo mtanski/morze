@@ -550,10 +550,18 @@ impl Limits {
         if self.pool_bytes < crate::transport::pool::SLOT_BYTES_BLK + crate::transport::pool::SLOT_BYTES_LAT {
             return Err(ConfigError::Zero);
         }
-        if self.pool_bytes < 8 * self.peer_floor_bytes {
+        if self.pool_bytes < self.peer_floor_bytes.saturating_mul(8) {
             return Err(ConfigError::Zero);
         }
-        if self.peer_floor_bytes > self.peer_ceiling_num * self.pool_bytes / self.peer_ceiling_den {
+        let ceiling_bytes = match self.peer_ceiling_num.checked_mul(self.pool_bytes) {
+            Some(prod) => prod / self.peer_ceiling_den,
+            None => (self.pool_bytes / self.peer_ceiling_den)
+                .saturating_mul(self.peer_ceiling_num),
+        };
+        if self.peer_floor_bytes > ceiling_bytes {
+            return Err(ConfigError::Zero);
+        }
+        if self.max_outstanding_smalls > u32::MAX as usize {
             return Err(ConfigError::Zero);
         }
         if self.grant_bytes_max < UNIT_BYTES * GRANT_MIN_UNITS {

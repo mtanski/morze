@@ -135,7 +135,7 @@ fn assembly_cap_expires_oldest_of_peer() {
     });
     for (rid, first_seen) in [(1u64, 100u64), (2u64, 200u64)] {
         let mut a = RequestAssembly::new(first_seen);
-        a.segs.insert(0, bytes::Bytes::from(vec![0u8; 600]));
+        a.insert_segment(0, bytes::Bytes::from(vec![0u8; 600]));
         server.assembling.insert((7u32, rid), a);
     }
     let mut events = Vec::new();

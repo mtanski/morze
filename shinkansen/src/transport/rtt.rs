@@ -80,6 +80,7 @@ impl RttEstimator {
     /// The first sample seeds everything (RFC 9002 section 5.3:
     /// srtt = sample, rttvar = sample / 2).
     pub fn seed(&mut self, sample_us: u64) {
+        let sample_us = sample_us.max(1);
         self.latest_rtt = sample_us;
         self.min_rtt = sample_us;
         self.srtt = sample_us;
@@ -94,6 +95,7 @@ impl RttEstimator {
     /// side). So this tracks raw RTT, not the RFC's delay-adjusted
     /// equivalent.
     pub fn update(&mut self, sample_us: u64) {
+        let sample_us = sample_us.max(1);
         if self.unseeded_yet() {
             self.seed(sample_us);
             return;
@@ -217,8 +219,10 @@ mod tests {
     fn pto_floor_holds_for_tiny_rtts() {
         let mut r = RttEstimator::unseeded();
         r.update(0);
-        // 0 + max(0, 1) + 1_000 = 1_001 us, ceiling to 2 ms.
-        assert_eq!(r.pto_us(), 1_001);
+        // R23: 0 us sample is clamped to 1 us so min_rtt never pins at 0.
+        // 1 + max(0, 1) + 1_000 = 1_002 us, ceiling to 2 ms.
+        assert_eq!(r.min_rtt_us(), 1);
+        assert_eq!(r.pto_us(), 1_002);
         assert_eq!(r.pto_ms(), 2);
     }
 

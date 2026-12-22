@@ -92,6 +92,7 @@ pub(in crate::client::session) fn piece_needs_repair<P>(
 /// for a unit at or below the released frontier, where every piece
 /// was necessarily sent (the client released it), so a clear step is
 /// a loss the released frames can no longer repair.
+#[allow(dead_code)]
 pub(in crate::client::session) fn unit_has_clear_step<P>(
     bitmap: u64,
     unit: u32,
@@ -160,7 +161,7 @@ impl<B: Bearer> Session<B> {
         }
     }
 
-    pub(in crate::client::session) fn handle_grant(&mut self, body: &[u8], source: B::Peer) {
+    pub(in crate::client::session) fn handle_grant(&mut self, body: &[u8], source: B::Peer, now_ms: u64) {
         let Some((frame, _)) = decode_body(FRAME_TYPE_GRANT, body) else {
             self.malformed += 1;
             return;
@@ -225,11 +226,12 @@ impl<B: Bearer> Session<B> {
             // deleted CREDIT's unknown-stream rule): storing it
             // would leak one slot per completed stream until the
             // table filled and dropped real early grants.
-            let existing = self.early_grants.entry(key).or_insert((0, 0));
+            let existing = self.early_grants.entry(key).or_insert((0, 0, now_ms));
             if n_units > 0 {
                 existing.0 = existing.0.max(granted);
             }
             existing.1 = existing.1.max(released_to);
+            existing.2 = now_ms;
         }
     }
 
@@ -283,20 +285,11 @@ impl<B: Bearer> Session<B> {
             // the stream there (see the below-head LAST handling in
             // `handle_reply_path`) -- the error must not depend on a
             // later unit that no longer exists.
-            if *unit <= outbox.released_units
-                && unit_has_clear_step(*bitmap, *unit, &outbox, link)
-            {
-                self.send_unit_error(&outbox.source, request_id, *unit);
-                self.repair_errors += 1;
-                self.release_outbox_frames(&mut outbox);
-                // The stream is truncated dead: forget its dedup
-                // entry so a re-submit re-runs the handler instead
-                // of replaying nothing.
-                let pk = self.peer_key_cached(&outbox.source);
-                self.dedup.forget(pk, request_id);
-                // Pieces of the reported unit that were never sent are
-                // dropped with the outbox.
-                return;
+            if *unit <= outbox.released_units {
+                // R16: treat stale REPORT naming units at or below the
+                // released frontier as a benign no-op instead of
+                // aborting the stream.
+                continue;
             }
             // A held step means the client has every byte of the
             // pieces fully inside it: they will never need re-sending,
@@ -701,7 +694,7 @@ impl<B: Bearer> Session<B> {
         outbox: &mut StreamOutbox<B::Peer>,
         now_ms: u64,
     ) -> bool {
-        const PUMP_QUANTUM_WIRE_BYTES: usize = 65_507;
+        const PUMP_QUANTUM_WIRE_BYTES: usize = 131_072; // 128 KiB: 1-unit 64 KiB reply (66,048 B wire) finishes in Pass 1
         let request_id = key.1;
         let peer = key.0.clone();
         self.drain_push(key, outbox);

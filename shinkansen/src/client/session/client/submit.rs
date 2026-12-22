@@ -395,6 +395,9 @@ impl<B: Bearer> Session<B> {
                 if payload.len() > self.link.max_request_body() {
                     return Err(SubmitError::TooLarge);
                 }
+                if self.link.request_fragment_size(self.bearer.max_packet()).is_none() {
+                    return Err(SubmitError::TooLarge);
+                }
                 let first_packet = self.flow_send(datagram_len)?;
                 let request_id = self.mint_request_id();
                 let first = self.send_request_fragments(

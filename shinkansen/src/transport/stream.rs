@@ -132,6 +132,17 @@ impl Stream {
         let m = &mut self.messages[idx];
         m.size = total;
         m.size_known = true;
+        // R15: clip any already-stored frames to [0, total).
+        m.frames.retain_mut(|(off, payload)| {
+            if *off >= total {
+                return false;
+            }
+            let max_len = total - *off;
+            if payload.len() > max_len {
+                *payload = payload.slice(..max_len);
+            }
+            true
+        });
     }
 
     /// Record a frame of a message. A frame fully contained in an
@@ -160,6 +171,19 @@ impl Stream {
             }
         };
         let msg = &mut self.messages[idx];
+        let payload = if msg.size_known {
+            if offset >= msg.size {
+                return;
+            }
+            let max_len = msg.size - offset;
+            if payload.len() > max_len {
+                payload.slice(..max_len)
+            } else {
+                payload
+            }
+        } else {
+            payload
+        };
         let len = payload.len();
         if len == 0 {
             return;

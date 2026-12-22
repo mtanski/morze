@@ -215,9 +215,10 @@ impl<B: Bearer> Session<B> {
                     self.hello_cache.clear();
                 }
                 let id = self.next_session_id;
-                self.next_session_id = self.next_session_id.wrapping_add(1);
+                let stride = self.lane_stride.max(1);
+                self.next_session_id = self.next_session_id.wrapping_add(stride);
                 if self.next_session_id == 0 {
-                    self.next_session_id = 1;
+                    self.next_session_id = stride;
                 }
                 self.hello_cache.insert(key, id);
                 id

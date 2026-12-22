@@ -377,7 +377,10 @@ impl<B: Bearer> Session<B> {
         // to a fresh number (same total charge); continuations
         // are numbering-only, exactly as at submit.
         if request.op.is_streaming()
-            && super::request_datagram_len(request.payload.len()) > self.bearer.max_packet()
+            && (!self
+                .link
+                .fits_one_frame(request.payload.len() + crate::rpc::request::REQUEST_HEADER_LEN)
+                || super::request_datagram_len(request.payload.len()) > self.bearer.max_packet())
         {
             // Derive the repair set BEFORE any packet-number swap: an
             // empty set is not progress (C6, REVIEW.md R2). With a

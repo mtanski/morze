@@ -113,7 +113,7 @@ impl<B: Bearer> Session<B> {
             return 0;
         }
         // The batch views are built on the STACK for the common
-        // case (<= 64 queued): one Vec allocation per flush round
+        // case (<= 256 queued): one Vec allocation per flush round
         // was pure churn at poll rates. Larger backlogs take the
         // heap path unchanged. Slot entries borrow their bytes
         // from the pool in place (no copy out).
@@ -126,7 +126,7 @@ impl<B: Bearer> Session<B> {
         // deadline re-submit). The remainder stays queued for the
         // next poll's flush -- rounds are the pacing clock, and
         // the peer drains its ring between them.
-        const STACK_BATCH: usize = 64;
+        const STACK_BATCH: usize = 256;
         let start_len = self.tx_outbox.len();
         let mut handled = 0usize;
         while handled < STACK_BATCH && handled < self.tx_outbox.len() {

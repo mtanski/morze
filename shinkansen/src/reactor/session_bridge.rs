@@ -278,6 +278,18 @@ impl PollTask for FiberTask {
                         let mut s = self.shared.borrow_mut();
                         s.live -= 1;
                         s.free_slots.push(self.slot);
+                        s.waiting_call.retain(|_, &mut slot| slot != self.slot);
+                        let done_rids: Vec<u64> = s
+                            .waiting_stream
+                            .iter()
+                            .filter_map(|(&rid, &slot)| (slot == self.slot).then_some(rid))
+                            .collect();
+                        for rid in done_rids {
+                            s.waiting_stream.remove(&rid);
+                            s.stream_chunks.remove(&rid);
+                            s.stream_done.remove(&rid);
+                            s.stream_err.remove(&rid);
+                        }
                     }
                     return TaskStatus::Done;
                 }
@@ -331,7 +343,22 @@ impl PollTask for FiberTask {
                                     s.stream_chunks.remove(&request_id);
                                     act = Act::Resume(FiberResult::StreamEnd);
                                 } else {
-                                    s.waiting_stream.insert(request_id, self.slot);
+                                    match s.waiting_stream.entry(request_id) {
+                                        std::collections::hash_map::Entry::Vacant(e) => {
+                                            e.insert(self.slot);
+                                        }
+                                        std::collections::hash_map::Entry::Occupied(e) => {
+                                            if *e.get() != self.slot {
+                                                act = Act::Resume(FiberResult::Reply(RpcReply {
+                                                    status: 1,
+                                                    code: 0x0FF3,
+                                                    body: bytes::Bytes::from_static(
+                                                        b"duplicate stream waiter",
+                                                    ),
+                                                }));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             act
@@ -553,6 +580,9 @@ where
             Event::TimedOut { request_id } => {
                 let slot = {
                     let mut s = self.shared.borrow_mut();
+                    s.stream_chunks.remove(&request_id);
+                    s.stream_done.remove(&request_id);
+                    s.stream_err.remove(&request_id);
                     s.waiting_call
                         .remove(&request_id)
                         .or_else(|| s.waiting_stream.remove(&request_id))

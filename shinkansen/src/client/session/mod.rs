@@ -100,6 +100,9 @@ pub struct Session<B: Bearer> {
     /// Server side: next session id to allocate (starts at 1;
     /// 0 is the unassigned sentinel, skipped on wrap).
     next_session_id: u32,
+    /// Server side: stride added to `next_session_id` per HELLO so
+    /// multi-lane reuseport servers keep `(session_id & (K - 1)) == lane_id`.
+    lane_stride: u32,
     /// Server side: (peer-key, HELLO nonce) -> allocated session
     /// id, so a retransmitted HELLO re-ACKs the same id instead
     /// of allocating again. Bounded: cleared wholesale past
@@ -139,8 +142,8 @@ pub struct Session<B: Bearer> {
     /// Bounded so a flood of forged grants cannot grow it without
     /// bound.
     /// Early GRANT frontiers for streams whose request has not landed
-    /// yet: (granted_to, released_to), both monotonic maxima.
-    early_grants: FxHashMap<(B::Peer, u64), (u32, u32)>,
+    /// yet: (granted_to, released_to, last_seen_ms).
+    early_grants: FxHashMap<(B::Peer, u64), (u32, u32, u64)>,
     /// Client-side open streaming RPCs, keyed by request id.
     receiving: FxHashMap<u64, StreamReceive>,
     handlers: FxHashMap<u8, Box<dyn RpcHandler + Send>>,
@@ -507,6 +510,7 @@ impl<B: Bearer> Session<B> {
             hello_nonce: 0,
             next_hello_ms: 0,
             next_session_id: 1,
+            lane_stride: 1,
             hello_cache: FxHashMap::default(),
             direction: Direction::Client,
             bearer,
@@ -620,6 +624,22 @@ impl<B: Bearer> Session<B> {
         session.handshake = HandshakeState::Established;
         session.direction = Direction::Server;
         session
+    }
+
+    /// Server side: configure single-port reuseport lane steering so
+    /// every assigned `session_id` satisfies `(id & (lane_count - 1)) == lane_id`
+    /// and is non-zero.
+    pub fn set_lane_steering(&mut self, lane_id: usize, lane_count: usize) {
+        let stride = lane_count.max(1) as u32;
+        self.lane_stride = stride;
+        self.next_session_id = stride.wrapping_add(lane_id as u32);
+    }
+
+    /// Client side: set the target lane encoded in the initial `HELLO`
+    /// header's `session_id` low byte so `SO_ATTACH_REUSEPORT_CBPF` steers
+    /// the handshake straight to server lane `lane_id`.
+    pub fn set_target_lane(&mut self, lane_id: usize) {
+        self.id = lane_id as u32;
     }
 
     /// Current µs stamp: the wired clock, else the poll stamp
@@ -1096,6 +1116,10 @@ impl<B: Bearer> Session<B> {
             // the request's own deadline, so a late sweep cannot
             // resurrect an answer).
             self.dedup.prune_expired(now_ms);
+            if !self.early_grants.is_empty() {
+                self.early_grants
+                    .retain(|_, (_, _, ts)| now_ms.saturating_sub(*ts) <= OUTBOX_IDLE_MS);
+            }
             // Parked-request expiry: a successor parked behind a
             // gap whose request was lost ENTIRELY (no assembly
             // exists to expire) wedges the window forever --

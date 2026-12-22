@@ -12,6 +12,7 @@ impl<B: Bearer> Session<B> {
     /// section 8.5): the error travels as that unit's single fragment (FIRST |
     /// UNIT_END | LAST), numbered but uncharged -- the stream is
     /// ending, so no window credit is taken and nothing is cached.
+    #[allow(dead_code)]
     pub(in crate::client::session) fn send_unit_error(&mut self, source: &B::Peer, request_id: u64, unit: u32) {
         self.send_unit_error_with(source, request_id, unit, CODE_REPAIR_UNAVAILABLE, b"unit no longer retained");
     }
