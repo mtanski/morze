@@ -1,6 +1,6 @@
 CXX      := g++
 CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -fno-exceptions -Iinclude -I../ffi/include
-LDFLAGS  := ../../../target/release/libmorze_ffi.a -lpthread -ldl -lm
+LDFLAGS  := ../../../target/release/libmorze_ffi.a -lisal -lpthread -ldl -lm
 BUILD    := build
 
 .PHONY: all clean

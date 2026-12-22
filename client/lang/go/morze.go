@@ -3,7 +3,7 @@ package morze
 
 /*
 #cgo CFLAGS: -I../ffi/include
-#cgo LDFLAGS: ${SRCDIR}/../../../target/release/libmorze_ffi.a -lpthread -ldl -lm
+#cgo LDFLAGS: ${SRCDIR}/../../../target/release/libmorze_ffi.a -lisal -lpthread -ldl -lm
 #include <stdlib.h>
 #include "morze.h"
 */
