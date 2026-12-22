@@ -53,6 +53,7 @@ filegroup(
     ]) + [
         "//blocks/cache:doc_sources",
         "//blocks/http:doc_sources",
+        "//blocks/log:doc_sources",
         "//blocks/logging:doc_sources",
         "//blocks/mdb:doc_sources",
         "//blocks/metrics:doc_sources",

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "blocks/cache",
     "blocks/http",
+    "blocks/log",
     "blocks/logging",
     "blocks/mdb",
     "blocks/metrics",
