@@ -29,6 +29,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/rnode.md](design/rnode.md) | Repair node (`rnode`): stateless `cnode`-KV worker fleet, PG/chunk targets, EC-aware failure-proximity priority, rate limiting, and `LeaseEpochEq` fencing | 1-6 |
 | [design/blocks-log.md](design/blocks-log.md) | `blocks/log`: 3-layer sans-IO/direct/manifest log, `MZLG` framing, `OP_POOL_SEAL` fencing, degraded rollover, manifest-first GC, and `OP_POOL_GET_RANGE` | 1-7 |
 | [design/blocks-ec.md](design/blocks-ec.md) | `blocks/ec`: `EcCodec`/`RsCodec` GF(2^8) Cauchy RS(k, m), `MZEC` 16-byte shard framing, `plan_repair`, in-place re-encoding, and dual repair paths | 1-6 |
+| [design/blocks-placement.md](design/blocks-placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, LRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
 
