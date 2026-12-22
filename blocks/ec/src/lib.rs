@@ -1,10 +1,12 @@
 //! Pure-Rust GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing,
 //! and sans-IO in-place re-encoding helpers.
 
+pub mod calc;
 pub mod codec;
 pub mod reencode;
 pub mod stripe;
 
+pub use calc::{calculate, format_nines, CalcReport, CalcScheme, TopologyParams};
 pub use codec::{EcCodec, EcError, EcScheme, RepairPlan, RsCodec};
 pub use reencode::{
     add_parity_in_place, transcode_extent, EcStripeGroup, ReencodeMeta, ReencodeStore,

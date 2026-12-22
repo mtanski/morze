@@ -7,6 +7,7 @@ edition = "2021"
 morze-cnode-client = { path = "../cnode" }
 morze-fs-client = { path = "../fs" }
 morze-snode-client = { path = "../snode" }
+morze-ec = { path = "../../blocks/ec" }
 cnode = { path = "../../cnode" }
 diskio = { path = "../../diskio" }
 lfsnode = { path = "../../lfsnode" }

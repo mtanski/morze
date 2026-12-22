@@ -629,6 +629,7 @@ dependencies = [
  "diskio",
  "lfsnode",
  "morze-cnode-client",
+ "morze-ec",
  "morze-fs-client",
  "morze-snode-client",
  "ratatui",

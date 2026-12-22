@@ -3,12 +3,13 @@ mod tui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use cnode::wire::Anchor;
 use cnode::{place_chunk, DeviceState, NodeState, PoolPolicy, ProtectionSpec};
 use diskio::FlushPolicy;
 use lfsnode::model::{CompressionMode, DirEntry, DirSettings, FsProtectionSpec, WriteMode};
 use morze_cnode_client::CnodeClient;
+use morze_ec::{calculate, format_nines, CalcReport, CalcScheme, TopologyParams};
 use morze_fs_client::FsClient;
 use rnode::{
     enqueue_or_escalate_job, list_jobs_by_priority, scan_cluster_map_for_degraded_pgs,
@@ -96,8 +97,90 @@ enum Command {
         #[command(subcommand)]
         action: RepairAction,
     },
+    /// Offline EC/LRC/replication overhead and durability calculator
+    Ec {
+        #[command(subcommand)]
+        action: EcAction,
+    },
     /// Interactive cluster status TUI
     Top,
+}
+
+#[derive(Subcommand)]
+enum EcAction {
+    /// Compute overhead, amplification, and durability metrics for a single scheme
+    Calc {
+        /// Scheme spec (e.g. rep:3:2, 3/2, rs:5:2, 5+2, lrc:32:2:2, 32+2+2)
+        spec: String,
+        #[command(flatten)]
+        topo: TopoArgs,
+    },
+    /// Compare multiple protection schemes side-by-side
+    Compare {
+        /// Comma-separated list of scheme specs
+        #[arg(
+            value_delimiter = ',',
+            default_value = "rep:3:2,rs:5:2,rs:8:2,rs:10:3,lrc:12:2:2,lrc:32:2:2"
+        )]
+        specs: Vec<String>,
+        #[command(flatten)]
+        topo: TopoArgs,
+    },
+}
+
+#[derive(Args, Clone, Debug)]
+struct TopoArgs {
+    /// Number of failure domains (e.g. racks/hosts)
+    #[arg(long, default_value_t = 40)]
+    domains: u32,
+    /// Drives per failure domain
+    #[arg(long, default_value_t = 12)]
+    drives_per_domain: u32,
+    /// Drive size in TB
+    #[arg(long, default_value_t = 16.0)]
+    drive_size_tb: f64,
+    /// Annualized drive failure rate (AFR)
+    #[arg(long, default_value_t = 0.02)]
+    drive_afr: f64,
+    /// Annualized failure-domain outage rate
+    #[arg(long, default_value_t = 0.005)]
+    domain_afr: f64,
+    /// Failure-domain MTTR in hours
+    #[arg(long, default_value_t = 2.0)]
+    domain_mttr_hours: f64,
+    /// Drive rebuild bandwidth in MB/s
+    #[arg(long, default_value_t = 200.0)]
+    rebuild_bw_mbps: f64,
+    /// Optional override for drive MTTR in hours
+    #[arg(long)]
+    mttr_hours: Option<f64>,
+    /// Chunk size in bytes for MZEC header overhead calculation
+    #[arg(long, default_value_t = 4 * 1024 * 1024)]
+    chunk_bytes: u64,
+    /// Per-shard unavailability/loss rate for read amplification modeling
+    #[arg(long, default_value_t = 0.01)]
+    loss_rate: f64,
+    /// Placement group count for cluster-level annual loss probability
+    #[arg(long, default_value_t = 1024)]
+    pg_count: u64,
+}
+
+impl From<&TopoArgs> for TopologyParams {
+    fn from(a: &TopoArgs) -> Self {
+        Self {
+            domains: a.domains,
+            drives_per_domain: a.drives_per_domain,
+            drive_size_tb: a.drive_size_tb,
+            drive_afr: a.drive_afr,
+            domain_afr: a.domain_afr,
+            domain_mttr_hours: a.domain_mttr_hours,
+            rebuild_bw_mbps: a.rebuild_bw_mbps,
+            mttr_hours_override: a.mttr_hours,
+            chunk_bytes: a.chunk_bytes,
+            loss_rate: a.loss_rate,
+            pg_count: a.pg_count,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -409,6 +492,10 @@ fn connect(cli: &Cli) -> Result<CnodeClient, String> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Command::Ec { ref action } = cli.command {
+        return run_ec(action, cli.json);
+    }
+
     let mut client = connect(&cli)?;
 
     match &cli.command {
@@ -753,6 +840,7 @@ fn run(cli: Cli) -> Result<(), String> {
             run_repair(action, &mut coord, cli.json)?;
             return Ok(());
         }
+        Command::Ec { .. } => unreachable!("handled offline before connect"),
         Command::Top => {
             tui::run(&mut client)?;
         }
@@ -1231,6 +1319,169 @@ fn run_repair(
         }
     }
     Ok(())
+}
+
+fn run_ec(action: &EcAction, json: bool) -> Result<(), String> {
+    match action {
+        EcAction::Calc { spec, topo } => {
+            let scheme = CalcScheme::parse(spec)?;
+            let params = TopologyParams::from(topo);
+            let report = calculate(scheme, &params)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_ec_report(&report, &params);
+            }
+        }
+        EcAction::Compare { specs, topo } => {
+            let params = TopologyParams::from(topo);
+            let mut reports = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let s = spec.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let scheme = CalcScheme::parse(s)?;
+                reports.push(calculate(scheme, &params)?);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_ec_compare(&reports, &params);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_ec_report(r: &CalcReport, topo: &TopologyParams) {
+    println!("scheme:                    {}", r.scheme_label);
+    println!("shards:                    {} total ({} data)", r.total_shards, r.data_shards);
+    println!(
+        "fault tolerance:           min={} max={} shard(s)",
+        r.min_fault_tolerance, r.max_fault_tolerance
+    );
+    println!("storage overhead:          {:.4}x (effective: {:.4}x)", r.storage_overhead, r.effective_storage_overhead);
+    println!("usable ratio:              {:.2}%", r.usable_ratio * 100.0);
+    println!("raw TB per PB usable:      {:.1} TB", r.raw_tb_per_pb_usable);
+    println!("write bw overhead:         {:.4}x", r.write_bw_overhead);
+    println!("write IOPS fanout:         {}", r.write_iops_fanout);
+    println!("healthy read amp:          {:.2}x", r.healthy_read_amp);
+    println!("degraded point read amp:   {:.2}x", r.degraded_point_read_amp);
+    println!(
+        "expected point read amp:   {:.4}x (loss_rate={:.4})",
+        r.expected_point_read_amp, topo.loss_rate
+    );
+    println!("expected stripe read amp:  {:.4}x", r.expected_stripe_read_amp);
+    println!("degraded stripe prob:      {:.6e}", r.degraded_stripe_prob);
+    println!("read failure prob:         {:.6e}", r.read_failure_prob);
+    println!("single-shard repair amp:   {:.2}x", r.single_shard_repair_amp);
+    println!(
+        "domains:                   {} (max {} shard/domain, eff dom tol={})",
+        topo.domains, r.max_shards_per_domain, r.effective_domain_tolerance
+    );
+    println!("drive MTTR:                {:.2} hours", r.drive_mttr_hours);
+    println!("MTTDL (drive, stripe):     {:.3e} years", r.mttdl_years);
+    println!("annual stripe loss prob:   {:.3e}", r.annual_stripe_loss_prob);
+    println!(
+        "annual cluster loss prob:  {:.3e} (pg_count={})",
+        r.annual_cluster_loss_prob, topo.pg_count
+    );
+    println!(
+        "drive durability (nines):  {}",
+        format_nines(r.drive_durability_nines)
+    );
+    println!("annual domain loss prob:   {:.3e}", r.annual_domain_loss_prob);
+    println!(
+        "domain durability (nines): {}",
+        format_nines(r.domain_durability_nines)
+    );
+    for w in &r.warnings {
+        println!("warning: {w}");
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!();
+        println!("Notes:");
+        println!("  storage overhead   Raw N/K; effective includes the 16-byte MZEC shard header.");
+        println!("  read amp           Expected multiplier at loss_rate; degraded uses k (RS) or ceil(k/l) (LRC).");
+        println!("  repair amp         Shards read to reconstruct one missing shard (1x rep, k RS, ceil(k/l) LRC).");
+        println!("  drive durability   Annualized nines (-log10 P_loss) from a Markov drive failure/rebuild model.");
+        println!("  domain durability  Annualized nines for correlated failure-domain outages.");
+    }
+}
+
+fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
+    println!(
+        "topology: domains={}, drive={:.1}TB, afr={:.3}, dom_afr={:.4}, dom_mttr={:.1}h, rebuild={:.0}MB/s, loss={:.4}, pgs={}",
+        topo.domains,
+        topo.drive_size_tb,
+        topo.drive_afr,
+        topo.domain_afr,
+        topo.domain_mttr_hours,
+        topo.rebuild_bw_mbps,
+        topo.loss_rate,
+        topo.pg_count
+    );
+    println!(
+        "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8}",
+        "SCHEME",
+        "N",
+        "MIN/MAX",
+        "OVHD",
+        "TB/PB",
+        "EXP_RD",
+        "REPAIR",
+        "DOM_TOL",
+        "DRV_9S",
+        "DOM_9S",
+        "FAIL_P"
+    );
+    for r in reports {
+        let tol = if r.min_fault_tolerance == r.max_fault_tolerance {
+            format!("{}", r.min_fault_tolerance)
+        } else {
+            format!("{}/{}", r.min_fault_tolerance, r.max_fault_tolerance)
+        };
+        println!(
+            "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e}",
+            r.scheme_label,
+            r.total_shards,
+            tol,
+            r.effective_storage_overhead,
+            r.raw_tb_per_pb_usable,
+            r.expected_point_read_amp,
+            r.single_shard_repair_amp,
+            r.effective_domain_tolerance,
+            format_nines(r.drive_durability_nines),
+            format_nines(r.domain_durability_nines),
+            r.read_failure_prob
+        );
+    }
+    for r in reports {
+        for w in &r.warnings {
+            println!("warning [{}]: {w}", r.scheme_label);
+        }
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!();
+        println!("Columns:");
+        println!("  N        Total shards per stripe (data + local parity + global parity)");
+        println!("  MIN/MAX  Guaranteed / maximum simultaneous shard erasures survived");
+        println!("  OVHD     Effective storage overhead (includes 16-byte MZEC shard header)");
+        println!("  TB/PB    Raw terabytes required per 1 PB of usable data");
+        println!("  EXP_RD   Expected point-read amplification at the given loss_rate");
+        println!("  REPAIR   Shards read to rebuild one missing shard (1x rep, k RS, ceil(k/l) LRC)");
+        println!("  DOM_TOL  Effective failure-domain outages tolerated simultaneously");
+        println!("  DRV_9S   Annualized drive durability in nines (-log10 P_loss)");
+        println!("  DOM_9S   Annualized failure-domain durability in nines (-log10 P_loss)");
+        println!("  FAIL_P   Probability a stripe is unreadable at the given loss_rate");
+    }
 }
 
 fn main() -> ExitCode {
