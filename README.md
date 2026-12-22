@@ -36,6 +36,14 @@ engine has been verified at full device speed with multi-lane
 | `blocks/metrics` | Metrics registry and export helpers |
 | `blocks/cache` | Bounded block/page cache |
 | `blocks/mdb` | Transactional CoW/WAL metadata B-tree store |
+| `blocks/placement` | Deterministic HRW placement with overlapping failure-domain constraints |
+| `proto/cnode` | Shared cluster map, KV, lease, and wire types for `cnode` (`morze-cnode-proto`) |
+| `cnode` | Raft-replicated control-plane daemon and cluster state machine |
+| `client/core` | Shared client transport, retry, and clock helpers |
+| `client/cli-args` | Shared CLI argument parsing helpers for cluster daemons and tools |
+| `client/cnode` | Sync, fiber, and async clients for the `cnode` control plane |
+| `client/snode` | Sync, fiber, and async clients for replicated `snode` storage operations |
+| `client/morze-ctl` | Cluster control-plane CLI, placement visualizer, and live TUI dashboard |
 | `snode` | Standalone multi-lane storage node daemon (`snode`), benchmark (`snode-bench`), and checker (`snode-fsck`) |
 
 ## Build and Test

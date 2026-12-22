@@ -60,6 +60,7 @@ filegroup(
         "//client/cli-args:doc_sources",
         "//client/cnode:doc_sources",
         "//client/core:doc_sources",
+        "//client/morze-ctl:doc_sources",
         "//client/snode:doc_sources",
         "//cnode:doc_sources",
         "//diskio:doc_sources",
