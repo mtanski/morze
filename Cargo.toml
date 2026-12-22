@@ -9,6 +9,7 @@ members = [
     "blocks/placement",
     "diskio",
     "laneio",
+    "proto/cnode",
     "reactor",
     "shinkansen",
     "snode",

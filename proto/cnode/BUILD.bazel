@@ -1,0 +1,42 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:capnp.bzl", "capnp_rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "schema/*.capnp",
+    ]),
+)
+
+capnp_rust_library(
+    name = "cnode_capnp",
+    src = "schema/cnode.capnp",
+)
+
+rust_library(
+    name = "cnode",
+    crate_name = "morze_cnode_proto",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2021",
+    rustc_flags = ["--cfg=bazel"],
+    deps = [
+        ":cnode_capnp",
+        "//blocks/placement",
+        "//diskio",
+        "@crates//:capnp",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morze_cnode_proto_unit_test",
+    crate = ":cnode",
+    rustc_flags = ["--cfg=bazel"],
+)

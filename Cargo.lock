@@ -124,6 +124,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "capnp"
+version = "0.28.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6327aed1a7a5629d43e6851aa54dd8e6753180d78b04e577520eaff375530f3e"
+dependencies = [
+ "embedded-io",
+]
+
+[[package]]
+name = "capnpc"
+version = "0.28.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba8f5505fa5dce43300577f92200faf06a5b65fe98df207678d873d0adec1e3"
+dependencies = [
+ "capnp",
+]
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -288,6 +306,12 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
 
 [[package]]
 name = "errno"
@@ -492,6 +516,19 @@ version = "0.1.0"
 dependencies = [
  "fastrand",
  "rustc-hash 2.1.5",
+]
+
+[[package]]
+name = "morze-cnode-proto"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnpc",
+ "diskio",
+ "morze-placement",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]

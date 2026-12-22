@@ -57,6 +57,7 @@ filegroup(
         "//blocks/placement:doc_sources",
         "//diskio:doc_sources",
         "//laneio:doc_sources",
+        "//proto/cnode:doc_sources",
         "//reactor:doc_sources",
         "//shinkansen:doc_sources",
         "//snode:doc_sources",
