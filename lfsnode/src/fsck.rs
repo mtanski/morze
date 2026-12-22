@@ -231,9 +231,10 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     }
 
     for (pool_id, live) in referenced_meta {
+        let live_data = referenced_data.get(&pool_id);
         if let Ok(existing) = store.list_chunks(pool_id) {
             for cid in existing {
-                if !live.contains(&cid) {
+                if !live.contains(&cid) && !live_data.is_some_and(|d| d.contains(&cid)) {
                     report.issues.push(FsckIssue::LeakedMetaChunk {
                         pool_id,
                         chunk_id: cid,

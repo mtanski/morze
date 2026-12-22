@@ -188,13 +188,20 @@ impl ShardStore for SnodeShardStore {
     fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
         let addrs: Vec<SocketAddr> = {
             let client = self.inner.borrow();
-            client
-                .map()
-                .nodes
-                .values()
-                .filter(|n| n.state == NodeState::Up)
-                .filter_map(|n| n.addr.parse::<SocketAddr>().ok())
-                .collect()
+            let mut out = BTreeSet::new();
+            for n in client.map().nodes.values().filter(|n| n.state == NodeState::Up) {
+                for dev in n.devices.values() {
+                    if let Ok(addr) = format!("{}:{}", n.addr, dev.udp_port).parse::<SocketAddr>() {
+                        out.insert(addr);
+                    }
+                }
+                if n.devices.is_empty() {
+                    if let Ok(addr) = n.addr.parse::<SocketAddr>() {
+                        out.insert(addr);
+                    }
+                }
+            }
+            out.into_iter().collect()
         };
         if addrs.is_empty() {
             return Ok(Vec::new());
