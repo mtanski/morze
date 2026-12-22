@@ -1,0 +1,100 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+)
+
+rust_library(
+    name = "snode",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_features = ["tokio"],
+    crate_name = "morze_snode_client",
+    edition = "2021",
+    deps = [
+        "//client/cnode",
+        "//client/core",
+        "//laneio",
+        "//proto/cnode",
+        "//reactor",
+        "//shinkansen",
+        "@crates//:bytes",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "snode_unit_test",
+    crate = ":snode",
+    deps = ["//diskio"],
+)
+
+_SNODE_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_SNODE_TEST_DEPS = [
+    ":snode",
+    "//client/cnode",
+    "//client/core",
+    "//cnode:cnode_lib",
+    "//diskio",
+    "//laneio",
+    "//proto/cnode",
+    "//reactor",
+    "//shinkansen",
+    "@crates//:serde_json",
+    "@crates//:tempfile",
+    "@crates//:tokio",
+]
+
+morze_integration_test(
+    name = "async_client",
+    srcs = ["tests/async_client.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_extent_durable",
+    srcs = ["tests/e2e_extent_durable.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "fiber_client_test",
+    srcs = ["tests/fiber_client_test.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "tokio_client",
+    srcs = ["tests/tokio_client.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    crate_features = ["tokio"],
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)

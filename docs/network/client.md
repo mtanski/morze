@@ -66,6 +66,39 @@ duplicating session state:
 - `QueueBearer` (`shinkansen/src/bearer/queue.rs`): sans-IO queue pair
   adapter for deterministic simulation and embedded drivers.
 
+### Layered client crates
+
+The client stack is split across three workspace crates:
+
+- `client/core` (`morze-client-core`): shared transport helpers
+  (`bind_addr_for`, `open_udp_session`, `bind_mux_bearer`,
+  `bind_mux_bearer_on_ring`, `open_mux_session`), `poll_call` with
+  `PollBackoff`, `ErrorKind`, and monotonic/wall-clock helpers
+  (`now_ms`, `unix_now_ms`).
+- `client/cnode` (`morze-cnode-client`): metadata/control-plane clients
+  (`CnodeClient`, sans-IO driver, fiber adapter, and optional `tokio`
+  adapter `TokioCnodeClient`) with automatic leader discovery and
+  anchor `auth_token` propagation.
+- `client/snode` (`morze-snode-client`): pool-aware replicated
+  data-plane clients (`SnodeClient`, `AsyncSnodeClient`,
+  `SnodeFiberReactor` / `FiberSnodeHandle`, and optional `tokio`
+  adapter `TokioSnodeClient`) routing through `ClusterMap` placement
+  and `PlacementCacheKey` caching.
+  - Versioned replicated reads and writes use out-of-band wire opcodes
+    `OP_POOL_PUT_VER` (`0x1C`), `OP_POOL_GET_VER` (`0x1D`), and
+    single-RTT `OP_POOL_GET_RANGE_VER` (`0x1E`), carrying the 12-byte
+    `[ver_epoch: u64 LE][ver_seq: u32 LE]` metadata on the RPC wire
+    instead of prefixing user payloads.
+  - Raw appends (`OP_POOL_APPEND`, `0x19`) store unprefixed user bytes.
+  - `Anchor.auth_token` (or `with_auth_token`) is forwarded into every
+    `shinkansen::client::Session` handshake across sync, async, fiber,
+    and Tokio client surfaces.
+  - `AsyncSnodeClient` enforces a bounded peer session table
+    (`MAX_PEERS`) and returns `SnodeClientError::TooManyPeers` when full
+    with no idle peers to evict.
+  - Unsupported protection specs return
+    `SnodeClientError::UnsupportedProtection`.
+
 ### Client modes
 
 The layered client talks to three server roles over one surface:

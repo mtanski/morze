@@ -10,6 +10,7 @@ members = [
     "client/cli-args",
     "client/cnode",
     "client/core",
+    "client/snode",
     "cnode",
     "diskio",
     "laneio",
