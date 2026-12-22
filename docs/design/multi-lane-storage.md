@@ -120,8 +120,9 @@ Each drive exposes **one UDP port** regardless of `K`:
   lanes bind to the same `(ip, port)`. An attached classic BPF program
   (4 JIT-compiled instructions, no `CAP_BPF` required) picks the socket
   index from `udp_payload[16] & (K - 1)`.
-- **AF_XDP (`XdpRedirectProg`).** Uses the same rule to steer packets
-  straight to the target lane's RX queue.
+- **AF_XDP (`XdpRedirectProg`).** Redirects packets via
+  `ctx->rx_queue_index` (unmasked, satisfying Linux `xsk_rcv_check` for
+  `K >= 1`; queues `>= K` fall through to `XDP_PASS`).
 - Power-of-two `K` keeps both `shard % K` balanced and steering
   division-free.
 
@@ -167,6 +168,39 @@ Notes for zoned devices (`host-managed`):
 - Enforce `MAX_INFLIGHT_PER_ZONE = 1` (or `IOSQE_IO_LINK`) per open
   zone so writes never overtake the write pointer.
 - One future lane loop can multiplex 4-8 HDDs on a single core.
+
+### Zoned Devices: 256 MiB HM-SMR vs. Variable ZNS Packing & GC
+
+HM-SMR HDDs and ZNS NVMe SSDs both require sequential writes and
+whole-zone reset, but their geometry differs enough to warrant distinct
+contracts:
+
+- **HM-SMR (fixed `256 MiB` block requirement).** Drive zones are
+  standardized at `zone_cap == zone_size == 256 MiB`. Each `UnitId` maps
+  1:1 to one zone and one logical `256 MiB` chunk/EC shard. `DELETE`
+  returns the zone directly to `UnitManager` for `BLKRESETZONE` with
+  zero host copy.
+- **Variable ZNS (packing standardized chunks).** ZNS drives vary across
+  vendors and often have `zone_cap < zone_size` (for example,
+  `zone_size = 2 GiB`, `zone_cap = 1077 MiB`). Rather than leaking
+  drive-specific zone sizes into `ClusterMap` or `k+m` EC stripes:
+  - Separate `zone_stride_bytes` (`zone_size`) from usable `zone_cap`
+    via `BLKREPORTZONE` at format/open time.
+  - Pack standardized logical chunks (`64 MiB` or `256 MiB`)
+    sequentially into open ZNS zones, recording `(zone_id, zone_offset)`
+    in extent metadata.
+  - Enforce `max_open_zones` / `max_active_zones` per drive by sealing
+    or rejecting new open writers before hitting the hardware cap.
+- **ZNS zone GC.** Maintain per-zone `live_chunks` / `live_bytes` in
+  `UnitManager` / shard metadata:
+  - **Fast path (zero copy):** when `DELETE` drops `live_chunks == 0`,
+    immediately issue `BLKRESETZONE` and return the zone to the free
+    pool.
+  - **Straggler evacuation:** only when free zones fall below a
+    watermark, pick the lowest-utilization full zone and evacuate its
+    remaining live chunks (either locally to a fresh open zone or by
+    signaling the upper layer to rewrite them), then `BLKRESETZONE` the
+    emptied zone.
 
 ### Chunk RPC Contract (Colossus `D` / Tectonic Style)
 
