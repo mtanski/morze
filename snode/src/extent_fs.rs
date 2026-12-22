@@ -195,6 +195,47 @@ impl FsBackend for ExtentFs {
             .collect())
     }
 
+    fn supports_durable_pools(&self) -> bool {
+        true
+    }
+
+    fn pool_put(&self, pool_id: u32, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
+        let (shard, cid) = self.shard_for(id);
+        let st = self.state_mut();
+        st.store.drain_standby();
+        st.store.put_whole_in_pool(shard, pool_id, cid, body)
+    }
+
+    fn pool_get(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
+        let (shard, cid) = self.shard_for(id);
+        let st = self.state_mut();
+        let len = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
+            Some(l) => l as usize,
+            None => return Ok(None),
+        };
+        match st.store.read_range_in_pool(shard, pool_id, cid, 0, len) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pool_delete(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<bool> {
+        let (shard, cid) = self.shard_for(id);
+        match self.state_mut().store.delete_in_pool(shard, pool_id, cid) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pool_list(&self, pool_id: u32, cursor: u128, limit: usize) -> io::Result<Vec<u128>> {
+        Ok(self
+            .state_mut()
+            .store
+            .list_pool_chunks(pool_id, cursor, limit))
+    }
+
     fn flush(&self) -> io::Result<()> {
         if self.attached.load(Ordering::Relaxed) {
             let st = self.state_mut();

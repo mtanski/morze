@@ -954,8 +954,12 @@ fn main() {
             ..Default::default()
         };
 
-        let (backend_name, mgr_opt, fses): (&str, Option<diskio::UnitManagerHandle>, Vec<Arc<dyn snode::FsBackend>>) =
-            if let Some(ref extent_path) = cli.extent_device {
+        let (backend_name, mgr_opt, fses, real_caps): (
+            &str,
+            Option<diskio::UnitManagerHandle>,
+            Vec<Arc<dyn snode::FsBackend>>,
+            Option<(diskio::DeviceClass, u64, u16, u64)>,
+        ) = if let Some(ref extent_path) = cli.extent_device {
                 let report = match diskio::fsck_extent_store(extent_path) {
                     Ok(r) => r,
                     Err(e) => {
@@ -963,7 +967,24 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                let shard_count = report.superblock.shard_count as usize;
+                let sb = &report.superblock;
+                let shard_count = sb.shard_count as usize;
+                let dev_class = match sb.device_class {
+                    0 => diskio::DeviceClass::Nvme,
+                    1 => diskio::DeviceClass::Zns,
+                    2 => diskio::DeviceClass::CmrHdd,
+                    3 => diskio::DeviceClass::HmSmr,
+                    other => {
+                        eprintln!("snode: unknown device_class {other} in superblock");
+                        std::process::exit(1);
+                    }
+                };
+                let caps = (
+                    dev_class,
+                    sb.alloc_unit_bytes,
+                    sb.shard_count,
+                    sb.unit_count as u64 * sb.alloc_unit_bytes,
+                );
                 let (mgr, stores) = match diskio::open_lanes(extent_path, k) {
                     Ok(v) => v,
                     Err(e) => {
@@ -975,12 +996,12 @@ fn main() {
                     .into_iter()
                     .map(|st| Arc::new(snode::extent_fs::ExtentFs::new(st, shard_count)) as Arc<dyn snode::FsBackend>)
                     .collect();
-                ("extent", Some(mgr), fses)
+                ("extent", Some(mgr), fses, Some(caps))
             } else {
                 let fses = (0..k)
                     .map(|_| Arc::new(snode::MemFs::new()) as Arc<dyn snode::FsBackend>)
                     .collect();
-                ("mem", None, fses)
+                ("mem", None, fses, None)
             };
 
         let shutdown_fses = fses.clone();
@@ -1103,6 +1124,33 @@ fn main() {
             std::process::id()
         );
         let _ = std::io::stdout().flush();
+
+        if let Some(anchor_path) = cli.cnode_anchor.clone() {
+            let ctrl_stop = Arc::clone(&stop);
+            let ctrl_bind_ip = cli.bind_ip.clone();
+            let ctrl_port = bound.port();
+            let ctrl_local_addr = bound;
+            let ctrl_node_id = cli.node_id;
+            let ctrl_rack = cli.rack.clone();
+            let ctrl_initial_epoch = cli.map_epoch;
+            let _ = std::thread::Builder::new()
+                .name("snode-cnode-ctrl".to_string())
+                .spawn(move || {
+                    run_cnode_control_loop(
+                        anchor_path,
+                        ctrl_node_id,
+                        ctrl_rack,
+                        ctrl_bind_ip,
+                        ctrl_port,
+                        ctrl_local_addr,
+                        k as u32,
+                        ctrl_initial_epoch,
+                        real_caps,
+                        ctrl_stop,
+                    );
+                });
+        }
+
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1465,6 +1513,7 @@ fn main() {
                     ctrl_local_addr,
                     cnode_lanes,
                     cnode_initial_epoch,
+                    None,
                     ctrl_stop,
                 );
             });
@@ -1623,6 +1672,7 @@ fn run_cnode_control_loop(
     local_addr: SocketAddr,
     lanes: u32,
     initial_epoch: u64,
+    real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
     stop: Arc<AtomicBool>,
 ) {
     use cnode::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain};
@@ -1645,16 +1695,23 @@ fn run_cnode_control_loop(
         }
     };
 
+    let (device_class, alloc_unit_bytes, shard_count, capacity_bytes) =
+        real_caps.unwrap_or((
+            DeviceClass::Nvme,
+            16 * 1024 * 1024,
+            lanes.max(1) as u16,
+            1024 * 1024 * 1024,
+        ));
     let device = DeviceRecord {
         device_id: node_id.saturating_mul(1000).saturating_add(1),
         udp_port,
         caps: DriveCaps {
-            device_class: DeviceClass::Nvme,
-            alloc_unit_bytes: 16 * 1024 * 1024,
+            device_class,
+            alloc_unit_bytes,
             lanes: lanes.max(1) as u8,
         },
-        shard_count: lanes.max(1) as u16,
-        capacity_bytes: 1024 * 1024 * 1024,
+        shard_count,
+        capacity_bytes,
         used_bytes: 0,
         state: DeviceState::In,
     };

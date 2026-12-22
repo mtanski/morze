@@ -49,8 +49,10 @@ const EXTENT_SB_ENCODED_LEN: usize = 51;
 const META_HEADROOM_NUM: u64 = 9;
 const META_HEADROOM_DEN: u64 = 10;
 
-/// Per-shard `redb` table mapping `chunk_id -> encoded ChunkExtentMeta`.
+/// Per-shard `redb` table mapping `chunk_id -> encoded ChunkExtentMeta` (pool 0).
 const CHUNKS: TableDefinition<u128, &[u8]> = TableDefinition::new("chunks");
+/// Per-shard `redb` table mapping `(pool_id, chunk_id) -> encoded ChunkExtentMeta` (non-zero pools).
+const POOL_CHUNKS: TableDefinition<(u32, u128), &[u8]> = TableDefinition::new("pool_chunks");
 
 /// Default `redb` page cache size per shard.
 const DEFAULT_SHARD_CACHE_SIZE: usize = 1024 * 1024;
@@ -405,6 +407,7 @@ pub fn format_extent_store(path: &Path, cfg: &ExtentFormatConfig) -> io::Result<
         wtx.set_durability(Durability::Immediate).map_err(map_err)?;
         {
             let _ = wtx.open_table(CHUNKS).map_err(map_err)?;
+            let _ = wtx.open_table(POOL_CHUNKS).map_err(map_err)?;
         }
         wtx.commit().map_err(map_err)?;
         drop(db);
@@ -478,44 +481,110 @@ impl ShardHandle {
     }
 
     fn get_chunk(&self, chunk_id: ChunkId) -> io::Result<Option<ChunkExtentMeta>> {
-        let rtx = self.db.begin_read().map_err(map_err)?;
-        let table = rtx.open_table(CHUNKS).map_err(map_err)?;
-        let val = table.get(chunk_id).map_err(map_err)?;
-        let res = match val {
-            Some(v) => Ok(Some(decode_extent_meta(v.value())?)),
-            None => Ok(None),
-        };
-        res
+        self.get_chunk_in_pool(0, chunk_id)
     }
 
-    fn put_chunk(&self, chunk_id: ChunkId, meta: &ChunkExtentMeta) -> io::Result<()> {
+    fn get_chunk_in_pool(
+        &self,
+        pool_id: u32,
+        chunk_id: ChunkId,
+    ) -> io::Result<Option<ChunkExtentMeta>> {
+        let rtx = self.db.begin_read().map_err(map_err)?;
+        if pool_id == 0 {
+            let table = rtx.open_table(CHUNKS).map_err(map_err)?;
+            let val = table.get(chunk_id).map_err(map_err)?;
+            match val {
+                Some(v) => Ok(Some(decode_extent_meta(v.value())?)),
+                None => Ok(None),
+            }
+        } else {
+            let table = match rtx.open_table(POOL_CHUNKS) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(e) => return Err(map_err(e)),
+            };
+            let val = table.get((pool_id, chunk_id)).map_err(map_err)?;
+            match val {
+                Some(v) => Ok(Some(decode_extent_meta(v.value())?)),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn put_chunk_in_pool(
+        &self,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        meta: &ChunkExtentMeta,
+    ) -> io::Result<()> {
         let encoded = encode_extent_meta(meta);
         let mut wtx = self.db.begin_write().map_err(map_err)?;
         wtx.set_durability(Durability::Immediate).map_err(map_err)?;
         {
-            let mut table = wtx.open_table(CHUNKS).map_err(map_err)?;
-            table.insert(chunk_id, encoded.as_slice()).map_err(map_err)?;
+            if pool_id == 0 {
+                let mut table = wtx.open_table(CHUNKS).map_err(map_err)?;
+                table.insert(chunk_id, encoded.as_slice()).map_err(map_err)?;
+            } else {
+                let mut table = wtx.open_table(POOL_CHUNKS).map_err(map_err)?;
+                table
+                    .insert((pool_id, chunk_id), encoded.as_slice())
+                    .map_err(map_err)?;
+            }
         }
         wtx.commit().map_err(map_err)?;
         Ok(())
     }
 
-    fn delete_chunk(&self, chunk_id: ChunkId) -> io::Result<Option<ChunkExtentMeta>> {
+    fn delete_chunk_in_pool(
+        &self,
+        pool_id: u32,
+        chunk_id: ChunkId,
+    ) -> io::Result<Option<ChunkExtentMeta>> {
         let mut wtx = self.db.begin_write().map_err(map_err)?;
         wtx.set_durability(Durability::Immediate).map_err(map_err)?;
-        let removed = {
+        let removed = if pool_id == 0 {
             let mut table = wtx.open_table(CHUNKS).map_err(map_err)?;
             let val = table.remove(chunk_id).map_err(map_err)?;
-            let res = match val {
+            match val {
                 Some(v) => Some(decode_extent_meta(v.value())?),
                 None => None,
-            };
-            res
+            }
+        } else {
+            let mut table = wtx.open_table(POOL_CHUNKS).map_err(map_err)?;
+            let val = table.remove((pool_id, chunk_id)).map_err(map_err)?;
+            match val {
+                Some(v) => Some(decode_extent_meta(v.value())?),
+                None => None,
+            }
         };
         wtx.commit().map_err(map_err)?;
         Ok(removed)
     }
 
+    fn all_chunks_with_pools(&self) -> io::Result<Vec<(u32, ChunkId, ChunkExtentMeta)>> {
+        let rtx = self.db.begin_read().map_err(map_err)?;
+        let mut out = Vec::new();
+        let table = rtx.open_table(CHUNKS).map_err(map_err)?;
+        for item in table.iter().map_err(map_err)? {
+            let (k, v) = item.map_err(map_err)?;
+            out.push((0, k.value(), decode_extent_meta(v.value())?));
+        }
+        drop(table);
+        match rtx.open_table(POOL_CHUNKS) {
+            Ok(pool_table) => {
+                for item in pool_table.iter().map_err(map_err)? {
+                    let (k, v) = item.map_err(map_err)?;
+                    let (pool_id, cid) = k.value();
+                    out.push((pool_id, cid, decode_extent_meta(v.value())?));
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(map_err(e)),
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
     fn scan_all(&self) -> io::Result<Vec<(ChunkId, ChunkExtentMeta)>> {
         let rtx = self.db.begin_read().map_err(map_err)?;
         let table = rtx.open_table(CHUNKS).map_err(map_err)?;
@@ -543,34 +612,34 @@ fn verify_and_collect_units(
     sb: &ExtentSuperblock,
     shards: &[ShardHandle],
 ) -> io::Result<(Vec<UnitId>, u64)> {
-    let mut owners: Vec<Option<(u16, ChunkId)>> = vec![None; sb.unit_count as usize];
+    let mut owners: Vec<Option<(u16, u32, ChunkId)>> = vec![None; sb.unit_count as usize];
     let mut referenced = Vec::new();
     let mut chunk_count = 0u64;
 
     for shard in shards {
-        let entries = shard.scan_all()?;
+        let entries = shard.all_chunks_with_pools()?;
         chunk_count += entries.len() as u64;
-        for (cid, meta) in entries {
+        for (pool_id, cid, meta) in entries {
             for &unit in &meta.extents {
                 if unit >= sb.unit_count {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "out-of-bounds UnitId {unit} (>= {}) in shard {} chunk {cid:#x}",
+                            "out-of-bounds UnitId {unit} (>= {}) in shard {} pool {pool_id} chunk {cid:#x}",
                             sb.unit_count, shard.shard_id
                         ),
                     ));
                 }
-                if let Some((prev_shard, prev_cid)) = owners[unit as usize] {
+                if let Some((prev_shard, prev_pool, prev_cid)) = owners[unit as usize] {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "duplicate UnitId {unit}: owned by shard {prev_shard} chunk {prev_cid:#x} and shard {} chunk {cid:#x}",
+                            "duplicate UnitId {unit}: owned by shard {prev_shard} pool {prev_pool} chunk {prev_cid:#x} and shard {} pool {pool_id} chunk {cid:#x}",
                             shard.shard_id
                         ),
                     ));
                 }
-                owners[unit as usize] = Some((shard.shard_id, cid));
+                owners[unit as usize] = Some((shard.shard_id, pool_id, cid));
                 referenced.push(unit);
             }
         }
@@ -608,9 +677,10 @@ pub struct LaneExtentStore {
     lane: usize,
     shard_ids: Vec<u16>,
     shards: HashMap<u16, ShardHandle>,
-    index: HashMap<(u16, ChunkId), ChunkExtentMeta>,
+    index: HashMap<(u16, u32, ChunkId), ChunkExtentMeta>,
     dev: BlockDevice,
     unit_cache: LaneUnitCache,
+    superblock: ExtentSuperblock,
     data_offset: u64,
     alloc_unit_bytes: u64,
     dev_scratch: Vec<crate::device::DevCompletion>,
@@ -624,6 +694,18 @@ impl LaneExtentStore {
 
     pub fn shard_ids(&self) -> &[u16] {
         &self.shard_ids
+    }
+
+    pub fn superblock(&self) -> &ExtentSuperblock {
+        &self.superblock
+    }
+
+    pub fn device_class(&self) -> io::Result<DeviceClass> {
+        self.superblock.device_class_enum()
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.index.values().map(|m| m.len).sum()
     }
 
     pub fn standby_len(&self) -> usize {
@@ -655,26 +737,31 @@ impl LaneExtentStore {
         })
     }
 
-    /// Create an empty chunk in `shard`. Refuses with `StorageFull` if the
-    /// shard's metadata allocation exceeds 90% of `shard_meta_len`.
+    /// Create an empty chunk in `shard` (pool 0). Refuses with `StorageFull` if
+    /// the shard's metadata allocation exceeds 90% of `shard_meta_len`.
     pub fn create(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
+        self.create_in_pool(shard, 0, chunk_id)
+    }
+
+    /// Create an empty chunk in `(shard, pool_id)`. Refuses with `StorageFull`
+    /// if the shard's metadata allocation exceeds 90% of `shard_meta_len`.
+    pub fn create_in_pool(&mut self, shard: u16, pool_id: u32, chunk_id: ChunkId) -> io::Result<()> {
         let sh = self.shard(shard)?;
         sh.check_headroom()?;
-        if self.index.contains_key(&(shard, chunk_id)) {
+        if self.index.contains_key(&(shard, pool_id, chunk_id)) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "chunk already exists",
             ));
         }
         let meta = ChunkExtentMeta::default();
-        sh.put_chunk(chunk_id, &meta)?;
-        self.index.insert((shard, chunk_id), meta);
+        sh.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
+        self.index.insert((shard, pool_id, chunk_id), meta);
         Ok(())
     }
 
-    /// Offset-checked sequential append with strict `data_fsync -> redb commit`
-    /// durability ordering. Refuses with `StorageFull` when shard metadata
-    /// headroom is exhausted (`>= 90%`).
+    /// Offset-checked sequential append in pool 0 with strict
+    /// `data_fsync -> redb commit` durability ordering.
     pub fn append(
         &mut self,
         shard: u16,
@@ -682,10 +769,24 @@ impl LaneExtentStore {
         offset: u64,
         data: &[u8],
     ) -> io::Result<u64> {
+        self.append_in_pool(shard, 0, chunk_id, offset, data)
+    }
+
+    /// Offset-checked sequential append in `(shard, pool_id)` with strict
+    /// `data_fsync -> redb commit` durability ordering. Refuses with
+    /// `StorageFull` when shard metadata headroom is exhausted (`>= 90%`).
+    pub fn append_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<u64> {
         let mut meta = {
             let sh = self.shard(shard)?;
             sh.check_headroom()?;
-            sh.get_chunk(chunk_id)?
+            sh.get_chunk_in_pool(pool_id, chunk_id)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?
         };
         if meta.sealed {
@@ -727,17 +828,17 @@ impl LaneExtentStore {
                 let dev_off = self.data_offset + unit as u64 * unit_sz + in_unit;
 
                 if dev_off.is_multiple_of(ALIGN) && (chunk_len as u64).is_multiple_of(ALIGN) {
-                    self.dev.write_all_sync(dev_off, slice)?;
+                    self.sync_write_at(shard, dev_off, slice)?;
                 } else {
                     let aligned_start = (dev_off / ALIGN) * ALIGN;
                     let head = (dev_off - aligned_start) as usize;
                     let aligned_len = (head + chunk_len).div_ceil(ALIGN as usize) * ALIGN as usize;
                     let mut block = vec![0u8; aligned_len];
                     if head > 0 || (head + chunk_len) < aligned_len {
-                        self.dev.read_exact_at(&mut block, aligned_start)?;
+                        self.sync_read_at(shard, &mut block, aligned_start)?;
                     }
                     block[head..head + chunk_len].copy_from_slice(slice);
-                    self.dev.write_all_sync(aligned_start, &block)?;
+                    self.sync_write_at(shard, aligned_start, &block)?;
                 }
 
                 let mut hasher = crc32fast::Hasher::new_with_initial(meta.crc);
@@ -750,13 +851,13 @@ impl LaneExtentStore {
             }
 
             // Data is already fsynced above; now commit metadata durably.
-            self.shard(shard)?.put_chunk(chunk_id, &meta)?;
+            self.shard(shard)?.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
             Ok(meta.len)
         })();
 
         match res {
             Ok(new_len) => {
-                self.index.insert((shard, chunk_id), meta);
+                self.index.insert((shard, pool_id, chunk_id), meta);
                 Ok(new_len)
             }
             Err(e) => {
@@ -768,9 +869,13 @@ impl LaneExtentStore {
         }
     }
 
+    /// Return the byte length of a chunk in `pool_id`, if present.
+    pub fn chunk_len_in_pool(&self, shard: u16, pool_id: u32, chunk_id: ChunkId) -> Option<u64> {
+        self.index.get(&(shard, pool_id, chunk_id)).map(|m| m.len)
+    }
+
     /// O(1) range read across fixed-size extents from the lane-private RAM
-    /// index (zero `redb` transactions on the hot path). Works even at `>= 90%`
-    /// metadata headroom or `ENOSPC`.
+    /// index (zero `redb` transactions on the hot path) in pool 0.
     pub fn read_range(
         &self,
         shard: u16,
@@ -778,9 +883,23 @@ impl LaneExtentStore {
         offset: u64,
         len: usize,
     ) -> io::Result<Vec<u8>> {
+        self.read_range_in_pool(shard, 0, chunk_id, offset, len)
+    }
+
+    /// O(1) range read across fixed-size extents from the lane-private RAM
+    /// index (zero `redb` transactions on the hot path). Works even at `>= 90%`
+    /// metadata headroom or `ENOSPC`.
+    pub fn read_range_in_pool(
+        &self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Vec<u8>> {
         let meta = self
             .index
-            .get(&(shard, chunk_id))
+            .get(&(shard, pool_id, chunk_id))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
         if offset.saturating_add(len as u64) > meta.len {
             return Err(io::Error::new(
@@ -800,8 +919,7 @@ impl LaneExtentStore {
             let chunk_len = ((unit_sz - in_unit) as usize).min(len - cursor);
             let dev_off = self.data_offset + unit as u64 * unit_sz + in_unit;
 
-            self.dev
-                .read_exact_at(&mut out[cursor..cursor + chunk_len], dev_off)?;
+            self.sync_read_at(shard, &mut out[cursor..cursor + chunk_len], dev_off)?;
             cur_off += chunk_len as u64;
             cursor += chunk_len;
         }
@@ -809,30 +927,72 @@ impl LaneExtentStore {
         Ok(out)
     }
 
+    /// Mark a chunk immutable (`data_fsync -> redb commit`) in pool 0.
+    pub fn seal(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
+        self.seal_in_pool(shard, 0, chunk_id)
+    }
+
+    fn sync_write_at(&self, shard: u16, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.dev.attached() {
+            let sh = self.shard(shard)?;
+            sh.file.write_all_at(data, offset)?;
+            sh.file.sync_data()
+        } else {
+            self.dev.write_all_sync(offset, data)
+        }
+    }
+
+    fn sync_read_at(&self, shard: u16, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        if self.dev.attached() {
+            self.shard(shard)?.file.read_exact_at(buf, offset)
+        } else {
+            self.dev.read_exact_at(buf, offset)
+        }
+    }
+
+    fn sync_data_for(&self, shard: u16) -> io::Result<()> {
+        if self.dev.attached() {
+            self.shard(shard)?.file.sync_data()
+        } else {
+            self.dev.sync()
+        }
+    }
+
     /// Mark a chunk immutable (`data_fsync -> redb commit`). Allowed even when
     /// metadata headroom is at `>= 90%`.
-    pub fn seal(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
+    pub fn seal_in_pool(&mut self, shard: u16, pool_id: u32, chunk_id: ChunkId) -> io::Result<()> {
         let mut meta = self
             .index
-            .get(&(shard, chunk_id))
+            .get(&(shard, pool_id, chunk_id))
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
-        self.dev.sync()?;
+        self.sync_data_for(shard)?;
         meta.sealed = true;
-        self.shard(shard)?.put_chunk(chunk_id, &meta)?;
-        self.index.insert((shard, chunk_id), meta);
+        self.shard(shard)?.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
+        self.index.insert((shard, pool_id, chunk_id), meta);
         Ok(())
+    }
+
+    /// Durably commit `DELETE` in `redb` (pool 0) BEFORE pushing freed
+    /// `UnitId`s to `UnitManager` for async `discard_range` and reuse.
+    pub fn delete(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
+        self.delete_in_pool(shard, 0, chunk_id)
     }
 
     /// Durably commit `DELETE` in `redb` BEFORE pushing freed `UnitId`s to
     /// `UnitManager` for async `discard_range` and reuse. Allowed even when
     /// metadata headroom is at `>= 90%`.
-    pub fn delete(&mut self, shard: u16, chunk_id: ChunkId) -> io::Result<()> {
+    pub fn delete_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+    ) -> io::Result<()> {
         let removed = self
             .shard(shard)?
-            .delete_chunk(chunk_id)?
+            .delete_chunk_in_pool(pool_id, chunk_id)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
-        self.index.remove(&(shard, chunk_id));
+        self.index.remove(&(shard, pool_id, chunk_id));
         if !removed.extents.is_empty() {
             let _ = self.unit_cache.release(removed.extents);
         }
@@ -842,32 +1002,64 @@ impl LaneExtentStore {
     /// Whole-chunk put helper for `FsBackend`: replaces any existing chunk,
     /// writes payload sequentially (`data_fsync -> redb commit`), and seals it.
     pub fn put_whole(&mut self, shard: u16, chunk_id: ChunkId, data: &[u8]) -> io::Result<()> {
-        if self.index.contains_key(&(shard, chunk_id)) {
-            self.delete(shard, chunk_id)?;
+        self.put_whole_in_pool(shard, 0, chunk_id, data)
+    }
+
+    /// Whole-chunk put helper in `(shard, pool_id)`: replaces any existing
+    /// chunk, writes payload sequentially (`data_fsync -> redb commit`), and
+    /// seals it.
+    pub fn put_whole_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if self.index.contains_key(&(shard, pool_id, chunk_id)) {
+            self.delete_in_pool(shard, pool_id, chunk_id)?;
         }
-        self.create(shard, chunk_id)?;
+        self.create_in_pool(shard, pool_id, chunk_id)?;
         if !data.is_empty() {
-            self.append(shard, chunk_id, 0, data)?;
+            self.append_in_pool(shard, pool_id, chunk_id, 0, data)?;
         }
-        self.seal(shard, chunk_id)
+        self.seal_in_pool(shard, pool_id, chunk_id)
     }
 
     /// Whole-chunk read helper for `FsBackend` (uses the lane-private RAM
     /// index with zero `redb` transactions on the hot path).
     pub fn get_whole(&self, shard: u16, chunk_id: ChunkId) -> io::Result<Option<Vec<u8>>> {
-        let len = match self.index.get(&(shard, chunk_id)) {
+        let len = match self.index.get(&(shard, 0, chunk_id)) {
             Some(m) => m.len as usize,
             None => return Ok(None),
         };
         if len == 0 {
             return Ok(Some(Vec::new()));
         }
-        self.read_range(shard, chunk_id, 0, len).map(Some)
+        self.read_range_in_pool(shard, 0, chunk_id, 0, len).map(Some)
     }
 
-    /// List all chunk ids currently live in this lane's owned shards.
+    /// List chunk ids in `pool_id` across this lane's owned shards, starting
+    /// at `>= cursor`, sorted ascending and capped at `limit`.
+    pub fn list_pool_chunks(&self, pool_id: u32, cursor: ChunkId, limit: usize) -> Vec<ChunkId> {
+        let mut ids: Vec<ChunkId> = self
+            .index
+            .keys()
+            .filter(|(_, p, cid)| *p == pool_id && *cid >= cursor)
+            .map(|(_, _, cid)| *cid)
+            .collect();
+        ids.sort_unstable();
+        ids.truncate(limit);
+        ids
+    }
+
+    /// List all chunk ids currently live in pool 0 across this lane's owned shards.
     pub fn list_all(&self) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = self.index.keys().map(|(_, cid)| *cid).collect();
+        let mut ids: Vec<ChunkId> = self
+            .index
+            .keys()
+            .filter(|(_, p, _)| *p == 0)
+            .map(|(_, _, cid)| *cid)
+            .collect();
         ids.sort_unstable();
         ids
     }
@@ -906,7 +1098,7 @@ impl LaneExtentStore {
         offset: u64,
         len: usize,
     ) -> io::Result<Option<u64>> {
-        let meta = match self.index.get(&(shard, chunk_id)) {
+        let meta = match self.index.get(&(shard, 0, chunk_id)) {
             Some(m) => m,
             None => return Ok(None),
         };
@@ -1063,8 +1255,8 @@ pub fn open_lanes(
     for (lane, (shard_ids, shards)) in per_lane.into_iter().enumerate() {
         let mut index = HashMap::new();
         for (&sid, sh) in &shards {
-            for (cid, meta) in sh.scan_all()? {
-                index.insert((sid, cid), meta);
+            for (pool_id, cid, meta) in sh.all_chunks_with_pools()? {
+                index.insert((sid, pool_id, cid), meta);
             }
         }
         let dev = BlockDevice::open_for_lane(&DeviceConfig {
@@ -1082,6 +1274,7 @@ pub fn open_lanes(
             index,
             dev,
             unit_cache: caches.remove(0),
+            superblock: sb.clone(),
             data_offset: sb.data_offset,
             alloc_unit_bytes: sb.alloc_unit_bytes,
             dev_scratch: Vec::new(),
@@ -1286,7 +1479,7 @@ mod tests {
         };
         for s in [0u16, 1u16] {
             let sh = ShardHandle::open_checked(Arc::clone(&file), &sb, s).unwrap();
-            sh.put_chunk(10 + s as ChunkId, &meta).unwrap();
+            sh.put_chunk_in_pool(0, 10 + s as ChunkId, &meta).unwrap();
             drop(sh);
         }
         drop(file);
@@ -1414,6 +1607,92 @@ mod tests {
         store.detach_lane().unwrap();
         drop(lanes);
         mgr.shutdown();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pool_chunks_persist_across_reopen_and_isolate_pools() {
+        let path = temp_path("pool_chunks");
+        let _sb = format_extent_store(&path, &test_fmt()).expect("format");
+
+        // Create same chunk_id=42 across pools 0, 1, 2 with distinct payloads,
+        // plus an extra chunk_id=100 in pool 1.
+        let p0 = vec![0xA0u8; 4096];
+        let p1_42 = vec![0xB1u8; 4096];
+        let p1_100 = vec![0xB2u8; 4096];
+        let p2 = vec![0xC2u8; 4096];
+
+        {
+            let (mgr, mut lanes) = open_lanes(&path, 2).expect("open K=2");
+            let store = &mut lanes[0]; // owns shards 0, 2, 4, 6
+            store.create_in_pool(0, 0, 42).unwrap();
+            store.append_in_pool(0, 0, 42, 0, &p0).unwrap();
+            store.seal_in_pool(0, 0, 42).unwrap();
+
+            store.create_in_pool(0, 1, 42).unwrap();
+            store.append_in_pool(0, 1, 42, 0, &p1_42).unwrap();
+            store.seal_in_pool(0, 1, 42).unwrap();
+
+            store.put_whole_in_pool(2, 1, 100, &p1_100).unwrap();
+
+            store.create_in_pool(0, 2, 42).unwrap();
+            store.append_in_pool(0, 2, 42, 0, &p2).unwrap();
+            store.seal_in_pool(0, 2, 42).unwrap();
+
+            // Pool isolation on read_range_in_pool.
+            assert_eq!(store.read_range_in_pool(0, 0, 42, 0, p0.len()).unwrap(), p0);
+            assert_eq!(
+                store.read_range_in_pool(0, 1, 42, 0, p1_42.len()).unwrap(),
+                p1_42
+            );
+            assert_eq!(
+                store.read_range_in_pool(2, 1, 100, 0, p1_100.len()).unwrap(),
+                p1_100
+            );
+            assert_eq!(store.read_range_in_pool(0, 2, 42, 0, p2.len()).unwrap(), p2);
+
+            // list_pool_chunks across owned shards with cursor & limit.
+            assert_eq!(store.list_pool_chunks(0, 0, 10), vec![42]);
+            assert_eq!(store.list_pool_chunks(1, 0, 10), vec![42, 100]);
+            assert_eq!(store.list_pool_chunks(1, 0, 1), vec![42]);
+            assert_eq!(store.list_pool_chunks(1, 50, 10), vec![100]);
+            assert_eq!(store.list_pool_chunks(2, 0, 10), vec![42]);
+            assert_eq!(store.list_pool_chunks(3, 0, 10), Vec::<ChunkId>::new());
+            assert_eq!(store.used_bytes(), 4 * 4096);
+            assert_eq!(store.device_class().unwrap(), DeviceClass::Nvme);
+            assert_eq!(store.superblock().shard_count, 8);
+
+            // Delete in pool 1 must not affect pool 0 or pool 2.
+            store.delete_in_pool(0, 1, 42).unwrap();
+            assert!(store.read_range_in_pool(0, 1, 42, 0, 1).is_err());
+            assert_eq!(store.read_range_in_pool(0, 0, 42, 0, p0.len()).unwrap(), p0);
+            assert_eq!(store.read_range_in_pool(0, 2, 42, 0, p2.len()).unwrap(), p2);
+
+            drop(lanes);
+            mgr.shutdown();
+        }
+
+        // Reopen and verify persistence across K=1.
+        {
+            let (mgr, lanes) = open_lanes(&path, 1).expect("reopen K=1");
+            let store = &lanes[0];
+            assert_eq!(store.read_range_in_pool(0, 0, 42, 0, p0.len()).unwrap(), p0);
+            assert!(store.read_range_in_pool(0, 1, 42, 0, 1).is_err());
+            assert_eq!(
+                store.read_range_in_pool(2, 1, 100, 0, p1_100.len()).unwrap(),
+                p1_100
+            );
+            assert_eq!(store.read_range_in_pool(0, 2, 42, 0, p2.len()).unwrap(), p2);
+            assert_eq!(store.list_pool_chunks(1, 0, 10), vec![100]);
+            drop(lanes);
+            mgr.shutdown();
+        }
+
+        let report = fsck_extent_store(&path).expect("fsck");
+        assert_eq!(report.chunk_count, 3);
+        assert_eq!(report.used_units, 3);
+        assert_eq!(report.free_units, 13);
+
         let _ = std::fs::remove_file(path);
     }
 }

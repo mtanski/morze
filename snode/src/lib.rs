@@ -100,6 +100,34 @@ pub trait FsBackend: Send + Sync + 'static {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()>;
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>>;
     fn list(&self) -> io::Result<Vec<[u8; 16]>>;
+    /// Whether this backend supports durable pool-scoped chunk RPCs (`0x15..=0x18`).
+    fn supports_durable_pools(&self) -> bool {
+        false
+    }
+    fn pool_put(&self, _pool_id: u32, _id: &[u8; 16], _body: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_get(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_delete(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_list(&self, _pool_id: u32, _cursor: u128, _limit: usize) -> io::Result<Vec<u128>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
     /// Make buffered writes durable (the group-commit flush point,
     /// called once per lane round). Default no-op: stores whose
     /// writes are already durable on return inherit it.
@@ -962,16 +990,20 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
 
     let pool_table = Arc::new(PoolChunkTable::new());
     server.add_handler(Box::new(PoolPut {
+        fs: fs.clone(),
         table: Arc::clone(&pool_table),
         fence,
     }));
     server.add_handler(Box::new(PoolGet {
+        fs: fs.clone(),
         table: Arc::clone(&pool_table),
     }));
     server.add_handler(Box::new(PoolList {
+        fs: fs.clone(),
         table: Arc::clone(&pool_table),
     }));
     server.add_handler(Box::new(PoolDelete {
+        fs,
         table: pool_table,
     }));
 
@@ -1030,12 +1062,13 @@ impl PoolChunkTable {
 
 /// Pool-scoped PUT handler (tag `0x15`).
 /// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][body...]`.
-struct PoolPut {
+struct PoolPut<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
     table: Arc<PoolChunkTable>,
     fence: Arc<cluster_caps::LaneEpochFence>,
 }
 
-impl shinkansen::rpc::dispatch::RpcHandler for PoolPut {
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B> {
     fn name(&self) -> &'static str {
         "pool_put"
     }
@@ -1056,18 +1089,26 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolPut {
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let body = &req.payload[20..];
-        self.table.put(pool_id, chunk_id, body);
-        Reply::ok(b"ok".to_vec()).into()
+        if self.fs.supports_durable_pools() {
+            match self.fs.pool_put(pool_id, &chunk_id, body) {
+                Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+                Err(e) => Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into(),
+            }
+        } else {
+            self.table.put(pool_id, chunk_id, body);
+            Reply::ok(b"ok".to_vec()).into()
+        }
     }
 }
 
 /// Pool-scoped GET handler (tag `0x16`).
 /// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
-struct PoolGet {
+struct PoolGet<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
     table: Arc<PoolChunkTable>,
 }
 
-impl shinkansen::rpc::dispatch::RpcHandler for PoolGet {
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B> {
     fn name(&self) -> &'static str {
         "pool_get"
     }
@@ -1084,9 +1125,15 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolGet {
         }
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        match self.table.get(pool_id, &chunk_id) {
-            Some(data) => Reply::ok(data).into(),
-            None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+        let res = if self.fs.supports_durable_pools() {
+            self.fs.pool_get(pool_id, &chunk_id)
+        } else {
+            Ok(self.table.get(pool_id, &chunk_id))
+        };
+        match res {
+            Ok(Some(data)) => Reply::ok(data).into(),
+            Ok(None) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            Err(e) => Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into(),
         }
     }
 }
@@ -1094,11 +1141,12 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolGet {
 /// Pool-scoped LIST handler (tag `0x17`).
 /// Payload: `[pool_id: u32 LE][cursor: 16 bytes][limit: u32 LE]`.
 /// Response: `[count: u32 LE][id: 16 bytes]...`.
-struct PoolList {
+struct PoolList<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
     table: Arc<PoolChunkTable>,
 }
 
-impl shinkansen::rpc::dispatch::RpcHandler for PoolList {
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B> {
     fn name(&self) -> &'static str {
         "pool_list"
     }
@@ -1116,7 +1164,17 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolList {
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let cursor: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let limit = u32::from_le_bytes(req.payload[20..24].try_into().unwrap()) as usize;
-        let ids = self.table.list(pool_id, &cursor, limit.min(1024));
+        let ids: Vec<[u8; 16]> = if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .pool_list(pool_id, u128::from_le_bytes(cursor), limit.min(1024))
+            {
+                Ok(v) => v.into_iter().map(u128::to_le_bytes).collect(),
+                Err(e) => return Reply::err_owned(0x0003, format!("pool_list failed: {e}")).into(),
+            }
+        } else {
+            self.table.list(pool_id, &cursor, limit.min(1024))
+        };
         let mut out = Vec::with_capacity(4 + ids.len() * 16);
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
         for id in ids {
@@ -1128,11 +1186,12 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolList {
 
 /// Pool-scoped DELETE handler (tag `0x18`).
 /// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
-struct PoolDelete {
+struct PoolDelete<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
     table: Arc<PoolChunkTable>,
 }
 
-impl shinkansen::rpc::dispatch::RpcHandler for PoolDelete {
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete<B> {
     fn name(&self) -> &'static str {
         "pool_delete"
     }
@@ -1149,10 +1208,15 @@ impl shinkansen::rpc::dispatch::RpcHandler for PoolDelete {
         }
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        if self.table.delete(pool_id, &chunk_id) {
-            Reply::ok(b"ok".to_vec()).into()
+        let res = if self.fs.supports_durable_pools() {
+            self.fs.pool_delete(pool_id, &chunk_id)
         } else {
-            Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+            Ok(self.table.delete(pool_id, &chunk_id))
+        };
+        match res {
+            Ok(true) => Reply::ok(b"ok".to_vec()).into(),
+            Ok(false) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
         }
     }
 }
@@ -3029,19 +3093,23 @@ mod tests {
     #[test]
     fn pool_scoped_handlers_and_epoch_fencing() {
         use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let fs = Arc::new(MemFs::new());
         let table = Arc::new(PoolChunkTable::new());
         let fence = Arc::new(cluster_caps::LaneEpochFence::new(2));
         let mut put = PoolPut {
+            fs: Arc::clone(&fs),
             table: Arc::clone(&table),
             fence: Arc::clone(&fence),
         };
         let mut get = PoolGet {
+            fs: Arc::clone(&fs),
             table: Arc::clone(&table),
         };
         let mut list = PoolList {
+            fs: Arc::clone(&fs),
             table: Arc::clone(&table),
         };
-        let mut del = PoolDelete { table };
+        let mut del = PoolDelete { fs, table };
         let make_req = |op, epoch, payload| Request {
             op,
             flags: 0,
