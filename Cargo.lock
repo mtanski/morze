@@ -114,6 +114,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "io-uring",
+ "laneio",
+ "libc",
+ "morze-mdb",
+ "reactor",
+ "rtrb",
+ "rustc-hash 2.1.5",
+ "rustix",
+ "smallvec",
+ "tempfile",
+]
+
+[[package]]
 name = "dpdk-stdlib"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -618,6 +636,12 @@ checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
 dependencies = [
  "version_check",
 ]
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"

@@ -33,6 +33,7 @@ crate.from_cargo(
         "//blocks/logging:Cargo.toml",
         "//blocks/mdb:Cargo.toml",
         "//blocks/metrics:Cargo.toml",
+        "//diskio:Cargo.toml",
         "//laneio:Cargo.toml",
         "//reactor:Cargo.toml",
         "//shinkansen:Cargo.toml",

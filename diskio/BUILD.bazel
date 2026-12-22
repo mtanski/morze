@@ -1,0 +1,79 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+        "examples/**/*.rs",
+    ]),
+)
+
+rust_library(
+    name = "diskio",
+    srcs = glob(["src/**/*.rs"]),
+    deps = [
+        "//blocks/mdb",
+        "//laneio",
+        "//reactor",
+        "@crates//:bytes",
+        "@crates//:crc32fast",
+        "@crates//:io-uring",
+        "@crates//:libc",
+        "@crates//:rustc-hash",
+        "@crates//:smallvec",
+    ],
+)
+
+rust_test(
+    name = "diskio_unit_test",
+    crate = ":diskio",
+)
+
+rust_binary(
+    name = "lane_storage_bench",
+    srcs = ["examples/lane_storage_bench.rs"],
+    deps = [":diskio"],
+)
+
+rust_binary(
+    name = "multilane_read_bench",
+    srcs = ["examples/multilane_read_bench.rs"],
+    deps = [":diskio"],
+)
+
+morze_integration_test(
+    name = "async_pipeline",
+    srcs = ["tests/async_pipeline.rs"],
+    deps = [
+        ":diskio",
+        "//laneio",
+        "@crates//:libc",
+        "@crates//:tempfile",
+    ],
+)
+
+morze_integration_test(
+    name = "extent_torture",
+    srcs = ["tests/extent_torture.rs"],
+    deps = [
+        ":diskio",
+        "@crates//:libc",
+    ],
+)
+
+morze_integration_test(
+    name = "uneven_fill_enospc",
+    srcs = ["tests/uneven_fill_enospc.rs"],
+    deps = [
+        ":diskio",
+        "@crates//:bytes",
+        "@crates//:libc",
+        "@crates//:tempfile",
+    ],
+)

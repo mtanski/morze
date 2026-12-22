@@ -50,6 +50,7 @@ filegroup(
         "//blocks/logging:doc_sources",
         "//blocks/mdb:doc_sources",
         "//blocks/metrics:doc_sources",
+        "//diskio:doc_sources",
         "//laneio:doc_sources",
         "//reactor:doc_sources",
         "//shinkansen:doc_sources",
