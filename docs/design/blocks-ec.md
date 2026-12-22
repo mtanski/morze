@@ -1,7 +1,11 @@
 # `blocks/ec` Design
 
-Pure-Rust GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing, and sans-IO
-in-place re-encoding workflows for cold disk and LSM tiers.
+GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing, and sans-IO in-place
+re-encoding workflows for cold disk and LSM tiers.
+
+`blocks/ec` uses Intel ISA-L (`erasure-isa-l-sys`) as its required SIMD
+backend for `ec_init_tables`, `ec_encode_data`, and `xor_gen` kernels
+(strip-blocked in 64 KiB chunks so wide stripes stay L2-resident).
 
 ## 1. `EcCodec` Trait and `RsCodec`
 
@@ -45,7 +49,7 @@ Helpers in `blocks/ec/src/stripe.rs`: `encode_stripe`, `decode_stripe`,
 `pack_stripe`, `unpack_stripe`, `parse_shard_header`, and
 `reconstruct_missing_shards`.
 
-## 3. Extensibility for LRC via `plan_repair`
+## 3. Extensibility for LRC via `plan_repair` and `xor_parity`
 
 `EcCodec::plan_repair(missing, available)` decouples repair scheduling from
 GF(2^8) math. For `RsCodec`, repairing any missing shard requires reading `k`
@@ -53,6 +57,11 @@ surviving shards. A future Local Reconstruction Code (LRC) implementation can
 return a `RepairPlan` that reads only a smaller local parity group for a single
 missing shard, falling back to global reconstruction when multiple shards in the
 same group are lost, without modifying `rnode` or client repair drivers.
+
+`blocks/ec` also exposes `xor_parity(inputs, out)`, backed by Intel ISA-L's
+`xor_gen` kernel (when buffers are 32-byte aligned and there are at least two
+inputs, with a simple scalar byte-XOR fallback otherwise), ready for future LRC
+local parity groups.
 
 ## 4. In-Place Re-Encoding Workflows
 

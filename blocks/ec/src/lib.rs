@@ -10,7 +10,7 @@ pub use calc::{
     calculate, format_nines, CalcReport, CalcScheme, FaultLayer, LayerDurabilityReport,
     TopologyParams,
 };
-pub use codec::{EcCodec, EcError, EcScheme, RepairPlan, RsCodec};
+pub use codec::{xor_parity, EcCodec, EcError, EcScheme, RepairPlan, RsCodec};
 pub use reencode::{
     add_parity_in_place, transcode_extent, EcStripeGroup, ReencodeMeta, ReencodeStore,
 };

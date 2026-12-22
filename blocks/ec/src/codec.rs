@@ -1,4 +1,5 @@
-//! Extensible erasure-coding trait and pure-Rust GF(2^8) Reed-Solomon codec.
+//! Extensible erasure-coding trait and GF(2^8) Reed-Solomon codec backed by
+//! Intel ISA-L (`erasure-isa-l-sys`).
 //!
 //! `RsCodec` uses a systematic Cauchy generator matrix over GF(2^8) with
 //! primitive polynomial `0x11d` (`x^8 + x^4 + x^3 + x^2 + 1`). Any `k` surviving
@@ -10,6 +11,9 @@ use thiserror::Error;
 
 /// Primitive polynomial for GF(2^8): x^8 + x^4 + x^3 + x^2 + 1.
 const GF_POLY: u16 = 0x11d;
+
+/// Strip size for ISA-L encode/decode calls so wide stripes stay L2-resident.
+const ISAL_STRIP_LEN: usize = 64 * 1024;
 
 /// Errors returned by erasure coding, framing, and re-encoding operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -124,6 +128,7 @@ fn gf_inv(a: u8) -> Result<u8, EcError> {
     Ok(GF.exp[255 - GF.log[a as usize] as usize])
 }
 
+#[cfg(test)]
 #[inline]
 fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     if coeff == 0 {
@@ -139,6 +144,135 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     for (d, s) in dst.iter_mut().zip(src.iter()) {
         if *s != 0 {
             *d ^= GF.exp[log_c + GF.log[*s as usize] as usize];
+        }
+    }
+}
+
+/// Calls Intel ISA-L `ec_encode_data` strip-blocked in `ISAL_STRIP_LEN` chunks.
+fn isal_encode_striped(
+    k: usize,
+    rows: usize,
+    tbls: &[u8],
+    data: &[&[u8]],
+    out: &mut [&mut [u8]],
+    len: usize,
+) {
+    if len == 0 || rows == 0 {
+        return;
+    }
+    debug_assert_eq!(data.len(), k);
+    debug_assert_eq!(out.len(), rows);
+    debug_assert!(tbls.len() >= 32 * k * rows);
+
+    let mut data_ptrs: Vec<*mut u8> = Vec::with_capacity(k);
+    let mut out_ptrs: Vec<*mut u8> = Vec::with_capacity(rows);
+
+    let mut offset = 0usize;
+    while offset < len {
+        let chunk = (len - offset).min(ISAL_STRIP_LEN);
+        data_ptrs.clear();
+        for src in data {
+            debug_assert!(src.len() >= offset + chunk);
+            data_ptrs.push(src.as_ptr().wrapping_add(offset) as *mut u8);
+        }
+        out_ptrs.clear();
+        for dst in out.iter_mut() {
+            debug_assert!(dst.len() >= offset + chunk);
+            out_ptrs.push(dst.as_mut_ptr().wrapping_add(offset));
+        }
+        // SAFETY: Each pointer references at least `chunk` valid bytes, output
+        // slices are mutually disjoint and disjoint from `data`, and `tbls` was
+        // initialized via `ec_init_tables` for `(k, rows)`.
+        unsafe {
+            erasure_isa_l_sys::ec_encode_data(
+                chunk as std::ffi::c_int,
+                k as std::ffi::c_int,
+                rows as std::ffi::c_int,
+                tbls.as_ptr() as *mut u8,
+                data_ptrs.as_mut_ptr(),
+                out_ptrs.as_mut_ptr(),
+            );
+        }
+        offset += chunk;
+    }
+}
+
+// `erasure-isa-l-sys` links `libisal` but only binds `erasure_code.h`, so
+// declare `xor_gen` from `isa-l/raid.h` directly.
+extern "C" {
+    fn xor_gen(
+        vects: std::ffi::c_int,
+        len: std::ffi::c_int,
+        array: *mut *mut std::ffi::c_void,
+    ) -> std::ffi::c_int;
+}
+
+/// Computes the bitwise XOR parity of `inputs` into `out`.
+///
+/// Intended as a building block for future LRC local parity groups. When all
+/// pointers are 32-byte aligned with at least two inputs, this dispatches to
+/// Intel ISA-L's `xor_gen` kernel in `ISAL_STRIP_LEN` chunks.
+pub fn xor_parity(inputs: &[&[u8]], out: &mut [u8]) {
+    let len = out.len();
+    if len == 0 {
+        return;
+    }
+    if inputs.is_empty() {
+        out.fill(0);
+        return;
+    }
+    for src in inputs {
+        assert_eq!(src.len(), len, "xor_parity input length mismatch");
+    }
+    if inputs.len() == 1 {
+        out.copy_from_slice(inputs[0]);
+        return;
+    }
+
+    let aligned = (out.as_ptr() as usize).is_multiple_of(32)
+        && inputs.iter().all(|s| (s.as_ptr() as usize).is_multiple_of(32));
+    if aligned {
+        let vects = inputs.len() + 1;
+        let mut ptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(vects);
+        let mut offset = 0usize;
+        let mut ok = true;
+        while offset < len {
+            let chunk = (len - offset).min(ISAL_STRIP_LEN);
+            ptrs.clear();
+            for src in inputs {
+                ptrs.push(src.as_ptr().wrapping_add(offset) as *mut std::ffi::c_void);
+            }
+            ptrs.push(out.as_mut_ptr().wrapping_add(offset) as *mut std::ffi::c_void);
+            // SAFETY: All pointers are 32-byte aligned (since base pointers are
+            // 32-byte aligned and `ISAL_STRIP_LEN` is a multiple of 32), each
+            // buffer has at least `chunk` valid bytes, `vects >= 3`, and `out`
+            // does not alias any slice in `inputs`.
+            let rc = unsafe {
+                xor_gen(
+                    vects as std::ffi::c_int,
+                    chunk as std::ffi::c_int,
+                    ptrs.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                ok = false;
+                break;
+            }
+            offset += chunk;
+        }
+        if ok {
+            return;
+        }
+    }
+
+    xor_parity_scalar(inputs, out);
+}
+
+fn xor_parity_scalar(inputs: &[&[u8]], out: &mut [u8]) {
+    out.copy_from_slice(inputs[0]);
+    for src in &inputs[1..] {
+        for (d, s) in out.iter_mut().zip(src.iter()) {
+            *d ^= *s;
         }
     }
 }
@@ -195,7 +329,10 @@ fn invert_matrix(mat: &[u8], n: usize) -> Result<Vec<u8>, EcError> {
     Ok(inv)
 }
 
-/// Pure-Rust systematic Cauchy Reed-Solomon codec over GF(2^8).
+/// Systematic Cauchy Reed-Solomon codec over GF(2^8).
+///
+/// Uses Intel ISA-L (`erasure-isa-l-sys`) for SIMD-accelerated encoding and
+/// reconstruction.
 #[derive(Clone, Debug)]
 pub struct RsCodec {
     k: u8,
@@ -203,6 +340,8 @@ pub struct RsCodec {
     /// Parity rows of the systematic generator matrix: `m` rows x `k` columns.
     /// `parity_mat[p * k + d] = 1 / (x_p ^ y_d)` with `x_p = p`, `y_d = m + d`.
     parity_mat: Vec<u8>,
+    /// Precomputed Intel ISA-L GF(2^8) encode tables (`32 * k * m` bytes).
+    encode_tbls: Vec<u8>,
 }
 
 impl RsCodec {
@@ -226,7 +365,27 @@ impl RsCodec {
             }
         }
 
-        Ok(Self { k, m, parity_mat })
+        let encode_tbls = {
+            let mut tbls = vec![0u8; 32 * ku * mu];
+            // SAFETY: `parity_mat` has `mu * ku` bytes and `tbls` has
+            // `32 * ku * mu` bytes, matching `ec_init_tables`.
+            unsafe {
+                erasure_isa_l_sys::ec_init_tables(
+                    ku as std::ffi::c_int,
+                    mu as std::ffi::c_int,
+                    parity_mat.as_ptr() as *mut u8,
+                    tbls.as_mut_ptr(),
+                );
+            }
+            tbls
+        };
+
+        Ok(Self {
+            k,
+            m,
+            parity_mat,
+            encode_tbls,
+        })
     }
 
     /// Returns row `row_idx` (`0..k+m`) of the full systematic generator matrix.
@@ -292,13 +451,7 @@ impl EcCodec for RsCodec {
             }
         }
 
-        for (p_idx, p_buf) in parity.iter_mut().enumerate() {
-            p_buf.fill(0);
-            let row = &self.parity_mat[p_idx * k..(p_idx + 1) * k];
-            for (d_idx, d_buf) in data.iter().enumerate() {
-                gf_mul_add_slice(p_buf, d_buf, row[d_idx]);
-            }
-        }
+        isal_encode_striped(k, m, &self.encode_tbls, data, parity, shard_len);
         Ok(())
     }
 
@@ -349,47 +502,75 @@ impl EcCodec for RsCodec {
 
         let shard_len = shard_len.unwrap_or(0);
 
-        // If any data shard is missing, invert the `k x k` submatrix of the
-        // first `k` surviving shards and recover all missing data shards.
-        let need_data = (0..k).any(|i| shards[i].is_none());
-        if need_data {
+        let missing: Vec<usize> = (0..total).filter(|&i| shards[i].is_none()).collect();
+        let need_data = missing.iter().any(|&i| i < k);
+
+        let (src_indices, decode_mat) = if need_data {
             let mut sub = vec![0u8; k * k];
             for (row, &shard_idx) in present_indices.iter().enumerate() {
                 self.generator_row(shard_idx, &mut sub[row * k..(row + 1) * k]);
             }
             let inv = invert_matrix(&sub, k)?;
 
-            let mut recovered_data: Vec<(usize, Vec<u8>)> = Vec::new();
-            for d in 0..k {
-                if shards[d].is_some() {
-                    continue;
+            let mut mat = vec![0u8; missing.len() * k];
+            for (row_idx, &miss_idx) in missing.iter().enumerate() {
+                let dst = &mut mat[row_idx * k..(row_idx + 1) * k];
+                if miss_idx < k {
+                    dst.copy_from_slice(&inv[miss_idx * k..(miss_idx + 1) * k]);
+                } else {
+                    let p_row = &self.parity_mat[(miss_idx - k) * k..(miss_idx - k + 1) * k];
+                    for col in 0..k {
+                        let mut acc = 0u8;
+                        for j in 0..k {
+                            acc ^= gf_mul(p_row[j], inv[j * k + col]);
+                        }
+                        dst[col] = acc;
+                    }
                 }
-                let mut out = vec![0u8; shard_len];
-                let inv_row = &inv[d * k..(d + 1) * k];
-                for (j, &src_idx) in present_indices.iter().enumerate() {
-                    let src = shards[src_idx].as_deref().unwrap();
-                    gf_mul_add_slice(&mut out, src, inv_row[j]);
-                }
-                recovered_data.push((d, out));
             }
-            for (d, buf) in recovered_data {
-                shards[d] = Some(buf);
+            (present_indices, mat)
+        } else {
+            // All `k` data shards are present; only parity shards are missing.
+            let mut mat = vec![0u8; missing.len() * k];
+            for (row_idx, &miss_idx) in missing.iter().enumerate() {
+                let p = miss_idx - k;
+                mat[row_idx * k..(row_idx + 1) * k]
+                    .copy_from_slice(&self.parity_mat[p * k..(p + 1) * k]);
             }
+            ((0..k).collect(), mat)
+        };
+
+        let mut decode_tbls = vec![0u8; 32 * k * missing.len()];
+        // SAFETY: `decode_mat` has `missing.len() * k` bytes and `decode_tbls`
+        // has `32 * k * missing.len()` bytes, matching `ec_init_tables`.
+        unsafe {
+            erasure_isa_l_sys::ec_init_tables(
+                k as std::ffi::c_int,
+                missing.len() as std::ffi::c_int,
+                decode_mat.as_ptr() as *mut u8,
+                decode_tbls.as_mut_ptr(),
+            );
         }
 
-        // Now all `k` data shards are present; regenerate any missing parity shards.
-        for p in 0..m {
-            let shard_idx = k + p;
-            if shards[shard_idx].is_some() {
-                continue;
-            }
-            let mut out = vec![0u8; shard_len];
-            let row = &self.parity_mat[p * k..(p + 1) * k];
-            for d in 0..k {
-                let src = shards[d].as_deref().unwrap();
-                gf_mul_add_slice(&mut out, src, row[d]);
-            }
-            shards[shard_idx] = Some(out);
+        let src_slices: Vec<&[u8]> = src_indices
+            .iter()
+            .map(|&idx| shards[idx].as_deref().unwrap())
+            .collect();
+        let mut out_bufs: Vec<Vec<u8>> = missing.iter().map(|_| vec![0u8; shard_len]).collect();
+        {
+            let mut out_slices: Vec<&mut [u8]> =
+                out_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+            isal_encode_striped(
+                k,
+                missing.len(),
+                &decode_tbls,
+                &src_slices,
+                &mut out_slices,
+                shard_len,
+            );
+        }
+        for (miss_idx, buf) in missing.into_iter().zip(out_bufs) {
+            shards[miss_idx] = Some(buf);
         }
 
         Ok(())
@@ -414,5 +595,180 @@ impl EcCodec for RsCodec {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_pattern(seed: usize, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let mut x = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+        for b in &mut buf {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (x >> 33) as u8;
+        }
+        buf
+    }
+
+    fn scalar_encode(codec: &RsCodec, data: &[&[u8]], parity: &mut [&mut [u8]]) {
+        let k = codec.k as usize;
+        for (p_idx, p_buf) in parity.iter_mut().enumerate() {
+            p_buf.fill(0);
+            let row = &codec.parity_mat[p_idx * k..(p_idx + 1) * k];
+            for (d_idx, d_buf) in data.iter().enumerate() {
+                gf_mul_add_slice(p_buf, d_buf, row[d_idx]);
+            }
+        }
+    }
+
+    fn scalar_reconstruct(codec: &RsCodec, shards: &mut [Option<Vec<u8>>]) {
+        let k = codec.k as usize;
+        let m = codec.m as usize;
+        let total = k + m;
+        let shard_len = shards.iter().find_map(|s| s.as_ref().map(Vec::len)).unwrap_or(0);
+        let present: Vec<usize> = (0..total)
+            .filter(|&i| shards[i].is_some())
+            .take(k)
+            .collect();
+
+        if (0..k).any(|i| shards[i].is_none()) {
+            let mut sub = vec![0u8; k * k];
+            for (row, &idx) in present.iter().enumerate() {
+                codec.generator_row(idx, &mut sub[row * k..(row + 1) * k]);
+            }
+            let inv = invert_matrix(&sub, k).unwrap();
+            let mut recovered = Vec::new();
+            for d in 0..k {
+                if shards[d].is_some() {
+                    continue;
+                }
+                let mut out = vec![0u8; shard_len];
+                let inv_row = &inv[d * k..(d + 1) * k];
+                for (j, &src_idx) in present.iter().enumerate() {
+                    gf_mul_add_slice(&mut out, shards[src_idx].as_deref().unwrap(), inv_row[j]);
+                }
+                recovered.push((d, out));
+            }
+            for (d, buf) in recovered {
+                shards[d] = Some(buf);
+            }
+        }
+
+        for p in 0..m {
+            let idx = k + p;
+            if shards[idx].is_some() {
+                continue;
+            }
+            let mut out = vec![0u8; shard_len];
+            let row = &codec.parity_mat[p * k..(p + 1) * k];
+            for d in 0..k {
+                gf_mul_add_slice(&mut out, shards[d].as_deref().unwrap(), row[d]);
+            }
+            shards[idx] = Some(out);
+        }
+    }
+
+    #[test]
+    fn isal_matches_scalar_reference() {
+        let schemes = [(3u8, 2u8), (5, 2), (10, 3), (32, 4)];
+        let lengths = [0usize, 137, ISAL_STRIP_LEN + 137];
+
+        for (k, m) in schemes {
+            let codec = RsCodec::new(k, m).unwrap();
+            let ku = k as usize;
+            let mu = m as usize;
+
+            for &len in &lengths {
+                let data: Vec<Vec<u8>> = (0..ku).map(|i| fill_pattern(i + 1, len)).collect();
+                let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+
+                let mut isal_parity: Vec<Vec<u8>> = (0..mu).map(|_| vec![0u8; len]).collect();
+                let mut scalar_parity: Vec<Vec<u8>> = (0..mu).map(|_| vec![0u8; len]).collect();
+
+                {
+                    let mut isal_refs: Vec<&mut [u8]> =
+                        isal_parity.iter_mut().map(Vec::as_mut_slice).collect();
+                    codec.encode(&data_refs, &mut isal_refs).unwrap();
+                }
+                {
+                    let mut scalar_refs: Vec<&mut [u8]> =
+                        scalar_parity.iter_mut().map(Vec::as_mut_slice).collect();
+                    scalar_encode(&codec, &data_refs, &mut scalar_refs);
+                }
+                assert_eq!(
+                    isal_parity, scalar_parity,
+                    "encode mismatch for RS({k},{m}) len={len}"
+                );
+
+                // Reconstruct with mixed data + parity loss (up to `m` shards).
+                let full: Vec<Vec<u8>> = data.iter().chain(isal_parity.iter()).cloned().collect();
+                let mut isal_shards: Vec<Option<Vec<u8>>> = full.iter().cloned().map(Some).collect();
+                let mut scalar_shards = isal_shards.clone();
+                isal_shards[0] = None;
+                scalar_shards[0] = None;
+                if ku > 2 && mu >= 2 {
+                    isal_shards[ku / 2] = None;
+                    scalar_shards[ku / 2] = None;
+                }
+                if mu >= 3 {
+                    isal_shards[ku + mu - 1] = None;
+                    scalar_shards[ku + mu - 1] = None;
+                }
+                codec.reconstruct(&mut isal_shards).unwrap();
+                scalar_reconstruct(&codec, &mut scalar_shards);
+                assert_eq!(
+                    isal_shards, scalar_shards,
+                    "mixed reconstruct mismatch for RS({k},{m}) len={len}"
+                );
+
+                // Reconstruct with parity-only loss.
+                let mut p_only_isal: Vec<Option<Vec<u8>>> = full.iter().cloned().map(Some).collect();
+                let mut p_only_scalar = p_only_isal.clone();
+                p_only_isal[ku] = None;
+                p_only_scalar[ku] = None;
+                codec.reconstruct(&mut p_only_isal).unwrap();
+                scalar_reconstruct(&codec, &mut p_only_scalar);
+                assert_eq!(
+                    p_only_isal, p_only_scalar,
+                    "parity-only reconstruct mismatch for RS({k},{m}) len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xor_parity_edge_cases_and_large() {
+        let mut empty = [];
+        xor_parity(&[], &mut empty);
+
+        let mut out = vec![0xaa; 32];
+        xor_parity(&[], &mut out);
+        assert!(out.iter().all(|&b| b == 0));
+
+        let single = fill_pattern(7, 64);
+        let mut out_single = vec![0u8; 64];
+        xor_parity(&[&single], &mut out_single);
+        assert_eq!(out_single, single);
+
+        // Multi-input across strip boundary.
+        let len = 64 * 1024 + 97;
+        let a = fill_pattern(1, len);
+        let b = fill_pattern(2, len);
+        let c = fill_pattern(3, len);
+        let mut expected = vec![0u8; len];
+        xor_parity_scalar(&[&a, &b, &c], &mut expected);
+
+        let mut got = vec![0u8; len];
+        xor_parity(&[&a, &b, &c], &mut got);
+        assert_eq!(got, expected);
+
+        // Deliberately unaligned slice check.
+        let mut unaligned_expected = vec![0u8; len - 1];
+        xor_parity_scalar(&[&a[1..], &b[1..], &c[1..]], &mut unaligned_expected);
+        let mut unaligned_got = vec![0u8; len];
+        xor_parity(&[&a[1..], &b[1..], &c[1..]], &mut unaligned_got[1..]);
+        assert_eq!(&unaligned_got[1..], &unaligned_expected[..]);
     }
 }
