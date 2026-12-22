@@ -29,18 +29,20 @@
 //!
 //! ONE-WRITER DISCIPLINE (documented like `BufArena`/`TraceRing` in
 //! the reactor): the ring is driven from exactly one thread per
-//! lane, so the `Mutex` inside `Ring` is uncontended by
-//! construction. It exists so the `Arc<Ring>` can be held by both
-//! the bearer and the device and moved across the lane's thread
-//! spawn, and so a completion parked by the loop is never torn
-//! while a source takes it. Never hold the lock across a callback
-//! into other code (`with` is the short lock scope; `park`/`take`/
-//! `push`/`submit` lock briefly inside).
+//! lane, so `RingState` lives in an `UnsafeCell` with `unsafe impl
+//! Sync for Ring {}` (no `Mutex` on the per-lane hot path). It
+//! exists so the `Arc<Ring>` can be held by both the bearer and the
+//! device and moved across the lane's thread spawn. Never call a
+//! user closure that could re-enter `Ring` while holding
+//! `&mut RingState`.
 
+#[cfg(debug_assertions)]
+use std::cell::Cell;
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 pub mod domains;
 pub mod enters;
@@ -124,6 +126,13 @@ pub trait Source: Send + Sync {
     /// registered on the backing ring. Returns `None` if unsupported
     /// or registration fails (e.g., `ENOMEM`).
     fn ensure_read_buf_pool(&self, _slots: usize, _slot_size: usize) -> Option<Arc<FixedReadPool>> {
+        None
+    }
+
+    /// Ensure a 2-class (`4 KiB` + `64 KiB`) tiered fixed read-buffer pool of
+    /// up to `max_mib` MiB is registered on the backing ring. Returns `None`
+    /// if unsupported or registration fails (e.g., `ENOMEM`).
+    fn ensure_tiered_read_buf_pool(&self, _max_mib: usize) -> Option<Arc<FixedReadPool>> {
         None
     }
 }
@@ -242,10 +251,12 @@ impl Budget {
 }
 
 /// The lane's one io_uring ring plus one completion inbox per
-/// registered domain, behind ONE `Mutex` (see the one-writer
+/// registered domain, behind `UnsafeCell` (see the one-writer
 /// discipline in the crate docs).
 pub struct Ring {
-    state: Mutex<RingState>,
+    state: UnsafeCell<RingState>,
+    #[cfg(debug_assertions)]
+    in_with: Cell<bool>,
     /// SQ and CQ entry counts the ring was BUILT for (the values
     /// `new`/`for_budget` were given; on the old-kernel plain-ring
     /// fallback the SQ is actually sized at `cq_entries` -- the
@@ -272,6 +283,25 @@ pub struct Ring {
     /// `submission().taskrun()` accurately reports whether pending
     /// task-work requires an `io_uring_enter`.
     has_taskrun_flag: bool,
+}
+
+// SAFETY: A `Ring` is driven exclusively from its single owning lane
+// thread (every `Arc<Ring>` clone handed to the bearer, device, or
+// `RingSource` is accessed on that same thread). `Sync` is required
+// so `Arc<Ring>` satisfies `Source: Send + Sync` and can move into
+// the lane thread at spawn time. No method creates overlapping
+// `&mut RingState` references or allows re-entry while `state_mut()`
+// is live.
+unsafe impl Sync for Ring {}
+
+#[cfg(debug_assertions)]
+struct WithGuard<'a>(&'a Cell<bool>);
+
+#[cfg(debug_assertions)]
+impl Drop for WithGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 struct RingState {
@@ -376,7 +406,7 @@ impl Ring {
         let domains = vec![DOMAIN_NETWORK, DOMAIN_DEVICE];
         let inboxes = domains.iter().map(|&d| (d, Vec::new())).collect();
         Ok(Self {
-            state: Mutex::new(RingState {
+            state: UnsafeCell::new(RingState {
                 ring,
                 read_pool: None,
                 inboxes,
@@ -385,6 +415,8 @@ impl Ring {
                 sq_queued: HashMap::new(),
                 sq_domains: VecDeque::new(),
             }),
+            #[cfg(debug_assertions)]
+            in_with: Cell::new(false),
             sq_entries,
             cq_entries,
             budget: None,
@@ -433,40 +465,96 @@ impl Ring {
         self.budget.map(|b| b.network().sq)
     }
 
-    /// Locked state for the ring's own methods. Never hold the
-    /// guard across a callback into other code.
-    fn lock(&self) -> MutexGuard<'_, RingState> {
-        self.state.lock().expect("lane ring lock poisoned")
+    /// Mutable state for the ring's own methods. Never hold the
+    /// returned reference across a call into code that could re-enter
+    /// `self` (see the one-writer discipline and `unsafe impl Sync`).
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    fn state_mut(&self) -> &mut RingState {
+        // SAFETY: The ring is driven exclusively by its single owning
+        // lane thread, so no concurrent access occurs. No method holds
+        // `&mut RingState` across a re-entrant call into `self`
+        // (debug builds assert this around `Ring::with`).
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.in_with.get(),
+            "re-entrant access to laneio::Ring while Ring::with closure is active"
+        );
+        unsafe { &mut *self.state.get() }
     }
 
     /// Return the registered fixed read-buffer pool, if any.
     pub fn read_buf_pool(&self) -> Option<Arc<FixedReadPool>> {
-        self.lock().read_pool.as_ref().map(Arc::clone)
+        self.state_mut().read_pool.as_ref().map(Arc::clone)
     }
 
-    /// Ensure a fixed read-buffer pool of `slots * slot_size` bytes is
-    /// registered on this ring via `register_buffers`. Gracefully returns
-    /// `None` on `ENOMEM` or if registration is unavailable.
-    pub fn ensure_read_buf_pool(&self, slots: usize, slot_size: usize) -> Option<Arc<FixedReadPool>> {
-        let mut state = self.lock();
+    /// Ensure a fixed read-buffer pool of up to `max_slots * slot_size`
+    /// bytes is registered on this ring via `register_buffers`. On
+    /// registration error (e.g., `ENOMEM` under a tight `RLIMIT_MEMLOCK`),
+    /// adaptively steps down through `[max_slots, 256, 128, 64, 32, 16]`
+    /// (skipping values `> max_slots` and duplicates) before returning `None`.
+    pub fn ensure_read_buf_pool(
+        &self,
+        max_slots: usize,
+        slot_size: usize,
+    ) -> Option<Arc<FixedReadPool>> {
+        let state = self.state_mut();
         if let Some(pool) = &state.read_pool {
             return Some(Arc::clone(pool));
         }
-        match FixedReadPool::register(&state.ring, slots, slot_size) {
-            Ok(pool) => {
-                state.read_pool = Some(Arc::clone(&pool));
-                Some(pool)
+        let mut last = 0usize;
+        for slots in [max_slots, 256, 128, 64, 32, 16] {
+            if slots > max_slots || slots == 0 || slots == last {
+                continue;
             }
-            Err(_) => None,
+            last = slots;
+            if let Ok(pool) = FixedReadPool::register(&state.ring, slots, slot_size) {
+                state.read_pool = Some(Arc::clone(&pool));
+                return Some(pool);
+            }
         }
+        None
     }
 
-    /// Short lock scope for the ring's owner (the bearer's ring-
+    /// Ensure a 2-class (`4 KiB` + `64 KiB`) tiered fixed read-buffer pool of
+    /// up to `max_mib` MiB is registered on this ring via `register_buffers`.
+    /// Steps down through `[max_mib.min(64), 32, 16, 8, 4, 2, 1]` (deduped,
+    /// skipping `> max_mib` and `0`), allocating 1/4 of iovecs to `4 KiB`
+    /// sub-slots and 3/4 to `64 KiB` slots.
+    pub fn ensure_tiered_read_buf_pool(&self, max_mib: usize) -> Option<Arc<FixedReadPool>> {
+        let state = self.state_mut();
+        if let Some(pool) = &state.read_pool {
+            return Some(Arc::clone(pool));
+        }
+        let capped = max_mib.min(64);
+        let mut last = 0usize;
+        for mib in [capped, 32, 16, 8, 4, 2, 1] {
+            if mib > capped || mib == 0 || mib == last {
+                continue;
+            }
+            last = mib;
+            let total_iovs = mib * 16;
+            let small_iovs = total_iovs / 4;
+            let large_iovs = total_iovs - small_iovs;
+            if let Ok(pool) = FixedReadPool::register_tiered(&state.ring, small_iovs, large_iovs) {
+                state.read_pool = Some(Arc::clone(&pool));
+                return Some(pool);
+            }
+        }
+        None
+    }
+
+    /// Short exclusive scope for the ring's owner (the bearer's ring-
     /// level operations: buf-ring registration, the timed wait's
-    /// submitter, params reads). Never hold the guard across a
-    /// callback into other code.
+    /// submitter, params reads). `f` must not call back into `self`
+    /// (debug builds assert against re-entry).
     pub fn with<R>(&self, f: impl FnOnce(&mut io_uring::IoUring) -> R) -> R {
-        let mut state = self.lock();
+        let state = self.state_mut();
+        #[cfg(debug_assertions)]
+        let _guard = {
+            self.in_with.set(true);
+            WithGuard(&self.in_with)
+        };
         f(&mut state.ring)
     }
 
@@ -474,7 +562,7 @@ impl Ring {
     /// queued counts are caught up against what the kernel consumed
     /// (see `RingState::resync_sq`).
     pub fn submit(&self) -> io::Result<usize> {
-        let mut state = self.lock();
+        let state = self.state_mut();
         state.resync_sq();
         let r = state.ring.submit();
         state.resync_sq();
@@ -513,7 +601,7 @@ impl Ring {
     /// SQ consumption, then read the queued count of ONE domain:
     /// the freshness `RingSource`'s cap check needs.
     pub fn queued_of(&self, domain: u16) -> u32 {
-        let mut state = self.lock();
+        let state = self.state_mut();
         state.resync_sq();
         state.sq_queued.get(&domain).copied().unwrap_or(0)
     }
@@ -522,7 +610,7 @@ impl Ring {
     /// NOT covered -- see `queued`/`has_pending` for the combined
     /// shapes): the watchdog's "completions parked" bit.
     pub fn parked(&self) -> bool {
-        let state = self.lock();
+        let state = self.state_mut();
         state.inboxes.values().any(|inbox| !inbox.is_empty())
             || !state.unrouted.is_empty()
     }
@@ -543,7 +631,7 @@ impl Ring {
         limit: usize,
         entries: &mut Vec<io_uring::squeue::Entry>,
     ) -> usize {
-        let mut state = self.lock();
+        let state = self.state_mut();
         state.resync_sq();
         let mut pushed = 0usize;
         while pushed < limit && !entries.is_empty() {
@@ -578,12 +666,32 @@ impl Ring {
         pushed
     }
 
+    /// Queue ONE SQE on the stack without allocating a temporary `Vec`.
+    fn push_one(&self, counted: Option<u16>, entry: io_uring::squeue::Entry) -> bool {
+        let state = self.state_mut();
+        state.resync_sq();
+        {
+            let mut sq = state.ring.submission();
+            if sq.is_full() {
+                return false;
+            }
+            // SAFETY: caller guarantees the entry's buffers remain valid for the
+            // operation's duration; `!sq.is_full()` was checked in this scope.
+            if unsafe { sq.push(&entry) }.is_err() {
+                return false;
+            }
+        }
+        state.sq_domains.push_back(counted);
+        if let Some(d) = counted {
+            *state.sq_queued.entry(d).or_insert(0) += 1;
+        }
+        true
+    }
+
     /// Queue ONE SQE counted under `domain` (a `RingSource`'s tag-
     /// tracked push). `false` = SQ full, nothing pushed.
     pub fn push_for(&self, domain: u16, entry: io_uring::squeue::Entry) -> bool {
-        let mut one = Vec::with_capacity(1);
-        one.push(entry);
-        self.push_core(Some(domain), 1, &mut one) == 1
+        self.push_one(Some(domain), entry)
     }
 
     /// Queue entries counted under `domain` until the SQ is full,
@@ -611,9 +719,7 @@ impl Ring {
     /// `push_for`): the entry is recorded as uncounted in the SQ
     /// mirror so the kernel's consumption stays attributable.
     pub fn push(&self, entry: io_uring::squeue::Entry) -> bool {
-        let mut one = Vec::with_capacity(1);
-        one.push(entry);
-        self.push_core(None, 1, &mut one) == 1
+        self.push_one(None, entry)
     }
 
     /// Queue entries until the SQ is full, oldest first, in ONE
@@ -634,12 +740,23 @@ impl Ring {
         self.with(|io| !io.submission().is_empty())
     }
 
+    /// Number of SQEs currently unsent on the ring (any domain).
+    pub fn sq_len(&self) -> u32 {
+        self.state_mut().ring.submission().len() as u32
+    }
+
+    /// Number of CQEs currently ready in the completion queue.
+    #[inline]
+    pub fn cq_ready(&self) -> usize {
+        self.state_mut().ring.completion().len()
+    }
+
     /// Route one completion into its domain's inbox: the top 16
     /// bits of `user_data` name the domain (see `domains`); an
     /// untagged or unknown-domain completion goes to the catch-all
     /// (`take_unrouted`) so nothing is ever dropped.
     pub fn park(&self, user_data: u64, result: i32) {
-        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        let state = self.state_mut();
         let d = domain_of(user_data);
         if d != 0 && state.domains.contains(&d) {
             state
@@ -655,7 +772,7 @@ impl Ring {
     /// Append `domain`'s parked completions to `out`, draining its
     /// inbox. Other domains' inboxes and the catch-all are untouched.
     pub fn take(&self, domain: u16, out: &mut Vec<(u64, i32)>) {
-        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        let state = self.state_mut();
         if let Some(inbox) = state.inboxes.get_mut(&domain) {
             out.append(inbox);
         }
@@ -663,7 +780,7 @@ impl Ring {
 
     /// Completions pending in `domain`'s inbox.
     pub fn pending(&self, domain: u16) -> bool {
-        let state = self.state.lock().expect("lane ring lock poisoned");
+        let state = self.state_mut();
         state
             .inboxes
             .get(&domain)
@@ -672,9 +789,9 @@ impl Ring {
 
     /// Completions pending in ANY inbox (catch-all included) OR
     /// SQEs queued on the ring: the round has outstanding work of
-    /// some kind. One lock scope.
+    /// some kind.
     pub fn has_pending(&self) -> bool {
-        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        let state = self.state_mut();
         state.inboxes.values().any(|inbox| !inbox.is_empty())
             || !state.unrouted.is_empty()
             || !state.ring.submission().is_empty()
@@ -684,7 +801,7 @@ impl Ring {
     /// completions the loop parked): diagnostics' window into
     /// everything no registered source claims.
     pub fn take_unrouted(&self, out: &mut Vec<(u64, i32)>) {
-        let mut state = self.state.lock().expect("lane ring lock poisoned");
+        let state = self.state_mut();
         out.append(&mut state.unrouted);
     }
 
@@ -706,7 +823,7 @@ impl Ring {
         // The enter SUBMITS as well as waits: catch the per-domain
         // bookkeeping up on both sides of it.
         let r = {
-            let mut state = self.lock();
+            let state = self.state_mut();
             state.resync_sq();
             let r = state.ring.submitter().submit_with_args(min_complete as usize, &args);
             state.resync_sq();
@@ -827,9 +944,12 @@ impl Source for RingSource {
     }
 
     fn submit(&self) -> io::Result<usize> {
-        // The device's deferred-submit boundary entering the shared
-        // ring: counted at its own site (see `enters::DEVICE_SUBMIT`).
-        self.ring.submit_at(enters::DEVICE_SUBMIT)
+        let site = if self.domain == DOMAIN_DEVICE {
+            enters::DEVICE_SUBMIT
+        } else {
+            enters::LANE_ROUND_SUBMIT
+        };
+        self.ring.submit_at(site)
     }
 
     fn take_completions(&self, out: &mut Vec<(u64, i32)>) {
@@ -857,12 +977,17 @@ impl Source for RingSource {
     fn ensure_read_buf_pool(&self, slots: usize, slot_size: usize) -> Option<Arc<FixedReadPool>> {
         self.ring.ensure_read_buf_pool(slots, slot_size)
     }
+
+    fn ensure_tiered_read_buf_pool(&self, max_mib: usize) -> Option<Arc<FixedReadPool>> {
+        self.ring.ensure_tiered_read_buf_pool(max_mib)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use io_uring::opcode;
+    use std::sync::Mutex;
 
     /// Reap the ring's CQ into the domain inboxes, the way the lane
     /// loop does: submit first (coop-taskrun rings post completions
@@ -1298,5 +1423,23 @@ mod tests {
         ring.take(DOMAIN_DEVICE, &mut out);
         ring.take(DOMAIN_NETWORK, &mut out);
         assert!(!ring.has_pending());
+    }
+
+    #[test]
+    fn cq_ready_reports_completed_nop() {
+        let ring = Ring::new(8, 8).unwrap();
+        assert_eq!(ring.cq_ready(), 0);
+        assert!(ring.push(opcode::Nop::new().build().user_data(1)));
+        assert_eq!(ring.submit().unwrap(), 1);
+        for _ in 0..10_000 {
+            if ring.cq_ready() >= 1 {
+                break;
+            }
+            let _ = ring.submit();
+            std::thread::yield_now();
+        }
+        assert_eq!(ring.cq_ready(), 1);
+        reap_and_park(&ring);
+        assert_eq!(ring.cq_ready(), 0);
     }
 }
