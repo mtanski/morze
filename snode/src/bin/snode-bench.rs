@@ -132,6 +132,14 @@ struct Cli {
     /// Poll driver only: all workers share ONE client socket (MuxBearer slots)
     #[arg(long)]
     mux: bool,
+
+    /// Number of reuseport lanes on the single server port (steers HELLO by session_id)
+    #[arg(long, default_value_t = 1)]
+    lanes: usize,
+
+    /// Issue 28-byte READ_RANGE ops across the first N populated 4 MiB chunks
+    #[arg(long, default_value_t = 0)]
+    range_read: u32,
 }
 
 struct Args {
@@ -151,6 +159,8 @@ struct Args {
     chunk_timeout_ms: u64,
     stackless: bool,
     mux: bool,
+    lanes: usize,
+    range_read: u32,
     bind_ip: String,
     /// --mtu override: None = per-lane discovery
     /// (`path_mtu_to(lane)`, falling back to the local bind's
@@ -230,6 +240,8 @@ fn resolve_cli(cli: Cli) -> Result<Args, String> {
         chunk_timeout_ms: cli.chunk_timeout_ms,
         stackless: cli.stackless,
         mux: cli.mux,
+        lanes: cli.lanes.max(1),
+        range_read: cli.range_read,
         bind_ip: cli.bind_ip,
         mtu: cli.mtu,
     })
@@ -242,9 +254,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 fn id_for(i: u32) -> [u8; 16] {
+    let target_shard = (i as usize) % 8;
     let mut id = [0x5Au8; 16];
     id[..8].copy_from_slice(&(i as u64).to_le_bytes());
-    id
+    let mut nonce: u64 = 0;
+    loop {
+        id[8..16].copy_from_slice(&nonce.to_le_bytes());
+        if snode::cluster_caps::chunk_shard(
+            u128::from_le_bytes(id),
+            snode::cluster_caps::DEFAULT_PG_COUNT,
+            8,
+        ) == target_shard
+        {
+            return id;
+        }
+        nonce += 1;
+    }
 }
 
 #[derive(Default)]
@@ -342,6 +367,7 @@ fn client_worker<T: Bearer + 'static>(
     // Refresh every 64 rounds; deadlines are second-scale.
     let mut cached_now = now_ms();
     let mut spin_rounds = 0u32;
+    let mut idle_rounds: u32 = 0;
     while !(next >= owned.len() && pending.is_empty() && held_back.is_empty()) {
         spin_rounds += 1;
         if spin_rounds >= 64 {
@@ -375,6 +401,7 @@ fn client_worker<T: Bearer + 'static>(
         // nap instead of burning the core re-polling empty sockets
         // while replies are outstanding.
         let handled_before: u64 = sessions.values().map(|s| s.handled()).sum();
+        let mut submitted_any = false;
         // Poll FIRST: replies that arrived since the last round free
         // outstanding-cap slots (N24) and flow credits. Retrying
         // held-back chunks before polling re-reads stale slot state,
@@ -505,6 +532,7 @@ fn client_worker<T: Bearer + 'static>(
                             stream_buf: Vec::new(), put_streamed: streamed, put_retries: retries,
                         });
                         held_back.remove(i);
+                        submitted_any = true;
                     }
                     Err(SubmitError::NoCredit | SubmitError::Handshake) => {
                         i += 1; // try the next held chunk
@@ -541,6 +569,7 @@ fn client_worker<T: Bearer + 'static>(
             };
             match submitted {
                 Ok(rid) => {
+                    submitted_any = true;
                     let now = Instant::now();
                     pending.push(Pending {
                         chunk,
@@ -588,16 +617,22 @@ fn client_worker<T: Bearer + 'static>(
             }
         }
 
-        // With requests in flight, spin: the responses are the point,
-        // and the lane no longer floors its sleep. Nap when nothing
-        // is outstanding, or when this round handled no datagrams:
-        // replies are in flight and the sockets are empty, so a
-        // 50µs nap costs no latency (the lane's own floor is the
-        // same order) but stops the burn.
-        if pending.is_empty()
-            || sessions.values().map(|s| s.handled()).sum::<u64>() == handled_before
-        {
+        // Nap when nothing is outstanding, or after 64 consecutive
+        // idle rounds with requests in flight (spin first so fast
+        // replies are caught without a 50µs sleep penalty).
+        let handled = sessions.values().map(|s| s.handled()).sum::<u64>();
+        if pending.is_empty() {
+            idle_rounds = 0;
             std::thread::sleep(Duration::from_micros(50));
+        } else if handled > handled_before || submitted_any {
+            idle_rounds = 0;
+        } else {
+            idle_rounds = idle_rounds.saturating_add(1);
+            if idle_rounds < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
         if start.elapsed() >= WALL_DEADLINE {
             if !held_back.is_empty() {
@@ -650,7 +685,9 @@ fn fiber_client_worker(
     // Cached clock (see client_worker): refresh every 64 rounds.
     let mut cached_now = now_ms();
     let mut spin_rounds = 0u32;
+    let mut idle_rounds: u32 = 0;
     while next < owned.len() || !handle.all_done() {
+        let mut submitted_any = false;
         spin_rounds += 1;
         if spin_rounds >= 64 {
             cached_now = now_ms();
@@ -659,6 +696,7 @@ fn fiber_client_worker(
         while handle.active() + handle.queued() < inflight && next < owned.len() {
             let chunk = owned[next];
             next += 1;
+            submitted_any = true;
             let stats2 = stats.clone();
             handle.request(Fiber::new(move |api| {
                 let t0 = Instant::now();
@@ -680,6 +718,7 @@ fn fiber_client_worker(
                 let put_t0 = Instant::now();
                 // Large puts go streamed (datagram cap): the ack
                 // arrives as stream units to drain.
+                let mut was_refused = false;
                 let put_ok = if size >= 32768 {
                     match api.call_stream(0x10, body, REQ_DEADLINE_MS) {
                         Ok(prid) => loop {
@@ -689,6 +728,7 @@ fn fiber_client_worker(
                                 Err(FiberRpcError::Stop(s)) => return Err(s),
                                 Err(FiberRpcError::Server { code: 0x0FF2, .. }) => {
                                     refused(&stats2);
+                                    was_refused = true;
                                     break false;
                                 }
                                 Err(_) => break false,
@@ -697,6 +737,7 @@ fn fiber_client_worker(
                         Err(FiberRpcError::Stop(s)) => return Err(s),
                         Err(FiberRpcError::Server { code: 0x0FF2, .. }) => {
                             refused(&stats2);
+                            was_refused = true;
                             false
                         }
                         Err(_) => false,
@@ -706,6 +747,7 @@ fn fiber_client_worker(
                         Ok(r) => {
                             if r.code == 0x0FF2 {
                                 refused(&stats2);
+                                was_refused = true;
                             }
                             r.status == 0
                         }
@@ -714,7 +756,9 @@ fn fiber_client_worker(
                     }
                 };
                 if !put_ok {
-                    fail(&stats2);
+                    if !was_refused {
+                        fail(&stats2);
+                    }
                     return Ok(());
                 }
                 let put_ms = put_t0.elapsed().as_secs_f64() * 1000.0;
@@ -724,7 +768,6 @@ fn fiber_client_worker(
                     Err(FiberRpcError::Stop(s)) => return Err(s),
                     Err(FiberRpcError::Server { code: 0x0FF2, .. }) => {
                         refused(&stats2);
-                        fail(&stats2);
                         return Ok(());
                     }
                     Err(_) => {
@@ -734,6 +777,7 @@ fn fiber_client_worker(
                 };
                 let mut got = 0usize;
                 let mut bad = false;
+                let mut get_refused = false;
                 loop {
                     match api.next_chunk(rid) {
                         Ok(Some(bytes)) => {
@@ -748,6 +792,7 @@ fn fiber_client_worker(
                         Err(FiberRpcError::Stop(s)) => return Err(s),
                         Err(FiberRpcError::Server { code: 0x0FF2, .. }) => {
                             refused(&stats2);
+                            get_refused = true;
                             bad = true;
                             break;
                         }
@@ -764,7 +809,7 @@ fn fiber_client_worker(
                     st.get_ms.push(get_t0.elapsed().as_secs_f64() * 1000.0);
                     st.latencies
                         .push((lane_idx, t0.elapsed().as_secs_f64() * 1000.0));
-                } else {
+                } else if !get_refused {
                     st.failures += 1;
                     st.failures_detail
                         .push(format!("chunk {chunk}: got {got} bytes, bad={bad}"));
@@ -776,12 +821,18 @@ fn fiber_client_worker(
             ex.spawn(FiberTask::new(fiber, shared.clone()));
         }
         let poll = ex.poll(cached_now);
-        if !poll.any_ready {
-            // Nothing made progress this round (fibers parked on
-            // session waits): nap rather than spin -- the session
-            // bridge delivers on its own poll cadence, so 50µs is
-            // within the existing peek latency.
+        if poll.any_ready || submitted_any {
+            idle_rounds = 0;
+        } else if handle.active() == 0 {
+            idle_rounds = 0;
             std::thread::sleep(Duration::from_micros(50));
+        } else {
+            idle_rounds = idle_rounds.saturating_add(1);
+            if idle_rounds < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
         if handle.active() == 0 && next < owned.len() {
             std::thread::yield_now();
@@ -1040,6 +1091,7 @@ fn stackless_client_worker(
     // Cached clock (see client_worker): refresh every 64 rounds.
     let mut cached_now = now_ms();
     let mut spin_rounds = 0u32;
+    let mut idle_rounds: u32 = 0;
     while !done.load(Ordering::Relaxed) {
         spin_rounds += 1;
         if spin_rounds >= 64 {
@@ -1047,10 +1099,17 @@ fn stackless_client_worker(
             spin_rounds = 0;
         }
         let poll = ex.poll(cached_now);
-        if !poll.any_ready {
-            // All stackless tasks parked on session waits: nap
-            // instead of spinning the executor on empty sockets.
-            std::thread::sleep(Duration::from_micros(50));
+        if poll.any_ready {
+            idle_rounds = 0;
+        } else {
+            idle_rounds = idle_rounds.saturating_add(1);
+            if idle_rounds < 64 {
+                std::hint::spin_loop();
+            } else {
+                // All stackless tasks parked on session waits: nap
+                // instead of spinning the executor on empty sockets.
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
     }
     let result = std::mem::take(&mut *out.lock().unwrap());
@@ -1208,16 +1267,41 @@ fn submit_put<T: Bearer>(
 /// path is the fast one. One choke point for the get-submit size
 /// rule: the put->get handoff, the retry-as-get paths and
 /// --get-only all go through it.
+static RANGE_CHUNKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn submit_get<T: Bearer>(
     session: &mut Session<T>,
     id: &[u8; 16],
     size: usize,
     now_ms: u64,
 ) -> Result<u64, SubmitError> {
-    if size >= session.frame_bytes() {
-        session.submit_stream_idempotent(0x11, 0, 0, id, REQ_DEADLINE_MS, now_ms, true)
+    let rc = RANGE_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut range_payload = [0u8; 28];
+    let payload: &[u8] = if rc > 0 {
+        let idx = u64::from_le_bytes(id[..8].try_into().unwrap());
+        let shard = (idx as usize) % 8;
+        let per_shard = (rc as usize / 8).max(1);
+        let c = (((idx as usize / 8) % per_shard) * 8 + shard) as u32;
+        let cid = id_for(c);
+        let chunk_bytes = 4u64 * 1024 * 1024;
+        let aligned_size = (size as u64).max(4096);
+        let slots = (chunk_bytes / aligned_size).max(1);
+        let mut h = idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        let off = (h % slots) * aligned_size;
+        range_payload[0..16].copy_from_slice(&cid);
+        range_payload[16..24].copy_from_slice(&off.to_le_bytes());
+        range_payload[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        &range_payload
     } else {
-        session.submit_small(0x11, 0, 0, id, REQ_DEADLINE_MS, now_ms, true)
+        id
+    };
+    if size >= session.frame_bytes() {
+        session.submit_stream_idempotent(0x11, 0, 0, payload, REQ_DEADLINE_MS, now_ms, true)
+    } else {
+        session.submit_small(0x11, 0, 0, payload, REQ_DEADLINE_MS, now_ms, true)
     }
 }
 
@@ -1568,6 +1652,7 @@ fn main() {
     } else {
         None
     };
+    RANGE_CHUNKS.store(args.range_read, std::sync::atomic::Ordering::Relaxed);
     for _w in 0..args.clients {
         let mut map = HashMap::new();
         if let Some(root) = &mux_root {
@@ -1605,6 +1690,9 @@ fn main() {
         });
         let mut session =
             Session::client(bearer, Budget::new((args.qd * 4).max(64), 65536), addr);
+        if args.lanes > 1 {
+            session.set_target_lane(_w as usize % args.lanes);
+        }
         session.set_limits(limits.clone());
         session.set_clock_us(shinkansen::reactor::now_us);
         // This session's one peer is `addr`: its offer is cut from

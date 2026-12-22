@@ -127,6 +127,22 @@ struct Cli {
     #[arg(long)]
     device: Option<PathBuf>,
 
+    /// Sharded fixed-unit extent store image or block device (multi-lane MZEX)
+    #[arg(long)]
+    extent_device: Option<PathBuf>,
+
+    /// Number of lanes per drive for --extent-device (power of 2 dividing M)
+    #[arg(long, default_value_t = 1)]
+    lanes: usize,
+
+    /// Installed ClusterMap epoch for --extent-device / --shared-hdd write fencing
+    #[arg(long, default_value_t = 1)]
+    map_epoch: u64,
+
+    /// Comma-separated M=1 HDD extent store paths multiplexed onto 1 shared lane
+    #[arg(long)]
+    shared_hdd: Option<String>,
+
     /// Device IO mode: direct (io_uring O_DIRECT, default) or passthrough (reserved)
     #[arg(long, value_enum, default_value_t = DeviceModeArg::Direct)]
     device_mode: DeviceModeArg,
@@ -896,6 +912,290 @@ fn main() {
     install_signal_handlers();
 
     let cli = Cli::parse();
+
+    if cli.extent_device.is_some() || (cli.mem && cli.lanes > 1) {
+        let ip: std::net::IpAddr = match cli.bind_ip.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("snode: bad --bind-ip {:?}: {e}", cli.bind_ip);
+                std::process::exit(2);
+            }
+        };
+        let k = cli.lanes;
+        if let Err(e) = shinkansen::bearer::reuseport_bpf::validate_lane_count(k) {
+            eprintln!("snode: {e}");
+            std::process::exit(2);
+        }
+        if cli.bearer == BearerKind::AfXdp && cli.port == 0 {
+            eprintln!("snode: --bearer afxdp requires an explicit non-zero --port");
+            std::process::exit(2);
+        }
+        let local = SocketAddr::new(ip, cli.port);
+        let mtu = cli.mtu.unwrap_or(if cli.bearer == BearerKind::AfXdp {
+            1500
+        } else {
+            9000
+        });
+        let max_packet = (mtu as usize + 256).clamp(1536, 65536);
+        let rx_buffers = 512usize;
+        let tx_slots = 512usize;
+        let limits = shinkansen::config::Limits {
+            max_outstanding_smalls: cli.qd,
+            ..Default::default()
+        };
+
+        let (backend_name, mgr_opt, fses): (&str, Option<diskio::UnitManagerHandle>, Vec<Arc<dyn snode::FsBackend>>) =
+            if let Some(ref extent_path) = cli.extent_device {
+                let report = match diskio::fsck_extent_store(extent_path) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("snode: fsck failed on {extent_path:?}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let shard_count = report.superblock.shard_count as usize;
+                let (mgr, stores) = match diskio::open_lanes(extent_path, k) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("snode: cannot open extent device {extent_path:?}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let fses = stores
+                    .into_iter()
+                    .map(|st| Arc::new(snode::extent_fs::ExtentFs::new(st, shard_count)) as Arc<dyn snode::FsBackend>)
+                    .collect();
+                ("extent", Some(mgr), fses)
+            } else {
+                let fses = (0..k)
+                    .map(|_| Arc::new(snode::MemFs::new()) as Arc<dyn snode::FsBackend>)
+                    .collect();
+                ("mem", None, fses)
+            };
+
+        let shutdown_fses = fses.clone();
+        let (bound, lanes) = match cli.bearer {
+            BearerKind::Udp => {
+                let mut bearers = Vec::with_capacity(k);
+                let b0 = match BatchIoUring::bind_with_sizing_reuseport(
+                    local, max_packet, rx_buffers, tx_slots, k,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("snode: cannot bind reuseport lane 0 on {local}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let bound = b0.local_addr();
+                bearers.push(b0);
+                for lane_id in 1..k {
+                    match BatchIoUring::bind_with_sizing_reuseport(
+                        bound, max_packet, rx_buffers, tx_slots, k,
+                    ) {
+                        Ok(b) => bearers.push(b),
+                        Err(e) => {
+                            eprintln!(
+                                "snode: cannot bind reuseport lane {lane_id} on {bound}: {e}"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+
+                let mut lanes = Vec::with_capacity(k);
+                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
+                {
+                    let bearer = ConfiguredMtu { inner: bearer, mtu };
+                    match snode::spawn_lane_steered(
+                        bearer,
+                        fs,
+                        bound,
+                        lane_id,
+                        k,
+                        None,
+                        Arc::clone(&dump),
+                        limits.clone(),
+                        false,
+                        Arc::clone(&stop),
+                    ) {
+                        Ok(l) => lanes.push(l),
+                        Err(e) => {
+                            eprintln!("snode: failed to spawn lane {lane_id}: {e}");
+                            stop.store(true, Ordering::Relaxed);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                (bound, lanes)
+            }
+            BearerKind::AfXdp => {
+                let mut umem_cfg = UmemConfig::default();
+                if mtu > 1500 {
+                    umem_cfg.use_sg = true;
+                }
+                let fixed_read_bytes = if cli.extent_device.is_some() {
+                    (diskio::device::ATTACHED_FIXED_READ_SLOTS
+                        * diskio::device::DEFAULT_FIXED_READ_SLOT_SIZE)
+                        .saturating_mul(k) as u64
+                } else {
+                    0
+                };
+                let required_memlock = (umem_cfg
+                    .total_bytes()
+                    .unwrap_or(0)
+                    .saturating_mul(k) as u64)
+                    .saturating_add(fixed_read_bytes)
+                    .saturating_add(16 << 20);
+                if let Err(e) = raise_memlock(required_memlock) {
+                    eprintln!("snode: AF_XDP multi-lane memlock setup failed: {e}");
+                    std::process::exit(1);
+                }
+                let bearers = match AfXdpBearer::bind_multilane(local, mtu, k) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("snode: cannot bind AF_XDP multi-lane on {local}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let bound = bearers[0].local_addr();
+                let mut lanes = Vec::with_capacity(k);
+                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
+                {
+                    let bearer = ConfiguredMtu { inner: bearer, mtu };
+                    match snode::spawn_lane_steered(
+                        bearer,
+                        fs,
+                        bound,
+                        lane_id,
+                        k,
+                        None,
+                        Arc::clone(&dump),
+                        limits.clone(),
+                        false,
+                        Arc::clone(&stop),
+                    ) {
+                        Ok(l) => lanes.push(l),
+                        Err(e) => {
+                            eprintln!("snode: failed to spawn AF_XDP lane {lane_id}: {e}");
+                            stop.store(true, Ordering::Relaxed);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                (bound, lanes)
+            }
+        };
+
+        println!(
+            "ready {{\"bind\":\"{bound}\",\"backend\":\"{backend_name}\",\"lanes\":{k},\"mtu\":{mtu},\"pid\":{}}}",
+            std::process::id()
+        );
+        let _ = std::io::stdout().flush();
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for l in lanes {
+            let _ = l.handle.join();
+        }
+        for (lane_id, fs) in shutdown_fses.iter().enumerate() {
+            let was_attached = fs.lane_attached();
+            if let Err(e) = fs.detach_lane() {
+                if was_attached {
+                    eprintln!("snode: lane {lane_id} detach_lane failed: {e}");
+                }
+            }
+            if let Err(e) = fs.sync_all() {
+                eprintln!("snode: lane {lane_id} sync_all failed: {e}");
+            }
+        }
+        drop(shutdown_fses);
+        drop(mgr_opt);
+        return;
+    }
+
+    if let Some(ref hdd_list) = cli.shared_hdd {
+        let ip: std::net::IpAddr = match cli.bind_ip.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("snode: bad --bind-ip {:?}: {e}", cli.bind_ip);
+                std::process::exit(2);
+            }
+        };
+        let bind = SocketAddr::new(ip, cli.port);
+        let paths: Vec<PathBuf> = hdd_list
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let mut drives = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let report = match diskio::fsck_extent_store(p) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("snode: fsck failed on HDD {p:?}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if report.superblock.shard_count != 1 {
+                eprintln!("snode: HDD {p:?} must have shard_count=1");
+                std::process::exit(1);
+            }
+            let (mgr, mut stores) = match diskio::open_lanes(p, 1) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("snode: cannot open HDD {p:?}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            drives.push((mgr, stores.remove(0)));
+        }
+        let fs = Arc::new(snode::extent_fs::SharedHddFs::new(drives)) as Arc<dyn snode::FsBackend>;
+        let mtu = cli.mtu.unwrap_or(9000);
+        let max_packet = (mtu as usize + 256).clamp(1536, 65536);
+        let bearer = match BatchIoUring::bind_with_sizing_reuseport(bind, max_packet, 512, 512, 1) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("snode: cannot bind shared-hdd lane on {bind}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let bound = bearer.local_addr();
+        let bearer = ConfiguredMtu { inner: bearer, mtu };
+        let limits = shinkansen::config::Limits {
+            max_outstanding_smalls: cli.qd,
+            ..Default::default()
+        };
+        let lane = match snode::spawn_lane(
+            bearer,
+            fs,
+            bound,
+            0,
+            None,
+            Arc::clone(&dump),
+            limits,
+            false,
+            Arc::clone(&stop),
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("snode: failed to spawn shared-hdd lane: {e}");
+                std::process::exit(1);
+            }
+        };
+        println!(
+            "ready {{\"bind\":\"{bound}\",\"backend\":\"shared_hdd\",\"drives\":{},\"lanes\":1,\"map_epoch\":{},\"pid\":{}}}",
+            paths.len(),
+            cli.map_epoch,
+            std::process::id()
+        );
+        let _ = std::io::stdout().flush();
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = lane.handle.join();
+        return;
+    }
+
     let (cfg, mtu_override, bearer_kind) = match resolve_cli(cli) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -1034,7 +1334,7 @@ fn main() {
                     bound,
                     trace.clone(),
                     Arc::clone(&dump),
-                    limits,
+                    limits.clone(),
                     profile,
                     Arc::clone(&stop),
                 )
@@ -1048,7 +1348,7 @@ fn main() {
                     bound,
                     trace.clone(),
                     Arc::clone(&dump),
-                    limits,
+                    limits.clone(),
                     profile,
                     Arc::clone(&stop),
                 )
@@ -1065,8 +1365,7 @@ fn main() {
             }
             let mut umem_cfg = UmemConfig::default();
             if path_mtu > 1500 {
-                umem_cfg.frame_size = shinkansen::bearer::af_xdp::UMEM_CHUNK_SIZE_JUMBO;
-                umem_cfg.unaligned = true;
+                umem_cfg.use_sg = true;
             }
             let required_memlock = umem_cfg.total_bytes().unwrap_or(0) as u64;
             if let Err(e) = raise_memlock(required_memlock) {
@@ -1100,7 +1399,7 @@ fn main() {
                 bound,
                 trace.clone(),
                 Arc::clone(&dump),
-                limits,
+                limits.clone(),
                 profile,
                 Arc::clone(&stop),
             );

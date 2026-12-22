@@ -299,10 +299,8 @@ impl DiskFs {
         total_len: u64,
     ) -> io::Result<Submit<()>> {
         let st = self.state_mut();
-        if !st.queued_ids.contains_key(&id)
-            && st.pending_bytes + total_len > self.pending_cap
-        {
-            if self.attached.load(Ordering::Relaxed) {
+        if st.pending_bytes.saturating_add(total_len) > self.pending_cap {
+            if self.attached.load(Ordering::Relaxed) || st.queued_ids.contains_key(&id) {
                 return Ok(Submit::Refused(
                     shinkansen::rpc::dispatch::CODE_OVERLOADED,
                 ));

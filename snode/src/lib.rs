@@ -39,7 +39,9 @@ use shinkansen::client::Session;
 use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
 
+pub mod cluster_caps;
 pub mod disk_fs;
+pub mod extent_fs;
 pub mod fiber_ops;
 
 // -- Operation trace vocabulary (event class `Ev::Op`) ----------------
@@ -191,6 +193,20 @@ pub trait FsBackend: Send + Sync + 'static {
     /// Stage a get (see `submit_put`).
     fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
         Ok(Submit::Done(self.get(&id).map(|o| o.map(bytes::Bytes::from))))
+    }
+
+    /// Stage a range read `[offset .. offset + len)` of chunk `id`.
+    fn submit_get_range(
+        &self,
+        id: [u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Submit<Option<bytes::Bytes>>> {
+        Ok(Submit::Done(Ok(self.get(&id)?.map(|buf| {
+            let start = (offset as usize).min(buf.len());
+            let end = start.saturating_add(len).min(buf.len());
+            bytes::Bytes::copy_from_slice(&buf[start..end])
+        }))))
     }
 
     /// Register the reply builder for a pipelined ticket: when
@@ -524,9 +540,10 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Map a get outcome to its handler outcome (payload body, or a
 /// `CODE_NOT_FOUND` error) -- shared by the synchronous and
 /// deferred get handlers so both paths speak identical wire
-/// bytes, including the >32KiB stream chunking BlockClosure
-/// applies (a single oversize datagram would be refused). The
-/// payload `Bytes` chunks by zero-copy slicing: no prefix copy.
+/// bytes. Replies larger than `UNIT_BYTES` (1 MiB) are split
+/// into stream units; smaller replies (including 64 KiB) go as
+/// a single `Reply` (auto-streamed as one unit). The payload
+/// `Bytes` chunks by zero-copy slicing: no prefix copy.
 fn get_outcome(
     trace: &Option<Arc<TraceRing>>,
     id: &[u8; 16],
@@ -539,8 +556,9 @@ fn get_outcome(
                 trace!(t, Ev::Op, rid_of(id), OP_GET_FOUND, payload.len() as u64);
             }
             // Chunk by zero-copy slicing of the payload Bytes:
-            // every chunk shares the one allocation.
-            let fb = shinkansen::config::FRAME_BYTES_BLK;
+            // every chunk shares the one allocation. Using
+            // UNIT_BYTES keeps replies <= 1 MiB in a single unit.
+            let fb = shinkansen::config::UNIT_BYTES;
             let mut rest = payload;
             if rest.len() <= fb {
                 HandlerOutcome::Reply(Reply::ok_bytes(rest))
@@ -790,16 +808,28 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredGe
         req: &shinkansen::rpc::dispatch::Request<'_>,
     ) -> shinkansen::rpc::dispatch::HandlerOutcome {
         use shinkansen::rpc::dispatch::Reply;
-        if req.payload.len() != 16 {
-            return Reply::err(0x0004, "payload must be 16 bytes").into();
-        }
-        let mut id = [0u8; 16];
-        id.copy_from_slice(req.payload);
+        let (id, range) = if req.payload.len() == 16 {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(req.payload);
+            (id, None)
+        } else if req.payload.len() == 28 {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&req.payload[0..16]);
+            let offset = u64::from_le_bytes(req.payload[16..24].try_into().unwrap());
+            let len = u32::from_le_bytes(req.payload[24..28].try_into().unwrap()) as usize;
+            (id, Some((offset, len)))
+        } else {
+            return Reply::err(0x0004, "payload must be 16 or 28 bytes").into();
+        };
         if let Some(t) = &self.trace {
             trace!(t, Ev::Op, rid_of(&id), OP_GET_ADMIT, 0);
         }
         let trace = self.trace.clone();
-        match self.fs.submit_get(id) {
+        let res = match range {
+            Some((offset, len)) => self.fs.submit_get_range(id, offset, len),
+            None => self.fs.submit_get(id),
+        };
+        match res {
             Ok(Submit::Ticket(ticket)) => {
                 let (pk, rid) = (req.peer_key, req.request_id);
                 self.fs.register_completion(
@@ -1014,6 +1044,24 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     profile: bool,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Lane> {
+    spawn_lane_steered(bearer, fs, local, lane, 1, trace, dump, limits, profile, stop)
+}
+
+/// Like `spawn_lane`, but configures `Session::set_lane_steering(lane, lane_count)`
+/// so all `HELLO`-assigned `session_id`s satisfy `(id & (lane_count - 1)) == lane`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
+    bearer: T,
+    fs: Arc<B>,
+    local: SocketAddr,
+    lane: usize,
+    lane_count: usize,
+    trace: Option<Arc<TraceRing>>,
+    dump: Arc<AtomicBool>,
+    limits: shinkansen::config::Limits,
+    profile: bool,
+    stop: Arc<AtomicBool>,
+) -> io::Result<Lane> {
     let port = local.port();
     let fs_flush = Arc::clone(&fs);
     // The lane's ONE ring, if the bearer runs on one (a plain
@@ -1041,6 +1089,9 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     let rx_errors_in = Arc::clone(&rx_errors);
     let tx_failed_in = Arc::clone(&tx_failed);
     let mut server = build_server_with_limits(bearer, fs, trace.clone(), limits);
+    if lane_count > 1 {
+        server.set_lane_steering(lane, lane_count);
+    }
     server.set_stage_timing(profile);
     // µs stamps for RTT sampling / resend timing (sub-ms links
     // are indistinguishable at millisecond resolution).
@@ -1055,6 +1106,36 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         // SNODE_PIN_CPUS selects the set): no migration, warm
         // caches, and -- paired with isolcpus for true
         // exclusivity -- a quiet core to serve the device from.
+        #[cfg(target_os = "linux")]
+        if lane_count > 1 {
+            // Deterministically pin each lane to a distinct allowed CPU
+            // (e.g. `taskset -c 0-3 snode --lanes 4` -> lanes 0..3 on CPUs 0..3).
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
+                {
+                    let mut allowed = Vec::new();
+                    for cpu in 0..libc::CPU_SETSIZE as usize {
+                        if libc::CPU_ISSET(cpu, &set) {
+                            allowed.push(cpu);
+                        }
+                    }
+                    if !allowed.is_empty() {
+                        let target = allowed[lane % allowed.len()];
+                        libc::CPU_ZERO(&mut set);
+                        libc::CPU_SET(target, &mut set);
+                        let _ = libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &set,
+                        );
+                    }
+                }
+            }
+        } else {
+            let _ = shinkansen::reactor::pin_next_thread();
+        }
+        #[cfg(not(target_os = "linux"))]
         let _ = shinkansen::reactor::pin_next_thread();
         // Attach the store's device to the lane's ONE ring, on the
         // lane thread, BEFORE the reactor runs: from here on the

@@ -201,7 +201,9 @@ dependencies = [
  "crc32fast",
  "io-uring",
  "laneio",
+ "libc",
  "redb",
+ "rtrb",
  "zerocopy",
 ]
 
