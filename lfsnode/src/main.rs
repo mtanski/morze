@@ -1,0 +1,99 @@
+//! `lfsnode` metadata server binary.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use cnode::wire::{Anchor, AnchorPeer};
+use lfsnode::{LfsConfig, LfsServer};
+
+#[derive(Debug, Parser)]
+#[command(name = "lfsnode", about = "Distributed filesystem metadata shard server")]
+struct Cli {
+    /// Unique node ID for this lfsnode instance.
+    #[arg(long)]
+    id: u64,
+
+    /// UDP socket address to bind for lfsnode RPCs.
+    #[arg(long)]
+    bind: SocketAddr,
+
+    /// Path to cnode cluster anchor JSON file.
+    #[arg(long, conflicts_with = "cnode_peers")]
+    cnode_anchor: Option<PathBuf>,
+
+    /// Comma-separated list of cnode peer addresses (e.g. "127.0.0.1:7001,127.0.0.1:7002").
+    #[arg(long, conflicts_with = "cnode_anchor")]
+    cnode_peers: Option<String>,
+
+    /// Shard lease TTL in milliseconds.
+    #[arg(long, default_value_t = 10_000)]
+    lease_ttl_ms: u64,
+}
+
+fn load_anchor(cli: &Cli) -> Result<Anchor, String> {
+    if let Some(path) = &cli.cnode_anchor {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read anchor {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse anchor {}: {e}", path.display()))
+    } else if let Some(peers_str) = &cli.cnode_peers {
+        let peers: Vec<AnchorPeer> = peers_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(idx, addr)| AnchorPeer {
+                id: (idx + 1) as u64,
+                addr: addr.to_string(),
+            })
+            .collect();
+        if peers.is_empty() {
+            return Err("cnode-peers must contain at least one address".to_string());
+        }
+        Ok(Anchor {
+            cluster_uuid: 0,
+            peers,
+            auth_token: None,
+        })
+    } else {
+        Err("either --cnode-anchor or --cnode-peers is required".to_string())
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let anchor = match load_anchor(&cli) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let config = LfsConfig {
+        id: cli.id,
+        anchor,
+        bind: cli.bind,
+        lease_ttl_ms: cli.lease_ttl_ms,
+    };
+
+    let mut handle = match LfsServer::spawn(config) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("failed to start lfsnode: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!("lfsnode {} listening on {}", cli.id, handle.addr());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    handle.join();
+}

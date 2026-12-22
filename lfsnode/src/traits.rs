@@ -1,0 +1,50 @@
+//! Sans-IO storage and coordination traits used by both the deterministic
+//! simulator and the real `lfsnode` server binary.
+
+use cnode::{ChunkId, ClusterMap, CnodeCommand, MapEpoch, MapError, PoolId};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("chunk ({pool_id}, {chunk_id}) not found")]
+    NotFound { pool_id: PoolId, chunk_id: ChunkId },
+    #[error("chunk ({pool_id}, {chunk_id}) already exists")]
+    AlreadyExists { pool_id: PoolId, chunk_id: ChunkId },
+    #[error("append offset mismatch: expected {expected}, got {got}")]
+    OffsetMismatch { expected: u64, got: u64 },
+    #[error("injected store failure: {0}")]
+    Io(String),
+}
+
+#[derive(Debug, Error)]
+pub enum CoordError {
+    #[error("map error: {0}")]
+    Map(#[from] MapError),
+    #[error("injected coord failure: {0}")]
+    Unavailable(String),
+}
+
+/// Chunk store abstraction (backed by `client/snode` in production or an
+/// in-memory fault-injecting store in simulation).
+pub trait ShardStore {
+    fn put_chunk(&self, pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Result<(), StoreError>;
+    fn append_chunk(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64, StoreError>;
+    fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError>;
+    fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError>;
+    fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
+    fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
+    fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError>;
+}
+
+/// `cnode` coordination abstraction (backed by `client/cnode` in production or
+/// an in-memory `ClusterMap` in simulation).
+pub trait CoordClient {
+    fn get_map(&self) -> Result<ClusterMap, CoordError>;
+    fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError>;
+}

@@ -1,0 +1,1330 @@
+//! High-level client library for the `morze` distributed filesystem (`lfsnode` + `snode`).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cnode::map::{CnodeCommand, PoolId, ProtectionSpec};
+use cnode::wire::Anchor;
+use cnode::ChunkId;
+use lfsnode::model::{
+    AppendCommitMode, DirEntry, DirSettings, FileExtent, FsProtectionSpec, Inode, InodeMeta,
+    ResolvedDirSettings, WriteMode,
+};
+use lfsnode::shard_table::{self, FsShardId, FsShardRecord, InodeId};
+use lfsnode::wire::{
+    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_REQ, OP_LFS_STATUS,
+};
+use lfsnode::{check_cluster, CnodeCoordClient, FsckReport, SnodeShardStore};
+use morze_cnode_client::{CnodeClient, CnodeClientError};
+use morze_snode_client::{SnodeClient, SnodeClientError};
+use shinkansen::bearer::BatchIoUring;
+use shinkansen::client::Session;
+use shinkansen::rpc::dispatch::{Event, Reply};
+use shinkansen::transport::Budget;
+use thiserror::Error;
+
+const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_MAX_INFLIGHT: usize = 64;
+const DEFAULT_MTU: usize = 65_507;
+const FRAME_SIZE: usize = 65_507;
+const FS_NODES_PREFIX: &str = "fs/nodes/";
+const DEFAULT_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+const ROOT_SHARD_ID: FsShardId = 0;
+const ROOT_INODE_ID: InodeId = 1;
+
+/// Options for opening a fast [`AppendHandle`].
+#[derive(Clone, Debug, Default)]
+pub struct AppendOpts {
+    pub protection: Option<ProtectionSpec>,
+    pub commit_mode: Option<AppendCommitMode>,
+    pub max_chunk_bytes: Option<u64>,
+}
+
+/// Fast append handle that writes directly to `snode` via `OP_POOL_APPEND`.
+///
+/// In [`AppendCommitMode::OnSealOrRollover`], individual `append` calls perform
+/// zero `lfsnode` or `cnode` RPCs; metadata length is committed on `flush_meta`,
+/// rollover, or `close`.
+pub struct AppendHandle {
+    pub path: String,
+    pub shard_id: FsShardId,
+    pub inode: InodeId,
+    pub pool_id: PoolId,
+    pub chunk_id: ChunkId,
+    pub protection: ProtectionSpec,
+    pub fs_protection: FsProtectionSpec,
+    pub commit_mode: AppendCommitMode,
+    pub max_chunk_bytes: u64,
+    pub file_offset: u64,
+    pub chunk_offset: u64,
+    pub committed_len: u64,
+    pub sealed: bool,
+}
+
+impl AppendHandle {
+    /// Append bytes directly to the active tail chunk on `snode`.
+    pub fn append(&mut self, fs: &mut FsClient, data: &[u8]) -> Result<u64, FsClientError> {
+        if self.sealed {
+            return Err(FsClientError::Fs("append handle is sealed".to_string()));
+        }
+        if data.is_empty() {
+            return Ok(self.file_offset + self.chunk_offset);
+        }
+        if self.chunk_offset > 0 && self.chunk_offset + data.len() as u64 > self.max_chunk_bytes {
+            self.rollover(fs)?;
+        }
+        let new_len = fs.snode.append_replicated(
+            self.pool_id,
+            self.chunk_id,
+            self.chunk_offset,
+            data,
+            &self.protection,
+        )?;
+        self.chunk_offset = new_len;
+        if self.commit_mode == AppendCommitMode::PerFlush {
+            self.flush_meta(fs)?;
+        }
+        Ok(self.file_offset + self.chunk_offset)
+    }
+
+    /// Commit any unpersisted tail length growth to `lfsnode`.
+    pub fn flush_meta(&mut self, fs: &mut FsClient) -> Result<u64, FsClientError> {
+        if self.chunk_offset > self.committed_len {
+            let new_size = self.file_offset + self.chunk_offset;
+            match fs.call_shard(
+                self.shard_id,
+                FsRequest::CommitTailAppend {
+                    shard_id: self.shard_id,
+                    inode: self.inode,
+                    new_size,
+                    mtime_ms: now_ms(),
+                },
+            )? {
+                FsResponse::CommitTailAppend => {
+                    self.committed_len = self.chunk_offset;
+                }
+                _ => {
+                    return Err(FsClientError::UnexpectedReply(
+                        "expected CommitTailAppend",
+                    ));
+                }
+            }
+        }
+        Ok(self.file_offset + self.committed_len)
+    }
+
+    /// Flush metadata, seal the active chunk on `snode`, and seal the file on `lfsnode`.
+    pub fn close(mut self, fs: &mut FsClient) -> Result<u64, FsClientError> {
+        if !self.sealed {
+            self.flush_meta(fs)?;
+            if self.chunk_offset > 0 {
+                fs.snode
+                    .seal_replicated(self.pool_id, self.chunk_id, &self.protection)?;
+            }
+            match fs.call_shard(
+                self.shard_id,
+                FsRequest::SealFile {
+                    shard_id: self.shard_id,
+                    inode: self.inode,
+                    mtime_ms: now_ms(),
+                },
+            )? {
+                FsResponse::SealFile => {
+                    self.sealed = true;
+                }
+                _ => return Err(FsClientError::UnexpectedReply("expected SealFile")),
+            }
+        }
+        Ok(self.file_offset + self.committed_len)
+    }
+
+    fn rollover(&mut self, fs: &mut FsClient) -> Result<(), FsClientError> {
+        self.flush_meta(fs)?;
+        fs.snode
+            .seal_replicated(self.pool_id, self.chunk_id, &self.protection)?;
+        match fs.call_shard(
+            self.shard_id,
+            FsRequest::SealFile {
+                shard_id: self.shard_id,
+                inode: self.inode,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::SealFile => {}
+            _ => return Err(FsClientError::UnexpectedReply("expected SealFile")),
+        }
+
+        let new_file_offset = self.file_offset + self.chunk_offset;
+        let new_chunk_id = fs.next_chunk_id();
+        let extent = FileExtent {
+            file_offset: new_file_offset,
+            len: 0,
+            pool_id: self.pool_id,
+            chunk_id: new_chunk_id,
+            chunk_offset: 0,
+            protection: self.fs_protection.clone(),
+            sealed: false,
+        };
+        match fs.call_shard(
+            self.shard_id,
+            FsRequest::CommitRollingAppend {
+                shard_id: self.shard_id,
+                inode: self.inode,
+                extent,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::CommitRollingAppend => {
+                self.chunk_id = new_chunk_id;
+                self.file_offset = new_file_offset;
+                self.chunk_offset = 0;
+                self.committed_len = 0;
+                Ok(())
+            }
+            _ => Err(FsClientError::UnexpectedReply(
+                "expected CommitRollingAppend",
+            )),
+        }
+    }
+}
+
+/// Read handle that caches a file's inode metadata and extent list so range
+/// reads go directly to `snode` via `OP_POOL_GET_RANGE` with zero `lfsnode` RPCs.
+pub struct ReadHandle {
+    inode: Inode,
+}
+
+impl ReadHandle {
+    /// Cached file size in bytes at the time the handle was opened.
+    pub fn size(&self) -> u64 {
+        self.inode.meta.size
+    }
+
+    /// Read up to `len` bytes starting at `offset` directly from `snode` extents.
+    ///
+    /// Performs zero `lfsnode` RPCs per call. Returns an empty `Vec` if
+    /// `offset >= self.size()` or `len == 0`.
+    pub fn read_at(
+        &self,
+        fs: &mut FsClient,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FsClientError> {
+        if offset >= self.inode.meta.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(len as u64).min(self.inode.meta.size);
+        let total = (end - offset) as usize;
+        let mut out = vec![0u8; total];
+
+        for ext in &self.inode.extents {
+            if ext.len == 0 {
+                continue;
+            }
+            let ext_start = ext.file_offset;
+            let ext_end = ext.file_offset.saturating_add(ext.len);
+            if ext_end <= offset || ext_start >= end {
+                continue;
+            }
+            let req_start = offset.max(ext_start);
+            let req_end = end.min(ext_end);
+            let rel_off = req_start - ext_start;
+            let chunk_off = ext.chunk_offset.saturating_add(rel_off);
+            let req_len = (req_end - req_start) as usize;
+            let req_len_u32 = u32::try_from(req_len).map_err(|_| {
+                FsClientError::Fs(format!("range read length {req_len} exceeds u32::MAX"))
+            })?;
+            let prot = fs_prot_to_snode(&ext.protection);
+            let slice = fs.snode.get_range_replicated(
+                ext.pool_id,
+                ext.chunk_id,
+                chunk_off,
+                req_len_u32,
+                &prot,
+            )?;
+            if slice.len() < req_len {
+                return Err(FsClientError::Fs(format!(
+                    "chunk {} too short at offset {chunk_off}: need {req_len}, got {}",
+                    ext.chunk_id,
+                    slice.len()
+                )));
+            }
+            let dst_start = (req_start - offset) as usize;
+            out[dst_start..dst_start + req_len].copy_from_slice(&slice[..req_len]);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum FsClientError {
+    #[error("cnode client error: {0}")]
+    Cnode(#[from] CnodeClientError),
+    #[error("snode client error: {0}")]
+    Snode(#[from] SnodeClientError),
+    #[error("no lfsnode servers discovered under {FS_NODES_PREFIX}")]
+    NoNodes,
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+    #[error("path not found: {0}")]
+    NotFound(String),
+    #[error("cross-shard rename not supported")]
+    CrossShardRename,
+    #[error("io/bind error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid node address '{addr}': {source}")]
+    InvalidAddr {
+        addr: String,
+        source: std::net::AddrParseError,
+    },
+    #[error("rpc submit error: {0}")]
+    Submit(String),
+    #[error("rpc error (code={code:#x}): {message}")]
+    Rpc { code: u16, message: String },
+    #[error("request timed out after {0} ms")]
+    Timeout(u64),
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    #[error("unexpected reply: {0}")]
+    UnexpectedReply(&'static str),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("fs error: {0}")]
+    Fs(String),
+}
+
+/// Client for metadata operations on `lfsnode` and direct data I/O on `snode`.
+pub struct FsClient {
+    anchor: Anchor,
+    cnode: CnodeClient,
+    snode: SnodeClient,
+    nodes: BTreeMap<u64, SocketAddr>,
+    shard_owners: BTreeMap<FsShardId, SocketAddr>,
+    sessions: BTreeMap<SocketAddr, Session<BatchIoUring>>,
+    timeout_ms: u64,
+    chunk_seq: u64,
+    seed_ms: u64,
+}
+
+impl FsClient {
+    /// Create a new `FsClient` from a cluster [`Anchor`].
+    pub fn from_anchor(anchor: &Anchor) -> Result<Self, FsClientError> {
+        let cnode = CnodeClient::from_anchor(anchor)?;
+        let mut snode = SnodeClient::from_anchor(anchor)?.with_timeout_ms(1_500);
+        let _ = snode.refresh_map();
+        let mut client = Self {
+            anchor: anchor.clone(),
+            cnode,
+            snode,
+            nodes: BTreeMap::new(),
+            shard_owners: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            chunk_seq: 1,
+            seed_ms: now_ms(),
+        };
+        let _ = client.discover_nodes();
+        Ok(client)
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Mutable access to the underlying `SnodeClient`.
+    pub fn snode_mut(&mut self) -> &mut SnodeClient {
+        &mut self.snode
+    }
+
+    fn next_chunk_id(&mut self) -> ChunkId {
+        let seq = self.chunk_seq;
+        self.chunk_seq = self.chunk_seq.wrapping_add(1);
+        (0xF5_u128 << 112) | ((self.seed_ms as u128) << 48) | (seq as u128)
+    }
+
+    /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
+    pub fn discover_nodes(&mut self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
+        let map = self.cnode.get_map(0)?;
+        let mut found = Vec::new();
+        let mut nodes = BTreeMap::new();
+        for (key, entry) in &map.kv {
+            if key.starts_with(FS_NODES_PREFIX) {
+                if let Ok(info) = serde_json::from_slice::<LfsNodeInfo>(&entry.value) {
+                    let Ok(addr) = info.addr.parse::<SocketAddr>() else {
+                        continue;
+                    };
+                    nodes.insert(info.node_id, addr);
+                    found.push(info);
+                }
+            }
+        }
+        self.nodes = nodes;
+        Ok(found)
+    }
+
+    /// Query `OP_LFS_STATUS` from a specific `lfsnode` address.
+    pub fn node_status(&mut self, addr: SocketAddr) -> Result<LfsStatus, FsClientError> {
+        let body = self.call_addr(addr, OP_LFS_STATUS, &[])?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Initialize the root filesystem shard (`shard 0`, inode `1`) in `cnode` KV.
+    pub fn init_root(&mut self, meta_pool_id: PoolId) -> Result<(), FsClientError> {
+        let coord = CnodeCoordClient::from_anchor(&self.anchor)?;
+        let _ = shard_table::init_fs_root(&coord, meta_pool_id, ROOT_INODE_ID)
+            .map_err(|e| FsClientError::Fs(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List all shards from `cnode` KV.
+    pub fn list_shards(&mut self) -> Result<Vec<FsShardRecord>, FsClientError> {
+        let map = self.cnode.get_map(0)?;
+        Ok(shard_table::load_shard_table(&map).into_values().collect())
+    }
+
+    /// Run cluster-wide filesystem consistency check (`fsck`).
+    pub fn fsck(&mut self) -> Result<FsckReport, FsClientError> {
+        let coord = CnodeCoordClient::from_anchor(&self.anchor)?;
+        let store = SnodeShardStore::from_anchor(&self.anchor)?;
+        Ok(check_cluster(&coord, &store))
+    }
+
+    /// Resolve a path to `(parent_shard, parent_inode, leaf_name)`.
+    pub fn resolve_parent(
+        &mut self,
+        path: &str,
+    ) -> Result<(FsShardId, InodeId, String), FsClientError> {
+        let parts = split_path(path)?;
+        if parts.is_empty() {
+            return Err(FsClientError::InvalidPath(
+                "root path has no parent".to_string(),
+            ));
+        }
+        let mut cur_shard = ROOT_SHARD_ID;
+        let mut cur_inode = ROOT_INODE_ID;
+        for part in &parts[..parts.len() - 1] {
+            let entry = self.lookup_entry(cur_shard, cur_inode, part)?;
+            match entry {
+                Some(DirEntry::Inode(id)) => {
+                    cur_inode = id;
+                }
+                Some(DirEntry::Delegation {
+                    child_shard,
+                    child_root_inode,
+                }) => {
+                    cur_shard = child_shard;
+                    cur_inode = child_root_inode;
+                }
+                None => return Err(FsClientError::NotFound(path.to_string())),
+            }
+        }
+        Ok((cur_shard, cur_inode, parts[parts.len() - 1].to_string()))
+    }
+
+    /// Resolve a path to `(shard_id, inode_id)`, following `Delegation` hops.
+    pub fn resolve_path(&mut self, path: &str) -> Result<(FsShardId, InodeId), FsClientError> {
+        let parts = split_path(path)?;
+        let mut cur_shard = ROOT_SHARD_ID;
+        let mut cur_inode = ROOT_INODE_ID;
+        for part in &parts {
+            let entry = self.lookup_entry(cur_shard, cur_inode, part)?;
+            match entry {
+                Some(DirEntry::Inode(id)) => {
+                    cur_inode = id;
+                }
+                Some(DirEntry::Delegation {
+                    child_shard,
+                    child_root_inode,
+                }) => {
+                    cur_shard = child_shard;
+                    cur_inode = child_root_inode;
+                }
+                None => return Err(FsClientError::NotFound(path.to_string())),
+            }
+        }
+        Ok((cur_shard, cur_inode))
+    }
+
+    fn lookup_entry(
+        &mut self,
+        shard_id: FsShardId,
+        parent: InodeId,
+        name: &str,
+    ) -> Result<Option<DirEntry>, FsClientError> {
+        match self.call_shard(
+            shard_id,
+            FsRequest::Lookup {
+                shard_id,
+                parent,
+                name: name.to_string(),
+            },
+        )? {
+            FsResponse::Lookup(entry) => Ok(entry),
+            _ => Err(FsClientError::UnexpectedReply("expected Lookup")),
+        }
+    }
+
+    pub fn mkdir(
+        &mut self,
+        path: &str,
+        settings: Option<DirSettings>,
+    ) -> Result<InodeId, FsClientError> {
+        let (shard_id, parent, name) = self.resolve_parent(path)?;
+        let meta = InodeMeta::new(0, 0, 0o755, now_ms());
+        match self.call_shard(
+            shard_id,
+            FsRequest::Mkdir {
+                shard_id,
+                parent,
+                name,
+                meta,
+                settings,
+            },
+        )? {
+            FsResponse::Mkdir(id) => Ok(id),
+            _ => Err(FsClientError::UnexpectedReply("expected Mkdir")),
+        }
+    }
+
+    pub fn create(
+        &mut self,
+        path: &str,
+        settings: Option<DirSettings>,
+    ) -> Result<InodeId, FsClientError> {
+        let (shard_id, parent, name) = self.resolve_parent(path)?;
+        let meta = InodeMeta::new(0, 0, 0o644, now_ms());
+        let id = match self.call_shard(
+            shard_id,
+            FsRequest::Create {
+                shard_id,
+                parent,
+                name,
+                meta,
+                now_ms: now_ms(),
+            },
+        )? {
+            FsResponse::Create(id) => id,
+            _ => return Err(FsClientError::UnexpectedReply("expected Create")),
+        };
+        if let Some(s) = settings {
+            let _ = self.call_shard(
+                shard_id,
+                FsRequest::SetDirSettings {
+                    shard_id,
+                    dir: id,
+                    settings: s,
+                },
+            )?;
+        }
+        Ok(id)
+    }
+
+    pub fn stat(&mut self, path: &str) -> Result<Inode, FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
+            FsResponse::Stat(ino) => Ok(ino),
+            _ => Err(FsClientError::UnexpectedReply("expected Stat")),
+        }
+    }
+
+    pub fn readdir(&mut self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
+        let (shard_id, dir) = self.resolve_path(path)?;
+        match self.call_shard(shard_id, FsRequest::Readdir { shard_id, dir })? {
+            FsResponse::Readdir(entries) => Ok(entries),
+            _ => Err(FsClientError::UnexpectedReply("expected Readdir")),
+        }
+    }
+
+    pub fn unlink(&mut self, path: &str) -> Result<Vec<ChunkId>, FsClientError> {
+        let (shard_id, parent, name) = self.resolve_parent(path)?;
+        match self.call_shard(
+            shard_id,
+            FsRequest::Unlink {
+                shard_id,
+                parent,
+                name,
+            },
+        )? {
+            FsResponse::Unlink(chunks) => Ok(chunks),
+            _ => Err(FsClientError::UnexpectedReply("expected Unlink")),
+        }
+    }
+
+    /// Unlink a file and delete its non-empty data chunk extents from `snode`.
+    ///
+    /// Returns the number of data chunks deleted.
+    pub fn unlink_and_gc(&mut self, path: &str) -> Result<usize, FsClientError> {
+        let ino = self.stat(path)?;
+        let _ = self.unlink(path)?;
+        let mut deleted = 0usize;
+        for ext in &ino.extents {
+            if ext.len > 0 {
+                let prot = fs_prot_to_snode(&ext.protection);
+                self.snode
+                    .delete_replicated(ext.pool_id, ext.chunk_id, &prot)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> Result<(), FsClientError> {
+        let (shard_id, parent, name) = self.resolve_parent(path)?;
+        match self.call_shard(
+            shard_id,
+            FsRequest::Rmdir {
+                shard_id,
+                parent,
+                name,
+            },
+        )? {
+            FsResponse::Rmdir => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected Rmdir")),
+        }
+    }
+
+    pub fn rename(&mut self, src: &str, dst: &str) -> Result<(), FsClientError> {
+        let (src_shard, old_parent, old_name) = self.resolve_parent(src)?;
+        let (dst_shard, new_parent, new_name) = self.resolve_parent(dst)?;
+        if src_shard != dst_shard {
+            return Err(FsClientError::CrossShardRename);
+        }
+        match self.call_shard(
+            src_shard,
+            FsRequest::Rename {
+                shard_id: src_shard,
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            },
+        )? {
+            FsResponse::Rename(replaced_extents) => {
+                for ext in &replaced_extents {
+                    if ext.len > 0 {
+                        let prot = fs_prot_to_snode(&ext.protection);
+                        let _ = self
+                            .snode
+                            .delete_replicated(ext.pool_id, ext.chunk_id, &prot);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(FsClientError::UnexpectedReply("expected Rename")),
+        }
+    }
+
+    pub fn set_perms(
+        &mut self,
+        path: &str,
+        uid: u32,
+        gid: u32,
+        mode: u16,
+    ) -> Result<(), FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        match self.call_shard(
+            shard_id,
+            FsRequest::SetPerms {
+                shard_id,
+                inode,
+                uid,
+                gid,
+                mode: mode as u32,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::SetPerms => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected SetPerms")),
+        }
+    }
+
+    pub fn set_dir_settings(
+        &mut self,
+        path: &str,
+        settings: DirSettings,
+    ) -> Result<(), FsClientError> {
+        let (shard_id, dir) = self.resolve_path(path)?;
+        match self.call_shard(
+            shard_id,
+            FsRequest::SetDirSettings {
+                shard_id,
+                dir,
+                settings,
+            },
+        )? {
+            FsResponse::SetDirSettings => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected SetDirSettings")),
+        }
+    }
+
+    pub fn get_dir_settings(&mut self, path: &str) -> Result<ResolvedDirSettings, FsClientError> {
+        let (shard_id, dir) = self.resolve_path(path)?;
+        match self.call_shard(shard_id, FsRequest::GetDirSettings { shard_id, dir })? {
+            FsResponse::GetDirSettings(s) => Ok(s),
+            _ => Err(FsClientError::UnexpectedReply("expected GetDirSettings")),
+        }
+    }
+
+    /// Append data to a file as a new immutable rolling chunk written directly
+    /// to `snode` using the directory's resolved `default_protection`,
+    /// then commit the extent to `lfsnode`.
+    pub fn write_append(&mut self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        let cur = match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
+            FsResponse::Stat(ino) => ino,
+            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
+        };
+        let resolved = match self.call_shard(
+            shard_id,
+            FsRequest::GetDirSettings {
+                shard_id,
+                dir: inode,
+            },
+        )? {
+            FsResponse::GetDirSettings(s) => s,
+            _ => return Err(FsClientError::UnexpectedReply("expected GetDirSettings")),
+        };
+        let pool_id = match resolved.pool_id {
+            Some(p) => p,
+            None => self.root_meta_pool_id()?,
+        };
+        let prot = fs_prot_to_snode(&resolved.default_protection);
+        let fs_prot = snode_prot_to_fs(&prot);
+        let chunk_id = self.next_chunk_id();
+        self.snode.refresh_map()?;
+        if !data.is_empty() {
+            self.snode
+                .append_replicated(pool_id, chunk_id, 0, data, &prot)?;
+            self.snode.seal_replicated(pool_id, chunk_id, &prot)?;
+        }
+
+        let extent = FileExtent {
+            file_offset: cur.meta.size,
+            len: data.len() as u64,
+            pool_id,
+            chunk_id,
+            chunk_offset: 0,
+            protection: fs_prot,
+            sealed: true,
+        };
+        match self.call_shard(
+            shard_id,
+            FsRequest::CommitRollingAppend {
+                shard_id,
+                inode,
+                extent,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::CommitRollingAppend => Ok(cur.meta.size + data.len() as u64),
+            _ => Err(FsClientError::UnexpectedReply(
+                "expected CommitRollingAppend",
+            )),
+        }
+    }
+
+    /// Open a fast [`AppendHandle`] for direct `OP_POOL_APPEND` writes to `snode`.
+    pub fn open_append(
+        &mut self,
+        path: &str,
+        opts: AppendOpts,
+    ) -> Result<AppendHandle, FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        let cur = match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
+            FsResponse::Stat(ino) => ino,
+            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
+        };
+        let resolved = match self.call_shard(
+            shard_id,
+            FsRequest::GetDirSettings {
+                shard_id,
+                dir: inode,
+            },
+        )? {
+            FsResponse::GetDirSettings(s) => s,
+            _ => return Err(FsClientError::UnexpectedReply("expected GetDirSettings")),
+        };
+        let pool_id = match resolved.pool_id {
+            Some(p) => p,
+            None => self.root_meta_pool_id()?,
+        };
+        let protection = opts
+            .protection
+            .unwrap_or_else(|| fs_prot_to_snode(&resolved.default_protection));
+        let fs_protection = snode_prot_to_fs(&protection);
+        let commit_mode = opts.commit_mode.unwrap_or(resolved.commit_mode);
+        let max_chunk_bytes = opts
+            .max_chunk_bytes
+            .or_else(|| match resolved.default_write_mode {
+                Some(WriteMode::TailAppend { max_chunk_bytes }) => Some(max_chunk_bytes),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_MAX_CHUNK_BYTES);
+
+        self.snode.refresh_map()?;
+
+        if let Some(tail) = cur.extents.last() {
+            if !tail.sealed {
+                let tail_prot = opts
+                    .protection
+                    .unwrap_or_else(|| fs_prot_to_snode(&tail.protection));
+                let tail_fs_prot = snode_prot_to_fs(&tail_prot);
+                let actual_len = match self.snode.get_replicated(
+                    tail.pool_id,
+                    tail.chunk_id,
+                    &tail_prot,
+                ) {
+                    Ok(bytes) => bytes.len() as u64,
+                    Err(ref e) if is_not_found_snode_err(e) => 0,
+                    Err(e) => return Err(e.into()),
+                };
+                let chunk_offset = actual_len.max(tail.len);
+                return Ok(AppendHandle {
+                    path: path.to_string(),
+                    shard_id,
+                    inode,
+                    pool_id: tail.pool_id,
+                    chunk_id: tail.chunk_id,
+                    protection: tail_prot,
+                    fs_protection: tail_fs_prot,
+                    commit_mode,
+                    max_chunk_bytes,
+                    file_offset: tail.file_offset,
+                    chunk_offset,
+                    committed_len: tail.len,
+                    sealed: false,
+                });
+            }
+        }
+
+        let chunk_id = self.next_chunk_id();
+        let extent = FileExtent {
+            file_offset: cur.meta.size,
+            len: 0,
+            pool_id,
+            chunk_id,
+            chunk_offset: 0,
+            protection: fs_protection.clone(),
+            sealed: false,
+        };
+        match self.call_shard(
+            shard_id,
+            FsRequest::CommitRollingAppend {
+                shard_id,
+                inode,
+                extent,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::CommitRollingAppend => Ok(AppendHandle {
+                path: path.to_string(),
+                shard_id,
+                inode,
+                pool_id,
+                chunk_id,
+                protection,
+                fs_protection,
+                commit_mode,
+                max_chunk_bytes,
+                file_offset: cur.meta.size,
+                chunk_offset: 0,
+                committed_len: 0,
+                sealed: false,
+            }),
+            _ => Err(FsClientError::UnexpectedReply(
+                "expected CommitRollingAppend",
+            )),
+        }
+    }
+
+    /// Reconcile an unsealed tail extent whose `snode` chunk grew beyond the
+    /// committed `lfsnode` length (e.g., after a writer crash in `OnSealOrRollover`
+    /// mode), then seal the chunk and file.
+    pub fn reconcile_open_tail(&mut self, path: &str) -> Result<u64, FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        let cur = match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
+            FsResponse::Stat(ino) => ino,
+            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
+        };
+        let Some(tail) = cur.extents.last() else {
+            return Ok(cur.meta.size);
+        };
+        if tail.sealed {
+            return Ok(cur.meta.size);
+        }
+        let prot = fs_prot_to_snode(&tail.protection);
+        self.snode.refresh_map()?;
+        let actual_len = match self.snode.get_replicated(tail.pool_id, tail.chunk_id, &prot) {
+            Ok(bytes) => bytes.len() as u64,
+            Err(ref e) if is_not_found_snode_err(e) => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let mut final_size = cur.meta.size;
+        if actual_len > tail.len {
+            let added = actual_len - tail.len;
+            final_size = cur.meta.size + added;
+            match self.call_shard(
+                shard_id,
+                FsRequest::CommitTailAppend {
+                    shard_id,
+                    inode,
+                    new_size: final_size,
+                    mtime_ms: now_ms(),
+                },
+            )? {
+                FsResponse::CommitTailAppend => {}
+                _ => {
+                    return Err(FsClientError::UnexpectedReply(
+                        "expected CommitTailAppend",
+                    ));
+                }
+            }
+        }
+        if actual_len > 0 {
+            self.snode
+                .seal_replicated(tail.pool_id, tail.chunk_id, &prot)?;
+        }
+        match self.call_shard(
+            shard_id,
+            FsRequest::SealFile {
+                shard_id,
+                inode,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::SealFile => Ok(final_size),
+            _ => Err(FsClientError::UnexpectedReply("expected SealFile")),
+        }
+    }
+
+    /// Open a [`ReadHandle`] caching the file's inode and extent list for
+    /// zero-`lfsnode`-RPC range reads directly from `snode`.
+    pub fn open_read(&mut self, path: &str) -> Result<ReadHandle, FsClientError> {
+        let inode = self.stat(path)?;
+        self.snode.refresh_map()?;
+        Ok(ReadHandle { inode })
+    }
+
+    /// Convenience wrapper to read a byte range `[offset, offset + len)` from `path`.
+    pub fn read_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FsClientError> {
+        let handle = self.open_read(path)?;
+        handle.read_at(self, offset, len)
+    }
+
+    /// Acquire or renew a lease-backed advisory file lock in `cnode` KV, returning its `lease_epoch`.
+    pub fn lock_file(
+        &mut self,
+        path: &str,
+        owner_id: u64,
+        ttl_ms: u64,
+    ) -> Result<u64, FsClientError> {
+        let norm = split_path(path)?.join("/");
+        let key = format!("fs/locks/{norm}");
+        let now = now_ms();
+        self.cnode.propose(&CnodeCommand::AcquireLease {
+            key: key.clone(),
+            owner: owner_id,
+            lease_until_ms: now.saturating_add(ttl_ms),
+            now_ms: now,
+        })?;
+        let map = self.cnode.get_map(0)?;
+        Ok(map.leases.get(&key).map(|l| l.lease_epoch).unwrap_or(0))
+    }
+
+    /// Release a lease-backed advisory file lock held by `owner_id`.
+    pub fn unlock_file(&mut self, path: &str, owner_id: u64) -> Result<(), FsClientError> {
+        let norm = split_path(path)?.join("/");
+        let key = format!("fs/locks/{norm}");
+        let now = now_ms();
+        self.cnode.propose(&CnodeCommand::AcquireLease {
+            key,
+            owner: owner_id,
+            lease_until_ms: 0,
+            now_ms: now,
+        })?;
+        self.cnode.propose(&CnodeCommand::ExpireLeases { now_ms: now })?;
+        Ok(())
+    }
+
+    /// Read all extents of a file directly from `snode`.
+    pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, FsClientError> {
+        let ino = self.stat(path)?;
+        let mut out = vec![0u8; ino.meta.size as usize];
+        self.snode.refresh_map()?;
+        for ext in &ino.extents {
+            if ext.len == 0 {
+                continue;
+            }
+            let prot = fs_prot_to_snode(&ext.protection);
+            let chunk = self
+                .snode
+                .get_replicated(ext.pool_id, ext.chunk_id, &prot)?;
+            let start = ext.chunk_offset as usize;
+            let end = start.saturating_add(ext.len as usize);
+            if end > chunk.len() {
+                return Err(FsClientError::Fs(format!(
+                    "chunk {} too short: need {end}, got {}",
+                    ext.chunk_id,
+                    chunk.len()
+                )));
+            }
+            let dst_start = ext.file_offset as usize;
+            let dst_end = dst_start.saturating_add(ext.len as usize);
+            if dst_end <= out.len() {
+                out[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn seal_file(&mut self, path: &str) -> Result<(), FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        match self.call_shard(
+            shard_id,
+            FsRequest::SealFile {
+                shard_id,
+                inode,
+                mtime_ms: now_ms(),
+            },
+        )? {
+            FsResponse::SealFile => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected SealFile")),
+        }
+    }
+
+    /// Split a directory into a new delegated shard `child_shard`.
+    pub fn split_dir(&mut self, path: &str, child_shard: FsShardId) -> Result<(), FsClientError> {
+        let (parent_shard, parent, name) = self.resolve_parent(path)?;
+        match self.call_shard(
+            parent_shard,
+            FsRequest::SplitSubtree {
+                shard_id: parent_shard,
+                parent,
+                name,
+                child_shard_id: child_shard,
+                child_inode_lo: 0,
+                child_inode_hi: 0,
+            },
+        )? {
+            FsResponse::SplitSubtree => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected SplitSubtree")),
+        }
+    }
+
+    /// Merge a delegated `child_shard` back into `parent_dir_path`/`name`.
+    pub fn merge_shard(
+        &mut self,
+        parent_dir_path: &str,
+        name: &str,
+        child_shard: FsShardId,
+    ) -> Result<(), FsClientError> {
+        let (parent_shard, parent) = self.resolve_path(parent_dir_path)?;
+        let snapshot = match self.call_shard(
+            child_shard,
+            FsRequest::PrepareMerge {
+                shard_id: child_shard,
+                parent_shard_id: parent_shard,
+            },
+        )? {
+            FsResponse::PrepareMerge(s) => s,
+            _ => return Err(FsClientError::UnexpectedReply("expected PrepareMerge")),
+        };
+        match self.call_shard(
+            parent_shard,
+            FsRequest::CompleteMerge {
+                shard_id: parent_shard,
+                parent,
+                name: name.to_string(),
+                snapshot,
+            },
+        )? {
+            FsResponse::CompleteMerge => Ok(()),
+            _ => Err(FsClientError::UnexpectedReply("expected CompleteMerge")),
+        }
+    }
+
+    fn root_meta_pool_id(&mut self) -> Result<PoolId, FsClientError> {
+        let shards = self.list_shards()?;
+        shards
+            .iter()
+            .find(|s| s.shard_id == ROOT_SHARD_ID)
+            .map(|s| s.meta_pool_id)
+            .ok_or_else(|| FsClientError::Fs("root shard not initialized".to_string()))
+    }
+
+    fn call_shard(
+        &mut self,
+        shard_id: FsShardId,
+        req: FsRequest,
+    ) -> Result<FsResponse, FsClientError> {
+        if self.nodes.is_empty() {
+            self.discover_nodes()?;
+        }
+        if self.nodes.is_empty() {
+            return Err(FsClientError::NoNodes);
+        }
+
+        let payload = serde_json::to_vec(&req)?;
+
+        // Try cached owner first.
+        if let Some(&owner_addr) = self.shard_owners.get(&shard_id) {
+            match self.call_addr(owner_addr, OP_LFS_REQ, &payload) {
+                Ok(body) => return Ok(serde_json::from_slice(&body)?),
+                Err(FsClientError::Rpc { code, message })
+                    if code == CODE_NOT_OWNER || message.contains("held by node") =>
+                {
+                    self.shard_owners.remove(&shard_id);
+                }
+                Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
+                    self.shard_owners.remove(&shard_id);
+                    let _ = self.discover_nodes();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Refresh map to prefer the live cnode lease owner over potentially stale shard metadata.
+        if let Ok(map) = self.cnode.get_map(0) {
+            let lease_owner = map
+                .leases
+                .get(&shard_table::lease_key(shard_id))
+                .and_then(|l| l.owner);
+            let owner_id = lease_owner.or_else(|| {
+                shard_table::load_shard_table(&map)
+                    .get(&shard_id)
+                    .and_then(|rec| rec.leader_lfsnode)
+            });
+            if let Some(owner_id) = owner_id {
+                if let Some(&addr) = self.nodes.get(&owner_id) {
+                    match self.call_addr(addr, OP_LFS_REQ, &payload) {
+                        Ok(body) => {
+                            self.shard_owners.insert(shard_id, addr);
+                            return Ok(serde_json::from_slice(&body)?);
+                        }
+                        Err(FsClientError::Rpc { code, message })
+                            if code == CODE_NOT_OWNER || message.contains("held by node") => {}
+                        Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
+                            self.shard_owners.remove(&shard_id);
+                            let _ = self.discover_nodes();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+
+        // Fallback: try each known node.
+        let addrs: Vec<SocketAddr> = self.nodes.values().copied().collect();
+        let mut last_err = FsClientError::NoNodes;
+        for addr in addrs {
+            match self.call_addr(addr, OP_LFS_REQ, &payload) {
+                Ok(body) => {
+                    self.shard_owners.insert(shard_id, addr);
+                    return Ok(serde_json::from_slice(&body)?);
+                }
+                Err(FsClientError::Rpc { code, message })
+                    if code == CODE_NOT_OWNER || message.contains("held by node") =>
+                {
+                    let _ = self.discover_nodes();
+                    if let Ok(map) = self.cnode.get_map(0) {
+                        let lease_owner = map
+                            .leases
+                            .get(&shard_table::lease_key(shard_id))
+                            .and_then(|l| l.owner);
+                        let owner_id = lease_owner.or_else(|| {
+                            shard_table::load_shard_table(&map)
+                                .get(&shard_id)
+                                .and_then(|rec| rec.leader_lfsnode)
+                        });
+                        if let Some(owner_id) = owner_id {
+                            if let Some(&owner_addr) = self.nodes.get(&owner_id) {
+                                if owner_addr != addr {
+                                    if let Ok(body) =
+                                        self.call_addr(owner_addr, OP_LFS_REQ, &payload)
+                                    {
+                                        self.shard_owners.insert(shard_id, owner_addr);
+                                        return Ok(serde_json::from_slice(&body)?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches!(last_err, FsClientError::NoNodes) {
+                        last_err = FsClientError::Rpc { code, message };
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn call_addr(
+        &mut self,
+        addr: SocketAddr,
+        op: u8,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, FsClientError> {
+        if !self.sessions.contains_key(&addr) {
+            let session = open_session(addr)?;
+            self.sessions.insert(addr, session);
+        }
+        let session = self.sessions.get_mut(&addr).expect("session inserted");
+
+        let start_ms = now_ms();
+        let deadline_ms = start_ms.saturating_add(self.timeout_ms);
+        let mut req_id: Option<u64> = None;
+        let mut stream_buf: Vec<u8> = Vec::new();
+        let mut spins: u32 = 0;
+        loop {
+            let now = now_ms();
+            if req_id.is_none() {
+                let res = if payload.len() > 8192 {
+                    session.submit_stream_idempotent(
+                        op,
+                        0,
+                        0,
+                        payload,
+                        self.timeout_ms,
+                        now,
+                        false,
+                    )
+                } else {
+                    session.submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
+                };
+                match res {
+                    Ok(id) => req_id = Some(id),
+                    Err(shinkansen::client::session::SubmitError::Handshake)
+                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {}
+                    Err(e) => return Err(FsClientError::Submit(format!("{e:?}"))),
+                }
+            }
+            for event in session.poll(now) {
+                match event {
+                    Event::Completed { request_id, reply } if Some(request_id) == req_id => {
+                        match reply {
+                            Reply::Ok { body } => return Ok(body.to_vec()),
+                            Reply::Err { code, message } => {
+                                return Err(FsClientError::Rpc { code, message });
+                            }
+                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                return Err(FsClientError::UnexpectedReply("chunk"));
+                            }
+                        }
+                    }
+                    Event::StreamChunk {
+                        request_id, reply, ..
+                    } if Some(request_id) == req_id => match reply {
+                        Reply::Ok { body } | Reply::Chunk { body } => {
+                            stream_buf.extend_from_slice(&body);
+                        }
+                        Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
+                            return Err(FsClientError::Rpc { code, message });
+                        }
+                    },
+                    Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
+                        return Ok(stream_buf);
+                    }
+                    Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
+                        return Err(FsClientError::Timeout(self.timeout_ms));
+                    }
+                    Event::HandshakeFailed { reason } => {
+                        return Err(FsClientError::Handshake(format!("{reason:?}")));
+                    }
+                    _ => {}
+                }
+            }
+            if now >= deadline_ms {
+                return Err(FsClientError::Timeout(self.timeout_ms));
+            }
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+}
+
+fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
+    match p {
+        FsProtectionSpec::Replicate { n, w } => ProtectionSpec::Replicate { n: *n, w: *w },
+        FsProtectionSpec::Ec { k, m, stripe_unit } => ProtectionSpec::Ec {
+            k: *k,
+            m: *m,
+            stripe_unit: *stripe_unit,
+        },
+        FsProtectionSpec::Compose { tail, .. } => fs_prot_to_snode(tail),
+    }
+}
+
+fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
+    match p {
+        ProtectionSpec::Replicate { n, w } => FsProtectionSpec::Replicate { n: *n, w: *w },
+        ProtectionSpec::Ec { k, m, stripe_unit } => FsProtectionSpec::Ec {
+            k: *k,
+            m: *m,
+            stripe_unit: *stripe_unit,
+        },
+    }
+}
+
+fn is_not_found_snode_err(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::AllReplicasFailed { last_error, .. } => {
+            last_error.contains("not found")
+                || last_error.contains("NotFound")
+                || last_error.contains("0x2")
+        }
+        SnodeClientError::Rpc { code, .. } => *code == 0x2,
+        _ => false,
+    }
+}
+
+fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, FsClientError> {
+    let bind_addr: SocketAddr = if target.ip().is_loopback() {
+        if target.is_ipv6() {
+            "[::1]:0".parse().expect("valid ipv6 loopback")
+        } else {
+            "127.0.0.1:0".parse().expect("valid ipv4 loopback")
+        }
+    } else if target.is_ipv6() {
+        "[::]:0".parse().expect("valid ipv6 unspecified")
+    } else {
+        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+    };
+
+    let bearer = BatchIoUring::bind(bind_addr, FRAME_SIZE)?;
+    Ok(Session::client(
+        bearer,
+        Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
+        target,
+    ))
+}
+
+fn split_path(path: &str) -> Result<Vec<&str>, FsClientError> {
+    if !path.starts_with('/') {
+        return Err(FsClientError::InvalidPath(format!(
+            "path must start with '/': {path}"
+        )));
+    }
+    Ok(path
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

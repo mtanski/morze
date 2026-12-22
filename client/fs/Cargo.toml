@@ -1,0 +1,23 @@
+[package]
+name = "morze-fs-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cnode = { path = "../../cnode" }
+lfsnode = { path = "../../lfsnode" }
+morze-cnode-client = { path = "../cnode" }
+morze-snode-client = { path = "../snode" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shinkansen = { path = "../../shinkansen" }
+thiserror = "2"
+
+[dev-dependencies]
+diskio = { path = "../../diskio" }
+snode = { path = "../../snode" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
