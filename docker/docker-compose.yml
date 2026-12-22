@@ -1,0 +1,180 @@
+# Multi-node morze cluster topology:
+#   - 3 cnode (Raft quorum)
+#   - 7 snode (7 distinct racks: rack-1 .. rack-7)
+#   - 2 lfsnode (metadata shard failover)
+#   - 2 rnode (repair / rebalance workers)
+#
+# Host release binaries are bind-mounted read-only at /usr/local/bin.
+# Build them first on the host:
+#   cargo build --release -p cnode -p snode -p lfsnode -p rnode -p morze-ctl
+
+x-morze-common: &morze-common
+  image: morze-cluster:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  mem_limit: 512m
+  security_opt:
+    - seccomp:unconfined
+  ulimits:
+    memlock: -1
+  volumes:
+    - ../target/release:/usr/local/bin:ro
+    - cluster-state:/cluster
+
+x-cnode-peers: &cnode-peers "1=172.30.0.11:7001,2=172.30.0.12:7001,3=172.30.0.13:7001"
+
+services:
+  cluster-init:
+    <<: *morze-common
+    restart: "no"
+    command:
+      - cnode
+      - init
+      - --peers
+      - *cnode-peers
+      - --out
+      - /cluster/anchor.json
+
+  cnode-1:
+    <<: *morze-common
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command: ["cnode", "serve", "--id", "1", "--anchor", "/cluster/anchor.json", "--data", "/data/cnode-1.redb", "--bind", "172.30.0.11:7001"]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - cnode-1-data:/data
+    networks:
+      morze:
+        ipv4_address: 172.30.0.11
+
+  cnode-2:
+    <<: *morze-common
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command: ["cnode", "serve", "--id", "2", "--anchor", "/cluster/anchor.json", "--data", "/data/cnode-2.redb", "--bind", "172.30.0.12:7001"]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - cnode-2-data:/data
+    networks:
+      morze:
+        ipv4_address: 172.30.0.12
+
+  cnode-3:
+    <<: *morze-common
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command: ["cnode", "serve", "--id", "3", "--anchor", "/cluster/anchor.json", "--data", "/data/cnode-3.redb", "--bind", "172.30.0.13:7001"]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - cnode-3-data:/data
+    networks:
+      morze:
+        ipv4_address: 172.30.0.13
+
+  snode-1:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.21", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "1", "--rack", "rack-1"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.21
+
+  snode-2:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.22", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "2", "--rack", "rack-2"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.22
+
+  snode-3:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.23", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "3", "--rack", "rack-3"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.23
+
+  snode-4:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.24", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "4", "--rack", "rack-4"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.24
+
+  snode-5:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.25", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "5", "--rack", "rack-5"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.25
+
+  snode-6:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.26", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "6", "--rack", "rack-6"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.26
+
+  snode-7:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["snode", "--mem", "--bind-ip", "172.30.0.27", "--port", "9000", "--cnode-anchor", "/cluster/anchor.json", "--node-id", "7", "--rack", "rack-7"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.27
+
+  lfsnode-1:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["lfsnode", "--id", "1", "--bind", "172.30.0.31:8001", "--cnode-anchor", "/cluster/anchor.json", "--lease-ttl-ms", "4000"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.31
+
+  lfsnode-2:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["lfsnode", "--id", "2", "--bind", "172.30.0.32:8001", "--cnode-anchor", "/cluster/anchor.json", "--lease-ttl-ms", "4000"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.32
+
+  rnode-1:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["rnode", "--id", "1", "--cnode-anchor", "/cluster/anchor.json", "--pool", "1", "--poll-ms", "1000"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.41
+
+  rnode-2:
+    <<: *morze-common
+    depends_on: [cnode-1, cnode-2, cnode-3]
+    command: ["rnode", "--id", "2", "--cnode-anchor", "/cluster/anchor.json", "--pool", "1", "--poll-ms", "1000"]
+    networks:
+      morze:
+        ipv4_address: 172.30.0.42
+
+networks:
+  morze:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  cluster-state:
+  cnode-1-data:
+  cnode-2-data:
+  cnode-3-data:

@@ -137,6 +137,11 @@ lane-ceiling *ARGS:
 afxdp-bench:
     bash scripts/lane-ceiling.sh afxdp
 
+# Multi-node Docker cluster and chaos E2E harness (3 cnode, 7 snode,
+# 2 lfsnode, 1 rnode; leader kill, 2-snode disconnect, lfsnode zombie).
+docker-e2e:
+    bash scripts/docker-e2e.sh
+
 # --- Language bindings (FFI / C++ / Go) ---
 
 # Build the release C FFI static library and C++ test/bench binaries.
