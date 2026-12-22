@@ -74,6 +74,100 @@ impl<A: Bearer, B: Bearer<Peer = A::Peer>> Bearer for DualBearer<A, B> {
         }
     }
 
+    fn send_batch(&mut self, batch: &[(Self::Peer, &[u8])]) -> std::io::Result<usize> {
+        let mut accepted = 0usize;
+        let mut i = 0usize;
+        while i < batch.len() {
+            let bulk = Self::is_bulk(batch[i].1);
+            let mut end = i + 1;
+            while end < batch.len() && Self::is_bulk(batch[end].1) == bulk {
+                end += 1;
+            }
+            let res = if bulk {
+                self.blk.send_batch(&batch[i..end])
+            } else {
+                self.lat.send_batch(&batch[i..end])
+            };
+            match res {
+                Ok(n) => {
+                    accepted += n;
+                    if n < end - i {
+                        return Ok(accepted);
+                    }
+                }
+                Err(e) if accepted == 0 => return Err(e),
+                Err(_) => return Ok(accepted),
+            }
+            i = end;
+        }
+        Ok(accepted)
+    }
+
+    fn send_gather(
+        &mut self,
+        peer: &Self::Peer,
+        header: &[u8],
+        body: bytes::Bytes,
+    ) -> std::io::Result<usize> {
+        if Self::is_bulk(header) {
+            self.blk.send_gather(peer, header, body)
+        } else {
+            self.lat.send_gather(peer, header, body)
+        }
+    }
+
+    fn send_gathers(
+        &mut self,
+        peer: &Self::Peer,
+        items: &[(&[u8], bytes::Bytes)],
+    ) -> std::io::Result<usize> {
+        let mut accepted = 0usize;
+        let mut i = 0usize;
+        while i < items.len() {
+            let bulk = Self::is_bulk(items[i].0);
+            let mut end = i + 1;
+            while end < items.len() && Self::is_bulk(items[end].0) == bulk {
+                end += 1;
+            }
+            let res = if bulk {
+                self.blk.send_gathers(peer, &items[i..end])
+            } else {
+                self.lat.send_gathers(peer, &items[i..end])
+            };
+            match res {
+                Ok(n) => {
+                    accepted += n;
+                    if n < end - i {
+                        return Ok(accepted);
+                    }
+                }
+                Err(e) if accepted == 0 => return Err(e),
+                Err(_) => return Ok(accepted),
+            }
+            i = end;
+        }
+        Ok(accepted)
+    }
+
+    fn deferred_submit(&mut self, on: bool) {
+        self.lat.deferred_submit(on);
+        self.blk.deferred_submit(on);
+    }
+
+    fn submit_tx(&mut self) -> std::io::Result<()> {
+        self.lat.submit_tx()?;
+        self.blk.submit_tx()
+    }
+
+    fn wait_for_completion(&mut self, cap_us: u64) -> std::io::Result<usize> {
+        self.lat.wait_for_completion(cap_us)
+    }
+
+    fn reap_foreign(&mut self) -> std::io::Result<()> {
+        self.lat.reap_foreign()?;
+        self.blk.reap_foreign()
+    }
+
     /// Drain the latency bearer first; the bulk bearer only when the
     /// latency socket is empty.
     fn poll_recv(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, Self::Peer)>> {

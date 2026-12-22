@@ -258,6 +258,151 @@ pub fn stamp_udp_v6_header(
     Ok(())
 }
 
+/// Fold two payload slices (`header`, `body`) into `sum`, handling an odd
+/// `header.len()` across the slice boundary without copying.
+fn add_two_slices(mut sum: Sum16BitWords, header: &[u8], body: &[u8]) -> Sum16BitWords {
+    if header.len() % 2 == 0 {
+        sum = sum.add_slice(header);
+        sum.add_slice(body)
+    } else if body.is_empty() {
+        sum.add_slice(header)
+    } else {
+        let even = header.len() - 1;
+        sum = sum.add_slice(&header[..even]);
+        sum = sum.add_2bytes([header[even], body[0]]);
+        sum.add_slice(&body[1..])
+    }
+}
+
+/// Write an untagged Ethernet + IPv4 + UDP header into `out[..HDR_LEN_V4]`
+/// for a two-slice payload `(header, body)` (used by multi-buffer TX without
+/// assembling a contiguous copy).
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_udp_v4_header_slices(
+    out: &mut [u8],
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    header: &[u8],
+    body: &[u8],
+    compute_udp_checksum: bool,
+) -> Result<(), PktError> {
+    if out.len() < HDR_LEN_V4 {
+        return Err(PktError::BufferTooSmall);
+    }
+    let payload_len = header
+        .len()
+        .checked_add(body.len())
+        .ok_or(PktError::PayloadTooLarge(usize::MAX))?;
+    let udp_len = UDP_HDR_LEN
+        .checked_add(payload_len)
+        .ok_or(PktError::PayloadTooLarge(payload_len))?;
+    if udp_len > UDP_MAX_LEN {
+        return Err(PktError::PayloadTooLarge(payload_len));
+    }
+
+    let eth = Ethernet2Header {
+        source: src_mac,
+        destination: dst_mac,
+        ether_type: EtherType::IPV4,
+    };
+    let mut ip = Ipv4Header::new(
+        udp_len as u16,
+        DEFAULT_TTL,
+        IpNumber::UDP,
+        src.ip().octets(),
+        dst.ip().octets(),
+    )
+    .map_err(|_| PktError::PayloadTooLarge(payload_len))?;
+    ip.header_checksum = ip.calc_header_checksum();
+
+    let mut udp = UdpHeader::without_ipv4_checksum(src.port(), dst.port(), payload_len)
+        .map_err(|_| PktError::PayloadTooLarge(payload_len))?;
+    if compute_udp_checksum {
+        let sum = Sum16BitWords::new()
+            .add_4bytes(src.ip().octets())
+            .add_4bytes(dst.ip().octets())
+            .add_2bytes([0, IPPROTO_UDP])
+            .add_2bytes((udp_len as u16).to_be_bytes())
+            .add_2bytes(src.port().to_be_bytes())
+            .add_2bytes(dst.port().to_be_bytes())
+            .add_2bytes((udp_len as u16).to_be_bytes());
+        let sum = add_two_slices(sum, header, body);
+        let csum = u16::from_be(sum.ones_complement());
+        udp.checksum = if csum == 0 { 0xffff } else { csum };
+    }
+
+    out[..ETH_HDR_LEN].copy_from_slice(&eth.to_bytes());
+    out[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN].copy_from_slice(&ip.to_bytes()[..IPV4_HDR_LEN]);
+    out[ETH_HDR_LEN + IPV4_HDR_LEN..HDR_LEN_V4].copy_from_slice(&udp.to_bytes());
+    Ok(())
+}
+
+/// Write an untagged Ethernet + IPv6 + UDP header into `out[..HDR_LEN_V6]`
+/// for a two-slice payload `(header, body)`. Always computes the mandatory
+/// RFC 8200 UDP checksum.
+pub fn stamp_udp_v6_header_slices(
+    out: &mut [u8],
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src: SocketAddrV6,
+    dst: SocketAddrV6,
+    header: &[u8],
+    body: &[u8],
+) -> Result<(), PktError> {
+    if out.len() < HDR_LEN_V6 {
+        return Err(PktError::BufferTooSmall);
+    }
+    let payload_len = header
+        .len()
+        .checked_add(body.len())
+        .ok_or(PktError::PayloadTooLarge(usize::MAX))?;
+    let udp_len = UDP_HDR_LEN
+        .checked_add(payload_len)
+        .ok_or(PktError::PayloadTooLarge(payload_len))?;
+    if udp_len > UDP_MAX_LEN {
+        return Err(PktError::PayloadTooLarge(payload_len));
+    }
+
+    let eth = Ethernet2Header {
+        source: src_mac,
+        destination: dst_mac,
+        ether_type: EtherType::IPV6,
+    };
+    let ip = Ipv6Header {
+        traffic_class: 0,
+        flow_label: Ipv6FlowLabel::ZERO,
+        payload_length: udp_len as u16,
+        next_header: IpNumber::UDP,
+        hop_limit: DEFAULT_TTL,
+        source: src.ip().octets(),
+        destination: dst.ip().octets(),
+    };
+    let mut udp = UdpHeader {
+        source_port: src.port(),
+        destination_port: dst.port(),
+        length: udp_len as u16,
+        checksum: 0,
+    };
+    let sum = Sum16BitWords::new()
+        .add_16bytes(src.ip().octets())
+        .add_16bytes(dst.ip().octets())
+        .add_4bytes((udp_len as u32).to_be_bytes())
+        .add_2bytes([0, IPPROTO_UDP])
+        .add_2bytes(src.port().to_be_bytes())
+        .add_2bytes(dst.port().to_be_bytes())
+        .add_2bytes((udp_len as u16).to_be_bytes());
+    let sum = add_two_slices(sum, header, body);
+    let csum = u16::from_be(sum.ones_complement());
+    udp.checksum = if csum == 0 { 0xffff } else { csum };
+
+    out[..ETH_HDR_LEN].copy_from_slice(&eth.to_bytes());
+    out[ETH_HDR_LEN..ETH_HDR_LEN + IPV6_HDR_LEN].copy_from_slice(&ip.to_bytes());
+    out[ETH_HDR_LEN + IPV6_HDR_LEN..HDR_LEN_V6].copy_from_slice(&udp.to_bytes());
+    Ok(())
+}
+
 /// Encode a complete Ethernet + IPv4 + UDP frame into `out`, returning
 /// the total frame length.
 pub fn encode_udp_v4(
@@ -826,5 +971,46 @@ mod tests {
         in_place[HDR_LEN_V4..n].copy_from_slice(payload);
         stamp_udp_v4_header(&mut in_place, SRC_MAC, DST_MAC, src, dst, payload, true).unwrap();
         assert_eq!(&in_place[..n], &encoded[..n]);
+    }
+
+    #[test]
+    fn stamp_header_slices_matches_contiguous_even_and_odd() {
+        let (v4_src, v4_dst) = v4_pair();
+        let (v6_src, v6_dst) = v6_pair();
+        for (hdr, body) in [
+            (&b"even-hdr"[..], &b"body-12345"[..]),
+            (&b"odd-hdr"[..], &b"body-123456"[..]),
+            (&b"only-odd!"[..], &b""[..]),
+        ] {
+            let mut full = Vec::new();
+            full.extend_from_slice(hdr);
+            full.extend_from_slice(body);
+
+            for csum in [true, false] {
+                let mut ref_hdr = [0u8; HDR_LEN_V4];
+                let mut sl_hdr = [0u8; HDR_LEN_V4];
+                stamp_udp_v4_header(&mut ref_hdr, SRC_MAC, DST_MAC, v4_src, v4_dst, &full, csum)
+                    .unwrap();
+                stamp_udp_v4_header_slices(
+                    &mut sl_hdr,
+                    SRC_MAC,
+                    DST_MAC,
+                    v4_src,
+                    v4_dst,
+                    hdr,
+                    body,
+                    csum,
+                )
+                .unwrap();
+                assert_eq!(sl_hdr, ref_hdr);
+            }
+
+            let mut ref6 = [0u8; HDR_LEN_V6];
+            let mut sl6 = [0u8; HDR_LEN_V6];
+            stamp_udp_v6_header(&mut ref6, SRC_MAC, DST_MAC, v6_src, v6_dst, &full).unwrap();
+            stamp_udp_v6_header_slices(&mut sl6, SRC_MAC, DST_MAC, v6_src, v6_dst, hdr, body)
+                .unwrap();
+            assert_eq!(sl6, ref6);
+        }
     }
 }

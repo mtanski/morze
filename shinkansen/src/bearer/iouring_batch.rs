@@ -603,7 +603,40 @@ impl BatchIoUring {
         // of failing the bind. Every other error returns at once;
         // see `retry_on_enomem` for the exact contract.
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
-            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots)
+            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, None)
+        })
+    }
+
+    /// Bind with `SO_REUSEPORT` and `SO_ATTACH_REUSEPORT_CBPF` steering
+    /// across `lanes` sockets sharing `local`'s port.
+    pub fn bind_reuseport(
+        local: SocketAddr,
+        max_packet: usize,
+        lanes: usize,
+    ) -> io::Result<Self> {
+        Self::bind_with_sizing_reuseport(
+            local,
+            max_packet,
+            DEFAULT_RX_BUFFERS,
+            DEFAULT_TX_SLOTS,
+            lanes,
+        )
+    }
+
+    /// Bind with explicit ring sizing and `SO_REUSEPORT` + cBPF steering
+    /// across `lanes` sockets sharing `local`'s port.
+    pub fn bind_with_sizing_reuseport(
+        local: SocketAddr,
+        max_packet: usize,
+        rx_buffers: usize,
+        tx_slots: usize,
+        lanes: usize,
+    ) -> io::Result<Self> {
+        super::reuseport_bpf::validate_lane_count(lanes)?;
+        let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
+        let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
+        retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
+            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, Some(lanes))
         })
     }
 
@@ -621,15 +654,20 @@ impl BatchIoUring {
         max_packet: usize,
         rx_buffers: usize,
         tx_slots: usize,
+        reuseport_lanes: Option<usize>,
     ) -> io::Result<Self> {
-        let sock = socket2::Socket::new(
-            socket2::Domain::for_address(local),
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )?;
-        sock.set_nonblocking(true)?;
-        sock.bind(&local.into())?;
-        let socket: UdpSocket = sock.into();
+        let socket: UdpSocket = if let Some(lanes) = reuseport_lanes {
+            super::reuseport_bpf::bind_reuseport_udp(local, lanes)?
+        } else {
+            let sock = socket2::Socket::new(
+                socket2::Domain::for_address(local),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_nonblocking(true)?;
+            sock.bind(&local.into())?;
+            sock.into()
+        };
         // Burst absorption: see bearer::size_socket_buffers -- the
         // kernel drops datagrams silently when a receive buffer
         // overflows, and the engine recovers by resending, but a
@@ -1035,10 +1073,11 @@ impl BatchIoUring {
                 "submission queue full",
             ));
         }
-        // The SQE is now queued in the ring: clear `needs_rearm` before
-        // submitting so a failed submit does not double-arm on retry (R66).
-        self.needs_rearm = false;
+        // The SQE is now queued in the ring: clear `needs_rearm` only
+        // after submit succeeds so a failed submit retries cleanly (R38).
         self.ring.submit_at(enters::ARM_MULTISHOT)?;
+        self.needs_rearm = false;
+        self.tx_unsent = 0;
         Ok(())
     }
 
@@ -1196,6 +1235,9 @@ impl BatchIoUring {
                 self.tx_unsent = 0;
             }
         }
+        if self.tx_unsent > 0 && self.ring.sq_len() == 0 {
+            self.tx_unsent = 0;
+        }
         // Zero-copy RX returns: slots the session released via
         // `recycle_owned` since the last reap go back on the kernel
         // ring first (the release already returned each bid to the
@@ -1218,7 +1260,7 @@ impl BatchIoUring {
         // harvested per enter" half of the enter census).
         self.ring.cqes_add(self.cqe_scratch.len() as u64);
         let mut stopped = false;
-        let mut n_tx_cqes = 0u64;
+        let mut n_cqes = 0u64;
         // Bids reaped but held for republication until the CQ loop
         // ends: the loop body borrows across `&mut self` methods, so
         // the gated `republish` cannot run inside it. Never allocated
@@ -1253,7 +1295,7 @@ impl BatchIoUring {
                     self.tx_free.push(slot as u32);
                 }
                 self.tx_pending = self.tx_pending.saturating_sub(1);
-                n_tx_cqes += 1;
+                n_cqes += 1;
                 continue;
             }
             if user_data != RECV_USER_DATA {
@@ -1270,6 +1312,7 @@ impl BatchIoUring {
                 continue;
             }
             let res = result;
+            n_cqes += 1;
             match io_uring::cqueue::buffer_select(flags) {
                 Some(bid) if res >= 0 => {
                     let bid = bid as usize;
@@ -1307,6 +1350,14 @@ impl BatchIoUring {
                                 &self.recv_msghdr,
                             ) {
                                 Ok(out) => {
+                                    if out.flags() & (libc::MSG_TRUNC as u32) != 0 {
+                                        // R37: drop truncated RX datagrams instead of delivering them.
+                                        self.rx_errno = libc::EMSGSIZE;
+                                        let bid = b.bid();
+                                        drop(b);
+                                        replays.push(bid);
+                                        continue;
+                                    }
                                     let peer = parse_sockaddr(out.name_data());
                                     let payload_len = out.payload_data().len();
                                     let payload_off = out.payload_data().as_ptr() as usize
@@ -1390,10 +1441,10 @@ impl BatchIoUring {
         for bid in replays {
             self.republish(bid);
         }
-        if n_tx_cqes != 0 {
+        if n_cqes != 0 {
             self.counters
                 .cqes_reaped
-                .fetch_add(n_tx_cqes, Ordering::Relaxed);
+                .fetch_add(n_cqes, Ordering::Relaxed);
         }
         if stopped {
             // Flag first: if the arm fails, the next poll_recv
@@ -1542,8 +1593,9 @@ impl BatchIoUring {
         // during submit) and one additional completion (the next RX
         // or device event) so the coalesced enter does not return
         // early with only the TX CQE.
-        let min_complete = if self.tx_unsent > 0 && self.ring.queued() {
-            1 + (self.tx_unsent as u32).min(32)
+        let unsent = (self.tx_unsent as u32).min(self.ring.sq_len());
+        let min_complete = if unsent > 0 {
+            1 + unsent.min(32)
         } else {
             1
         };
@@ -1863,7 +1915,11 @@ impl BatchIoUring {
 
     /// Submit queued gather SQEs (see `send_gather`).
     pub fn submit_tx(&mut self) -> io::Result<()> {
-        if !self.defer_submit && self.tx_pending > 0 && self.ring.queued() {
+        if self.ring.sq_len() == 0 {
+            self.tx_unsent = 0;
+            return Ok(());
+        }
+        if !self.defer_submit && self.tx_pending > 0 {
             if self.coalesce_wait
                 && self.tx_unsent > 0
                 && self.tx_unsent <= 32
@@ -1901,34 +1957,22 @@ impl BatchIoUring {
         slot.iovs_used = batch.len();
         slot.last_total = batch.iter().map(|(_, b)| b.len()).sum();
         slot.last_run = batch.len();
-        if self.defer_submit {
-            // Deferred submit: the SQEs execute at the window's
-            // submit_tx, AFTER the caller drops or reuses its
-            // slices (flush drains the outbox Vecs; send_reply
-            // reuses its scratch for the next reply). Borrowed
-            // iovecs would send freed/reused memory, so copy the
-            // run into slot-owned storage the kernel reads until
-            // the CQE. The immediate path below stays zero-copy:
-            // its submit runs inside send_batch, ending the borrow.
-            let total: usize = batch.iter().map(|(_, b)| b.len()).sum();
-            slot.data.clear();
-            slot.data.reserve(total);
-            let mut off = 0usize;
-            for (k, (_, bytes)) in batch.iter().enumerate() {
-                slot.data.extend_from_slice(bytes);
-                // SAFETY: `off` is the append cursor into the
-                // reserved storage; extend_from_slice above cannot
-                // realloc past the reserve.
-                slot.iovs[k].iov_base =
-                    unsafe { slot.data.as_ptr().add(off) } as *mut libc::c_void;
-                slot.iovs[k].iov_len = bytes.len();
-                off += bytes.len();
-            }
-        } else {
-            for (k, (_, bytes)) in batch.iter().enumerate() {
-                slot.iovs[k].iov_base = bytes.as_ptr() as *mut libc::c_void;
-                slot.iovs[k].iov_len = bytes.len();
-            }
+        // R1: always copy into slot-owned storage (both deferred and
+        // immediate paths) so EAGAIN / io_setup_async_msg can never read
+        // freed caller memory after send_batch returns.
+        let total: usize = batch.iter().map(|(_, b)| b.len()).sum();
+        slot.data.clear();
+        slot.data.reserve(total);
+        let mut off = 0usize;
+        for (k, (_, bytes)) in batch.iter().enumerate() {
+            slot.data.extend_from_slice(bytes);
+            // SAFETY: `off` is the append cursor into the
+            // reserved storage; extend_from_slice above cannot
+            // realloc past the reserve.
+            slot.iovs[k].iov_base =
+                unsafe { slot.data.as_ptr().add(off) } as *mut libc::c_void;
+            slot.iovs[k].iov_len = bytes.len();
+            off += bytes.len();
         }
         let cmsg_ptr = slot.cmsg.as_mut_ptr() as *mut libc::cmsghdr;
         slot.hdr = libc::msghdr {
@@ -2430,7 +2474,7 @@ fn sockaddr_storage_of(peer: &SocketAddr) -> libc::sockaddr_storage {
             let sin6 = libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET6 as u16,
                 sin6_port: v6.port().to_be(),
-                sin6_flowinfo: v6.flowinfo(),
+                sin6_flowinfo: v6.flowinfo().to_be(),
                 sin6_addr: libc::in6_addr {
                     s6_addr: v6.ip().octets(),
                 },
@@ -3148,5 +3192,67 @@ mod tests {
             SocketAddr::V6(SocketAddrV6::new(ip, 4433, 0x0102_0304, 7))
         );
         assert!(parse_sockaddr(&buf[..27]).is_none());
+    }
+
+    #[test]
+    fn wait_for_completion_ignores_stale_tx_unsent_when_sq_empty() {
+        use std::time::{Duration, Instant};
+
+        let mut bearer = BatchIoUring::bind("127.0.0.1:0".parse().unwrap(), 4096).unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = sink.local_addr().unwrap();
+        bearer.arm_receive_on_owner().unwrap();
+        bearer.coalesce_wait = true;
+
+        let header = [0u8; 32];
+        let body = bytes::Bytes::from(vec![0x5au8; 64]);
+        for _ in 0..4 {
+            assert_eq!(
+                bearer
+                    .send_gathers_gso(&peer, &[(&header, body.clone())])
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(bearer.tx_unsent, 4);
+        assert_eq!(bearer.shared_ring().sq_len(), 4);
+
+        // Coalescing defers submit_tx; submitting directly on the shared ring
+        // leaves tx_unsent stale while sq_len() is now 0.
+        bearer.submit_tx().unwrap();
+        assert_eq!(bearer.tx_unsent, 4);
+        assert_eq!(bearer.shared_ring().sq_len(), 4);
+
+        bearer.shared_ring().submit_at(enters::SUBMIT_TX).unwrap();
+        assert_eq!(bearer.shared_ring().sq_len(), 0);
+        assert_eq!(bearer.tx_unsent, 4);
+
+        bearer.wait_for_completion(1_000).unwrap();
+        assert_eq!(bearer.tx_unsent, 0);
+
+        // Repeat with a longer cap to prove min_complete stayed at 1 instead of
+        // waiting for 1 + stale tx_unsent (5 CQEs when only 4 TX CQEs exist).
+        bearer.reap().unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                bearer
+                    .send_gathers_gso(&peer, &[(&header, body.clone())])
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(bearer.tx_unsent, 4);
+        bearer.shared_ring().submit_at(enters::SUBMIT_TX).unwrap();
+        assert_eq!(bearer.shared_ring().sq_len(), 0);
+        assert_eq!(bearer.tx_unsent, 4);
+
+        let start = Instant::now();
+        bearer.wait_for_completion(200_000).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "wait_for_completion waited for stale tx_unsent: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(bearer.tx_unsent, 0);
     }
 }

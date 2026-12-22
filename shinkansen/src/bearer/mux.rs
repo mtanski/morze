@@ -393,6 +393,14 @@ impl<B: Bearer> Bearer for MuxBearer<B> {
         shared.queued_bytes + shared.inner.recv_queue_bytes()
     }
 
+    fn recv_fill_permille(&self) -> u32 {
+        self.shared
+            .lock()
+            .expect("mux lock poisoned")
+            .inner
+            .recv_fill_permille()
+    }
+
     /// The inner bearer's shared ring (a `BatchIoUring` inside hands
     /// it out; one short lock scope, no ring call inside the lock).
     fn shared_ring(&self) -> Option<std::sync::Arc<laneio::Ring>> {

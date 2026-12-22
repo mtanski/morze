@@ -69,6 +69,13 @@ pub const XDP_OPTIONS_ZEROCOPY: u32 = 1 << 0;
 pub const XDP_COPY: u16 = 1 << 1;
 pub const XDP_ZEROCOPY: u16 = 1 << 2;
 pub const XDP_USE_NEED_WAKEUP: u16 = 1 << 3;
+/// `<linux/if_xdp.h>`: enable AF_XDP multi-buffer scatter-gather (Linux >= 6.6).
+pub const XDP_USE_SG: u16 = 1 << 4;
+/// `<linux/if_xdp.h>`: `XdpDesc::options` flag marking a non-final fragment
+/// of a multi-buffer packet.
+pub const XDP_PKT_CONTD: u32 = 1 << 0;
+/// Maximum UMEM chunks chained in a single multi-buffer packet.
+pub const XDP_FRAGS_MAX: usize = 16;
 pub const XDP_RING_NEED_WAKEUP: u32 = 1 << 0;
 pub const XDP_UMEM_UNALIGNED_CHUNK_FLAG: u32 = 1 << 0;
 
@@ -207,8 +214,11 @@ pub struct UmemConfig {
     pub headroom: u32,
     /// Number of entries in Fill/Completion/RX/TX rings (power of two).
     pub ring_size: u32,
-    /// Enable `XDP_UMEM_UNALIGNED_CHUNK_FLAG` (needed for jumbo MTU).
+    /// Enable `XDP_UMEM_UNALIGNED_CHUNK_FLAG`.
     pub unaligned: bool,
+    /// Enable AF_XDP multi-buffer scatter-gather (`XDP_USE_SG`) for jumbo
+    /// frames (e.g. MTU 9000 over standard 4 KiB UMEM chunks).
+    pub use_sg: bool,
 }
 
 impl Default for UmemConfig {
@@ -219,6 +229,7 @@ impl Default for UmemConfig {
             headroom: XSK_TX_HEADROOM,
             ring_size: XSK_RING_SIZE_DEFAULT,
             unaligned: false,
+            use_sg: false,
         }
     }
 }
@@ -697,6 +708,7 @@ pub struct XdpSocket {
     pub umem: Umem,
     pub mode: XdpBindMode,
     pub need_wakeup: bool,
+    pub use_sg: bool,
     pub ifindex: u32,
     pub queue_id: u32,
     fd: RawFd,
@@ -726,6 +738,7 @@ impl XdpSocket {
             umem,
             mode,
             need_wakeup,
+            use_sg: false,
             ifindex,
             queue_id,
             fd,
@@ -893,7 +906,7 @@ impl XdpSocket {
         let tx = unsafe { mmap_producer::<XdpDesc>(fd, &offsets.tx, rs, XDP_PGOFF_TX_RING)? };
 
         // Try XDP_ZEROCOPY first, then fall back to XDP_COPY.
-        let (mode, need_wakeup) = bind_with_fallback(fd, ifindex, queue_id)?;
+        let (mode, need_wakeup) = bind_with_fallback(fd, ifindex, queue_id, cfg.use_sg)?;
 
         // Ownership transferred to XdpSocket.
         let raw_fd = guard.0;
@@ -907,6 +920,7 @@ impl XdpSocket {
             umem,
             mode,
             need_wakeup,
+            use_sg: cfg.use_sg,
             ifindex,
             queue_id,
             fd: raw_fd,
@@ -1023,14 +1037,20 @@ fn try_bind(fd: RawFd, ifindex: u32, queue_id: u32, flags: u16) -> io::Result<()
     }
 }
 
-fn bind_with_fallback(fd: RawFd, ifindex: u32, queue_id: u32) -> Result<(XdpBindMode, bool), AfXdpError> {
-    if try_bind(fd, ifindex, queue_id, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP).is_ok() {
+fn bind_with_fallback(
+    fd: RawFd,
+    ifindex: u32,
+    queue_id: u32,
+    use_sg: bool,
+) -> Result<(XdpBindMode, bool), AfXdpError> {
+    let sg = if use_sg { XDP_USE_SG } else { 0 };
+    if try_bind(fd, ifindex, queue_id, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP | sg).is_ok() {
         return Ok((XdpBindMode::ZeroCopy, true));
     }
-    if try_bind(fd, ifindex, queue_id, XDP_COPY | XDP_USE_NEED_WAKEUP).is_ok() {
+    if try_bind(fd, ifindex, queue_id, XDP_COPY | XDP_USE_NEED_WAKEUP | sg).is_ok() {
         return Ok((XdpBindMode::Copy, true));
     }
-    try_bind(fd, ifindex, queue_id, XDP_COPY).map_err(|source| AfXdpError::BindFailed {
+    try_bind(fd, ifindex, queue_id, XDP_COPY | sg).map_err(|source| AfXdpError::BindFailed {
         ifindex,
         queue_id,
         mode: XdpBindMode::Copy,
@@ -1194,6 +1214,7 @@ mod tests {
             headroom: XSK_TX_HEADROOM,
             ring_size: 8,
             unaligned: false,
+            use_sg: false,
         };
         let mut umem = Umem::allocate(&cfg).expect("mmap UMEM");
         assert_eq!(umem.len(), 4096 * 8);
@@ -1265,6 +1286,7 @@ mod tests {
             headroom: XSK_TX_HEADROOM,
             ring_size: 8,
             unaligned: false,
+            use_sg: false,
         };
         // Non-existent ifindex 999999: on unprivileged CI/dev machines this
         // returns PermissionDenied or UnsupportedKernel or MemlockInsufficient

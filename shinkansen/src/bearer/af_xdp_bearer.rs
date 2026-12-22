@@ -19,6 +19,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::io::RawFd;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use io_uring::{opcode, types};
@@ -82,8 +83,7 @@ impl AfXdpConfig {
     ) -> Self {
         let mut umem = UmemConfig::default();
         if path_mtu > 1500 {
-            umem.frame_size = super::af_xdp::UMEM_CHUNK_SIZE_JUMBO;
-            umem.unaligned = true;
+            umem.use_sg = true;
         }
         Self {
             local,
@@ -93,7 +93,7 @@ impl AfXdpConfig {
             path_mtu,
             umem,
             verify_ipv4_udp_checksum: true,
-            compute_ipv4_udp_checksum: true,
+            compute_ipv4_udp_checksum: false,
             static_neighbors: Vec::new(),
             device_demand: laneio::Demand {
                 sq: DEFAULT_DEVICE_RING_RESERVE,
@@ -103,14 +103,25 @@ impl AfXdpConfig {
     }
 }
 
+/// Positive cache TTL for `/proc/net/arp` entries.
+const ARP_CACHE_TTL: Duration = Duration::from_secs(10);
+/// Minimum interval between `/proc/net/arp` refreshes (also bounds how
+/// long an inline fast-path entry from `self.cache` is served before
+/// re-checking `/proc/net/arp`).
+const ARP_REFRESH_FLOOR: Duration = Duration::from_secs(1);
+
 /// Neighbor / MAC resolver for outbound Ethernet headers.
 ///
-/// Lookup order: static table -> in-process cache -> `/proc/net/arp`
-/// (IPv4 veth/LAN fallback).
+/// Lookup order (R47): static table -> cached `/proc/net/arp` ->
+/// dynamically learned cache.
 #[derive(Clone, Debug, Default)]
 pub struct NeighborResolver {
     static_table: FxHashMap<IpAddr, [u8; 6]>,
+    arp_cache: FxHashMap<Ipv4Addr, ([u8; 6], Instant)>,
+    arp_last_refresh: Option<Instant>,
     cache: FxHashMap<IpAddr, [u8; 6]>,
+    /// 1-entry inline fast-path cache: `(ip, mac, from_learned, inserted_at)`.
+    last: Option<(IpAddr, [u8; 6], bool, Instant)>,
 }
 
 impl NeighborResolver {
@@ -122,41 +133,80 @@ impl NeighborResolver {
         }
         Self {
             static_table,
+            arp_cache: FxHashMap::default(),
+            arp_last_refresh: None,
             cache: FxHashMap::default(),
+            last: None,
         }
     }
 
     /// Insert or update a static neighbor entry.
     pub fn insert_static(&mut self, ip: IpAddr, mac: [u8; 6]) {
         self.static_table.insert(ip, mac);
+        if matches!(self.last, Some((last_ip, _, _, _)) if last_ip == ip) {
+            self.last = None;
+        }
     }
 
     /// Learn a neighbor MAC dynamically (e.g. from an inbound frame).
+    ///
+    /// Only updates `self.cache` and invalidates `self.last` if `self.last`
+    /// is a learned entry for `ip`, so it never overrides `static_table`
+    /// or `arp_cache` (R47).
     pub fn learn(&mut self, ip: IpAddr, mac: [u8; 6]) {
         if mac != [0u8; 6] {
+            if self.cache.get(&ip) == Some(&mac) {
+                return;
+            }
             self.cache.insert(ip, mac);
+            if matches!(self.last, Some((last_ip, _, true, _)) if last_ip == ip) {
+                self.last = None;
+            }
         }
     }
 
     /// Resolve `ip` to its next-hop Ethernet MAC address.
     ///
-    /// Prefers static entries, then the kernel `/proc/net/arp` table
-    /// (so unsolicited inbound frames cannot hijack a known IPv4
+    /// Prefers static entries, then the cached kernel `/proc/net/arp`
+    /// table (so unsolicited inbound frames cannot hijack a known IPv4
     /// neighbor), and finally the dynamically learned cache (R47).
     pub fn resolve(&mut self, ip: IpAddr) -> io::Result<[u8; 6]> {
+        self.resolve_at(ip, Instant::now(), || {
+            std::fs::read_to_string("/proc/net/arp")
+        })
+    }
+
+    fn resolve_at(
+        &mut self,
+        ip: IpAddr,
+        now: Instant,
+        read_arp: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<[u8; 6]> {
+        if let Some((last_ip, mac, from_learned, ts)) = self.last {
+            if last_ip == ip {
+                let ttl = if from_learned {
+                    ARP_REFRESH_FLOOR
+                } else {
+                    ARP_CACHE_TTL
+                };
+                if now.saturating_duration_since(ts) < ttl {
+                    return Ok(mac);
+                }
+                self.last = None;
+            }
+        }
         if let Some(&mac) = self.static_table.get(&ip) {
+            self.last = Some((ip, mac, false, now));
             return Ok(mac);
         }
         if let IpAddr::V4(v4) = ip {
-            if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
-                for line in content.lines().skip(1) {
-                    if let Some(mac) = parse_proc_net_arp_line(line, v4) {
-                        return Ok(mac);
-                    }
-                }
+            if let Some((mac, ts)) = self.lookup_arp(v4, now, read_arp) {
+                self.last = Some((ip, mac, false, ts));
+                return Ok(mac);
             }
         }
         if let Some(&mac) = self.cache.get(&ip) {
+            self.last = Some((ip, mac, true, now));
             return Ok(mac);
         }
         Err(io::Error::new(
@@ -164,6 +214,64 @@ impl NeighborResolver {
             format!("no neighbor MAC entry for {ip}"),
         ))
     }
+
+    fn lookup_arp(
+        &mut self,
+        v4: Ipv4Addr,
+        now: Instant,
+        read_arp: impl FnOnce() -> io::Result<String>,
+    ) -> Option<([u8; 6], Instant)> {
+        if let Some(&(mac, ts)) = self.arp_cache.get(&v4) {
+            if now.saturating_duration_since(ts) < ARP_CACHE_TTL {
+                return Some((mac, ts));
+            }
+        }
+        let can_refresh = match self.arp_last_refresh {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= ARP_REFRESH_FLOOR,
+        };
+        if can_refresh {
+            match read_arp() {
+                Ok(content) => self.refresh_arp_from_content(&content, now),
+                Err(_) => self.arp_last_refresh = Some(now),
+            }
+            if let Some(&(mac, ts)) = self.arp_cache.get(&v4) {
+                if now.saturating_duration_since(ts) < ARP_CACHE_TTL {
+                    return Some((mac, ts));
+                }
+            }
+        }
+        None
+    }
+
+    fn refresh_arp_from_content(&mut self, content: &str, now: Instant) {
+        self.arp_cache.clear();
+        for line in content.lines().skip(1) {
+            if let Some((ip, mac)) = parse_proc_net_arp_entry(line) {
+                self.arp_cache.insert(ip, (mac, now));
+            }
+        }
+        self.arp_last_refresh = Some(now);
+        // Drop any cached non-static entry so a newly loaded ARP entry
+        // takes effect immediately (R47).
+        self.last = None;
+    }
+}
+
+/// Parse one data line from Linux `/proc/net/arp`, returning `(ip, mac)`
+/// if it is valid and has a non-zero (complete) flags field.
+fn parse_proc_net_arp_entry(line: &str) -> Option<(Ipv4Addr, [u8; 6])> {
+    let mut fields = line.split_whitespace();
+    let ip_str = fields.next()?;
+    let _hw_type = fields.next()?;
+    let flags_str = fields.next()?;
+    let mac_str = fields.next()?;
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let flags = u32::from_str_radix(flags_str.trim_start_matches("0x"), 16).ok()?;
+    if flags == 0 {
+        return None;
+    }
+    Some((ip, parse_mac(mac_str)?))
 }
 
 /// Parse one data line from Linux `/proc/net/arp`, returning the MAC if
@@ -172,20 +280,9 @@ impl NeighborResolver {
 /// Format:
 /// `IP address  HW type  Flags  HW address         Mask  Device`
 pub fn parse_proc_net_arp_line(line: &str, target: Ipv4Addr) -> Option<[u8; 6]> {
-    let mut fields = line.split_whitespace();
-    let ip_str = fields.next()?;
-    let _hw_type = fields.next()?;
-    let flags_str = fields.next()?;
-    let mac_str = fields.next()?;
-    let ip: Ipv4Addr = ip_str.parse().ok()?;
-    if ip != target {
-        return None;
-    }
-    let flags = u32::from_str_radix(flags_str.trim_start_matches("0x"), 16).ok()?;
-    if flags == 0 {
-        return None;
-    }
-    parse_mac(mac_str)
+    parse_proc_net_arp_entry(line)
+        .filter(|(ip, _)| *ip == target)
+        .map(|(_, mac)| mac)
 }
 
 /// Parse a colon-separated Ethernet MAC address (`aa:bb:cc:dd:ee:ff`).
@@ -384,8 +481,12 @@ pub struct XskMapProgram {
     map_fd: RawFd,
     ifindex: u32,
     queue_id: u32,
+    max_entries: u32,
     attach_mode: XdpAttachMode,
 }
+
+/// Alias for [`XskMapProgram`], shared across multi-lane [`AfXdpBearer`] instances.
+pub type XdpRedirectHandle = XskMapProgram;
 
 /// Effective IPv4 UDP RX checksum verification setting.
 ///
@@ -402,14 +503,19 @@ fn effective_verify_ipv4_udp_checksum(
     requested && bind_mode == XdpBindMode::ZeroCopy && attach_mode == XdpAttachMode::Native
 }
 
-/// Build an eBPF XDP program that redirects `(queue_id -> xsk_fd)` from
+/// Build an eBPF XDP program that redirects `(key -> xsk_fd)` from
 /// `map_fd` via `bpf_redirect_map`.
 ///
 /// When `dst_port` is `Some(port)`, only untagged or single-802.1Q
 /// IPv4/IPv6 UDP packets addressed to `port` are redirected; all other
 /// traffic (ARP, ICMP, neighbor discovery, other UDP ports, TCP) returns
 /// `XDP_PASS` so the host network stack keeps functioning normally.
-fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>) -> Vec<BpfInsn> {
+///
+/// When `lanes > 1` (power of two), the `XSKMAP` key is
+/// `udp_payload[16] & (lanes - 1)` (the `shinkansen` wire v2 `session_id`
+/// low byte), with a bounds check `udp_payload + 17 <= data_end` falling
+/// back to `XDP_PASS`. For `lanes == 1`, the key is `ctx->rx_queue_index`.
+fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>, lanes: u32) -> Vec<BpfInsn> {
     let Some(port) = dst_port else {
         return vec![
             BpfInsn::new(0x61, 2, 1, 16, 0), // r2 = ctx->rx_queue_index
@@ -509,12 +615,22 @@ fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>) -> Vec<BpfInsn>
         "pass",
     );
     prog.push(BpfInsn::new(0x69, 0, 4, 42, 0)); // r0 = udp->dest (40 + 2)
+    prog.push(BpfInsn::new(0x07, 4, 0, 0, 40)); // r4 = udp_ptr
     emit_jmp(&mut prog, &mut fixups, 0x15, 0, 0, port_be, "redirect");
     emit_jmp(&mut prog, &mut fixups, 0x05, 0, 0, 0, "pass");
 
     // redirect:
     let redirect = prog.len();
-    prog.push(BpfInsn::new(0x61, 2, 1, 16, 0)); // r2 = ctx->rx_queue_index
+    if lanes > 1 {
+        // Bounds check udp_payload + 17 <= data_end (r4 is udp_hdr, 8 B + 17 B = 25 B).
+        prog.push(BpfInsn::new(0xbf, 3, 4, 0, 0)); // r3 = r4
+        prog.push(BpfInsn::new(0x07, 3, 0, 0, 25)); // r3 += 25
+        emit_jmp(&mut prog, &mut fixups, 0x2d, 3, 5, 0, "pass"); // if r3 > r5 goto pass
+        prog.push(BpfInsn::new(0x71, 2, 4, 24, 0)); // r2 = udp_payload[16] (session_id low byte)
+        prog.push(BpfInsn::new(0x57, 2, 0, 0, (lanes - 1) as i32)); // r2 &= (lanes - 1)
+    } else {
+        prog.push(BpfInsn::new(0x61, 2, 1, 16, 0)); // r2 = ctx->rx_queue_index
+    }
     prog.push(BpfInsn::new(0x18, 1, 1, 0, map_fd)); // lddw r1, map_fd
     prog.push(BpfInsn::new(0x00, 0, 0, 0, 0)); // lddw second slot
     prog.push(BpfInsn::new(0xb7, 3, 0, 0, 2)); // r3 = XDP_PASS
@@ -565,8 +681,60 @@ impl XskMapProgram {
         let max_entries = queue_id.checked_add(1).ok_or(AfXdpError::InvalidConfig(
             "queue_id overflow for XSKMAP",
         ))?;
+        let prog = Self::attach_with_map(ifindex, queue_id, max_entries, 1, dst_port)?;
+        prog.update_xsk(queue_id, xsk_fd)?;
+        Ok(prog)
+    }
 
-        // 1. BPF_MAP_CREATE (BPF_MAP_TYPE_XSKMAP, key=u32 queue_id, val=u32 xsk_fd).
+    /// Create a multi-lane `BPF_MAP_TYPE_XSKMAP` with `max_entries = lanes`,
+    /// load an XDP redirect program that steers packets by
+    /// `udp_payload[16] & (lanes - 1)` when `lanes > 1`, and attach it to
+    /// `ifindex`. Callers then register each lane socket via
+    /// [`Self::update_xsk`].
+    pub fn attach_multilane(
+        ifindex: u32,
+        lanes: u32,
+        dst_port: Option<u16>,
+    ) -> Result<Self, AfXdpError> {
+        if lanes == 0 || !lanes.is_power_of_two() || lanes > 16 {
+            return Err(AfXdpError::InvalidConfig(
+                "lanes must be a power of two in 1..=16",
+            ));
+        }
+        Self::attach_with_map(ifindex, 0, lanes, lanes, dst_port)
+    }
+
+    /// Insert or update `XSKMAP[key] = xsk_fd`.
+    pub fn update_xsk(&self, key: u32, xsk_fd: RawFd) -> Result<(), AfXdpError> {
+        if key >= self.max_entries {
+            return Err(AfXdpError::InvalidConfig("XSKMAP key out of bounds"));
+        }
+        let val: u32 = xsk_fd as u32;
+        let mut upd_attr = [0u64; 8];
+        unsafe {
+            let p = upd_attr.as_mut_ptr().cast::<u8>();
+            p.cast::<u32>().write(self.map_fd as u32); // map_fd @ 0
+            p.add(8).cast::<u64>().write(&key as *const u32 as u64); // key @ 8
+            p.add(16).cast::<u64>().write(&val as *const u32 as u64); // value @ 16
+            p.add(24).cast::<u64>().write(BPF_ANY); // flags @ 24
+        }
+        sys_bpf(
+            BPF_MAP_UPDATE_ELEM,
+            upd_attr.as_ptr().cast::<libc::c_void>(),
+            32,
+            "BPF_MAP_UPDATE_ELEM(XSKMAP)",
+        )?;
+        Ok(())
+    }
+
+    fn attach_with_map(
+        ifindex: u32,
+        queue_id: u32,
+        max_entries: u32,
+        lanes: u32,
+        dst_port: Option<u16>,
+    ) -> Result<Self, AfXdpError> {
+        // 1. BPF_MAP_CREATE (BPF_MAP_TYPE_XSKMAP, key=u32, val=u32 xsk_fd).
         let mut map_attr = [0u64; 16];
         unsafe {
             let p = map_attr.as_mut_ptr().cast::<u8>();
@@ -588,30 +756,17 @@ impl XskMapProgram {
             map_fd,
             ifindex,
             queue_id,
+            max_entries,
             attach_mode: XdpAttachMode::Native,
         };
 
-        // 2. BPF_MAP_UPDATE_ELEM: map[queue_id] = xsk_fd.
-        let key: u32 = queue_id;
-        let val: u32 = xsk_fd as u32;
-        let mut upd_attr = [0u64; 8];
-        unsafe {
-            let p = upd_attr.as_mut_ptr().cast::<u8>();
-            p.cast::<u32>().write(map_fd as u32); // map_fd @ 0
-            p.add(8).cast::<u64>().write(&key as *const u32 as u64); // key @ 8
-            p.add(16).cast::<u64>().write(&val as *const u32 as u64); // value @ 16
-            p.add(24).cast::<u64>().write(BPF_ANY); // flags @ 24
-        }
-        sys_bpf(
-            BPF_MAP_UPDATE_ELEM,
-            upd_attr.as_ptr().cast::<libc::c_void>(),
-            32,
-            "BPF_MAP_UPDATE_ELEM(XSKMAP)",
-        )?;
-
-        // 3. XDP redirect program (filtered to `dst_port` when specified
+        // 2. XDP redirect program (filtered to `dst_port` when specified
         //    so ARP/ICMP/other traffic stays on the kernel stack).
-        let prog = build_xdp_redirect_prog(map_fd, dst_port);
+        //    Request `BPF_F_XDP_HAS_FRAGS` (prog_flags @ 44) so multi-buffer
+        //    jumbo packets (`XDP_USE_SG`) can be redirected; fall back to 0
+        //    on older kernels that return EINVAL.
+        const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
+        let prog = build_xdp_redirect_prog(map_fd, dst_port, lanes);
         let license = b"Dual BSD/GPL\0";
         let mut prog_attr = [0u64; 24];
         unsafe {
@@ -620,13 +775,30 @@ impl XskMapProgram {
             p.add(4).cast::<u32>().write(prog.len() as u32); // insn_cnt @ 4
             p.add(8).cast::<u64>().write(prog.as_ptr() as u64); // insns @ 8
             p.add(16).cast::<u64>().write(license.as_ptr() as u64); // license @ 16
+            p.add(44).cast::<u32>().write(BPF_F_XDP_HAS_FRAGS); // prog_flags @ 44
         }
-        let prog_fd = sys_bpf(
+        let prog_fd = match sys_bpf(
             BPF_PROG_LOAD,
             prog_attr.as_ptr().cast::<libc::c_void>(),
             128,
             "BPF_PROG_LOAD(XDP)",
-        )?;
+        ) {
+            Ok(fd) => fd,
+            Err(AfXdpError::BpfAttachFailed { ref source, .. })
+                if source.raw_os_error() == Some(libc::EINVAL) =>
+            {
+                unsafe {
+                    prog_attr.as_mut_ptr().cast::<u8>().add(44).cast::<u32>().write(0);
+                }
+                sys_bpf(
+                    BPF_PROG_LOAD,
+                    prog_attr.as_ptr().cast::<libc::c_void>(),
+                    128,
+                    "BPF_PROG_LOAD(XDP)",
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         guard.prog_fd = prog_fd;
 
         // 4. BPF_LINK_CREATE(BPF_XDP) on `ifindex`.
@@ -711,7 +883,7 @@ fn sys_bpf(
 ///
 /// Field drop order ensures `xsk_prog` detaches before `sock` closes.
 pub struct AfXdpBearer {
-    xsk_prog: Option<XskMapProgram>,
+    xsk_prog: Option<Arc<XskMapProgram>>,
     sock: XdpSocket,
     ring: Arc<laneio::Ring>,
     local: SocketAddr,
@@ -728,6 +900,8 @@ pub struct AfXdpBearer {
     rx_slots: SlotTable,
     rx_recycle: Vec<u16>,
     drop_queue: RecycleQueue,
+    fill_scratch: Vec<u64>,
+    cq_scratch: Vec<(u64, i32)>,
     tx_free: Vec<u16>,
     tx_pending_submit: u32,
     tx_in_flight: u32,
@@ -784,7 +958,7 @@ impl AfXdpBearer {
 
         Ok(Self::from_socket(
             sock,
-            Some(xsk_prog),
+            Some(Arc::new(xsk_prog)),
             ring,
             cfg.local,
             cfg.src_mac,
@@ -803,11 +977,69 @@ impl AfXdpBearer {
         Self::bind_for_path(&cfg)
     }
 
+    /// Bind `lanes` (`1, 2, 4, 8, 16`) AF_XDP bearers sharing one
+    /// `BPF_MAP_TYPE_XSKMAP` with `max_entries = lanes`. Each lane owns its
+    /// own UMEM and `XskSocket` on queue `lane_id` and registers
+    /// `XSKMAP[lane_id] = xsk_fd`.
+    pub fn bind_multilane(
+        local: SocketAddr,
+        path_mtu: u32,
+        lanes: usize,
+    ) -> Result<Vec<Self>, AfXdpError> {
+        if !matches!(lanes, 1 | 2 | 4 | 8 | 16) {
+            return Err(AfXdpError::InvalidConfig(
+                "lanes must be one of 1, 2, 4, 8, 16",
+            ));
+        }
+        let (ifindex, src_mac, _ifname) = ifindex_for_ip(local.ip())?;
+        let base_cfg = AfXdpConfig::new(local, ifindex, 0, src_mac, path_mtu);
+        base_cfg.umem.validate()?;
+        let per_lane_bytes = base_cfg
+            .umem
+            .total_bytes()
+            .ok_or(AfXdpError::InvalidConfig("UMEM total_bytes overflow"))? as u64;
+        let total_memlock = per_lane_bytes
+            .checked_mul(lanes as u64)
+            .ok_or(AfXdpError::InvalidConfig("multi-lane UMEM overflow"))?;
+        raise_memlock(total_memlock)?;
+
+        let xsk_prog = Arc::new(XskMapProgram::attach_multilane(
+            ifindex,
+            lanes as u32,
+            Some(local.port()),
+        )?);
+        let budget = Self::lane_budget(base_cfg.device_demand);
+        let mut bearers = Vec::with_capacity(lanes);
+        for lane_id in 0..lanes {
+            let sock = XdpSocket::probe_and_bind(ifindex, lane_id as u32, &base_cfg.umem)?;
+            xsk_prog.update_xsk(lane_id as u32, sock.raw_fd())?;
+            let verify_ipv4_udp_checksum = effective_verify_ipv4_udp_checksum(
+                base_cfg.verify_ipv4_udp_checksum,
+                sock.mode,
+                xsk_prog.attach_mode(),
+            );
+            let ring =
+                Arc::new(laneio::Ring::for_budget(&budget).map_err(AfXdpError::RingError)?);
+            bearers.push(Self::from_socket(
+                sock,
+                Some(Arc::clone(&xsk_prog)),
+                ring,
+                local,
+                src_mac,
+                NeighborResolver::new(&base_cfg.static_neighbors),
+                path_mtu,
+                verify_ipv4_udp_checksum,
+                base_cfg.compute_ipv4_udp_checksum,
+            ));
+        }
+        Ok(bearers)
+    }
+
     /// Internal constructor shared by `bind_for_path` and unit tests.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_socket(
         sock: XdpSocket,
-        xsk_prog: Option<XskMapProgram>,
+        xsk_prog: Option<Arc<XskMapProgram>>,
         ring: Arc<laneio::Ring>,
         local: SocketAddr,
         src_mac: [u8; 6],
@@ -847,6 +1079,8 @@ impl AfXdpBearer {
             rx_slots,
             rx_recycle,
             drop_queue: Arc::new(Mutex::new(VecDeque::new())),
+            fill_scratch: Vec::with_capacity(64),
+            cq_scratch: Vec::with_capacity(64),
             tx_free,
             tx_pending_submit: 0,
             tx_in_flight: 0,
@@ -955,26 +1189,27 @@ impl AfXdpBearer {
             return;
         }
         let n = want.min(avail) as usize;
-        let mut ready = Vec::with_capacity(n);
-        while ready.len() < n {
+        self.fill_scratch.clear();
+        while self.fill_scratch.len() < n {
             let Some(bid) = self.rx_recycle.pop() else {
                 break;
             };
             if self.rx_slots.on_publish(bid) {
                 if let Some(addr) = self.sock.umem.frame_addr(bid as u32) {
-                    ready.push(addr);
+                    self.fill_scratch.push(addr);
                 }
             }
         }
-        if ready.is_empty() {
+        if self.fill_scratch.is_empty() {
             return;
         }
-        let Some(start) = self.sock.fill.reserve(ready.len() as u32) else {
+        let Some(start) = self.sock.fill.reserve(self.fill_scratch.len() as u32) else {
             return;
         };
-        for (i, addr) in ready.into_iter().enumerate() {
+        for (i, &addr) in self.fill_scratch.iter().enumerate() {
             self.sock.fill.write(start.wrapping_add(i as u32), addr);
         }
+        self.fill_scratch.clear();
         self.sock.fill.submit();
         let _ = self.sock.kick_fill();
     }
@@ -1007,9 +1242,9 @@ impl AfXdpBearer {
             }
         };
         let total = hdr_len + payload_len;
-        if total > self.sock.umem.frame_size() as usize {
-            self.record_tx_fail(libc::EMSGSIZE, payload_len);
-            return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+        let chunk_cap = self.sock.umem.frame_size() as usize;
+        if total > chunk_cap {
+            return self.queue_tx_frame_sg(peer, hdr_len, header, body, total, chunk_cap);
         }
 
         let dst_mac = match self.neighbors.resolve(peer.ip()) {
@@ -1107,11 +1342,149 @@ impl AfXdpBearer {
         Ok(payload_len)
     }
 
+    /// Encode an oversized `(header, body)` frame across multiple UMEM TX
+    /// chunks chained via `XDP_PKT_CONTD` (requires `XDP_USE_SG`).
+    fn queue_tx_frame_sg(
+        &mut self,
+        peer: &SocketAddr,
+        hdr_len: usize,
+        header: &[u8],
+        body: &[u8],
+        total: usize,
+        chunk_cap: usize,
+    ) -> io::Result<usize> {
+        let payload_len = header.len() + body.len();
+        let n_frags = total.div_ceil(chunk_cap);
+        if !self.sock.use_sg || n_frags > super::af_xdp::XDP_FRAGS_MAX {
+            self.record_tx_fail(libc::EMSGSIZE, payload_len);
+            return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+        }
+
+        let dst_mac = match self.neighbors.resolve(peer.ip()) {
+            Ok(m) => m,
+            Err(e) => {
+                self.record_tx_fail(e.raw_os_error().unwrap_or(libc::ENETUNREACH), payload_len);
+                return Err(e);
+            }
+        };
+
+        let mut hdr_buf = [0u8; xdp_pkt::HDR_LEN_V6];
+        let stamp_res = match (self.local, *peer) {
+            (SocketAddr::V4(s), SocketAddr::V4(d)) => xdp_pkt::stamp_udp_v4_header_slices(
+                &mut hdr_buf[..hdr_len],
+                self.src_mac,
+                dst_mac,
+                s,
+                d,
+                header,
+                body,
+                self.compute_ipv4_udp_checksum,
+            ),
+            (SocketAddr::V6(s), SocketAddr::V6(d)) => xdp_pkt::stamp_udp_v6_header_slices(
+                &mut hdr_buf[..hdr_len],
+                self.src_mac,
+                dst_mac,
+                s,
+                d,
+                header,
+                body,
+            ),
+            _ => Err(xdp_pkt::PktError::AddressFamilyMismatch),
+        };
+        if let Err(e) = stamp_res {
+            self.record_tx_fail(libc::EINVAL, payload_len);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
+
+        if self.tx_free.len() < n_frags {
+            self.reap_comp();
+            if self.tx_free.len() < n_frags
+                && (self.tx_pending_submit > 0 || self.tx_in_flight > 0)
+            {
+                if self.tx_pending_submit > 0 {
+                    let _ = self.submit_tx();
+                } else {
+                    let _ = self.sock.kick_tx();
+                }
+                self.reap_comp();
+            }
+        }
+        if self.tx_free.len() < n_frags {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+
+        let tx_start = match self.sock.tx.reserve(n_frags as u32) {
+            Some(slot) => slot,
+            None => {
+                if self.tx_pending_submit > 0 {
+                    let _ = self.submit_tx();
+                } else {
+                    let _ = self.sock.kick_tx();
+                }
+                match self.sock.tx.reserve(n_frags as u32) {
+                    Some(slot) => slot,
+                    None => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                }
+            }
+        };
+
+        let mut bids = [0u16; super::af_xdp::XDP_FRAGS_MAX];
+        let segs: [&[u8]; 3] = [&hdr_buf[..hdr_len], header, body];
+        let mut seg_i = 0usize;
+        let mut seg_off = 0usize;
+        for i in 0..n_frags {
+            let bid = self.tx_free.pop().expect("checked tx_free.len() >= n_frags");
+            bids[i] = bid;
+            let addr = self
+                .sock
+                .umem
+                .frame_addr(bid as u32)
+                .expect("TX bid within UMEM");
+            let frag_len = chunk_cap.min(total - i * chunk_cap);
+            let dst = self
+                .sock
+                .umem
+                .slice_mut(addr, frag_len)
+                .expect("TX frag fits in UMEM");
+            let mut written = 0usize;
+            while written < frag_len {
+                while seg_i < segs.len() && seg_off >= segs[seg_i].len() {
+                    seg_i += 1;
+                    seg_off = 0;
+                }
+                let src = &segs[seg_i][seg_off..];
+                let take = src.len().min(frag_len - written);
+                dst[written..written + take].copy_from_slice(&src[..take]);
+                written += take;
+                seg_off += take;
+            }
+            let options = if i + 1 < n_frags {
+                super::af_xdp::XDP_PKT_CONTD
+            } else {
+                0
+            };
+            self.sock.tx.write(
+                tx_start.wrapping_add(i as u32),
+                XdpDesc {
+                    addr,
+                    len: frag_len as u32,
+                    options,
+                },
+            );
+        }
+        self.tx_pending_submit += n_frags as u32;
+        self.tx_in_flight += n_frags as u32;
+        self.sent_packets += 1;
+        Ok(payload_len)
+    }
+
     /// Reap the lane's `io_uring` CQ, clearing `poll_armed` if our own
     /// `POLL_ADD` completed and parking foreign CQEs for their domains.
     fn reap_lane_cq(&mut self) -> io::Result<()> {
-        let mut got: Vec<(u64, i32)> = Vec::new();
-        self.ring.with(|io| {
+        let got = &mut self.cq_scratch;
+        let ring = &self.ring;
+        got.clear();
+        ring.with(|io| {
             for cqe in io.completion() {
                 got.push((cqe.user_data(), cqe.result()));
             }
@@ -1119,18 +1492,18 @@ impl AfXdpBearer {
         if got.is_empty() {
             return Ok(());
         }
-        self.ring.cqes_add(got.len() as u64);
-        self.metrics
-            .cqes_reaped
-            .fetch_add(got.len() as u64, Ordering::Relaxed);
+        let count = got.len() as u64;
+        ring.cqes_add(count);
+        self.metrics.cqes_reaped.fetch_add(count, Ordering::Relaxed);
         let net_tag = laneio::tag(laneio::DOMAIN_NETWORK);
-        for (ud, res) in got {
+        for &(ud, res) in got.iter() {
             if ud == (net_tag | XSK_POLL_USER_DATA) {
                 self.poll_armed = false;
             } else {
-                self.ring.park(ud, res);
+                ring.park(ud, res);
             }
         }
+        got.clear();
         Ok(())
     }
 
@@ -1251,6 +1624,7 @@ impl Bearer for AfXdpBearer {
 
     fn arm_receive_on_owner(&mut self) -> io::Result<()> {
         self.reap_fill_returns();
+        let _ = self.reap_lane_cq();
         Ok(())
     }
 
@@ -1267,8 +1641,9 @@ impl Bearer for AfXdpBearer {
 
     fn poll_recv_owned(&mut self) -> io::Result<Option<(OwnedRecv, Self::Peer)>> {
         self.metrics.reap_calls.fetch_add(1, Ordering::Relaxed);
-        self.reap_comp();
-        self.reap_fill_returns();
+        if self.rx_recycle.len() >= 32 {
+            self.reap_fill_returns();
+        }
 
         let frame_size = self.sock.umem.frame_size() as u64;
         let expected_port = Some(self.local.port());
@@ -1277,6 +1652,11 @@ impl Bearer for AfXdpBearer {
         loop {
             let (idx, n) = self.sock.rx.peek(1);
             if n == 0 {
+                if self.tx_in_flight > 0 {
+                    self.reap_comp();
+                }
+                self.reap_fill_returns();
+                let _ = self.reap_lane_cq();
                 self.metrics.recv_empty.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -1289,6 +1669,13 @@ impl Bearer for AfXdpBearer {
             if bid >= self.rx_count || off.saturating_add(len) > frame_size as usize {
                 self.rx_errors_count += 1;
                 self.rx_last_errno = libc::EINVAL;
+                if bid < self.rx_count {
+                    let bid16 = bid as u16;
+                    if self.rx_slots.on_completion(bid16) {
+                        self.rx_slots.on_return(bid16);
+                        self.rx_recycle.push(bid16);
+                    }
+                }
                 continue;
             }
             let bid16 = bid as u16;
@@ -1296,6 +1683,80 @@ impl Bearer for AfXdpBearer {
                 self.rx_errors_count += 1;
                 self.rx_last_errno = libc::EPROTO;
                 continue;
+            }
+            if desc.options & super::af_xdp::XDP_PKT_CONTD != 0 {
+                // Multi-buffer RX (`XDP_USE_SG`): copy all chained chunks
+                // into a contiguous Vec and return every UMEM bid right away.
+                let mut assembled = Vec::with_capacity(self.path_mtu as usize + 64);
+                let mut cur_bid = bid16;
+                let mut cur_addr = desc.addr;
+                let mut cur_len = len;
+                let mut more = true;
+                let mut frags = 0usize;
+                let mut failed = false;
+                loop {
+                    if let Some(frame) = self.sock.umem.slice(cur_addr, cur_len) {
+                        assembled.extend_from_slice(frame);
+                    } else {
+                        failed = true;
+                    }
+                    self.rx_slots.on_return(cur_bid);
+                    self.rx_recycle.push(cur_bid);
+                    frags += 1;
+                    if !more {
+                        break;
+                    }
+                    if frags >= super::af_xdp::XDP_FRAGS_MAX {
+                        failed = true;
+                        break;
+                    }
+                    let (cidx, cn) = self.sock.rx.peek(1);
+                    if cn == 0 {
+                        failed = true;
+                        break;
+                    }
+                    let cdesc = self.sock.rx.read(cidx);
+                    self.sock.rx.release(1);
+                    let cbid = (cdesc.addr / frame_size) as u32;
+                    let coff = (cdesc.addr % frame_size) as usize;
+                    let clen = cdesc.len as usize;
+                    if cbid >= self.rx_count || coff.saturating_add(clen) > frame_size as usize {
+                        self.rx_errors_count += 1;
+                        self.rx_last_errno = libc::EINVAL;
+                        failed = true;
+                        break;
+                    }
+                    cur_bid = cbid as u16;
+                    if !self.rx_slots.on_completion(cur_bid) {
+                        self.rx_errors_count += 1;
+                        self.rx_last_errno = libc::EPROTO;
+                        failed = true;
+                        break;
+                    }
+                    cur_addr = cdesc.addr;
+                    cur_len = clen;
+                    more = cdesc.options & super::af_xdp::XDP_PKT_CONTD != 0;
+                }
+                if failed {
+                    self.rx_errors_count += 1;
+                    self.rx_last_errno = libc::EBADMSG;
+                    continue;
+                }
+                match xdp_pkt::decode_udp(&assembled, expected_port, verify_v4) {
+                    Ok(dec) => {
+                        self.neighbors.learn(dec.src.ip(), dec.src_mac);
+                        assembled.truncate(dec.payload_offset + dec.payload_len);
+                        let owned = OwnedRecv::from_vec(assembled, dec.payload_offset);
+                        self.received_packets += 1;
+                        self.metrics.recv_served.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Some((owned, dec.src)));
+                    }
+                    Err(_) => {
+                        self.rx_errors_count += 1;
+                        self.rx_last_errno = libc::EBADMSG;
+                        continue;
+                    }
+                }
             }
             let Some(mut buf) = self.sock.umem.take_buf(bid16) else {
                 self.take_mismatch += 1;
@@ -1329,11 +1790,12 @@ impl Bearer for AfXdpBearer {
     }
 
     fn recycle_owned(&mut self, h: OwnedRecv) {
-        let buf = h.into_buf();
-        let bid = buf.bid();
-        drop(buf);
-        self.rx_slots.on_return(bid);
-        self.rx_recycle.push(bid);
+        if let Some(buf) = h.try_into_buf() {
+            let bid = buf.bid();
+            drop(buf);
+            self.rx_slots.on_return(bid);
+            self.rx_recycle.push(bid);
+        }
     }
 
     fn frame_recycle_queue(&self) -> Option<RecycleQueue> {
@@ -1544,6 +2006,7 @@ mod tests {
             headroom: super::super::af_xdp::XSK_TX_HEADROOM,
             ring_size: 8,
             unaligned: false,
+            use_sg: false,
         };
         let umem = Umem::allocate(&cfg).expect("umem");
         let mut fill_back = MockRing::<u64>::new(8);
@@ -1913,10 +2376,10 @@ mod tests {
 
     #[test]
     fn xdp_redirect_prog_filters_port_and_has_valid_jumps() {
-        let unfiltered = build_xdp_redirect_prog(7, None);
+        let unfiltered = build_xdp_redirect_prog(7, None, 1);
         assert_eq!(unfiltered.len(), 6);
 
-        let prog = build_xdp_redirect_prog(7, Some(21248));
+        let prog = build_xdp_redirect_prog(7, Some(21248), 1);
         assert!(prog.len() > unfiltered.len());
         // Every jump must target an in-bounds forward instruction.
         for (i, insn) in prog.iter().enumerate() {
@@ -1935,6 +2398,41 @@ mod tests {
         assert_eq!(prog[n - 2].code, 0xb7);
         assert_eq!(prog[n - 2].imm, 2);
         assert_eq!(prog[n - 1].code, 0x95);
+    }
+
+    #[test]
+    fn xdp_redirect_prog_multilane_k1_and_k4() {
+        // K = 1 uses rx_queue_index (0x61, dst=2, src=1, off=16) and bpf_redirect_map.
+        let p1 = build_xdp_redirect_prog(7, Some(21248), 1);
+        assert!(p1
+            .iter()
+            .any(|i| i.code == 0x61 && i.regs == (2 | (1 << 4)) && i.off == 16));
+        assert!(p1.iter().any(|i| i.code == 0x85 && i.imm == 51));
+        assert!(!p1
+            .iter()
+            .any(|i| i.code == 0x71 && i.regs == (2 | (4 << 4)) && i.off == 24));
+
+        // K = 4 checks udp_payload + 17 <= data_end (r3 = r4 + 25; if r3 > r5 goto pass),
+        // loads udp_payload[16] (r2 = *(u8 *)(r4 + 24)), masks with (4 - 1) = 3,
+        // and calls bpf_redirect_map (helper 51).
+        let p4 = build_xdp_redirect_prog(7, Some(21248), 4);
+        assert!(p4.iter().any(|i| i.code == 0x07 && i.regs == 3 && i.imm == 25));
+        assert!(p4
+            .iter()
+            .any(|i| i.code == 0x71 && i.regs == (2 | (4 << 4)) && i.off == 24));
+        assert!(p4.iter().any(|i| i.code == 0x57 && i.regs == 2 && i.imm == 3));
+        assert!(p4.iter().any(|i| i.code == 0x85 && i.imm == 51));
+        for (i, insn) in p4.iter().enumerate() {
+            if matches!(insn.code, 0x05 | 0x15 | 0x2d | 0x55 | 0xa5) {
+                let target = i as isize + 1 + insn.off as isize;
+                assert!(
+                    target > i as isize && (target as usize) < p4.len(),
+                    "invalid jump at insn {i} (code=0x{:02x}, off={}) -> {target}",
+                    insn.code,
+                    insn.off
+                );
+            }
+        }
     }
 
     #[test]
@@ -2030,5 +2528,265 @@ mod tests {
         // Once the kernel consumer advances, pending_for_kernel drops to 0.
         m.tx_back.cons.store(1, Ordering::Release);
         assert_eq!(m.bearer.sock.tx.pending_for_kernel(), 0);
+    }
+
+    #[test]
+    fn neighbor_resolver_r47_precedence_and_caching() {
+        let ip_static = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_arp = Ipv4Addr::new(10, 0, 0, 2);
+        let ip_arp_other = Ipv4Addr::new(10, 0, 0, 3);
+        let ip_learned = Ipv4Addr::new(10, 0, 0, 4);
+
+        let static_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let static_mac_2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x12];
+        let arp_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02];
+        let arp_mac_other = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x03];
+        let learned_mac = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01];
+        let learned_mac_2 = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x02];
+
+        let arp_table = "\
+IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.1         0x1         0x2         aa:bb:cc:dd:ee:01     *        veth0
+10.0.0.2         0x1         0x2         aa:bb:cc:dd:ee:02     *        veth0
+10.0.0.3         0x1         0x2         aa:bb:cc:dd:ee:03     *        veth0
+10.0.0.4         0x1         0x0         00:00:00:00:00:00     *        veth0
+";
+
+        let t0 = Instant::now();
+        let mut reads = 0usize;
+        let mut res = NeighborResolver::new(&[(IpAddr::V4(ip_static), static_mac)]);
+
+        // 1. Static beats ARP and learned; learn() must not override static.
+        res.learn(IpAddr::V4(ip_static), learned_mac);
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_static), t0, || {
+                reads += 1;
+                Ok(arp_table.to_string())
+            })
+            .unwrap(),
+            static_mac
+        );
+        assert_eq!(reads, 0);
+        // Repeated resolve hits inline `last`, still zero reads.
+        res.learn(IpAddr::V4(ip_static), learned_mac_2);
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_static), t0 + Duration::from_millis(50), || {
+                reads += 1;
+                Ok(arp_table.to_string())
+            })
+            .unwrap(),
+            static_mac
+        );
+        assert_eq!(reads, 0);
+        // insert_static invalidates `last`.
+        res.insert_static(IpAddr::V4(ip_static), static_mac_2);
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_static), t0 + Duration::from_millis(60), || {
+                reads += 1;
+                Ok(arp_table.to_string())
+            })
+            .unwrap(),
+            static_mac_2
+        );
+        assert_eq!(reads, 0);
+
+        // 2. Single ARP refresh loads ALL complete lines; incomplete 0x0 skipped.
+        res.learn(IpAddr::V4(ip_arp), learned_mac);
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_arp), t0 + Duration::from_millis(100), || {
+                reads += 1;
+                Ok(arp_table.to_string())
+            })
+            .unwrap(),
+            arp_mac
+        );
+        assert_eq!(reads, 1);
+        // learn() must not override ARP entry (including cached `last`).
+        res.learn(IpAddr::V4(ip_arp), learned_mac_2);
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_arp), t0 + Duration::from_millis(200), || {
+                reads += 1;
+                Ok(arp_table.to_string())
+            })
+            .unwrap(),
+            arp_mac
+        );
+        assert_eq!(reads, 1);
+        // Another complete IP from the same refresh hits arp_cache (0 extra reads).
+        assert_eq!(
+            res.resolve_at(
+                IpAddr::V4(ip_arp_other),
+                t0 + Duration::from_secs(5),
+                || {
+                    reads += 1;
+                    Ok(arp_table.to_string())
+                }
+            )
+            .unwrap(),
+            arp_mac_other
+        );
+        assert_eq!(reads, 1);
+
+        // 3. Negative refresh floor (1s): missing IP falls through to learned cache.
+        res.learn(IpAddr::V4(ip_learned), learned_mac);
+        assert_eq!(
+            res.resolve_at(
+                IpAddr::V4(ip_learned),
+                t0 + Duration::from_millis(500),
+                || {
+                    reads += 1;
+                    Ok(arp_table.to_string())
+                }
+            )
+            .unwrap(),
+            learned_mac
+        );
+        assert_eq!(reads, 1);
+        // Learned entry update invalidates `last` when `from_learned == true`.
+        res.learn(IpAddr::V4(ip_learned), learned_mac_2);
+        assert_eq!(
+            res.resolve_at(
+                IpAddr::V4(ip_learned),
+                t0 + Duration::from_millis(600),
+                || {
+                    reads += 1;
+                    Ok(arp_table.to_string())
+                }
+            )
+            .unwrap(),
+            learned_mac_2
+        );
+        assert_eq!(reads, 1);
+
+        // 4. After >= 1s, learned `last` expires and newly present ARP entry wins (R47).
+        let updated_arp = "\
+IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.2         0x1         0x2         aa:bb:cc:dd:ee:02     *        veth0
+10.0.0.4         0x1         0x2         aa:bb:cc:dd:ee:04     *        veth0
+";
+        assert_eq!(
+            res.resolve_at(
+                IpAddr::V4(ip_learned),
+                t0 + Duration::from_millis(1700),
+                || {
+                    reads += 1;
+                    Ok(updated_arp.to_string())
+                }
+            )
+            .unwrap(),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x04]
+        );
+        assert_eq!(reads, 2);
+
+        // 5. After positive 10s TTL, ARP cache refreshes again.
+        let refreshed_arp = "\
+IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.2         0x1         0x2         aa:bb:cc:dd:ee:22     *        veth0
+";
+        assert_eq!(
+            res.resolve_at(IpAddr::V4(ip_arp), t0 + Duration::from_secs(12), || {
+                reads += 1;
+                Ok(refreshed_arp.to_string())
+            })
+            .unwrap(),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x22]
+        );
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn default_config_skips_ipv4_udp_tx_checksum() {
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 9000));
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40001));
+        let cfg = AfXdpConfig::new(local, 1, 0, SRC_MAC, 1500);
+        assert!(!cfg.compute_ipv4_udp_checksum);
+
+        let mut m = make_mock_bearer(local, peer);
+        m.bearer.compute_ipv4_udp_checksum = cfg.compute_ipv4_udp_checksum;
+        assert_eq!(m.bearer.send(b"fast", &peer).unwrap(), 4);
+        let desc = m.tx_back.entries[0];
+        let frame = m.bearer.sock.umem.slice(desc.addr, desc.len as usize).unwrap();
+        assert_eq!(&frame[xdp_pkt::HDR_LEN_V4 - 2..xdp_pkt::HDR_LEN_V4], &[0, 0]);
+        let dec = xdp_pkt::decode_udp(frame, Some(40001), true).expect("RFC 768 zero csum");
+        assert_eq!(
+            &frame[dec.payload_offset..dec.payload_offset + dec.payload_len],
+            b"fast"
+        );
+    }
+
+    #[test]
+    fn tx_multibuffer_sg_jumbo_frame_splits_with_pkt_contd_and_reclaims() {
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 9000));
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40001));
+        let mut m = make_mock_bearer(local, peer);
+        m.bearer.sock.use_sg = true;
+        m.bearer.path_mtu = 9000;
+        let payload = vec![0x5Au8; 8900];
+        let total = xdp_pkt::HDR_LEN_V4 + payload.len(); // 8942 B -> 4096 + 4096 + 750
+        let free_before = m.bearer.tx_free.len();
+
+        assert_eq!(m.bearer.send(&payload, &peer).unwrap(), payload.len());
+        assert_eq!(m.bearer.tx_in_flight, 3);
+        assert_eq!(m.bearer.tx_free.len(), free_before - 3);
+
+        let d0 = m.tx_back.entries[0];
+        let d1 = m.tx_back.entries[1];
+        let d2 = m.tx_back.entries[2];
+        assert_eq!((d0.len, d0.options), (4096, super::super::af_xdp::XDP_PKT_CONTD));
+        assert_eq!((d1.len, d1.options), (4096, super::super::af_xdp::XDP_PKT_CONTD));
+        assert_eq!((d2.len, d2.options), (750, 0));
+
+        let mut reassembled = Vec::with_capacity(total);
+        for d in [d0, d1, d2] {
+            reassembled.extend_from_slice(m.bearer.sock.umem.slice(d.addr, d.len as usize).unwrap());
+        }
+        let dec = xdp_pkt::decode_udp(&reassembled, Some(40001), true).unwrap();
+        assert_eq!(&reassembled[dec.payload_offset..dec.payload_offset + dec.payload_len], &payload[..]);
+
+        for (i, d) in [d0, d1, d2].into_iter().enumerate() {
+            m.comp_back.entries[i] = d.addr;
+        }
+        m.comp_back.prod.store(3, Ordering::Release);
+        m.bearer.reap_comp();
+        assert_eq!(m.bearer.tx_in_flight, 0);
+        assert_eq!(m.bearer.tx_free.len(), free_before);
+    }
+
+    #[test]
+    fn rx_multibuffer_sg_jumbo_frame_reassembles_and_recycles_all_chunks() {
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 9000));
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40001));
+        let mut m = make_mock_bearer(local, peer);
+        m.bearer.sock.use_sg = true;
+        m.bearer.path_mtu = 9000;
+        let payload: Vec<u8> = (0..8900).map(|i| (i & 0xff) as u8).collect();
+        let mut wire = vec![0u8; xdp_pkt::HDR_LEN_V4 + payload.len()];
+        let n = xdp_pkt::encode_udp(&mut wire, DST_MAC, SRC_MAC, peer, local, &payload, true).unwrap();
+
+        let mut off = 0usize;
+        let mut slot = 0usize;
+        while off < n {
+            let take = (4096).min(n - off);
+            let bid = slot as u16;
+            m.bearer.rx_slots.on_publish(bid);
+            let addr = m.bearer.sock.umem.frame_addr(bid as u32).unwrap();
+            m.bearer.sock.umem.slice_mut(addr, take).unwrap().copy_from_slice(&wire[off..off + take]);
+            let options = if off + take < n {
+                super::super::af_xdp::XDP_PKT_CONTD
+            } else {
+                0
+            };
+            m.rx_back.entries[slot] = XdpDesc { addr, len: take as u32, options };
+            off += take;
+            slot += 1;
+        }
+        assert_eq!(slot, 3);
+        m.rx_back.prod.store(3, Ordering::Release);
+
+        let (owned, src) = m.bearer.poll_recv_owned().unwrap().expect("sg packet");
+        assert_eq!(src, peer);
+        assert_eq!(owned.as_slice(), &payload[..]);
+        assert!(m.bearer.rx_recycle.len() >= 3);
+        m.bearer.recycle_owned(owned);
     }
 }

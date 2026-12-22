@@ -29,6 +29,7 @@ pub mod iouring_udp;
 pub mod iouring_batch;
 pub mod metrics;
 pub mod mux;
+pub mod reuseport_bpf;
 pub mod xdp_pkt;
 #[cfg(feature = "dpdk")]
 pub mod dpdk;
@@ -45,6 +46,10 @@ pub use iouring_batch::{
     UDP_PAYLOAD_MAX,
 };
 pub use mux::{MuxBearer, MUX_QUEUE_CAP};
+pub use reuseport_bpf::{
+    attach_reuseport_cbpf, bind_reuseport_udp, build_reuseport_cbpf, validate_lane_count,
+    MAX_REUSEPORT_LANES, SESSION_ID_BYTE_OFFSET, UDP_HEADER_LEN,
+};
 #[cfg(feature = "dpdk")]
 pub use dpdk::DPDKBearer;
 
@@ -101,15 +106,20 @@ pub type RecycleQueue = std::sync::Arc<
     std::sync::Mutex<std::collections::VecDeque<reactor_core::buf::Buf>>,
 >;
 
+enum RecvBacking {
+    Arena(reactor_core::buf::Buf),
+    Owned(Vec<u8>),
+}
+
 pub struct OwnedRecv {
-    /// The arena buffer. `None` only between `Drop` queueing it and
+    /// Backing storage. `None` only between `Drop` queueing it and
     /// the struct being torn down, so `Drop` can move it out safely.
-    buf: Option<reactor_core::buf::Buf>,
+    buf: Option<RecvBacking>,
     recycle: Option<RecycleQueue>,
     /// `bytes::Buf` read cursor (from_owner consumers only; the
     /// inherent `as_slice` always reads the whole datagram).
     pos: usize,
-    /// Payload offset inside the arena buffer: the bearer's
+    /// Payload offset inside the backing buffer: the bearer's
     /// receive header (peer name etc.) sits in front of the
     /// datagram. `as_slice` presents the datagram-relative view
     /// `&buf[start..]`, so no header-strip copy is needed.
@@ -122,7 +132,7 @@ impl OwnedRecv {
     /// out; `as_slice` reads exactly the datagram.
     pub fn new(buf: reactor_core::buf::Buf) -> Self {
         Self {
-            buf: Some(buf),
+            buf: Some(RecvBacking::Arena(buf)),
             recycle: None,
             pos: 0,
             start: 0,
@@ -135,7 +145,20 @@ impl OwnedRecv {
     /// datagram span.
     pub fn new_at(buf: reactor_core::buf::Buf, start: usize) -> Self {
         Self {
-            buf: Some(buf),
+            buf: Some(RecvBacking::Arena(buf)),
+            recycle: None,
+            pos: 0,
+            start,
+        }
+    }
+
+    /// Wrap a heap-owned datagram buffer (e.g., assembled from
+    /// multi-buffer AF_XDP `XDP_USE_SG` fragments whose UMEM chunks
+    /// were already recycled back to the fill ring) whose payload
+    /// starts at `start`.
+    pub fn from_vec(buf: Vec<u8>, start: usize) -> Self {
+        Self {
+            buf: Some(RecvBacking::Owned(buf)),
             recycle: None,
             pos: 0,
             start,
@@ -149,21 +172,32 @@ impl OwnedRecv {
         self.recycle = Some(q);
     }
 
+    /// Take the arena buffer handle out of this `OwnedRecv` for
+    /// `recycle_owned`: returns `None` for heap-owned buffers whose
+    /// UMEM chunks were already recycled.
+    pub(crate) fn try_into_buf(mut self) -> Option<reactor_core::buf::Buf> {
+        match self.buf.take() {
+            Some(RecvBacking::Arena(buf)) => Some(buf),
+            _ => None,
+        }
+    }
+
     /// Take the buffer handle out of this `OwnedRecv` for
     /// `recycle_owned`: the handle is returned on the caller's
     /// thread, where freeing and republishing happen together.
-    pub(crate) fn into_buf(mut self) -> reactor_core::buf::Buf {
-        self.buf
-            .take()
-            .expect("OwnedRecv always holds its buffer until drop")
+    pub(crate) fn into_buf(self) -> reactor_core::buf::Buf {
+        self.try_into_buf()
+            .expect("OwnedRecv holds an arena buffer until drop")
     }
 
     /// The datagram's bytes, read in place (no copy). The span
     /// starts at the recorded payload offset, so callers index
     /// datagram-relative exactly as after a header-strip copy.
     pub fn as_slice(&self) -> &[u8] {
-        let buf = self.buf.as_ref().expect("buffer present until drop");
-        &buf.as_slice()[self.start..]
+        match self.buf.as_ref().expect("buffer present until drop") {
+            RecvBacking::Arena(buf) => &buf.as_slice()[self.start..],
+            RecvBacking::Owned(buf) => &buf[self.start..],
+        }
     }
 }
 
@@ -179,7 +213,7 @@ impl Drop for OwnedRecv {
         // next completion naming it was taken as a fresh buffer and
         // the buffer ended up owned twice and published twice.
         if let Some(q) = &self.recycle {
-            if let Some(buf) = self.buf.take() {
+            if let Some(RecvBacking::Arena(buf)) = self.buf.take() {
                 if let Ok(mut l) = q.lock() {
                     l.push_back(buf);
                 }
