@@ -179,6 +179,10 @@ pub struct ClusterMap {
     pub nodes: BTreeMap<NodeId, NodeRecord>,
     pub pools: BTreeMap<PoolId, Pool>,
     pub acting_overrides: BTreeMap<(PoolId, PgId), Vec<DeviceId>>,
+    #[serde(default)]
+    pub kv: BTreeMap<String, crate::kv::KvEntry>,
+    #[serde(default)]
+    pub leases: BTreeMap<String, crate::kv::LeaseRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +226,16 @@ pub enum CnodeCommand {
         pool_id: PoolId,
         pg_id: PgId,
     },
+    AcquireLease {
+        key: String,
+        owner: NodeId,
+        lease_until_ms: u64,
+        now_ms: u64,
+    },
+    KvTxn {
+        compares: Vec<crate::kv::KvCompare>,
+        ops: Vec<crate::kv::KvOp>,
+    },
     NoOp,
 }
 
@@ -244,6 +258,14 @@ pub enum MapError {
     InvalidProtection(String),
     #[error("default protection is not in allowed_protections")]
     DefaultProtectionNotAllowed,
+    #[error("lease {key:?} held by node {holder} until {until_ms}")]
+    LeaseHeld {
+        key: String,
+        holder: NodeId,
+        until_ms: u64,
+    },
+    #[error("kv transaction failed: {0}")]
+    TxnFailed(String),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -256,6 +278,8 @@ impl ClusterMap {
             nodes: BTreeMap::new(),
             pools: BTreeMap::new(),
             acting_overrides: BTreeMap::new(),
+            kv: BTreeMap::new(),
+            leases: BTreeMap::new(),
         }
     }
 
@@ -349,6 +373,9 @@ impl ClusterMap {
                         changed = true;
                     }
                 }
+                if crate::kv::expire_leases(&mut self.leases, now_ms) {
+                    changed = true;
+                }
             }
             CnodeCommand::SetNodeState { node_id, state } => {
                 let node = self
@@ -427,6 +454,23 @@ impl ClusterMap {
                 if self.acting_overrides.remove(&(pool_id, pg_id)).is_some() {
                     changed = true;
                 }
+            }
+            CnodeCommand::AcquireLease {
+                key,
+                owner,
+                lease_until_ms,
+                now_ms,
+            } => {
+                changed = crate::kv::acquire_lease(
+                    &mut self.leases,
+                    key,
+                    owner,
+                    lease_until_ms,
+                    now_ms,
+                )?;
+            }
+            CnodeCommand::KvTxn { compares, ops } => {
+                changed = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
             }
             CnodeCommand::NoOp => {}
         }

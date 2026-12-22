@@ -2,11 +2,14 @@
 //!
 //! See `docs/design/cnode.md` for architecture, hierarchies, and phased rollout.
 
+pub mod kv;
 pub mod map;
 pub mod node;
 pub mod placement;
 pub mod raft_store;
 pub mod wire;
+
+pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 
 pub use map::{
     ChunkId, ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, DriveCaps,

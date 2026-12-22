@@ -2,6 +2,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cnode::kv::{KvCompare, KvOp};
 use cnode::map::{
     ClusterMap, CnodeCommand, DeviceRecord, DeviceState, DriveCaps, FailureDomain, PoolPolicy,
     ProtectionSpec,
@@ -351,6 +352,260 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
     let rm_payload = serde_json::to_vec(&rm_req).unwrap();
     let res = rpc_call(leader_addr, OP_CONF_CHANGE, &rm_payload, Duration::from_secs(5));
     assert!(res.is_ok(), "OP_CONF_CHANGE RemoveVoter failed: {res:?}");
+
+    for (_, _, data_path, mut h) in handles {
+        h.join();
+        let _ = std::fs::remove_file(data_path);
+    }
+}
+
+#[test]
+fn three_node_raft_kv_lease_and_txn_failover() {
+    let addrs: Vec<(u64, SocketAddr)> = (1..=3).map(|id| (id, pick_free_udp_addr())).collect();
+    let anchor = Anchor {
+        cluster_uuid: 0x0102_0304_0506_0708,
+        peers: addrs
+            .iter()
+            .map(|&(id, addr)| AnchorPeer {
+                id,
+                addr: addr.to_string(),
+            })
+            .collect(),
+        auth_token: None,
+    };
+
+    let mut handles: Vec<(u64, SocketAddr, PathBuf, CnodeHandle)> = Vec::new();
+    for &(id, addr) in &addrs {
+        let data_path = temp_data_path(&format!("kv-failover-{id}"));
+        let cfg = CnodeConfig::new(id, anchor.clone(), data_path.clone(), addr);
+        let handle = CnodeServer::spawn(cfg).expect("spawn cnode");
+        handles.push((id, handle.addr(), data_path, handle));
+    }
+
+    // 1. Wait for initial leader election.
+    let node_list: Vec<(u64, SocketAddr)> = handles.iter().map(|(id, a, _, _)| (*id, *a)).collect();
+    let (leader_id, leader_addr) = wait_for_leader(&node_list, Duration::from_secs(10));
+
+    // 2. Acquire a lease for owner 101.
+    let now_ms = unix_now_ms();
+    let lease_until_ms = now_ms + 5_000;
+    let acq = CnodeCommand::AcquireLease {
+        key: "lock/alpha".to_string(),
+        owner: 101,
+        lease_until_ms,
+        now_ms,
+    };
+    let res = rpc_call(
+        leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&acq).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "AcquireLease failed: {res:?}");
+
+    // Another owner cannot steal the active lease.
+    let steal = CnodeCommand::AcquireLease {
+        key: "lock/alpha".to_string(),
+        owner: 102,
+        lease_until_ms: lease_until_ms + 5_000,
+        now_ms: now_ms + 100,
+    };
+    let res = rpc_call(
+        leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&steal).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_err(), "active lease should reject steal: {res:?}");
+
+    // 3. Execute multi-key KvTxn with NotExists and LeaseEpochEq.
+    let txn1 = CnodeCommand::KvTxn {
+        compares: vec![
+            KvCompare::NotExists("k1".to_string()),
+            KvCompare::NotExists("k2".to_string()),
+            KvCompare::LeaseEpochEq {
+                lease_key: "lock/alpha".to_string(),
+                epoch: 1,
+            },
+        ],
+        ops: vec![
+            KvOp::Put {
+                key: "k1".to_string(),
+                value: b"v1".to_vec(),
+                lease_key: Some("lock/alpha".to_string()),
+            },
+            KvOp::Put {
+                key: "k2".to_string(),
+                value: b"v2".to_vec(),
+                lease_key: Some("lock/alpha".to_string()),
+            },
+        ],
+    };
+    let res = rpc_call(
+        leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&txn1).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "initial multi-key KvTxn failed: {res:?}");
+
+    // Update k1 guarded by VersionEq and LeaseEpochEq.
+    let txn2 = CnodeCommand::KvTxn {
+        compares: vec![
+            KvCompare::VersionEq {
+                key: "k1".to_string(),
+                version: 1,
+            },
+            KvCompare::LeaseEpochEq {
+                lease_key: "lock/alpha".to_string(),
+                epoch: 1,
+            },
+        ],
+        ops: vec![KvOp::Put {
+            key: "k1".to_string(),
+            value: b"v1-updated".to_vec(),
+            lease_key: Some("lock/alpha".to_string()),
+        }],
+    };
+    let res = rpc_call(
+        leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&txn2).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "VersionEq KvTxn failed: {res:?}");
+
+    // Verify zombie LeaseEpochEq rejection (stale/wrong epoch 0).
+    let zombie_txn = CnodeCommand::KvTxn {
+        compares: vec![KvCompare::LeaseEpochEq {
+            lease_key: "lock/alpha".to_string(),
+            epoch: 0,
+        }],
+        ops: vec![KvOp::Put {
+            key: "k1".to_string(),
+            value: b"zombie".to_vec(),
+            lease_key: Some("lock/alpha".to_string()),
+        }],
+    };
+    let res = rpc_call(
+        leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&zombie_txn).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_err(), "zombie LeaseEpochEq must be rejected");
+
+    // 4. Kill the Raft leader and wait for a new leader among the remaining 2 nodes.
+    let pos = handles
+        .iter()
+        .position(|(id, _, _, _)| *id == leader_id)
+        .expect("leader in handles");
+    let (_, _, dead_data, mut dead_handle) = handles.remove(pos);
+    dead_handle.join();
+    let _ = std::fs::remove_file(dead_data);
+
+    let remaining: Vec<(u64, SocketAddr)> = handles.iter().map(|(id, a, _, _)| (*id, *a)).collect();
+    let (new_leader_id, new_leader_addr) = wait_for_leader(&remaining, Duration::from_secs(10));
+    assert_ne!(new_leader_id, leader_id, "must elect a different leader");
+
+    // 5. Verify all KV entries and monotonic lease_epoch survived failover.
+    let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
+        .expect("OP_GET_MAP on new leader");
+    let map: ClusterMap = serde_json::from_slice(&map_bytes).expect("decode ClusterMap");
+    assert_eq!(map.kv.get("k1").map(|e| e.value.as_slice()), Some(b"v1-updated".as_slice()));
+    assert_eq!(map.kv.get("k1").map(|e| e.version), Some(2));
+    assert_eq!(map.kv.get("k2").map(|e| e.value.as_slice()), Some(b"v2".as_slice()));
+    assert_eq!(map.kv.get("k2").map(|e| e.version), Some(1));
+    let lease = map.leases.get("lock/alpha").expect("lease missing after failover");
+    assert_eq!(lease.owner, Some(101));
+    assert_eq!(lease.lease_epoch, 1);
+
+    // 6. ExpireLeases on the new leader.
+    let expire = CnodeCommand::ExpireLeases {
+        now_ms: lease_until_ms,
+    };
+    let res = rpc_call(
+        new_leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&expire).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "ExpireLeases failed: {res:?}");
+
+    let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
+        .expect("OP_GET_MAP after ExpireLeases");
+    let map: ClusterMap = serde_json::from_slice(&map_bytes).expect("decode ClusterMap");
+    let lease = map.leases.get("lock/alpha").expect("lease record should remain after expiry");
+    assert_eq!(lease.owner, None);
+    assert_eq!(lease.lease_epoch, 1, "lease_epoch must stay monotonic on expiry");
+
+    // 7. Take over the lease on the new leader as owner 102.
+    let takeover = CnodeCommand::AcquireLease {
+        key: "lock/alpha".to_string(),
+        owner: 102,
+        lease_until_ms: lease_until_ms + 10_000,
+        now_ms: lease_until_ms,
+    };
+    let res = rpc_call(
+        new_leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&takeover).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "lease takeover failed: {res:?}");
+
+    let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
+        .expect("OP_GET_MAP after takeover");
+    let map: ClusterMap = serde_json::from_slice(&map_bytes).expect("decode ClusterMap");
+    let lease = map.leases.get("lock/alpha").expect("lease missing after takeover");
+    assert_eq!(lease.owner, Some(102));
+    assert_eq!(lease.lease_epoch, 2, "lease_epoch must increment on takeover");
+
+    // 8. Verify old epoch 1 is still fenced via KvTxn LeaseEpochEq.
+    let fenced_txn = CnodeCommand::KvTxn {
+        compares: vec![KvCompare::LeaseEpochEq {
+            lease_key: "lock/alpha".to_string(),
+            epoch: 1,
+        }],
+        ops: vec![KvOp::Put {
+            key: "k1".to_string(),
+            value: b"stale-owner-101".to_vec(),
+            lease_key: Some("lock/alpha".to_string()),
+        }],
+    };
+    let res = rpc_call(
+        new_leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&fenced_txn).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_err(), "old epoch 1 must be fenced after takeover");
+
+    // New epoch 2 succeeds.
+    let fresh_txn = CnodeCommand::KvTxn {
+        compares: vec![KvCompare::LeaseEpochEq {
+            lease_key: "lock/alpha".to_string(),
+            epoch: 2,
+        }],
+        ops: vec![KvOp::Put {
+            key: "k1".to_string(),
+            value: b"owner-102".to_vec(),
+            lease_key: Some("lock/alpha".to_string()),
+        }],
+    };
+    let res = rpc_call(
+        new_leader_addr,
+        OP_PROPOSE,
+        &serde_json::to_vec(&fresh_txn).unwrap(),
+        Duration::from_secs(5),
+    );
+    assert!(res.is_ok(), "new epoch 2 KvTxn failed: {res:?}");
+
+    let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
+        .expect("OP_GET_MAP after fresh txn");
+    let map: ClusterMap = serde_json::from_slice(&map_bytes).expect("decode ClusterMap");
+    assert_eq!(map.kv.get("k1").map(|e| e.value.as_slice()), Some(b"owner-102".as_slice()));
+    assert_eq!(map.kv.get("k1").map(|e| e.version), Some(3));
 
     for (_, _, data_path, mut h) in handles {
         h.join();
