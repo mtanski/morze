@@ -78,6 +78,12 @@ pub enum WalOp {
         inode: InodeId,
         now_ms: u64,
     },
+    ReplaceExtents {
+        inode: InodeId,
+        expected_extents_len: usize,
+        new_extents: Vec<FileExtent>,
+        now_ms: u64,
+    },
     InstallDelegation {
         parent: InodeId,
         name: String,

@@ -570,6 +570,24 @@ impl LfsServer {
                 engine.seal_file(inode, mtime_ms, &self.store)?;
                 Ok(FsResponse::SealFile)
             }
+            FsRequest::ReplaceExtents {
+                shard_id,
+                inode,
+                expected_extents_len,
+                new_extents,
+                now_ms: req_now,
+            } => {
+                self.ensure_shard(shard_id, now)?;
+                let engine = self.shards.get_mut(&shard_id).expect("shard present");
+                let old_extents = engine.replace_extents(
+                    inode,
+                    expected_extents_len,
+                    new_extents,
+                    req_now,
+                    &self.store,
+                )?;
+                Ok(FsResponse::ReplaceExtents(old_extents))
+            }
             FsRequest::Checkpoint { shard_id } => {
                 let ckpt_chunk = self.next_chunk_id();
                 let new_wal = self.next_chunk_id();

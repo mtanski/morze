@@ -191,6 +191,14 @@ enum FsAction {
     },
     /// List filesystem shards
     Shards,
+    /// Re-encode a sealed file in-place under a target protection spec
+    Reencode {
+        /// Absolute file path
+        path: String,
+        /// Target protection spec (e.g. rep:3:2 or ec:5:2:4096)
+        #[arg(long)]
+        protection: String,
+    },
     /// Run cluster-wide filesystem consistency check
     Check,
 }
@@ -217,7 +225,10 @@ enum PoolAction {
         /// Erasure coding spec K+M (e.g. 8+2)
         #[arg(long)]
         ec: Option<String>,
-        /// Comma-separated allowed protection specs (e.g. 3/2,3/3,8+2)
+        /// Default protection spec (e.g. rep:3:2 or ec:5:2:4096)
+        #[arg(long, conflicts_with_all = ["rep", "ec"])]
+        default_protection: Option<String>,
+        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096 or 3/2,8+2)
         #[arg(long, value_delimiter = ',')]
         allowed: Vec<String>,
     },
@@ -284,6 +295,65 @@ fn parse_ec(s: &str) -> Result<ProtectionSpec, String> {
     };
     spec.validate().map_err(|e| e.to_string())?;
     Ok(spec)
+}
+
+fn parse_protection_spec(s: &str) -> Result<ProtectionSpec, String> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("rep:") {
+        let mut parts = rest.split(':');
+        let n_str = parts
+            .next()
+            .ok_or_else(|| format!("invalid protection spec '{s}': expected rep:<n>:<w>"))?;
+        let w_str = parts
+            .next()
+            .ok_or_else(|| format!("invalid protection spec '{s}': expected rep:<n>:<w>"))?;
+        if parts.next().is_some() {
+            return Err(format!(
+                "invalid protection spec '{s}': expected rep:<n>:<w>"
+            ));
+        }
+        let n: u8 = n_str
+            .parse()
+            .map_err(|_| format!("invalid replication factor '{n_str}' in '{s}'"))?;
+        let w: u8 = w_str
+            .parse()
+            .map_err(|_| format!("invalid write quorum '{w_str}' in '{s}'"))?;
+        let spec = ProtectionSpec::Replicate { n, w };
+        spec.validate().map_err(|e| e.to_string())?;
+        Ok(spec)
+    } else if let Some(rest) = s.strip_prefix("ec:") {
+        let mut parts = rest.split(':');
+        let k_str = parts.next().ok_or_else(|| {
+            format!("invalid protection spec '{s}': expected ec:<k>:<m>:<stripe_unit>")
+        })?;
+        let m_str = parts.next().ok_or_else(|| {
+            format!("invalid protection spec '{s}': expected ec:<k>:<m>:<stripe_unit>")
+        })?;
+        let su_str = parts.next().ok_or_else(|| {
+            format!("invalid protection spec '{s}': expected ec:<k>:<m>:<stripe_unit>")
+        })?;
+        if parts.next().is_some() {
+            return Err(format!(
+                "invalid protection spec '{s}': expected ec:<k>:<m>:<stripe_unit>"
+            ));
+        }
+        let k: u8 = k_str
+            .parse()
+            .map_err(|_| format!("invalid data shards '{k_str}' in '{s}'"))?;
+        let m: u8 = m_str
+            .parse()
+            .map_err(|_| format!("invalid parity shards '{m_str}' in '{s}'"))?;
+        let stripe_unit: u32 = su_str
+            .parse()
+            .map_err(|_| format!("invalid stripe_unit '{su_str}' in '{s}'"))?;
+        let spec = ProtectionSpec::Ec { k, m, stripe_unit };
+        spec.validate().map_err(|e| e.to_string())?;
+        Ok(spec)
+    } else if s.contains('+') {
+        parse_ec(s)
+    } else {
+        parse_rep(s)
+    }
 }
 
 fn parse_protection(rep: &Option<String>, ec: &Option<String>) -> Result<Option<ProtectionSpec>, String> {
@@ -457,25 +527,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 domain,
                 rep,
                 ec,
+                default_protection,
                 allowed,
             } => {
-                let protection = parse_protection(rep, ec)?
-                    .unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 });
+                let protection = if let Some(ref dp) = default_protection {
+                    parse_protection_spec(dp)?
+                } else {
+                    parse_protection(rep, ec)?.unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
+                };
                 let mut allowed_protections = Vec::new();
                 for spec_str in allowed {
                     let s = spec_str.trim();
                     if s.is_empty() {
                         continue;
                     }
-                    let parsed = if s.contains('+') {
-                        parse_protection(&None, &Some(s.to_string()))?
-                    } else {
-                        parse_protection(&Some(s.to_string()), &None)?
-                    };
-                    if let Some(p) = parsed {
-                        if !allowed_protections.contains(&p) {
-                            allowed_protections.push(p);
-                        }
+                    let p = parse_protection_spec(s)?;
+                    if !allowed_protections.contains(&p) {
+                        allowed_protections.push(p);
                     }
                 }
                 if !allowed_protections.contains(&protection) {
@@ -991,6 +1059,23 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                         s.leader_lfsnode
                     );
                 }
+            }
+        }
+        FsAction::Reencode { path, protection } => {
+            let spec = parse_protection_spec(protection)?;
+            fs_client
+                .reencode_file(path, spec)
+                .map_err(|e| format!("fs reencode failed: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "path": path,
+                        "protection": format_protection(&spec),
+                    })
+                );
+            } else {
+                println!("reencoded {path} to {}", format_protection(&spec));
             }
         }
         FsAction::Check => {

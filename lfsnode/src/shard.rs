@@ -457,6 +457,17 @@ impl ShardEngine {
                     node.meta.ctime_ms = *now_ms;
                 }
             }
+            WalOp::ReplaceExtents {
+                inode,
+                expected_extents_len: _,
+                new_extents,
+                now_ms,
+            } => {
+                if let Some(node) = self.inodes.get_mut(inode) {
+                    node.extents = new_extents.clone();
+                    node.meta.ctime_ms = *now_ms;
+                }
+            }
             WalOp::InstallDelegation {
                 parent,
                 name,
@@ -864,6 +875,44 @@ impl ShardEngine {
         }
         self.commit_wal(WalOp::SealFile { inode, now_ms }, store)?;
         Ok(())
+    }
+
+    /// Atomically replace all extents of a sealed file and return the replaced
+    /// extents so the caller can delete their backing chunks post-commit.
+    pub fn replace_extents(
+        &mut self,
+        inode: InodeId,
+        expected_extents_len: usize,
+        new_extents: Vec<FileExtent>,
+        now_ms: u64,
+        store: &dyn ShardStore,
+    ) -> Result<Vec<FileExtent>, FsError> {
+        let node = self.stat(inode)?;
+        if node.kind != InodeKind::File {
+            return Err(FsError::NotAFile(inode));
+        }
+        if node.extents.iter().any(|e| !e.sealed) {
+            return Err(FsError::InvalidState(format!(
+                "cannot replace extents on inode {inode}: unsealed extent present"
+            )));
+        }
+        if node.extents.len() != expected_extents_len {
+            return Err(FsError::InvalidState(format!(
+                "extent count mismatch on inode {inode}: expected {expected_extents_len}, got {}",
+                node.extents.len()
+            )));
+        }
+        let old_extents = node.extents.clone();
+        self.commit_wal(
+            WalOp::ReplaceExtents {
+                inode,
+                expected_extents_len,
+                new_extents,
+                now_ms,
+            },
+            store,
+        )?;
+        Ok(old_extents)
     }
 
     /// Write an immutable checkpoint chunk, update `cnode` (fenced by `lease_epoch`),

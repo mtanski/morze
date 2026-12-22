@@ -239,7 +239,7 @@ impl ReadHandle {
                 FsClientError::Fs(format!("range read length {req_len} exceeds u32::MAX"))
             })?;
             let prot = fs_prot_to_snode(&ext.protection);
-            let slice = fs.snode.get_range_replicated(
+            let slice = fs.snode.get_range_protected(
                 ext.pool_id,
                 ext.chunk_id,
                 chunk_off,
@@ -566,7 +566,7 @@ impl FsClient {
             if ext.len > 0 {
                 let prot = fs_prot_to_snode(&ext.protection);
                 self.snode
-                    .delete_replicated(ext.pool_id, ext.chunk_id, &prot)?;
+                    .delete_protected(ext.pool_id, ext.chunk_id, &prot)?;
                 deleted += 1;
             }
         }
@@ -610,7 +610,7 @@ impl FsClient {
                         let prot = fs_prot_to_snode(&ext.protection);
                         let _ = self
                             .snode
-                            .delete_replicated(ext.pool_id, ext.chunk_id, &prot);
+                            .delete_protected(ext.pool_id, ext.chunk_id, &prot);
                     }
                 }
                 Ok(())
@@ -698,9 +698,16 @@ impl FsClient {
         let chunk_id = self.next_chunk_id();
         self.snode.refresh_map()?;
         if !data.is_empty() {
-            self.snode
-                .append_replicated(pool_id, chunk_id, 0, data, &prot)?;
-            self.snode.seal_replicated(pool_id, chunk_id, &prot)?;
+            match prot {
+                ProtectionSpec::Replicate { .. } => {
+                    self.snode
+                        .append_replicated(pool_id, chunk_id, 0, data, &prot)?;
+                    self.snode.seal_replicated(pool_id, chunk_id, &prot)?;
+                }
+                ProtectionSpec::Ec { .. } => {
+                    self.snode.put_protected(pool_id, chunk_id, data, &prot)?;
+                }
+            }
         }
 
         let extent = FileExtent {
@@ -968,7 +975,7 @@ impl FsClient {
             let prot = fs_prot_to_snode(&ext.protection);
             let chunk = self
                 .snode
-                .get_replicated(ext.pool_id, ext.chunk_id, &prot)?;
+                .get_protected(ext.pool_id, ext.chunk_id, &prot)?;
             let start = ext.chunk_offset as usize;
             let end = start.saturating_add(ext.len as usize);
             if end > chunk.len() {
@@ -1000,6 +1007,130 @@ impl FsClient {
             FsResponse::SealFile => Ok(()),
             _ => Err(FsClientError::UnexpectedReply("expected SealFile")),
         }
+    }
+
+    /// Re-encode a sealed file in-place to `target_protection`:
+    /// 1. Stat the file and verify all existing extents are sealed.
+    /// 2. Read the file's logical bytes from `snode`.
+    /// 3. Write a new chunk under `target_protection` via `put_protected`.
+    /// 4. Atomically swap extents via `FsRequest::ReplaceExtents` on `lfsnode`.
+    /// 5. Delete the replaced old extents via `delete_protected` only after the swap commits.
+    pub fn reencode_file(
+        &mut self,
+        path: &str,
+        target_protection: ProtectionSpec,
+    ) -> Result<(), FsClientError> {
+        let (shard_id, inode) = self.resolve_path(path)?;
+        let cur = match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
+            FsResponse::Stat(ino) => ino,
+            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
+        };
+        if cur.extents.iter().any(|e| !e.sealed) {
+            return Err(FsClientError::Fs(format!(
+                "cannot reencode {path}: file has unsealed extent(s)"
+            )));
+        }
+
+        let pool_id = if let Some(ext) = cur.extents.first() {
+            ext.pool_id
+        } else {
+            let resolved = match self.call_shard(
+                shard_id,
+                FsRequest::GetDirSettings {
+                    shard_id,
+                    dir: inode,
+                },
+            )? {
+                FsResponse::GetDirSettings(s) => s,
+                _ => return Err(FsClientError::UnexpectedReply("expected GetDirSettings")),
+            };
+            match resolved.pool_id {
+                Some(p) => p,
+                None => self.root_meta_pool_id()?,
+            }
+        };
+
+        self.snode.refresh_map()?;
+        let mut data = vec![0u8; cur.meta.size as usize];
+        for ext in &cur.extents {
+            if ext.len == 0 {
+                continue;
+            }
+            let prot = fs_prot_to_snode(&ext.protection);
+            let chunk = self
+                .snode
+                .get_protected(ext.pool_id, ext.chunk_id, &prot)?;
+            let start = ext.chunk_offset as usize;
+            let end = start.saturating_add(ext.len as usize);
+            if end > chunk.len() {
+                return Err(FsClientError::Fs(format!(
+                    "chunk {} too short: need {end}, got {}",
+                    ext.chunk_id,
+                    chunk.len()
+                )));
+            }
+            let dst_start = ext.file_offset as usize;
+            let dst_end = dst_start.saturating_add(ext.len as usize);
+            if dst_end <= data.len() {
+                data[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
+            }
+        }
+
+        let new_chunk_id = self.next_chunk_id();
+        let new_extents = if !data.is_empty() {
+            self.snode
+                .put_protected(pool_id, new_chunk_id, &data, &target_protection)?;
+            vec![FileExtent {
+                file_offset: 0,
+                len: data.len() as u64,
+                pool_id,
+                chunk_id: new_chunk_id,
+                chunk_offset: 0,
+                protection: snode_prot_to_fs(&target_protection),
+                sealed: true,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let old_extents = match self.call_shard(
+            shard_id,
+            FsRequest::ReplaceExtents {
+                shard_id,
+                inode,
+                expected_extents_len: cur.extents.len(),
+                new_extents,
+                now_ms: now_ms(),
+            },
+        ) {
+            Ok(FsResponse::ReplaceExtents(old)) => old,
+            Ok(_) => {
+                if !data.is_empty() {
+                    let _ = self
+                        .snode
+                        .delete_protected(pool_id, new_chunk_id, &target_protection);
+                }
+                return Err(FsClientError::UnexpectedReply("expected ReplaceExtents"));
+            }
+            Err(e) => {
+                if !data.is_empty() {
+                    let _ = self
+                        .snode
+                        .delete_protected(pool_id, new_chunk_id, &target_protection);
+                }
+                return Err(e);
+            }
+        };
+
+        for ext in &old_extents {
+            if ext.len > 0 {
+                let prot = fs_prot_to_snode(&ext.protection);
+                let _ = self
+                    .snode
+                    .delete_protected(ext.pool_id, ext.chunk_id, &prot);
+            }
+        }
+        Ok(())
     }
 
     /// Split a directory into a new delegated shard `child_shard`.

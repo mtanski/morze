@@ -149,6 +149,13 @@ pub enum FsRequest {
         inode: InodeId,
         mtime_ms: u64,
     },
+    ReplaceExtents {
+        shard_id: FsShardId,
+        inode: InodeId,
+        expected_extents_len: usize,
+        new_extents: Vec<FileExtent>,
+        now_ms: u64,
+    },
     Checkpoint {
         shard_id: FsShardId,
     },
@@ -189,6 +196,7 @@ pub enum FsResponse {
     CommitRollingAppend,
     CommitTailAppend,
     SealFile,
+    ReplaceExtents(Vec<FileExtent>),
     Checkpoint(ChunkId),
     SplitSubtree,
     PrepareMerge(SubtreeSnapshotWire),

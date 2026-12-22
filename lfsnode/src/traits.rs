@@ -1,7 +1,7 @@
 //! Sans-IO storage and coordination traits used by both the deterministic
 //! simulator and the real `lfsnode` server binary.
 
-use cnode::{ChunkId, ClusterMap, CnodeCommand, MapEpoch, MapError, PoolId};
+use cnode::{ChunkId, ClusterMap, CnodeCommand, MapEpoch, MapError, PoolId, ProtectionSpec};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -46,6 +46,14 @@ pub trait ShardStore {
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError>;
     fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
     fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
+    fn chunk_len_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        _protection: &ProtectionSpec,
+    ) -> Result<u64, StoreError> {
+        self.chunk_len(pool_id, chunk_id)
+    }
     fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError>;
 }
 

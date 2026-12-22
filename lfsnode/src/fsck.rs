@@ -11,10 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cnode::{ChunkId, PoolId};
+use cnode::{ChunkId, PoolId, ProtectionSpec};
 
 use crate::log_bridge::load_manifest_from_map;
-use crate::model::{DirEntry, InodeKind};
+use crate::model::{DirEntry, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
 use crate::traits::{CoordClient, ShardStore};
@@ -57,6 +57,18 @@ pub struct FsckReport {
 impl FsckReport {
     pub fn is_clean(&self) -> bool {
         self.issues.is_empty()
+    }
+}
+
+fn fs_prot_to_cnode(p: &FsProtectionSpec) -> ProtectionSpec {
+    match p {
+        FsProtectionSpec::Replicate { n, w } => ProtectionSpec::Replicate { n: *n, w: *w },
+        FsProtectionSpec::Ec { k, m, stripe_unit } => ProtectionSpec::Ec {
+            k: *k,
+            m: *m,
+            stripe_unit: *stripe_unit,
+        },
+        FsProtectionSpec::Compose { tail, .. } => fs_prot_to_cnode(tail),
     }
 }
 
@@ -153,7 +165,8 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                     if need == 0 {
                         continue;
                     }
-                    match store.chunk_len(ext.pool_id, ext.chunk_id) {
+                    let prot = fs_prot_to_cnode(&ext.protection);
+                    match store.chunk_len_protected(ext.pool_id, ext.chunk_id, &prot) {
                         Ok(have) if have < need => {
                             report.issues.push(FsckIssue::TruncatedExtentChunk {
                                 shard_id,

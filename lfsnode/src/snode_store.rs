@@ -166,6 +166,25 @@ impl ShardStore for SnodeShardStore {
         self.get_chunk(pool_id, chunk_id).map(|b| b.len() as u64)
     }
 
+    fn chunk_len_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<u64, StoreError> {
+        match self
+            .inner
+            .borrow_mut()
+            .get_protected(pool_id, chunk_id, protection)
+        {
+            Ok(bytes) => Ok(bytes.len() as u64),
+            Err(ref e) if Self::is_not_found(e) => {
+                Err(StoreError::NotFound { pool_id, chunk_id })
+            }
+            Err(e) => Err(Self::map_err(e)),
+        }
+    }
+
     fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
         let addrs: Vec<SocketAddr> = {
             let client = self.inner.borrow();
