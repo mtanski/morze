@@ -1,0 +1,9 @@
+[package]
+name = "morze-placement"
+version = "0.1.0"
+edition = "2021"
+description = "Sans-IO hierarchical and overlapping failure-domain placement"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
