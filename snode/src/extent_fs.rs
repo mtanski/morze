@@ -220,6 +220,30 @@ impl FsBackend for ExtentFs {
         }
     }
 
+    fn pool_get_range(
+        &self,
+        pool_id: u32,
+        id: &[u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let (shard, cid) = self.shard_for(id);
+        let st = self.state_mut();
+        let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
+            Some(l) => l,
+            None => return Ok(None),
+        };
+        if offset >= total {
+            return Ok(Some(Vec::new()));
+        }
+        let read_len = len.min((total - offset) as usize);
+        match st.store.read_range_in_pool(shard, pool_id, cid, offset, read_len) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn pool_delete(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<bool> {
         let (shard, cid) = self.shard_for(id);
         match self.state_mut().store.delete_in_pool(shard, pool_id, cid) {
@@ -227,6 +251,25 @@ impl FsBackend for ExtentFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    fn pool_append(&self, pool_id: u32, id: &[u8; 16], offset: u64, body: &[u8]) -> io::Result<u64> {
+        let (shard, cid) = self.shard_for(id);
+        let st = self.state_mut();
+        st.store.drain_standby();
+        if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
+            st.store.create_in_pool(shard, pool_id, cid)?;
+        }
+        st.store.append_in_pool(shard, pool_id, cid, offset, body)
+    }
+
+    fn pool_seal(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<u64> {
+        let (shard, cid) = self.shard_for(id);
+        let st = self.state_mut();
+        st.store.seal_in_pool(shard, pool_id, cid)?;
+        st.store
+            .chunk_len_in_pool(shard, pool_id, cid)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))
     }
 
     fn pool_list(&self, pool_id: u32, cursor: u128, limit: usize) -> io::Result<Vec<u128>> {

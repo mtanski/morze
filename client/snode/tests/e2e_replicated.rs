@@ -15,7 +15,7 @@ use cnode::node::{CnodeHandle, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
 use morze_cnode_client::CnodeClient;
-use morze_snode_client::SnodeClient;
+use morze_snode_client::{SnodeClient, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED};
 
 struct ChildGuard(Vec<Child>);
 
@@ -147,14 +147,15 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // 3. Create pool 1 (Replicate 3/2, rack domain).
+    // 3. Create pool 1 (Replicate 3/2, also allowing 3/3, rack domain).
     let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let rep33 = ProtectionSpec::Replicate { n: 3, w: 3 };
     let policy = PoolPolicy {
         device_class: None,
         failure_domain_level: "rack".to_string(),
         flush_policy: FlushPolicy::Fsync,
         default_protection: rep32.clone(),
-        allowed_protections: vec![rep32.clone()],
+        allowed_protections: vec![rep32.clone(), rep33.clone()],
         max_bytes: None,
     };
     cnode_client
@@ -204,6 +205,60 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
         .output()
         .expect("run morze-ctl place");
     assert!(out_place.status.success(), "morze-ctl place failed: {out_place:?}");
+
+    // 4c. Replicated append + get + seal + error codes for both 3/2 and 3/3.
+    for (idx, prot) in [rep32.clone(), rep33.clone()].iter().enumerate() {
+        let chunk_id = 500 + idx as u128;
+        let b1 = vec![0x11u8 + idx as u8; 4096];
+        let b2 = vec![0x22u8 + idx as u8; 4096];
+        let b3 = vec![0x33u8 + idx as u8; 1024];
+
+        let len1 = snode_client
+            .append_replicated(1, chunk_id, 0, &b1, prot)
+            .expect("append block 1");
+        assert_eq!(len1, b1.len() as u64);
+
+        // Wrong offset must be rejected with CODE_OFFSET_MISMATCH.
+        match snode_client.append_replicated(1, chunk_id, 0, &b2, prot) {
+            Err(SnodeClientError::Rpc { code, .. }) => {
+                assert_eq!(code, CODE_OFFSET_MISMATCH);
+            }
+            other => panic!("expected CODE_OFFSET_MISMATCH for {prot:?}, got {other:?}"),
+        }
+
+        let len2 = snode_client
+            .append_replicated(1, chunk_id, len1, &b2, prot)
+            .expect("append block 2");
+        assert_eq!(len2, (b1.len() + b2.len()) as u64);
+
+        let len3 = snode_client
+            .append_replicated(1, chunk_id, len2, &b3, prot)
+            .expect("append block 3");
+        let total_len = (b1.len() + b2.len() + b3.len()) as u64;
+        assert_eq!(len3, total_len);
+
+        let mut expected = Vec::with_capacity(total_len as usize);
+        expected.extend_from_slice(&b1);
+        expected.extend_from_slice(&b2);
+        expected.extend_from_slice(&b3);
+        let got_appended = snode_client
+            .get_replicated(1, chunk_id, prot)
+            .expect("get_replicated appended chunk");
+        assert_eq!(got_appended, expected);
+
+        let final_len = snode_client
+            .seal_replicated(1, chunk_id, prot)
+            .expect("seal_replicated");
+        assert_eq!(final_len, total_len);
+
+        // Post-seal append must be rejected with CODE_SEALED.
+        match snode_client.append_replicated(1, chunk_id, total_len, b"late", prot) {
+            Err(SnodeClientError::Rpc { code, .. }) => {
+                assert_eq!(code, CODE_SEALED);
+            }
+            other => panic!("expected CODE_SEALED for {prot:?}, got {other:?}"),
+        }
+    }
 
     // 5. Kill 1 snode and verify 2/3 quorum survival for reads & new writes.
     let mut killed = snodes.0.pop().unwrap();

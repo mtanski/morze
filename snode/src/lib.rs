@@ -100,7 +100,7 @@ pub trait FsBackend: Send + Sync + 'static {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()>;
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>>;
     fn list(&self) -> io::Result<Vec<[u8; 16]>>;
-    /// Whether this backend supports durable pool-scoped chunk RPCs (`0x15..=0x18`).
+    /// Whether this backend supports durable pool-scoped chunk RPCs (`0x15..=0x1A`).
     fn supports_durable_pools(&self) -> bool {
         false
     }
@@ -116,6 +116,18 @@ pub trait FsBackend: Send + Sync + 'static {
             "durable pools unsupported",
         ))
     }
+    fn pool_get_range(
+        &self,
+        _pool_id: u32,
+        _id: &[u8; 16],
+        _offset: u64,
+        _len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
     fn pool_delete(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -123,6 +135,24 @@ pub trait FsBackend: Send + Sync + 'static {
         ))
     }
     fn pool_list(&self, _pool_id: u32, _cursor: u128, _limit: usize) -> io::Result<Vec<u128>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_append(
+        &self,
+        _pool_id: u32,
+        _id: &[u8; 16],
+        _offset: u64,
+        _body: &[u8],
+    ) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_seal(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<u64> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "durable pools unsupported",
@@ -1017,6 +1047,23 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         lane_count,
     }));
     server.add_handler(Box::new(PoolDelete {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolAppend {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        fence: Arc::clone(&fence),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolSeal {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        fence: Arc::clone(&fence),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolGetRange {
         fs,
         table: pool_table,
         lane_count,
@@ -1030,6 +1077,14 @@ pub const OP_POOL_PUT: u8 = 0x15;
 pub const OP_POOL_GET: u8 = 0x16;
 pub const OP_POOL_LIST: u8 = 0x17;
 pub const OP_POOL_DELETE: u8 = 0x18;
+pub const OP_POOL_APPEND: u8 = 0x19;
+pub const OP_POOL_SEAL: u8 = 0x1A;
+pub const OP_POOL_GET_RANGE: u8 = 0x1B;
+
+/// Error code returned when appending to a sealed chunk.
+pub const CODE_SEALED: u16 = 0x0013;
+/// Error code returned when append offset does not match the chunk length.
+pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
 
 /// Error code returned when the per-lane RAM fallback pool exceeds its byte cap.
 pub const CODE_RESOURCE_EXHAUSTED: u16 = 0x0FF2;
@@ -1037,10 +1092,18 @@ pub const CODE_RESOURCE_EXHAUSTED: u16 = 0x0FF2;
 /// Per-lane byte cap for the RAM fallback `PoolChunkTable` (256 MiB).
 pub const RAM_POOL_CAP_BYTES: usize = 256 * 1024 * 1024;
 
+enum PoolAppendErr {
+    Sealed,
+    OffsetMismatch { expected: u64, got: u64 },
+    NotFound,
+    ResourceExhausted,
+}
+
 /// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
 /// One instance is created per lane inside `build_server_with_limits`.
 struct PoolChunkTable {
     map: UnsafeCell<HashMap<(u32, [u8; 16]), Vec<u8>>>,
+    sealed: UnsafeCell<std::collections::HashSet<(u32, [u8; 16])>>,
     total_bytes: UnsafeCell<usize>,
     cap_bytes: usize,
 }
@@ -1056,6 +1119,7 @@ impl PoolChunkTable {
     fn with_cap(cap_bytes: usize) -> Self {
         Self {
             map: UnsafeCell::new(HashMap::new()),
+            sealed: UnsafeCell::new(std::collections::HashSet::new()),
             total_bytes: UnsafeCell::new(0),
             cap_bytes,
         }
@@ -1065,6 +1129,7 @@ impl PoolChunkTable {
         // SAFETY: lane-local single-threaded access.
         unsafe {
             let map = &mut *self.map.get();
+            let sealed = &mut *self.sealed.get();
             let total = &mut *self.total_bytes.get();
             let prev_len = map.get(&(pool_id, chunk_id)).map_or(0, Vec::len);
             let new_total = total.saturating_sub(prev_len).saturating_add(body.len());
@@ -1072,9 +1137,70 @@ impl PoolChunkTable {
                 return Err(());
             }
             map.insert((pool_id, chunk_id), body.to_vec());
+            sealed.remove(&(pool_id, chunk_id));
             *total = new_total;
         }
         Ok(())
+    }
+
+    fn append(
+        &self,
+        pool_id: u32,
+        chunk_id: [u8; 16],
+        offset: u64,
+        body: &[u8],
+    ) -> Result<u64, PoolAppendErr> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &mut *self.map.get();
+            let sealed = &*self.sealed.get();
+            let total = &mut *self.total_bytes.get();
+            let key = (pool_id, chunk_id);
+            if sealed.contains(&key) {
+                return Err(PoolAppendErr::Sealed);
+            }
+            match map.get_mut(&key) {
+                None => {
+                    if offset != 0 {
+                        return Err(PoolAppendErr::NotFound);
+                    }
+                    let new_total = total.saturating_add(body.len());
+                    if new_total > self.cap_bytes {
+                        return Err(PoolAppendErr::ResourceExhausted);
+                    }
+                    map.insert(key, body.to_vec());
+                    *total = new_total;
+                    Ok(body.len() as u64)
+                }
+                Some(existing) => {
+                    let cur_len = existing.len() as u64;
+                    if offset != cur_len {
+                        return Err(PoolAppendErr::OffsetMismatch {
+                            expected: cur_len,
+                            got: offset,
+                        });
+                    }
+                    let new_total = total.saturating_add(body.len());
+                    if new_total > self.cap_bytes {
+                        return Err(PoolAppendErr::ResourceExhausted);
+                    }
+                    existing.extend_from_slice(body);
+                    *total = new_total;
+                    Ok(existing.len() as u64)
+                }
+            }
+        }
+    }
+
+    fn seal(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<u64> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &*self.map.get();
+            let key = (pool_id, *chunk_id);
+            let existing = map.get(&key)?;
+            (*self.sealed.get()).insert(key);
+            Some(existing.len() as u64)
+        }
     }
 
     fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
@@ -1082,12 +1208,35 @@ impl PoolChunkTable {
         unsafe { (*self.map.get()).get(&(pool_id, *chunk_id)).cloned() }
     }
 
+    fn get_range(
+        &self,
+        pool_id: u32,
+        chunk_id: &[u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let data = (*self.map.get()).get(&(pool_id, *chunk_id))?;
+            let total = data.len() as u64;
+            if offset >= total {
+                return Some(Vec::new());
+            }
+            let start = offset as usize;
+            let end = start.saturating_add(len).min(data.len());
+            Some(data[start..end].to_vec())
+        }
+    }
+
     fn delete(&self, pool_id: u32, chunk_id: &[u8; 16]) -> bool {
         // SAFETY: lane-local single-threaded access.
         unsafe {
             let map = &mut *self.map.get();
+            let sealed = &mut *self.sealed.get();
             let total = &mut *self.total_bytes.get();
-            if let Some(removed) = map.remove(&(pool_id, *chunk_id)) {
+            let key = (pool_id, *chunk_id);
+            sealed.remove(&key);
+            if let Some(removed) = map.remove(&key) {
                 *total = total.saturating_sub(removed.len());
                 true
             } else {
@@ -1195,6 +1344,52 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B>
     }
 }
 
+/// Pool-scoped GET_RANGE handler (tag `0x1B`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][offset: u64 LE][len: u32 LE]` (32 bytes).
+struct PoolGetRange<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
+    table: Arc<PoolChunkTable>,
+    lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGetRange<B> {
+    fn name(&self) -> &'static str {
+        "pool_get_range"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_GET_RANGE
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 32 {
+            return Reply::err(
+                0x0001,
+                "pool_get_range expects [pool_id:4][chunk_id:16][offset:8][len:4]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
+        let len = u32::from_le_bytes(req.payload[28..32].try_into().unwrap()) as usize;
+        let res = if self.fs.supports_durable_pools() {
+            self.fs.pool_get_range(pool_id, &chunk_id, offset, len)
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+        } else {
+            Ok(self.table.get_range(pool_id, &chunk_id, offset, len))
+        };
+        match res {
+            Ok(Some(data)) => Reply::ok(data).into(),
+            Ok(None) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            Err(e) => Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into(),
+        }
+    }
+}
+
 /// Pool-scoped LIST handler (tag `0x17`).
 /// Payload: `[pool_id: u32 LE][cursor: 16 bytes][limit: u32 LE]`.
 /// Response: `[count: u32 LE][id: 16 bytes]...`.
@@ -1280,6 +1475,132 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete
             Ok(true) => Reply::ok(b"ok".to_vec()).into(),
             Ok(false) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
             Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
+        }
+    }
+}
+
+/// Pool-scoped APPEND handler (tag `0x19`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][offset: u64 LE][data...]`.
+/// Reply: `[new_len: u64 LE]` (8 bytes).
+struct PoolAppend<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
+    table: Arc<PoolChunkTable>,
+    fence: Arc<cluster_caps::LaneEpochFence>,
+    lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend<B> {
+    fn name(&self) -> &'static str {
+        "pool_append"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_APPEND
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() < 28 {
+            return Reply::err(
+                0x0001,
+                "pool_append expects [pool_id:4][chunk_id:16][offset:8][data]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
+        let body = &req.payload[28..];
+        if self.fs.supports_durable_pools() {
+            match self.fs.pool_append(pool_id, &chunk_id, offset, body) {
+                Ok(new_len) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
+                Err(e) => match e.kind() {
+                    io::ErrorKind::PermissionDenied => {
+                        Reply::err_owned(CODE_SEALED, format!("chunk is sealed: {e}")).into()
+                    }
+                    io::ErrorKind::InvalidInput => {
+                        Reply::err_owned(CODE_OFFSET_MISMATCH, format!("offset mismatch: {e}"))
+                            .into()
+                    }
+                    io::ErrorKind::NotFound => Reply::err_owned(
+                        shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                        format!("not found: {e}"),
+                    )
+                    .into(),
+                    _ => Reply::err_owned(0x0002, format!("pool_append failed: {e}")).into(),
+                },
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.append(pool_id, chunk_id, offset, body) {
+                Ok(new_len) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
+                Err(PoolAppendErr::Sealed) => Reply::err(CODE_SEALED, "chunk is sealed").into(),
+                Err(PoolAppendErr::OffsetMismatch { expected, got }) => Reply::err_owned(
+                    CODE_OFFSET_MISMATCH,
+                    format!("offset mismatch: expected {expected}, got {got}"),
+                )
+                .into(),
+                Err(PoolAppendErr::NotFound) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Err(PoolAppendErr::ResourceExhausted) => {
+                    Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into()
+                }
+            }
+        }
+    }
+}
+
+/// Pool-scoped SEAL handler (tag `0x1A`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+/// Reply: `[final_len: u64 LE]` (8 bytes).
+struct PoolSeal<B: FsBackend + ?Sized> {
+    fs: Arc<B>,
+    table: Arc<PoolChunkTable>,
+    fence: Arc<cluster_caps::LaneEpochFence>,
+    lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolSeal<B> {
+    fn name(&self) -> &'static str {
+        "pool_seal"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_SEAL
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() != 20 {
+            return Reply::err(0x0001, "pool_seal expects [pool_id:4][chunk_id:16]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        if self.fs.supports_durable_pools() {
+            match self.fs.pool_seal(pool_id, &chunk_id) {
+                Ok(final_len) => Reply::ok(final_len.to_le_bytes().to_vec()).into(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_seal failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.seal(pool_id, &chunk_id) {
+                Some(final_len) => Reply::ok(final_len.to_le_bytes().to_vec()).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
         }
     }
 }
@@ -3329,5 +3650,497 @@ mod tests {
         // Deleting id1 frees its bytes.
         assert!(table.delete(1, &id1));
         assert!(table.put(1, id2, b"abcdefg").is_ok());
+    }
+
+    #[test]
+    fn pool_append_and_seal_ram_handlers() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let fs = Arc::new(MemFs::new());
+        let table = Arc::new(PoolChunkTable::with_cap(20));
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(3));
+        let mut put = PoolPut {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+            lane_count: 1,
+        };
+        let mut get = PoolGet {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            lane_count: 1,
+        };
+        let mut del = PoolDelete {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            lane_count: 1,
+        };
+        let mut append = PoolAppend {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+            lane_count: 1,
+        };
+        let mut seal = PoolSeal {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+            lane_count: 1,
+        };
+        fn make_req(op: u8, epoch: u64, payload: &[u8]) -> Request<'_> {
+            Request {
+                op,
+                flags: 0,
+                tenant: 0,
+                epoch,
+                deadline_ms: 0,
+                request_id: 1,
+                peer_key: 1,
+                payload,
+                segments: None,
+            }
+        }
+        let append_body = |pool: u32, id: &[u8; 16], off: u64, data: &[u8]| {
+            let mut v = Vec::with_capacity(28 + data.len());
+            v.extend_from_slice(&pool.to_le_bytes());
+            v.extend_from_slice(id);
+            v.extend_from_slice(&off.to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let key_body = |pool: u32, id: &[u8; 16]| {
+            let mut v = Vec::with_capacity(20);
+            v.extend_from_slice(&pool.to_le_bytes());
+            v.extend_from_slice(id);
+            v
+        };
+
+        let id = [0x11u8; 16];
+        let missing = [0x22u8; 16];
+
+        // Stale epoch rejected on both append and seal.
+        let req_stale = append_body(1, &id, 0, b"hello");
+        match append.handle(&make_req(OP_POOL_APPEND, 2, &req_stale)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+            }
+            other => panic!("expected CODE_STALE_EPOCH on append, got {other:?}"),
+        }
+        let seal_req = key_body(1, &id);
+        match seal.handle(&make_req(OP_POOL_SEAL, 2, &seal_req)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+            }
+            other => panic!("expected CODE_STALE_EPOCH on seal, got {other:?}"),
+        }
+
+        // Non-zero offset on missing chunk and seal on missing chunk return CODE_NOT_FOUND.
+        let miss_off = append_body(1, &missing, 5, b"x");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &miss_off)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            }
+            other => panic!("expected CODE_NOT_FOUND on missing non-zero append, got {other:?}"),
+        }
+        let miss_seal = key_body(1, &missing);
+        match seal.handle(&make_req(OP_POOL_SEAL, 3, &miss_seal)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            }
+            other => panic!("expected CODE_NOT_FOUND on missing seal, got {other:?}"),
+        }
+
+        // Auto-create at offset 0 and multi-block sequential append.
+        let a1 = append_body(1, &id, 0, b"hello ");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &a1)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 6);
+            }
+            other => panic!("expected Ok(6), got {other:?}"),
+        }
+        let a2 = append_body(1, &id, 6, b"world!");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &a2)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 12);
+            }
+            other => panic!("expected Ok(12), got {other:?}"),
+        }
+
+        // Offset mismatch rejected (too low and too high).
+        for bad_off in [0u64, 5, 13] {
+            let bad = append_body(1, &id, bad_off, b"x");
+            match append.handle(&make_req(OP_POOL_APPEND, 3, &bad)) {
+                HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                    assert_eq!(code, CODE_OFFSET_MISMATCH);
+                }
+                other => panic!("expected CODE_OFFSET_MISMATCH for off={bad_off}, got {other:?}"),
+            }
+        }
+
+        // Byte cap enforced (12 + 9 > 20) without mutating existing chunk.
+        let over = append_body(1, &id, 12, b"123456789");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &over)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, CODE_RESOURCE_EXHAUSTED);
+            }
+            other => panic!("expected CODE_RESOURCE_EXHAUSTED, got {other:?}"),
+        }
+        match get.handle(&make_req(OP_POOL_GET, 0, &seal_req)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"hello world!"),
+            other => panic!("expected unchanged bytes after cap error, got {other:?}"),
+        }
+
+        // Seal and idempotent double-seal return final_len = 12.
+        for _ in 0..2 {
+            match seal.handle(&make_req(OP_POOL_SEAL, 3, &seal_req)) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => {
+                    assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 12);
+                }
+                other => panic!("expected Ok(12) on seal, got {other:?}"),
+            }
+        }
+
+        // Post-seal append rejected with CODE_SEALED.
+        let post_seal = append_body(1, &id, 12, b"!");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &post_seal)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_SEALED),
+            other => panic!("expected CODE_SEALED, got {other:?}"),
+        }
+
+        // PoolPut overwrites and clears sealed flag; append works again.
+        let mut overwrite = key_body(1, &id);
+        overwrite.extend_from_slice(b"new");
+        match put.handle(&make_req(OP_POOL_PUT, 3, &overwrite)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok on overwrite put, got {other:?}"),
+        }
+        let after_put = append_body(1, &id, 3, b"!");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &after_put)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 4);
+            }
+            other => panic!("expected Ok(4) after overwrite put, got {other:?}"),
+        }
+
+        // Seal then delete clears sealed flag; re-create at offset 0 works.
+        assert!(matches!(
+            seal.handle(&make_req(OP_POOL_SEAL, 3, &seal_req)),
+            HandlerOutcome::Reply(Reply::Ok { .. })
+        ));
+        assert!(matches!(
+            del.handle(&make_req(OP_POOL_DELETE, 0, &seal_req)),
+            HandlerOutcome::Reply(Reply::Ok { .. })
+        ));
+        let recreate = append_body(1, &id, 0, b"again");
+        match append.handle(&make_req(OP_POOL_APPEND, 3, &recreate)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 5);
+            }
+            other => panic!("expected Ok(5) after delete + recreate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pool_append_and_seal_extent_fs_durable_reopen() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let path = std::env::temp_dir().join(format!(
+            "snode_extent_pool_append_{}.img",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cfg = diskio::ExtentFormatConfig {
+            device_class: diskio::DeviceClass::Nvme,
+            shard_count: Some(1),
+            alloc_unit_bytes: 8192,
+            unit_count: 8,
+            shard_meta_len: 1024 * 1024,
+        };
+        diskio::format_extent_store(&path, &cfg).expect("format extent store");
+
+        fn make_req(op: u8, epoch: u64, payload: &[u8]) -> Request<'_> {
+            Request {
+                op,
+                flags: 0,
+                tenant: 0,
+                epoch,
+                deadline_ms: 0,
+                request_id: 1,
+                peer_key: 1,
+                payload,
+                segments: None,
+            }
+        }
+        let append_body = |pool: u32, id: &[u8; 16], off: u64, data: &[u8]| {
+            let mut v = Vec::with_capacity(28 + data.len());
+            v.extend_from_slice(&pool.to_le_bytes());
+            v.extend_from_slice(id);
+            v.extend_from_slice(&off.to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let key_body = |pool: u32, id: &[u8; 16]| {
+            let mut v = Vec::with_capacity(20);
+            v.extend_from_slice(&pool.to_le_bytes());
+            v.extend_from_slice(id);
+            v
+        };
+
+        let pool_id = 7u32;
+        let id = [0x5Au8; 16];
+        let b1 = vec![0x11u8; 3000];
+        let b2 = vec![0x22u8; 4000];
+        let b3 = vec![0x33u8; 3000]; // spans across 8192-byte unit boundary
+        let mut expected = Vec::with_capacity(10_000);
+        expected.extend_from_slice(&b1);
+        expected.extend_from_slice(&b2);
+        expected.extend_from_slice(&b3);
+
+        // Open, multi-block append, check offset mismatch, seal, double-seal, reject post-seal.
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("open extent store");
+            let fs = Arc::new(extent_fs::ExtentFs::new(lanes.pop().unwrap(), 1));
+            let table = Arc::new(PoolChunkTable::new());
+            let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+            let mut append = PoolAppend {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                fence: Arc::clone(&fence),
+                lane_count: 1,
+            };
+            let mut seal = PoolSeal {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                fence: Arc::clone(&fence),
+                lane_count: 1,
+            };
+
+            let r1 = append_body(pool_id, &id, 0, &b1);
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r1)) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => {
+                    assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 3000);
+                }
+                other => panic!("expected Ok(3000), got {other:?}"),
+            }
+            let r_bad = append_body(pool_id, &id, 2999, &b2);
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r_bad)) {
+                HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                    assert_eq!(code, CODE_OFFSET_MISMATCH);
+                }
+                other => panic!("expected CODE_OFFSET_MISMATCH, got {other:?}"),
+            }
+            let r2 = append_body(pool_id, &id, 3000, &b2);
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r2)) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => {
+                    assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 7000);
+                }
+                other => panic!("expected Ok(7000), got {other:?}"),
+            }
+            let r3 = append_body(pool_id, &id, 7000, &b3);
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r3)) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => {
+                    assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 10_000);
+                }
+                other => panic!("expected Ok(10000), got {other:?}"),
+            }
+            let seal_req = key_body(pool_id, &id);
+            for _ in 0..2 {
+                match seal.handle(&make_req(OP_POOL_SEAL, 1, &seal_req)) {
+                    HandlerOutcome::Reply(Reply::Ok { body }) => {
+                        assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 10_000);
+                    }
+                    other => panic!("expected Ok(10000) on seal, got {other:?}"),
+                }
+            }
+            let r_post = append_body(pool_id, &id, 10_000, b"nope");
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r_post)) {
+                HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_SEALED),
+                other => panic!("expected CODE_SEALED, got {other:?}"),
+            }
+            drop(append);
+            drop(seal);
+            drop(fs);
+            mgr.shutdown();
+        }
+
+        // Reopen and verify exact bytes and durable sealed flag.
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("reopen extent store");
+            let fs = Arc::new(extent_fs::ExtentFs::new(lanes.pop().unwrap(), 1));
+            let table = Arc::new(PoolChunkTable::new());
+            let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+            let mut get = PoolGet {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                lane_count: 1,
+            };
+            let mut append = PoolAppend {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                fence: Arc::clone(&fence),
+                lane_count: 1,
+            };
+            let key = key_body(pool_id, &id);
+            match get.handle(&make_req(OP_POOL_GET, 0, &key)) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), &expected[..]),
+                other => panic!("expected durable appended bytes after reopen, got {other:?}"),
+            }
+            let r_post = append_body(pool_id, &id, 10_000, b"nope");
+            match append.handle(&make_req(OP_POOL_APPEND, 1, &r_post)) {
+                HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_SEALED),
+                other => panic!("expected CODE_SEALED after reopen, got {other:?}"),
+            }
+            drop(get);
+            drop(append);
+            drop(fs);
+            mgr.shutdown();
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pool_get_range_ram_and_durable() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn range_body(pool_id: u32, id: &[u8; 16], offset: u64, len: u32) -> Vec<u8> {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&pool_id.to_le_bytes());
+            v.extend_from_slice(id);
+            v.extend_from_slice(&offset.to_le_bytes());
+            v.extend_from_slice(&len.to_le_bytes());
+            v
+        }
+
+        fn put_body(pool_id: u32, id: &[u8; 16], body: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(20 + body.len());
+            v.extend_from_slice(&pool_id.to_le_bytes());
+            v.extend_from_slice(id);
+            v.extend_from_slice(body);
+            v
+        }
+
+        fn make_req(op: u8, epoch: u64, payload: &[u8]) -> Request<'_> {
+            Request {
+                op,
+                flags: 0,
+                tenant: 0,
+                epoch,
+                request_id: 0,
+                peer_key: 0,
+                deadline_ms: 0,
+                payload,
+                segments: None,
+            }
+        }
+
+        fn assert_range_cases<B: FsBackend + ?Sized>(
+            put: &mut PoolPut<B>,
+            get_range: &mut PoolGetRange<B>,
+        ) {
+            let pool_id = 7u32;
+            let id = [0x42u8; 16];
+            let missing_id = [0x99u8; 16];
+            let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+
+            match put.handle(&make_req(OP_POOL_PUT, 1, &put_body(pool_id, &id, &data))) {
+                HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+                other => panic!("expected Ok on pool_put, got {other:?}"),
+            }
+
+            // Head
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 0, 128))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), &data[0..128]),
+                other => panic!("expected head range, got {other:?}"),
+            }
+            // Middle
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 4000, 512))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), &data[4000..4512]),
+                other => panic!("expected middle range, got {other:?}"),
+            }
+            // Tail
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 9900, 100))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), &data[9900..10000]),
+                other => panic!("expected tail range, got {other:?}"),
+            }
+            // Clamped past EOF
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 9950, 500))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), &data[9950..10000]),
+                other => panic!("expected clamped range, got {other:?}"),
+            }
+            // offset == len -> empty
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 10_000, 64))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert!(body.is_empty()),
+                other => panic!("expected empty at EOF, got {other:?}"),
+            }
+            // offset > len -> empty
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &id, 20_000, 64))) {
+                HandlerOutcome::Reply(Reply::Ok { body }) => assert!(body.is_empty()),
+                other => panic!("expected empty past EOF, got {other:?}"),
+            }
+            // Missing chunk -> CODE_NOT_FOUND
+            match get_range.handle(&make_req(OP_POOL_GET_RANGE, 0, &range_body(pool_id, &missing_id, 0, 16))) {
+                HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                    assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND)
+                }
+                other => panic!("expected CODE_NOT_FOUND, got {other:?}"),
+            }
+        }
+
+        // RAM PoolChunkTable backend
+        {
+            let fs = Arc::new(MemFs::new());
+            let table = Arc::new(PoolChunkTable::new());
+            let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+            let mut put = PoolPut {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                fence,
+                lane_count: 1,
+            };
+            let mut get_range = PoolGetRange {
+                fs,
+                table,
+                lane_count: 1,
+            };
+            assert_range_cases(&mut put, &mut get_range);
+        }
+
+        // Durable ExtentFs backend
+        {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("snode-pool-get-range-{}-{id}.img", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let cfg = diskio::ExtentFormatConfig {
+                device_class: diskio::DeviceClass::Nvme,
+                shard_count: Some(1),
+                alloc_unit_bytes: 8192,
+                unit_count: 8,
+                shard_meta_len: 1024 * 1024,
+            };
+            diskio::format_extent_store(&path, &cfg).expect("format extent store");
+
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("open extent store");
+            let fs = Arc::new(extent_fs::ExtentFs::new(lanes.pop().unwrap(), 1));
+            let table = Arc::new(PoolChunkTable::new());
+            let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+            let mut put = PoolPut {
+                fs: Arc::clone(&fs),
+                table: Arc::clone(&table),
+                fence,
+                lane_count: 1,
+            };
+            let mut get_range = PoolGetRange {
+                fs,
+                table,
+                lane_count: 1,
+            };
+            assert_range_cases(&mut put, &mut get_range);
+            drop(put);
+            drop(get_range);
+            mgr.shutdown();
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

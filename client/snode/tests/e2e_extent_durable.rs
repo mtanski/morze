@@ -16,7 +16,7 @@ use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::{format_extent_store, DeviceClass, ExtentFormatConfig, FlushPolicy};
 use morze_cnode_client::CnodeClient;
-use morze_snode_client::SnodeClient;
+use morze_snode_client::{SnodeClient, SnodeClientError, CODE_SEALED};
 
 struct ChildGuard(Vec<Child>);
 
@@ -218,6 +218,35 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
         payload_a
     );
 
+    // Multi-block append + seal on durable ExtentFs.
+    let append_chunk_id = 3003u128;
+    let ab1 = vec![0x31u8; 4096];
+    let ab2 = vec![0x32u8; 4096];
+    let ab3 = vec![0x33u8; 2048];
+    let l1 = snode_client
+        .append_replicated(1, append_chunk_id, 0, &ab1, &rep32)
+        .expect("append chunk 3003 block 1");
+    assert_eq!(l1, ab1.len() as u64);
+    let l2 = snode_client
+        .append_replicated(1, append_chunk_id, l1, &ab2, &rep32)
+        .expect("append chunk 3003 block 2");
+    assert_eq!(l2, (ab1.len() + ab2.len()) as u64);
+    let l3 = snode_client
+        .append_replicated(1, append_chunk_id, l2, &ab3, &rep32)
+        .expect("append chunk 3003 block 3");
+    let append_total = (ab1.len() + ab2.len() + ab3.len()) as u64;
+    assert_eq!(l3, append_total);
+
+    let mut append_expected = Vec::with_capacity(append_total as usize);
+    append_expected.extend_from_slice(&ab1);
+    append_expected.extend_from_slice(&ab2);
+    append_expected.extend_from_slice(&ab3);
+
+    let sealed_len = snode_client
+        .seal_replicated(1, append_chunk_id, &rep32)
+        .expect("seal chunk 3003");
+    assert_eq!(sealed_len, append_total);
+
     // 5. Kill ALL 3 snodes and restart them on the exact same MZEX images.
     drop(snodes);
     std::thread::sleep(Duration::from_millis(200));
@@ -249,6 +278,19 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
             .expect("get 2002 after restart"),
         payload_b
     );
+    assert_eq!(
+        snode_client2
+            .get_replicated(1, append_chunk_id, &rep32)
+            .expect("get 3003 after restart"),
+        append_expected
+    );
+    match snode_client2.append_replicated(1, append_chunk_id, append_total, b"after-restart", &rep32)
+    {
+        Err(SnodeClientError::Rpc { code, .. }) => {
+            assert_eq!(code, CODE_SEALED);
+        }
+        other => panic!("expected CODE_SEALED after restart, got {other:?}"),
+    }
 
     drop(snodes_restarted);
     for mut h in cnodes {

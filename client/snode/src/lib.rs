@@ -1,10 +1,11 @@
 //! Client library for communicating with `snode` storage nodes using `cnode` placement.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
-use cnode::placement::{place_chunk, PlacementError, PlacementTarget};
+use cnode::placement::{chunk_pg, place_chunk, rank_drives, PlacementError, PlacementTarget};
 use cnode::wire::Anchor;
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use shinkansen::bearer::BatchIoUring;
@@ -21,12 +22,27 @@ pub const OP_POOL_GET: u8 = 0x16;
 pub const OP_POOL_LIST: u8 = 0x17;
 /// Pool-aware DELETE: `[pool_id: u32 LE][chunk_id: 16B LE]` -> empty OK.
 pub const OP_POOL_DELETE: u8 = 0x18;
+/// Pool-aware APPEND: `[pool_id: u32 LE][chunk_id: 16B LE][offset: u64 LE][data...]` -> `[new_len: u64 LE]`.
+pub const OP_POOL_APPEND: u8 = 0x19;
+/// Pool-aware SEAL: `[pool_id: u32 LE][chunk_id: 16B LE]` -> `[final_len: u64 LE]`.
+pub const OP_POOL_SEAL: u8 = 0x1A;
+/// Pool-aware GET_RANGE: `[pool_id: u32 LE][chunk_id: 16B LE][offset: u64 LE][len: u32 LE]` -> raw bytes (clamped at EOF).
+pub const OP_POOL_GET_RANGE: u8 = 0x1B;
 /// Returned by `snode` when `req.epoch < installed` map epoch.
 pub const CODE_STALE_EPOCH: u16 = 0x0005;
+/// Returned by `snode` when appending to a sealed chunk.
+pub const CODE_SEALED: u16 = 0x0013;
+/// Returned by `snode` when an append offset does not match the chunk's current length.
+pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_MAX_INFLIGHT: usize = 8;
-const DEFAULT_MTU: usize = 4096;
+const DEFAULT_MAX_INFLIGHT: usize = 64;
+const DEFAULT_MTU: usize = 65_507;
+const PLACEMENT_CACHE_CAP: usize = 16;
+const POLL_SPIN_ITERS: usize = 2048;
+const POLL_CLOCK_STRIDE: usize = 128;
+const POLL_YIELD_ITERS: usize = 64;
+const POLL_SLEEP_US: u64 = 50;
 
 #[derive(Debug, Error)]
 pub enum SnodeClientError {
@@ -73,14 +89,26 @@ pub enum SnodeClientError {
 const VERSION_MAGIC: &[u8; 4] = b"MZVR";
 const VERSION_HEADER_LEN: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacementCacheKey {
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    protection: ProtectionSpec,
+}
+
 /// Client for issuing pool-aware data-plane RPCs against `snode` servers.
 pub struct SnodeClient {
     cnode: CnodeClient,
     map: ClusterMap,
-    target_addr: Option<SocketAddr>,
-    session: Option<Session<BatchIoUring>>,
+    sessions: HashMap<SocketAddr, Session<BatchIoUring>>,
     timeout_ms: u64,
     write_seq: u32,
+    placement_cache: Vec<(PlacementCacheKey, Vec<SocketAddr>)>,
+    placement_cache_epoch: u64,
+    placement_cache_next: usize,
+    payload_scratch: Vec<u8>,
+    fanout_slots: Vec<FanoutSlot>,
+    fanout_addrs: Vec<SocketAddr>,
 }
 
 impl SnodeClient {
@@ -88,13 +116,19 @@ impl SnodeClient {
     pub fn from_anchor(anchor: &Anchor) -> Result<Self, SnodeClientError> {
         let mut cnode = CnodeClient::from_anchor(anchor)?;
         let map = cnode.get_map(0)?;
+        let map_epoch = map.map_epoch;
         Ok(Self {
             cnode,
             map,
-            target_addr: None,
-            session: None,
+            sessions: HashMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
-            write_seq: 0,
+            write_seq: initial_write_seq(),
+            placement_cache: Vec::with_capacity(PLACEMENT_CACHE_CAP),
+            placement_cache_epoch: map_epoch,
+            placement_cache_next: 0,
+            payload_scratch: Vec::new(),
+            fanout_slots: Vec::new(),
+            fanout_addrs: Vec::new(),
         })
     }
 
@@ -112,7 +146,85 @@ impl SnodeClient {
     /// Refresh the cached [`ClusterMap`] from the `cnode` leader.
     pub fn refresh_map(&mut self) -> Result<&ClusterMap, SnodeClientError> {
         self.map = self.cnode.get_map(self.map.map_epoch)?;
+        if self.map.map_epoch != self.placement_cache_epoch {
+            self.placement_cache.clear();
+            self.placement_cache_next = 0;
+            self.placement_cache_epoch = self.map.map_epoch;
+        }
         Ok(&self.map)
+    }
+
+    fn sync_placement_cache_epoch(&mut self) {
+        if self.map.map_epoch != self.placement_cache_epoch {
+            self.placement_cache.clear();
+            self.placement_cache_next = 0;
+            self.placement_cache_epoch = self.map.map_epoch;
+        }
+    }
+
+    /// Resolve target `SocketAddr`s for `(pool_id, chunk_id, protection)` using the
+    /// 16-entry placement cache, returning the entry index inside `self.placement_cache`.
+    fn resolve_cached_targets(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+        required_quorum: usize,
+    ) -> Result<usize, SnodeClientError> {
+        self.sync_placement_cache_epoch();
+        let key = PlacementCacheKey {
+            pool_id,
+            chunk_id,
+            protection: *protection,
+        };
+        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+            if self.placement_cache[idx].1.len() >= required_quorum {
+                return Ok(idx);
+            }
+        }
+
+        let targets = place_chunk_or_degraded(&self.map, pool_id, chunk_id, protection, required_quorum)?;
+        let mut addrs = Vec::with_capacity(targets.len());
+        let mut last_err = None;
+        for target in &targets {
+            match resolve_target_addr(target) {
+                Ok(addr) => addrs.push(addr),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if addrs.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+
+        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+            self.placement_cache[idx].1 = addrs;
+            return Ok(idx);
+        }
+        if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
+            let idx = self.placement_cache.len();
+            self.placement_cache.push((key, addrs));
+            Ok(idx)
+        } else {
+            let idx = self.placement_cache_next;
+            self.placement_cache[idx] = (key, addrs);
+            self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
+            Ok(idx)
+        }
+    }
+
+    fn fanout_call_cached(
+        &mut self,
+        cache_idx: usize,
+        op: u8,
+        epoch: u64,
+        required_quorum: usize,
+    ) -> FanoutResult {
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let result = self.fanout_call_by_cache_idx(cache_idx, op, epoch, &payload, required_quorum);
+        self.payload_scratch = payload;
+        result
     }
 
     /// Replicated PUT routed via `cnode::place_chunk`.
@@ -133,38 +245,23 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
             let epoch = self.map.map_epoch;
-            let versioned = encode_versioned_data(epoch, seq, data);
-            let payload = encode_put_payload(pool_id, chunk_id, &versioned);
-            let mut acked = 0usize;
-            let mut stale = false;
-            let mut last_error = String::new();
-
-            for target in &targets {
-                let addr = match resolve_target_addr(target) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        last_error = e.to_string();
-                        continue;
-                    }
-                };
-                match self.call_addr(addr, OP_POOL_PUT, epoch, &payload) {
-                    Ok(_) => acked += 1,
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
-            }
+            write_versioned_put_payload(
+                &mut self.payload_scratch,
+                pool_id,
+                chunk_id,
+                epoch,
+                seq,
+                data,
+            );
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_PUT, epoch, need);
+            let acked = result.replies.len();
 
             if acked >= need {
                 return Ok(acked);
             }
-            if stale && !refreshed {
+            if result.stale && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
@@ -172,67 +269,508 @@ impl SnodeClient {
             return Err(SnodeClientError::QuorumNotReached {
                 acked,
                 need,
-                last_error,
+                last_error: result.last_error,
+            });
+        }
+    }
+
+    /// Replicated raw append routed via `cnode::place_chunk`, also reporting whether
+    /// any replica errored, mismatched, timed out, or was missing from placement before
+    /// quorum was reached (`degraded == true`).
+    pub fn append_replicated_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<(u64, bool), SnodeClientError> {
+        let need = write_quorum(protection);
+        let full_n = full_replica_count(protection);
+        write_append_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, data);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let target_count = self.placement_cache[cache_idx].1.len();
+            let epoch = self.map.map_epoch;
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_APPEND, epoch, need);
+            let acked = result.replies.len();
+
+            if acked >= need {
+                let mut max_len = 0u64;
+                for (_, body) in &result.replies {
+                    max_len = max_len.max(decode_u64_reply(body)?);
+                }
+                let degraded = result.degraded || target_count < full_n;
+                return Ok((max_len, degraded));
+            }
+            if result.stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            if let Some((code, message)) = result.priority_rpc_error {
+                return Err(SnodeClientError::Rpc { code, message });
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error: result.last_error,
+            });
+        }
+    }
+
+    /// Replicated raw append routed via `cnode::place_chunk`.
+    ///
+    /// Sends `OP_POOL_APPEND` carrying raw `data` (no `MZVR` version header) to all `n`
+    /// targets in parallel, succeeding once `w = write_quorum(protection)` acknowledge.
+    /// Returns the confirmed chunk length decoded from the quorum replies.
+    pub fn append_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<u64, SnodeClientError> {
+        self.append_replicated_checked(pool_id, chunk_id, offset, data, protection)
+            .map(|(len, _)| len)
+    }
+
+    /// Pipelined multi-chunk parallel append.
+    ///
+    /// Submits all `ops.len() * N` `OP_POOL_APPEND` RPCs into the persistent `sessions`
+    /// in parallel and polls all active sessions in a single event loop until every op
+    /// reaches `write_quorum(protection)`. Returns the confirmed `new_len` for each op
+    /// in input order.
+    pub fn append_pipelined(
+        &mut self,
+        ops: &[(PoolId, ChunkId, u64, &[u8])],
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u64>, SnodeClientError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let need = write_quorum(protection);
+        let mut refreshed = false;
+
+        loop {
+            let epoch = self.map.map_epoch;
+            let mut op_states: Vec<PipelinedOpState> = Vec::with_capacity(ops.len());
+            let mut slots: Vec<PipelinedSlot> = Vec::with_capacity(ops.len() * full_replica_count(protection));
+            let mut unique_addrs: Vec<SocketAddr> = Vec::new();
+            let mut pending_ops = ops.len();
+
+            for (op_idx, &(pool_id, chunk_id, offset, data)) in ops.iter().enumerate() {
+                let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+                let mut payload = Vec::with_capacity(28 + data.len());
+                write_append_payload(&mut payload, pool_id, chunk_id, offset, data);
+
+                let mut op_remaining = 0usize;
+                let mut last_error = String::new();
+                // Copy addrs out of placement cache for session setup.
+                let cached_addrs = self.placement_cache[cache_idx].1.clone();
+                for addr in cached_addrs {
+                    if !self.sessions.contains_key(&addr) {
+                        match open_session(addr) {
+                            Ok(session) => {
+                                self.sessions.insert(addr, session);
+                            }
+                            Err(e) => {
+                                last_error = e.to_string();
+                                continue;
+                            }
+                        }
+                    }
+                    if !unique_addrs.contains(&addr) {
+                        unique_addrs.push(addr);
+                    }
+                    slots.push(PipelinedSlot {
+                        op_idx,
+                        addr,
+                        state: SlotState::NeedSubmit,
+                        stream_buf: Vec::new(),
+                    });
+                    op_remaining += 1;
+                }
+                if need == 0 {
+                    pending_ops = pending_ops.saturating_sub(1);
+                } else if op_remaining < need {
+                    return Err(SnodeClientError::QuorumNotReached {
+                        acked: 0,
+                        need,
+                        last_error,
+                    });
+                }
+                op_states.push(PipelinedOpState {
+                    acked: 0,
+                    remaining: op_remaining,
+                    max_len: 0,
+                    stale: false,
+                    last_error,
+                    priority_rpc_error: None,
+                    payload,
+                });
+            }
+
+            if pending_ops == 0 {
+                return Ok(op_states.into_iter().map(|s| s.max_len).collect());
+            }
+
+            let deadline_ms = now_ms().saturating_add(self.timeout_ms);
+            let mut now = now_ms();
+            let mut spin_iters: usize = 0;
+            let mut yield_iters: usize = 0;
+            let mut clock_tick: usize = 0;
+
+            'poll: loop {
+                if clock_tick == 0 {
+                    now = now_ms();
+                }
+                clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
+
+                for slot in &mut slots {
+                    if slot.state != SlotState::NeedSubmit {
+                        continue;
+                    }
+                    let op = &mut op_states[slot.op_idx];
+                    if op.acked >= need {
+                        slot.state = SlotState::Done;
+                        op.remaining = op.remaining.saturating_sub(1);
+                        continue;
+                    }
+                    let Some(session) = self.sessions.get_mut(&slot.addr) else {
+                        slot.state = SlotState::Done;
+                        op.remaining = op.remaining.saturating_sub(1);
+                        continue;
+                    };
+                    let is_stream = op.payload.len() > 8192;
+                    let res = if is_stream {
+                        session.submit_stream_idempotent(
+                            OP_POOL_APPEND,
+                            0,
+                            epoch,
+                            &op.payload,
+                            self.timeout_ms,
+                            now,
+                            true,
+                        )
+                    } else {
+                        session.submit_small(
+                            OP_POOL_APPEND,
+                            0,
+                            epoch,
+                            &op.payload,
+                            self.timeout_ms,
+                            now,
+                            true,
+                        )
+                    };
+                    match res {
+                        Ok(id) => slot.state = SlotState::InFlight(id),
+                        Err(shinkansen::client::session::SubmitError::Handshake)
+                        | Err(shinkansen::client::session::SubmitError::NoCredit) => {
+                            // Handshake or flow credit may still be settling; poll and retry.
+                        }
+                        Err(e) => {
+                            op.last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                            slot.state = SlotState::Done;
+                            op.remaining = op.remaining.saturating_sub(1);
+                        }
+                    }
+                }
+
+                let mut handshake_failed_addrs: Vec<SocketAddr> = Vec::new();
+                for &addr in &unique_addrs {
+                    let has_active = slots
+                        .iter()
+                        .any(|s| s.addr == addr && s.state != SlotState::Done);
+                    if !has_active {
+                        continue;
+                    }
+                    let Some(session) = self.sessions.get_mut(&addr) else {
+                        continue;
+                    };
+                    for event in session.poll(now) {
+                        match event {
+                            Event::HandshakeFailed { reason } => {
+                                let err = SnodeClientError::Handshake(format!("{reason:?}"));
+                                let msg = err.to_string();
+                                for slot in &mut slots {
+                                    if slot.addr == addr && slot.state != SlotState::Done {
+                                        slot.state = SlotState::Done;
+                                        let op = &mut op_states[slot.op_idx];
+                                        op.remaining = op.remaining.saturating_sub(1);
+                                        op.last_error = msg.clone();
+                                    }
+                                }
+                                handshake_failed_addrs.push(addr);
+                            }
+                            Event::Completed { request_id, reply } => {
+                                if let Some(slot) = slots.iter_mut().find(|s| {
+                                    s.addr == addr && s.state == SlotState::InFlight(request_id)
+                                }) {
+                                    slot.state = SlotState::Done;
+                                    let op = &mut op_states[slot.op_idx];
+                                    let was_done = op.acked >= need;
+                                    op.remaining = op.remaining.saturating_sub(1);
+                                    match reply {
+                                        Reply::Ok { body } => {
+                                            let len = decode_u64_reply(&body)?;
+                                            op.max_len = op.max_len.max(len);
+                                            op.acked += 1;
+                                            if !was_done && op.acked >= need {
+                                                pending_ops = pending_ops.saturating_sub(1);
+                                            }
+                                        }
+                                        Reply::Err { code, message } => {
+                                            op.record_rpc_error(code, message);
+                                        }
+                                        Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                            op.last_error =
+                                                SnodeClientError::UnexpectedReply("chunk")
+                                                    .to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            Event::StreamChunk {
+                                request_id, reply, ..
+                            } => {
+                                if let Some(slot) = slots.iter_mut().find(|s| {
+                                    s.addr == addr && s.state == SlotState::InFlight(request_id)
+                                }) {
+                                    match reply {
+                                        Reply::Ok { body } | Reply::Chunk { body } => {
+                                            slot.stream_buf.extend_from_slice(&body);
+                                        }
+                                        Reply::Err { code, message }
+                                        | Reply::ChunkErr { code, message } => {
+                                            slot.state = SlotState::Done;
+                                            let op = &mut op_states[slot.op_idx];
+                                            op.remaining = op.remaining.saturating_sub(1);
+                                            op.record_rpc_error(code, message);
+                                        }
+                                    }
+                                }
+                            }
+                            Event::StreamCompleted { request_id, .. } => {
+                                if let Some(slot) = slots.iter_mut().find(|s| {
+                                    s.addr == addr && s.state == SlotState::InFlight(request_id)
+                                }) {
+                                    slot.state = SlotState::Done;
+                                    let op = &mut op_states[slot.op_idx];
+                                    let was_done = op.acked >= need;
+                                    op.remaining = op.remaining.saturating_sub(1);
+                                    let len = decode_u64_reply(&slot.stream_buf)?;
+                                    slot.stream_buf.clear();
+                                    op.max_len = op.max_len.max(len);
+                                    op.acked += 1;
+                                    if !was_done && op.acked >= need {
+                                        pending_ops = pending_ops.saturating_sub(1);
+                                    }
+                                }
+                            }
+                            Event::TimedOut { request_id, .. } => {
+                                if let Some(slot) = slots.iter_mut().find(|s| {
+                                    s.addr == addr && s.state == SlotState::InFlight(request_id)
+                                }) {
+                                    slot.state = SlotState::Done;
+                                    let op = &mut op_states[slot.op_idx];
+                                    op.remaining = op.remaining.saturating_sub(1);
+                                    op.last_error =
+                                        SnodeClientError::Timeout(self.timeout_ms).to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for addr in handshake_failed_addrs {
+                    self.sessions.remove(&addr);
+                }
+
+                if pending_ops == 0 {
+                    return Ok(op_states.into_iter().map(|s| s.max_len).collect());
+                }
+                for op in &op_states {
+                    if op.acked < need && op.acked + op.remaining < need {
+                        if op.stale && !refreshed {
+                            break 'poll;
+                        }
+                        if let Some((code, message)) = op.priority_rpc_error.clone() {
+                            return Err(SnodeClientError::Rpc { code, message });
+                        }
+                        return Err(SnodeClientError::QuorumNotReached {
+                            acked: op.acked,
+                            need,
+                            last_error: op.last_error.clone(),
+                        });
+                    }
+                }
+                if now >= deadline_ms {
+                    for op in &op_states {
+                        if op.acked < need {
+                            if op.stale && !refreshed {
+                                break 'poll;
+                            }
+                            if let Some((code, message)) = op.priority_rpc_error.clone() {
+                                return Err(SnodeClientError::Rpc { code, message });
+                            }
+                            let last_error = if op.last_error.is_empty() {
+                                SnodeClientError::Timeout(self.timeout_ms).to_string()
+                            } else {
+                                op.last_error.clone()
+                            };
+                            return Err(SnodeClientError::QuorumNotReached {
+                                acked: op.acked,
+                                need,
+                                last_error,
+                            });
+                        }
+                    }
+                }
+
+                if spin_iters < POLL_SPIN_ITERS {
+                    spin_iters += 1;
+                    std::hint::spin_loop();
+                } else if yield_iters < POLL_YIELD_ITERS {
+                    yield_iters += 1;
+                    std::thread::yield_now();
+                    clock_tick = 0;
+                } else {
+                    std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+                    clock_tick = 0;
+                }
+            }
+
+            refreshed = true;
+            self.refresh_map()?;
+        }
+    }
+
+    /// Replicated seal routed via `cnode::place_chunk`.
+    ///
+    /// Sends `OP_POOL_SEAL` to all `n` targets in parallel, succeeding once
+    /// `w = write_quorum(protection)` acknowledge. Returns the maximum `final_len`
+    /// reported across the quorum.
+    pub fn seal_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<u64, SnodeClientError> {
+        let need = write_quorum(protection);
+        write_key_payload(&mut self.payload_scratch, pool_id, chunk_id);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let epoch = self.map.map_epoch;
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_SEAL, epoch, need);
+            let acked = result.replies.len();
+
+            if acked >= need {
+                let mut max_len = 0u64;
+                for (_, body) in &result.replies {
+                    max_len = max_len.max(decode_u64_reply(body)?);
+                }
+                return Ok(max_len);
+            }
+            if result.stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            if let Some((code, message)) = result.priority_rpc_error {
+                return Err(SnodeClientError::Rpc { code, message });
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error: result.last_error,
             });
         }
     }
 
     /// Replicated GET that reads from a read quorum `R = n - w + 1` overlapping
-    /// every write quorum, and returns the payload with the highest `(epoch, seq)`.
+    /// every write quorum, and returns the payload with the highest `(epoch, seq, len)`.
     pub fn get_replicated(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        let payload = encode_key_payload(pool_id, chunk_id);
+        write_key_payload(&mut self.payload_scratch, pool_id, chunk_id);
         let r_quorum = read_quorum(protection);
         let mut refreshed = false;
 
         loop {
-            let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
+            let cache_idx =
+                self.resolve_cached_targets(pool_id, chunk_id, protection, r_quorum)?;
             let epoch = self.map.map_epoch;
-            let mut stale = false;
-            let mut reads: Vec<((u64, u32), Vec<u8>)> = Vec::with_capacity(r_quorum);
-            let mut last_error = String::new();
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_GET, epoch, r_quorum);
+            let reads: Vec<((u64, u32), Vec<u8>)> = result
+                .replies
+                .into_iter()
+                .map(|(_, body)| {
+                    let (ver, data) = decode_versioned_data(&body);
+                    (ver, data.to_vec())
+                })
+                .collect();
 
-            for target in &targets {
-                let addr = match resolve_target_addr(target) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        last_error = e.to_string();
-                        continue;
-                    }
-                };
-                match self.call_addr(addr, OP_POOL_GET, epoch, &payload) {
-                    Ok(body) => {
-                        let (ver, data) = decode_versioned_data(&body);
-                        reads.push((ver, data.to_vec()));
-                        if reads.len() >= r_quorum {
-                            break;
-                        }
-                    }
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
-            }
-
-            if let Some((_, best)) = select_highest_version(reads) {
-                return Ok(best);
-            }
-            if !refreshed && (stale || true) {
+            if reads.len() < r_quorum && !refreshed && (result.stale || reads.is_empty()) {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
             }
+            if let Some((_, best)) = select_highest_version(reads) {
+                return Ok(best);
+            }
             return Err(SnodeClientError::AllReplicasFailed {
                 chunk_id,
-                last_error,
+                last_error: result.last_error,
+            });
+        }
+    }
+
+    /// Replicated byte-range GET routed via `cnode::place_chunk`.
+    ///
+    /// Reads from a read quorum `R = n - w + 1` using `OP_POOL_GET_RANGE` and
+    /// returns the longest reply across the quorum (linearizable for append-only
+    /// raw chunks). Refreshes the [`ClusterMap`] once on stale epoch or quorum
+    /// failure.
+    pub fn get_range_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
+        let r_quorum = read_quorum(protection);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx =
+                self.resolve_cached_targets(pool_id, chunk_id, protection, r_quorum)?;
+            let epoch = self.map.map_epoch;
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_GET_RANGE, epoch, r_quorum);
+            let replies = result.replies;
+
+            if replies.len() < r_quorum && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            if let Some((_, best)) = replies.into_iter().max_by_key(|(_, body)| body.len()) {
+                return Ok(best);
+            }
+            return Err(SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error: result.last_error,
             });
         }
     }
@@ -244,41 +782,20 @@ impl SnodeClient {
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let payload = encode_key_payload(pool_id, chunk_id);
+        write_key_payload(&mut self.payload_scratch, pool_id, chunk_id);
         let need = write_quorum(protection);
         let mut refreshed = false;
 
         loop {
-            let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
+            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
             let epoch = self.map.map_epoch;
-            let mut acked = 0usize;
-            let mut stale = false;
-            let mut last_error = String::new();
-
-            for target in &targets {
-                let addr = match resolve_target_addr(target) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        last_error = e.to_string();
-                        continue;
-                    }
-                };
-                match self.call_addr(addr, OP_POOL_DELETE, epoch, &payload) {
-                    Ok(_) => acked += 1,
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
-            }
+            let result = self.fanout_call_cached(cache_idx, OP_POOL_DELETE, epoch, need);
+            let acked = result.replies.len();
 
             if acked >= need {
                 return Ok(acked);
             }
-            if (stale || acked == 0) && !refreshed {
+            if (result.stale || acked == 0) && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
@@ -286,7 +803,7 @@ impl SnodeClient {
             return Err(SnodeClientError::QuorumNotReached {
                 acked,
                 need,
-                last_error,
+                last_error: result.last_error,
             });
         }
     }
@@ -308,6 +825,53 @@ impl SnodeClient {
         decode_list_response(&body)
     }
 
+    /// List chunk IDs in `pool_id` on a specific `snode` device address.
+    pub fn list_device_chunks(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        cursor: ChunkId,
+        limit: u32,
+    ) -> Result<Vec<ChunkId>, SnodeClientError> {
+        self.list_pool_chunks(addr, pool_id, cursor, limit)
+    }
+
+    /// Fetch raw chunk bytes (including any version header) directly from a single `snode` device.
+    pub fn get_from_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let payload = encode_key_payload(pool_id, chunk_id);
+        self.call_addr(addr, OP_POOL_GET, self.map.map_epoch, &payload)
+    }
+
+    /// Write raw chunk bytes directly to a single `snode` device.
+    pub fn put_to_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<(), SnodeClientError> {
+        let payload = encode_put_payload(pool_id, chunk_id, data);
+        self.call_addr(addr, OP_POOL_PUT, self.map.map_epoch, &payload)?;
+        Ok(())
+    }
+
+    /// Delete a chunk directly from a single `snode` device.
+    pub fn delete_from_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+    ) -> Result<(), SnodeClientError> {
+        let payload = encode_key_payload(pool_id, chunk_id);
+        self.call_addr(addr, OP_POOL_DELETE, self.map.map_epoch, &payload)?;
+        Ok(())
+    }
+
     fn call_addr(
         &mut self,
         addr: SocketAddr,
@@ -315,20 +879,28 @@ impl SnodeClient {
         epoch: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, SnodeClientError> {
-        if self.target_addr != Some(addr) || self.session.is_none() {
-            self.session = Some(open_session(addr)?);
-            self.target_addr = Some(addr);
+        if !self.sessions.contains_key(&addr) {
+            let session = open_session(addr)?;
+            self.sessions.insert(addr, session);
         }
-        let session = self.session.as_mut().expect("session initialized");
+        let session = self.sessions.get_mut(&addr).expect("session initialized");
 
-        let start_ms = now_ms();
-        let deadline_ms = start_ms.saturating_add(self.timeout_ms);
+        let is_stream = payload.len() > 8192;
+        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
         let mut req_id: Option<u64> = None;
         let mut stream_buf: Vec<u8> = Vec::new();
+        let mut now = now_ms();
+        let mut spin_iters: usize = 0;
+        let mut yield_iters: usize = 0;
+        let mut clock_tick: usize = 0;
+
         loop {
-            let now = now_ms();
+            if clock_tick == 0 {
+                now = now_ms();
+            }
+            clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
             if req_id.is_none() {
-                let res = if payload.len() > 8192 {
+                let res = if is_stream {
                     session.submit_stream_idempotent(
                         op,
                         0,
@@ -382,6 +954,7 @@ impl SnodeClient {
                         return Err(SnodeClientError::Timeout(self.timeout_ms));
                     }
                     Event::HandshakeFailed { reason } => {
+                        self.sessions.remove(&addr);
                         return Err(SnodeClientError::Handshake(format!("{reason:?}")));
                     }
                     _ => {}
@@ -390,8 +963,331 @@ impl SnodeClient {
             if now >= deadline_ms {
                 return Err(SnodeClientError::Timeout(self.timeout_ms));
             }
-            std::thread::sleep(Duration::from_micros(500));
+            if spin_iters < POLL_SPIN_ITERS {
+                spin_iters += 1;
+                std::hint::spin_loop();
+            } else if yield_iters < POLL_YIELD_ITERS {
+                yield_iters += 1;
+                std::thread::yield_now();
+                clock_tick = 0;
+            } else {
+                std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+                clock_tick = 0;
+            }
         }
+    }
+
+    fn fanout_call_by_cache_idx(
+        &mut self,
+        cache_idx: usize,
+        op: u8,
+        epoch: u64,
+        payload: &[u8],
+        required_quorum: usize,
+    ) -> FanoutResult {
+        let mut result = FanoutResult::default();
+        if required_quorum == 0 {
+            return result;
+        }
+
+        let mut slots = std::mem::take(&mut self.fanout_slots);
+        let mut unique_addrs = std::mem::take(&mut self.fanout_addrs);
+        unique_addrs.clear();
+
+        let mut slot_count = 0usize;
+        let cached_len = self.placement_cache[cache_idx].1.len();
+        for i in 0..cached_len {
+            let addr = self.placement_cache[cache_idx].1[i];
+            if !self.sessions.contains_key(&addr) {
+                match open_session(addr) {
+                    Ok(session) => {
+                        self.sessions.insert(addr, session);
+                    }
+                    Err(e) => {
+                        result.last_error = e.to_string();
+                        result.degraded = true;
+                        continue;
+                    }
+                }
+            }
+            if !unique_addrs.contains(&addr) {
+                unique_addrs.push(addr);
+            }
+            if slot_count < slots.len() {
+                let slot = &mut slots[slot_count];
+                slot.addr = addr;
+                slot.state = SlotState::NeedSubmit;
+                slot.stream_buf.clear();
+            } else {
+                slots.push(FanoutSlot {
+                    addr,
+                    state: SlotState::NeedSubmit,
+                    stream_buf: Vec::new(),
+                });
+            }
+            slot_count += 1;
+        }
+
+        let active_slots = &mut slots[..slot_count];
+        let mut remaining = slot_count;
+        if remaining < required_quorum {
+            self.fanout_slots = slots;
+            self.fanout_addrs = unique_addrs;
+            return result;
+        }
+
+        let is_stream = payload.len() > 8192;
+        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
+        let mut now = now_ms();
+        let mut spin_iters: usize = 0;
+        let mut yield_iters: usize = 0;
+        let mut clock_tick: usize = 0;
+
+        loop {
+            if clock_tick == 0 {
+                now = now_ms();
+            }
+            clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
+
+            for slot in active_slots.iter_mut() {
+                if slot.state != SlotState::NeedSubmit {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&slot.addr) else {
+                    slot.state = SlotState::Done;
+                    remaining = remaining.saturating_sub(1);
+                    result.degraded = true;
+                    continue;
+                };
+                let res = if is_stream {
+                    session.submit_stream_idempotent(
+                        op,
+                        0,
+                        epoch,
+                        payload,
+                        self.timeout_ms,
+                        now,
+                        true,
+                    )
+                } else {
+                    session.submit_small(op, 0, epoch, payload, self.timeout_ms, now, true)
+                };
+                match res {
+                    Ok(id) => slot.state = SlotState::InFlight(id),
+                    Err(shinkansen::client::session::SubmitError::Handshake)
+                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {
+                        // Handshake or flow credit may still be settling; poll and retry.
+                    }
+                    Err(e) => {
+                        result.last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                        result.degraded = true;
+                        slot.state = SlotState::Done;
+                        remaining = remaining.saturating_sub(1);
+                    }
+                }
+            }
+
+            let mut handshake_failed_addrs: Vec<SocketAddr> = Vec::new();
+            for &addr in &unique_addrs {
+                let has_active = active_slots
+                    .iter()
+                    .any(|s| s.addr == addr && s.state != SlotState::Done);
+                if !has_active {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&addr) else {
+                    continue;
+                };
+                for event in session.poll(now) {
+                    match event {
+                        Event::HandshakeFailed { reason } => {
+                            let err = SnodeClientError::Handshake(format!("{reason:?}"));
+                            result.last_error = err.to_string();
+                            result.degraded = true;
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                            handshake_failed_addrs.push(addr);
+                        }
+                        Event::Completed { request_id, reply } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                match reply {
+                                    Reply::Ok { body } => {
+                                        result.replies.push((addr, body.to_vec()));
+                                    }
+                                    Reply::Err { code, message } => {
+                                        result.record_rpc_error(code, message);
+                                    }
+                                    Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                        result.degraded = true;
+                                        result.last_error =
+                                            SnodeClientError::UnexpectedReply("chunk").to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamChunk {
+                            request_id, reply, ..
+                        } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                match reply {
+                                    Reply::Ok { body } | Reply::Chunk { body } => {
+                                        slot.stream_buf.extend_from_slice(&body);
+                                    }
+                                    Reply::Err { code, message }
+                                    | Reply::ChunkErr { code, message } => {
+                                        slot.state = SlotState::Done;
+                                        remaining = remaining.saturating_sub(1);
+                                        result.record_rpc_error(code, message);
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamCompleted { request_id, .. } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                let body = std::mem::take(&mut slot.stream_buf);
+                                result.replies.push((addr, body));
+                            }
+                        }
+                        Event::TimedOut { request_id, .. } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                result.degraded = true;
+                                result.last_error =
+                                    SnodeClientError::Timeout(self.timeout_ms).to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for addr in handshake_failed_addrs {
+                self.sessions.remove(&addr);
+            }
+
+            if result.replies.len() >= required_quorum {
+                self.fanout_slots = slots;
+                self.fanout_addrs = unique_addrs;
+                return result;
+            }
+            if result.replies.len() + remaining < required_quorum {
+                self.fanout_slots = slots;
+                self.fanout_addrs = unique_addrs;
+                return result;
+            }
+            if now >= deadline_ms {
+                result.degraded = true;
+                if result.last_error.is_empty() {
+                    result.last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                }
+                self.fanout_slots = slots;
+                self.fanout_addrs = unique_addrs;
+                return result;
+            }
+
+            if spin_iters < POLL_SPIN_ITERS {
+                spin_iters += 1;
+                std::hint::spin_loop();
+            } else if yield_iters < POLL_YIELD_ITERS {
+                yield_iters += 1;
+                std::thread::yield_now();
+                clock_tick = 0;
+            } else {
+                std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+                clock_tick = 0;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FanoutResult {
+    replies: Vec<(SocketAddr, Vec<u8>)>,
+    stale: bool,
+    degraded: bool,
+    last_error: String,
+    priority_rpc_error: Option<(u16, String)>,
+}
+
+impl FanoutResult {
+    fn record_rpc_error(&mut self, code: u16, message: String) {
+        self.degraded = true;
+        if code == CODE_STALE_EPOCH {
+            self.stale = true;
+            self.last_error = format!("stale epoch (code={code:#x})");
+            return;
+        }
+        if matches!(code, CODE_SEALED | CODE_OFFSET_MISMATCH) {
+            self.priority_rpc_error = Some((code, message.clone()));
+        }
+        self.last_error = SnodeClientError::Rpc { code, message }.to_string();
+    }
+}
+
+struct PipelinedOpState {
+    acked: usize,
+    remaining: usize,
+    max_len: u64,
+    stale: bool,
+    last_error: String,
+    priority_rpc_error: Option<(u16, String)>,
+    payload: Vec<u8>,
+}
+
+impl PipelinedOpState {
+    fn record_rpc_error(&mut self, code: u16, message: String) {
+        if code == CODE_STALE_EPOCH {
+            self.stale = true;
+            self.last_error = format!("stale epoch (code={code:#x})");
+            return;
+        }
+        if matches!(code, CODE_SEALED | CODE_OFFSET_MISMATCH) {
+            self.priority_rpc_error = Some((code, message.clone()));
+        }
+        self.last_error = SnodeClientError::Rpc { code, message }.to_string();
+    }
+}
+
+struct PipelinedSlot {
+    op_idx: usize,
+    addr: SocketAddr,
+    state: SlotState,
+    stream_buf: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    NeedSubmit,
+    InFlight(u64),
+    Done,
+}
+
+struct FanoutSlot {
+    addr: SocketAddr,
+    state: SlotState,
+    stream_buf: Vec<u8>,
+}
+
+fn full_replica_count(protection: &ProtectionSpec) -> usize {
+    match *protection {
+        ProtectionSpec::Replicate { n, .. } => n as usize,
+        ProtectionSpec::Ec { k, m, .. } => k as usize + m as usize,
     }
 }
 
@@ -409,6 +1305,32 @@ fn read_quorum(protection: &ProtectionSpec) -> usize {
     }
 }
 
+/// Place a chunk strictly via `cnode::place_chunk`, falling back to degraded
+/// placement over the remaining live drives when `got >= required_quorum`.
+fn place_chunk_or_degraded(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    protection: &ProtectionSpec,
+    required_quorum: usize,
+) -> Result<Vec<PlacementTarget>, PlacementError> {
+    match place_chunk(map, pool_id, chunk_id, protection) {
+        Ok(targets) => Ok(targets),
+        Err(PlacementError::InsufficientDrives { got, .. }) if got >= required_quorum => {
+            let pool = map
+                .pools
+                .get(&pool_id)
+                .ok_or(PlacementError::UnknownPool(pool_id))?;
+            let pg_id = chunk_pg(chunk_id, pool.pg_count);
+            let mut targets = rank_drives(map, pool_id, pg_id)?;
+            targets.truncate(got);
+            Ok(targets)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
 fn encode_versioned_data(epoch: u64, seq: u32, data: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(VERSION_HEADER_LEN + data.len());
     buf.extend_from_slice(VERSION_MAGIC);
@@ -429,7 +1351,64 @@ fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
 }
 
 fn select_highest_version(reads: Vec<((u64, u32), Vec<u8>)>) -> Option<((u64, u32), Vec<u8>)> {
-    reads.into_iter().max_by_key(|(ver, _)| *ver)
+    reads
+        .into_iter()
+        .max_by_key(|((epoch, seq), data)| (*epoch, *seq, data.len()))
+}
+
+fn write_key_payload(buf: &mut Vec<u8>, pool_id: PoolId, chunk_id: ChunkId) {
+    buf.clear();
+    buf.reserve(20);
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+}
+
+fn write_versioned_put_payload(
+    buf: &mut Vec<u8>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    epoch: u64,
+    seq: u32,
+    data: &[u8],
+) {
+    buf.clear();
+    buf.reserve(20 + VERSION_HEADER_LEN + data.len());
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+    buf.extend_from_slice(VERSION_MAGIC);
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn write_append_payload(
+    buf: &mut Vec<u8>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    offset: u64,
+    data: &[u8],
+) {
+    buf.clear();
+    buf.reserve(28 + data.len());
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn write_get_range_payload(
+    buf: &mut Vec<u8>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    offset: u64,
+    len: u32,
+) {
+    buf.clear();
+    buf.reserve(32);
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
+    buf.extend_from_slice(&len.to_le_bytes());
 }
 
 fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20] {
@@ -445,6 +1424,35 @@ fn encode_put_payload(pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Vec<u8
     buf.extend_from_slice(&chunk_id.to_le_bytes());
     buf.extend_from_slice(data);
     buf
+}
+
+#[cfg(test)]
+fn encode_append_payload(pool_id: PoolId, chunk_id: ChunkId, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(28 + data.len());
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+#[cfg(test)]
+fn encode_get_range_payload(pool_id: PoolId, chunk_id: ChunkId, offset: u64, len: u32) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&pool_id.to_le_bytes());
+    buf[4..20].copy_from_slice(&chunk_id.to_le_bytes());
+    buf[20..28].copy_from_slice(&offset.to_le_bytes());
+    buf[28..32].copy_from_slice(&len.to_le_bytes());
+    buf
+}
+
+fn decode_u64_reply(body: &[u8]) -> Result<u64, SnodeClientError> {
+    if body.len() != 8 {
+        return Err(SnodeClientError::MalformedResponse(
+            "expected 8-byte u64 LE reply",
+        ));
+    }
+    Ok(u64::from_le_bytes(body.try_into().expect("8 bytes")))
 }
 
 fn decode_list_response(body: &[u8]) -> Result<Vec<ChunkId>, SnodeClientError> {
@@ -512,6 +1520,11 @@ fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, SnodeClient
     ))
 }
 
+fn initial_write_seq() -> u32 {
+    let seed = (now_ms() & 0xFFFF_FFFF) as u32;
+    if seed == 0 { 1 } else { seed }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -555,12 +1568,164 @@ mod tests {
     }
 
     #[test]
+    fn select_highest_version_equal_version_prefers_longest() {
+        let reads = vec![
+            ((0, 0), vec![0xAA; 100]),
+            ((0, 0), vec![0xBB; 150]),
+            ((0, 0), vec![0xCC; 120]),
+        ];
+        let best = select_highest_version(reads).expect("non-empty");
+        assert_eq!(best.0, (0, 0));
+        assert_eq!(best.1.len(), 150);
+        assert_eq!(best.1[0], 0xBB);
+
+        let same_nonzero = vec![
+            ((3, 9), b"short".to_vec()),
+            ((3, 9), b"much-longer".to_vec()),
+        ];
+        let best = select_highest_version(same_nonzero).expect("non-empty");
+        assert_eq!(best.0, (3, 9));
+        assert_eq!(best.1, b"much-longer");
+    }
+
+    #[test]
+    fn encode_append_payload_layout() {
+        let pool_id: PoolId = 7;
+        let chunk_id: ChunkId = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+        let offset: u64 = 4096;
+        let data = b"append-bytes";
+
+        let encoded = encode_append_payload(pool_id, chunk_id, offset, data);
+        assert_eq!(encoded.len(), 28 + data.len());
+        assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), pool_id);
+        assert_eq!(
+            ChunkId::from_le_bytes(encoded[4..20].try_into().unwrap()),
+            chunk_id
+        );
+        assert_eq!(
+            u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            offset
+        );
+        assert_eq!(&encoded[28..], data);
+    }
+
+    #[test]
+    fn encode_get_range_payload_layout() {
+        let pool_id: PoolId = 7;
+        let chunk_id: ChunkId = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+        let offset: u64 = 4096;
+        let len: u32 = 1024;
+
+        let encoded = encode_get_range_payload(pool_id, chunk_id, offset, len);
+        assert_eq!(encoded.len(), 32);
+        assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), pool_id);
+        assert_eq!(
+            ChunkId::from_le_bytes(encoded[4..20].try_into().unwrap()),
+            chunk_id
+        );
+        assert_eq!(
+            u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            offset
+        );
+        assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), len);
+    }
+
+    #[test]
+    fn decode_u64_reply_validates_length() {
+        assert_eq!(decode_u64_reply(&123456789u64.to_le_bytes()).unwrap(), 123456789);
+        assert!(matches!(
+            decode_u64_reply(&[0u8; 7]),
+            Err(SnodeClientError::MalformedResponse(_))
+        ));
+        assert!(matches!(
+            decode_u64_reply(&[0u8; 9]),
+            Err(SnodeClientError::MalformedResponse(_))
+        ));
+        assert!(matches!(
+            decode_u64_reply(&[]),
+            Err(SnodeClientError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn fanout_result_preserves_priority_rpc_errors() {
+        let mut r = FanoutResult::default();
+        assert!(!r.degraded);
+        r.record_rpc_error(CODE_STALE_EPOCH, "stale".to_string());
+        assert!(r.stale);
+        assert!(r.degraded);
+        assert!(r.priority_rpc_error.is_none());
+
+        r.record_rpc_error(CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string());
+        assert_eq!(
+            r.priority_rpc_error,
+            Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
+        );
+
+        // Unrelated later error must not overwrite priority RPC error.
+        r.record_rpc_error(0x0002, "not found".to_string());
+        assert_eq!(
+            r.priority_rpc_error,
+            Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
+        );
+
+        r.record_rpc_error(CODE_SEALED, "chunk sealed".to_string());
+        assert_eq!(
+            r.priority_rpc_error,
+            Some((CODE_SEALED, "chunk sealed".to_string()))
+        );
+    }
+
+    #[test]
+    fn scratch_payload_writers_match_wire_layout() {
+        let pool_id: PoolId = 9;
+        let chunk_id: ChunkId = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00;
+        let mut buf = Vec::new();
+
+        write_append_payload(&mut buf, pool_id, chunk_id, 4096, b"hello");
+        assert_eq!(buf, encode_append_payload(pool_id, chunk_id, 4096, b"hello"));
+
+        let cap = buf.capacity();
+        write_get_range_payload(&mut buf, pool_id, chunk_id, 512, 1024);
+        assert_eq!(buf, encode_get_range_payload(pool_id, chunk_id, 512, 1024));
+        assert!(buf.capacity() >= cap);
+
+        write_versioned_put_payload(&mut buf, pool_id, chunk_id, 7, 3, b"xyz");
+        let expected_ver = encode_versioned_data(7, 3, b"xyz");
+        assert_eq!(buf, encode_put_payload(pool_id, chunk_id, &expected_ver));
+    }
+
+    #[test]
+    fn initial_write_seq_is_nonzero_and_time_seeded() {
+        let before = (now_ms() & 0xFFFF_FFFF) as u32;
+        let seq = initial_write_seq();
+        let after = (now_ms() & 0xFFFF_FFFF) as u32;
+        assert_ne!(seq, 0);
+        if before <= after {
+            assert!(
+                seq >= before && seq <= after,
+                "seq={seq} not in [{before}, {after}]"
+            );
+        } else {
+            // Wrapped across u32 boundary during the test call.
+            assert!(seq >= before || seq <= after);
+        }
+    }
+
+    #[test]
     fn read_quorum_overlaps_write_quorum() {
         let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
         assert_eq!(read_quorum(&rep32), 2);
+        assert_eq!(full_replica_count(&rep32), 3);
         let rep33 = ProtectionSpec::Replicate { n: 3, w: 3 };
         assert_eq!(read_quorum(&rep33), 1);
         let rep31 = ProtectionSpec::Replicate { n: 3, w: 1 };
         assert_eq!(read_quorum(&rep31), 3);
+        let ec42 = ProtectionSpec::Ec {
+            k: 4,
+            m: 2,
+            stripe_unit: 65536,
+        };
+        assert_eq!(full_replica_count(&ec42), 6);
     }
 }
