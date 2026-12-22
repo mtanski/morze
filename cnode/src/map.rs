@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use diskio::{DeviceClass, FlushPolicy};
+use morze_placement::DomainConstraint;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -162,6 +163,8 @@ pub struct PoolPolicy {
     pub default_protection: ProtectionSpec,
     pub allowed_protections: Vec<ProtectionSpec>,
     pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub domain_constraints: Vec<DomainConstraint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +261,8 @@ pub enum MapError {
     InvalidProtection(String),
     #[error("default protection is not in allowed_protections")]
     DefaultProtectionNotAllowed,
+    #[error("invalid domain constraint: {0}")]
+    InvalidDomainConstraint(String),
     #[error("lease {key:?} held by node {holder} until {until_ms}")]
     LeaseHeld {
         key: String,
@@ -421,6 +426,11 @@ impl ClusterMap {
                 for spec in &policy.allowed_protections {
                     spec.validate()?;
                 }
+                for constraint in &policy.domain_constraints {
+                    constraint
+                        .validate()
+                        .map_err(|e| MapError::InvalidDomainConstraint(e.to_string()))?;
+                }
                 if !policy.allowed_protections.is_empty()
                     && !policy
                         .allowed_protections
@@ -525,6 +535,7 @@ mod tests {
                 },
             ],
             max_bytes: None,
+            domain_constraints: Vec::new(),
         }
     }
 

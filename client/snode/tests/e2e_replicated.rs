@@ -157,6 +157,7 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
         default_protection: rep32.clone(),
         allowed_protections: vec![rep32.clone(), rep33.clone()],
         max_bytes: None,
+        domain_constraints: Vec::new(),
     };
     cnode_client
         .create_pool(1, "default".to_string(), policy, 64)

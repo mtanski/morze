@@ -7,6 +7,7 @@ description = "Cluster control plane for morze: ClusterMap, Pools, ranked HRW pl
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 diskio = { path = "../diskio" }
+morze-placement = { path = "../blocks/placement" }
 prost = "0.11"
 raft = { version = "0.7", default-features = false, features = ["prost-codec"] }
 redb = "5"

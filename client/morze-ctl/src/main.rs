@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use cnode::wire::Anchor;
-use cnode::{place_chunk, DeviceState, NodeState, PoolPolicy, ProtectionSpec};
+use cnode::{place_chunk, DeviceState, DomainConstraint, NodeState, PoolPolicy, ProtectionSpec};
 use diskio::FlushPolicy;
 use lfsnode::model::{CompressionMode, DirEntry, DirSettings, FsProtectionSpec, WriteMode};
 use morze_cnode_client::CnodeClient;
-use morze_ec::{calculate, format_nines, CalcReport, CalcScheme, TopologyParams};
+use morze_ec::{calculate, format_nines, CalcReport, CalcScheme, FaultLayer, TopologyParams};
 use morze_fs_client::FsClient;
 use rnode::{
     enqueue_or_escalate_job, list_jobs_by_priority, scan_cluster_map_for_degraded_pgs,
@@ -163,23 +163,31 @@ struct TopoArgs {
     /// Placement group count for cluster-level annual loss probability
     #[arg(long, default_value_t = 1024)]
     pg_count: u64,
+    /// Repeatable fault layer spec: name:domains:afr:mttr_h[:max_per_domain]
+    #[arg(long = "layer")]
+    layers: Vec<String>,
 }
 
-impl From<&TopoArgs> for TopologyParams {
-    fn from(a: &TopoArgs) -> Self {
-        Self {
-            domains: a.domains,
-            drives_per_domain: a.drives_per_domain,
-            drive_size_tb: a.drive_size_tb,
-            drive_afr: a.drive_afr,
-            domain_afr: a.domain_afr,
-            domain_mttr_hours: a.domain_mttr_hours,
-            rebuild_bw_mbps: a.rebuild_bw_mbps,
-            mttr_hours_override: a.mttr_hours,
-            chunk_bytes: a.chunk_bytes,
-            loss_rate: a.loss_rate,
-            pg_count: a.pg_count,
+impl TopoArgs {
+    fn to_params(&self) -> Result<TopologyParams, String> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for spec in &self.layers {
+            layers.push(FaultLayer::parse(spec)?);
         }
+        Ok(TopologyParams {
+            domains: self.domains,
+            drives_per_domain: self.drives_per_domain,
+            drive_size_tb: self.drive_size_tb,
+            drive_afr: self.drive_afr,
+            domain_afr: self.domain_afr,
+            domain_mttr_hours: self.domain_mttr_hours,
+            rebuild_bw_mbps: self.rebuild_bw_mbps,
+            mttr_hours_override: self.mttr_hours,
+            chunk_bytes: self.chunk_bytes,
+            loss_rate: self.loss_rate,
+            pg_count: self.pg_count,
+            layers,
+        })
     }
 }
 
@@ -314,6 +322,9 @@ enum PoolAction {
         /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096 or 3/2,8+2)
         #[arg(long, value_delimiter = ',')]
         allowed: Vec<String>,
+        /// Repeatable domain constraint (e.g. power:2, net:2, rack:1)
+        #[arg(long = "domain-constraint")]
+        domain_constraints: Vec<String>,
     },
 }
 
@@ -616,6 +627,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 ec,
                 default_protection,
                 allowed,
+                domain_constraints,
             } => {
                 let protection = if let Some(ref dp) = default_protection {
                     parse_protection_spec(dp)?
@@ -636,6 +648,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 if !allowed_protections.contains(&protection) {
                     allowed_protections.insert(0, protection);
                 }
+                let mut parsed_constraints = Vec::with_capacity(domain_constraints.len());
+                for c_str in domain_constraints {
+                    let c = DomainConstraint::parse(c_str).map_err(|e| {
+                        format!("invalid --domain-constraint '{c_str}': {e}")
+                    })?;
+                    parsed_constraints.push(c);
+                }
                 let policy = PoolPolicy {
                     device_class: None,
                     failure_domain_level: domain.clone(),
@@ -643,6 +662,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     default_protection: protection,
                     allowed_protections,
                     max_bytes: None,
+                    domain_constraints: parsed_constraints,
                 };
                 let epoch = client
                     .create_pool(*id, name.clone(), policy, *pg_count)
@@ -1325,7 +1345,7 @@ fn run_ec(action: &EcAction, json: bool) -> Result<(), String> {
     match action {
         EcAction::Calc { spec, topo } => {
             let scheme = CalcScheme::parse(spec)?;
-            let params = TopologyParams::from(topo);
+            let params = topo.to_params()?;
             let report = calculate(scheme, &params)?;
             if json {
                 println!(
@@ -1337,7 +1357,7 @@ fn run_ec(action: &EcAction, json: bool) -> Result<(), String> {
             }
         }
         EcAction::Compare { specs, topo } => {
-            let params = TopologyParams::from(topo);
+            let params = topo.to_params()?;
             let mut reports = Vec::with_capacity(specs.len());
             for spec in specs {
                 let s = spec.trim();
@@ -1402,6 +1422,26 @@ fn print_ec_report(r: &CalcReport, topo: &TopologyParams) {
         "domain durability (nines): {}",
         format_nines(r.domain_durability_nines)
     );
+    println!("bottleneck layer:          {}", r.bottleneck_layer);
+    if !r.layer_reports.is_empty() {
+        println!("fault layers:");
+        println!(
+            "  {:<12} {:>7} {:>7} {:>7} {:>11} {:>8}",
+            "LAYER", "DOMAINS", "MAX/DOM", "EFF_TOL", "LOSS_PROB", "NINES"
+        );
+        for lr in &r.layer_reports {
+            let marker = if lr.is_bottleneck { " [BOTTLENECK]" } else { "" };
+            println!(
+                "  {:<12} {:>7} {:>7} {:>7} {:>11.3e} {:>8}{marker}",
+                lr.name,
+                lr.domains,
+                lr.max_shards_per_domain,
+                lr.effective_tolerance,
+                lr.annual_loss_prob,
+                format_nines(lr.durability_nines)
+            );
+        }
+    }
     for w in &r.warnings {
         println!("warning: {w}");
     }
@@ -1428,40 +1468,77 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
         topo.loss_rate,
         topo.pg_count
     );
-    println!(
-        "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8}",
-        "SCHEME",
-        "N",
-        "MIN/MAX",
-        "OVHD",
-        "TB/PB",
-        "EXP_RD",
-        "REPAIR",
-        "DOM_TOL",
-        "DRV_9S",
-        "DOM_9S",
-        "FAIL_P"
-    );
+    let show_bottleneck = reports.iter().any(|r| !r.layer_reports.is_empty());
+    if show_bottleneck {
+        println!(
+            "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8} {:<12}",
+            "SCHEME",
+            "N",
+            "MIN/MAX",
+            "OVHD",
+            "TB/PB",
+            "EXP_RD",
+            "REPAIR",
+            "DOM_TOL",
+            "DRV_9S",
+            "DOM_9S",
+            "FAIL_P",
+            "BOTTLENECK"
+        );
+    } else {
+        println!(
+            "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8}",
+            "SCHEME",
+            "N",
+            "MIN/MAX",
+            "OVHD",
+            "TB/PB",
+            "EXP_RD",
+            "REPAIR",
+            "DOM_TOL",
+            "DRV_9S",
+            "DOM_9S",
+            "FAIL_P"
+        );
+    }
     for r in reports {
         let tol = if r.min_fault_tolerance == r.max_fault_tolerance {
             format!("{}", r.min_fault_tolerance)
         } else {
             format!("{}/{}", r.min_fault_tolerance, r.max_fault_tolerance)
         };
-        println!(
-            "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e}",
-            r.scheme_label,
-            r.total_shards,
-            tol,
-            r.effective_storage_overhead,
-            r.raw_tb_per_pb_usable,
-            r.expected_point_read_amp,
-            r.single_shard_repair_amp,
-            r.effective_domain_tolerance,
-            format_nines(r.drive_durability_nines),
-            format_nines(r.domain_durability_nines),
-            r.read_failure_prob
-        );
+        if show_bottleneck {
+            println!(
+                "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e} {:<12}",
+                r.scheme_label,
+                r.total_shards,
+                tol,
+                r.effective_storage_overhead,
+                r.raw_tb_per_pb_usable,
+                r.expected_point_read_amp,
+                r.single_shard_repair_amp,
+                r.effective_domain_tolerance,
+                format_nines(r.drive_durability_nines),
+                format_nines(r.domain_durability_nines),
+                r.read_failure_prob,
+                r.bottleneck_layer
+            );
+        } else {
+            println!(
+                "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e}",
+                r.scheme_label,
+                r.total_shards,
+                tol,
+                r.effective_storage_overhead,
+                r.raw_tb_per_pb_usable,
+                r.expected_point_read_amp,
+                r.single_shard_repair_amp,
+                r.effective_domain_tolerance,
+                format_nines(r.drive_durability_nines),
+                format_nines(r.domain_durability_nines),
+                r.read_failure_prob
+            );
+        }
     }
     for r in reports {
         for w in &r.warnings {

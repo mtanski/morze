@@ -192,6 +192,96 @@ impl fmt::Display for CalcScheme {
     }
 }
 
+/// A fault-domain layer (hierarchical or overlapping) for multi-layer durability modeling.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FaultLayer {
+    pub name: String,
+    pub domains: u32,
+    pub afr: f64,
+    pub mttr_hours: f64,
+    #[serde(default)]
+    pub max_per_domain: Option<u32>,
+}
+
+impl FaultLayer {
+    /// Parses a fault layer spec: `<name>:<domains>:<afr>:<mttr_hours>[:<max_per_domain>]`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
+        if parts.len() != 4 && parts.len() != 5 {
+            return Err(format!(
+                "invalid fault layer '{trimmed}': expected name:domains:afr:mttr_hours[:max_per_domain]"
+            ));
+        }
+        let name = parts[0].to_string();
+        if name.is_empty() {
+            return Err(format!("invalid fault layer '{trimmed}': empty name"));
+        }
+        let domains: u32 = parts[1]
+            .parse()
+            .map_err(|_| format!("invalid domains '{}' in fault layer '{trimmed}'", parts[1]))?;
+        if domains == 0 {
+            return Err(format!(
+                "invalid fault layer '{trimmed}': domains must be >= 1"
+            ));
+        }
+        let afr: f64 = parts[2]
+            .parse()
+            .map_err(|_| format!("invalid afr '{}' in fault layer '{trimmed}'", parts[2]))?;
+        if !afr.is_finite() || afr < 0.0 {
+            return Err(format!(
+                "invalid fault layer '{trimmed}': afr must be finite and >= 0"
+            ));
+        }
+        let mttr_hours: f64 = parts[3].parse().map_err(|_| {
+            format!(
+                "invalid mttr_hours '{}' in fault layer '{trimmed}'",
+                parts[3]
+            )
+        })?;
+        if !mttr_hours.is_finite() || mttr_hours <= 0.0 {
+            return Err(format!(
+                "invalid fault layer '{trimmed}': mttr_hours must be finite and > 0"
+            ));
+        }
+        let max_per_domain = if parts.len() == 5 {
+            let max_per: u32 = parts[4].parse().map_err(|_| {
+                format!(
+                    "invalid max_per_domain '{}' in fault layer '{trimmed}'",
+                    parts[4]
+                )
+            })?;
+            if max_per == 0 {
+                return Err(format!(
+                    "invalid fault layer '{trimmed}': max_per_domain must be >= 1"
+                ));
+            }
+            Some(max_per)
+        } else {
+            None
+        };
+        Ok(Self {
+            name,
+            domains,
+            afr,
+            mttr_hours,
+            max_per_domain,
+        })
+    }
+}
+
+/// Per-layer durability summary produced when `TopologyParams::layers` is non-empty.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerDurabilityReport {
+    pub name: String,
+    pub domains: u32,
+    pub max_shards_per_domain: u32,
+    pub effective_tolerance: u32,
+    pub annual_loss_prob: f64,
+    pub durability_nines: f64,
+    pub is_bottleneck: bool,
+}
+
 /// Hardware, topology, and failure-rate parameters for durability calculations.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TopologyParams {
@@ -206,6 +296,8 @@ pub struct TopologyParams {
     pub chunk_bytes: u64,
     pub loss_rate: f64,
     pub pg_count: u64,
+    #[serde(default)]
+    pub layers: Vec<FaultLayer>,
 }
 
 impl Default for TopologyParams {
@@ -222,6 +314,7 @@ impl Default for TopologyParams {
             chunk_bytes: 4 * 1024 * 1024,
             loss_rate: 0.01,
             pg_count: 1024,
+            layers: Vec::new(),
         }
     }
 }
@@ -258,6 +351,8 @@ pub struct CalcReport {
     pub mttdl_years: f64,
     pub annual_domain_loss_prob: f64,
     pub domain_durability_nines: f64,
+    pub layer_reports: Vec<LayerDurabilityReport>,
+    pub bottleneck_layer: String,
 }
 
 /// Formats a durability-nines metric, capping display at `>15.0`.
@@ -375,6 +470,66 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
     let annual_domain_loss_prob = loss_prob_from_log_mttdl(log_domain_mttdl_hours, 1.0);
     let domain_durability_nines = nines_from_log_mttdl(log_domain_mttdl_hours, 1.0);
 
+    let mut layer_reports = Vec::with_capacity(topo.layers.len());
+    let mut bottleneck_layer = if !topo.layers.is_empty() {
+        "drive".to_string()
+    } else if domain_durability_nines < drive_durability_nines {
+        "domain".to_string()
+    } else {
+        "drive".to_string()
+    };
+
+    if !topo.layers.is_empty() {
+        let mut weakest_nines = drive_durability_nines;
+        let mut weakest_idx: Option<usize> = None;
+
+        for (idx, layer) in topo.layers.iter().enumerate() {
+            let layer_domains = layer.domains.max(1);
+            let layer_max_shards = layer
+                .max_per_domain
+                .unwrap_or_else(|| total_shards.div_ceil(layer_domains))
+                .max(1);
+            let layer_eff_tol = min_fault_tolerance / layer_max_shards;
+            let layer_lambda = (layer.afr.max(0.0)) / HOURS_PER_YEAR;
+            let layer_mu = 1.0 / layer.mttr_hours.max(1e-9);
+            let log_layer_mttdl = birth_death_log_mttdl_hours(
+                layer_domains,
+                layer_eff_tol,
+                layer_lambda,
+                layer_mu,
+            );
+            let layer_loss_prob = loss_prob_from_log_mttdl(log_layer_mttdl, 1.0);
+            let layer_nines = nines_from_log_mttdl(log_layer_mttdl, 1.0);
+
+            if layer_max_shards > min_fault_tolerance {
+                warnings.push(format!(
+                    "layer '{}' ({layer_domains} domain(s)): up to {layer_max_shards} shard(s)/domain > min_fault_tolerance ({min_fault_tolerance}): single {} outage causes data loss (effective tolerance = 0)",
+                    layer.name, layer.name
+                ));
+            }
+
+            if layer_nines < weakest_nines {
+                weakest_nines = layer_nines;
+                weakest_idx = Some(idx);
+                bottleneck_layer = layer.name.clone();
+            }
+
+            layer_reports.push(LayerDurabilityReport {
+                name: layer.name.clone(),
+                domains: layer_domains,
+                max_shards_per_domain: layer_max_shards,
+                effective_tolerance: layer_eff_tol,
+                annual_loss_prob: layer_loss_prob,
+                durability_nines: layer_nines,
+                is_bottleneck: false,
+            });
+        }
+
+        if let Some(idx) = weakest_idx {
+            layer_reports[idx].is_bottleneck = true;
+        }
+    }
+
     Ok(CalcReport {
         scheme,
         scheme_label: scheme.to_string(),
@@ -405,6 +560,8 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
         mttdl_years,
         annual_domain_loss_prob,
         domain_durability_nines,
+        layer_reports,
+        bottleneck_layer,
     })
 }
 
@@ -667,5 +824,92 @@ mod tests {
             assert!(!report.drive_durability_nines.is_nan());
             assert!(!report.domain_durability_nines.is_nan());
         }
+    }
+
+    #[test]
+    fn fault_layer_parse_all_and_invalid() {
+        let host = FaultLayer::parse("host:48:0.01:2.0").unwrap();
+        assert_eq!(host.name, "host");
+        assert_eq!(host.domains, 48);
+        approx_eq(host.afr, 0.01, 1e-12);
+        approx_eq(host.mttr_hours, 2.0, 1e-12);
+        assert_eq!(host.max_per_domain, None);
+
+        let rack = FaultLayer::parse("rack:12:0.01:4").unwrap();
+        assert_eq!(rack.name, "rack");
+        assert_eq!(rack.domains, 12);
+        assert_eq!(rack.max_per_domain, None);
+
+        let power = FaultLayer::parse("power:4:0.002:2.0:2").unwrap();
+        assert_eq!(power.name, "power");
+        assert_eq!(power.domains, 4);
+        approx_eq(power.afr, 0.002, 1e-12);
+        approx_eq(power.mttr_hours, 2.0, 1e-12);
+        assert_eq!(power.max_per_domain, Some(2));
+
+        let net = FaultLayer::parse("net:4:0.005:1:2").unwrap();
+        assert_eq!(net.name, "net");
+        assert_eq!(net.max_per_domain, Some(2));
+
+        assert!(FaultLayer::parse("").is_err());
+        assert!(FaultLayer::parse(":4:0.01:1").is_err());
+        assert!(FaultLayer::parse("power:0:0.01:1").is_err());
+        assert!(FaultLayer::parse("power:4:-0.01:1").is_err());
+        assert!(FaultLayer::parse("power:4:0.01:0").is_err());
+        assert!(FaultLayer::parse("power:4:0.01:1:0").is_err());
+        assert!(FaultLayer::parse("power:4:0.01").is_err());
+        assert!(FaultLayer::parse("power:4:0.01:1:2:3").is_err());
+    }
+
+    #[test]
+    fn multi_layer_identifies_bottleneck_and_pdu_warning() {
+        let topo = TopologyParams {
+            layers: vec![
+                FaultLayer::parse("host:48:0.005:1:1").unwrap(),
+                FaultLayer::parse("rack:12:0.01:4").unwrap(),
+                FaultLayer::parse("power:2:0.002:2.0:4").unwrap(),
+                FaultLayer::parse("net:4:0.005:1:2").unwrap(),
+            ],
+            ..TopologyParams::default()
+        };
+        // rs:5:2 has min_fault_tolerance = 2, total_shards = 7
+        // power has max_per_domain = 4 > 2 => effective_tolerance = 0 => warning + bottleneck
+        let report = calculate(CalcScheme::parse("rs:5:2").unwrap(), &topo).unwrap();
+        assert_eq!(report.layer_reports.len(), 4);
+        assert_eq!(report.bottleneck_layer, "power");
+        let power = report
+            .layer_reports
+            .iter()
+            .find(|l| l.name == "power")
+            .unwrap();
+        assert_eq!(power.max_shards_per_domain, 4);
+        assert_eq!(power.effective_tolerance, 0);
+        assert!(power.is_bottleneck);
+        assert_eq!(
+            report
+                .layer_reports
+                .iter()
+                .filter(|l| l.is_bottleneck)
+                .count(),
+            1
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("layer 'power'") && w.contains("single power outage")),
+            "expected single-PDU-outage warning, got {:?}",
+            report.warnings
+        );
+
+        // When all fault layers have high durability, drive can be the bottleneck.
+        let strong_layers = TopologyParams {
+            drive_afr: 0.2,
+            layers: vec![FaultLayer::parse("power:10:0.0001:0.5:1").unwrap()],
+            ..TopologyParams::default()
+        };
+        let drive_btl = calculate(CalcScheme::parse("rs:5:2").unwrap(), &strong_layers).unwrap();
+        assert_eq!(drive_btl.bottleneck_layer, "drive");
+        assert!(drive_btl.layer_reports.iter().all(|l| !l.is_bottleneck));
     }
 }

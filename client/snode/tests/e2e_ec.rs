@@ -145,6 +145,7 @@ fn e2e_1x7_ec_5_2_put_failover_and_repair() {
         default_protection: ec52,
         allowed_protections: vec![ec52],
         max_bytes: None,
+        domain_constraints: Vec::new(),
     };
     cnode_client
         .create_pool(1, "ec-pool".to_string(), policy, 64)

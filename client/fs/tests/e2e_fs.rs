@@ -131,6 +131,7 @@ fn e2e_fs_lifecycle_split_merge_and_fsck() {
         default_protection: rep32.clone(),
         allowed_protections: vec![rep32],
         max_bytes: None,
+        domain_constraints: Vec::new(),
     };
     cnode_client
         .create_pool(1, "fs-pool".to_string(), policy, 64)

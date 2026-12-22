@@ -181,6 +181,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
         default_protection: prot,
         allowed_protections: vec![prot],
         max_bytes: None,
+        domain_constraints: Vec::new(),
     };
     let create_pool = CnodeCommand::CreatePool {
         pool_id: 1,

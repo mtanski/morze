@@ -1,6 +1,6 @@
 //! Deterministic capacity-weighted HRW (rendezvous) placement for `cnode`.
 
-use std::collections::HashSet;
+use morze_placement::{DomainConstraint, PlacementCandidate};
 
 use crate::map::{
     ChunkId, ClusterMap, DeviceId, DeviceRecord, DeviceState, NodeId, NodeRecord, NodeState, PgId,
@@ -42,25 +42,6 @@ pub enum PlacementError {
     InvalidOverrideDevice(DeviceId),
 }
 
-/// Splitmix64 mixing step.
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// Deterministic open-interval `(0.0, 1.0)` hash over `(pool_id, pg_id, device_id)`.
-#[inline]
-fn hash_unit_open_01(pool_id: PoolId, pg_id: PgId, device_id: DeviceId) -> f64 {
-    let h = splitmix64(u64::from(pool_id) ^ splitmix64(pg_id ^ splitmix64(device_id)));
-    // Use top 53 bits mapped to (0, 1).
-    let mantissa = (h >> 11) as f64;
-    (mantissa + 0.5) / ((1u64 << 53) as f64)
-}
-
 #[inline]
 fn make_target(node: &NodeRecord, dev: &DeviceRecord, pg_id: PgId) -> PlacementTarget {
     let shard = (pg_id as usize % dev.shard_count.max(1) as usize) as u16;
@@ -76,7 +57,8 @@ fn make_target(node: &NodeRecord, dev: &DeviceRecord, pg_id: PgId) -> PlacementT
 }
 
 /// Rank eligible drives for `(pool_id, pg_id)` using capacity-weighted HRW,
-/// selecting at most one drive per failure domain at `pool.policy.failure_domain_level`.
+/// enforcing `pool.policy.domain_constraints` (or at most one drive per
+/// `pool.policy.failure_domain_level` when `domain_constraints` is empty).
 ///
 /// If `map.acting_overrides` has an entry for `(pool_id, pg_id)`, those devices
 /// are resolved in order and returned directly.
@@ -103,7 +85,8 @@ pub fn rank_drives(
         return Ok(out);
     }
 
-    let mut scored: Vec<(f64, DeviceId, &NodeRecord, &DeviceRecord)> = Vec::new();
+    let mut candidates: Vec<PlacementCandidate> = Vec::new();
+    let mut refs: Vec<(&NodeRecord, &DeviceRecord)> = Vec::new();
     for node in map.nodes.values() {
         if node.state != NodeState::Up {
             continue;
@@ -117,31 +100,37 @@ pub fn rank_drives(
                     continue;
                 }
             }
-            let weight = dev.capacity_bytes.max(1) as f64;
-            let u = hash_unit_open_01(pool_id, pg_id, dev.device_id);
-            let score = weight / (-u.ln());
-            scored.push((score, dev.device_id, node, dev));
+            candidates.push(PlacementCandidate {
+                id: dev.device_id,
+                weight: dev.capacity_bytes.max(1) as f64,
+                domains: node.failure_domain.0.clone(),
+                fallback_domain: node.node_id.to_string(),
+            });
+            refs.push((node, dev));
         }
     }
 
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let default_constraints;
+    let constraints: &[DomainConstraint] = if pool.policy.domain_constraints.is_empty() {
+        default_constraints = [DomainConstraint::max_one(&pool.policy.failure_domain_level)];
+        &default_constraints
+    } else {
+        &pool.policy.domain_constraints
+    };
 
-    let level = pool.policy.failure_domain_level.as_str();
-    let mut used_domains: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
+    let selected = morze_placement::rank_candidates(
+        u64::from(pool_id),
+        pg_id,
+        &candidates,
+        constraints,
+        None,
+        None,
+    );
 
-    for (_score, _dev_id, node, dev) in scored {
-        let domain_key = node
-            .failure_domain
-            .domain_at(level)
-            .map(str::to_owned)
-            .unwrap_or_else(|| node.node_id.to_string());
-        if used_domains.insert(domain_key) {
-            out.push(make_target(node, dev, pg_id));
-        }
-    }
-
-    Ok(out)
+    Ok(selected
+        .into_iter()
+        .map(|idx| make_target(refs[idx].0, refs[idx].1, pg_id))
+        .collect())
 }
 
 /// Place a chunk in `pool_id` with the given `protection` spec.
@@ -185,7 +174,7 @@ mod tests {
     use super::*;
     use crate::map::{DriveCaps, FailureDomain, Pool, PoolPolicy};
     use diskio::{DeviceClass, FlushPolicy};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     const REP3: ProtectionSpec = ProtectionSpec::Replicate { n: 3, w: 2 };
     const EC82: ProtectionSpec = ProtectionSpec::Ec {
@@ -252,6 +241,7 @@ mod tests {
                     default_protection: REP3,
                     allowed_protections: vec![REP3, EC82],
                     max_bytes: None,
+                    domain_constraints: Vec::new(),
                 },
             },
         );
@@ -382,5 +372,91 @@ mod tests {
         // Bound generously to avoid flakiness while still proving minimal movement.
         assert!(moved > 0, "expected some PGs to move to the new node");
         assert!(moved < total_pgs / 4, "too many PGs moved: {moved}/{total_pgs}");
+    }
+
+    #[test]
+    fn overlapping_domain_constraints_rack_power_net() {
+        let mut map = ClusterMap::new(99);
+        // 8 nodes in distinct racks, sharing 4 power PDUs (2 nodes/PDU)
+        // and 4 network switches (2 nodes/switch).
+        for i in 1u64..=8 {
+            let mut devices = BTreeMap::new();
+            devices.insert(
+                i,
+                DeviceRecord {
+                    device_id: i,
+                    udp_port: 9000,
+                    caps: make_caps(DeviceClass::Nvme, 4),
+                    shard_count: 64,
+                    capacity_bytes: 1_000_000_000_000,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                },
+            );
+            let pdu = format!("pdu-{}", (i - 1) % 4);
+            let net = format!("tor-{}", ((i - 1) / 2) % 4);
+            map.nodes.insert(
+                i,
+                NodeRecord {
+                    node_id: i,
+                    addr: format!("10.0.1.{i}"),
+                    failure_domain: FailureDomain(vec![
+                        ("rack".to_string(), format!("rack-{i}")),
+                        ("power".to_string(), pdu),
+                        ("net".to_string(), net),
+                    ]),
+                    state: NodeState::Up,
+                    lease_until_ms: 60_000,
+                    devices,
+                },
+            );
+        }
+
+        let ec42 = ProtectionSpec::Ec {
+            k: 4,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        map.pools.insert(
+            1,
+            Pool {
+                pool_id: 1,
+                name: "constrained".to_string(),
+                pg_count: 64,
+                policy: PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: "rack".to_string(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: ec42,
+                    allowed_protections: vec![ec42],
+                    max_bytes: None,
+                    domain_constraints: vec![
+                        DomainConstraint::parse("rack:1").unwrap(),
+                        DomainConstraint::parse("power:2").unwrap(),
+                        DomainConstraint::parse("net:2").unwrap(),
+                    ],
+                },
+            },
+        );
+
+        for chunk_id in 0u128..64 {
+            let targets = place_chunk(&map, 1, chunk_id, &ec42).unwrap();
+            assert_eq!(targets.len(), 6);
+
+            let mut rack_counts: HashMap<&str, usize> = HashMap::new();
+            let mut power_counts: HashMap<&str, usize> = HashMap::new();
+            let mut net_counts: HashMap<&str, usize> = HashMap::new();
+            for t in &targets {
+                let fd = &map.nodes[&t.node_id].failure_domain;
+                *rack_counts.entry(fd.domain_at("rack").unwrap()).or_insert(0) += 1;
+                *power_counts
+                    .entry(fd.domain_at("power").unwrap())
+                    .or_insert(0) += 1;
+                *net_counts.entry(fd.domain_at("net").unwrap()).or_insert(0) += 1;
+            }
+            assert!(rack_counts.values().all(|&c| c <= 1));
+            assert!(power_counts.values().all(|&c| c <= 2));
+            assert!(net_counts.values().all(|&c| c <= 2));
+        }
     }
 }

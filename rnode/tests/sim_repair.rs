@@ -64,6 +64,7 @@ impl SimCoord {
                     default_protection: protection,
                     allowed_protections: vec![protection],
                     max_bytes: None,
+                    domain_constraints: Vec::new(),
                 },
             })
             .unwrap();

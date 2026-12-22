@@ -155,6 +155,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "diskio",
+ "morze-placement",
  "prost",
  "raft",
  "redb",
@@ -461,6 +462,14 @@ dependencies = [
  "morze-snode-client",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "morze-placement"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "thiserror 2.0.21",
 ]
 

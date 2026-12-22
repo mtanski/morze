@@ -16,6 +16,7 @@ pub use map::{
     FailureDomain, MapEpoch, MapError, NodeId, NodeRecord, NodeState, PgId, Pool, PoolId,
     PoolPolicy, ProtectionSpec,
 };
+pub use morze_placement::DomainConstraint;
 pub use node::{CnodeConfig, CnodeHandle, CnodeServer};
 pub use placement::{chunk_pg, place_chunk, rank_drives, PlacementError, PlacementTarget};
 pub use raft_store::RedbRaftStorage;

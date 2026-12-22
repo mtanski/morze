@@ -155,6 +155,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "diskio",
+ "morze-placement",
  "prost",
  "raft",
  "redb",
@@ -413,6 +414,14 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "morze-placement"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "multimap"
