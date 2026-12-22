@@ -142,11 +142,67 @@ impl RedbRaftStorage {
         Ok(())
     }
 
+    /// Atomically write a snapshot at `(index, term)` with serialized state
+    /// machine `data`, update `first_index` to `index + 1`, and delete log
+    /// entries `<= index`.
+    pub fn create_snapshot(
+        &mut self,
+        index: u64,
+        term: u64,
+        conf_state: ConfState,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(store_err)?;
+        {
+            let mut entries_tbl = txn.open_table(ENTRIES).map_err(store_err)?;
+            let mut meta_tbl = txn.open_table(META).map_err(store_err)?;
+
+            let mut snap = Snapshot {
+                data,
+                ..Default::default()
+            };
+            let meta = snap.mut_metadata();
+            meta.index = index;
+            meta.term = term;
+            meta.conf_state = Some(conf_state.clone());
+
+            let encoded_snap = snap.encode_to_vec();
+            meta_tbl
+                .insert(KEY_SNAPSHOT, encoded_snap.as_slice())
+                .map_err(store_err)?;
+
+            let encoded_cs = conf_state.encode_to_vec();
+            meta_tbl
+                .insert(KEY_CONF_STATE, encoded_cs.as_slice())
+                .map_err(store_err)?;
+
+            let new_first = index + 1;
+            meta_tbl
+                .insert(KEY_FIRST_INDEX, new_first.to_le_bytes().as_slice())
+                .map_err(store_err)?;
+
+            let last_index = read_u64(&meta_tbl, KEY_LAST_INDEX)?.unwrap_or(0).max(index);
+            meta_tbl
+                .insert(KEY_LAST_INDEX, last_index.to_le_bytes().as_slice())
+                .map_err(store_err)?;
+
+            let to_delete: Vec<u64> = entries_tbl
+                .range(..=index)
+                .map_err(store_err)?
+                .map(|res| res.map(|(k, _)| k.value()))
+                .collect::<Result<_, _>>()
+                .map_err(store_err)?;
+            for k in to_delete {
+                entries_tbl.remove(k).map_err(store_err)?;
+            }
+        }
+        txn.commit().map_err(store_err)?;
+        Ok(())
+    }
+
     /// Compact log entries up to and including `compact_index`.
     ///
-    /// Advances `first_index` to `compact_index + 1` and updates the stored
-    /// snapshot metadata anchor if it is older than `compact_index` so that
-    /// `term(first_index - 1)` remains valid.
+    /// Returns an error if no non-empty snapshot covers `compact_index`.
     pub fn compact(&mut self, compact_index: u64) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(store_err)?;
         {
@@ -163,27 +219,15 @@ impl RedbRaftStorage {
                 return Err(Error::Store(StorageError::Unavailable));
             }
 
-            // Preserve term at compact_index inside snapshot metadata if needed.
-            let compact_term = match entries_tbl.get(compact_index).map_err(store_err)? {
-                Some(v) => {
-                    let entry = Entry::decode(v.value()).map_err(store_err)?;
-                    entry.term
-                }
-                None => return Err(Error::Store(StorageError::Unavailable)),
-            };
-
-            let mut snap = match meta_tbl.get(KEY_SNAPSHOT).map_err(store_err)? {
+            let snap = match meta_tbl.get(KEY_SNAPSHOT).map_err(store_err)? {
                 Some(v) => Snapshot::decode(v.value()).map_err(store_err)?,
-                None => Snapshot::default(),
+                None => return Err(store_err_msg("cannot compact without a snapshot")),
             };
-            let snap_meta = snap.mut_metadata();
-            if snap_meta.index < compact_index {
-                snap_meta.index = compact_index;
-                snap_meta.term = compact_term;
-                let encoded_snap = snap.encode_to_vec();
-                meta_tbl
-                    .insert(KEY_SNAPSHOT, encoded_snap.as_slice())
-                    .map_err(store_err)?;
+            if snap.is_empty() || snap.data.is_empty() || snap.get_metadata().index < compact_index
+            {
+                return Err(store_err_msg(
+                    "cannot compact: no non-empty snapshot covers compact_index",
+                ));
             }
 
             let to_delete: Vec<u64> = entries_tbl
@@ -477,8 +521,21 @@ mod tests {
         ];
         store.persist_ready(None, &entries, None).unwrap();
 
-        // Compact through index 2.
-        store.compact(2).unwrap();
+        // Compacting without a covering snapshot must fail.
+        assert!(store.compact(2).is_err());
+
+        // Create a real snapshot at index 2, term 1.
+        store
+            .create_snapshot(
+                2,
+                1,
+                ConfState {
+                    voters: vec![1, 2, 3],
+                    ..Default::default()
+                },
+                b"snap-2".to_vec(),
+            )
+            .unwrap();
         assert_eq!(store.first_index().unwrap(), 3);
         assert_eq!(store.last_index().unwrap(), 5);
         assert!(matches!(

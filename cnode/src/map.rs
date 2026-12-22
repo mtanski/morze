@@ -270,20 +270,56 @@ impl ClusterMap {
                 devices,
                 lease_until_ms,
             } => {
-                let device_map = devices
-                    .into_iter()
-                    .map(|d| (d.device_id, d))
-                    .collect::<BTreeMap<_, _>>();
-                let record = NodeRecord {
-                    node_id,
-                    addr,
-                    failure_domain,
-                    state: NodeState::Up,
-                    lease_until_ms,
-                    devices: device_map,
-                };
-                self.nodes.insert(node_id, record);
-                changed = true;
+                if let Some(existing) = self.nodes.get_mut(&node_id) {
+                    if existing.addr != addr {
+                        existing.addr = addr;
+                        changed = true;
+                    }
+                    if existing.failure_domain != failure_domain {
+                        existing.failure_domain = failure_domain;
+                        changed = true;
+                    }
+                    if existing.state == NodeState::Down {
+                        existing.state = NodeState::Up;
+                        changed = true;
+                    }
+                    existing.lease_until_ms = lease_until_ms;
+
+                    let mut merged_devices = BTreeMap::new();
+                    for mut dev in devices {
+                        if let Some(prev) = existing.devices.get(&dev.device_id) {
+                            if matches!(prev.state, DeviceState::Out | DeviceState::Degraded) {
+                                dev.state = prev.state;
+                            }
+                            dev.used_bytes = prev.used_bytes;
+                            if *prev != dev {
+                                changed = true;
+                            }
+                        } else {
+                            changed = true;
+                        }
+                        merged_devices.insert(dev.device_id, dev);
+                    }
+                    if merged_devices.len() != existing.devices.len() {
+                        changed = true;
+                    }
+                    existing.devices = merged_devices;
+                } else {
+                    let device_map = devices
+                        .into_iter()
+                        .map(|d| (d.device_id, d))
+                        .collect::<BTreeMap<_, _>>();
+                    let record = NodeRecord {
+                        node_id,
+                        addr,
+                        failure_domain,
+                        state: NodeState::Up,
+                        lease_until_ms,
+                        devices: device_map,
+                    };
+                    self.nodes.insert(node_id, record);
+                    changed = true;
+                }
             }
             CnodeCommand::Heartbeat {
                 node_id,
@@ -294,13 +330,17 @@ impl ClusterMap {
                     .nodes
                     .get_mut(&node_id)
                     .ok_or(MapError::NodeNotFound(node_id))?;
+                if node.state == NodeState::Down {
+                    node.state = NodeState::Up;
+                    changed = true;
+                }
                 node.lease_until_ms = lease_until_ms;
                 for (device_id, used_bytes) in device_used {
                     if let Some(dev) = node.devices.get_mut(&device_id) {
                         dev.used_bytes = used_bytes;
                     }
                 }
-                // Routine heartbeats do NOT bump map_epoch.
+                // Routine heartbeats do NOT bump map_epoch unless state flipped Down -> Up.
             }
             CnodeCommand::ExpireLeases { now_ms } => {
                 for node in self.nodes.values_mut() {

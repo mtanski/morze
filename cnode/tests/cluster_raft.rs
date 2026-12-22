@@ -8,7 +8,8 @@ use cnode::map::{
 };
 use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
 use cnode::wire::{
-    Anchor, AnchorPeer, CnodeStatus, OP_GET_MAP, OP_PROPOSE, OP_STATUS,
+    Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE,
+    OP_STATUS,
 };
 use diskio::{DeviceClass, FlushPolicy};
 use shinkansen::bearer::BatchIoUring;
@@ -32,22 +33,37 @@ fn unix_now_ms() -> u64 {
 
 fn rpc_call(target: SocketAddr, op: u8, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, (u16, String)> {
     let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let bearer = BatchIoUring::bind(local, 4096).expect("bind client bearer");
-    let mut client = Session::client(bearer, Budget::new(8, 4096), target);
+    let frame_size = 65_507;
+    let bearer = BatchIoUring::bind(local, frame_size).expect("bind client bearer");
+    let mut client = Session::client(bearer, Budget::new(8, frame_size), target);
     let deadline = Instant::now() + timeout;
     let mut req_id: Option<u64> = None;
+    let mut stream_buf: Vec<u8> = Vec::new();
     while Instant::now() < deadline {
         let now_ms = unix_now_ms();
         if req_id.is_none() {
-            match client.submit_small(
-                op,
-                0,
-                0,
-                payload,
-                timeout.as_millis() as u64,
-                now_ms,
-                false,
-            ) {
+            let res = if payload.len() > 8192 {
+                client.submit_stream_idempotent(
+                    op,
+                    0,
+                    0,
+                    payload,
+                    timeout.as_millis() as u64,
+                    now_ms,
+                    false,
+                )
+            } else {
+                client.submit_small(
+                    op,
+                    0,
+                    0,
+                    payload,
+                    timeout.as_millis() as u64,
+                    now_ms,
+                    false,
+                )
+            };
+            match res {
                 Ok(id) => req_id = Some(id),
                 Err(_) => {
                     // Handshake still in flight; poll and retry.
@@ -63,6 +79,19 @@ fn rpc_call(target: SocketAddr, op: u8, payload: &[u8], timeout: Duration) -> Re
                     Reply::Err { code, message } => return Err((code, message)),
                     _ => return Err((0xFFFF, "unexpected streaming reply".to_string())),
                 },
+                Event::StreamChunk {
+                    request_id, reply, ..
+                } if Some(request_id) == req_id => match reply {
+                    Reply::Ok { body } | Reply::Chunk { body } => {
+                        stream_buf.extend_from_slice(&body);
+                    }
+                    Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
+                        return Err((code, message));
+                    }
+                },
+                Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
+                    return Ok(stream_buf);
+                }
                 Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
                     return Err((0xFFFE, "timeout".to_string()));
                 }
@@ -127,6 +156,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
                 addr: addr.to_string(),
             })
             .collect(),
+        auth_token: None,
     };
 
     let mut handles: Vec<(u64, SocketAddr, PathBuf, CnodeHandle)> = Vec::new();
@@ -224,6 +254,104 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
     );
 
     // Clean up remaining nodes and temp files.
+    for (_, _, data_path, mut h) in handles {
+        h.join();
+        let _ = std::fs::remove_file(data_path);
+    }
+}
+
+#[test]
+fn three_node_cluster_replicates_large_register_node_and_conf_change() {
+    let addrs: Vec<(u64, SocketAddr)> = (1..=3).map(|id| (id, pick_free_udp_addr())).collect();
+    let anchor = Anchor {
+        cluster_uuid: 0xdead_beef_cafe_babe,
+        peers: addrs
+            .iter()
+            .map(|&(id, addr)| AnchorPeer {
+                id,
+                addr: addr.to_string(),
+            })
+            .collect(),
+        auth_token: None,
+    };
+
+    let mut handles: Vec<(u64, SocketAddr, PathBuf, CnodeHandle)> = Vec::new();
+    for &(id, addr) in &addrs {
+        let data_path = temp_data_path(&format!("large-node-{id}"));
+        let cfg = CnodeConfig::new(id, anchor.clone(), data_path.clone(), addr);
+        let handle = CnodeServer::spawn(cfg).expect("spawn cnode");
+        handles.push((id, handle.addr(), data_path, handle));
+    }
+
+    let node_list: Vec<(u64, SocketAddr)> = handles.iter().map(|(id, a, _, _)| (*id, *a)).collect();
+    let (_leader_id, leader_addr) = wait_for_leader(&node_list, Duration::from_secs(10));
+
+    // Build a RegisterNode command > 8 KiB by attaching many DeviceRecords.
+    let devices: Vec<DeviceRecord> = (1..=80)
+        .map(|i| DeviceRecord {
+            device_id: i,
+            udp_port: 10000 + i as u16,
+            caps: DriveCaps {
+                device_class: DeviceClass::Nvme,
+                alloc_unit_bytes: 1 << 20,
+                lanes: 1,
+            },
+            shard_count: 16,
+            capacity_bytes: 1_000_000_000,
+            used_bytes: 0,
+            state: DeviceState::In,
+        })
+        .collect();
+    let reg_node = CnodeCommand::RegisterNode {
+        node_id: 202,
+        addr: "127.0.0.1:9202".to_string(),
+        failure_domain: FailureDomain(vec![("rack".to_string(), "rack-large".to_string())]),
+        devices,
+        lease_until_ms: unix_now_ms() + 60_000,
+    };
+    let payload = serde_json::to_vec(&reg_node).unwrap();
+    assert!(
+        payload.len() > 8192,
+        "expected RegisterNode payload > 8192 bytes, got {}",
+        payload.len()
+    );
+
+    let res = rpc_call(leader_addr, OP_PROPOSE, &payload, Duration::from_secs(10));
+    assert!(res.is_ok(), "large RegisterNode failed: {res:?}");
+
+    // Verify OP_GET_MAP on every node in the cluster has node 202 with all 80 devices.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &(_, addr) in &node_list {
+        loop {
+            let map_bytes = rpc_call(addr, OP_GET_MAP, &[], Duration::from_secs(5))
+                .expect("OP_GET_MAP");
+            let map: ClusterMap = serde_json::from_slice(&map_bytes).expect("decode ClusterMap");
+            if let Some(n) = map.nodes.get(&202) {
+                assert_eq!(n.devices.len(), 80);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node 202 did not replicate to {addr}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Test OP_CONF_CHANGE: add voter 4, then remove voter 4.
+    let add_req = ConfChangeReq::AddVoter {
+        id: 4,
+        addr: "127.0.0.1:9994".to_string(),
+    };
+    let add_payload = serde_json::to_vec(&add_req).unwrap();
+    let res = rpc_call(leader_addr, OP_CONF_CHANGE, &add_payload, Duration::from_secs(5));
+    assert!(res.is_ok(), "OP_CONF_CHANGE AddVoter failed: {res:?}");
+
+    let rm_req = ConfChangeReq::RemoveVoter { id: 4 };
+    let rm_payload = serde_json::to_vec(&rm_req).unwrap();
+    let res = rpc_call(leader_addr, OP_CONF_CHANGE, &rm_payload, Duration::from_secs(5));
+    assert!(res.is_ok(), "OP_CONF_CHANGE RemoveVoter failed: {res:?}");
+
     for (_, _, data_path, mut h) in handles {
         h.join();
         let _ = std::fs::remove_file(data_path);

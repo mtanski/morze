@@ -38,6 +38,8 @@ pub struct AnchorPeer {
 pub struct Anchor {
     pub cluster_uuid: u128,
     pub peers: Vec<AnchorPeer>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 impl Anchor {

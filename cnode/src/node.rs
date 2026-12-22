@@ -18,12 +18,12 @@ use raft::eraftpb::{
 };
 use raft::{Config as RaftConfig, RawNode, StateRole, Storage};
 use shinkansen::bearer::BatchIoUring;
-use shinkansen::client::Session;
+use shinkansen::client::{Session, SubmitError};
 use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
 use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
-use crate::map::{ClusterMap, CnodeCommand};
+use crate::map::{ClusterMap, CnodeCommand, NodeState};
 use crate::raft_store::RedbRaftStorage;
 use crate::wire::{
     Anchor, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER, CODE_RAFT_ERR,
@@ -32,9 +32,14 @@ use crate::wire::{
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
 const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const SERVER_FRAME_SIZE: usize = 4096;
-const CLIENT_FRAME_SIZE: usize = 4096;
+const SERVER_FRAME_SIZE: usize = 65_507;
+const CLIENT_FRAME_SIZE: usize = 65_507;
 const RPC_TIMEOUT_MS: u64 = 5_000;
+const SNAPSHOT_INTERVAL: u64 = 256;
+const MAX_LEASE_MS: u64 = 60_000;
+const PROPOSAL_CTX_LEN: usize = 24;
+
+type ProposalKey = (u64, u64, u64);
 
 /// Configuration for spawning a `CnodeServer`.
 #[derive(Debug, Clone)]
@@ -190,9 +195,11 @@ pub struct CnodeServer {
     peers: HashMap<u64, SocketAddr>,
     peer_clients: HashMap<u64, Session<BatchIoUring>>,
     outbound_queues: HashMap<u64, Vec<Vec<u8>>>,
-    pending_proposals: HashMap<u64, (u64, u64)>,
+    pending_proposals: HashMap<ProposalKey, (u64, u64)>,
     next_proposal_id: u64,
     applied_index: u64,
+    last_snapshot_index: u64,
+    fatal_err: bool,
     last_tick: Instant,
     last_lease_check: Instant,
     events: Vec<Event>,
@@ -209,6 +216,7 @@ impl CnodeServer {
         let initial = storage
             .initial_state()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let mut map = ClusterMap::new(config.anchor.cluster_uuid);
         let mut initial_applied = 0u64;
         if initial.conf_state.voters.is_empty() && !config.anchor.peers.is_empty() {
             let voters: Vec<u64> = config.anchor.peers.iter().map(|p| p.id).collect();
@@ -224,8 +232,17 @@ impl CnodeServer {
                 .persist_ready(None, &[], Some(&snap))
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             initial_applied = 1;
-        } else if let Ok(first) = storage.first_index() {
-            initial_applied = first.saturating_sub(1);
+        } else {
+            if let Ok(first) = storage.first_index() {
+                initial_applied = first.saturating_sub(1);
+            }
+            if let Ok(snap) = storage.snapshot(0, 0) {
+                if !snap.data.is_empty() {
+                    if let Ok(restored) = ClusterMap::from_json(&snap.data) {
+                        map = restored;
+                    }
+                }
+            }
         }
 
         let raft_cfg = RaftConfig {
@@ -233,6 +250,7 @@ impl CnodeServer {
             applied: initial_applied,
             election_tick: config.election_tick,
             heartbeat_tick: config.heartbeat_tick,
+            max_size_per_msg: 64 * 1024,
             check_quorum: true,
             pre_vote: false,
             ..Default::default()
@@ -276,7 +294,7 @@ impl CnodeServer {
         Ok(Self {
             id: config.id,
             raw_node,
-            map: ClusterMap::new(config.anchor.cluster_uuid),
+            map,
             server,
             local_addr,
             incoming_rx,
@@ -285,7 +303,9 @@ impl CnodeServer {
             outbound_queues: HashMap::new(),
             pending_proposals: HashMap::new(),
             next_proposal_id: 1,
-            applied_index: 0,
+            applied_index: initial_applied,
+            last_snapshot_index: initial_applied,
+            fatal_err: false,
             last_tick: now,
             last_lease_check: now,
             events: Vec::new(),
@@ -328,9 +348,9 @@ impl CnodeServer {
         self.local_addr
     }
 
-    /// Run the event loop until `stop` is set to `true`.
+    /// Run the event loop until `stop` is set to `true` or a fatal error occurs.
     pub fn run(&mut self, stop: Arc<AtomicBool>) {
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !self.fatal_err {
             self.step_once();
             thread::sleep(Duration::from_millis(2));
         }
@@ -356,19 +376,31 @@ impl CnodeServer {
             self.raw_node.tick();
         }
 
-        // 5. On the leader, periodically propose lease expiry.
+        // 5. On the leader, periodically propose lease expiry only when a node is actually expired.
         if self.raw_node.raft.state == StateRole::Leader
             && now.duration_since(self.last_lease_check) >= LEASE_CHECK_INTERVAL
         {
             self.last_lease_check = now;
-            let cmd = CnodeCommand::ExpireLeases { now_ms };
-            if let Ok(data) = serde_json::to_vec(&cmd) {
-                let _ = self.raw_node.propose(Vec::new(), data);
+            let has_expired = self
+                .map
+                .nodes
+                .values()
+                .any(|n| n.state == NodeState::Up && n.lease_until_ms <= now_ms);
+            if has_expired {
+                let cmd = CnodeCommand::ExpireLeases { now_ms };
+                if let Ok(data) = serde_json::to_vec(&cmd) {
+                    let _ = self.raw_node.propose(Vec::new(), data);
+                }
             }
         }
 
         // 6. Drive Raft Ready/Advance cycle.
         self.process_ready(now_ms);
+
+        // 7. Fail any pending proposals immediately if we are no longer leader.
+        if self.raw_node.raft.state != StateRole::Leader && !self.pending_proposals.is_empty() {
+            self.fail_pending_proposals(now_ms);
+        }
     }
 
     fn handle_incoming(&mut self, now_ms: u64) {
@@ -377,7 +409,14 @@ impl CnodeServer {
             match req {
                 IncomingReq::RaftStep { payload } => {
                     if let Ok(msg) = RaftMessage::decode(payload.as_slice()) {
-                        let _ = self.raw_node.step(msg);
+                        if self.peers.contains_key(&msg.from) {
+                            let _ = self.raw_node.step(msg);
+                        } else {
+                            eprintln!(
+                                "cnode-{}: rejecting OP_RAFT_STEP from unknown peer id {}",
+                                self.id, msg.from
+                            );
+                        }
                     }
                 }
                 IncomingReq::GetMap {
@@ -416,22 +455,48 @@ impl CnodeServer {
                         );
                         continue;
                     }
-                    // Validate JSON payload before proposing.
-                    if let Err(e) = serde_json::from_slice::<CnodeCommand>(&payload) {
-                        self.complete(
-                            peer_key,
-                            request_id,
-                            Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
-                            now_ms,
-                        );
-                        continue;
-                    }
+                    // Validate JSON payload before proposing and clamp lease_until_ms.
+                    let mut cmd: CnodeCommand = match serde_json::from_slice(&payload) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.complete(
+                                peer_key,
+                                request_id,
+                                Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                                now_ms,
+                            );
+                            continue;
+                        }
+                    };
+                    let max_lease = now_ms.saturating_add(MAX_LEASE_MS);
+                    let clamped_payload = match &mut cmd {
+                        CnodeCommand::RegisterNode { lease_until_ms, .. }
+                        | CnodeCommand::Heartbeat { lease_until_ms, .. }
+                            if *lease_until_ms > max_lease =>
+                        {
+                            *lease_until_ms = max_lease;
+                            match serde_json::to_vec(&cmd) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    self.complete(
+                                        peer_key,
+                                        request_id,
+                                        Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                                        now_ms,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => payload,
+                    };
                     let pid = self.next_proposal_id;
                     self.next_proposal_id += 1;
-                    let ctx = pid.to_le_bytes().to_vec();
-                    match self.raw_node.propose(ctx, payload) {
+                    let key = (self.id, self.raw_node.raft.term, pid);
+                    let ctx = encode_proposal_key(key);
+                    match self.raw_node.propose(ctx, clamped_payload) {
                         Ok(()) => {
-                            self.pending_proposals.insert(pid, (peer_key, request_id));
+                            self.pending_proposals.insert(key, (peer_key, request_id));
                         }
                         Err(e) => {
                             self.complete(
@@ -484,13 +549,14 @@ impl CnodeServer {
 
                     let pid = self.next_proposal_id;
                     self.next_proposal_id += 1;
-                    let mut ctx = pid.to_le_bytes().to_vec();
+                    let key = (self.id, self.raw_node.raft.term, pid);
+                    let mut ctx = encode_proposal_key(key);
                     if let Some(addr) = peer_addr_opt {
                         ctx.extend_from_slice(addr.as_bytes());
                     }
                     match self.raw_node.propose_conf_change(ctx, cc) {
                         Ok(()) => {
-                            self.pending_proposals.insert(pid, (peer_key, request_id));
+                            self.pending_proposals.insert(key, (peer_key, request_id));
                         }
                         Err(e) => {
                             self.complete(
@@ -531,7 +597,31 @@ impl CnodeServer {
                 .mut_store()
                 .persist_ready(hs.as_ref(), &entries, snap.as_ref())
             {
-                let _ = e;
+                eprintln!("cnode-{}: fatal persist_ready error: {e}", self.id);
+                self.fatal_err = true;
+                return;
+            }
+        }
+
+        // 2b. Apply snapshot to ClusterMap if delivered.
+        if let Some(ref s) = snap {
+            if !s.data.is_empty() {
+                match ClusterMap::from_json(&s.data) {
+                    Ok(restored) => {
+                        self.map = restored;
+                        let snap_idx = s.get_metadata().index;
+                        self.applied_index = self.applied_index.max(snap_idx);
+                        self.last_snapshot_index = self.last_snapshot_index.max(snap_idx);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "cnode-{}: failed to deserialize snapshot data: {e}",
+                            self.id
+                        );
+                        self.fatal_err = true;
+                        return;
+                    }
+                }
             }
         }
 
@@ -548,17 +638,51 @@ impl CnodeServer {
         if let Some(commit) = light_rd.commit_index() {
             let mut hs = self.raw_node.raft.hard_state();
             hs.commit = commit;
-            let _ = self.raw_node.mut_store().persist_ready(Some(&hs), &[], None);
+            if let Err(e) = self.raw_node.mut_store().persist_ready(Some(&hs), &[], None) {
+                eprintln!("cnode-{}: fatal persist_ready (commit) error: {e}", self.id);
+                self.fatal_err = true;
+                return;
+            }
         }
         self.send_raft_messages(light_rd.take_messages(), now_ms);
         self.apply_entries(light_rd.take_committed_entries(), now_ms);
         self.raw_node.advance_apply();
+
+        // 6. Trigger automatic snapshot + compaction every SNAPSHOT_INTERVAL applied entries.
+        if self.applied_index >= self.last_snapshot_index + SNAPSHOT_INTERVAL {
+            let snap_idx = self.applied_index;
+            if let Ok(term) = self.raw_node.store().term(snap_idx) {
+                let conf_state = self
+                    .raw_node
+                    .store()
+                    .initial_state()
+                    .map(|s| s.conf_state)
+                    .unwrap_or_default();
+                if let Ok(data) = self.map.to_json() {
+                    match self
+                        .raw_node
+                        .mut_store()
+                        .create_snapshot(snap_idx, term, conf_state, data)
+                    {
+                        Ok(()) => {
+                            self.last_snapshot_index = snap_idx;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "cnode-{}: failed to create snapshot at {snap_idx}: {e}",
+                                self.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn apply_entries(&mut self, entries: Vec<Entry>, now_ms: u64) {
         for entry in entries {
             self.applied_index = entry.index;
-            let pid = parse_proposal_id(&entry.context);
+            let key = parse_proposal_key(&entry.context);
 
             let reply = match entry.get_entry_type() {
                 EntryType::EntryNormal => {
@@ -576,9 +700,11 @@ impl CnodeServer {
                 }
                 EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(entry.data.as_slice()) {
                     Ok(cc) => {
-                        // Extract optional peer addr encoded after the 8-byte proposal id.
-                        if entry.context.len() > 8 {
-                            if let Ok(addr_str) = std::str::from_utf8(&entry.context[8..]) {
+                        // Extract optional peer addr encoded after the 24-byte proposal key.
+                        if entry.context.len() > PROPOSAL_CTX_LEN {
+                            if let Ok(addr_str) =
+                                std::str::from_utf8(&entry.context[PROPOSAL_CTX_LEN..])
+                            {
                                 if let Ok(addr) = addr_str.parse::<SocketAddr>() {
                                     if let Some(change) = cc.changes.first() {
                                         self.peers.insert(change.node_id, addr);
@@ -596,11 +722,24 @@ impl CnodeServer {
                 _ => None,
             };
 
-            if let (Some(pid), Some(reply)) = (pid, reply) {
-                if let Some((pk, req_id)) = self.pending_proposals.remove(&pid) {
+            if let (Some(key), Some(reply)) = (key, reply) {
+                if let Some((pk, req_id)) = self.pending_proposals.remove(&key) {
                     self.complete(pk, req_id, reply, now_ms);
                 }
             }
+        }
+    }
+
+    fn fail_pending_proposals(&mut self, now_ms: u64) {
+        let leader_addr = self.leader_addr().unwrap_or_default();
+        let drained: Vec<_> = self.pending_proposals.drain().collect();
+        for (_, (pk, req_id)) in drained {
+            self.complete(
+                pk,
+                req_id,
+                Reply::err_owned(CODE_NOT_LEADER, leader_addr.clone()),
+                now_ms,
+            );
         }
     }
 
@@ -612,7 +751,7 @@ impl CnodeServer {
             };
             let payload = msg.encode_to_vec();
             self.peer_clients.entry(to).or_insert_with(|| {
-                let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let local = peer_client_bind_addr(addr);
                 let bearer = BatchIoUring::bind(local, CLIENT_FRAME_SIZE)
                     .expect("bind peer client bearer");
                 Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr)
@@ -628,13 +767,39 @@ impl CnodeServer {
             if let Some(queue) = self.outbound_queues.get_mut(&to) {
                 let mut sent = 0;
                 for payload in queue.iter() {
-                    if client
-                        .submit_small(OP_RAFT_STEP, 0, 0, payload, RPC_TIMEOUT_MS, now_ms, false)
-                        .is_ok()
-                    {
-                        sent += 1;
+                    let res = if payload.len() > 8192 {
+                        client.submit_stream_idempotent(
+                            OP_RAFT_STEP,
+                            0,
+                            0,
+                            payload,
+                            RPC_TIMEOUT_MS,
+                            now_ms,
+                            false,
+                        )
                     } else {
-                        break;
+                        client.submit_small(
+                            OP_RAFT_STEP,
+                            0,
+                            0,
+                            payload,
+                            RPC_TIMEOUT_MS,
+                            now_ms,
+                            false,
+                        )
+                    };
+                    match res {
+                        Ok(_) => sent += 1,
+                        Err(SubmitError::Handshake | SubmitError::NoCredit) => break,
+                        Err(e) => {
+                            eprintln!(
+                                "cnode-{}: dropping outbound Raft message to peer {} ({} bytes): {e}",
+                                self.id,
+                                to,
+                                payload.len()
+                            );
+                            sent += 1;
+                        }
                     }
                 }
                 if sent > 0 {
@@ -685,12 +850,31 @@ impl CnodeServer {
     }
 }
 
-fn parse_proposal_id(ctx: &[u8]) -> Option<u64> {
-    if ctx.len() < 8 {
+fn peer_client_bind_addr(target: SocketAddr) -> SocketAddr {
+    match target {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
+        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0".parse().unwrap(),
+        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+    }
+}
+
+fn encode_proposal_key(key: ProposalKey) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(PROPOSAL_CTX_LEN);
+    ctx.extend_from_slice(&key.0.to_le_bytes());
+    ctx.extend_from_slice(&key.1.to_le_bytes());
+    ctx.extend_from_slice(&key.2.to_le_bytes());
+    ctx
+}
+
+fn parse_proposal_key(ctx: &[u8]) -> Option<ProposalKey> {
+    if ctx.len() < PROPOSAL_CTX_LEN {
         return None;
     }
-    let bytes: [u8; 8] = ctx[..8].try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+    let node_id = u64::from_le_bytes(ctx[0..8].try_into().ok()?);
+    let term = u64::from_le_bytes(ctx[8..16].try_into().ok()?);
+    let pid = u64::from_le_bytes(ctx[16..24].try_into().ok()?);
+    Some((node_id, term, pid))
 }
 
 fn unix_now_ms() -> u64 {

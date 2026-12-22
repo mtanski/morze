@@ -93,6 +93,7 @@ fn main() {
             let anchor = Anchor {
                 cluster_uuid,
                 peers,
+                auth_token: None,
             };
             if let Err(e) = anchor.save(&out) {
                 eprintln!("failed to save anchor to {}: {e}", out.display());
