@@ -147,7 +147,7 @@ impl FixedReadPool {
                 "fixed read pool slot count out of range",
             ));
         }
-        if slot_size == 0 || slot_size % PAGE_ALIGN != 0 {
+        if slot_size == 0 || !slot_size.is_multiple_of(PAGE_ALIGN) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "fixed read pool slot size must be a non-zero multiple of 4096",

@@ -138,7 +138,7 @@ impl RegionBackend {
     }
 
     fn enospc(msg: &'static str) -> BackendError {
-        BackendError::Io(io::Error::from_raw_os_error(28 /* ENOSPC */).into())
+        BackendError::Io(io::Error::from_raw_os_error(28 /* ENOSPC */))
             .with_msg(msg)
     }
 }
@@ -558,8 +558,8 @@ impl StorageBackend for FaultInjectingBackend {
                 sector[tail..fill_end].fill(0);
                 inner.dirty.insert(idx, sector);
             }
-            let first_full = (old_len + SECTOR_SIZE as u64 - 1) / SECTOR_SIZE as u64;
-            let last_full = (new_len + SECTOR_SIZE as u64 - 1) / SECTOR_SIZE as u64;
+            let first_full = old_len.div_ceil(SECTOR_SIZE as u64);
+            let last_full = new_len.div_ceil(SECTOR_SIZE as u64);
             for idx in first_full..last_full {
                 inner.dirty.entry(idx).or_insert([0u8; SECTOR_SIZE]);
             }

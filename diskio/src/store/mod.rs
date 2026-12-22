@@ -87,8 +87,6 @@ pub struct StoreConfig {
     /// Regular-file image size (block devices derive it from sysfs).
     pub total_bytes: u64,
     pub segment_size: u64,
-    /// Legacy config knob retained for caller compatibility (unused in SB v6).
-    pub log_len: u64,
     /// Verify each record's payload CRC when the record is READ.
     pub verify_on_read: bool,
 }
@@ -99,7 +97,6 @@ impl Default for StoreConfig {
         Self {
             total_bytes: 25 * 1024 * 1024 * 1024,
             segment_size: 256 * 1024 * 1024,
-            log_len: 32 * 1024 * 1024,
             verify_on_read: true,
         }
     }
@@ -160,6 +157,17 @@ struct SegmentState {
     /// Volatile guard: true while unflipped GC copy-forward records targeting
     /// this segment are awaiting flush/index-flip.
     unflipped_gc: bool,
+}
+
+fn reset_segment(st: &mut SegmentState, state: SegState, new_gen: u32) {
+    st.state = state;
+    st.gen = new_gen;
+    st.live_bytes = 0;
+    st.live_count = 0;
+    st.tail = 0;
+    st.scrub_cursor = 0;
+    st.scrub_cursor_id = [0u8; 16];
+    st.unflipped_gc = false;
 }
 
 /// Staged record metadata awaiting `RedbMetaStore` commit.
@@ -856,38 +864,6 @@ impl SegmentStore {
             self.sync_all()?;
         }
         Ok(())
-    }
-
-    /// Thin compatibility wrapper calling `sync_all()`.
-    pub fn checkpoint(&self) -> io::Result<u64> {
-        if !self.read_only {
-            self.sync_all()?;
-        }
-        let inner = self.lock_inner_mut();
-        inner.metrics.checkpoints += 1;
-        Ok(inner.metrics.checkpoints)
-    }
-
-    /// Thin compatibility wrapper calling `sync_all()`.
-    pub fn checkpoint_if_dirty(&self) -> io::Result<bool> {
-        if self.read_only {
-            return Ok(false);
-        }
-        let dirty = {
-            let inner = self.lock_inner();
-            inner.dirty_puts > 0
-                || !inner.writes.is_empty()
-                || inner.unsynced_bytes > 0
-                || !inner.pending_meta_ops.is_empty()
-                || !inner.pending_seg_updates.is_empty()
-        };
-        if !dirty {
-            return Ok(false);
-        }
-        self.sync_all()?;
-        let inner = self.lock_inner_mut();
-        inner.metrics.checkpoints += 1;
-        Ok(true)
     }
 
     /// Conservative maximum number of live chunks that fit in this store's
@@ -1696,14 +1672,7 @@ impl SegmentStore {
             inner.segments[cur].state = SegState::Sealed;
             inner.metrics.seals += 1;
         }
-        inner.segments[next].state = SegState::Open;
-        inner.segments[next].gen = next_gen;
-        inner.segments[next].tail = 0;
-        inner.segments[next].live_count = 0;
-        inner.segments[next].live_bytes = 0;
-        inner.segments[next].scrub_cursor = 0;
-        inner.segments[next].scrub_cursor_id = [0u8; 16];
-        inner.segments[next].unflipped_gc = false;
+        reset_segment(&mut inner.segments[next], SegState::Open, next_gen);
         inner.open_segment = Some(next);
         inner.staging.seg = next as u32;
         inner.staging.seg_base =

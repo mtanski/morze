@@ -77,7 +77,7 @@ fn parse_args() -> Config {
     }
 
     assert!(
-        block_size > 0 && (block_size as u64) % ALIGN == 0,
+        block_size > 0 && (block_size as u64).is_multiple_of(ALIGN),
         "block-size must be a positive multiple of {ALIGN}"
     );
     assert!(qd > 0, "qd must be > 0");

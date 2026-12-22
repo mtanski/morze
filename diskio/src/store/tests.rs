@@ -6,7 +6,6 @@ fn small_cfg() -> StoreConfig {
     StoreConfig {
         total_bytes: 4 * 1024 * 1024,
         segment_size: 128 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     }
 }
@@ -202,7 +201,6 @@ fn segment_rollover_and_recovery() {
     let small = StoreConfig {
         total_bytes: 2 * 1024 * 1024,
         segment_size: 16 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let fs = open_store(&p, small);
@@ -240,7 +238,6 @@ fn enospc_is_an_error_not_a_panic() {
     let tiny = StoreConfig {
         total_bytes: 512 * 1024 + 2 * 16 * 1024 + 8192,
         segment_size: 16 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let fs = open_store(&p, tiny);
@@ -315,7 +312,6 @@ fn oracle_property_recovery() {
     let small = StoreConfig {
         total_bytes: 8 * 1024 * 1024,
         segment_size: 64 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let mut state: u64 = 0x853c_49e6_748f_ea9b;
@@ -463,7 +459,6 @@ fn open_full_disk_still_reads() {
     let tiny = StoreConfig {
         total_bytes: 512 * 1024 + 2 * 16 * 1024 + 8192,
         segment_size: 16 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     {
@@ -571,7 +566,6 @@ fn block_device_smoke() {
     let cfg = StoreConfig {
         total_bytes: 0,
         segment_size: 256 * 1024 * 1024,
-        log_len: 32 * 1024 * 1024,
         verify_on_read: true,
     };
     let fs = SegmentStore::format_new(
@@ -621,7 +615,6 @@ fn async_blockdev_burst() {
     let cfg = StoreConfig {
         total_bytes: 0,
         segment_size: 32 * 1024 * 1024,
-        log_len: 32 * 1024 * 1024,
         verify_on_read: true,
     };
     let fs = SegmentStore::format_new(
@@ -1181,7 +1174,6 @@ fn attached_blocking_put_backpressure_refuses_not_blocks() {
     let cfg = StoreConfig {
         total_bytes: 128 * 1024 * 1024,
         segment_size: 1024 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let fs = open_store(&p, cfg);
@@ -1260,7 +1252,6 @@ fn attached_seal_under_fsync_recovers_cleanly() {
     let cfg = StoreConfig {
         total_bytes: 64 * 1024 * 1024,
         segment_size: 128 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let fs = open_store(&p, cfg);
@@ -1551,7 +1542,6 @@ fn v5_read_amp_is_exact_1x_for_4k_and_64k() {
     let cfg = StoreConfig {
         total_bytes: 8 * 1024 * 1024,
         segment_size: 1024 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let p4k_a = vec![0x11u8; 4096];
@@ -1607,7 +1597,6 @@ fn checkpoint_fast_reopen_matches_index_and_segment_state() {
     let cfg = StoreConfig {
         total_bytes: 8 * 1024 * 1024,
         segment_size: 128 * 1024,
-        log_len: 64 * 1024,
         verify_on_read: true,
     };
     let (expected_idx, expected_segs, payloads) = {
@@ -1620,8 +1609,7 @@ fn checkpoint_fast_reopen_matches_index_and_segment_state() {
             fs.put(&id(i), &body).unwrap();
             payloads.push((id(i), body));
         }
-        assert_eq!(fs.checkpoint().unwrap(), 1);
-        assert_eq!(fs.metrics().checkpoints, 1);
+        fs.sync_all().unwrap();
         let inner = fs.lock_inner();
         let idx: Vec<_> = {
             let mut v: Vec<_> = inner
@@ -1752,7 +1740,6 @@ fn gc_2x_capacity_overwrite_delete_and_fsck() {
     let cfg = StoreConfig {
         total_bytes: 8 * 1024 * 1024,
         segment_size: 256 * 1024,
-        log_len: 128 * 1024,
         verify_on_read: true,
     };
     let mut model: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
@@ -1838,7 +1825,7 @@ fn gc_2x_capacity_overwrite_delete_and_fsck() {
         }
         let _ = inner;
 
-        assert_eq!(fs.checkpoint().unwrap(), 1);
+        fs.sync_all().unwrap();
         assert!(total_written_bytes > 2 * capacity);
         for (k, want) in &model {
             assert_eq!(fs.get(k).unwrap().as_deref(), Some(want.as_slice()));
@@ -1884,7 +1871,7 @@ fn idle_scrub_detects_bit_rot_and_persists_cursor() {
         assert_eq!(partial.errors, 0);
         let cur = fs.segment_scrub_cursor(seg).unwrap();
         assert!(cur > 0, "expected scrub_cursor to advance mid-segment");
-        assert_eq!(fs.checkpoint().unwrap(), 1);
+        fs.sync_all().unwrap();
         (e.offset + e.sub_offset as u64, seg)
     };
 

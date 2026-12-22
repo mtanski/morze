@@ -79,7 +79,7 @@ const BLKRESETZONE: libc::c_ulong = 0x4010_1283;
 /// Convert a byte range to 512-byte sectors for `BLKRESETZONE`.
 /// Rejects ranges whose offset or length is not a multiple of 512 bytes.
 pub(crate) fn prepare_blk_zone_range(offset: u64, len: u64) -> io::Result<[u64; 2]> {
-    if offset % 512 != 0 || len % 512 != 0 {
+    if !offset.is_multiple_of(512) || !len.is_multiple_of(512) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("BLKRESETZONE range must be 512-byte aligned: offset={offset} len={len}"),

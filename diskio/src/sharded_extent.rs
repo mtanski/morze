@@ -115,7 +115,7 @@ impl ExtentSuperblock {
                 "shard_count must be > 0",
             ));
         }
-        if alloc_unit_bytes == 0 || alloc_unit_bytes % ALIGN != 0 {
+        if alloc_unit_bytes == 0 || !alloc_unit_bytes.is_multiple_of(ALIGN) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("alloc_unit_bytes must be a non-zero multiple of {ALIGN}"),
@@ -726,7 +726,7 @@ impl LaneExtentStore {
                 let slice = &data[cursor..cursor + chunk_len];
                 let dev_off = self.data_offset + unit as u64 * unit_sz + in_unit;
 
-                if dev_off % ALIGN == 0 && (chunk_len as u64) % ALIGN == 0 {
+                if dev_off.is_multiple_of(ALIGN) && (chunk_len as u64).is_multiple_of(ALIGN) {
                     self.dev.write_all_sync(dev_off, slice)?;
                 } else {
                     let aligned_start = (dev_off / ALIGN) * ALIGN;
@@ -994,7 +994,7 @@ pub fn open_lanes(
     let sb = load_superblock(&file)?;
     let device_class = sb.device_class_enum()?;
 
-    if lane_count == 0 || (sb.shard_count as usize) % lane_count != 0 {
+    if lane_count == 0 || !(sb.shard_count as usize).is_multiple_of(lane_count) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

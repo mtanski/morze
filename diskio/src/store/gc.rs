@@ -7,8 +7,8 @@ use crate::meta::{ChunkMeta, CommitDurability, MetaOp, MetaStore, SEGMENT_STATE_
 
 use super::format::{crc32, ALIGN};
 use super::{
-    full, invalid, seg_state_to_u8, BodyRef, IndexEntry, SegState, SegmentStore, StoreInner,
-    MAX_WRITE_BATCHES,
+    full, invalid, reset_segment, seg_state_to_u8, BodyRef, IndexEntry, SegState, SegmentStore,
+    StoreInner, MAX_WRITE_BATCHES,
 };
 
 /// Outcome of a single `SegmentStore::gc_step` invocation.
@@ -423,14 +423,7 @@ impl SegmentStore {
             inner.segments[d].unflipped_gc = false;
         }
 
-        inner.segments[victim].gen = new_gen;
-        inner.segments[victim].state = SegState::Free;
-        inner.segments[victim].live_bytes = 0;
-        inner.segments[victim].live_count = 0;
-        inner.segments[victim].tail = 0;
-        inner.segments[victim].scrub_cursor = 0;
-        inner.segments[victim].scrub_cursor_id = [0u8; 16];
-        inner.segments[victim].unflipped_gc = false;
+        reset_segment(&mut inner.segments[victim], SegState::Free, new_gen);
 
         Ok((moved_entries, moved_bytes, new_gen))
     }
@@ -461,14 +454,7 @@ impl SegmentStore {
             &[(seg as u32, SEGMENT_STATE_FREE, new_gen, 0, 0)],
             CommitDurability::Immediate,
         )?;
-        inner.segments[seg].gen = new_gen;
-        inner.segments[seg].state = SegState::Free;
-        inner.segments[seg].live_bytes = 0;
-        inner.segments[seg].live_count = 0;
-        inner.segments[seg].tail = 0;
-        inner.segments[seg].scrub_cursor = 0;
-        inner.segments[seg].scrub_cursor_id = [0u8; 16];
-        inner.segments[seg].unflipped_gc = false;
+        reset_segment(&mut inner.segments[seg], SegState::Free, new_gen);
         Ok(new_gen)
     }
 }

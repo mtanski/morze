@@ -138,17 +138,20 @@ fn t_zns_null_blk_reset_zone_roundtrip() {
 
     let (mgr, mut stores) = open_lanes(path, 1).expect("open ZNS null_blk");
     let store = &mut stores[0];
+    let shard = store.shard_ids()[0];
     let payload = vec![0xA5u8; 4096];
 
     // Write and read chunks across 4 sequential zones, then delete them to trigger BLKRESETZONE.
     for i in 0..4u128 {
         let cid = i + 1;
-        store.create_chunk(cid).expect("create chunk");
-        store.append(cid, &payload).expect("append chunk");
-        store.seal(cid).expect("seal chunk");
-        let got = store.read_range(cid, 0, payload.len() as u32).expect("read chunk");
+        store.create(shard, cid).expect("create chunk");
+        store.append(shard, cid, 0, &payload).expect("append chunk");
+        store.seal(shard, cid).expect("seal chunk");
+        let got = store
+            .read_range(shard, cid, 0, payload.len())
+            .expect("read chunk");
         assert_eq!(got, payload);
-        store.delete(cid).expect("delete chunk");
+        store.delete(shard, cid).expect("delete chunk");
     }
 
     // Give background UnitManager time to issue BLKRESETZONE and refill standbys.
@@ -157,15 +160,19 @@ fn t_zns_null_blk_reset_zone_roundtrip() {
     // Re-allocate, write, and read again to confirm reset zones accept sequential writes.
     for i in 0..4u128 {
         let cid = i + 100;
-        store.create_chunk(cid).expect("re-create chunk");
-        store.append(cid, &payload).expect("re-append chunk");
-        store.seal(cid).expect("re-seal chunk");
-        let got = store.read_range(cid, 0, payload.len() as u32).expect("re-read chunk");
+        store.create(shard, cid).expect("re-create chunk");
+        store
+            .append(shard, cid, 0, &payload)
+            .expect("re-append chunk");
+        store.seal(shard, cid).expect("re-seal chunk");
+        let got = store
+            .read_range(shard, cid, 0, payload.len())
+            .expect("re-read chunk");
         assert_eq!(got, payload);
     }
 
     drop(stores);
     drop(mgr);
     let report = fsck_extent_store(path).expect("fsck ZNS null_blk");
-    assert_eq!(report.superblock.device_class, DeviceClass::Zns);
+    assert_eq!(report.superblock.device_class, DeviceClass::Zns as u8);
 }

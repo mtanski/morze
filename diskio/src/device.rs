@@ -6,13 +6,10 @@
 //!   offsets are aligned inside this layer (unaligned reads/writes
 //!   go through an `AlignedBuf` staging copy); the kernel never
 //!   copies through the page cache on the store's hot path.
-//! - `Passthrough` mode (hypothetical, reserved): NVMe command
-//!   passthrough via `io_uring_cmd` against the controller
-//!   character device. The interface is defined so stores program
-//!   against it today; submission returns `Unsupported` until
-//!   namespace-scoped guardrails (LBA bounds derived from the
-//!   partition, never the whole controller) and hardware
-//!   validation land.
+//! - `Passthrough` mode: synchronous NVMe `IORING_OP_URING_CMD`
+//!   passthrough with partition-LBA guardrails (`read_exact_at`,
+//!   `write_all_sync`, `sync`). Async `submit_*` passthrough remains
+//!   `Unsupported` until `laneio` supports `Entry128`.
 //!
 //! Metadata writes (superblocks, log frames) use the same paths
 //! as data writes (`write_all_sync` / `write_batch`): there is no
@@ -773,7 +770,7 @@ impl PartitionBounds {
             ));
         }
         let lbs = self.logical_block_size();
-        if offset % lbs != 0 || len % lbs != 0 {
+        if !offset.is_multiple_of(lbs) || !len.is_multiple_of(lbs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -869,7 +866,6 @@ struct PassthroughDev {
 unsafe impl Sync for PassthroughDev {}
 
 impl PassthroughDev {
-    #[allow(dead_code)]
     fn submit_and_wait(&self, cmd: &NvmeUringCmd, user_data: u64) -> io::Result<()> {
         let sqe = opcode::UringCmd80::new(types::Fd(self.file.as_raw_fd()), NVME_URING_CMD_IO)
             .cmd(cmd.as_bytes())
@@ -895,7 +891,6 @@ impl PassthroughDev {
         Ok(())
     }
 
-    #[allow(dead_code)]
     fn read_at_sync(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let bounds = self
             .bounds
@@ -910,7 +905,6 @@ impl PassthroughDev {
         self.submit_and_wait(&cmd, 1)
     }
 
-    #[allow(dead_code)]
     fn write_at_sync(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         let bounds = self
             .bounds
@@ -925,7 +919,6 @@ impl PassthroughDev {
         self.submit_and_wait(&cmd, 2)
     }
 
-    #[allow(dead_code)]
     fn flush_sync(&self) -> io::Result<()> {
         let bounds = self
             .bounds
@@ -1127,9 +1120,7 @@ impl BlockDevice {
     pub fn read_exact_at(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
         match &self.inner {
             Backend::Direct(dev) => dev.read_exact_at(out, offset),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough reads not yet implemented"))
-            }
+            Backend::Passthrough(pt) => pt.read_at_sync(offset, out),
         }
     }
 
@@ -1139,9 +1130,7 @@ impl BlockDevice {
     pub fn write_all_sync(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         match &self.inner {
             Backend::Direct(dev) => dev.write_all_sync(offset, data),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough writes not yet implemented"))
-            }
+            Backend::Passthrough(pt) => pt.write_at_sync(offset, data),
         }
     }
 
@@ -1161,9 +1150,7 @@ impl BlockDevice {
     pub fn sync(&self) -> io::Result<()> {
         match &self.inner {
             Backend::Direct(dev) => dev.sync(),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough sync not yet implemented"))
-            }
+            Backend::Passthrough(pt) => pt.flush_sync(),
         }
     }
 
@@ -1948,10 +1935,12 @@ impl DirectDev {
             // source's inbox; calling source.submit() here cannot
             // drain the CQ into that inbox and only adds redundant
             // empty io_uring_enter syscalls.
-            if state.done.is_empty() && state.live != 0 && state.source.is_none() {
-                if state.ring.completion().is_empty() {
-                    let _ = state.ring.submit();
-                }
+            if state.done.is_empty()
+                && state.live != 0
+                && state.source.is_none()
+                && state.ring.completion().is_empty()
+            {
+                let _ = state.ring.submit();
             }
         }
         if blocking && state.done.is_empty() && state.live != 0 {

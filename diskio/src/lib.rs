@@ -19,13 +19,10 @@
 //!   buffered writeback path on the hot path. All device IO is
 //!   positional and 4096-aligned at the submission boundary;
 //!   unaligned caller data is padded inside the device layer.
-//! - `IoMode::Passthrough` (hypothetical/reserved): NVMe
-//!   `io_uring`_cmd passthrough against the controller character
-//!   device. The interface is defined so stores program against
-//!   it today; submission currently returns `Unsupported` --
-//!   landing it needs namespace-scoped guardrails (LBA bounds
-//!   derived from the partition, never the whole controller)
-//!   and hardware validation beyond loop devices.
+//! - `IoMode::Passthrough`: synchronous NVMe `IORING_OP_URING_CMD`
+//!   passthrough with partition-LBA guardrails (`read_exact_at`,
+//!   `write_all_sync`, `sync`). Async `submit_*` passthrough remains
+//!   `Unsupported` until `laneio` supports `Entry128`.
 //!
 //! `SegmentStore` (the `store` module) is the on-disk object
 //! store built on this: superblocks, metadata log, append-only
