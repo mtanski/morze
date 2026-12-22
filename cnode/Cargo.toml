@@ -5,12 +5,14 @@ edition = "2021"
 description = "Cluster control plane for morze: ClusterMap, Pools, ranked HRW placement, and raft-rs + redb storage"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 diskio = { path = "../diskio" }
 prost = "0.11"
 raft = { version = "0.7", default-features = false, features = ["prost-codec"] }
 redb = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shinkansen = { path = "../shinkansen" }
 slog = "2"
 thiserror = "2"
 

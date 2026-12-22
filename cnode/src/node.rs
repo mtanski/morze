@@ -1,0 +1,701 @@
+//! Single-threaded `cnode` consensus server running `raft::RawNode<RedbRaftStorage>`
+//! + `ClusterMap` + `shinkansen::Session<BatchIoUring>` with no Tokio runtime.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use prost::Message as ProstMessage;
+use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType,
+    Message as RaftMessage, Snapshot,
+};
+use raft::{Config as RaftConfig, RawNode, StateRole, Storage};
+use shinkansen::bearer::BatchIoUring;
+use shinkansen::client::Session;
+use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
+use shinkansen::transport::Budget;
+use slog::{o, Logger};
+
+use crate::map::{ClusterMap, CnodeCommand};
+use crate::raft_store::RedbRaftStorage;
+use crate::wire::{
+    Anchor, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER, CODE_RAFT_ERR,
+    OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
+};
+
+const TICK_INTERVAL: Duration = Duration::from_millis(50);
+const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const SERVER_FRAME_SIZE: usize = 4096;
+const CLIENT_FRAME_SIZE: usize = 4096;
+const RPC_TIMEOUT_MS: u64 = 5_000;
+
+/// Configuration for spawning a `CnodeServer`.
+#[derive(Debug, Clone)]
+pub struct CnodeConfig {
+    pub id: u64,
+    pub anchor: Anchor,
+    pub data_path: PathBuf,
+    pub bind: SocketAddr,
+    /// Raft election tick count (each tick is 50 ms). Default: 10 (500 ms).
+    pub election_tick: usize,
+    /// Raft heartbeat tick count (each tick is 50 ms). Default: 3 (150 ms).
+    pub heartbeat_tick: usize,
+}
+
+impl CnodeConfig {
+    pub fn new(id: u64, anchor: Anchor, data_path: PathBuf, bind: SocketAddr) -> Self {
+        Self {
+            id,
+            anchor,
+            data_path,
+            bind,
+            election_tick: 10,
+            heartbeat_tick: 3,
+        }
+    }
+}
+
+/// Handle to a running background `CnodeServer` thread.
+pub struct CnodeHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CnodeHandle {
+    /// Bound UDP address of this `cnode` server.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signal the server loop to stop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop and wait for the server thread to exit.
+    pub fn join(&mut self) {
+        self.stop();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CnodeHandle {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Incoming RPC captured by lightweight `shinkansen` handlers and processed
+/// directly on the `CnodeServer` event loop without cross-thread locks.
+enum IncomingReq {
+    RaftStep {
+        payload: Vec<u8>,
+    },
+    Propose {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
+    GetMap {
+        peer_key: u64,
+        request_id: u64,
+    },
+    Status {
+        peer_key: u64,
+        request_id: u64,
+    },
+    ConfChange {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
+}
+
+struct QueueHandler {
+    op: u8,
+    name: &'static str,
+    tx: mpsc::Sender<IncomingReq>,
+}
+
+impl RpcHandler for QueueHandler {
+    fn tag(&self) -> u8 {
+        self.op
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+        match self.op {
+            OP_RAFT_STEP => {
+                let _ = self.tx.send(IncomingReq::RaftStep {
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Reply(Reply::ok(Vec::new()))
+            }
+            OP_PROPOSE => {
+                let _ = self.tx.send(IncomingReq::Propose {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
+            OP_GET_MAP => {
+                let _ = self.tx.send(IncomingReq::GetMap {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                });
+                HandlerOutcome::Pending
+            }
+            OP_STATUS => {
+                let _ = self.tx.send(IncomingReq::Status {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                });
+                HandlerOutcome::Pending
+            }
+            OP_CONF_CHANGE => {
+                let _ = self.tx.send(IncomingReq::ConfChange {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
+            _ => HandlerOutcome::Reply(Reply::err(CODE_INVALID_REQ, "unknown op")),
+        }
+    }
+}
+
+/// Single-threaded `cnode` consensus server.
+pub struct CnodeServer {
+    id: u64,
+    raw_node: RawNode<RedbRaftStorage>,
+    map: ClusterMap,
+    server: Session<BatchIoUring>,
+    local_addr: SocketAddr,
+    incoming_rx: mpsc::Receiver<IncomingReq>,
+    peers: HashMap<u64, SocketAddr>,
+    peer_clients: HashMap<u64, Session<BatchIoUring>>,
+    outbound_queues: HashMap<u64, Vec<Vec<u8>>>,
+    pending_proposals: HashMap<u64, (u64, u64)>,
+    next_proposal_id: u64,
+    applied_index: u64,
+    last_tick: Instant,
+    last_lease_check: Instant,
+    events: Vec<Event>,
+}
+
+impl CnodeServer {
+    /// Construct a new `CnodeServer`, opening `redb` storage and binding its
+    /// `shinkansen` UDP bearer.
+    pub fn new(config: CnodeConfig) -> io::Result<Self> {
+        let mut storage = RedbRaftStorage::open(&config.data_path)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+        // Bootstrap initial voters if this is a fresh store.
+        let initial = storage
+            .initial_state()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let mut initial_applied = 0u64;
+        if initial.conf_state.voters.is_empty() && !config.anchor.peers.is_empty() {
+            let voters: Vec<u64> = config.anchor.peers.iter().map(|p| p.id).collect();
+            let mut snap = Snapshot::default();
+            let meta = snap.mut_metadata();
+            meta.index = 1;
+            meta.term = 1;
+            meta.conf_state = Some(ConfState {
+                voters,
+                ..Default::default()
+            });
+            storage
+                .persist_ready(None, &[], Some(&snap))
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            initial_applied = 1;
+        } else if let Ok(first) = storage.first_index() {
+            initial_applied = first.saturating_sub(1);
+        }
+
+        let raft_cfg = RaftConfig {
+            id: config.id,
+            applied: initial_applied,
+            election_tick: config.election_tick,
+            heartbeat_tick: config.heartbeat_tick,
+            check_quorum: true,
+            pre_vote: false,
+            ..Default::default()
+        };
+        raft_cfg
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+        let logger = Logger::root(slog::Discard, o!("node" => config.id));
+        let raw_node = RawNode::new(&raft_cfg, storage, &logger)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+        let bearer = BatchIoUring::bind(config.bind, SERVER_FRAME_SIZE)?;
+        let local_addr = bearer.local_addr();
+        let mut server = Session::server(bearer, Budget::new(128, SERVER_FRAME_SIZE));
+
+        let (incoming_tx, incoming_rx) = mpsc::channel();
+        for (op, name) in [
+            (OP_RAFT_STEP, "raft_step"),
+            (OP_PROPOSE, "propose"),
+            (OP_GET_MAP, "get_map"),
+            (OP_STATUS, "status"),
+            (OP_CONF_CHANGE, "conf_change"),
+        ] {
+            server.add_handler(Box::new(QueueHandler {
+                op,
+                name,
+                tx: incoming_tx.clone(),
+            }));
+        }
+
+        let mut peers = HashMap::new();
+        for p in &config.anchor.peers {
+            if let Ok(addr) = p.addr.parse::<SocketAddr>() {
+                peers.insert(p.id, addr);
+            }
+        }
+        peers.insert(config.id, local_addr);
+
+        let now = Instant::now();
+        Ok(Self {
+            id: config.id,
+            raw_node,
+            map: ClusterMap::new(config.anchor.cluster_uuid),
+            server,
+            local_addr,
+            incoming_rx,
+            peers,
+            peer_clients: HashMap::new(),
+            outbound_queues: HashMap::new(),
+            pending_proposals: HashMap::new(),
+            next_proposal_id: 1,
+            applied_index: 0,
+            last_tick: now,
+            last_lease_check: now,
+            events: Vec::new(),
+        })
+    }
+
+    /// Spawn a `CnodeServer` on a dedicated OS thread and return its handle.
+    pub fn spawn(config: CnodeConfig) -> io::Result<CnodeHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel::<io::Result<SocketAddr>>();
+
+        let join = thread::Builder::new()
+            .name(format!("cnode-{}", config.id))
+            .spawn(move || {
+                let mut srv = match CnodeServer::new(config) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(srv.local_addr));
+                srv.run(stop_bg);
+            })?;
+
+        let addr = rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "cnode thread exited early"))??;
+
+        Ok(CnodeHandle {
+            addr,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// Bound local address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Run the event loop until `stop` is set to `true`.
+    pub fn run(&mut self, stop: Arc<AtomicBool>) {
+        while !stop.load(Ordering::Relaxed) {
+            self.step_once();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Perform one non-blocking iteration of the `cnode` event loop.
+    pub fn step_once(&mut self) {
+        let now = Instant::now();
+        let now_ms = unix_now_ms();
+
+        // 1. Poll server session to accept new RPCs and drive retransmits.
+        let _ = self.server.poll(now_ms);
+
+        // 2. Drain queued incoming RPCs.
+        self.handle_incoming(now_ms);
+
+        // 3. Poll outbound peer client sessions and flush queued Raft messages.
+        self.flush_outbound(now_ms);
+
+        // 4. Advance Raft tick every 50 ms.
+        if now.duration_since(self.last_tick) >= TICK_INTERVAL {
+            self.last_tick = now;
+            self.raw_node.tick();
+        }
+
+        // 5. On the leader, periodically propose lease expiry.
+        if self.raw_node.raft.state == StateRole::Leader
+            && now.duration_since(self.last_lease_check) >= LEASE_CHECK_INTERVAL
+        {
+            self.last_lease_check = now;
+            let cmd = CnodeCommand::ExpireLeases { now_ms };
+            if let Ok(data) = serde_json::to_vec(&cmd) {
+                let _ = self.raw_node.propose(Vec::new(), data);
+            }
+        }
+
+        // 6. Drive Raft Ready/Advance cycle.
+        self.process_ready(now_ms);
+    }
+
+    fn handle_incoming(&mut self, now_ms: u64) {
+        while let Ok(req) = self.incoming_rx.try_recv() {
+
+            match req {
+                IncomingReq::RaftStep { payload } => {
+                    if let Ok(msg) = RaftMessage::decode(payload.as_slice()) {
+                        let _ = self.raw_node.step(msg);
+                    }
+                }
+                IncomingReq::GetMap {
+                    peer_key,
+                    request_id,
+                } => {
+                    let reply = match serde_json::to_vec(&self.map) {
+                        Ok(body) => Reply::ok(body),
+                        Err(e) => Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
+                    };
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::Status {
+                    peer_key,
+                    request_id,
+                } => {
+                    let status = self.status();
+                    let reply = match serde_json::to_vec(&status) {
+                        Ok(body) => Reply::ok(body),
+                        Err(e) => Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
+                    };
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::Propose {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
+                    // Validate JSON payload before proposing.
+                    if let Err(e) = serde_json::from_slice::<CnodeCommand>(&payload) {
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                            now_ms,
+                        );
+                        continue;
+                    }
+                    let pid = self.next_proposal_id;
+                    self.next_proposal_id += 1;
+                    let ctx = pid.to_le_bytes().to_vec();
+                    match self.raw_node.propose(ctx, payload) {
+                        Ok(()) => {
+                            self.pending_proposals.insert(pid, (peer_key, request_id));
+                        }
+                        Err(e) => {
+                            self.complete(
+                                peer_key,
+                                request_id,
+                                Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+                IncomingReq::ConfChange {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
+                    let req: ConfChangeReq = match serde_json::from_slice(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.complete(
+                                peer_key,
+                                request_id,
+                                Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                                now_ms,
+                            );
+                            continue;
+                        }
+                    };
+                    let mut cc = ConfChangeV2::default();
+                    let (change_type, node_id, peer_addr_opt) = match req {
+                        ConfChangeReq::AddVoter { id, addr } => {
+                            (ConfChangeType::AddNode, id, Some(addr))
+                        }
+                        ConfChangeReq::RemoveVoter { id } => (ConfChangeType::RemoveNode, id, None),
+                    };
+                    let mut single = ConfChangeSingle::default();
+                    single.set_change_type(change_type);
+                    single.node_id = node_id;
+                    cc.changes.push(single);
+
+                    let pid = self.next_proposal_id;
+                    self.next_proposal_id += 1;
+                    let mut ctx = pid.to_le_bytes().to_vec();
+                    if let Some(addr) = peer_addr_opt {
+                        ctx.extend_from_slice(addr.as_bytes());
+                    }
+                    match self.raw_node.propose_conf_change(ctx, cc) {
+                        Ok(()) => {
+                            self.pending_proposals.insert(pid, (peer_key, request_id));
+                        }
+                        Err(e) => {
+                            self.complete(
+                                peer_key,
+                                request_id,
+                                Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
+                                now_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_ready(&mut self, now_ms: u64) {
+        if !self.raw_node.has_ready() {
+            return;
+        }
+        let mut ready = self.raw_node.ready();
+
+        // 1. Send messages that don't depend on persistence first.
+        if !ready.messages().is_empty() {
+            self.send_raft_messages(ready.take_messages(), now_ms);
+        }
+
+        // 2. Persist snapshot, entries, and hard state atomically to redb.
+        let hs = ready.hs().cloned();
+        let entries = ready.entries().to_vec();
+        let snap = if ready.snapshot().is_empty() {
+            None
+        } else {
+            Some(ready.snapshot().clone())
+        };
+        if hs.is_some() || !entries.is_empty() || snap.is_some() {
+            if let Err(e) = self
+                .raw_node
+                .mut_store()
+                .persist_ready(hs.as_ref(), &entries, snap.as_ref())
+            {
+                let _ = e;
+            }
+        }
+
+        // 3. Apply committed entries to ClusterMap.
+        self.apply_entries(ready.take_committed_entries(), now_ms);
+
+        // 4. Send persisted messages (if any).
+        if !ready.persisted_messages().is_empty() {
+            self.send_raft_messages(ready.take_persisted_messages(), now_ms);
+        }
+
+        // 5. Advance Raft and process light ready.
+        let mut light_rd = self.raw_node.advance(ready);
+        if let Some(commit) = light_rd.commit_index() {
+            let mut hs = self.raw_node.raft.hard_state();
+            hs.commit = commit;
+            let _ = self.raw_node.mut_store().persist_ready(Some(&hs), &[], None);
+        }
+        self.send_raft_messages(light_rd.take_messages(), now_ms);
+        self.apply_entries(light_rd.take_committed_entries(), now_ms);
+        self.raw_node.advance_apply();
+    }
+
+    fn apply_entries(&mut self, entries: Vec<Entry>, now_ms: u64) {
+        for entry in entries {
+            self.applied_index = entry.index;
+            let pid = parse_proposal_id(&entry.context);
+
+            let reply = match entry.get_entry_type() {
+                EntryType::EntryNormal => {
+                    if entry.data.is_empty() {
+                        None
+                    } else {
+                        match serde_json::from_slice::<CnodeCommand>(&entry.data) {
+                            Ok(cmd) => match self.map.apply(cmd) {
+                                Ok(epoch) => Some(Reply::ok(epoch.to_le_bytes().to_vec())),
+                                Err(e) => Some(Reply::err_owned(CODE_RAFT_ERR, e.to_string())),
+                            },
+                            Err(e) => Some(Reply::err_owned(CODE_INVALID_REQ, e.to_string())),
+                        }
+                    }
+                }
+                EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(entry.data.as_slice()) {
+                    Ok(cc) => {
+                        // Extract optional peer addr encoded after the 8-byte proposal id.
+                        if entry.context.len() > 8 {
+                            if let Ok(addr_str) = std::str::from_utf8(&entry.context[8..]) {
+                                if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                                    if let Some(change) = cc.changes.first() {
+                                        self.peers.insert(change.node_id, addr);
+                                    }
+                                }
+                            }
+                        }
+                        match self.raw_node.apply_conf_change(&cc) {
+                            Ok(_cs) => Some(Reply::ok(self.map.map_epoch.to_le_bytes().to_vec())),
+                            Err(e) => Some(Reply::err_owned(CODE_RAFT_ERR, e.to_string())),
+                        }
+                    }
+                    Err(e) => Some(Reply::err_owned(CODE_INVALID_REQ, e.to_string())),
+                },
+                _ => None,
+            };
+
+            if let (Some(pid), Some(reply)) = (pid, reply) {
+                if let Some((pk, req_id)) = self.pending_proposals.remove(&pid) {
+                    self.complete(pk, req_id, reply, now_ms);
+                }
+            }
+        }
+    }
+
+    fn send_raft_messages(&mut self, msgs: Vec<RaftMessage>, now_ms: u64) {
+        for msg in msgs {
+            let to = msg.to;
+            let Some(&addr) = self.peers.get(&to) else {
+                continue;
+            };
+            let payload = msg.encode_to_vec();
+            self.peer_clients.entry(to).or_insert_with(|| {
+                let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let bearer = BatchIoUring::bind(local, CLIENT_FRAME_SIZE)
+                    .expect("bind peer client bearer");
+                Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr)
+            });
+            self.outbound_queues.entry(to).or_default().push(payload);
+        }
+        self.flush_outbound(now_ms);
+    }
+
+    fn flush_outbound(&mut self, now_ms: u64) {
+        for (&to, client) in self.peer_clients.iter_mut() {
+            let _ = client.poll(now_ms);
+            if let Some(queue) = self.outbound_queues.get_mut(&to) {
+                let mut sent = 0;
+                for payload in queue.iter() {
+                    if client
+                        .submit_small(OP_RAFT_STEP, 0, 0, payload, RPC_TIMEOUT_MS, now_ms, false)
+                        .is_ok()
+                    {
+                        sent += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if sent > 0 {
+                    queue.drain(..sent);
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self, peer_key: u64, request_id: u64, reply: Reply, now_ms: u64) {
+        self.events.clear();
+        let _ = self.server.complete_by_key(
+            peer_key,
+            request_id,
+            HandlerOutcome::Reply(reply),
+            now_ms,
+            &mut self.events,
+        );
+    }
+
+    fn leader_addr(&self) -> Option<String> {
+        let leader_id = self.raw_node.raft.leader_id;
+        if leader_id == 0 {
+            return None;
+        }
+        self.peers.get(&leader_id).map(|a| a.to_string())
+    }
+
+    fn status(&self) -> CnodeStatus {
+        let role = match self.raw_node.raft.state {
+            StateRole::Leader => "leader",
+            StateRole::Follower => "follower",
+            StateRole::Candidate => "candidate",
+            StateRole::PreCandidate => "pre_candidate",
+        };
+        CnodeStatus {
+            node_id: self.id,
+            role: role.to_string(),
+            leader_id: self.raw_node.raft.leader_id,
+            leader_addr: self.leader_addr(),
+            term: self.raw_node.raft.term,
+            commit_index: self.raw_node.raft.raft_log.committed,
+            applied_index: self.applied_index,
+            map_epoch: self.map.map_epoch,
+            nodes: self.map.nodes.len(),
+            pools: self.map.pools.len(),
+        }
+    }
+}
+
+fn parse_proposal_id(ctx: &[u8]) -> Option<u64> {
+    if ctx.len() < 8 {
+        return None;
+    }
+    let bytes: [u8; 8] = ctx[..8].try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

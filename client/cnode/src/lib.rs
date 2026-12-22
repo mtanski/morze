@@ -1,0 +1,339 @@
+//! Client library for communicating with the `cnode` cluster control plane.
+
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cnode::map::{
+    ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, FailureDomain, MapEpoch, NodeId,
+    NodeState, PgId, PoolId, PoolPolicy,
+};
+use cnode::wire::{
+    Anchor, CnodeStatus, ConfChangeReq, CODE_NOT_LEADER, OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE,
+    OP_STATUS,
+};
+use shinkansen::bearer::BatchIoUring;
+use shinkansen::client::Session;
+use shinkansen::rpc::dispatch::{Event, Reply};
+use shinkansen::transport::Budget;
+use thiserror::Error;
+
+const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_MAX_INFLIGHT: usize = 8;
+const DEFAULT_MTU: usize = 4096;
+
+#[derive(Debug, Error)]
+pub enum CnodeClientError {
+    #[error("no cnode peers configured")]
+    NoPeers,
+    #[error("failed to bind UDP socket {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("invalid peer address '{addr}': {source}")]
+    InvalidAddr {
+        addr: String,
+        source: std::net::AddrParseError,
+    },
+    #[error("rpc submit error: {0}")]
+    Submit(String),
+    #[error("rpc error (code={code:#x}): {message}")]
+    Rpc { code: u16, message: String },
+    #[error("request timed out after {0} ms")]
+    Timeout(u64),
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    #[error("unexpected reply variant: {0}")]
+    UnexpectedReply(&'static str),
+    #[error("json codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("not leader after {attempts} attempts across {peers} peers")]
+    NotLeader { attempts: usize, peers: usize },
+}
+
+/// Client for issuing control-plane RPCs against a `cnode` cluster.
+pub struct CnodeClient {
+    peers: Vec<SocketAddr>,
+    leader_idx: usize,
+    target_addr: SocketAddr,
+    session: Session<BatchIoUring>,
+    timeout_ms: u64,
+}
+
+impl CnodeClient {
+    /// Construct a client from a cluster [`Anchor`].
+    pub fn from_anchor(anchor: &Anchor) -> Result<Self, CnodeClientError> {
+        let mut peers = Vec::with_capacity(anchor.peers.len());
+        for peer in &anchor.peers {
+            let addr: SocketAddr =
+                peer.addr
+                    .parse()
+                    .map_err(|source| CnodeClientError::InvalidAddr {
+                        addr: peer.addr.clone(),
+                        source,
+                    })?;
+            peers.push(addr);
+        }
+        Self::from_peers(peers)
+    }
+
+    /// Construct a client from an explicit list of `cnode` RPC addresses.
+    pub fn from_peers(peers: Vec<SocketAddr>) -> Result<Self, CnodeClientError> {
+        let first = *peers.first().ok_or(CnodeClientError::NoPeers)?;
+        let session = open_session(first)?;
+        Ok(Self {
+            peers,
+            leader_idx: 0,
+            target_addr: first,
+            session,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        })
+    }
+
+    /// Set the per-RPC timeout in milliseconds.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Current cached leader address.
+    pub fn leader_addr(&self) -> SocketAddr {
+        self.peers[self.leader_idx]
+    }
+
+    /// Query status from the current leader (or next responsive peer).
+    pub fn status(&mut self) -> Result<CnodeStatus, CnodeClientError> {
+        let body = self.call_leader(OP_STATUS, &[])?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Query status directly from a specific `cnode` address.
+    pub fn status_at(&mut self, addr: SocketAddr) -> Result<CnodeStatus, CnodeClientError> {
+        let body = self.call_addr(addr, OP_STATUS, &[])?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Fetch the cluster map from the leader.
+    pub fn get_map(&mut self, since_epoch: u64) -> Result<ClusterMap, CnodeClientError> {
+        let payload = serde_json::to_vec(&since_epoch)?;
+        let body = self.call_leader(OP_GET_MAP, &payload)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Propose a [`CnodeCommand`] to the Raft leader and return the new map epoch.
+    pub fn propose(&mut self, cmd: &CnodeCommand) -> Result<MapEpoch, CnodeClientError> {
+        let payload = serde_json::to_vec(cmd)?;
+        let body = self.call_leader(OP_PROPOSE, &payload)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn register_node(
+        &mut self,
+        node_id: NodeId,
+        addr: String,
+        failure_domain: FailureDomain,
+        devices: Vec<DeviceRecord>,
+        lease_until_ms: u64,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::RegisterNode {
+            node_id,
+            addr,
+            failure_domain,
+            devices,
+            lease_until_ms,
+        })
+    }
+
+    pub fn heartbeat(
+        &mut self,
+        node_id: NodeId,
+        lease_until_ms: u64,
+        device_used: Vec<(DeviceId, u64)>,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::Heartbeat {
+            node_id,
+            lease_until_ms,
+            device_used,
+        })
+    }
+
+    pub fn create_pool(
+        &mut self,
+        pool_id: PoolId,
+        name: String,
+        policy: PoolPolicy,
+        pg_count: u64,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::CreatePool {
+            pool_id,
+            name,
+            policy,
+            pg_count,
+        })
+    }
+
+    pub fn set_node_state(
+        &mut self,
+        node_id: NodeId,
+        state: NodeState,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::SetNodeState { node_id, state })
+    }
+
+    pub fn set_device_state(
+        &mut self,
+        node_id: NodeId,
+        device_id: DeviceId,
+        state: DeviceState,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::SetDeviceState {
+            node_id,
+            device_id,
+            state,
+        })
+    }
+
+    pub fn set_acting_override(
+        &mut self,
+        pool_id: PoolId,
+        pg_id: PgId,
+        devices: Vec<DeviceId>,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::SetActingOverride {
+            pool_id,
+            pg_id,
+            devices,
+        })
+    }
+
+    /// Submit a Raft configuration change request to the leader.
+    pub fn conf_change(&mut self, req: &ConfChangeReq) -> Result<Vec<u8>, CnodeClientError> {
+        let payload = serde_json::to_vec(req)?;
+        self.call_leader(OP_CONF_CHANGE, &payload)
+    }
+
+    fn call_leader(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, CnodeClientError> {
+        let max_attempts = self.peers.len().max(1) * 2;
+        for attempt in 0..max_attempts {
+            let addr = self.peers[self.leader_idx];
+            match self.call_addr(addr, op, payload) {
+                Ok(body) => return Ok(body),
+                Err(CnodeClientError::Rpc { code, message }) if code == CODE_NOT_LEADER => {
+                    if let Some(hint) = parse_leader_hint(&message) {
+                        if let Some(idx) = self.peers.iter().position(|p| *p == hint) {
+                            self.leader_idx = idx;
+                        } else {
+                            self.peers.push(hint);
+                            self.leader_idx = self.peers.len() - 1;
+                        }
+                    } else {
+                        self.leader_idx = (self.leader_idx + 1) % self.peers.len();
+                    }
+                    if attempt + 1 == max_attempts {
+                        return Err(CnodeClientError::NotLeader {
+                            attempts: max_attempts,
+                            peers: self.peers.len(),
+                        });
+                    }
+                }
+                Err(CnodeClientError::Timeout(_)) if attempt + 1 < self.peers.len() => {
+                    self.leader_idx = (self.leader_idx + 1) % self.peers.len();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(CnodeClientError::NotLeader {
+            attempts: max_attempts,
+            peers: self.peers.len(),
+        })
+    }
+
+    fn call_addr(
+        &mut self,
+        addr: SocketAddr,
+        op: u8,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CnodeClientError> {
+        if self.target_addr != addr {
+            self.session = open_session(addr)?;
+            self.target_addr = addr;
+        }
+
+        let start_ms = now_ms();
+        let req_id = self
+            .session
+            .submit_small(op, 0, 0, payload, self.timeout_ms, start_ms, false)
+            .map_err(|e| CnodeClientError::Submit(format!("{e:?}")))?;
+
+        let deadline_ms = start_ms.saturating_add(self.timeout_ms);
+        loop {
+            let now = now_ms();
+            for event in self.session.poll(now) {
+                match event {
+                    Event::Completed { request_id, reply } if request_id == req_id => match reply {
+                        Reply::Ok { body } => return Ok(body.to_vec()),
+                        Reply::Err { code, message } => {
+                            return Err(CnodeClientError::Rpc { code, message });
+                        }
+                        Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                            return Err(CnodeClientError::UnexpectedReply("chunk"));
+                        }
+                    },
+                    Event::TimedOut { request_id, .. } if request_id == req_id => {
+                        return Err(CnodeClientError::Timeout(self.timeout_ms));
+                    }
+                    Event::HandshakeFailed { reason } => {
+                        return Err(CnodeClientError::Handshake(format!("{reason:?}")));
+                    }
+                    _ => {}
+                }
+            }
+            if now >= deadline_ms {
+                return Err(CnodeClientError::Timeout(self.timeout_ms));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, CnodeClientError> {
+    let bind_addr: SocketAddr = if target.ip().is_loopback() {
+        if target.is_ipv6() {
+            "[::1]:0".parse().expect("valid ipv6 loopback")
+        } else {
+            "127.0.0.1:0".parse().expect("valid ipv4 loopback")
+        }
+    } else if target.is_ipv6() {
+        "[::]:0".parse().expect("valid ipv6 unspecified")
+    } else {
+        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+    };
+
+    let bearer = BatchIoUring::bind(bind_addr, 65_507)
+        .map_err(|source| CnodeClientError::Bind {
+            addr: bind_addr,
+            source,
+        })?;
+    Ok(Session::client(
+        bearer,
+        Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
+        target,
+    ))
+}
+
+/// Extract an optional `SocketAddr` leader hint from a `CODE_NOT_LEADER` error message.
+fn parse_leader_hint(msg: &str) -> Option<SocketAddr> {
+    for token in msg.split(|c: char| c.is_whitespace() || c == '=' || c == ',' || c == ';') {
+        if let Ok(addr) = token.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

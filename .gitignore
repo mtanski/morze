@@ -12,7 +12,6 @@ _apalache-out/
 
 # Local data, not part of the repo
 /toy-osd/
-/client/
 /docs/plan/
 /docs/archive/
 /CHANGELOG.md
