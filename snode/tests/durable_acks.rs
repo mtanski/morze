@@ -85,7 +85,6 @@ fn disk_opts(flush_policy: FlushPolicy) -> DiskOpts {
     DiskOpts {
         total_bytes: IMAGE_BYTES,
         segment_size: SEGMENT_SIZE,
-        log_len: LOG_LEN,
         verify_on_read: true,
         flush_policy,
         pipelined: true,

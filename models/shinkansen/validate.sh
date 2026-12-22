@@ -41,7 +41,7 @@ Q="node node_modules/@informalsystems/quint/dist/src/cli.js"
 
 echo "=== 1. quint typecheck + run, per spec, in parallel ==="
 pids=()
-for spec in smalls.qnt blk.qnt peer.qnt hello.qnt lanering.qnt snode/diskstore.qnt snode/flush.qnt; do
+for spec in smalls.qnt blk.qnt peer.qnt hello.qnt lanering.qnt snode/diskstore.qnt snode/flush.qnt snode/extent_store.qnt; do
   (
     echo "--- $spec: typecheck"
     $Q typecheck "$spec"

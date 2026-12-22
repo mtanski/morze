@@ -71,8 +71,8 @@ Configuration: MTU `9000`, `XDP_USE_SG` (`Copy + SKB_MODE`, `just afxdp-bench`).
 
 | Shape | AF_XDP | UDP (`BatchIoUring`) | Notes |
 | --- | ---: | ---: | --- |
-| `mem-4k rw` | 192.3K ops/s | — | MTU `9000` `XDP_USE_SG` |
-| `ext-4k get` | 246.7K ops/s | — | MTU `9000` `XDP_USE_SG` |
+| `mem-4k rw` | 192.3K ops/s | - | MTU `9000` `XDP_USE_SG` |
+| `ext-4k get` | 246.7K ops/s | - | MTU `9000` `XDP_USE_SG` |
 | `mem-64k get` | 4.16 GB/s | 5.15 GB/s | no GSO/zero-copy on veth |
 | `ext-64k get` | 3.80 GB/s | 5.07 GB/s | no GSO/zero-copy on veth |
 
@@ -99,7 +99,7 @@ Raw device (`/dev/nvme0n1p4`) measured with `fio` (`io_uring`, direct).
 ## Cold reads
 
 Pair runs can serve reads from the open segment's in-memory staging buffer.
-To measure real device reads, populate a persistent store once in `$READ_STORE_DIR` (default `~/scratch/integration/read-store`) and restart a fresh server with `--get-only`:
+To measure real device reads, populate a persistent store once in `$READ_STORE_DIR` (default `~/scratch/integration/read-store`) and restart a fresh server, then run `snode-bench` with `--get-only`:
 
 ```sh
 just integration run read-populate

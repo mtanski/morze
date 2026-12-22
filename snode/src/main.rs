@@ -343,8 +343,7 @@ fn install_signal_handlers() {
 
 /// The machine-readable ready line: stdout's only line until the
 /// shutdown stats line joins it; everything human goes to stderr.
-/// Hand-formatted JSON (strings quoted, numbers bare) -- one fixed
-/// shape, no serde dependency. `bind` is the actually bound address
+/// `bind` is the actually bound address
 /// (real port even for `--port 0`). `mtu` is the path MTU the offer
 /// is cut from (R1 4g: discovered at the bind, or the `--mtu`
 /// override when configured) -- the orchestrator records it and a
@@ -579,7 +578,6 @@ fn build_backend(cfg: &NodeConfig) -> Backend {
             let opts = DiskOpts {
                 total_bytes: dc.create_bytes.unwrap_or(25 * 1024 * 1024 * 1024),
                 segment_size: cfg.segment_size,
-                log_len: 32 * 1024 * 1024,
                 verify_on_read: cfg.verify_on_read,
                 flush_policy: dc.flush_policy,
                 pipelined: cfg.pipelined,
@@ -1477,7 +1475,7 @@ fn main() {
     let lane_rounds_idle = lane.rounds_idle.load(std::sync::atomic::Ordering::Relaxed);
     let lane_rx_errors = lane.rx_errors.load(std::sync::atomic::Ordering::Relaxed);
     let lane_tx_failed = lane.tx_failed.load(std::sync::atomic::Ordering::Relaxed);
-    if let Some(Err(e)) = lane.quiesced.lock().expect("lane outcome lock").take() {
+    if let Some(Err(e)) = lane.outcome.lock().expect("lane outcome lock").take() {
         emit_stats_line(
             &*backend.fs,
             backend.kind,

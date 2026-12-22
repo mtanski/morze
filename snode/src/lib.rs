@@ -42,7 +42,6 @@ use shinkansen::reactor::trace::{Ev, TraceRing};
 pub mod cluster_caps;
 pub mod disk_fs;
 pub mod extent_fs;
-pub mod fiber_ops;
 
 // -- Operation trace vocabulary (event class `Ev::Op`) ----------------
 //
@@ -990,7 +989,7 @@ pub struct Lane {
     /// `Some(Err(e))` = the startup attach failed OR the shutdown
     /// quiesce failed (the owner reports `e`, exit 1); `None` = the
     /// lane panicked before recording anything.
-    pub quiesced: Arc<std::sync::Mutex<Option<io::Result<()>>>>,
+    pub outcome: Arc<std::sync::Mutex<Option<io::Result<()>>>>,
     /// Stall EPISODES the watchdog counted (see `STALL_ROUNDS`):
     /// consecutive-unproductive-rounds runs that crossed the
     /// threshold with work outstanding. A lane property (like
@@ -1276,7 +1275,7 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         port,
         handle,
         stop,
-        quiesced: outcome,
+        outcome,
         stalls,
         busy_ns,
         idle_ns,
@@ -1329,7 +1328,7 @@ struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     /// The reactor's stop flag, LANE-OWNED: set after the quiesce
     /// recorded its outcome, so the run loop cannot exit first.
     finished: Arc<AtomicBool>,
-    /// The outcome slot shared with the owner (`Lane::quiesced`):
+    /// The outcome slot shared with the owner (`Lane::outcome`):
     /// the attach failure or the quiesce result lands here before
     /// the thread returns.
     outcome: Arc<std::sync::Mutex<Option<io::Result<()>>>>,

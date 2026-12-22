@@ -75,7 +75,6 @@ impl Rig {
                     DiskOpts {
                         total_bytes: 64 * 1024 * 1024,
                         segment_size: 1024 * 1024,
-                        log_len: 256 * 1024,
                         verify_on_read: true,
                         flush_policy: policy,
                         pipelined: true,
@@ -293,7 +292,6 @@ fn pipelined_four_lanes_one_worker() {
                 DiskOpts {
                     total_bytes: 64 * 1024 * 1024,
                     segment_size: 1024 * 1024,
-                    log_len: 256 * 1024,
                     verify_on_read: true,
                     flush_policy: FlushPolicy::Delayed,
                     pipelined: true,

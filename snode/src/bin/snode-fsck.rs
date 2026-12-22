@@ -2,11 +2,15 @@
 //! segment image without running a server.
 //!
 //! ```text
-//! snode-fsck format  <image> [--gib N]    create a fresh image (25 GiB default geometry)
-//! snode-fsck check   <image> [--repair]   verify; optionally rewrite a bad superblock slot
-//! snode-fsck list    <image>              print chunk ids (hex, sorted)
-//! snode-fsck get     <image> <id-hex> [out-file]
-//! snode-fsck extract <image> <dir>        write every chunk as <dir>/<hex>
+//! snode-fsck format        <image> [--gib N]    create a fresh image (25 GiB default geometry)
+//! snode-fsck check         <image> [--repair]   verify; optionally rewrite a bad superblock slot
+//! snode-fsck compact       <image>              compact/GC sealed segments offline and verify
+//! snode-fsck list          <image>              print chunk ids (hex, sorted)
+//! snode-fsck get           <image> <id-hex> [out-file]
+//! snode-fsck extract       <image> <dir>        write every chunk as <dir>/<hex>
+//! snode-fsck format-extent <image> [opts]       format an MZEX extent store
+//! snode-fsck populate-extent <image> [opts]     populate an MZEX extent store with test chunks
+//! snode-fsck check-extent  <image>              verify MZEX superblocks, shards, and disjoint UnitIds
 //! ```
 //!
 //! `extract` output is the TestFs layout (one file per chunk id), so
@@ -28,15 +32,16 @@ use diskio::{
 };
 use snode::hex_of;
 
-const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|format-extent|check-extent> <image> [args]
-  format         <image> [--gib N]     create/format an image (25 GiB default)
-  check          <image> [--repair]   verify superblocks, records, commits, index
-  compact        <image>              compact/GC sealed segments offline and verify
-  list           <image>              print chunk ids (hex, sorted)
-  get            <image> <id-hex> [out-file]
-  extract        <image> <dir>        write all chunks as <dir>/<hex> files
-  format-extent  <image> [--class nvme|zns|cmrhdd|hmsmr] [--shards M] [--unit-mib N] [--units N] [--meta-mib N]
-  check-extent   <image>              verify MZEX superblocks, shards, and disjoint UnitIds";
+const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|format-extent|populate-extent|check-extent> <image> [args]
+  format          <image> [--gib N]     create/format an image (25 GiB default)
+  check           <image> [--repair]    verify superblocks, records, commits, index
+  compact         <image>               compact/GC sealed segments offline and verify
+  list            <image>               print chunk ids (hex, sorted)
+  get             <image> <id-hex> [out-file]
+  extract         <image> <dir>         write all chunks as <dir>/<hex> files
+  format-extent   <image> [--class nvme|zns|cmrhdd|hmsmr] [--shards M] [--unit-mib N] [--units N] [--meta-mib N]
+  populate-extent <image> [--chunks N] [--size BYTES]
+  check-extent    <image>               verify MZEX superblocks, shards, and disjoint UnitIds";
 
 fn ro_cfg(image: &str) -> DeviceConfig {
     DeviceConfig {

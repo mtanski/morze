@@ -44,28 +44,28 @@ capped *ARGS:
 
 # Run the two-peer demo (client -> server -> client over localhost UDP).
 demo:
-    cd shinkansen && cargo run --example pingpong
+    cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --example pingpong
 
 # Run the serving example (crude server + client, plain poll loop).
 serve:
-    cd shinkansen && cargo run --example serving
+    cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --example serving
 
-# Run the benchmark (ping-pong through the UDP bearer, loopback).
+# Run the RPC round-trip benchmark (full upper-layer path).
 bench:
-    cd shinkansen && cargo run --example bench
+    cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --release --example bench_rpc
 
 # Run the DPDK single-port echo smoke test (needs real DPDK bindings;
 # bindgen feature enabled on dpdk-stdlib-sys).
 dpdk:
-    cd shinkansen && cargo run --example dpdk_pingpong
+    cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --features dpdk --example dpdk_pingpong
 
 # Run the RPC round-trip benchmark (full upper-layer path).
 bench-rpc:
-    cd shinkansen && cargo run --release --example bench_rpc
+    cd shinkansen && bash ../scripts/capped.sh -m 4G -- cargo run --release --example bench_rpc
 
-# Verify the model: parse, typecheck, run it.
+# Verify the models (delegates to validate.sh).
 model:
-    cd models/shinkansen && npx --no-install quint parse shinkansen.qnt && npx --no-install quint typecheck shinkansen.qnt && npx --no-install quint run shinkansen.qnt
+    just validate
 
 # Full validation: the Quint model (all invariants) and the Rust suite.
 validate:

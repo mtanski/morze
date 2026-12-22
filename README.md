@@ -16,14 +16,14 @@ This repository contains the `shinkansen` network engine, the `snode` storage no
   - Bearers: `BatchIoUring` UDP (default) and `AF_XDP` (`etherparse 0.21`, `SKB_MODE` fallback on veth, `fence(SeqCst)` wakeup).
   - Features: byte-quantum GSO fair pump, in-place `OutboxSlab`, MTU negotiation, flow/stream control, loss recovery, duplicate pending idempotent request suppression, and `Session::submit()` RPC.
 - `reactor/` -- Thread-per-core task runtime with `rtrb` SPSC rings, a timer wheel, and a self-owned `run()` loop.
-- `laneio/` -- Single-ring-per-lane `io_uring` multiplexer with budgeted reserves and a stall watchdog.
+- `laneio/` -- Single-ring-per-lane `io_uring` multiplexer with budgeted reserves.
 - `diskio/` -- Log-structured `SegmentStore` and `RedbMetaStore`.
   - Metadata: `redb 5.0.1` `RegionBackend` on a dedicated non-`O_DIRECT` file descriptor.
   - Data: 4 KiB-aligned `O_DIRECT` segments with `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool).
   - Durability: strict `data_fsync -> meta_sync` ordering, delete tombstones, segment GC, persisted `SCRUB_BAD` scrub, and power-loss torture suite T1-T7.
-- `snode/` -- Storage node daemon (`snode`), benchmark driver (`snode-bench`), and offline checker (`snode-fsck`).
+- `snode/` -- Storage node daemon (`snode`, with lane stall watchdog in `LaneTask`), benchmark driver (`snode-bench`), and offline checker (`snode-fsck`).
 
-Replication, erasure coding, and the NVMe passthrough backend are specified in the design docs and are not built yet.
+Replication and erasure coding are specified in the design docs and are not built yet. The NVMe passthrough backend (`ExtentFs` over raw block devices) is built and available in `snode`.
 
 ## Architecture Overview
 
@@ -101,7 +101,7 @@ Protocol terms are defined in [docs/network/protocol.md](docs/network/protocol.m
 | `shinkansen/` | Network engine crate (bearers, transport, RPC, client library) |
 | `snode/` | `snode` daemon, `snode-bench`, and `snode-fsck` |
 | `models/shinkansen/` | Transport Quint specs and [validate.sh](models/shinkansen/validate.sh) |
-| `models/snode/` | Storage Quint specs (`flush.qnt` and `diskstore.qnt`) |
+| `models/snode/` | Storage Quint specs (`flush.qnt`, `diskstore.qnt`, and `extent_store.qnt`) |
 | `docs/` | Design docs; start at [docs/README.md](docs/README.md) |
 | `justfile` | Command runner (`just --list`) |
 

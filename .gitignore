@@ -4,6 +4,9 @@
 # Per-crate dirs from runs without the target override.
 /shinkansen/target/
 /snode/target/
+*/target/
+/tmp/
+/models/shinkansen/tmp/
 node_modules/
 _apalache-out/
 
@@ -19,3 +22,4 @@ _apalache-out/
 /.kilo/
 /.pi/
 /bugs.md
+/CLEANUP.md

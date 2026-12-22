@@ -106,7 +106,6 @@ impl Rig {
                 DiskOpts {
                     total_bytes: 32 * 1024 * 1024,
                     segment_size,
-                    log_len: 256 * 1024,
                     verify_on_read: true,
                     flush_policy: FlushPolicy::Fsync,
                     pipelined: true,
@@ -375,7 +374,7 @@ fn quiesce_with_writes_in_flight_then_detach() {
     // handle); `rig.fs` and the client stay usable for the checks below.
     let lane = rig.lanes.remove(0);
     lane.handle.join().expect("lane thread");
-    let outcome = lane.quiesced.lock().unwrap().take();
+    let outcome = lane.outcome.lock().unwrap().take();
     assert!(
         matches!(outcome, Some(Ok(()))),
         "quiesce outcome must be Ok: {outcome:?}"
@@ -394,7 +393,6 @@ fn quiesce_with_writes_in_flight_then_detach() {
     let reopened = DiskFs::open_readonly(image.path(), DiskOpts {
         total_bytes: 32 * 1024 * 1024,
         segment_size: 256 * 1024,
-        log_len: 256 * 1024,
         verify_on_read: true,
         flush_policy: FlushPolicy::Fsync,
         pipelined: false,
@@ -427,7 +425,6 @@ fn quiesce_with_writes_in_flight_then_detach() {
     let plain = DiskFs::open_readonly(image.path(), DiskOpts {
         total_bytes: 32 * 1024 * 1024,
         segment_size: 256 * 1024,
-        log_len: 256 * 1024,
         verify_on_read: true,
         flush_policy: FlushPolicy::Fsync,
         pipelined: false,

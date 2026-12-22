@@ -33,7 +33,6 @@ type CompletionBuilder =
 pub struct DiskOpts {
     pub total_bytes: u64,
     pub segment_size: u64,
-    pub log_len: u64,
     /// Read-path payload CRC gate (REVIEW.md R13, default on);
     /// threads to `StoreConfig::verify_on_read`. The write-path
     /// checksum is always computed regardless.
@@ -55,7 +54,6 @@ impl Default for DiskOpts {
         Self {
             total_bytes: 25 * 1024 * 1024 * 1024,
             segment_size: 256 * 1024 * 1024,
-            log_len: 32 * 1024 * 1024,
             verify_on_read: true,
             flush_policy: FlushPolicy::Delayed,
             pipelined: true,
@@ -79,7 +77,6 @@ fn store_cfg(opts: DiskOpts) -> StoreConfig {
     StoreConfig {
         total_bytes: opts.total_bytes,
         segment_size: opts.segment_size,
-        log_len: opts.log_len,
         verify_on_read: opts.verify_on_read,
     }
 }
@@ -356,33 +353,10 @@ impl DiskFs {
         SegmentStore::fsck(path, IoMode::Direct, repair)
     }
 
-    /// Run offline segment compaction/GC until `GcStepResult::Idle`.
-    /// Must only be called when the device is detached (not attached to a lane ring).
-    pub fn compact_offline(&self) -> io::Result<diskio::store::GcState> {
-        if self.attached.load(Ordering::Relaxed) {
-            return Err(io::Error::other(
-                "compact_offline requires a detached device",
-            ));
-        }
-        let mut gc = diskio::store::GcState::new(0);
-        loop {
-            match self.store.gc_step(&mut gc)? {
-                diskio::store::GcStepResult::Idle => break,
-                diskio::store::GcStepResult::Recycled { .. }
-                | diskio::store::GcStepResult::Compacted { .. } => {}
-            }
-        }
-        Ok(gc)
-    }
-
     /// The fair-share cap the device was attached under (0 when
     /// never attached).
     pub fn device_queue_cap(&self) -> u32 {
         self.device_queue_cap.load(Ordering::Relaxed)
-    }
-
-    pub fn metrics(&self) -> diskio::store::DiskMetrics {
-        self.store.metrics()
     }
 
     /// Device-level I/O counters from the segment store's device
@@ -471,14 +445,7 @@ impl FsBackend for DiskFs {
             self.submit_queued(st);
         }
         match self.store.sync_all() {
-            Ok(()) => {}
-            Err(e) => {
-                self.count_attached_error(&e);
-                return Err(e);
-            }
-        }
-        match self.store.checkpoint_if_dirty() {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(e) => {
                 self.count_attached_error(&e);
                 Err(e)
@@ -652,12 +619,6 @@ impl FsBackend for DiskFs {
         // register under its real ticket then.
         let key = st.submitted.remove(&ticket).unwrap_or(ticket);
         st.registry.insert(key, (peer_key, request_id, build));
-    }
-
-    fn drain_completions(&self) -> Vec<(u64, u64, HandlerOutcome)> {
-        let mut out = Vec::new();
-        self.drain_completions_into(&mut out);
-        out
     }
 
     fn drain_completions_into(&self, out: &mut Vec<(u64, u64, HandlerOutcome)>) {
