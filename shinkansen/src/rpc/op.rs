@@ -8,8 +8,6 @@ pub enum Op {
     Small(u8),
     /// One request, a credit-bound stream of reply messages. Chunk reads, listings, map deltas.
     Streaming(u8),
-    /// Independent idempotent messages on separate streams.
-    Staged(u8),
 }
 
 impl Op {
@@ -17,7 +15,7 @@ impl Op {
     #[inline]
     pub fn tag(self) -> u8 {
         match self {
-            Op::Small(t) | Op::Streaming(t) | Op::Staged(t) => t,
+            Op::Small(t) | Op::Streaming(t) => t,
         }
     }
 

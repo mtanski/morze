@@ -19,9 +19,7 @@ pub mod bearer;
 pub mod client;
 
 pub use config::Limits;
-pub use reactor::{drive, Engine, Executor, SpscRing};
-pub use transport::{Flow, Stream, Budget, Slots, Grant, ExplicitSlot, Owner};
+pub use reactor::{drive, Engine, Executor};
+pub use transport::{Flow, Stream, Budget};
 pub use rpc::{Frame, Header, Mutability, Op, Reply, Request, StatusCode};
-pub use rpc::dispatch::RpcServer;
-pub use rpc::dispatch::Reply as ServerReply;
-pub use client::{Mode, Session};
+pub use client::Session;

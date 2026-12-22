@@ -7,12 +7,12 @@
 //!                 initial_packet_number(8) time(8) reset_token(16)
 //!                 frame_size(4)
 //!   DATA:         stream_id(4) message_seq(4) offset(4) length(4) flags(1) payload...
-//!   ACK:          request_id(16) credits(4) largest(8) count(1) (gap,run) x count
-//!   GRANT:        request_id(16) first_unit(4) n_units(2) kind(1)
+//!   ACK:          request_id(8) credits(4) largest(8) count(1) (gap,run) x count
+//!   GRANT:        request_id(8) first_unit(4) n_units(2) kind(1)
 //!                 rpt_first_unit(4) rpt_count(1) released_to(4)
 //!                 bitmap(8) x rpt_count
-//!   REPORT:       request_id(16) count(1) (unit_seq(4) bitmap(8)) x count
-//!   RESEND:       request_id(16) have(8) first(8) last(8)
+//!   REPORT:       request_id(8) count(1) (unit_seq(4) bitmap(8)) x count
+//!   RESEND:       request_id(8) have(8) first(8) last(8)
 //!   LIMIT:        max_outstanding_smalls(8)
 //!   FIN:          stream_id(4)
 //!   RESET_STREAM: stream_id(4)
@@ -85,7 +85,7 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
                 out.push(*run);
             }
         }
-        // GRANT body: request_id(16) first_unit(4) n_units(2) kind(1)
+        // GRANT body: request_id(8) first_unit(4) n_units(2) kind(1)
         // rpt_first_unit(4) rpt_count(1) released_to(4) bitmaps
         // (u64: REVIEW.md R1 step 4, decision D6).
         Frame::Grant { request_id, first_unit, n_units, grant_kind, rpt_first_unit, reports, released_to } => {
@@ -110,7 +110,7 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
                 out.extend_from_slice(&bitmap.to_le_bytes());
             }
         }
-        // REPORT body: request_id(16) count(1) (unit_seq(4)
+        // REPORT body: request_id(8) count(1) (unit_seq(4)
         // bitmap(8)) x count.
         Frame::Report { request_id, reports } => {
             out.extend_from_slice(&request_id.to_le_bytes());
@@ -120,7 +120,7 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
                 out.extend_from_slice(&bitmap.to_le_bytes());
             }
         }
-        // RESEND body: request_id(16) have(8) first(8) last(8) = 40
+        // RESEND body: request_id(8) have(8) first(8) last(8) = 32
         // bytes. `have` names the largest reply packet already seen
         // (0 = none); [first, last] is the inclusive re-send window.
         Frame::Resend { request_id, have_packet, first_packet, last_packet } => {
@@ -506,7 +506,7 @@ mod tests {
                 "type {type_}: one byte short must be rejected"
             );
         }
-        // The RESEND body is exactly 40 bytes: request_id (16) plus
+        // The RESEND body is exactly 32 bytes: request_id (8) plus
         // three u64s.
         let mut buf = Vec::new();
         encode_frame(

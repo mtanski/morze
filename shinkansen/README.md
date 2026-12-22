@@ -30,10 +30,10 @@ and integration tests.
 
 | Module | What it provides |
 | --- | --- |
-| `reactor` | Wires a `Session` into the standalone `../reactor` runtime. `drive` turns a session into a task; `spawn_lanes` runs one session per thread. |
+| `reactor` | Wires a `Session` into the standalone `../reactor` runtime. `drive` turns a session into a task. |
 | `transport` | Pure state machine: flows (packet credits, window, packet threshold 3), ordered streams (no cross-stream head-of-line blocking), slots, losses, and fixed-size frame pools. |
 | `rpc` | 36-byte datagram header (CRC-32C), typed frame codec, 64-byte RPC header, 19-byte reply header, ops (small, streaming, staged), dedup table, in-flight table, `rpc_op!` / `streaming_op!` registries, little-endian typed codec (`rpc/typed.rs`), and `service!` authoring layer (`rpc/service.rs`). |
-| `bearer` | Working UDP bearer (default), optional `compio` io_uring bearer, optional `dpdk` bearer (behind Cargo features, both off by default), and `DualBearer` (separate sockets for latency and bulk classes). RDMA RC and AF_XDP are stubs. |
+| `bearer` | Working io_uring batch bearer (`BatchIoUring`, default), optional `dpdk` bearer (behind Cargo feature, off by default), AF_XDP bearer (`af_xdp_bearer`), and `DualBearer` (separate sockets for latency and bulk classes). |
 | `client` | `Session` (client or server mode) owning the bearer, flow, in-flight table, and dedup table. Supports `submit_small`, `submit_stream`, and `poll`. |
 | `config` | `Limits` struct, `Profile` presets, policy constants, and fail-closed `validate()`. |
 
@@ -105,7 +105,6 @@ export CARGO_TARGET_DIR="$PWD/../target"
 ../scripts/capped.sh -m 4G -- cargo test
 ../scripts/capped.sh -m 4G -- cargo test --test alloc -- --test-threads=1
 ../scripts/capped.sh -m 4G -- cargo test --test probes -- --ignored --nocapture
-../scripts/capped.sh -m 4G -- cargo test --features compio --test compio_bearer
 ```
 
 Examples and benchmarks:
@@ -113,7 +112,6 @@ Examples and benchmarks:
 ```sh
 ../scripts/capped.sh -m 4G -- cargo run --example pingpong
 ../scripts/capped.sh -m 4G -- cargo run --example serving
-../scripts/capped.sh -m 4G -- cargo run --example bench
 ../scripts/capped.sh -m 4G -- cargo run --example bench_rpc
 ../scripts/capped.sh -m 4G -- cargo run --example bench_stream
 ../scripts/capped.sh -m 4G -- cargo run --features dpdk --example dpdk_pingpong
@@ -140,12 +138,11 @@ src/
 examples/
   pingpong.rs      two-peer loop over localhost UDP
   serving.rs       serving example (server + client, plain poll loop)
-  bench.rs         ping-pong benchmark
   bench_rpc.rs     RPC round-trip benchmark (full upper-layer path)
   bench_stream.rs  streaming-RPC benchmark (bulk baseline, one thread)
   dpdk_pingpong.rs DPDK single-port echo smoke test
 tests/
-  udp_exchange.rs      two-peer loop
+  io_exchange.rs       two-peer loop
   session_exchange.rs  two-peer RPC round trip
   regression.rs        one test per regression case
   stream_exchange.rs   streaming RPC round trip

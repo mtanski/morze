@@ -7,9 +7,3 @@ pub mod session;
 
 pub use crate::rpc::dispatch::Mutability;
 pub use session::{Direction, Session, SubmitError};
-
-pub enum Mode {
-    Thin,
-    MapAware,
-    Full,
-}

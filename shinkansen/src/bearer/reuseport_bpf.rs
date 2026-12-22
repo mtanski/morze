@@ -46,15 +46,13 @@ pub fn validate_lane_count(lanes: usize) -> io::Result<()> {
     }
 }
 
-/// Build the classic BPF program selecting `udp_payload[12] & (lanes - 1)`.
+/// Build the classic BPF program selecting `udp_payload[16] & (lanes - 1)`.
 pub fn build_reuseport_cbpf(lanes: usize) -> io::Result<Vec<libc::sock_filter>> {
     validate_lane_count(lanes)?;
-    // On Linux, SO_ATTACH_REUSEPORT_CBPF executes on the UDP payload (k=0 is udp_payload[0])
-    // for UDP sockets in __udp4_lib_lookup_skb? Let's use SESSION_ID_BYTE_OFFSET (12).
     let offset = SESSION_ID_BYTE_OFFSET;
     let mask = (lanes - 1) as u32;
     Ok(vec![
-        // ldb [12]  (payload offset 12)
+        // ldb [16]  (payload offset 16)
         libc::sock_filter {
             code: BPF_LD | BPF_B | BPF_ABS,
             jt: 0,

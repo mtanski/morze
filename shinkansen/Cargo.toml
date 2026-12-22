@@ -44,10 +44,6 @@ optional = true
 features = ["bindgen"]
 
 [dev-dependencies]
-# The interface tests read the kernel's answer directly
-# (getifaddrs): the same crate the bearer itself uses, so no new
-# dependency enters the build.
-libc = "0.2"
 
 [[example]]
 name = "dpdk_pingpong"

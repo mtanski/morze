@@ -352,14 +352,6 @@ pub struct Limits {
     pub max_outstanding_smalls: usize,
     /// Streaming outbox expiry: once the request's deadline has
     /// passed, deadline + `OUTBOX_DEADLINE_GRACE_MS`; the 60 s
-    /// `OUTBOX_GRACE_MS` keeps only the deadline-less idle rule and
-    /// parked/deferred ageing.
-    /// Garbage per peer, per one-second window: a peer is blackholed
-    /// for `PEER_BLACKHOLE_MS` when it sends at least
-    /// `PEER_MALFORMED_MIN_PER_S` malformed datagrams in a window, or
-    /// more than `PEER_MALFORMED_PCT` percent of its datagrams once it
-    /// has sent at least 10 000 in the window (the percentage needs a
-    /// sample). Each repeat doubles the penalty, up to 60 s.
     /// How many peers the server tracks state for (buckets, windows,
     /// blackholes). A datagram from a peer beyond the table is
     /// dropped and counted: the table itself must stay bounded.
@@ -611,6 +603,9 @@ mod tests {
             "rx_buffers",
             "tx_slots",
             "assembly_bytes_per_peer",
+            "max_outstanding_smalls",
+            "dedup_max_entries_per_peer",
+            "dedup_bytes_per_peer",
         ] {
             assert!(
                 reference.contains(field),

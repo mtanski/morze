@@ -261,7 +261,7 @@ pub fn stamp_udp_v6_header(
 /// Fold two payload slices (`header`, `body`) into `sum`, handling an odd
 /// `header.len()` across the slice boundary without copying.
 fn add_two_slices(mut sum: Sum16BitWords, header: &[u8], body: &[u8]) -> Sum16BitWords {
-    if header.len() % 2 == 0 {
+    if header.len().is_multiple_of(2) {
         sum = sum.add_slice(header);
         sum.add_slice(body)
     } else if body.is_empty() {

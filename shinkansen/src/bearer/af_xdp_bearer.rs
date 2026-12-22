@@ -1491,9 +1491,9 @@ impl AfXdpBearer {
         let segs: [&[u8]; 3] = [&hdr_buf[..hdr_len], header, body];
         let mut seg_i = 0usize;
         let mut seg_off = 0usize;
-        for i in 0..n_frags {
+        for (i, bid_slot) in bids.iter_mut().enumerate().take(n_frags) {
             let bid = self.tx_free.pop().expect("checked tx_free.len() >= n_frags");
-            bids[i] = bid;
+            *bid_slot = bid;
             let addr = self
                 .sock
                 .umem

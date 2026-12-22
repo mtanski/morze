@@ -1,8 +1,7 @@
 //! The serving example: a crude server and a client, driven by a plain
 //! `while` loop that polls both sessions once per tick, talking a small
-//! RPC over localhost UDP. The reactor-driven equivalent of this shape
-//! is `examples/iouring_batch_bench.rs` (`reactor::drive`); this one
-//! stays deliberately manual to show the bare session/bearer seam.
+//! RPC over localhost UDP. This example stays deliberately manual
+//! to show the bare session/bearer seam.
 //!
 //! This is the first thing `snode` builds on: the session owns the
 //! transport state machine, the bearer owns the socket.

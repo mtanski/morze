@@ -67,10 +67,6 @@ impl StatusCode {
     pub const fn as_u16(self) -> u16 {
         self as u16
     }
-
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
 }
 
 impl TryFrom<u16> for StatusCode {
@@ -397,65 +393,6 @@ impl<F: FnMut(&Request<'_>) -> Vec<Reply> + Send + 'static> RpcHandler for Strea
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
         HandlerOutcome::Stream((self.inner)(req))
     }
-}
-
-/// The closure wrapper `block_op!` produces: the handler returns
-/// the full reply BODY as bytes (or an error `Reply`); the wrapper
-/// sends small bodies as one reply and large ones as a stream of
-/// <=32 KiB units the client concatenates (`call_block`). The
-/// handler never chunks and never branches on size.
-pub struct BlockClosure<F> {
-    pub tag: u8,
-    pub name: &'static str,
-    pub inner: F,
-}
-
-impl<F: FnMut(&Request<'_>) -> Result<Vec<u8>, Reply> + Send + 'static> RpcHandler
-    for BlockClosure<F>
-{
-    fn name(&self) -> &'static str {
-        self.name
-    }
-    fn tag(&self) -> u8 {
-        self.tag
-    }
-    fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
-        match (self.inner)(req) {
-            Ok(body) if body.len() <= crate::config::FRAME_BYTES_BLK => {
-                HandlerOutcome::Reply(Reply::ok(body))
-            }
-            Ok(body) => {
-                // Zero-copy slicing: each chunk shares the one
-                // allocation (Bytes::split_off is O(1) views).
-                let fb = crate::config::FRAME_BYTES_BLK;
-                let mut rest = Bytes::from(body);
-                let mut chunks = Vec::new();
-                while rest.len() > fb {
-                    let tail = rest.split_off(fb);
-                    chunks.push(Reply::ok_bytes(std::mem::take(&mut rest)));
-                    rest = tail;
-                }
-                chunks.push(Reply::ok_bytes(rest));
-                HandlerOutcome::Stream(chunks)
-            }
-            Err(reply) => HandlerOutcome::Reply(reply),
-        }
-    }
-}
-
-/// Register a block RPC op from a closure returning the full reply
-/// body as bytes (`Ok`) or an error `Reply` (`Err`): small bodies go
-/// out as one reply, large ones stream back in bulk-frame units.
-/// The size branch is the macro's, not the handler's.
-#[macro_export]
-macro_rules! block_op {
-    ($tag:expr, $name:expr, $handler:expr) => {
-        $crate::rpc::dispatch::BlockClosure {
-            tag: $tag as u8,
-            name: $name,
-            inner: $handler,
-        }
-    };
 }
 
 /// Register a streaming RPC op from a closure. The closure receives
@@ -1493,7 +1430,7 @@ impl DedupTable {
     }
 
     /// Return the stored reply for a replayed (peer, request id).
-    pub fn stored(&mut self, peer: u64, request_id: u64) -> Option<StoredReply> {
+    pub fn stored(&self, peer: u64, request_id: u64) -> Option<StoredReply> {
         let (session, seq) = split_id(request_id);
         self.sessions.get(&(peer, session))?.get(seq).cloned()
     }
@@ -1778,75 +1715,6 @@ impl InFlightTable {
         }
         expired.sort_unstable_by_key(|e| e.request_id);
         expired
-    }
-}
-
-/// Server-side dispatcher. Adding an op means adding one handler, not
-/// touching the transport.
-pub struct RpcServer {
-    dedup: DedupTable,
-    handlers: FxHashMap<u8, Box<dyn RpcHandler + Send>>,
-}
-
-impl RpcServer {
-    pub fn new() -> Self {
-        Self {
-            dedup: DedupTable::new(),
-            handlers: FxHashMap::default(),
-        }
-    }
-
-    pub fn add_handler(&mut self, handler: Box<dyn RpcHandler + Send>) {
-        let tag = handler.tag();
-        self.handlers.insert(tag, handler);
-    }
-
-    pub fn handler_for(&mut self, op: u8) -> Option<&mut Box<dyn RpcHandler + Send>> {
-        self.handlers.get_mut(&op)
-    }
-
-    /// Handle one request. Replayed requests get the stored reply;
-    /// new ones get the handler's reply. Returns `None` when the op
-    /// has no handler (the session turns that into an error reply).
-    pub fn dispatch(&mut self, peer: u64, request: &Request<'_>) -> Option<Reply> {
-        if let Some(StoredReply::Single(stored)) = self.dedup.stored(peer, request.request_id) {
-            return Some(stored);
-        }
-        let handler = self.handlers.get_mut(&request.op)?;
-        match handler.handle(request) {
-            HandlerOutcome::Reply(reply) => {
-                self.dedup.record_or_replay(
-                    peer,
-                    request.request_id,
-                    reply.clone(),
-                    request.deadline_ms,
-                );
-                Some(reply)
-            }
-            // A streaming reply is not a single reply; the session
-            // handles it against the handler directly. Report it as
-            // the first message wrapped in a stream marker: the
-            // session checks the outcome itself before calling.
-            HandlerOutcome::Stream(_)
-            | HandlerOutcome::StreamPush(_)
-            | HandlerOutcome::Pending => None,
-        }
-    }
-
-    /// Whether the request has a stored reply (a replay). A `contains`
-    /// probe: no clone of the stored reply (design.md, N20).
-    pub fn is_replay(&self, peer: u64, request_id: u64) -> bool {
-        self.dedup.contains(peer, request_id)
-    }
-
-    pub fn answer_count(&self) -> usize {
-        self.dedup.len()
-    }
-}
-
-impl Default for RpcServer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -2239,123 +2107,6 @@ mod tests {
     }
 
     #[test]
-    fn handler_dispatch_by_op_tag() {
-        let mut server = RpcServer::new();
-        server.add_handler(Box::new(rpc_op!(
-            0x01,
-            "echo",
-            |req: &Request<'_>| Reply::ok(req.payload.to_vec())
-        )));
-        server.add_handler(Box::new(rpc_op!(
-            0x02,
-            "upper",
-            |req: &Request<'_>| {
-                Reply::ok(String::from_utf8_lossy(req.payload).to_uppercase().into_bytes())
-            }
-        )));
-        let req = Request {
-            op: 0x02,
-            flags: 0,
-            tenant: 0,
-            epoch: 0,
-            request_id: 1,
-            peer_key: 0,
-            deadline_ms: 0,
-            payload: b"hello",
-            segments: None,
-        };
-        let reply = server.dispatch(1, &req).expect("handled");
-        assert_eq!(reply, Reply::ok(b"HELLO".to_vec()));
-        assert_eq!(server.answer_count(), 1);
-    }
-
-    #[test]
-    fn handler_runs_once_for_replayed_request() {
-        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let c = counter.clone();
-        let mut server = RpcServer::new();
-        server.add_handler(Box::new(rpc_op!(
-            0x02,
-            "counted",
-            move |req: &Request<'_>| {
-                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Reply::ok(req.payload.to_vec())
-            }
-        )));
-        let req = Request {
-            op: 0x02,
-            flags: 0,
-            tenant: 0,
-            epoch: 0,
-            request_id: 1,
-            peer_key: 0,
-            deadline_ms: 0,
-            payload: b"ping",
-            segments: None,
-        };
-        let _ = server.dispatch(1, &req);
-        let _ = server.dispatch(1, &req);
-        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(server.answer_count(), 1);
-    }
-
-    #[test]
-    fn unknown_op_has_no_handler() {
-        let mut server = RpcServer::new();
-        let req = Request {
-            op: 0x7f,
-            flags: 0,
-            tenant: 0,
-            epoch: 0,
-            request_id: 1,
-            peer_key: 0,
-            deadline_ms: 0,
-            payload: b"x",
-            segments: None,
-        };
-        assert!(server.dispatch(1, &req).is_none());
-    }
-
-    #[test]
-    fn streaming_handler_dispatches_stream_outcome() {
-        let mut server = RpcServer::new();
-        server.add_handler(Box::new(streaming_op!(
-            0x10,
-            "list",
-            |_req: &Request<'_>| vec![
-                Reply::chunk(b"one".to_vec()),
-                Reply::chunk(b"two".to_vec()),
-                Reply::chunk(b"three".to_vec()),
-            ]
-        )));
-        let req = Request {
-            op: 0x10,
-            flags: 0,
-            tenant: 0,
-            epoch: 0,
-            request_id: 9,
-            peer_key: 0,
-            deadline_ms: 0,
-            payload: b"cols",
-            segments: None,
-        };
-        assert!(
-            server.dispatch(1, &req).is_none(),
-            "a streaming op must not dispatch through the small path"
-        );
-        // The dispatch helper returns only small replies; the stream
-        // outcome is surfaced through the handler directly.
-        let outcome = server.handler_for(0x10).unwrap().handle(&req);
-        match outcome {
-            HandlerOutcome::Stream(messages) => {
-                assert_eq!(messages.len(), 3);
-                assert_eq!(messages[2], Reply::chunk(b"three".to_vec()));
-            }
-            _ => panic!("expected HandlerOutcome::Stream"),
-        }
-    }
-
-    #[test]
     fn reply_wire_fields_by_variant() {
         assert_eq!(Reply::ok(b"x".to_vec()).status(), STATUS_OK);
         assert_eq!(Reply::chunk(b"x".to_vec()).status(), STATUS_OK);
@@ -2384,7 +2135,6 @@ mod tests {
             StatusCode::UnknownOp,
         ];
         for code in all {
-            assert_eq!(code.as_u16(), code.code());
             assert_eq!(StatusCode::try_from(code.as_u16()), Ok(code));
         }
         assert_eq!(StatusCode::try_from(0x1234), Err(0x1234));

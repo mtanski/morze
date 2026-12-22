@@ -8,13 +8,11 @@
 
 pub mod flow;
 pub mod stream;
-pub mod slots;
 pub mod pool;
 pub mod rtt;
 
 pub use flow::Flow;
 pub use stream::{Stream, StreamMessage};
-pub use slots::{Slots, Grant, ExplicitSlot, Owner};
 pub use pool::{FramePool, FrameHandle, SlotClass};
 pub use rtt::RttEstimator;
 

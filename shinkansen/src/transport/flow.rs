@@ -316,15 +316,6 @@ impl Flow {
         pkt
     }
 
-    /// Undo a `send()` whose packet never left (send failure rollback):
-    /// frees its slot and bytes without waiting for an ACK.
-    /// The window is sorted, so the entry is found by binary search.
-    pub fn undo_send(&mut self, packet_number: u64) {
-        if let Ok(i) = self.find(packet_number) {
-            self.remove_at(i);
-        }
-    }
-
     /// Retire an outstanding packet whose exchange is being abandoned
     /// (cancelled or expired) or replaced by a retransmit under a fresh
     /// packet number. No-op if the packet was already acknowledged.
@@ -563,7 +554,7 @@ mod tests {
     fn failed_send_is_rolled_back() {
         let mut flow = Flow::new(1, Budget::new(1, 128));
         let a = flow.send(1).unwrap();
-        flow.undo_send(a);
+        flow.retire_send(a);
         assert!(flow.can_send(1));
     }
 
@@ -883,7 +874,7 @@ mod tests {
                 // Undo the newest outstanding entry.
                 3 if !outstanding.is_empty() => {
                     let (p, b) = outstanding.pop().unwrap();
-                    flow.undo_send(p);
+                    flow.retire_send(p);
                     assert!(!flow.unacked_contains(p), "{} must be gone", p);
                     let _ = b;
                 }
@@ -1069,8 +1060,8 @@ mod swift_tests {
         let p2 = f.send(1).unwrap();
         let p3 = f.send(1).unwrap();
         assert_eq!(f.max_acked(), 0);
-        f.undo_send(p3);
-        assert_eq!(f.max_acked(), 0, "undo_send must not advance max_acked (R36)");
+        f.retire_send(p3);
+        assert_eq!(f.max_acked(), 0, "retire_send must not advance max_acked (R36)");
         f.retire_send(p2);
         assert_eq!(f.max_acked(), 0, "retire_send must not advance max_acked (R36)");
         assert!(f.on_ack_packet(p1));

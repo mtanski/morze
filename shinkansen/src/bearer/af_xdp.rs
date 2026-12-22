@@ -151,7 +151,7 @@ pub enum AfXdpError {
     #[error(
         "AF_XDP UMEM chunk_size ({chunk_size} bytes) exceeds kernel PAGE_SIZE ({page_size} bytes): \
          Linux XDP_UMEM_REG requires chunk_size in [{XSK_UMEM_MIN_CHUNK_SIZE}, {page_size}] \
-         even in unaligned mode; MTU > {page_size} requires multi-buffer XDP (XDP_SG), which is not yet implemented"
+         even in unaligned mode; for MTU > {page_size}, enable multi-buffer XDP (`use_sg`)"
     )]
     ChunkSizeExceedsPageSize {
         chunk_size: u32,

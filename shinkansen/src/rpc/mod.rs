@@ -24,7 +24,7 @@ pub use op::Op;
 pub use request::{RequestHeader, REQUEST_HEADER_LEN};
 pub use dispatch::{
     CODE_EMPTY_STREAM, CODE_UNKNOWN_OP, DedupTable, Event, HandshakeReason, HandlerOutcome,
-    InFlight, InFlightTable, Mutability, Reply, Request, RpcHandler, RpcServer, StatusCode,
+    InFlight, InFlightTable, Mutability, Reply, Request, RpcHandler, StatusCode,
     STATUS_ERROR, STATUS_UNKNOWN_OP, STATUS_OK, StoredReply,
 };
 

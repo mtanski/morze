@@ -12,7 +12,7 @@ use shinkansen::rpc::codec::{decode_body, encode_frame};
 use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
 use shinkansen::rpc::wire::{build_datagram, decode_datagram, encode_datagram};
 use shinkansen::rpc::{Frame, Header, HeaderSpec, RequestHeader, FRAME_TYPE_DATA, FRAME_TYPE_GRANT, FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK, FRAME_TYPE_LIMIT};
-use shinkansen::transport::{Budget, ExplicitSlot, Flow, Grant, Owner, Slots, Stream};
+use shinkansen::transport::{Budget, Flow, Stream};
 
 // ---- helpers ---------------------------------------------------------------
 
@@ -367,28 +367,6 @@ fn b9_stream_hides_later_messages_behind_head() {
     assert_eq!(done.len(), 2);
     assert_eq!(done[0].seq, 1);
     assert_eq!(done[1].seq, 2);
-}
-
-// ---- B10: slots refuse empty grants and partial completion ----------------
-
-#[test]
-fn b10_slots_refuse_empty_grants_and_partial_completion() {
-    let mut s = Slots::new();
-    assert!(!s.grant(Grant::Count(0)));
-    assert!(!s.grant(Grant::Slots(vec![])));
-    assert!(s.is_receiver_owned());
-
-    let mut s = Slots::new();
-    s.grant(Grant::Slots(vec![
-        ExplicitSlot { address: 1, rkey: 1, length: 4096, index: 0 },
-        ExplicitSlot { address: 2, rkey: 1, length: 4096, index: 1 },
-    ]));
-    let owner = s.complete(Some(0));
-    assert_eq!(owner, Owner::Sender(1));
-    assert_eq!(s.explicit_slots(), 1);
-    let owner = s.complete(Some(1));
-    assert_eq!(owner, Owner::Receiver);
-    assert_eq!(s.explicit_slots(), 0);
 }
 
 // ---- B11: needs_retransmit requires a threshold ack -----------------------

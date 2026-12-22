@@ -1,6 +1,6 @@
 //! Bearers: the fast ways packets move.
 //!
-//! - UDP (`udp`): the default.
+//! - AF_XDP (`af_xdp`, `af_xdp_bearer`): zero-copy XSK socket bearer.
 //! - DPDK (`dpdk`): one port per role, over dpdk-stdlib (optional).
 //! - Two bearers under one, by traffic class (`dual`): `lat`
 //!   datagrams on one socket, `blk` on another (design.md, N18).
@@ -25,7 +25,6 @@
 pub mod af_xdp;
 pub mod af_xdp_bearer;
 pub mod dual;
-pub mod iouring_udp;
 pub mod iouring_batch;
 pub mod metrics;
 pub mod mux;
@@ -39,7 +38,6 @@ pub use af_xdp_bearer::{
     AfXdpBearer, AfXdpConfig, NeighborResolver, XdpAttachMode, XskMapProgram, XDP_FLAGS_SKB_MODE,
 };
 pub use dual::DualBearer;
-pub use iouring_udp::IoUringTransport;
 pub(crate) use iouring_batch::is_udp_payload_limit_error;
 pub use iouring_batch::{
     path_mtu_to, BatchIoUring, MULTI_IOVEC_GSO_RUN_MAX_BYTES, MULTI_IOVEC_GSO_SEG_MAX,

@@ -10,7 +10,7 @@ mod support;
 
 use std::sync::Arc;
 
-use shinkansen::bearer::{BatchIoUring, Bearer, DualBearer, IoUringTransport, MuxBearer};
+use shinkansen::bearer::{BatchIoUring, Bearer, Capabilities, DualBearer, MuxBearer};
 use support::lossy::Lossy;
 use support::sim::{SimBearer, SimNet};
 
@@ -56,13 +56,27 @@ fn bearers_without_a_shared_ring_report_none() {
     let sim = SimBearer::new(&net, 1);
     assert!(sim.shared_ring().is_none(), "sim bearer: trait default");
 
-    // The plain-ring transport owns a private io_uring (not a lane
-    // ring): the trait default.
-    let transport = IoUringTransport::bind("127.0.0.1:0".parse().unwrap(), 4096).unwrap();
-    assert!(
-        transport.shared_ring().is_none(),
-        "plain-ring transport: trait default"
-    );
+    struct DummyBearer;
+    impl Bearer for DummyBearer {
+        type Peer = ();
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn send(&mut self, _bytes: &[u8], _peer: &()) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        fn poll_recv(&mut self, _buf: &mut [u8]) -> std::io::Result<Option<(usize, ())>> {
+            Ok(None)
+        }
+        fn sent_packets(&self) -> usize {
+            0
+        }
+        fn received_packets(&self) -> usize {
+            0
+        }
+    }
+    let dummy = DummyBearer;
+    assert!(dummy.shared_ring().is_none(), "dummy bearer: trait default");
 
     // The lossy wrapper stays on the trait default (per this change's
     // scope: forward only the src/bearer wrappers that hold a batch
