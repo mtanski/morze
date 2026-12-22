@@ -601,6 +601,7 @@ fn get_outcome(
 struct DeferredPut<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     trace: Option<Arc<TraceRing>>,
+    fence: Arc<cluster_caps::LaneEpochFence>,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPut<B> {
@@ -619,6 +620,9 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPu
         req: &shinkansen::rpc::dispatch::Request<'_>,
     ) -> shinkansen::rpc::dispatch::HandlerOutcome {
         use shinkansen::rpc::dispatch::{HandlerOutcome, Reply};
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
         // Segmented delivery (multi-fragment reassembly): stage
         // from the segment Bytes directly -- the backend copies
         // segment bytes into staging exactly once, no join copy.
@@ -861,6 +865,38 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredGe
 /// session too (`Session::set_trace`), so one dump reads one
 /// timeline. The bearer is generic (BatchIoUring in production;
 /// tests may use others): the same ops serve over the same session.
+/// Runtime `map_epoch` fencing handler (tag `0x13`).
+/// Payload: `[epoch: u64 LE]`.
+/// Returns installed epoch `[u64 LE]` or `CODE_STALE_EPOCH`.
+struct InstallEpoch {
+    fence: Arc<cluster_caps::LaneEpochFence>,
+}
+
+impl shinkansen::rpc::dispatch::RpcHandler for InstallEpoch {
+    fn name(&self) -> &'static str {
+        "install_epoch"
+    }
+    fn tag(&self) -> u8 {
+        0x13
+    }
+
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        let bytes: [u8; 8] = match req.payload.try_into() {
+            Ok(b) => b,
+            Err(_) => return Reply::err(0x0004, "install_epoch expects 8-byte u64 LE").into(),
+        };
+        let new_epoch = u64::from_le_bytes(bytes);
+        match self.fence.install(new_epoch) {
+            Ok(installed) => Reply::ok(installed.to_le_bytes().to_vec()).into(),
+            Err(err) => Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into(),
+        }
+    }
+}
+
 pub fn build_server<B: FsBackend + ?Sized, T: Bearer>(
     bearer: T,
     fs: Arc<B>,
@@ -871,6 +907,7 @@ pub fn build_server<B: FsBackend + ?Sized, T: Bearer>(
         fs,
         trace,
         shinkansen::config::Limits::default(),
+        0,
     )
 }
 
@@ -884,6 +921,7 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     fs: Arc<B>,
     trace: Option<Arc<TraceRing>>,
     limits: shinkansen::config::Limits,
+    initial_map_epoch: u64,
 ) -> Session<T> {
     let frames = (limits.max_outstanding_smalls * 4).max(64);
     let mut limits = limits;
@@ -909,9 +947,11 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     // through FsBackend::submit_* -- pipelined backends answer
     // Ticket (Pending + registry completion), synchronous ones
     // answer Done inline with identical wire bytes.
+    let fence = Arc::new(cluster_caps::LaneEpochFence::new(initial_map_epoch));
     server.add_handler(Box::new(DeferredPut {
         fs: fs.clone(),
         trace: trace.clone(),
+        fence: Arc::clone(&fence),
     }));
     server.add_handler(Box::new(DeferredGet {
         fs: fs.clone(),
@@ -919,6 +959,7 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     }));
 
     server.add_handler(Box::new(ListChunks { fs: fs.clone(), trace }));
+    server.add_handler(Box::new(InstallEpoch { fence }));
 
     server
 }
@@ -1043,8 +1084,21 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     limits: shinkansen::config::Limits,
     profile: bool,
     stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
 ) -> io::Result<Lane> {
-    spawn_lane_steered(bearer, fs, local, lane, 1, trace, dump, limits, profile, stop)
+    spawn_lane_steered(
+        bearer,
+        fs,
+        local,
+        lane,
+        1,
+        trace,
+        dump,
+        limits,
+        profile,
+        stop,
+        initial_map_epoch,
+    )
 }
 
 /// Like `spawn_lane`, but configures `Session::set_lane_steering(lane, lane_count)`
@@ -1061,6 +1115,7 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     limits: shinkansen::config::Limits,
     profile: bool,
     stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
 ) -> io::Result<Lane> {
     let port = local.port();
     let fs_flush = Arc::clone(&fs);
@@ -1088,7 +1143,8 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     let rounds_idle_in = Arc::clone(&rounds_idle);
     let rx_errors_in = Arc::clone(&rx_errors);
     let tx_failed_in = Arc::clone(&tx_failed);
-    let mut server = build_server_with_limits(bearer, fs, trace.clone(), limits);
+    let mut server =
+        build_server_with_limits(bearer, fs, trace.clone(), limits, initial_map_epoch);
     if lane_count > 1 {
         server.set_lane_steering(lane, lane_count);
     }
@@ -1806,6 +1862,7 @@ fn spawn_lanes_impl<B: FsBackend + ?Sized, T: Bearer + Send + 'static>(
             limits.clone(),
             profile,
             stop,
+            0,
         )?;
         println!("lane {} listening on port 0x{:x}", lane.id, lane.port);
         out.push(lane);
@@ -2032,6 +2089,7 @@ mod tests {
         let mut h = DeferredPut {
             fs,
             trace: Some(ring.clone()),
+            fence: Arc::new(cluster_caps::LaneEpochFence::new(0)),
         };
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&0x0102030405060708u64.to_le_bytes());
@@ -2711,5 +2769,67 @@ mod tests {
         }
         assert_eq!(stalls.load(Ordering::Relaxed), 0);
         assert!(stall_records(&trace).is_empty());
+    }
+
+    #[test]
+    fn runtime_map_epoch_fencing_handlers() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(0));
+        let mut put = DeferredPut {
+            fs: Arc::new(MemFs::new()),
+            trace: None,
+            fence: Arc::clone(&fence),
+        };
+        let mut install = InstallEpoch { fence };
+        let put_body = [0x11u8; 20];
+        let make_req = |op, epoch, payload| Request {
+            op,
+            flags: 0,
+            tenant: 0,
+            epoch,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload,
+            segments: None,
+        };
+
+        // Initially epoch=0 succeeds.
+        match put.handle(&make_req(0x10, 0, &put_body)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok for initial epoch=0 PUT, got {other:?}"),
+        }
+
+        // Install epoch=5.
+        let e5 = 5u64.to_le_bytes();
+        match install.handle(&make_req(0x13, 0, &e5)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(body.as_ref(), &e5);
+            }
+            other => panic!("expected Ok installing epoch=5, got {other:?}"),
+        }
+
+        // PUT with epoch=4 is rejected with CODE_STALE_EPOCH.
+        match put.handle(&make_req(0x10, 4, &put_body)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+            }
+            other => panic!("expected CODE_STALE_EPOCH for epoch=4 PUT, got {other:?}"),
+        }
+
+        // PUT with epoch=5 succeeds.
+        match put.handle(&make_req(0x10, 5, &put_body)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok for epoch=5 PUT, got {other:?}"),
+        }
+
+        // Installing epoch=3 fails with CODE_STALE_EPOCH.
+        let e3 = 3u64.to_le_bytes();
+        match install.handle(&make_req(0x13, 0, &e3)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+            }
+            other => panic!("expected CODE_STALE_EPOCH installing epoch=3, got {other:?}"),
+        }
     }
 }

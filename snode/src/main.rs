@@ -136,7 +136,7 @@ struct Cli {
     lanes: usize,
 
     /// Installed ClusterMap epoch for --extent-device / --shared-hdd write fencing
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 0)]
     map_epoch: u64,
 
     /// Comma-separated M=1 HDD extent store paths multiplexed onto 1 shared lane
@@ -896,7 +896,7 @@ fn serve_lane<T: Bearer + Send + 'static>(
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<snode::Lane> {
     snode::spawn_lane(
-        bearer, fs, local, 0, trace, dump, limits, profile, stop,
+        bearer, fs, local, 0, trace, dump, limits, profile, stop, 0,
     )
 }
 
@@ -1017,6 +1017,7 @@ fn main() {
                         limits.clone(),
                         false,
                         Arc::clone(&stop),
+                        cli.map_epoch,
                     ) {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
@@ -1073,6 +1074,7 @@ fn main() {
                         limits.clone(),
                         false,
                         Arc::clone(&stop),
+                        cli.map_epoch,
                     ) {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
@@ -1175,6 +1177,7 @@ fn main() {
             limits,
             false,
             Arc::clone(&stop),
+            cli.map_epoch,
         ) {
             Ok(l) => l,
             Err(e) => {

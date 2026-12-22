@@ -1252,7 +1252,7 @@ fn submit_put<T: Bearer>(
 ) -> (Result<u64, SubmitError>, bool) {
     match session.submit_small(0x10, 0, 0, body, REQ_DEADLINE_MS, now_ms, true) {
         Err(SubmitError::TooLarge) => (
-            session.submit_stream(0x10, 0, 0, body, REQ_DEADLINE_MS, now_ms),
+            session.submit_stream_idempotent(0x10, 0, 0, body, REQ_DEADLINE_MS, now_ms, true),
             true,
         ),
         other => (other, false),

@@ -28,9 +28,10 @@ use diskio::{
 };
 use snode::hex_of;
 
-const USAGE: &str = "usage: snode-fsck <format|check|list|get|extract|format-extent|check-extent> <image> [args]
+const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|format-extent|check-extent> <image> [args]
   format         <image> [--gib N]     create/format an image (25 GiB default)
   check          <image> [--repair]   verify superblocks, records, commits, index
+  compact        <image>              compact/GC sealed segments offline and verify
   list           <image>              print chunk ids (hex, sorted)
   get            <image> <id-hex> [out-file]
   extract        <image> <dir>        write all chunks as <dir>/<hex> files
@@ -152,6 +153,56 @@ fn main() -> ExitCode {
                     );
                     if r.problems.is_empty() {
                         println!("problems:       none");
+                        ExitCode::SUCCESS
+                    } else {
+                        for p in &r.problems {
+                            println!("problem:        {p}");
+                        }
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => err_exit(&e),
+            }
+        }
+        "compact" => {
+            let Some(image) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let run = (|| -> io::Result<(diskio::store::GcState, diskio::store::FsckReport)> {
+                let path = PathBuf::from(image);
+                let store = SegmentStore::open(
+                    &DeviceConfig {
+                        path: path.clone(),
+                        mode: IoMode::Direct,
+                        read_only: false,
+                        create_bytes: None,
+                        nsid: 1,
+                        flush_policy: FlushPolicy::Fsync,
+                    },
+                    StoreConfig::default(),
+                )?;
+                let mut gc = diskio::store::GcState::new(0);
+                loop {
+                    match store.gc_step(&mut gc)? {
+                        diskio::store::GcStepResult::Idle => break,
+                        diskio::store::GcStepResult::Recycled { .. }
+                        | diskio::store::GcStepResult::Compacted { .. } => {}
+                    }
+                }
+                drop(store);
+                let report = SegmentStore::fsck(&path, IoMode::Direct, false)?;
+                Ok((gc, report))
+            })();
+            match run {
+                Ok((gc, r)) => {
+                    println!(
+                        "compacted:      {} segments ({} entries, {} bytes moved)",
+                        gc.compacted_segments, gc.moved_entries, gc.moved_bytes
+                    );
+                    println!("recycled:       {} segments", gc.recycled_segments);
+                    if r.problems.is_empty() {
+                        println!("verify:         ok ({} records)", r.records_ok);
                         ExitCode::SUCCESS
                     } else {
                         for p in &r.problems {

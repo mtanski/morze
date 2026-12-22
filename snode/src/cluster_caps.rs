@@ -59,6 +59,9 @@ pub struct DriveCaps {
 /// Monotonic cluster map epoch carried on writes for fencing.
 pub type MapEpoch = u64;
 
+/// Wire error code returned when a write or `install_epoch` carries a stale `map_epoch`.
+pub const CODE_STALE_EPOCH: u16 = 0x0005;
+
 /// Error returned when a write or epoch transition carries a stale `map_epoch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaleEpochError {
@@ -115,6 +118,41 @@ impl EpochFence {
     /// Check whether a write carrying `incoming` may proceed under this fence.
     pub fn check_write(&self, incoming: MapEpoch) -> Result<(), StaleEpochError> {
         check_write_epoch(incoming, self.installed)
+    }
+}
+
+/// Zero-mutex per-lane `map_epoch` fence.
+///
+/// One instance is owned by a single lane thread (shared via `Arc` only
+/// between that lane's RPC handlers on the same thread).
+pub struct LaneEpochFence(std::cell::UnsafeCell<EpochFence>);
+
+// SAFETY: accessed exclusively from the single owning lane thread.
+unsafe impl Sync for LaneEpochFence {}
+
+impl LaneEpochFence {
+    pub fn new(initial: MapEpoch) -> Self {
+        Self(std::cell::UnsafeCell::new(EpochFence::new(initial)))
+    }
+
+    #[inline]
+    pub fn installed(&self) -> MapEpoch {
+        unsafe { (*self.0.get()).installed() }
+    }
+
+    /// Install a newer (or equal) epoch. Returns the installed epoch or `StaleEpochError`.
+    #[inline]
+    pub fn install(&self, epoch: MapEpoch) -> Result<MapEpoch, StaleEpochError> {
+        unsafe {
+            let f = &mut *self.0.get();
+            f.install(epoch)?;
+            Ok(f.installed())
+        }
+    }
+
+    #[inline]
+    pub fn check_write(&self, incoming: MapEpoch) -> Result<(), StaleEpochError> {
+        unsafe { (*self.0.get()).check_write(incoming) }
     }
 }
 

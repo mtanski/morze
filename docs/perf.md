@@ -55,15 +55,26 @@ Active data-path mechanisms in these measurements:
 - **Storage (`diskio/`)**: `SegmentStore` + `RedbMetaStore` (`redb 5.0.1` `RegionBackend` on a dedicated non-`O_DIRECT` fd), 4 KiB-aligned `O_DIRECT` segments, `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool with `Bytes::from_owner` lease recycling), and strict `data_fsync -> meta_sync` ordering.
 - **Transport (`shinkansen/`)**: `BatchIoUring` UDP (default), `AF_XDP` (`etherparse 0.21`, `SKB_MODE` fallback on veth, `fence(SeqCst)` wakeup), byte-quantum (`UDP_PAYLOAD_MAX`) GSO fair pump, trailing-shorter-segment `send_gathers`, in-place `OutboxSlab`, `has_tx_backlog()` wait guard, and duplicate pending idempotent request suppression (0% wasted `dev_reads`).
 
+## Multi-lane `ExtentFs` baselines
+
+Configuration: `K = 4` pinned lane cores, MTU `9000`.
+
+| Backend | Shape | Throughput / Ops/s |
+| --- | --- | ---: |
+| `/dev/nvme0n1p4` (`ExtentFs`, `K = 4`) | 64 KiB GET | 8.31 GB/s |
+| `/dev/nvme0n1p4` (`ExtentFs`, `K = 4`) | 4 KiB GET | 462K ops/s |
+| `--mem` (`K = 4`) | 64 KiB GET | 8.92 GB/s |
+
 ## AF_XDP over veth
 
-Configuration: MTU `1500`, `Copy + SKB_MODE` (`just afxdp-bench`).
+Configuration: MTU `9000`, `XDP_USE_SG` (`Copy + SKB_MODE`, `just afxdp-bench`).
 
-| Shape | AF_XDP | UDP (`BatchIoUring`) | Ratio / notes |
+| Shape | AF_XDP | UDP (`BatchIoUring`) | Notes |
 | --- | ---: | ---: | --- |
-| `4k rw 4x16` | 149,125 ops/s (1.22 GB/s, p99 0.39/0.44 ms, ent/op 0.03) | 113,031 ops/s | 1.32x |
-| `nvme-4k r 4x16` | 195,768 ops/s (0.80 GB/s, p99 0.48 ms) | 186,333 ops/s | 1.05x |
-| `nvme-64k r 2x16` | 21,761 ops/s (1.43 GB/s) | 37,932 ops/s | no GSO/zero-copy on veth |
+| `mem-4k rw` | 192.3K ops/s | — | MTU `9000` `XDP_USE_SG` |
+| `ext-4k get` | 246.7K ops/s | — | MTU `9000` `XDP_USE_SG` |
+| `mem-64k get` | 4.16 GB/s | 5.15 GB/s | no GSO/zero-copy on veth |
+| `ext-64k get` | 3.80 GB/s | 5.07 GB/s | no GSO/zero-copy on veth |
 
 ## Populate write amplification
 
@@ -101,5 +112,5 @@ Each `read-cold` run appends a JSON line to `docs/perf/baselines/read-cold.jsonl
 ## Caveats
 
 - Load sensitivity: compare configurations with interleaved A/B runs on a quiet box. Judge by delta direction rather than single absolutes.
-- `AF_XDP` over veth uses `Copy + SKB_MODE` without GSO or zero-copy. MTU `9000` over `AF_XDP` requires multi-buffer `XDP_SG` on 4 KiB-page kernels.
+- `AF_XDP` over veth uses `Copy + SKB_MODE` without GSO or zero-copy. MTU `9000` multi-buffer `XDP_USE_SG` is now implemented on 4 KiB-page kernels.
 - Payload verification is off by default (`--verify` re-enables it). Perf runs exclude verification CPU.

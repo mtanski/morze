@@ -356,6 +356,25 @@ impl DiskFs {
         SegmentStore::fsck(path, IoMode::Direct, repair)
     }
 
+    /// Run offline segment compaction/GC until `GcStepResult::Idle`.
+    /// Must only be called when the device is detached (not attached to a lane ring).
+    pub fn compact_offline(&self) -> io::Result<diskio::store::GcState> {
+        if self.attached.load(Ordering::Relaxed) {
+            return Err(io::Error::other(
+                "compact_offline requires a detached device",
+            ));
+        }
+        let mut gc = diskio::store::GcState::new(0);
+        loop {
+            match self.store.gc_step(&mut gc)? {
+                diskio::store::GcStepResult::Idle => break,
+                diskio::store::GcStepResult::Recycled { .. }
+                | diskio::store::GcStepResult::Compacted { .. } => {}
+            }
+        }
+        Ok(gc)
+    }
+
     /// The fair-share cap the device was attached under (0 when
     /// never attached).
     pub fn device_queue_cap(&self) -> u32 {
