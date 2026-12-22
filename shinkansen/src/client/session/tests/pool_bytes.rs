@@ -42,7 +42,7 @@ fn retained_bytes_are_the_real_datagram_length() {
 
     let mut sent = 0usize;
     loop {
-        let (ok, _, _) = server.send_stream_piece(&7u32, 1, &small_piece());
+        let (ok, _, _) = server.send_stream_piece(&7u32, 1, sent, &small_piece());
         assert!(
             ok,
             "send {}: the retention gate refused a piece whose real \
@@ -77,7 +77,7 @@ fn retained_bytes_are_the_real_datagram_length() {
         "51 retained pieces of {SMALL_DATAGRAM} bytes fit the {}-byte budget",
         pool_bytes
     );
-    let (ok, _, _) = server.send_stream_piece(&7u32, 1, &small_piece());
+    let (ok, _, _) = server.send_stream_piece(&7u32, 1, sent, &small_piece());
     assert!(
         !ok,
         "the 52nd piece must wait: its real bytes do not fit the pool"
@@ -115,7 +115,7 @@ fn retained_bytes_at_the_loopback_frame() {
             body: Bytes::from(vec![0xaau8; BIG_BODY]),
             ..small_piece()
         };
-        let (ok, _, _) = server.send_stream_piece(&7u32, 1, &piece);
+        let (ok, _, _) = server.send_stream_piece(&7u32, 1, sent - 1, &piece);
         assert!(ok, "send {sent}: the gate refused a fitting piece");
         server.flush_outbox();
         assert_eq!(
@@ -124,7 +124,7 @@ fn retained_bytes_at_the_loopback_frame() {
             "loopback pieces charge header + body, not the slot quantum"
         );
     }
-    let (ok, _, _) = server.send_stream_piece(&7u32, 1, &small_piece());
+    let (ok, _, _) = server.send_stream_piece(&7u32, 1, 4, &small_piece());
     assert!(!ok, "the fifth retained piece does not fit the budget");
 }
 
@@ -154,7 +154,7 @@ fn queued_gather_pieces_hold_header_slots_not_bulk_slots() {
             body: Bytes::from(vec![0x33u8; len]),
             ..small_piece()
         };
-        let (ok, _, _) = server.send_stream_piece(&7u32, 1, &piece);
+        let (ok, _, _) = server.send_stream_piece(&7u32, 1, i, &piece);
         assert!(ok, "piece {} must fit in a header slot", i + 1);
     }
 

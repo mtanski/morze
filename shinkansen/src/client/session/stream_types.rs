@@ -48,6 +48,9 @@ pub(crate) fn frag_count(body_len: usize, frame_bytes: usize) -> usize {
 #[derive(Debug)]
 pub(crate) struct StreamOutbox<P> {
     pub(crate) source: P,
+    /// Owning request id (R32: lets `release_piece_frame` match
+    /// queued-but-unflushed gathers exactly).
+    pub(crate) request_id: u64,
     /// Absolute wire deadline of the request (0 = none). An outbox
     /// with none expires on idleness instead: 60 s after its last
     /// activity -- a dead client with a no-deadline stream must not hold the window forever.
@@ -68,6 +71,9 @@ pub(crate) struct StreamOutbox<P> {
     /// from those bytes via `LinkParams::steps_of`, never from a
     /// frame stride).
     pub(crate) index: Vec<(u32, u32, u32)>,
+    /// The session's frame size at outbox creation: fragment
+    /// strides are denominated in it for the outbox's whole life (R33).
+    pub(crate) frame_bytes: usize,
     /// Unit number of `messages[0]`; appended messages continue it.
     pub(crate) first_unit: u32,
     /// Unit number the next appended message will take.
@@ -251,10 +257,6 @@ impl<P: Clone + Eq + std::hash::Hash> OutboxSlab<P> {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &StreamOutbox<P>> {
         self.map.values().filter_map(|e| e.as_ref()).map(|(_, o)| o)
-    }
-
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &(P, u64)> {
-        self.map.values().filter_map(|e| e.as_ref()).map(|(k, _)| k)
     }
 
     pub(crate) fn keys_cloned(&self) -> Vec<(P, u64)> {
@@ -584,10 +586,12 @@ impl<P: Clone> StreamOutbox<P> {
     ) -> Self {
         let mut outbox = Self {
             source,
+            request_id: 0,
             deadline_ms,
             last_activity_ms,
             messages: Vec::new(),
             index: Vec::new(),
+            frame_bytes,
             first_unit: 1,
             next_unit: 1,
             next_msg: 0,
@@ -607,15 +611,15 @@ impl<P: Clone> StreamOutbox<P> {
             repair_last_units: Vec::new(),
             repair_shift: 0,
         };
-        outbox.append_messages(messages, frame_bytes);
+        outbox.append_messages(messages);
         outbox
     }
 
     /// Append messages (continuing the unit numbering) and index
-    /// their fragments at `frame_bytes` strides. Bodies are MOVED in,
-    /// never copied. Callers pass the session's current frame size;
-    /// an outbox built at one frame size stays denominated in it.
-    pub(crate) fn append_messages(&mut self, batch: Vec<Reply>, frame_bytes: usize) {
+    /// their fragments at `self.frame_bytes` strides. Bodies are MOVED
+    /// in, never copied.
+    pub(crate) fn append_messages(&mut self, batch: Vec<Reply>) {
+        let frame_bytes = self.frame_bytes;
         for reply in batch {
             let body_len = super::reply_fields(&reply).2.as_ref().len();
             let unit = self.next_unit;
@@ -635,10 +639,8 @@ impl<P: Clone> StreamOutbox<P> {
     /// fragment's unit is above the granted frontier
     /// (protocol.md, section 8.3) -- the outbox waits for the
     /// GRANT frame and a later task re-grants as units are consumed.
-    /// `frame_bytes` is the session's frame size: the stride this
-    /// outbox was indexed at (callers must pass the same value the
-    /// outbox was built with).
-    pub(crate) fn next_sendable(&self, granted_units: u32, frame_bytes: usize) -> Option<PieceRef> {
+    pub(crate) fn next_sendable(&self, granted_units: u32) -> Option<PieceRef> {
+        let frame_bytes = self.frame_bytes;
         let reply = self.messages.get(self.next_msg)?;
         let unit = self.first_unit + self.next_msg as u32;
         if unit > granted_units {

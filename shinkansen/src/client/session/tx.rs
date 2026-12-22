@@ -38,6 +38,8 @@ impl<B: Bearer> Session<B> {
         header_len: usize,
         body: bytes::Bytes,
         retains: bool,
+        request_id: u64,
+        piece_idx: usize,
         peer: &B::Peer,
     ) {
         if retains {
@@ -50,6 +52,8 @@ impl<B: Bearer> Session<B> {
                 header_len,
                 body,
                 retains,
+                request_id,
+                piece_idx,
             },
         ));
     }
@@ -189,6 +193,7 @@ impl<B: Bearer> Session<B> {
                             header_len,
                             body,
                             retains,
+                            ..
                         } => {
                             let mut arr = [0u8; 64];
                             let slot_bytes = &self

@@ -117,9 +117,9 @@ fn a_run_of_mtu_fragments_gathers_without_copying() {
     let ptr_a = body_a.as_ptr() as usize;
     let ptr_b = body_b.as_ptr() as usize;
 
-    let (ok, _, _) = server.send_stream_piece(&7u32, 1, &piece(body_a));
+    let (ok, _, _) = server.send_stream_piece(&7u32, 1, 0, &piece(body_a));
     assert!(ok, "the first piece fits the pool");
-    let (ok, _, _) = server.send_stream_piece(&7u32, 1, &piece(body_b));
+    let (ok, _, _) = server.send_stream_piece(&7u32, 1, 1, &piece(body_b));
     assert!(ok, "the second piece fits the pool");
 
     server.flush_outbox();
@@ -171,9 +171,9 @@ fn a_run_of_oversize_fragments_still_folds_into_one_batch() {
     let mut server = Session::server(bearer, Budget::new(256, 65536));
     server.limits.pool_bytes = 2 * SLOT_BYTES_BLK + 2 * DATAGRAM;
 
-    for _ in 0..2 {
+    for i in 0..2 {
         let (ok, _, _) =
-            server.send_stream_piece(&7u32, 1, &piece(Bytes::from(vec![0x5au8; BODY])));
+            server.send_stream_piece(&7u32, 1, i, &piece(Bytes::from(vec![0x5au8; BODY])));
         assert!(ok, "the piece fits the pool");
     }
 
@@ -243,7 +243,7 @@ fn a_gather_run_over_the_bytes_bound_leaves_as_bounded_sends_none_refused() {
     // MTU-9000 fragments of one streamed reply each.
     for i in 0..49 {
         let body = Bytes::from(vec![0xc3u8; BODY_MTU1500]);
-        let (ok, _, _) = server.send_stream_piece(&peer_addr, 1, &piece(body));
+        let (ok, _, _) = server.send_stream_piece(&peer_addr, 1, i, &piece(body));
         assert!(ok, "MTU-1500 fragment {i} fits the pool");
     }
 
@@ -267,7 +267,7 @@ fn a_gather_run_over_the_bytes_bound_leaves_as_bounded_sends_none_refused() {
     // The MTU-9000 run, second.
     for i in 0..8 {
         let body = Bytes::from(vec![0x7eu8; BODY_MTU9000]);
-        let (ok, _, _) = server.send_stream_piece(&peer_addr, 2, &piece(body));
+        let (ok, _, _) = server.send_stream_piece(&peer_addr, 2, i, &piece(body));
         assert!(ok, "MTU-9000 fragment {i} fits the pool");
     }
     while recv_sizes.len() < 49 + 8 {
@@ -387,7 +387,7 @@ fn a_get_reply_payload_is_referenced_not_copied_until_the_cqe() {
         })));
     }
     for (i, p) in pieces.iter().enumerate() {
-        let (ok, _, _) = server.send_stream_piece(&peer_addr, 10 + i as u64, p);
+        let (ok, _, _) = server.send_stream_piece(&peer_addr, 10 + i as u64, 0, p);
         assert!(ok, "piece {i} fits the pool");
     }
     drop(pieces);

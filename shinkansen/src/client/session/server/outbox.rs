@@ -1,4 +1,4 @@
-use crate::client::session::Session;
+use crate::client::session::{Session, TxDatagram};
 use crate::client::session::link::LinkParams;
 use crate::client::session::stream_types::{outbox_done, CachedPiece, PieceRef, StreamOutbox};
 use crate::client::session::wire::{REPLY_HEADER_LEN, re_stamp_packet, reply_datagram_len, reply_fields};
@@ -149,7 +149,31 @@ impl<B: Bearer> Session<B> {
             // length (header + body, what `sent_lens` records and the
             // send charged) -- not one 64 KiB slot quantum.
             let len = outbox.sent_lens.get(i).copied().unwrap_or(0);
-            self.retained_gather_bytes = self.retained_gather_bytes.saturating_sub(len);
+            let mut cleared_queued = false;
+            if !self.tx_outbox.is_empty() {
+                for (p, entry) in &mut self.tx_outbox {
+                    if *p == outbox.source {
+                        if let TxDatagram::Gather {
+                            retains,
+                            request_id,
+                            piece_idx,
+                            ..
+                        } = entry
+                        {
+                            if *retains && *request_id == outbox.request_id && *piece_idx == i {
+                                *retains = false;
+                                cleared_queued = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if cleared_queued {
+                self.queued_gather_bytes = self.queued_gather_bytes.saturating_sub(len);
+            } else {
+                self.retained_gather_bytes = self.retained_gather_bytes.saturating_sub(len);
+            }
             self.bulk_outstanding_bytes = self.bulk_outstanding_bytes.saturating_sub(len);
             // The peer's share follows its frames back (design.md, N16). The outbox
             // knows its source.
@@ -524,7 +548,7 @@ impl<B: Bearer> Session<B> {
         // A refused datagram is indistinguishable from wire loss and
         // the report timer re-reports it (the old Err branch, which
         // only bumped `errors` and returned false, is dead).
-        self.queue_gather(handle, header_len, body, false, &source);
+        self.queue_gather(handle, header_len, body, false, outbox.request_id, i, &source);
         outbox.sent_packets[i] = new_packet;
         outbox.touch(now_ms);
         self.sent += 1;
@@ -613,7 +637,6 @@ impl<B: Bearer> Session<B> {
         let Some(rx) = outbox.push_rx.take() else {
             return;
         };
-        let link = self.link_for(&key.0);
         loop {
             // The unsent backlog in BODY bytes (R1 step 4f): the
             // fragments not yet sent (their lens partition their
@@ -641,7 +664,7 @@ impl<B: Bearer> Session<B> {
                         continue;
                     }
                     if let Some(previous) = outbox.held.take() {
-                        outbox.append_messages(previous, link.frame_bytes());
+                        outbox.append_messages(previous);
                     }
                     outbox.held = Some(batch);
                 }
@@ -661,7 +684,7 @@ impl<B: Bearer> Session<B> {
                         // unit, so the client completes.
                         self.send_unit_empty(&outbox.source, key.1);
                     } else if let Some(held) = held {
-                        outbox.append_messages(held, link.frame_bytes());
+                        outbox.append_messages(held);
                     }
                     outbox.push_done = true;
                     return;
@@ -698,10 +721,8 @@ impl<B: Bearer> Session<B> {
         let request_id = key.1;
         let peer = key.0.clone();
         self.drain_push(key, outbox);
-        // Hoist per-peer lookups once per turn instead of per fragment.
-        let frame_bytes = self.link_for(&key.0).frame_bytes();
         let granted = outbox.granted_units();
-        let Some(first_piece) = outbox.next_sendable(granted, frame_bytes) else {
+        let Some(first_piece) = outbox.next_sendable(granted) else {
             // Nothing sendable: if every piece was already sent and the
             // released frontier still trails the last unit, the outbox
             // is waiting for the client's release GRANT -- a datagram
@@ -743,7 +764,7 @@ impl<B: Bearer> Session<B> {
                 break;
             }
             let (sent, packet, handle) =
-                self.send_stream_piece(&outbox.source, request_id, &piece);
+                self.send_stream_piece(&outbox.source, request_id, outbox.next_to_send, &piece);
             if !sent {
                 break;
             }
@@ -758,7 +779,7 @@ impl<B: Bearer> Session<B> {
             mine += datagram_len;
             turn_wire_bytes += datagram_len;
             sent_any = true;
-            next_piece = outbox.next_sendable(granted, frame_bytes);
+            next_piece = outbox.next_sendable(granted);
             if next_piece.is_none() && outbox.next_probe_ms == 0 {
                 // Arm the release probe timer right away so subsequent
                 // polls skip this outbox via `OutboxSlab::needs_pump`
@@ -790,6 +811,7 @@ impl<B: Bearer> Session<B> {
         &mut self,
         source: &B::Peer,
         request_id: u64,
+        piece_idx: usize,
         piece: &PieceRef,
     ) -> (bool, u64, Option<CachedPiece>) {
         // Retention gate (the pooled-frame era's backpressure,
@@ -865,7 +887,7 @@ impl<B: Bearer> Session<B> {
         // Optimistic accounting: the datagram is queued gather-style
         // (header slot + body iovec); a refusal is wire loss, and
         // recovery re-sends from the cached piece exactly as before.
-        self.queue_gather(handle, header_len, piece.body.clone(), true, source);
+        self.queue_gather(handle, header_len, piece.body.clone(), true, request_id, piece_idx, source);
         self.sent += 1;
         self.data_sent += 1;
         (

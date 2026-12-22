@@ -78,6 +78,11 @@ enum TxDatagram {
         /// First send of a piece (retention charge lands at flush
         /// accept); false for retransmits (already charged).
         retains: bool,
+        /// Owning request and piece index (R32: lets
+        /// `release_piece_frame` uncharge queued-but-unflushed
+        /// gathers cleanly).
+        request_id: u64,
+        piece_idx: usize,
     },
 }
 
@@ -124,6 +129,12 @@ pub struct Session<B: Bearer> {
     /// (peer, request id). Bounded per assembly by the unit cap
     /// and swept by deadline (server poll).
     assembling: FxHashMap<(B::Peer, u64), RequestAssembly>,
+    /// Live assembly count per peer (maintained at insert/remove;
+    /// full-table eviction checks it O(1)).
+    assembling_per_peer: FxHashMap<B::Peer, usize>,
+    /// If full-table eviction found no evictable peer at `now_ms`,
+    /// skip re-scanning until `now_ms` advances or state is removed.
+    evict_empty_at_ms: Option<u64>,
     /// Deferred completions, keyed by (peer-key, request id) so
     /// two clients cannot complete each other's requests (the
     /// entry keeps the source address for the reply send).
@@ -520,6 +531,8 @@ impl<B: Bearer> Session<B> {
             dedup: DedupTable::new(),
             parked: FxHashMap::default(),
             assembling: FxHashMap::default(),
+            assembling_per_peer: FxHashMap::default(),
+            evict_empty_at_ms: None,
             pending: FxHashMap::default(),
             pending_per_peer: FxHashMap::default(),
             outbox: OutboxSlab::default(),

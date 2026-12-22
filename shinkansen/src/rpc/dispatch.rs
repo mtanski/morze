@@ -717,7 +717,14 @@ impl SessionWindow {
         if matches!(self.slots[idx], DedupEntry::Empty) {
             return None;
         }
-        Some(std::mem::replace(&mut self.slots[idx], DedupEntry::Empty))
+        let entry = std::mem::replace(&mut self.slots[idx], DedupEntry::Empty);
+        while matches!(self.slots.front(), Some(DedupEntry::Empty)) {
+            let _ = self.pop_front_slot();
+        }
+        while matches!(self.slots.back(), Some(DedupEntry::Empty)) {
+            let _ = self.slots.pop_back();
+        }
+        Some(entry)
     }
 
     /// The front slot: its seq and, for a live entry, its retention
@@ -812,6 +819,8 @@ pub struct DedupTable {
     /// Live held bytes per peer (maintained beside `peer_occupied`;
     /// the byte budget's O(1) read).
     peer_held: FxHashMap<u64, usize>,
+    /// Per-peer index of active session ids in `self.sessions` (R36).
+    peer_sessions: FxHashMap<u64, Vec<u32>>,
     /// The window depth in force (`set_window`); 0 means the
     /// default of 32. Derived from the advertised outstanding cap
     /// (the flow-control LIMIT ceiling), never configured freely.
@@ -844,6 +853,7 @@ impl Default for DedupTable {
             total_held: 0,
             peer_occupied: FxHashMap::default(),
             peer_held: FxHashMap::default(),
+            peer_sessions: FxHashMap::default(),
             window: 0,
             max_entries_per_peer: DEDUP_MAX_ENTRIES_PER_PEER,
             max_bytes_per_peer: DEDUP_BYTES_PER_PEER,
@@ -1023,19 +1033,20 @@ impl DedupTable {
     /// `DEDUP_MAX_SESSIONS_PER_PEER` (R34).
     fn ensure_window(&mut self, peer: u64, session: u32) -> Option<&mut SessionWindow> {
         if !self.sessions.contains_key(&(peer, session)) {
-            let mut peer_count = 0usize;
-            let mut empty_victim: Option<u32> = None;
-            for (&(p, s), win) in &self.sessions {
-                if p == peer {
-                    peer_count += 1;
-                    if empty_victim.is_none() && win.is_empty_window() {
-                        empty_victim = Some(s);
-                    }
-                }
-            }
+            let peer_count = self.peer_sessions.get(&peer).map_or(0, Vec::len);
             if peer_count >= DEDUP_MAX_SESSIONS_PER_PEER {
+                let empty_victim = self.peer_sessions.get(&peer).and_then(|list| {
+                    list.iter()
+                        .copied()
+                        .find(|&s| self.sessions.get(&(peer, s)).is_some_and(SessionWindow::is_empty_window))
+                });
                 if let Some(s) = empty_victim {
                     self.sessions.remove(&(peer, s));
+                    if let Some(list) = self.peer_sessions.get_mut(&peer) {
+                        if let Some(pos) = list.iter().position(|&x| x == s) {
+                            list.swap_remove(pos);
+                        }
+                    }
                 } else {
                     return None;
                 }
@@ -1043,14 +1054,15 @@ impl DedupTable {
             let len = self.slots_len();
             self.sessions
                 .insert((peer, session), SessionWindow::new(len));
+            self.peer_sessions.entry(peer).or_default().push(session);
         }
         self.sessions.get_mut(&(peer, session))
     }
 
-    pub fn admit(&mut self, peer: u64, request_id: u64) {
+    pub fn admit(&mut self, peer: u64, request_id: u64) -> bool {
         let (session, seq) = split_id(request_id);
         let Some(win) = self.ensure_window(peer, session) else {
-            return;
+            return false;
         };
         // Only the live span: a seq a full ring ahead of the base
         // would alias another seq's bit (the gate admits nothing
@@ -1059,6 +1071,7 @@ impl DedupTable {
             let idx = (seq as usize) % win.admitted.len();
             win.admitted[idx] = true;
         }
+        true
     }
 
     /// (R16, REVIEW.md R16) A seq whose assembly silence-expired while
@@ -1070,7 +1083,7 @@ impl DedupTable {
     /// client's every later probe/re-send then died TooOld before
     /// the request's own deadline.
     pub fn mark_repairing(&mut self, peer: u64, request_id: u64, deadline_ms: u64, now_ms: u64) {
-        self.admit(peer, request_id);
+        let _ = self.admit(peer, request_id);
         let (session, seq) = split_id(request_id);
         let give_up_at = if deadline_ms != 0 {
             deadline_ms.saturating_add(ASSEMBLY_EXPIRY_GRACE_MS)
@@ -1250,24 +1263,26 @@ impl DedupTable {
             // front (a slot freed out of order) is dropped first,
             // for free, regardless of the base.
             let mut victim: Option<((u64, u32), u32)> = None;
-            for ((p, session), win) in &self.sessions {
-                if *p != peer {
-                    continue;
-                }
-                if let Some((seq, keep_until)) = win.front() {
-                    let Some(keep) = keep_until else {
-                        let key = (0, seq); // tombstone: pop it now
-                        if victim.is_none_or(|(k, _)| key < k) {
-                            victim = Some((key, *session));
-                        }
+            if let Some(list) = self.peer_sessions.get(&peer) {
+                for &session in list {
+                    let Some(win) = self.sessions.get(&(peer, session)) else {
                         continue;
                     };
-                    if seq >= win.base {
-                        continue; // in-span front: not a victim
-                    }
-                    let key = (keep, seq);
-                    if victim.is_none_or(|(k, _)| key < k) {
-                        victim = Some((key, *session));
+                    if let Some((seq, keep_until)) = win.front() {
+                        let Some(keep) = keep_until else {
+                            let key = (0, seq); // tombstone: pop it now
+                            if victim.is_none_or(|(k, _)| key < k) {
+                                victim = Some((key, session));
+                            }
+                            continue;
+                        };
+                        if seq >= win.base {
+                            continue; // in-span front: not a victim
+                        }
+                        let key = (keep, seq);
+                        if victim.is_none_or(|(k, _)| key < k) {
+                            victim = Some((key, session));
+                        }
                     }
                 }
             }
@@ -1332,11 +1347,28 @@ impl DedupTable {
             if win.slots.is_empty() {
                 win.slots.shrink_to_fit();
             }
+            if win.is_empty_window() && win.base > 0 && win.last_active_ms == 0 {
+                win.last_active_ms = now_ms;
+            }
         }
         // Reclaim completely empty windows (R34): immediately when
         // `base == 0`, or after `EMPTY_WINDOW_IDLE_MS` when `base > 0`
         // so immediate sequential retries don't park at a reset base.
-        self.sessions.retain(|_, win| !win.is_reclaimable(now_ms));
+        let peer_sessions = &mut self.peer_sessions;
+        self.sessions.retain(|&(peer, session), win| {
+            let keep = !win.is_reclaimable(now_ms);
+            if !keep {
+                if let Some(list) = peer_sessions.get_mut(&peer) {
+                    if let Some(pos) = list.iter().position(|&x| x == session) {
+                        list.swap_remove(pos);
+                    }
+                    if list.is_empty() {
+                        peer_sessions.remove(&peer);
+                    }
+                }
+            }
+            keep
+        });
     }
 
     /// Record the reply for a request. Replays return the stored

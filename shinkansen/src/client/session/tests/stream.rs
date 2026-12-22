@@ -23,7 +23,7 @@ fn build_pieces_cuts_a_body_into_frame_sized_fragments() {
             FRAME_BYTES_BLK,
         );
         let mut out = Vec::new();
-        while let Some(p) = ob.next_sendable(ob.granted_units(), FRAME_BYTES_BLK) {
+        while let Some(p) = ob.next_sendable(ob.granted_units()) {
             out.push((p.unit, p.offset, p.flags, p.body.to_vec()));
             let n = p.body.len();
             ob.record_sent(0, None, 0, 0, n);
@@ -134,7 +134,7 @@ fn a_clear_step_with_an_unsent_piece_is_not_repaired() {
     // holds it): fragment 2 overlaps the clear step 11, but that step
     // has an unsent piece -- the server's own pause. Nothing to repair.
     for _ in 0..3 {
-        let p = ob.next_sendable(ob.granted_units(), full).expect("sendable");
+        let p = ob.next_sendable(ob.granted_units()).expect("sendable");
         let n = p.body.len();
         ob.record_sent(0, cached(), 0, 0, n);
     }
@@ -144,7 +144,7 @@ fn a_clear_step_with_an_unsent_piece_is_not_repaired() {
     // The tail sent too (so all of step 11 left) and still clear: a
     // real loss now -- both pieces of the step are re-sent, and only
     // those (the D6 amplification: a step straddling two frames).
-    let p = ob.next_sendable(ob.granted_units(), full).expect("sendable");
+    let p = ob.next_sendable(ob.granted_units()).expect("sendable");
     let n = p.body.len();
     ob.record_sent(0, cached(), 0, 0, n);
     let needs: Vec<usize> = range

@@ -304,7 +304,10 @@ impl<B: Bearer> Session<B> {
             let a = self
                 .assembling
                 .entry(key.clone())
-                .or_insert_with(|| RequestAssembly::new(now_ms));
+                .or_insert_with(|| {
+                    *self.assembling_per_peer.entry(key.0.clone()).or_default() += 1;
+                    RequestAssembly::new(now_ms)
+                });
             if a.header.is_some() {
                 // Duplicate first fragment: a repair probe (or a
                 // retransmit of work already held). Keep the
@@ -348,7 +351,7 @@ impl<B: Bearer> Session<B> {
             return owned_back;
         }
         if oversize {
-            self.assembling.remove(&key);
+            self.assembling_remove(&key);
             self.malformed += 1;
             return owned_back;
         }
@@ -394,7 +397,10 @@ impl<B: Bearer> Session<B> {
             let a = self
                 .assembling
                 .entry(key.clone())
-                .or_insert_with(|| RequestAssembly::new(now_ms));
+                .or_insert_with(|| {
+                    *self.assembling_per_peer.entry(key.0.clone()).or_default() += 1;
+                    RequestAssembly::new(now_ms)
+                });
             let (seg, owned_back) = assembly_seg(owned, payload_len, 8, copied);
             let _ = a.insert_segment(offset, seg);
             a.last_seen_ms = now_ms;
@@ -409,7 +415,7 @@ impl<B: Bearer> Session<B> {
             )
         };
         if oversize {
-            self.assembling.remove(&key);
+            self.assembling_remove(&key);
             self.malformed += 1;
             return owned_back;
         }
@@ -459,7 +465,7 @@ impl<B: Bearer> Session<B> {
             .map(|h| h.deadline_ms)
             .unwrap_or(0);
         let deadline_passed = header_deadline != 0 && now_ms >= header_deadline;
-        self.assembling.remove(key);
+        self.assembling_remove(key);
         let peer = self.peer_key_cached(&key.0);
         let rid = key.1;
         if deadline_passed {
@@ -542,6 +548,23 @@ impl<B: Bearer> Session<B> {
         }
     }
 
+    /// Remove an assembly entry, maintaining `assembling_per_peer`
+    /// and clearing `evict_empty_at_ms`.
+    pub(in crate::client::session) fn assembling_remove(
+        &mut self,
+        key: &(B::Peer, u64),
+    ) -> Option<RequestAssembly> {
+        let a = self.assembling.remove(key)?;
+        self.evict_empty_at_ms = None;
+        if let Some(c) = self.assembling_per_peer.get_mut(&key.0) {
+            *c -= 1;
+            if *c == 0 {
+                self.assembling_per_peer.remove(&key.0);
+            }
+        }
+        Some(a)
+    }
+
     /// Remove a completed assembly and run it through the gate.
     /// Multi-segment completions either hand the segment `Bytes`
     /// directly to `wants_segments` handlers or join them in offset
@@ -553,7 +576,7 @@ impl<B: Bearer> Session<B> {
         now_ms: u64,
         events: &mut Vec<Event>,
     ) {
-        let Some(mut a) = self.assembling.remove(&(source.clone(), request_id)) else {
+        let Some(mut a) = self.assembling_remove(&(source.clone(), request_id)) else {
             return;
         };
         let (Some(header_wire), Some(header)) = (a.header_wire.take(), a.header.take()) else {

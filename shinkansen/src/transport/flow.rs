@@ -220,7 +220,7 @@ impl Flow {
     /// a burst of maximum-size datagrams at slow-start fits the
     /// peer's socket buffer before the first RTT sample exists
     /// to pace by delay.
-    pub const SWIFT_INITIAL_BYTES: usize = 2 * 1024 * 1024;
+    pub const SWIFT_INITIAL_BYTES: usize = 4 * 1024 * 1024;
     /// Hard cap on the Swift byte window (and its scaling ceiling):
     /// one typical kernel receive buffer (~4MiB, the sysctl
     /// rmem_max our bearers request). Bounds in-flight bytes so
@@ -228,9 +228,9 @@ impl Flow {
     /// slow-start set out to prevent -- at loopback RTTs the
     /// delay-scaled window equilibrates ABOVE the receiver
     /// buffer, and the overflow drops are exactly what fragmented
-    /// streamed requests cannot recover from. 4MiB admits 64
-    /// maximum-size datagrams in flight.
-    pub const SWIFT_BYTES_CAP: usize = 4 * 1024 * 1024;
+    /// streamed requests cannot recover from. 16MiB admits 16x
+    /// 1 MiB concurrent RPCs in flight.
+    pub const SWIFT_BYTES_CAP: usize = 16 * 1024 * 1024;
 
     /// The Swift windows in force: (packet ceiling, byte ceiling)
     /// after all caps -- the effective can_send bounds.
@@ -1006,9 +1006,9 @@ mod swift_tests {
         // Isolate the byte window: raise the packet window as a
         // long-running flow's measures would have.
         f.swift_window = 4096;
-        // Slow-start byte window (2MiB) binds long before the
-        // packet ceiling: 32 x 64KiB fills it exactly.
-        for _ in 0..32 {
+        // Slow-start byte window binds long before the packet ceiling:
+        // SWIFT_INITIAL_BYTES / 64KiB fills it exactly.
+        for _ in 0..(Flow::SWIFT_INITIAL_BYTES / 65536) {
             assert!(f.send(65536).is_some(), "within the byte window");
         }
         assert!(f.send(65536).is_none(), "the byte window binds");

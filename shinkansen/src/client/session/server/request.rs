@@ -103,6 +103,7 @@ impl<B: Bearer> Session<B> {
         key: &(u64, u64),
     ) -> Option<PendingEntry<B::Peer>> {
         let entry = self.pending.remove(key)?;
+        self.evict_empty_at_ms = None;
         if let Some(c) = self.pending_per_peer.get_mut(&key.0) {
             *c -= 1;
             if *c == 0 {
@@ -341,6 +342,7 @@ impl<B: Bearer> Session<B> {
             sent_lens,
             self.link_for(source).frame_bytes(),
         );
+        outbox.request_id = request_id;
         outbox.release_to(released);
         self.pump_outbox(&outbox_key, &mut outbox, now_ms);
         self.outbox.insert(outbox_key.clone(), outbox);
@@ -657,7 +659,18 @@ impl<B: Bearer> Session<B> {
         // seq whatever the outcome (reply, refusal, pending, live
         // stream), so parked successors drain in order without
         // waiting for a deferred answer (sequential-ids.md).
-        self.dedup.admit(peer, request_id);
+        if !self.dedup.admit(peer, request_id) {
+            let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many sessions");
+            let (_, _, body) = reply_fields(&reply);
+            self.send_reply(
+                &source,
+                request_id,
+                STATUS_ERROR,
+                CODE_RESOURCE_EXHAUSTED,
+                body.as_ref(),
+            );
+            return;
+        }
 
         // Replay path: a single reply goes back unchanged; a completed
         // stream is NOT re-run nor re-sent in toto -- the entry holds
@@ -894,7 +907,7 @@ impl<B: Bearer> Session<B> {
         if self.peer_stream_cap_reached(&source) {
             let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many streams");
             let reply = if req_header.idempotent() {
-                self.dedup.record_idempotent(peer, request_id, reply, req_header.deadline_ms)
+                reply
             } else {
                 self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
             };
@@ -953,7 +966,7 @@ impl<B: Bearer> Session<B> {
                     self.watermark_refusals += 1;
                     let reply = Reply::err(CODE_OVERLOADED, "pool pressure");
                     let reply = if req_header.idempotent() {
-                        self.dedup.record_idempotent(peer, request_id, reply, req_header.deadline_ms)
+                        reply
                     } else {
                         self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
                     };
@@ -981,6 +994,7 @@ impl<B: Bearer> Session<B> {
                     sent_lens,
                     peer_frame,
                 );
+                outbox.request_id = request_id;
                 outbox.release_to(released);
                 self.pump_outbox(&outbox_key, &mut outbox, now_ms);
                 self.outbox.insert(outbox_key.clone(), outbox);
@@ -1039,7 +1053,7 @@ impl<B: Bearer> Session<B> {
                     self.watermark_refusals += 1;
                     let reply = Reply::err(CODE_OVERLOADED, "pool pressure");
                     let reply = if req_header.idempotent() {
-                        self.dedup.record_idempotent(peer, request_id, reply, req_header.deadline_ms)
+                        reply
                     } else {
                         self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
                     };
@@ -1062,6 +1076,7 @@ impl<B: Bearer> Session<B> {
                     sent_lens,
                     peer_frame,
                 );
+                outbox.request_id = request_id;
                 outbox.push_rx = Some(rx);
                 outbox.push_done = false;
                 outbox.release_to(released);
@@ -1083,7 +1098,7 @@ impl<B: Bearer> Session<B> {
                 if peer_pending >= self.limits.peer_max_pending {
                     let reply = Reply::err(CODE_RESOURCE_EXHAUSTED, "too many pending requests");
                     let reply = if req_header.idempotent() {
-                        self.dedup.record_idempotent(peer, request_id, reply, req_header.deadline_ms)
+                        reply
                     } else {
                         self.dedup.record_or_replay(peer, request_id, reply, req_header.deadline_ms)
                     };

@@ -16,43 +16,43 @@ impl<B: Bearer> Session<B> {
     pub(crate) fn admit_datagram(&mut self, source: &B::Peer, now_ms: u64) -> bool {
         if !self.peers.contains_key(source) && self.peers.len() >= self.limits.max_tracked_peers
         {
+            if self.evict_empty_at_ms == Some(now_ms) {
+                self.dropped += 1;
+                return false;
+            }
             // Evict the least recently active peer that holds nothing
-            // (no frames, no pending, no blackhole). None to evict:
-            // the datagram is dropped. Peer keys are precomputed
-            // into a local vec: the pending table is keyed by
-            // peer-key, and hashing entries mid-iteration would
-            // borrow the whole session against the peers iterator.
-                let peer_list: Vec<B::Peer> = self.peers.keys().cloned().collect();
-                let peer_keys: Vec<(B::Peer, u64)> = peer_list
-                    .into_iter()
-                    .map(|p| {
-                        let pk = self.peer_key_cached(&p);
-                        (p, pk)
-                    })
-                    .collect();
-                let evictable = peer_keys
-                    .iter()
-                    .filter(|(p, pk)| {
-                        let st = &self.peers[p];
-                        now_ms >= st.blackhole_until_ms
-                            && self.peer_bulk_bytes.get(p).copied().unwrap_or(0) == 0
-                            && !self.pending.keys().any(|(k, _)| k == pk)
-                            && !self.outbox.keys().any(|(k, _)| k == p)
-                            && !self.assembling.keys().any(|(k, _)| k == p)
-                    })
-                .min_by_key(|(p, _)| self.peers[p].last_seen_ms)
+            // (no frames, no pending, no outbox, no assembling, no
+            // blackhole). None to evict: remember `now_ms` and drop.
+            let evictable = self
+                .peers
+                .iter()
+                .filter(|(p, st)| {
+                    now_ms >= st.blackhole_until_ms
+                        && self.peer_bulk_bytes.get(*p).copied().unwrap_or(0) == 0
+                        && self.pending_per_peer.get(&st.peer_key).copied().unwrap_or(0) == 0
+                        && self.outbox.peer_count(*p) == 0
+                        && self.assembling_per_peer.get(*p).copied().unwrap_or(0) == 0
+                })
+                .min_by_key(|(_, st)| st.last_seen_ms)
                 .map(|(p, _)| p.clone());
             match evictable {
                 Some(p) => {
                     self.peers.remove(&p);
                 }
                 None => {
+                    self.evict_empty_at_ms = Some(now_ms);
                     self.dropped += 1;
                     return false;
                 }
             }
         }
+        let pk = if self.peers.contains_key(source) {
+            0
+        } else {
+            self.peer_key_cached(source)
+        };
         let st = self.peers.entry(source.clone()).or_insert_with(|| PeerState {
+            peer_key: pk,
             window_start_ms: now_ms,
             ..PeerState::default()
         });
@@ -275,6 +275,8 @@ pub(crate) const BLACKHOLE_MAX_MS: u64 = 60_000;
 /// (design.md, N17).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeerState {
+    /// Cached peer discriminator hash (used by O(1) eviction).
+    peer_key: u64,
     /// Last datagram arrival (eviction LRU).
     last_seen_ms: u64,
     /// A one-second window of the peer's datagrams.

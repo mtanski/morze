@@ -62,6 +62,8 @@ impl<B: Bearer> Session<B> {
             None => return,
         };
         let lost = self.flow.lost_packets();
+        let time_threshold = self.flow.time_threshold_ms;
+        let max_acked = self.flow.max_acked();
         let entries: Vec<RetransmitRequest> = self
             .in_flight
             .all()
@@ -75,7 +77,13 @@ impl<B: Bearer> Session<B> {
             // into a counted no-op if the server really holds it all
             // (C6, REVIEW.md R2) -- skipping it here would strand a
             // request whose bitmap is stale or whose REPLY is owed.
-            .filter(|e| lost.contains(&e.packet_number))
+            .filter(|e| {
+                lost.contains(&e.packet_number)
+                    || (time_threshold > 0
+                        && max_acked > 0
+                        && crate::transport::flow::before(e.packet_number, max_acked)
+                        && now_ms.saturating_sub(e.sent_ms) >= time_threshold)
+            })
             .map(|e| RetransmitRequest {
                 request_id: e.request_id,
                 op: e.op,
@@ -282,6 +290,7 @@ impl<B: Bearer> Session<B> {
             // Swift window that reads it.
             if !retransmitted {
                 self.rtt.update(sample_us);
+                self.flow.time_threshold_ms = self.rtt.loss_delay_ms();
                 // The same ack feeds the Swift window: the
                 // delay-based window -- min_rtt + srtt drive the target,
                 // the window scales under the budget's ceiling.

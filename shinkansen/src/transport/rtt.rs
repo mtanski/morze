@@ -128,6 +128,26 @@ impl RttEstimator {
         self.min_rtt
     }
 
+    pub fn latest_rtt_us(&self) -> u64 {
+        self.latest_rtt
+    }
+
+    /// RFC 9002 time-threshold loss delay: `9/8 * max(srtt, latest_rtt)`,
+    /// floored at 1 ms when seeded (0 when unseeded).
+    pub fn loss_delay_us(&self) -> u64 {
+        if self.unseeded_yet() {
+            0
+        } else {
+            let r = self.srtt.max(self.latest_rtt);
+            r.saturating_add(r / 8).max(1_000)
+        }
+    }
+
+    /// `loss_delay_us` rounded up to whole milliseconds.
+    pub fn loss_delay_ms(&self) -> u64 {
+        self.loss_delay_us().div_ceil(1_000)
+    }
+
     /// The PTO interval in microseconds: srtt + max(4 * rttvar, 1 us)
     /// plus max_ack_delay, times the current backoff, clamped to
     /// [`PTO_MAX_US`] (REVIEW.md R2).
