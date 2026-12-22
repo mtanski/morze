@@ -242,6 +242,22 @@ impl LogWriter {
         std::mem::take(&mut self.repair_hints)
     }
 
+    /// Seal the active segment (if non-empty) and allocate/commit a fresh segment.
+    ///
+    /// Call before changing writer protection level (e.g. `W=2 -> W=3`) so all
+    /// replicas start at offset 0 on the new segment.
+    pub fn seal_and_roll<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
+        &mut self,
+        manifest_store: &mut M,
+        chunk_store: &mut C,
+    ) -> Result<(), LogError> {
+        let active_idx = self.active_segment_index()?;
+        if self.active_offset == 0 && self.manifest.segments[active_idx].byte_len == 0 {
+            return Ok(());
+        }
+        self.roll_segment(None, manifest_store, chunk_store)
+    }
+
     /// Seal the active segment, commit the manifest, and return the final manifest.
     pub fn close<M: LogManifestStore + ?Sized, C: LogChunkStore + ?Sized>(
         mut self,

@@ -1,14 +1,14 @@
 //! Layer 2 manifest adapter backed by `lfsnode` files and `cnode` advisory locks.
 //!
-//! Data segments still flow directly to `snode` via [`crate::SnodeLogStore`]
+//! Data segments still flow directly to `snode` via [`morze_log::SnodeLogStore`]
 //! with zero `lfsnode` RPCs per append or read.
 
 use std::cell::RefCell;
 
-use morze_fs_client::{FsClient, FsClientError};
+use morze_log::model::{LogError, LogManifest};
+use morze_log::traits::LogManifestStore;
 
-use crate::model::{LogError, LogManifest};
-use crate::traits::LogManifestStore;
+use crate::{FsClient, FsClientError};
 
 const DEFAULT_LOCK_TTL_MS: u64 = 30_000;
 

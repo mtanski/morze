@@ -1,5 +1,8 @@
 //! High-level client library for the `morze` distributed filesystem (`lfsnode` + `snode`).
 
+pub mod log_adapter;
+pub use log_adapter::LfsManifestStore;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

@@ -1,4 +1,4 @@
-//! End-to-end tests for `morze-log` Layer 1 (`cnode` + `snode`) and Layer 2 (`lfsnode` manifest).
+//! End-to-end tests for `morze-log` Layer 1 (`cnode` + `snode`).
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -9,12 +9,10 @@ use cnode::map::{PoolPolicy, ProtectionSpec};
 use cnode::node::{CnodeConfig, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
-use lfsnode::server::{LfsConfig, LfsServer};
 use morze_cnode_client::CnodeClient;
-use morze_fs_client::FsClient;
 use morze_log::{
-    CnodeManifestStore, LfsManifestStore, LogChunkStore, LogConfig, LogError, LogReader,
-    LogWriter, SnodeLogStore, DEFAULT_MAX_RPC_BYTES,
+    CnodeManifestStore, LogChunkStore, LogConfig, LogError, LogReader, LogWriter, SnodeLogStore,
+    DEFAULT_MAX_RPC_BYTES,
 };
 
 struct ChildGuard(Vec<Child>);
@@ -32,15 +30,11 @@ struct TestCluster {
     tmp_dir: PathBuf,
     anchor: Anchor,
     snodes: ChildGuard,
-    lfs: Option<lfsnode::server::LfsHandle>,
     cnode: Option<cnode::node::CnodeHandle>,
 }
 
 impl Drop for TestCluster {
     fn drop(&mut self) {
-        if let Some(mut lfs) = self.lfs.take() {
-            lfs.join();
-        }
         self.snodes.0.iter_mut().for_each(|c| {
             let _ = c.kill();
             let _ = c.wait();
@@ -71,7 +65,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn spawn_cluster(tag: &str, with_lfs: bool) -> TestCluster {
+fn spawn_cluster(tag: &str) -> TestCluster {
     let snode_bin = bin_path("snode");
     assert!(
         snode_bin.exists(),
@@ -174,40 +168,17 @@ fn spawn_cluster(tag: &str, with_lfs: bool) -> TestCluster {
         .create_pool(1, "log-pool".to_string(), policy, 64)
         .expect("create pool 1");
 
-    // 4. Optionally spawn 1 LfsServer.
-    let lfs = if with_lfs {
-        let lfs_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
-        let handle =
-            LfsServer::spawn(LfsConfig::new(1, anchor.clone(), lfs_addr)).expect("spawn lfsnode");
-        let mut fs = FsClient::from_anchor(&anchor).expect("fs client");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(nodes) = fs.discover_nodes() {
-                if !nodes.is_empty() {
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "lfsnode failed to register");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        fs.init_root(1).expect("init_root");
-        Some(handle)
-    } else {
-        None
-    };
-
     TestCluster {
         tmp_dir,
         anchor,
         snodes,
-        lfs,
         cnode: Some(cnode),
     }
 }
 
 #[test]
 fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
-    let cluster = spawn_cluster("layer1", false);
+    let cluster = spawn_cluster("layer1");
     let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
     let rep33 = ProtectionSpec::Replicate { n: 3, w: 3 };
 
@@ -247,6 +218,10 @@ fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
         assert_eq!(lsn, i);
         expected.push(payload);
     }
+
+    // Seal the W=2 segment and roll to a fresh segment so all 3 replicas start at offset 0 on W=3.
+    w1.seal_and_roll(&mut manifest_store, &mut chunk_store)
+        .expect("seal_and_roll before W=3");
 
     // Switch to W=3 for subsequent appends (13 total so the active segment is non-empty for sealing).
     chunk_store.set_protection(rep33.clone());
@@ -341,103 +316,4 @@ fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
         assert_eq!(rec.lsn, lsn);
         assert_eq!(rec.payload, expected[lsn as usize]);
     }
-}
-
-#[test]
-fn e2e_layer2_lfs_manifest_log() {
-    let cluster = spawn_cluster("layer2", true);
-    let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
-
-    let mut fs = FsClient::from_anchor(&cluster.anchor).expect("fs client");
-    fs.mkdir("/s3", None).expect("mkdir /s3");
-
-    let mut manifest_store = LfsManifestStore::new(fs, "/s3", 701);
-    let mut chunk_store =
-        SnodeLogStore::from_anchor(&cluster.anchor, rep32.clone()).expect("snode chunk store");
-
-    let cfg = LogConfig {
-        pool_id: 1,
-        protection: rep32.clone(),
-        max_segment_bytes: 1024,
-        max_rpc_bytes: DEFAULT_MAX_RPC_BYTES,
-    };
-
-    let mut writer = LogWriter::open(
-        "bucket-wal",
-        701,
-        cfg.clone(),
-        30_000,
-        now_ms(),
-        &mut manifest_store,
-        &mut chunk_store,
-    )
-    .expect("open layer2 writer");
-
-    let lsn0 = writer
-        .append(b"single-0", &mut manifest_store, &mut chunk_store)
-        .expect("single append");
-    assert_eq!(lsn0, 0);
-
-    let batch: Vec<&[u8]> = vec![b"batch-1", b"batch-2", b"batch-3", b"batch-4"];
-    let (first, last) = writer
-        .append_batch(&batch, &mut manifest_store, &mut chunk_store)
-        .expect("append_batch");
-    assert_eq!((first, last), (1, 4));
-
-    let closed_manifest = writer
-        .close(&mut manifest_store, &mut chunk_store)
-        .expect("close layer2 writer");
-    assert!(closed_manifest.segments.iter().all(|s| s.sealed));
-
-    // Cold reopen with a brand-new FsClient + LfsManifestStore + SnodeLogStore.
-    let fs2 = FsClient::from_anchor(&cluster.anchor).expect("fs2 client");
-    let mut manifest_store2 = LfsManifestStore::new(fs2, "/s3", 701);
-    let mut chunk_store2 =
-        SnodeLogStore::from_anchor(&cluster.anchor, rep32).expect("snode chunk store 2");
-
-    let mut writer2 = LogWriter::open(
-        "bucket-wal",
-        701,
-        cfg,
-        30_000,
-        now_ms(),
-        &mut manifest_store2,
-        &mut chunk_store2,
-    )
-    .expect("cold reopen writer2");
-    assert_eq!(writer2.next_lsn(), 5);
-
-    let lsn5 = writer2
-        .append(b"after-reopen-5", &mut manifest_store2, &mut chunk_store2)
-        .expect("append after reopen");
-    assert_eq!(lsn5, 5);
-    let _ = writer2
-        .close(&mut manifest_store2, &mut chunk_store2)
-        .expect("close writer2");
-
-    let reader =
-        LogReader::open("bucket-wal", DEFAULT_MAX_RPC_BYTES, &manifest_store2).expect("open reader");
-    let records = reader
-        .read_from(0, 100, &chunk_store2)
-        .expect("read_from 0");
-    let expected: Vec<&[u8]> = vec![
-        b"single-0",
-        b"batch-1",
-        b"batch-2",
-        b"batch-3",
-        b"batch-4",
-        b"after-reopen-5",
-    ];
-    assert_eq!(records.len(), expected.len());
-    for (i, rec) in records.iter().enumerate() {
-        assert_eq!(rec.lsn, i as u64);
-        assert_eq!(rec.payload, expected[i]);
-    }
-
-    // Verify lfsnode filesystem consistency is clean.
-    let report = manifest_store2.fs_mut().fsck().expect("fsck");
-    assert!(
-        report.is_clean(),
-        "expected clean fsck report, got {report:?}"
-    );
 }

@@ -458,7 +458,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "cnode",
+ "crc32fast",
  "morze-cnode-client",
+ "morze-log",
  "morze-snode-client",
  "serde",
  "serde_json",
@@ -525,11 +527,25 @@ dependencies = [
  "diskio",
  "lfsnode",
  "morze-cnode-client",
+ "morze-log",
  "morze-snode-client",
  "serde",
  "serde_json",
  "shinkansen",
  "snode",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "morze-log"
+version = "0.1.0"
+dependencies = [
+ "cnode",
+ "crc32fast",
+ "morze-cnode-client",
+ "morze-snode-client",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

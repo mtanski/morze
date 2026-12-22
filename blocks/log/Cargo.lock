@@ -453,20 +453,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "lfsnode"
-version = "0.1.0"
-dependencies = [
- "clap",
- "cnode",
- "morze-cnode-client",
- "morze-snode-client",
- "serde",
- "serde_json",
- "shinkansen",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -518,29 +504,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "morze-fs-client"
-version = "0.1.0"
-dependencies = [
- "cnode",
- "lfsnode",
- "morze-cnode-client",
- "morze-snode-client",
- "serde",
- "serde_json",
- "shinkansen",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "morze-log"
 version = "0.1.0"
 dependencies = [
  "cnode",
  "crc32fast",
  "diskio",
- "lfsnode",
  "morze-cnode-client",
- "morze-fs-client",
  "morze-snode-client",
  "serde",
  "serde_json",
