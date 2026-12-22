@@ -1004,6 +1004,7 @@ fn main() {
                 ("mem", None, fses, None)
             };
 
+        let shared_epoch = Arc::new(std::sync::atomic::AtomicU64::new(cli.map_epoch));
         let shutdown_fses = fses.clone();
         let (bound, lanes) = match cli.bearer {
             BearerKind::Udp => {
@@ -1037,7 +1038,7 @@ fn main() {
                 for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
                 {
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
-                    match snode::spawn_lane_steered(
+                    match snode::spawn_lane_steered_with_epoch(
                         bearer,
                         fs,
                         bound,
@@ -1049,6 +1050,7 @@ fn main() {
                         false,
                         Arc::clone(&stop),
                         cli.map_epoch,
+                        Some(Arc::clone(&shared_epoch)),
                     ) {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
@@ -1094,7 +1096,7 @@ fn main() {
                 for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
                 {
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
-                    match snode::spawn_lane_steered(
+                    match snode::spawn_lane_steered_with_epoch(
                         bearer,
                         fs,
                         bound,
@@ -1106,6 +1108,7 @@ fn main() {
                         false,
                         Arc::clone(&stop),
                         cli.map_epoch,
+                        Some(Arc::clone(&shared_epoch)),
                     ) {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
@@ -1146,6 +1149,7 @@ fn main() {
                         k as u32,
                         ctrl_initial_epoch,
                         real_caps,
+                        Some(shared_epoch),
                         ctrl_stop,
                     );
                 });
@@ -1514,6 +1518,7 @@ fn main() {
                     cnode_lanes,
                     cnode_initial_epoch,
                     None,
+                    None,
                     ctrl_stop,
                 );
             });
@@ -1673,6 +1678,7 @@ fn run_cnode_control_loop(
     lanes: u32,
     initial_epoch: u64,
     real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
+    shared_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
     stop: Arc<AtomicBool>,
 ) {
     use cnode::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain};
@@ -1720,17 +1726,26 @@ fn run_cnode_control_loop(
         ("host".to_string(), node_id.to_string()),
     ]);
     let mut last_installed_epoch = initial_epoch;
+    let publish_epoch = |ep: u64, last: &mut u64| {
+        if ep > *last {
+            if let Some(shared) = &shared_epoch {
+                shared.fetch_max(ep, Ordering::Release);
+            } else {
+                send_local_install_epoch(local_addr, ep);
+            }
+            *last = ep;
+        }
+    };
+    let mut registered = false;
     if let Ok(ep) = client.register_node(
         node_id,
-        bind_ip,
-        failure_domain,
-        vec![device],
+        bind_ip.clone(),
+        failure_domain.clone(),
+        vec![device.clone()],
         now_ms().saturating_add(10_000),
     ) {
-        if ep > last_installed_epoch {
-            send_local_install_epoch(local_addr, ep);
-            last_installed_epoch = ep;
-        }
+        registered = true;
+        publish_epoch(ep, &mut last_installed_epoch);
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -1741,10 +1756,33 @@ fn run_cnode_control_loop(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let lease_until_ms = now_ms().saturating_add(10_000);
-        if let Ok(ep) = client.heartbeat(node_id, lease_until_ms, Vec::new()) {
-            if ep > last_installed_epoch {
-                send_local_install_epoch(local_addr, ep);
-                last_installed_epoch = ep;
+        if !registered {
+            if let Ok(ep) = client.register_node(
+                node_id,
+                bind_ip.clone(),
+                failure_domain.clone(),
+                vec![device.clone()],
+                lease_until_ms,
+            ) {
+                registered = true;
+                publish_epoch(ep, &mut last_installed_epoch);
+            }
+        } else {
+            match client.heartbeat(node_id, lease_until_ms, Vec::new()) {
+                Ok(ep) => publish_epoch(ep, &mut last_installed_epoch),
+                Err(_) => {
+                    registered = false;
+                    if let Ok(ep) = client.register_node(
+                        node_id,
+                        bind_ip.clone(),
+                        failure_domain.clone(),
+                        vec![device.clone()],
+                        lease_until_ms,
+                    ) {
+                        registered = true;
+                        publish_epoch(ep, &mut last_installed_epoch);
+                    }
+                }
             }
         }
     }

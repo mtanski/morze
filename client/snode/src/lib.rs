@@ -70,6 +70,9 @@ pub enum SnodeClientError {
     },
 }
 
+const VERSION_MAGIC: &[u8; 4] = b"MZVR";
+const VERSION_HEADER_LEN: usize = 16;
+
 /// Client for issuing pool-aware data-plane RPCs against `snode` servers.
 pub struct SnodeClient {
     cnode: CnodeClient,
@@ -77,6 +80,7 @@ pub struct SnodeClient {
     target_addr: Option<SocketAddr>,
     session: Option<Session<BatchIoUring>>,
     timeout_ms: u64,
+    write_seq: u32,
 }
 
 impl SnodeClient {
@@ -90,6 +94,7 @@ impl SnodeClient {
             target_addr: None,
             session: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            write_seq: 0,
         })
     }
 
@@ -122,13 +127,16 @@ impl SnodeClient {
         data: &[u8],
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let payload = encode_put_payload(pool_id, chunk_id, data);
+        self.write_seq = self.write_seq.wrapping_add(1);
+        let seq = self.write_seq;
         let need = write_quorum(protection);
         let mut refreshed = false;
 
         loop {
             let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
             let epoch = self.map.map_epoch;
+            let versioned = encode_versioned_data(epoch, seq, data);
+            let payload = encode_put_payload(pool_id, chunk_id, &versioned);
             let mut acked = 0usize;
             let mut stale = false;
             let mut last_error = String::new();
@@ -153,14 +161,13 @@ impl SnodeClient {
                 }
             }
 
+            if acked >= need {
+                return Ok(acked);
+            }
             if stale && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
-            }
-
-            if acked >= need {
-                return Ok(acked);
             }
             return Err(SnodeClientError::QuorumNotReached {
                 acked,
@@ -170,38 +177,64 @@ impl SnodeClient {
         }
     }
 
-    /// Replicated GET that tries each target in `place_chunk` order until one succeeds.
+    /// Replicated GET that reads from a read quorum `R = n - w + 1` overlapping
+    /// every write quorum, and returns the payload with the highest `(epoch, seq)`.
     pub fn get_replicated(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
         let payload = encode_key_payload(pool_id, chunk_id);
-        let epoch = self.map.map_epoch;
-        let mut last_error = String::new();
+        let r_quorum = read_quorum(protection);
+        let mut refreshed = false;
 
-        for target in &targets {
-            let addr = match resolve_target_addr(target) {
-                Ok(a) => a,
-                Err(e) => {
-                    last_error = e.to_string();
-                    continue;
-                }
-            };
-            match self.call_addr(addr, OP_POOL_GET, epoch, &payload) {
-                Ok(body) => return Ok(body),
-                Err(e) => {
-                    last_error = e.to_string();
+        loop {
+            let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
+            let epoch = self.map.map_epoch;
+            let mut stale = false;
+            let mut reads: Vec<((u64, u32), Vec<u8>)> = Vec::with_capacity(r_quorum);
+            let mut last_error = String::new();
+
+            for target in &targets {
+                let addr = match resolve_target_addr(target) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        last_error = e.to_string();
+                        continue;
+                    }
+                };
+                match self.call_addr(addr, OP_POOL_GET, epoch, &payload) {
+                    Ok(body) => {
+                        let (ver, data) = decode_versioned_data(&body);
+                        reads.push((ver, data.to_vec()));
+                        if reads.len() >= r_quorum {
+                            break;
+                        }
+                    }
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
                 }
             }
-        }
 
-        Err(SnodeClientError::AllReplicasFailed {
-            chunk_id,
-            last_error,
-        })
+            if let Some((_, best)) = select_highest_version(reads) {
+                return Ok(best);
+            }
+            if !refreshed && (stale || true) {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error,
+            });
+        }
     }
 
     /// Replicated DELETE routed via `cnode::place_chunk`.
@@ -211,37 +244,50 @@ impl SnodeClient {
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
         let payload = encode_key_payload(pool_id, chunk_id);
-        let epoch = self.map.map_epoch;
         let need = write_quorum(protection);
-        let mut acked = 0usize;
-        let mut last_error = String::new();
+        let mut refreshed = false;
 
-        for target in &targets {
-            let addr = match resolve_target_addr(target) {
-                Ok(a) => a,
-                Err(e) => {
-                    last_error = e.to_string();
-                    continue;
-                }
-            };
-            match self.call_addr(addr, OP_POOL_DELETE, epoch, &payload) {
-                Ok(_) => acked += 1,
-                Err(e) => {
-                    last_error = e.to_string();
+        loop {
+            let targets = place_chunk(&self.map, pool_id, chunk_id, protection)?;
+            let epoch = self.map.map_epoch;
+            let mut acked = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            for target in &targets {
+                let addr = match resolve_target_addr(target) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        last_error = e.to_string();
+                        continue;
+                    }
+                };
+                match self.call_addr(addr, OP_POOL_DELETE, epoch, &payload) {
+                    Ok(_) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
                 }
             }
-        }
 
-        if acked >= need {
-            Ok(acked)
-        } else {
-            Err(SnodeClientError::QuorumNotReached {
+            if acked >= need {
+                return Ok(acked);
+            }
+            if (stale || acked == 0) && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
                 acked,
                 need,
                 last_error,
-            })
+            });
         }
     }
 
@@ -356,6 +402,36 @@ fn write_quorum(protection: &ProtectionSpec) -> usize {
     }
 }
 
+fn read_quorum(protection: &ProtectionSpec) -> usize {
+    match *protection {
+        ProtectionSpec::Replicate { n, w } => (n.saturating_sub(w)).saturating_add(1) as usize,
+        ProtectionSpec::Ec { k, .. } => k as usize,
+    }
+}
+
+fn encode_versioned_data(epoch: u64, seq: u32, data: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(VERSION_HEADER_LEN + data.len());
+    buf.extend_from_slice(VERSION_MAGIC);
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
+    if raw.len() >= VERSION_HEADER_LEN && &raw[..4] == VERSION_MAGIC {
+        let epoch = u64::from_le_bytes(raw[4..12].try_into().expect("8 bytes"));
+        let seq = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+        ((epoch, seq), &raw[VERSION_HEADER_LEN..])
+    } else {
+        ((0, 0), raw)
+    }
+}
+
+fn select_highest_version(reads: Vec<((u64, u32), Vec<u8>)>) -> Option<((u64, u32), Vec<u8>)> {
+    reads.into_iter().max_by_key(|(ver, _)| *ver)
+}
+
 fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20] {
     let mut buf = [0u8; 20];
     buf[..4].copy_from_slice(&pool_id.to_le_bytes());
@@ -441,4 +517,50 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versioned_encode_decode_roundtrip() {
+        let encoded = encode_versioned_data(42, 7, b"hello");
+        assert_eq!(encoded.len(), VERSION_HEADER_LEN + 5);
+        assert_eq!(&encoded[..4], VERSION_MAGIC);
+        let (ver, data) = decode_versioned_data(&encoded);
+        assert_eq!(ver, (42, 7));
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn decode_unversioned_falls_back_to_zero() {
+        let raw = b"legacy unversioned payload";
+        let (ver, data) = decode_versioned_data(raw);
+        assert_eq!(ver, (0, 0));
+        assert_eq!(data, raw);
+    }
+
+    #[test]
+    fn select_highest_version_picks_max_epoch_then_seq() {
+        let reads = vec![
+            ((1, 10), b"old-epoch".to_vec()),
+            ((2, 1), b"newer-epoch-low-seq".to_vec()),
+            ((2, 5), b"newest".to_vec()),
+            ((0, 0), b"unversioned".to_vec()),
+        ];
+        let best = select_highest_version(reads).expect("non-empty");
+        assert_eq!(best.0, (2, 5));
+        assert_eq!(best.1, b"newest");
+    }
+
+    #[test]
+    fn read_quorum_overlaps_write_quorum() {
+        let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+        assert_eq!(read_quorum(&rep32), 2);
+        let rep33 = ProtectionSpec::Replicate { n: 3, w: 3 };
+        assert_eq!(read_quorum(&rep33), 1);
+        let rep31 = ProtectionSpec::Replicate { n: 3, w: 1 };
+        assert_eq!(read_quorum(&rep31), 3);
+    }
 }

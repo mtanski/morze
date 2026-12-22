@@ -268,16 +268,32 @@ impl CnodeClient {
         let start_ms = now_ms();
         let deadline_ms = start_ms.saturating_add(self.timeout_ms);
         let mut req_id: Option<u64> = None;
+        let mut stream_buf: Vec<u8> = Vec::new();
         loop {
             let now = now_ms();
             if req_id.is_none() {
-                match self
-                    .session
-                    .submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
-                {
+                let res = if payload.len() > 8192 {
+                    self.session.submit_stream_idempotent(
+                        op,
+                        0,
+                        0,
+                        payload,
+                        self.timeout_ms,
+                        now,
+                        false,
+                    )
+                } else {
+                    self.session
+                        .submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
+                };
+                match res {
                     Ok(id) => req_id = Some(id),
-                    Err(_) => {
-                        // Handshake may still be in flight; poll and retry.
+                    Err(shinkansen::client::session::SubmitError::Handshake)
+                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {
+                        // Handshake or flow credit may still be settling; poll and retry.
+                    }
+                    Err(e) => {
+                        return Err(CnodeClientError::Submit(format!("{e:?}")));
                     }
                 }
             }
@@ -293,6 +309,19 @@ impl CnodeClient {
                                 return Err(CnodeClientError::UnexpectedReply("chunk"));
                             }
                         }
+                    }
+                    Event::StreamChunk {
+                        request_id, reply, ..
+                    } if Some(request_id) == req_id => match reply {
+                        Reply::Ok { body } | Reply::Chunk { body } => {
+                            stream_buf.extend_from_slice(&body);
+                        }
+                        Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
+                            return Err(CnodeClientError::Rpc { code, message });
+                        }
+                    },
+                    Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
+                        return Ok(stream_buf);
                     }
                     Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
                         return Err(CnodeClientError::Timeout(self.timeout_ms));

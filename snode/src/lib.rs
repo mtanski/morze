@@ -950,6 +950,17 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     limits: shinkansen::config::Limits,
     initial_map_epoch: u64,
 ) -> Session<T> {
+    build_server_with_fence(bearer, fs, trace, limits, initial_map_epoch, 1).0
+}
+
+fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
+    bearer: T,
+    fs: Arc<B>,
+    trace: Option<Arc<TraceRing>>,
+    limits: shinkansen::config::Limits,
+    initial_map_epoch: u64,
+    lane_count: usize,
+) -> (Session<T>, Arc<cluster_caps::LaneEpochFence>) {
     let frames = (limits.max_outstanding_smalls * 4).max(64);
     let mut limits = limits;
     if fs.pipelined() {
@@ -992,22 +1003,26 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     server.add_handler(Box::new(PoolPut {
         fs: fs.clone(),
         table: Arc::clone(&pool_table),
-        fence,
+        fence: Arc::clone(&fence),
+        lane_count,
     }));
     server.add_handler(Box::new(PoolGet {
         fs: fs.clone(),
         table: Arc::clone(&pool_table),
+        lane_count,
     }));
     server.add_handler(Box::new(PoolList {
         fs: fs.clone(),
         table: Arc::clone(&pool_table),
+        lane_count,
     }));
     server.add_handler(Box::new(PoolDelete {
         fs,
         table: pool_table,
+        lane_count,
     }));
 
-    server
+    (server, fence)
 }
 
 /// Pool-scoped chunk RPC opcodes (Stage 3).
@@ -1016,10 +1031,18 @@ pub const OP_POOL_GET: u8 = 0x16;
 pub const OP_POOL_LIST: u8 = 0x17;
 pub const OP_POOL_DELETE: u8 = 0x18;
 
+/// Error code returned when the per-lane RAM fallback pool exceeds its byte cap.
+pub const CODE_RESOURCE_EXHAUSTED: u16 = 0x0FF2;
+
+/// Per-lane byte cap for the RAM fallback `PoolChunkTable` (256 MiB).
+pub const RAM_POOL_CAP_BYTES: usize = 256 * 1024 * 1024;
+
 /// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
 /// One instance is created per lane inside `build_server_with_limits`.
 struct PoolChunkTable {
     map: UnsafeCell<HashMap<(u32, [u8; 16]), Vec<u8>>>,
+    total_bytes: UnsafeCell<usize>,
+    cap_bytes: usize,
 }
 
 // SAFETY: accessed exclusively from the single owning lane thread.
@@ -1027,14 +1050,31 @@ unsafe impl Sync for PoolChunkTable {}
 
 impl PoolChunkTable {
     fn new() -> Self {
+        Self::with_cap(RAM_POOL_CAP_BYTES)
+    }
+
+    fn with_cap(cap_bytes: usize) -> Self {
         Self {
             map: UnsafeCell::new(HashMap::new()),
+            total_bytes: UnsafeCell::new(0),
+            cap_bytes,
         }
     }
 
-    fn put(&self, pool_id: u32, chunk_id: [u8; 16], body: &[u8]) {
+    fn put(&self, pool_id: u32, chunk_id: [u8; 16], body: &[u8]) -> Result<(), ()> {
         // SAFETY: lane-local single-threaded access.
-        unsafe { (*self.map.get()).insert((pool_id, chunk_id), body.to_vec()) };
+        unsafe {
+            let map = &mut *self.map.get();
+            let total = &mut *self.total_bytes.get();
+            let prev_len = map.get(&(pool_id, chunk_id)).map_or(0, Vec::len);
+            let new_total = total.saturating_sub(prev_len).saturating_add(body.len());
+            if new_total > self.cap_bytes {
+                return Err(());
+            }
+            map.insert((pool_id, chunk_id), body.to_vec());
+            *total = new_total;
+        }
+        Ok(())
     }
 
     fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
@@ -1044,7 +1084,16 @@ impl PoolChunkTable {
 
     fn delete(&self, pool_id: u32, chunk_id: &[u8; 16]) -> bool {
         // SAFETY: lane-local single-threaded access.
-        unsafe { (*self.map.get()).remove(&(pool_id, *chunk_id)).is_some() }
+        unsafe {
+            let map = &mut *self.map.get();
+            let total = &mut *self.total_bytes.get();
+            if let Some(removed) = map.remove(&(pool_id, *chunk_id)) {
+                *total = total.saturating_sub(removed.len());
+                true
+            } else {
+                false
+            }
+        }
     }
 
     fn list(&self, pool_id: u32, cursor: &[u8; 16], limit: usize) -> Vec<[u8; 16]> {
@@ -1066,6 +1115,7 @@ struct PoolPut<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     table: Arc<PoolChunkTable>,
     fence: Arc<cluster_caps::LaneEpochFence>,
+    lane_count: usize,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B> {
@@ -1094,9 +1144,13 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
                 Ok(()) => Reply::ok(b"ok".to_vec()).into(),
                 Err(e) => Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into(),
             }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
         } else {
-            self.table.put(pool_id, chunk_id, body);
-            Reply::ok(b"ok".to_vec()).into()
+            match self.table.put(pool_id, chunk_id, body) {
+                Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+                Err(()) => Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into(),
+            }
         }
     }
 }
@@ -1106,6 +1160,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
 struct PoolGet<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     table: Arc<PoolChunkTable>,
+    lane_count: usize,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B> {
@@ -1127,6 +1182,8 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B>
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let res = if self.fs.supports_durable_pools() {
             self.fs.pool_get(pool_id, &chunk_id)
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
         } else {
             Ok(self.table.get(pool_id, &chunk_id))
         };
@@ -1144,6 +1201,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B>
 struct PoolList<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     table: Arc<PoolChunkTable>,
+    lane_count: usize,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B> {
@@ -1172,6 +1230,8 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B
                 Ok(v) => v.into_iter().map(u128::to_le_bytes).collect(),
                 Err(e) => return Reply::err_owned(0x0003, format!("pool_list failed: {e}")).into(),
             }
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
         } else {
             self.table.list(pool_id, &cursor, limit.min(1024))
         };
@@ -1189,6 +1249,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B
 struct PoolDelete<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     table: Arc<PoolChunkTable>,
+    lane_count: usize,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete<B> {
@@ -1210,6 +1271,8 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let res = if self.fs.supports_durable_pools() {
             self.fs.pool_delete(pool_id, &chunk_id)
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
         } else {
             Ok(self.table.delete(pool_id, &chunk_id))
         };
@@ -1374,6 +1437,40 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     stop: Arc<AtomicBool>,
     initial_map_epoch: u64,
 ) -> io::Result<Lane> {
+    spawn_lane_steered_with_epoch(
+        bearer,
+        fs,
+        local,
+        lane,
+        lane_count,
+        trace,
+        dump,
+        limits,
+        profile,
+        stop,
+        initial_map_epoch,
+        None,
+    )
+}
+
+/// Like `spawn_lane_steered`, with an optional shared `map_epoch` atomic
+/// polled once per `LaneTask::poll` round so all `K` lanes advance their
+/// per-lane `LaneEpochFence` without touching atomics on the per-op path.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_lane_steered_with_epoch<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
+    bearer: T,
+    fs: Arc<B>,
+    local: SocketAddr,
+    lane: usize,
+    lane_count: usize,
+    trace: Option<Arc<TraceRing>>,
+    dump: Arc<AtomicBool>,
+    limits: shinkansen::config::Limits,
+    profile: bool,
+    stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
+    shared_epoch: Option<Arc<AtomicU64>>,
+) -> io::Result<Lane> {
     let port = local.port();
     let fs_flush = Arc::clone(&fs);
     // The lane's ONE ring, if the bearer runs on one (a plain
@@ -1400,8 +1497,14 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     let rounds_idle_in = Arc::clone(&rounds_idle);
     let rx_errors_in = Arc::clone(&rx_errors);
     let tx_failed_in = Arc::clone(&tx_failed);
-    let mut server =
-        build_server_with_limits(bearer, fs, trace.clone(), limits, initial_map_epoch);
+    let (mut server, fence) = build_server_with_fence(
+        bearer,
+        fs,
+        trace.clone(),
+        limits,
+        initial_map_epoch,
+        lane_count,
+    );
     if lane_count > 1 {
         server.set_lane_steering(lane, lane_count);
     }
@@ -1492,6 +1595,8 @@ pub fn spawn_lane_steered<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         reactor.spawn(LaneTask {
             server,
             fs: fs_flush,
+            fence: Some(fence),
+            shared_epoch,
             profile,
             lane,
             trace,
@@ -1569,6 +1674,8 @@ pub const SPIN_ROUNDS_AFTER_WORK: u32 = 4;
 struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     server: Session<T>,
     fs: Arc<B>,
+    fence: Option<Arc<cluster_caps::LaneEpochFence>>,
+    shared_epoch: Option<Arc<AtomicU64>>,
     profile: bool,
     lane: usize,
     /// The lane event ring (None = off): the same Arc the session,
@@ -1680,6 +1787,14 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                 for (seq, r) in t.iter() {
                     eprintln!("trace: {}", t.format(seq, r));
                 }
+            }
+        }
+        // Sync the per-lane epoch fence once per round (never per op)
+        // when multi-lane `snode` shares a control-loop epoch atomic.
+        if let (Some(shared), Some(fence)) = (&self.shared_epoch, &self.fence) {
+            let ep = shared.load(Ordering::Acquire);
+            if ep > fence.installed() {
+                let _ = fence.install(ep);
             }
         }
         // A round that produced events did work: keep the lane
@@ -2515,6 +2630,8 @@ mod tests {
         let task = LaneTask {
             server,
             fs: Arc::new(MemFs::new()),
+            fence: None,
+            shared_epoch: None,
             profile: false,
             lane: 0,
             trace: None,
@@ -2907,6 +3024,8 @@ mod tests {
         let task = LaneTask {
             server,
             fs,
+            fence: None,
+            shared_epoch: None,
             profile: false,
             lane: 0,
             trace: Some(Arc::clone(&trace)),
@@ -3100,16 +3219,23 @@ mod tests {
             fs: Arc::clone(&fs),
             table: Arc::clone(&table),
             fence: Arc::clone(&fence),
+            lane_count: 1,
         };
         let mut get = PoolGet {
             fs: Arc::clone(&fs),
             table: Arc::clone(&table),
+            lane_count: 1,
         };
         let mut list = PoolList {
             fs: Arc::clone(&fs),
             table: Arc::clone(&table),
+            lane_count: 1,
         };
-        let mut del = PoolDelete { fs, table };
+        let mut del = PoolDelete {
+            fs,
+            table,
+            lane_count: 1,
+        };
         let make_req = |op, epoch, payload| Request {
             op,
             flags: 0,
@@ -3187,5 +3313,21 @@ mod tests {
             HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"pool-two"),
             other => panic!("expected pool-two after pool-1 delete, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ram_pool_byte_cap_enforced() {
+        let table = PoolChunkTable::with_cap(16);
+        let id1 = [1u8; 16];
+        let id2 = [2u8; 16];
+        // Fits within 16-byte cap.
+        assert!(table.put(1, id1, b"0123456789").is_ok());
+        // Adding 7 bytes would exceed 16 -> rejected.
+        assert!(table.put(1, id2, b"abcdefg").is_err());
+        // Overwriting id1 with 16 bytes fits (replaces 10 bytes).
+        assert!(table.put(1, id1, b"0123456789abcdef").is_ok());
+        // Deleting id1 frees its bytes.
+        assert!(table.delete(1, &id1));
+        assert!(table.put(1, id2, b"abcdefg").is_ok());
     }
 }

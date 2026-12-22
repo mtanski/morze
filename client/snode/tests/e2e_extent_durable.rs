@@ -122,6 +122,7 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
                 addr: format!("127.0.0.1:{}", cnode_ports[2]),
             },
         ],
+        auth_token: None,
     };
     let anchor_path = tmp_dir.join("anchor.json");
     anchor.save(&anchor_path).expect("save anchor.json");
