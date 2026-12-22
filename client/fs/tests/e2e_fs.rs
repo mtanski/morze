@@ -408,3 +408,189 @@ fn e2e_fsck_gc_reclaims_stranded_chunks() {
     let _ = cnode_handle.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_fs_client_pool_concurrent_cached_reads() {
+    use std::sync::Arc;
+    use morze_fs_client::{FsClientError, FsClientPool};
+
+    let snode_bin = bin_path("snode");
+    assert!(
+        snode_bin.exists(),
+        "build snode release binary first: {}",
+        snode_bin.display()
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("morze_fs_pool_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Spawn 1 CnodeServer.
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0xF570_0001_0002_0003,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+        }],
+        auth_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    let cnode_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
+    let mut cnode_handle = CnodeServer::spawn(CnodeConfig::new(
+        1,
+        anchor.clone(),
+        tmp_dir.join("cnode-1.redb"),
+        cnode_addr,
+    ))
+    .expect("spawn CnodeServer");
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode failed to elect leader");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2. Spawn 3 RAM-backed snode processes across 3 racks.
+    let mut snodes = ChildGuard(Vec::new());
+    for i in 1..=3u64 {
+        let port = free_udp_port();
+        let child = Command::new(&snode_bin)
+            .args([
+                "--bind-ip",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--lanes",
+                "1",
+                "--mem",
+                "--cnode-anchor",
+                anchor_path.to_str().unwrap(),
+                "--node-id",
+                &i.to_string(),
+                "--rack",
+                &format!("rack-{i}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn snode");
+        snodes.0.push(child);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 3 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "not all 3 snodes registered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // 3. Create pool 1 (Replicate 3/2, rack domain).
+    let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: rep32.clone(),
+        allowed_protections: vec![rep32],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+    };
+    cnode_client
+        .create_pool(1, "fs-pool-cache".to_string(), policy, 64)
+        .expect("create pool 1");
+
+    // 4. Spawn 1 LfsServer instance.
+    let lfs1_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
+    let mut lfs1 = LfsServer::spawn(LfsConfig::new(1, anchor.clone(), lfs1_addr))
+        .expect("spawn lfsnode 1");
+
+    let pool = Arc::new(FsClientPool::from_anchor(anchor.clone(), 4));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(nodes) = pool.with_client(|c| c.discover_nodes()) {
+            if nodes.len() == 1 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "lfsnode did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    pool.with_client(|c| c.init_root(1)).expect("init_root");
+
+    // 5. Write initial file and prime cache.
+    let payload: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+    let written = pool
+        .put_file("/cached.bin", &payload, None)
+        .expect("put_file /cached.bin");
+    assert_eq!(written, payload.len() as u64);
+
+    let full = pool
+        .read_range_cached("/cached.bin", 0, payload.len())
+        .expect("prime cached read");
+    assert_eq!(full, payload);
+
+    // 6. 4 concurrent threads reading overlapping slices through the cached pool.
+    let mut handles = Vec::new();
+    for tid in 0..4usize {
+        let pool_c = Arc::clone(&pool);
+        let expected = payload.clone();
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..8usize {
+                let off = ((tid * 512 + iter * 137) % (expected.len() - 256)) as u64;
+                let len = 256usize;
+                let got = pool_c
+                    .read_range_cached("/cached.bin", off, len)
+                    .expect("concurrent read_range_cached");
+                assert_eq!(got, &expected[off as usize..off as usize + len]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("reader thread panicked");
+    }
+
+    // 7. Verify cache invalidation on unlink.
+    pool.unlink("/cached.bin").expect("unlink /cached.bin");
+    match pool.read_range_cached("/cached.bin", 0, 16) {
+        Err(FsClientError::NotFound(_)) => {}
+        other => panic!("expected NotFound after unlink, got {other:?}"),
+    }
+
+    // 8. Verify cache invalidation and fresh data after put_file.
+    let updated = b"freshly replaced payload after unlink".to_vec();
+    pool.put_file("/cached.bin", &updated, None)
+        .expect("put_file updated /cached.bin");
+    let got_updated = pool
+        .read_range_cached("/cached.bin", 0, updated.len())
+        .expect("read updated /cached.bin");
+    assert_eq!(got_updated, updated);
+
+    // Overwrite in place and verify cache invalidates stale extents.
+    let replaced = b"second overwrite payload!".to_vec();
+    pool.put_file("/cached.bin", &replaced, None)
+        .expect("put_file replaced /cached.bin");
+    let got_replaced = pool
+        .read_range_cached("/cached.bin", 0, replaced.len())
+        .expect("read replaced /cached.bin");
+    assert_eq!(got_replaced, replaced);
+
+    lfs1.join();
+    drop(snodes);
+    cnode_handle.stop();
+    let _ = cnode_handle.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

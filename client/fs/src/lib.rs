@@ -1,7 +1,9 @@
 //! High-level client library for the `morze` distributed filesystem (`lfsnode` + `snode`).
 
 pub mod log_adapter;
+pub mod pool;
 pub use log_adapter::LfsManifestStore;
+pub use pool::{CachedFile, FsClientPool, PooledFsClient};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -1440,7 +1442,7 @@ impl FsClient {
     }
 }
 
-fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
+pub(crate) fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
     match p {
         FsProtectionSpec::Replicate { n, w } => ProtectionSpec::Replicate { n: *n, w: *w },
         FsProtectionSpec::Ec { k, m, stripe_unit } => ProtectionSpec::Ec {
@@ -1452,7 +1454,7 @@ fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
     }
 }
 
-fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
+pub(crate) fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
     match p {
         ProtectionSpec::Replicate { n, w } => FsProtectionSpec::Replicate { n: *n, w: *w },
         ProtectionSpec::Ec { k, m, stripe_unit } => FsProtectionSpec::Ec {

@@ -11,7 +11,7 @@ use cnode::wire::{Anchor, AnchorPeer};
 use cnode::ChunkId;
 use lfsnode::model::{AppendCommitMode, InodeKind};
 use morze_cnode_client::CnodeClientError;
-use morze_fs_client::{AppendHandle, AppendOpts, FsClient, FsClientError, ReadHandle};
+use morze_fs_client::{AppendHandle, AppendOpts, FsClient, FsClientError, FsClientPool, ReadHandle};
 use morze_snode_client::{SnodeClient, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED};
 
 const CODE_NOT_FOUND: u16 = 0x0ff8; // shinkansen::rpc::dispatch::CODE_NOT_FOUND
@@ -101,6 +101,7 @@ fn run_ptr<T, F: FnOnce() -> Result<*mut T, String>>(f: F) -> *mut T {
 }
 
 pub struct MorzeFsClient(FsClient);
+pub struct MorzeFsPool(FsClientPool);
 pub struct MorzeAppendHandle(AppendHandle);
 pub struct MorzeReadHandle(ReadHandle);
 pub struct MorzeSnodeClient(SnodeClient);
@@ -918,6 +919,123 @@ pub unsafe extern "C" fn morze_read_close(h: *mut MorzeReadHandle) {
             }
         }
     }));
+}
+
+/// # Safety
+/// `anchor_path` must be null or a valid, null-terminated C string.
+/// `out_pool` must be null or a valid, writable pointer to a `MorzeFsPool*`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_open(
+    anchor_path: *const c_char,
+    max_clients: usize,
+    out_pool: *mut *mut MorzeFsPool,
+) -> i32 {
+    run_i32(|| {
+        let path = cstr_arg(anchor_path, "anchor_path")?;
+        let out = mut_ref(out_pool, "out_pool")?;
+        let anchor = Anchor::load(path)
+            .map_err(|e| (MORZE_ERR_IO, format!("failed to load anchor: {e}")))?;
+        let pool = FsClientPool::from_anchor(anchor, max_clients);
+        *out = Box::into_raw(Box::new(MorzeFsPool(pool)));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` not freed elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_close(pool: *mut MorzeFsPool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !pool.is_null() {
+            unsafe {
+                drop(Box::from_raw(pool));
+            }
+        }
+    }));
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads for concurrent calls). `path` must be null or a valid, null-terminated C string.
+/// `dst` must be writable for `len` bytes when `len > 0`. `out_read` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_read_range(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        if len > 0 && dst.is_null() {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                format!("dst is null with non-zero len={len}"),
+            ));
+        }
+        let data = pool.0.read_range_cached(path, offset, len).map_err(fs_err)?;
+        let copy_len = data.len().min(len);
+        if !out_read.is_null() {
+            unsafe { *out_read = copy_len };
+        }
+        if copy_len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), dst, copy_len);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string. `data` must be readable
+/// for `len` bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_put_file(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        let slice = slice_arg(data, len, "data")?;
+        let _ = pool.0.put_file(path, slice, None).map_err(fs_err)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_reencode_file(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    k: u8,
+    m: u8,
+    stripe_unit: u32,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        let target = ProtectionSpec::Ec { k, m, stripe_unit };
+        pool.0.reencode_file(path, target).map_err(fs_err)
+    })
 }
 
 /// # Safety

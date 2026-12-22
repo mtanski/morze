@@ -435,6 +435,81 @@ inline Result<ReadHandle> FsClient::open_read(const std::string& path) {
     return ReadHandle(h);
 }
 
+class FsPool {
+public:
+    FsPool() noexcept : ptr_(nullptr) {}
+    explicit FsPool(MorzeFsPool* ptr) noexcept : ptr_(ptr) {}
+
+    FsPool(const FsPool&) = delete;
+    FsPool& operator=(const FsPool&) = delete;
+
+    FsPool(FsPool&& other) noexcept : ptr_(other.ptr_) {
+        other.ptr_ = nullptr;
+    }
+
+    FsPool& operator=(FsPool&& other) noexcept {
+        if (this != &other) {
+            close();
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
+
+    ~FsPool() noexcept { close(); }
+
+    void close() noexcept {
+        if (ptr_ != nullptr) {
+            morze_pool_close(ptr_);
+            ptr_ = nullptr;
+        }
+    }
+
+    MorzeFsPool* raw() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    static Result<FsPool> open(const std::string& anchor_path, size_t max_clients) {
+        MorzeFsPool* ptr = nullptr;
+        int32_t rc = morze_pool_open(anchor_path.c_str(), max_clients, &ptr);
+        if (rc != MORZE_OK || !ptr) {
+            return detail::last_error(rc != MORZE_OK ? rc : MORZE_ERR_IO);
+        }
+        return FsPool(ptr);
+    }
+
+    Result<size_t> read_range(
+        const std::string& path,
+        uint64_t offset,
+        std::span<uint8_t> dst
+    ) const {
+        size_t out_read = 0;
+        int32_t rc = morze_pool_read_range(
+            ptr_, path.c_str(), offset, dst.data(), dst.size(), &out_read);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return out_read;
+    }
+
+    Result<void> put_file(const std::string& path, std::span<const uint8_t> data) const {
+        int32_t rc = morze_pool_put_file(ptr_, path.c_str(), data.data(), data.size());
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<void> reencode_file(
+        const std::string& path,
+        uint8_t k,
+        uint8_t m,
+        uint32_t stripe_unit
+    ) const {
+        int32_t rc = morze_pool_reencode_file(ptr_, path.c_str(), k, m, stripe_unit);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+private:
+    MorzeFsPool* ptr_;
+};
+
 class SnodeClient {
 public:
     SnodeClient() noexcept : ptr_(nullptr) {}

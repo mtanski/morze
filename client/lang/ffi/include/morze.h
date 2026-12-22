@@ -54,6 +54,7 @@ enum {
 };
 
 typedef struct MorzeFsClient MorzeFsClient;
+typedef struct MorzeFsPool MorzeFsPool;
 typedef struct MorzeAppendHandle MorzeAppendHandle;
 typedef struct MorzeReadHandle MorzeReadHandle;
 typedef struct MorzeSnodeClient MorzeSnodeClient;
@@ -128,6 +129,13 @@ MorzeReadHandle* morze_read_open(MorzeFsClient* fs, const char* path);
 uint64_t morze_read_size(const MorzeReadHandle* h);
 int32_t morze_read_at(const MorzeReadHandle* h, MorzeFsClient* fs, uint64_t offset, uint8_t* dst, size_t len, size_t* out_read);
 void morze_read_close(MorzeReadHandle* h);
+
+/* Thread-safe pooled filesystem client (immutable extent cache) */
+int32_t morze_pool_open(const char* anchor_path, size_t max_clients, MorzeFsPool** out_pool);
+void morze_pool_close(MorzeFsPool* pool);
+int32_t morze_pool_read_range(MorzeFsPool* pool, const char* path, uint64_t offset, uint8_t* dst, size_t len, size_t* out_read);
+int32_t morze_pool_put_file(MorzeFsPool* pool, const char* path, const uint8_t* data, size_t len);
+int32_t morze_pool_reencode_file(MorzeFsPool* pool, const char* path, uint8_t k, uint8_t m, uint32_t stripe_unit);
 
 /* Raw snode client */
 MorzeSnodeClient* morze_snode_open_anchor(const char* anchor_path);
