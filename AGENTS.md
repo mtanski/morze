@@ -43,3 +43,32 @@ project code does, including the examples.
 A test binary that grew to 23 GiB once OOM-killed the whole session.
 Never run project code bare, and never widen a
 limit to make a failing run pass: report the failure.
+
+## Hot-path discipline (shared-nothing, no mutexes)
+- Do NOT put `Mutex`, `RwLock`, or cross-thread atomics on per-lane hot paths.
+  Lane-owned state uses `UnsafeCell` + `unsafe impl Sync` (one instance per
+  lane thread, mirroring `DiskFs` and `ExtentFs`). Use lock-free `rtrb` SPSC
+  rings for background-thread handoff (e.g., `UnitManager`).
+- Do NOT allocate a fresh `Vec` per round or per op on hot paths. Reuse
+  scratch buffers (`poll_completions_into`, `poll_read_completions_into`,
+  `drain_completions_into`).
+
+## Deliverables vs. harnesses
+- Harnesses, tests, models, and microbenchmarks validate the deliverable — they
+  are NOT the deliverable. Always wire new features end-to-end into the real
+  binaries (`snode`, `snode-bench`, `snode-fsck`).
+- Delete superseded prototypes once the real path replaces them.
+- Keep local review notes (`/REVIEW.md`) untracked and out of git history.
+
+## Performance regression gate
+- Benchmark before and after any hot-path change using the real binaries
+  (`scripts/lane-ceiling.sh` and multi-lane `snode` + `snode-bench`).
+- Report ops/s, GB/s, p99 latency, and error counts (`failed`, `rx_errors`,
+  `tx_failed`, `lane_flush_failed`) honestly. Never silently regress.
+
+## Harnesses, models & hardware safety
+- Add unit tests, torture/chaos tests, and update Quint models (`models/`)
+  whenever changing state machines, durability ordering, or wire protocols.
+- Never touch any raw block device other than `/dev/nvme0n1p4`. Always verify
+  `findmnt /dev/nvme0n1p4` is empty before writing, and keep SSD writes
+  minimal (populate once, then use `--get-only`).

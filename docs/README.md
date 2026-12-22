@@ -22,6 +22,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [network/sequential-ids.md](network/sequential-ids.md) | Sequential request ids and the dedup window | |
 | [reactor/reactor.md](reactor/reactor.md) | Thread-per-core reactor | R1 |
 | [design/metadata-store-v2.md](design/metadata-store-v2.md) | `SegmentStore` + `RedbMetaStore`: layout, barrier ordering, `MetaStore` trait, GC/scrub, torture suite T1-T7, and `flush.qnt` | 1-6 |
+| [design/multi-lane-storage.md](design/multi-lane-storage.md) | Multi-lane fixed-unit storage: `M` shard regions, async `UnitManager`, `DriveCaps`, single-port steering, and chunk RPC | 1-7 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
 
