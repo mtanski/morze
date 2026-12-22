@@ -958,9 +958,203 @@ pub fn build_server_with_limits<B: FsBackend + ?Sized, T: Bearer>(
     }));
 
     server.add_handler(Box::new(ListChunks { fs: fs.clone(), trace }));
-    server.add_handler(Box::new(InstallEpoch { fence }));
+    server.add_handler(Box::new(InstallEpoch { fence: Arc::clone(&fence) }));
+
+    let pool_table = Arc::new(PoolChunkTable::new());
+    server.add_handler(Box::new(PoolPut {
+        table: Arc::clone(&pool_table),
+        fence,
+    }));
+    server.add_handler(Box::new(PoolGet {
+        table: Arc::clone(&pool_table),
+    }));
+    server.add_handler(Box::new(PoolList {
+        table: Arc::clone(&pool_table),
+    }));
+    server.add_handler(Box::new(PoolDelete {
+        table: pool_table,
+    }));
 
     server
+}
+
+/// Pool-scoped chunk RPC opcodes (Stage 3).
+pub const OP_POOL_PUT: u8 = 0x15;
+pub const OP_POOL_GET: u8 = 0x16;
+pub const OP_POOL_LIST: u8 = 0x17;
+pub const OP_POOL_DELETE: u8 = 0x18;
+
+/// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
+/// One instance is created per lane inside `build_server_with_limits`.
+struct PoolChunkTable {
+    map: UnsafeCell<HashMap<(u32, [u8; 16]), Vec<u8>>>,
+}
+
+// SAFETY: accessed exclusively from the single owning lane thread.
+unsafe impl Sync for PoolChunkTable {}
+
+impl PoolChunkTable {
+    fn new() -> Self {
+        Self {
+            map: UnsafeCell::new(HashMap::new()),
+        }
+    }
+
+    fn put(&self, pool_id: u32, chunk_id: [u8; 16], body: &[u8]) {
+        // SAFETY: lane-local single-threaded access.
+        unsafe { (*self.map.get()).insert((pool_id, chunk_id), body.to_vec()) };
+    }
+
+    fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe { (*self.map.get()).get(&(pool_id, *chunk_id)).cloned() }
+    }
+
+    fn delete(&self, pool_id: u32, chunk_id: &[u8; 16]) -> bool {
+        // SAFETY: lane-local single-threaded access.
+        unsafe { (*self.map.get()).remove(&(pool_id, *chunk_id)).is_some() }
+    }
+
+    fn list(&self, pool_id: u32, cursor: &[u8; 16], limit: usize) -> Vec<[u8; 16]> {
+        // SAFETY: lane-local single-threaded access.
+        let map = unsafe { &*self.map.get() };
+        let mut ids: Vec<[u8; 16]> = map
+            .keys()
+            .filter_map(|(p, id)| if *p == pool_id && id > cursor { Some(*id) } else { None })
+            .collect();
+        ids.sort();
+        ids.truncate(limit);
+        ids
+    }
+}
+
+/// Pool-scoped PUT handler (tag `0x15`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][body...]`.
+struct PoolPut {
+    table: Arc<PoolChunkTable>,
+    fence: Arc<cluster_caps::LaneEpochFence>,
+}
+
+impl shinkansen::rpc::dispatch::RpcHandler for PoolPut {
+    fn name(&self) -> &'static str {
+        "pool_put"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_PUT
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() < 20 {
+            return Reply::err(0x0001, "pool_put expects [pool_id:4][chunk_id:16][body]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let body = &req.payload[20..];
+        self.table.put(pool_id, chunk_id, body);
+        Reply::ok(b"ok".to_vec()).into()
+    }
+}
+
+/// Pool-scoped GET handler (tag `0x16`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+struct PoolGet {
+    table: Arc<PoolChunkTable>,
+}
+
+impl shinkansen::rpc::dispatch::RpcHandler for PoolGet {
+    fn name(&self) -> &'static str {
+        "pool_get"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_GET
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 20 {
+            return Reply::err(0x0001, "pool_get expects [pool_id:4][chunk_id:16]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        match self.table.get(pool_id, &chunk_id) {
+            Some(data) => Reply::ok(data).into(),
+            None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+        }
+    }
+}
+
+/// Pool-scoped LIST handler (tag `0x17`).
+/// Payload: `[pool_id: u32 LE][cursor: 16 bytes][limit: u32 LE]`.
+/// Response: `[count: u32 LE][id: 16 bytes]...`.
+struct PoolList {
+    table: Arc<PoolChunkTable>,
+}
+
+impl shinkansen::rpc::dispatch::RpcHandler for PoolList {
+    fn name(&self) -> &'static str {
+        "pool_list"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_LIST
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 24 {
+            return Reply::err(0x0001, "pool_list expects [pool_id:4][cursor:16][limit:4]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let cursor: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let limit = u32::from_le_bytes(req.payload[20..24].try_into().unwrap()) as usize;
+        let ids = self.table.list(pool_id, &cursor, limit.min(1024));
+        let mut out = Vec::with_capacity(4 + ids.len() * 16);
+        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for id in ids {
+            out.extend_from_slice(&id);
+        }
+        Reply::ok(out).into()
+    }
+}
+
+/// Pool-scoped DELETE handler (tag `0x18`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+struct PoolDelete {
+    table: Arc<PoolChunkTable>,
+}
+
+impl shinkansen::rpc::dispatch::RpcHandler for PoolDelete {
+    fn name(&self) -> &'static str {
+        "pool_delete"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_DELETE
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 20 {
+            return Reply::err(0x0001, "pool_delete expects [pool_id:4][chunk_id:16]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        if self.table.delete(pool_id, &chunk_id) {
+            Reply::ok(b"ok".to_vec()).into()
+        } else {
+            Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+        }
+    }
 }
 
 pub fn fnv1a(id: &[u8; 16]) -> u64 {
@@ -2829,6 +3023,101 @@ mod tests {
                 assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
             }
             other => panic!("expected CODE_STALE_EPOCH installing epoch=3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pool_scoped_handlers_and_epoch_fencing() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let table = Arc::new(PoolChunkTable::new());
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(2));
+        let mut put = PoolPut {
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+        };
+        let mut get = PoolGet {
+            table: Arc::clone(&table),
+        };
+        let mut list = PoolList {
+            table: Arc::clone(&table),
+        };
+        let mut del = PoolDelete { table };
+        let make_req = |op, epoch, payload| Request {
+            op,
+            flags: 0,
+            tenant: 0,
+            epoch,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload,
+            segments: None,
+        };
+        let id = [0xAAu8; 16];
+
+        // Stale epoch rejected on 0x15.
+        let mut put1 = Vec::new();
+        put1.extend_from_slice(&1u32.to_le_bytes());
+        put1.extend_from_slice(&id);
+        put1.extend_from_slice(b"pool-one");
+        match put.handle(&make_req(OP_POOL_PUT, 1, &put1)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+                assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+            }
+            other => panic!("expected CODE_STALE_EPOCH, got {other:?}"),
+        }
+
+        // Write same chunk_id into pool 1 and pool 2.
+        match put.handle(&make_req(OP_POOL_PUT, 2, &put1)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok for pool 1 put, got {other:?}"),
+        }
+        let mut put2 = Vec::new();
+        put2.extend_from_slice(&2u32.to_le_bytes());
+        put2.extend_from_slice(&id);
+        put2.extend_from_slice(b"pool-two");
+        match put.handle(&make_req(OP_POOL_PUT, 2, &put2)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok for pool 2 put, got {other:?}"),
+        }
+
+        // Pool isolation on GET.
+        let mut key1 = Vec::new();
+        key1.extend_from_slice(&1u32.to_le_bytes());
+        key1.extend_from_slice(&id);
+        match get.handle(&make_req(OP_POOL_GET, 0, &key1)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"pool-one"),
+            other => panic!("expected pool-one, got {other:?}"),
+        }
+        let mut key2 = Vec::new();
+        key2.extend_from_slice(&2u32.to_le_bytes());
+        key2.extend_from_slice(&id);
+        match get.handle(&make_req(OP_POOL_GET, 0, &key2)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"pool-two"),
+            other => panic!("expected pool-two, got {other:?}"),
+        }
+
+        // LIST pool 1 returns only 1 chunk.
+        let mut list1 = Vec::new();
+        list1.extend_from_slice(&1u32.to_le_bytes());
+        list1.extend_from_slice(&[0u8; 16]);
+        list1.extend_from_slice(&10u32.to_le_bytes());
+        match list.handle(&make_req(OP_POOL_LIST, 0, &list1)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()), 1);
+                assert_eq!(&body[4..20], &id);
+            }
+            other => panic!("expected list result, got {other:?}"),
+        }
+
+        // DELETE pool 1 leaves pool 2 intact.
+        match del.handle(&make_req(OP_POOL_DELETE, 0, &key1)) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok on delete, got {other:?}"),
+        }
+        match get.handle(&make_req(OP_POOL_GET, 0, &key2)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"pool-two"),
+            other => panic!("expected pool-two after pool-1 delete, got {other:?}"),
         }
     }
 }

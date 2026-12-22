@@ -190,6 +190,18 @@ struct Cli {
     /// Path MTU override (1280..=65536)
     #[arg(long, value_parser = parse_mtu)]
     mtu: Option<u32>,
+
+    /// Optional cnode anchor JSON path to enable off-lane registration & epoch sync
+    #[arg(long)]
+    cnode_anchor: Option<PathBuf>,
+
+    /// Node ID advertised to cnode when --cnode-anchor is set
+    #[arg(long, default_value_t = 1)]
+    node_id: u64,
+
+    /// Rack failure-domain label advertised to cnode when --cnode-anchor is set
+    #[arg(long, default_value = "rack-0")]
+    rack: String,
 }
 
 fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String> {
@@ -1197,6 +1209,12 @@ fn main() {
         return;
     }
 
+    let cnode_anchor = cli.cnode_anchor.clone();
+    let cnode_node_id = cli.node_id;
+    let cnode_rack = cli.rack.clone();
+    let cnode_lanes = cli.lanes.max(1) as u32;
+    let cnode_initial_epoch = cli.map_epoch;
+
     let (cfg, mtu_override, bearer_kind) = match resolve_cli(cli) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -1430,6 +1448,28 @@ fn main() {
     );
     let _ = std::io::stdout().flush();
 
+    if let Some(anchor_path) = cnode_anchor {
+        let ctrl_stop = Arc::clone(&stop);
+        let ctrl_bind_ip = cfg.bind_ip.clone();
+        let ctrl_port = bound.port();
+        let ctrl_local_addr = bound;
+        let _ = std::thread::Builder::new()
+            .name("snode-cnode-ctrl".to_string())
+            .spawn(move || {
+                run_cnode_control_loop(
+                    anchor_path,
+                    cnode_node_id,
+                    cnode_rack,
+                    ctrl_bind_ip,
+                    ctrl_port,
+                    ctrl_local_addr,
+                    cnode_lanes,
+                    cnode_initial_epoch,
+                    ctrl_stop,
+                );
+            });
+    }
+
     if lane.handle.join().is_err() {
         // The lane panicked: a bug, not a signal. Dump the ring
         // first -- its tail is the evidence -- then fail the
@@ -1535,6 +1575,120 @@ fn main() {
             drop(backend);
             eprintln!("snode: shutdown flush/sync failed: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn send_local_install_epoch(local_addr: SocketAddr, epoch: u64) {
+    let bind_addr: SocketAddr = if local_addr.is_ipv6() {
+        "[::1]:0".parse().unwrap()
+    } else {
+        "127.0.0.1:0".parse().unwrap()
+    };
+    let Ok(bearer) = BatchIoUring::bind(bind_addr, 65_507) else {
+        return;
+    };
+    let mut client = shinkansen::client::Session::client(
+        bearer,
+        shinkansen::transport::Budget::new(16, 4096),
+        local_addr,
+    );
+    let payload = epoch.to_le_bytes();
+    let start = now_ms();
+    if client.submit_small(0x13, 0, 0, &payload, 2_000, start, false).is_ok() {
+        for _ in 0..200 {
+            let events = client.poll(now_ms());
+            if !events.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cnode_control_loop(
+    anchor_path: PathBuf,
+    node_id: u64,
+    rack: String,
+    bind_ip: String,
+    udp_port: u16,
+    local_addr: SocketAddr,
+    lanes: u32,
+    initial_epoch: u64,
+    stop: Arc<AtomicBool>,
+) {
+    use cnode::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain};
+    use cnode::wire::Anchor;
+    use diskio::DeviceClass;
+    use morze_cnode_client::CnodeClient;
+
+    let anchor = match Anchor::load(&anchor_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("snode-cnode-ctrl: failed to load anchor {}: {e}", anchor_path.display());
+            return;
+        }
+    };
+    let mut client = match CnodeClient::from_anchor(&anchor) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("snode-cnode-ctrl: failed to connect to cnode: {e}");
+            return;
+        }
+    };
+
+    let device = DeviceRecord {
+        device_id: node_id.saturating_mul(1000).saturating_add(1),
+        udp_port,
+        caps: DriveCaps {
+            device_class: DeviceClass::Nvme,
+            alloc_unit_bytes: 16 * 1024 * 1024,
+            lanes: lanes.max(1) as u8,
+        },
+        shard_count: lanes.max(1) as u16,
+        capacity_bytes: 1024 * 1024 * 1024,
+        used_bytes: 0,
+        state: DeviceState::In,
+    };
+    let failure_domain = FailureDomain(vec![
+        ("rack".to_string(), rack),
+        ("host".to_string(), node_id.to_string()),
+    ]);
+    let mut last_installed_epoch = initial_epoch;
+    if let Ok(ep) = client.register_node(
+        node_id,
+        bind_ip,
+        failure_domain,
+        vec![device],
+        now_ms().saturating_add(10_000),
+    ) {
+        if ep > last_installed_epoch {
+            send_local_install_epoch(local_addr, ep);
+            last_installed_epoch = ep;
+        }
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        for _ in 0..20 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let lease_until_ms = now_ms().saturating_add(10_000);
+        if let Ok(ep) = client.heartbeat(node_id, lease_until_ms, Vec::new()) {
+            if ep > last_installed_epoch {
+                send_local_install_epoch(local_addr, ep);
+                last_installed_epoch = ep;
+            }
         }
     }
 }
