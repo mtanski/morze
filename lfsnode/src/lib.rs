@@ -9,7 +9,9 @@ pub mod fsck;
 pub mod log_bridge;
 pub mod lsm_shard;
 pub mod lsm_store;
+pub mod metrics;
 pub mod model;
+pub mod server;
 pub mod shard;
 pub mod shard_table;
 pub mod snode_store;
@@ -27,6 +29,8 @@ pub use lsm_shard::{
     apply_wal_op, request_shard_id, select_child_shard_for_least_loaded_lane, BatchOutcome,
     HeatTracker, HotCache, InFlightBatch, LsmShard, PendingMutation, ReplyTarget, SplitCandidate,
 };
+pub use metrics::{LaneMetrics, MetricsRegistry, RunningMetricsServer};
+pub use server::{LfsConfig, LfsHandle, LfsServer, DEFAULT_MAX_CACHED_INODES, DEFAULT_WAL_CHECKPOINT_BYTES};
 pub use lsm_store::{
     applied_lsn_key, cas_lsm_manifest, cas_lsm_wal_state, decode_dirent_key, decode_extent_key,
     decode_inode_key, decode_lsm_manifest, dirent_key, dirent_prefix, encode_lsm_manifest,

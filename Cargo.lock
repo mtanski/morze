@@ -667,15 +667,26 @@ name = "lfsnode"
 version = "0.1.0"
 dependencies = [
  "capnp",
+ "clap",
  "crc32fast",
+ "io-uring",
+ "laneio",
+ "libc",
+ "morze-cli-args",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-lfs-proto",
  "morze-log",
+ "morze-logging",
  "morze-lsm",
+ "morze-metrics",
  "morze-snode-client",
+ "reactor",
+ "rtrb",
  "serde",
  "serde_json",
+ "shinkansen",
+ "signal-hook",
  "thiserror 2.0.27",
 ]
 

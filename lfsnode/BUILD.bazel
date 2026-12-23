@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel:defs.bzl", "morze_integration_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -19,25 +19,63 @@ _LFSNODE_ALIASES = {
 
 _LFSNODE_DEPS = [
     "//blocks/log",
+    "//blocks/logging",
     "//blocks/lsm",
+    "//blocks/metrics",
+    "//client/cli-args:cli_args",
     "//client/cnode",
     "//client/snode",
+    "//laneio",
     "//proto/cnode",
     "//proto/lfsnode",
+    "//reactor",
+    "//shinkansen",
     "@crates//:capnp",
+    "@crates//:clap",
     "@crates//:crc32fast",
+    "@crates//:io-uring",
+    "@crates//:libc",
+    "@crates//:rtrb",
     "@crates//:serde",
     "@crates//:serde_json",
+    "@crates//:signal-hook",
     "@crates//:thiserror",
 ]
 
 rust_library(
     name = "lfsnode_lib",
     crate_name = "lfsnode",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/bin/**",
+        ],
+    ),
     aliases = _LFSNODE_ALIASES,
     edition = "2021",
     deps = _LFSNODE_DEPS,
+)
+
+rust_binary(
+    name = "lfsnode",
+    srcs = ["src/main.rs"],
+    aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+rust_binary(
+    name = "lfsnode-bench",
+    srcs = ["src/bin/lfsnode-bench.rs"],
+    aliases = _LFSNODE_ALIASES,
+    data = [
+        "//cnode:cnode",
+        "//snode:snode",
+        "//snode:snode-fsck",
+    ],
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
 )
 
 rust_test(
@@ -57,6 +95,31 @@ morze_integration_test(
     name = "lsm_store_tests",
     srcs = ["tests/lsm_store_tests.rs"],
     aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "multilane_chaos_test",
+    srcs = ["tests/multilane_chaos.rs"],
+    aliases = _LFSNODE_ALIASES,
+    data = [
+        "//cnode:cnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "extent_snode_e2e_test",
+    srcs = ["tests/extent_snode_e2e.rs"],
+    aliases = _LFSNODE_ALIASES,
+    data = [
+        "//cnode:cnode",
+        "//snode:snode",
+        "//snode:snode-fsck",
+    ],
     edition = "2021",
     deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
 )

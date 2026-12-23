@@ -44,6 +44,7 @@ filegroup(
         "docs/**/*.md",
         "models/cnode/README.md",
         "models/cnode/*.qnt",
+        "models/lfs_multilane/*.qnt",
         "models/lsm.qnt",
         "models/mdb.qnt",
         "models/shinkansen/README.md",

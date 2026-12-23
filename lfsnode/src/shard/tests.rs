@@ -8,7 +8,7 @@ use morze_log::codec::encode_into;
 use morze_log::SegmentMeta;
 
 #[derive(Default)]
-struct MemStore {
+pub(crate) struct MemStore {
     chunks: RefCell<HashMap<(PoolId, ChunkId), Vec<u8>>>,
 }
 
@@ -92,12 +92,12 @@ impl ShardStore for MemStore {
     }
 }
 
-struct RealCoord {
+pub(crate) struct RealCoord {
     state: RefCell<cnode::CnodeState>,
 }
 
 impl RealCoord {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: RefCell::new(cnode::CnodeState::new(1)),
         }
@@ -521,7 +521,9 @@ fn prepare_abort_and_complete_merge_checks() {
     assert_eq!(child.root_inode, child_root);
 
     // Prepare merge marks Merging and records applied_lsn; abort rolls back to Active.
-    let snap = child.prepare_merge(0, &coord).unwrap();
+    let snap = child
+        .prepare_merge(0, 100, shard_table::DEFAULT_MERGE_TIMEOUT_MS, &coord)
+        .unwrap();
     assert_eq!(
         shard_table::load_shard_table(&coord)[&2].state,
         ShardState::Merging
@@ -538,7 +540,9 @@ fn prepare_abort_and_complete_merge_checks() {
         .is_err());
 
     // Re-prepare merge and verify stale snapshot lsn is rejected.
-    let snap = child.prepare_merge(0, &coord).unwrap();
+    let snap = child
+        .prepare_merge(0, 100, shard_table::DEFAULT_MERGE_TIMEOUT_MS, &coord)
+        .unwrap();
     assert_eq!(
         shard_table::load_shard_table(&coord)[&2].state,
         ShardState::Merging
@@ -701,7 +705,10 @@ fn split_child_lsm_seeding_and_merge_gc_clean_after_sst_flush() {
         .unwrap());
     assert!(coord.kv_get(&lsm_manifest_key(1)).unwrap().is_some());
 
-    let snap = child_shard.engine.prepare_merge(0, &coord).unwrap();
+    let snap = child_shard
+        .engine
+        .prepare_merge(0, 101, shard_table::DEFAULT_MERGE_TIMEOUT_MS, &coord)
+        .unwrap();
     assert!(
         snap.chunks_to_gc.len() >= 2,
         "prepare_merge must include checkpoint and LSM SSTable chunks in chunks_to_gc"
@@ -721,4 +728,602 @@ fn split_child_lsm_seeding_and_merge_gc_clean_after_sst_flush() {
         report.is_clean(),
         "fsck must report 0 leaked chunks after merging SST-flushed child: {report:?}"
     );
+}
+
+fn run_test_fiber(
+    mut fiber: reactor::fiber::GenericFiber<
+        crate::server::fibers::LfsFiberOp,
+        crate::server::fibers::LfsFiberOutcome,
+        crate::server::fibers::FiberResult,
+    >,
+    coord: &RealCoord,
+    store: &MemStore,
+) -> crate::server::fibers::FiberResult {
+    use crate::server::fibers::{LfsFiberOp, LfsFiberOutcome};
+    use morze_cnode_client::sansio::{CnodeOp, CnodeOutcome};
+    use morze_cnode_client::CnodeClientError;
+    use morze_snode_client::fiber_client::SnodeFiberOp;
+    use morze_snode_client::{AsyncSnodeOutcome, SnodeClientError, CODE_NOT_FOUND};
+    use reactor::fiber::GenericFiberStatus;
+
+    let map_store_err = |e: StoreError| match e {
+        StoreError::NotFound { .. } => SnodeClientError::Rpc {
+            code: CODE_NOT_FOUND,
+            message: e.to_string(),
+        },
+        other => SnodeClientError::Submit(other.to_string()),
+    };
+
+    let mut status = fiber.start();
+    loop {
+        let outcome = match status {
+            GenericFiberStatus::Done(res) => return res,
+            GenericFiberStatus::Waiting(LfsFiberOp::Cnode(op)) => {
+                let co = match op {
+                    CnodeOp::GetMap { .. } => match coord.get_map() {
+                        Ok(m) => CnodeOutcome::Map(m),
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    CnodeOp::KvGet { key } => match coord.kv_get(&key) {
+                        Ok(v) => CnodeOutcome::KvGet(v.map(|e| (key, e))),
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    CnodeOp::KvList {
+                        prefix,
+                        cursor,
+                        limit,
+                    } => match coord.kv_list(&prefix) {
+                        Ok(all) => {
+                            let lim = limit as usize;
+                            let entries: Vec<_> = all
+                                .into_iter()
+                                .filter(|(k, _)| cursor.is_empty() || k.as_str() > cursor.as_str())
+                                .take(lim)
+                                .collect();
+                            let next_cursor = if entries.len() < lim {
+                                String::new()
+                            } else {
+                                entries
+                                    .last()
+                                    .map(|(k, _)| k.clone())
+                                    .unwrap_or_default()
+                            };
+                            CnodeOutcome::KvList {
+                                entries,
+                                next_cursor,
+                            }
+                        }
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    CnodeOp::LeaseGet { key } => match coord.lease_get(&key) {
+                        Ok(v) => CnodeOutcome::LeaseGet(v),
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    CnodeOp::LeaseList {
+                        prefix,
+                        cursor,
+                        limit,
+                    } => match coord.lease_list(&prefix) {
+                        Ok(all) => {
+                            let lim = limit as usize;
+                            let leases: Vec<_> = all
+                                .into_iter()
+                                .filter(|(k, _)| cursor.is_empty() || k.as_str() > cursor.as_str())
+                                .take(lim)
+                                .map(|(_, v)| v)
+                                .collect();
+                            let next_cursor = if leases.len() < lim {
+                                String::new()
+                            } else {
+                                leases
+                                    .last()
+                                    .map(|r| r.key.clone())
+                                    .unwrap_or_default()
+                            };
+                            CnodeOutcome::LeaseList {
+                                leases,
+                                next_cursor,
+                            }
+                        }
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    CnodeOp::Propose(cmd) => match coord.propose(cmd) {
+                        Ok(ep) => CnodeOutcome::Proposed(ep),
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
+                    other => CnodeOutcome::Error(CnodeClientError::Submit(format!(
+                        "unsupported test cnode op: {other:?}"
+                    ))),
+                };
+                LfsFiberOutcome::Cnode(co)
+            }
+            GenericFiberStatus::Waiting(LfsFiberOp::Snode(op)) => {
+                let so = match op {
+                    SnodeFiberOp::Put {
+                        pool_id,
+                        chunk_id,
+                        data,
+                        ..
+                    } => match store.put_chunk(pool_id, chunk_id, &data) {
+                        Ok(()) => AsyncSnodeOutcome::PutOk {
+                            acked: 1,
+                            degraded: false,
+                        },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                    SnodeFiberOp::Append {
+                        pool_id,
+                        chunk_id,
+                        offset,
+                        data,
+                        ..
+                    } => match store.append_chunk(pool_id, chunk_id, offset, &data) {
+                        Ok(new_len) => AsyncSnodeOutcome::AppendOk {
+                            new_len,
+                            degraded: false,
+                        },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                    SnodeFiberOp::Seal {
+                        pool_id, chunk_id, ..
+                    } => match store.seal_chunk(pool_id, chunk_id) {
+                        Ok(final_len) => AsyncSnodeOutcome::SealOk { final_len },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                    SnodeFiberOp::Get {
+                        pool_id, chunk_id, ..
+                    } => match store.get_chunk(pool_id, chunk_id) {
+                        Ok(data) => AsyncSnodeOutcome::GetOk { data },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                    SnodeFiberOp::GetRange {
+                        pool_id,
+                        chunk_id,
+                        offset,
+                        len,
+                        ..
+                    } => match store.get_range(pool_id, chunk_id, offset, len as usize) {
+                        Ok(data) => AsyncSnodeOutcome::GetOk { data },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                    SnodeFiberOp::Delete {
+                        pool_id, chunk_id, ..
+                    } => match store.delete_chunk(pool_id, chunk_id) {
+                        Ok(()) => AsyncSnodeOutcome::DeleteOk { acked: 1 },
+                        Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
+                    },
+                };
+                LfsFiberOutcome::Snode(so)
+            }
+        };
+        status = fiber.resume(outcome);
+    }
+}
+
+#[test]
+fn flush_and_checkpoint_fiber_hydrates_evicted_inodes_from_lsm() {
+    use crate::lsm_shard::LsmShard;
+    use crate::lsm_store::{LsmMetadataStore, LsmStoreConfig};
+    use crate::server::fibers::{spawn_flush_and_checkpoint_fiber, FiberResult};
+
+    let coord = RealCoord::new();
+    let store = MemStore::default();
+    let engine = open_root_engine(&coord, &store);
+    let mut lsm_cfg = LsmStoreConfig::new(0, 1);
+    lsm_cfg.memtable_flush_threshold = 4;
+    let lsm = LsmMetadataStore::open_with_wal(lsm_cfg, &coord, &store).unwrap();
+    let mut shard = LsmShard::new(engine)
+        .with_lsm(lsm)
+        .with_max_cached_inodes(Some(4));
+
+    let mut file_ids = Vec::new();
+    for i in 0..12u64 {
+        let name = format!("file_{i}");
+        let id = shard
+            .engine
+            .create(1, &name, 0, 0, 0o644, None, 100 + i, &store)
+            .unwrap();
+        file_ids.push((name, id));
+    }
+    assert!(shard.sync_lsm_from_engine(&store).unwrap());
+    assert!(shard.flush_lsm_memtable_only(&store, &coord).unwrap());
+    assert!(
+        shard.engine.inodes.len() <= 4,
+        "expected cold inodes evicted to <= 4, got {}",
+        shard.engine.inodes.len()
+    );
+
+    let ckpt_chunk: ChunkId = 55_555;
+    let map = std::sync::Arc::new(coord.get_map().unwrap());
+    let fiber = spawn_flush_and_checkpoint_fiber(0, Box::new(shard), Some(ckpt_chunk), false, Some(map));
+    let FiberResult::FlushedAndCheckpointed {
+        stale_lease,
+        checkpoint_error,
+        ..
+    } = run_test_fiber(fiber, &coord, &store)
+    else {
+        panic!("expected FlushedAndCheckpointed");
+    };
+    assert!(!stale_lease);
+    assert!(!checkpoint_error);
+
+    // Reopen from checkpoint alone with zero WAL manifest.
+    let reopened =
+        ShardEngine::replay_readonly_manifest(0, 1, 1, Some(ckpt_chunk), None, 2, 1 << 32, &store)
+            .unwrap();
+    for (name, id) in file_ids {
+        assert_eq!(reopened.lookup(1, &name).unwrap(), id);
+        assert!(reopened.inodes.contains_key(&id));
+    }
+}
+
+#[test]
+fn replay_missing_from_engine_tombstones_unlinked_inodes_extents_and_dirents() {
+    use crate::lsm_store::{LsmMetadataStore, LsmStoreConfig};
+
+    let coord = RealCoord::new();
+    let store = MemStore::default();
+    let mut engine = open_root_engine(&coord, &store);
+
+    let victim = engine
+        .create(1, "victim", 0, 0, 0o644, None, 10, &store)
+        .unwrap();
+    let survivor = engine
+        .create(1, "survivor", 0, 0, 0o644, None, 11, &store)
+        .unwrap();
+
+    // Give victim one extent and survivor two extents before flushing to LSM.
+    let ext0 = FileExtent {
+        file_offset: 0,
+        len: 4096,
+        pool_id: 1,
+        chunk_id: 700,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    let ext1 = FileExtent {
+        file_offset: 4096,
+        len: 4096,
+        pool_id: 1,
+        chunk_id: 701,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    engine
+        .commit_rolling_append(victim, ext0.clone(), 12, &store)
+        .unwrap();
+    engine
+        .commit_rolling_append(survivor, ext0.clone(), 13, &store)
+        .unwrap();
+    engine
+        .commit_rolling_append(survivor, ext1, 14, &store)
+        .unwrap();
+
+    let mut cfg = LsmStoreConfig::new(0, 1);
+    cfg.memtable_flush_threshold = 1;
+    let mut lsm = LsmMetadataStore::open_with_wal(cfg.clone(), &coord, &store).unwrap();
+    assert!(lsm.replay_missing_from_engine(&store, &engine).unwrap());
+    assert!(lsm
+        .flush_memtable_no_compact(&store, &coord, engine.lease_epoch)
+        .unwrap()
+        .is_some());
+
+    // Unlink victim and coalesce survivor's two 4096B extents into one 8192B extent
+    // in ShardEngine without mirroring to LSM.
+    let coalesced = FileExtent {
+        file_offset: 0,
+        len: 8192,
+        pool_id: 1,
+        chunk_id: 702,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    engine.unlink(1, "victim", &store).unwrap();
+    engine
+        .replace_extents(survivor, 2, vec![coalesced.clone()], 20, &store)
+        .unwrap();
+
+    // Failover: reopen LSM store from coord+store and reconcile against authoritative engine.
+    let mut lsm_after = LsmMetadataStore::open_with_wal(cfg.clone(), &coord, &store).unwrap();
+    assert!(lsm_after
+        .replay_missing_from_engine(&store, &engine)
+        .unwrap());
+    assert_eq!(lsm_after.get_dirent(&store, 1, "victim").unwrap(), None);
+    assert_eq!(lsm_after.get_inode(&store, victim).unwrap(), None);
+    assert!(lsm_after
+        .get_inode_extents(&store, victim)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(
+        lsm_after.get_dirent(&store, 1, "survivor").unwrap(),
+        Some(DirEntry::Inode(survivor))
+    );
+    let surv_inode = lsm_after.get_inode(&store, survivor).unwrap().unwrap();
+    assert_eq!(surv_inode.extents, vec![coalesced.clone()]);
+
+    // Flush tombstones and reopen again to verify victim does not resurrect from SSTables.
+    assert!(lsm_after
+        .flush_memtable_no_compact(&store, &coord, engine.lease_epoch)
+        .unwrap()
+        .is_some());
+    let mut lsm_reopened = LsmMetadataStore::open_with_wal(cfg, &coord, &store).unwrap();
+    assert_eq!(lsm_reopened.get_dirent(&store, 1, "victim").unwrap(), None);
+    assert_eq!(lsm_reopened.get_inode(&store, victim).unwrap(), None);
+    assert!(lsm_reopened
+        .get_inode_extents(&store, victim)
+        .unwrap()
+        .is_empty());
+    let surv_reopened = lsm_reopened.get_inode(&store, survivor).unwrap().unwrap();
+    assert_eq!(surv_reopened.extents, vec![coalesced]);
+}
+
+#[test]
+fn merge_deadline_auto_aborts_expired_merge_on_reopen_and_keeps_unexpired_frozen() {
+    use crate::server::fibers::{
+        spawn_auto_abort_merge_fiber, spawn_open_shard_fiber, FiberResult,
+    };
+    use crate::shard_table::MergeAbortOutcome;
+
+    let coord = RealCoord::new();
+    let store = MemStore::default();
+    let mut parent = open_root_engine(&coord, &store);
+    parent.mkdir(1, "sub", 0, 0, 0o755, None, 1, &store).unwrap();
+    parent.split_subtree(1, "sub", 2, 100, &coord, &store).unwrap();
+
+    let child = ShardEngine::open_from_store(2, 1, 1_050, 1_000, &coord, &store).unwrap();
+    let _snap = child.prepare_merge(0, 1_000, 50, &coord).unwrap();
+    let rec = shard_table::load_shard_table(&coord)[&2].clone();
+    assert_eq!(rec.state, ShardState::Merging);
+    assert_eq!(rec.merge_deadline_ms, 1_050);
+
+    // Reopening BEFORE deadline keeps shard frozen and state Merging.
+    // Short lease TTL (30 ms) expires at 1_050 so node 2 can take over at 1_060.
+    let fiber = spawn_open_shard_fiber(2, 1, 30, 1_020, false, None, None);
+    let FiberResult::Opened { result, .. } = run_test_fiber(fiber, &coord, &store) else {
+        panic!("expected Opened");
+    };
+    let (mut shard_before, _, _) = match *result {
+        Ok(v) => v,
+        Err((e, _)) => panic!("open shard before deadline failed: {e:?}"),
+    };
+    assert!(shard_before.frozen);
+    assert_eq!(shard_before.merge_deadline_ms, 1_050);
+    assert_eq!(
+        shard_table::load_shard_table(&coord)[&2].state,
+        ShardState::Merging
+    );
+
+    // Auto-abort fiber BEFORE deadline keeps shard frozen.
+    let map = std::sync::Arc::new(coord.get_map().unwrap());
+    let fiber = spawn_auto_abort_merge_fiber(2, shard_before, 1_020, Some(map.clone()));
+    let FiberResult::MergeAutoAborted {
+        shard,
+        stale_lease,
+        error,
+        ..
+    } = run_test_fiber(fiber, &coord, &store)
+    else {
+        panic!("expected MergeAutoAborted");
+    };
+    assert!(!stale_lease);
+    assert!(error.is_none());
+    assert!(shard.frozen);
+    shard_before = shard;
+
+    // Auto-abort fiber fails closed when another node steals the lease epoch.
+    shard_table::acquire_shard_lease(&coord, 2, 2, 20_000, 1_060).unwrap();
+    let fiber = spawn_auto_abort_merge_fiber(2, shard_before, 1_060, Some(map));
+    let FiberResult::MergeAutoAborted {
+        shard: fenced_shard,
+        stale_lease,
+        error,
+        ..
+    } = run_test_fiber(fiber, &coord, &store)
+    else {
+        panic!("expected MergeAutoAborted");
+    };
+    assert!(stale_lease);
+    assert!(error.is_some());
+    assert!(fenced_shard.frozen, "must never unfreeze when CAS fails");
+    assert_eq!(
+        shard_table::load_shard_table(&coord)[&2].state,
+        ShardState::Merging
+    );
+
+    // Reopening AT/PAST deadline auto-aborts the expired merge and allows writes.
+    let fiber = spawn_open_shard_fiber(2, 2, 10_000, 1_060, false, None, None);
+    let FiberResult::Opened { result, .. } = run_test_fiber(fiber, &coord, &store) else {
+        panic!("expected Opened");
+    };
+    let (mut shard_after, lease_epoch, _) = match *result {
+        Ok(v) => v,
+        Err((e, _)) => panic!("open shard after deadline failed: {e:?}"),
+    };
+    assert!(!shard_after.frozen);
+    assert_eq!(shard_after.merge_deadline_ms, 0);
+    let rec_after = shard_table::load_shard_table(&coord)[&2].clone();
+    assert_eq!(rec_after.state, ShardState::Active);
+    assert_eq!(rec_after.merge_deadline_ms, 0);
+
+    // Calling abort_expired_merge when already Active is idempotent.
+    assert_eq!(
+        shard_table::abort_expired_merge(&coord, 2, lease_epoch, 1_060).unwrap(),
+        MergeAbortOutcome::AlreadyActive
+    );
+
+    // Shard accepts writes cleanly after auto-abort.
+    let root = shard_after.engine.root_inode;
+    let new_file = shard_after
+        .engine
+        .create(root, "after_abort", 0, 0, 0o644, None, 1_061, &store)
+        .unwrap();
+    assert_eq!(
+        shard_after.engine.lookup(root, "after_abort").unwrap(),
+        new_file
+    );
+}
+
+#[test]
+fn replace_extents_validation_rejects_invalid_and_preserves_shared() {
+    let coord = RealCoord::new();
+    let store = MemStore::default();
+    let mut engine = open_root_engine(&coord, &store);
+
+    let file = engine
+        .create(1, "data", 0, 0, 0o644, None, 10, &store)
+        .unwrap();
+    let ext0 = FileExtent {
+        file_offset: 0,
+        len: 4096,
+        pool_id: 2,
+        chunk_id: 100,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    let ext1 = FileExtent {
+        file_offset: 4096,
+        len: 4096,
+        pool_id: 2,
+        chunk_id: 101,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    engine
+        .commit_rolling_append(file, ext0.clone(), 11, &store)
+        .unwrap();
+    engine
+        .commit_rolling_append(file, ext1.clone(), 12, &store)
+        .unwrap();
+
+    // Overlapping new extents.
+    assert!(engine
+        .replace_extents(
+            file,
+            2,
+            vec![
+                FileExtent { chunk_id: 200, ..ext0.clone() },
+                FileExtent { file_offset: 2048, len: 6144, chunk_id: 201, ..ext1.clone() },
+            ],
+            13,
+            &store,
+        )
+        .is_err());
+
+    // Gap between new extents.
+    assert!(engine
+        .replace_extents(
+            file,
+            2,
+            vec![
+                FileExtent { len: 2048, chunk_id: 200, ..ext0.clone() },
+                FileExtent { chunk_id: 201, ..ext1.clone() },
+            ],
+            13,
+            &store,
+        )
+        .is_err());
+
+    // Unsealed new extent.
+    assert!(engine
+        .replace_extents(
+            file,
+            2,
+            vec![
+                FileExtent { sealed: false, chunk_id: 200, ..ext0.clone() },
+                FileExtent { chunk_id: 201, ..ext1.clone() },
+            ],
+            13,
+            &store,
+        )
+        .is_err());
+
+    // Total size mismatch.
+    assert!(engine
+        .replace_extents(
+            file,
+            2,
+            vec![FileExtent { chunk_id: 200, ..ext0.clone() }],
+            13,
+            &store,
+        )
+        .is_err());
+
+    // Reflink marks existing extents shared.
+    let _clone = engine
+        .reflink(file, 1, "clone", 0, Some(4096), 14, &store)
+        .unwrap();
+
+    // Attempting to clear `shared` on the same physical chunk must fail.
+    assert!(engine
+        .replace_extents(
+            file,
+            2,
+            vec![
+                FileExtent { shared: false, ..ext0.clone() },
+                FileExtent { chunk_id: 201, ..ext1.clone() },
+            ],
+            15,
+            &store,
+        )
+        .is_err());
+
+    // Keeping ext0 shared and replacing unshared ext1 returns ONLY ext1 as obsolete.
+    let new_ext1 = FileExtent { chunk_id: 201, ..ext1.clone() };
+    let obsolete = engine
+        .replace_extents(
+            file,
+            2,
+            vec![FileExtent { shared: true, ..ext0.clone() }, new_ext1],
+            16,
+            &store,
+        )
+        .unwrap();
+    assert_eq!(obsolete, vec![ext1]);
+
+    // CoW-replacing even the shared extent with a fresh chunk still excludes the
+    // old shared extent from obsolete extents.
+    let cow_all = FileExtent {
+        file_offset: 0,
+        len: 8192,
+        pool_id: 2,
+        chunk_id: 300,
+        chunk_offset: 0,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+        shared: false,
+    };
+    let obsolete2 = engine
+        .replace_extents(file, 2, vec![cow_all], 17, &store)
+        .unwrap();
+    assert_eq!(obsolete2.len(), 1);
+    assert_eq!(obsolete2[0].chunk_id, 201);
 }
