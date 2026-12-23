@@ -1,13 +1,13 @@
 //! End-to-end crash durability test (REVIEW.md R11,
 //! docs/design/durable-acks.md section 6):
 //!
-//! Spawns the real `snode` binary against a small (32 MiB) segment-store
-//! image with `--device-flush fsync`, streams pipelined PUTs, kills the
-//! server with `SIGKILL` (`kill -9`) mid-load, reopens the image
-//! read-only, and verifies:
+//! Spawns the real `snode` binary against a small MZEX extent-store
+//! image with `--device` and `--device-flush fsync` / `durable`,
+//! streams pipelined PUTs, kills the server with `SIGKILL` (`kill -9`)
+//! mid-load, reopens the image, and verifies:
 //!
 //! - EVERY acknowledged PUT (reply code 0) is present and byte-identical.
-//! - `DiskFs::fsck` reports zero problems.
+//! - `fsck_extent_store` succeeds and reports at least as many chunks as acked.
 //! - Unacknowledged PUTs carry no assertion (present or absent is valid).
 //!
 //! This proves the contract up to the `fdatasync` boundary on process kill
@@ -21,11 +21,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use diskio::{format_extent_store, fsck_extent_store, open_lanes, DeviceClass, ExtentFormatConfig};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::{Session, SubmitError};
-use shinkansen::rpc::dispatch::{CODE_OVERLOADED, Event};
+use shinkansen::rpc::dispatch::{Event, CODE_OVERLOADED};
 use shinkansen::transport::Budget;
-use snode::disk_fs::{DiskFs, DiskOpts, FlushPolicy};
+use snode::extent_fs::ExtentFs;
 use snode::FsBackend;
 
 extern "C" {
@@ -37,9 +38,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const TRAFFIC_TIMEOUT: Duration = Duration::from_secs(60);
 
-const IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-const SEGMENT_SIZE: u64 = 256 * 1024;
-const LOG_LEN: u64 = 256 * 1024;
+const ALLOC_UNIT_BYTES: u64 = 256 * 1024;
+const UNIT_COUNT: u32 = 256;
+const SHARD_COUNT: u16 = 4;
+const SHARD_META_LEN: u64 = 4 * 1024 * 1024;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -78,17 +80,6 @@ impl TempImage {
 impl Drop for TempImage {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn disk_opts(flush_policy: FlushPolicy) -> DiskOpts {
-    DiskOpts {
-        total_bytes: IMAGE_BYTES,
-        segment_size: SEGMENT_SIZE,
-        verify_on_read: true,
-        flush_policy,
-        pipelined: true,
-        pending_cap_bytes: None,
     }
 }
 
@@ -155,14 +146,12 @@ fn wait_exit(child: &mut Child) {
     }
 }
 
-fn parse_ready_bind(ready: &str, expected_flush: &str) -> SocketAddr {
+fn parse_ready_bind(ready: &str) -> SocketAddr {
     assert!(
         ready.starts_with("ready {\"bind\":\"127.0.0.1:"),
         "unexpected ready line: {ready:?}"
     );
-    assert!(ready.contains("\"backend\":\"device\""), "{ready}");
-    let needle = format!("\"flush\":\"{expected_flush}\"");
-    assert!(ready.contains(&needle), "{ready}");
+    assert!(ready.contains("\"backend\":\"extent\""), "{ready}");
     let bind = ready
         .split("\"bind\":\"")
         .nth(1)
@@ -173,19 +162,28 @@ fn parse_ready_bind(ready: &str, expected_flush: &str) -> SocketAddr {
     bind.parse().expect("parse bind addr")
 }
 
-fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extra_args: &[&str]) {
+fn run_sigkill_crash_test(tag: &str, lanes: usize, flush_flag: &str, extra_args: &[&str]) {
     let image = TempImage::new(tag);
-    // Pre-format a small image so `snode --device` opens its geometry from
-    // the superblock instead of creating a 25 GiB default image (D4 budget).
-    {
-        let _fs = DiskFs::format_new(image.path(), disk_opts(policy))
-            .expect("format small image");
-    }
+    let sb = format_extent_store(
+        image.path(),
+        &ExtentFormatConfig {
+            device_class: DeviceClass::Nvme,
+            shard_count: Some(SHARD_COUNT),
+            alloc_unit_bytes: ALLOC_UNIT_BYTES,
+            unit_count: UNIT_COUNT,
+            shard_meta_len: SHARD_META_LEN,
+        },
+    )
+    .expect("format extent image");
+    let shard_count = sb.shard_count as usize;
+    let lanes_arg = lanes.to_string();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_snode"));
     cmd.args([
         "--device",
         image.path().to_str().unwrap(),
+        "--lanes",
+        &lanes_arg,
         "--device-flush",
         flush_flag,
         "--port",
@@ -200,17 +198,26 @@ fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extr
     let pid = child.id();
     let stdout = spawn_stdout_reader(&mut child);
     let ready = recv_line(&stdout, "ready");
-    let addr = parse_ready_bind(&ready, flush_flag);
+    let addr = parse_ready_bind(&ready);
 
-    let bearer = BatchIoUring::bind("127.0.0.1:0".parse().unwrap(), 65536).expect("bind client");
-    let mut client = Session::client(bearer, Budget::new(64, 65536), addr);
+    let mut clients: Vec<Session<BatchIoUring>> = (0..lanes)
+        .map(|lane_id| {
+            let bearer =
+                BatchIoUring::bind("127.0.0.1:0".parse().unwrap(), 65536).expect("bind client");
+            let mut s = Session::client(bearer, Budget::new(64, 65536), addr);
+            if lanes > 1 {
+                s.set_target_lane(lane_id);
+            }
+            s
+        })
+        .collect();
 
     const TOTAL_PUTS: u32 = 160;
     const KILL_AFTER_ACKS: usize = 40;
     const PAYLOAD_LEN: usize = 8192;
     const MAX_IN_FLIGHT: usize = 16;
 
-    let mut in_flight: HashMap<u64, ([u8; 16], Vec<u8>)> = HashMap::new();
+    let mut in_flight: HashMap<(usize, u64), ([u8; 16], Vec<u8>)> = HashMap::new();
     let mut acked: Vec<([u8; 16], Vec<u8>)> = Vec::new();
     let mut next_idx: u32 = 0;
     let deadline = Instant::now() + TRAFFIC_TIMEOUT;
@@ -220,11 +227,15 @@ fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extr
         // Keep the pipeline filled while we have not killed the server yet.
         while next_idx < TOTAL_PUTS && in_flight.len() < MAX_IN_FLIGHT {
             let id = chunk_id(next_idx);
+            let cid = u128::from_le_bytes(id);
+            let target_lane =
+                snode::cluster_caps::chunk_shard(cid, snode::cluster_caps::DEFAULT_PG_COUNT, shard_count)
+                    % lanes;
             let payload = deterministic_payload(next_idx, PAYLOAD_LEN);
             let body = put_body(&id, &payload);
-            match client.submit_small(0x10, 0, 0, &body, 30_000, now_ms(), false) {
+            match clients[target_lane].submit_small(0x10, 0, 0, &body, 30_000, now_ms(), false) {
                 Ok(rid) => {
-                    in_flight.insert(rid, (id, payload));
+                    in_flight.insert((target_lane, rid), (id, payload));
                     next_idx += 1;
                 }
                 Err(SubmitError::Handshake) | Err(SubmitError::NoCredit) => break,
@@ -232,24 +243,29 @@ fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extr
             }
         }
 
-        for ev in client.poll(now_ms()) {
-            match ev {
-                Event::Completed { request_id, reply } => {
-                    let Some((id, payload)) = in_flight.remove(&request_id) else {
-                        continue;
-                    };
-                    match reply.code() {
-                        0 => acked.push((id, payload)),
-                        CODE_OVERLOADED => {
-                            // Server refused due to backpressure; unacked.
+        for (lane_id, client) in clients.iter_mut().enumerate() {
+            for ev in client.poll(now_ms()) {
+                match ev {
+                    Event::Completed { request_id, reply } => {
+                        let Some((id, payload)) = in_flight.remove(&(lane_id, request_id)) else {
+                            continue;
+                        };
+                        match reply.code() {
+                            0 => acked.push((id, payload)),
+                            CODE_OVERLOADED => {
+                                // Server refused due to backpressure; unacked.
+                            }
+                            code => panic!(
+                                "unexpected put reply code {code:#x}: {}",
+                                String::from_utf8_lossy(&reply.body())
+                            ),
                         }
-                        code => panic!("unexpected put reply code {code:#x}"),
                     }
+                    Event::TimedOut { request_id } => {
+                        panic!("put {request_id:#x} timed out before kill");
+                    }
+                    _ => {}
                 }
-                Event::TimedOut { request_id } => {
-                    panic!("put {request_id:#x} timed out before kill");
-                }
-                _ => {}
             }
         }
 
@@ -281,14 +297,22 @@ fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extr
         acked.len()
     );
 
-    // Reopen read-write after SIGKILL so redb runs automatic crash recovery:
-    // EVERY acknowledged PUT must be present and byte-identical. Unacknowledged
-    // PUTs are deliberately not asserted.
-    let reopened = DiskFs::open(image.path(), disk_opts(policy)).expect("reopen rw");
+    // Reopen after SIGKILL so redb runs automatic crash recovery:
+    // EVERY acknowledged PUT must be present and byte-identical.
+    let (mgr, stores) = open_lanes(image.path(), lanes).expect("reopen extent store");
+    let reopened: Vec<ExtentFs> = stores
+        .into_iter()
+        .map(|st| ExtentFs::new(st, shard_count))
+        .collect();
     for (i, (id, expected)) in acked.iter().enumerate() {
-        let got = reopened
-            .get(id)
-            .expect("get acked chunk")
+        let mut found = None;
+        for fs in &reopened {
+            if let Some(got) = fs.get(id).expect("get acked chunk") {
+                found = Some(got);
+                break;
+            }
+        }
+        let got = found
             .unwrap_or_else(|| panic!("acked chunk #{i} ({id:?}) missing after SIGKILL"));
         assert_eq!(
             got.as_slice(),
@@ -297,32 +321,38 @@ fn run_sigkill_crash_test(tag: &str, flush_flag: &str, policy: FlushPolicy, extr
         );
     }
     drop(reopened);
+    drop(mgr);
 
-    let report = DiskFs::fsck(image.path(), false).expect("fsck");
+    let report = fsck_extent_store(image.path()).expect("fsck_extent_store");
     assert!(
-        report.problems.is_empty(),
-        "fsck reported problems after SIGKILL: {:?}",
-        report.problems
-    );
-    assert!(
-        report.index_entries >= acked.len() as u64,
-        "fsck index_entries ({}) < acked ({})",
-        report.index_entries,
+        report.chunk_count >= acked.len() as u64,
+        "fsck chunk_count ({}) < acked ({})",
+        report.chunk_count,
         acked.len()
     );
 }
 
 #[test]
 fn sigkill_mid_load_preserves_every_acked_put_fsync() {
-    run_sigkill_crash_test("sigkill-fsync", "fsync", FlushPolicy::Fsync, &[]);
+    run_sigkill_crash_test("sigkill-fsync", 1, "fsync", &[]);
 }
 
 #[test]
 fn sigkill_mid_load_preserves_every_acked_put_durable() {
     run_sigkill_crash_test(
         "sigkill-durable",
+        1,
         "durable",
-        FlushPolicy::Durable { commit_ms: 2 },
+        &["--durable-commit-ms", "2"],
+    );
+}
+
+#[test]
+fn sigkill_mid_load_preserves_every_acked_put_durable_4_lanes() {
+    run_sigkill_crash_test(
+        "sigkill-durable-4l",
+        4,
+        "durable",
         &["--durable-commit-ms", "2"],
     );
 }

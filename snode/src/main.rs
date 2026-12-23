@@ -1,8 +1,10 @@
 //! snode binary: reactor (io_uring) :: UDP :: shinkansen.
 //!
-//!   snode [--port <port>] [--bind-ip <ip>] [--dir <path> | --device <path>
-//!         [--device-mode <direct|passthrough>] [--segment-size <bytes>]]
-//!         [--mem] --peer <addr> [--qd <N>] [--mtu <n>]
+//!   snode [--port <port>] [--bind-ip <ip>]
+//!         [--mem | --extent-device <path> | --shared-hdd <paths>]
+//!         [--lanes <N>] [--device-mode <direct|passthrough>]
+//!         [--device-flush <delayed|fsync|plp|durable>] [--durable-commit-ms <ms>]
+//!         [--map-epoch <epoch>] --peer <addr> [--qd <N>] [--mtu <n>]
 //!         [--no-verify-read-crc] [--help]
 //!
 //! Serves on BatchIoUring under the reactor. Ring lanes are
@@ -31,15 +33,14 @@ use std::sync::{Arc, OnceLock};
 
 use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use diskio::device::IoCounters;
-use diskio::{DeviceConfig, FlushPolicy, IoMode};
+use diskio::{FlushPolicy, IoMode};
 use serde::Serialize;
 use shinkansen::bearer::{
     raise_memlock, AfXdpBearer, BatchIoUring, Bearer, Capabilities, OwnedRecv, RecycleQueue,
     UmemConfig,
 };
 use shinkansen::reactor::trace::{Ev, TraceRing};
-use snode::disk_fs::{DiskFs, DiskOpts};
-use snode::{BackendConfig, MemFs, NodeConfig, TestFs};
+use snode::{BackendConfig, MemFs, NodeConfig};
 
 const AFTER_HELP: &str = "\
 --trace environment:
@@ -70,7 +71,7 @@ enum DeviceModeArg {
 enum DeviceFlushArg {
     Delayed,
     Fsync,
-    Plp,
+    None,
     Durable,
 }
 
@@ -115,27 +116,19 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = BearerKind::Udp)]
     bearer: BearerKind,
 
-    /// In-memory backend, no persistence (mutually exclusive with --dir/--device)
+    /// In-memory backend, no persistence (mutually exclusive with --extent-device/--shared-hdd)
     #[arg(long)]
     mem: bool,
 
-    /// Chunk files directory (default ./snode-data; alternative to --device)
-    #[arg(long)]
-    dir: Option<PathBuf>,
-
-    /// Segment-store image file or block device
-    #[arg(long)]
-    device: Option<PathBuf>,
-
     /// Sharded fixed-unit extent store image or block device (multi-lane MZEX)
-    #[arg(long)]
+    #[arg(long = "device")]
     extent_device: Option<PathBuf>,
 
-    /// Number of lanes per drive for --extent-device (power of 2 dividing M)
+    /// Number of lanes per drive for --device (power of 2 dividing M)
     #[arg(long, default_value_t = 1)]
     lanes: usize,
 
-    /// Installed ClusterMap epoch for --extent-device / --shared-hdd write fencing
+    /// Installed ClusterMap epoch for --device / --shared-hdd write fencing
     #[arg(long, default_value_t = 0)]
     map_epoch: u64,
 
@@ -155,17 +148,9 @@ struct Cli {
     #[arg(long, default_value_t = 2)]
     durable_commit_ms: u64,
 
-    /// Segment size in bytes for --device (default 256 MiB)
-    #[arg(long, default_value_t = 256 * 1024 * 1024)]
-    segment_size: u64,
-
-    /// Deferred disk tickets on --device (default on; lanes never block on device IO)
-    #[arg(long, action = ArgAction::SetTrue, overrides_with = "sync")]
-    pipelined: bool,
-
-    /// Force synchronous disk IO on --device (A/B comparison)
-    #[arg(long, action = ArgAction::SetTrue, overrides_with = "pipelined")]
-    sync: bool,
+    /// Maximum sync window in ms for --device-flush delayed
+    #[arg(long, default_value_t = 50)]
+    delayed_sync_ms: u64,
 
     /// Record op diagnostics in the in-memory lane event ring (default off)
     #[arg(long)]
@@ -205,8 +190,8 @@ struct Cli {
 }
 
 fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String> {
-    if cli.mem && (cli.dir.is_some() || cli.device.is_some()) {
-        return Err("--mem cannot be combined with --dir/--device".to_string());
+    if cli.mem && (cli.extent_device.is_some() || cli.shared_hdd.is_some()) {
+        return Err("--mem cannot be combined with --extent-device/--shared-hdd".to_string());
     }
     let verify_on_read = if cli.verify_read_crc {
         true
@@ -226,41 +211,28 @@ fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String
             Err(_) => true,
         }
     };
-    let mode = match cli.device_mode {
+    let _mode = match cli.device_mode {
         DeviceModeArg::Direct => IoMode::Direct,
         DeviceModeArg::Passthrough => IoMode::Passthrough,
     };
-    let flush_policy = match cli.device_flush {
-        DeviceFlushArg::Delayed => FlushPolicy::Delayed,
+    let _flush_policy = match cli.device_flush {
+        DeviceFlushArg::Delayed => FlushPolicy::Delayed {
+            max_ms: cli.delayed_sync_ms,
+        },
         DeviceFlushArg::Fsync => FlushPolicy::Fsync,
-        DeviceFlushArg::Plp => FlushPolicy::Plp,
+        DeviceFlushArg::None => FlushPolicy::None,
         DeviceFlushArg::Durable => FlushPolicy::Durable {
             commit_ms: cli.durable_commit_ms,
         },
     };
-    let backend = if cli.mem {
-        BackendConfig::Mem
-    } else if let Some(path) = cli.device {
-        BackendConfig::Device(DeviceConfig {
-            path,
-            mode,
-            read_only: false,
-            create_bytes: Some(25 * 1024 * 1024 * 1024),
-            nsid: 1,
-            flush_policy,
-        })
-    } else if let Some(dir) = cli.dir {
-        BackendConfig::Dir(dir)
-    } else {
-        BackendConfig::Dir(PathBuf::from("./snode-data"))
-    };
+    let backend = BackendConfig::Mem;
     let cfg = NodeConfig {
         bind_ip: cli.bind_ip,
         port: cli.port,
         peer: cli.peer,
         qd: cli.qd,
-        segment_size: cli.segment_size,
-        pipelined: !cli.sync,
+        segment_size: 0,
+        pipelined: true,
         trace: cli.trace,
         verify_on_read,
         backend,
@@ -561,52 +533,9 @@ fn build_backend(cfg: &NodeConfig) -> Backend {
             kind: "mem",
             flush: "mem",
         },
-        BackendConfig::Dir(dir) => match TestFs::new(dir.clone()) {
-            Ok(fs) => Backend {
-                fs: Arc::new(fs),
-                desc: format!("dir {}", dir.display()),
-                kind: "dir",
-                // fs::write hands each put to the kernel (no
-                // batching layer); the shutdown fsync is the extra
-                // durability step, so the policy label is "sync".
-                flush: "sync",
-            },
-            Err(e) => {
-                eprintln!("snode: cannot create dir {}: {}", dir.display(), e);
-                std::process::exit(1);
-            }
-        },
-        BackendConfig::Device(dc) => {
-            if dc.mode == IoMode::Passthrough {
-                eprintln!("snode: --device-mode passthrough is reserved (not yet implemented)");
-                std::process::exit(2);
-            }
-            let flush = match dc.flush_policy {
-                FlushPolicy::Delayed => "delayed",
-                FlushPolicy::Fsync => "fsync",
-                FlushPolicy::Plp => "plp",
-                FlushPolicy::Durable { .. } => "durable",
-            };
-            let opts = DiskOpts {
-                total_bytes: dc.create_bytes.unwrap_or(25 * 1024 * 1024 * 1024),
-                segment_size: cfg.segment_size,
-                verify_on_read: cfg.verify_on_read,
-                flush_policy: dc.flush_policy,
-                pipelined: cfg.pipelined,
-                pending_cap_bytes: None,
-            };
-            match DiskFs::open(&dc.path, opts) {
-                Ok(fs) => Backend {
-                    fs: Arc::new(fs),
-                    desc: format!("device {} ({:?})", dc.path.display(), dc.mode),
-                    kind: "device",
-                    flush,
-                },
-                Err(e) => {
-                    eprintln!("snode: cannot open device {}: {}", dc.path.display(), e);
-                    std::process::exit(1);
-                }
-            }
+        BackendConfig::Dir(_) | BackendConfig::Device(_) => {
+            eprintln!("snode: legacy --dir/--device backends have been removed; use --extent-device or --mem");
+            std::process::exit(2);
         }
     }
 }
@@ -923,9 +852,11 @@ fn main() {
 
     let cli = Cli::parse();
     let flush_policy = match cli.device_flush {
-        DeviceFlushArg::Delayed => FlushPolicy::Delayed,
+        DeviceFlushArg::Delayed => FlushPolicy::Delayed {
+            max_ms: cli.delayed_sync_ms,
+        },
         DeviceFlushArg::Fsync => FlushPolicy::Fsync,
-        DeviceFlushArg::Plp => FlushPolicy::Plp,
+        DeviceFlushArg::None => FlushPolicy::None,
         DeviceFlushArg::Durable => FlushPolicy::Durable {
             commit_ms: cli.durable_commit_ms,
         },
@@ -962,12 +893,14 @@ fn main() {
             ..Default::default()
         };
 
-        let (backend_name, mgr_opt, fses, real_caps): (
-            &str,
+        type MultiLaneSetup<'a> = (
+            &'a str,
             Option<diskio::UnitManagerHandle>,
             Vec<Arc<dyn snode::FsBackend>>,
             Option<(diskio::DeviceClass, u64, u16, u64)>,
-        ) = if let Some(ref extent_path) = cli.extent_device {
+        );
+        let (backend_name, mgr_opt, fses, real_caps): MultiLaneSetup<'_> =
+            if let Some(ref extent_path) = cli.extent_device {
                 let report = match diskio::fsck_extent_store(extent_path) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1050,7 +983,7 @@ fn main() {
                 }
 
                 let mut lanes = Vec::with_capacity(k);
-                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
+                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate()
                 {
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
                     match snode::spawn_lane_steered_with_epoch(
@@ -1108,13 +1041,14 @@ fn main() {
                 };
                 let bound = bearers[0].local_addr();
                 let mut lanes = Vec::with_capacity(k);
-                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses.into_iter()).enumerate()
+                for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate()
                 {
+                    let lane_local = bearer.local_addr();
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
                     match snode::spawn_lane_steered_with_epoch(
                         bearer,
                         fs,
-                        bound,
+                        lane_local,
                         lane_id,
                         k,
                         None,
@@ -1137,8 +1071,13 @@ fn main() {
             }
         };
 
+        let bearer_name = match cli.bearer {
+            BearerKind::Udp => "udp",
+            BearerKind::AfXdp => "afxdp",
+        };
         println!(
-            "ready {{\"bind\":\"{bound}\",\"backend\":\"{backend_name}\",\"lanes\":{k},\"mtu\":{mtu},\"pid\":{}}}",
+            "ready {{\"bind\":\"{bound}\",\"port\":{},\"bearer\":\"{bearer_name}\",\"backend\":\"{backend_name}\",\"lanes\":{k},\"mtu\":{mtu},\"pid\":{}}}",
+            bound.port(),
             std::process::id()
         );
         let _ = std::io::stdout().flush();
@@ -1641,7 +1580,6 @@ fn main() {
             emit_stats_line(&*backend.fs, backend.kind, ring_mode, counters_at_start, started, stalls, lane_busy_ns, lane_idle_ns, lane_rounds_work, lane_rounds_idle, lane_rx_errors, lane_tx_failed, &io_enters);
             drop(backend);
             eprintln!("stopped");
-            return;
         }
         Err(e) => {
             // Best effort: report the run's numbers even though the
@@ -1825,11 +1763,11 @@ mod tests {
             ready_line("127.0.0.1:4242", "mem", "mem", 65536, true, 4321),
             "ready {\"bind\":\"127.0.0.1:4242\",\"backend\":\"mem\",\"flush\":\"mem\",\"mtu\":65536,\"verify_read_crc\":true,\"pid\":4321}"
         );
-        // Device backend with a PLP policy, gate off: same shape,
+        // Device backend with no flush barrier, gate off: same shape,
         // numbers and booleans bare.
         assert_eq!(
-            ready_line("10.0.0.1:0", "device", "plp", 9000, false, 1),
-            "ready {\"bind\":\"10.0.0.1:0\",\"backend\":\"device\",\"flush\":\"plp\",\"mtu\":9000,\"verify_read_crc\":false,\"pid\":1}"
+            ready_line("10.0.0.1:0", "device", "none", 9000, false, 1),
+            "ready {\"bind\":\"10.0.0.1:0\",\"backend\":\"device\",\"flush\":\"none\",\"mtu\":9000,\"verify_read_crc\":false,\"pid\":1}"
         );
     }
 
@@ -1971,12 +1909,12 @@ mod tests {
     }
 
     #[test]
-    fn mem_rejects_dir_and_device_in_any_order() {
+    fn mem_rejects_extent_device_and_shared_hdd_in_any_order() {
         for argv in [
-            args(&["--mem", "--dir", "/tmp/x"]),
-            args(&["--dir", "/tmp/x", "--mem"]),
-            args(&["--mem", "--device", "/dev/null"]),
-            args(&["--device", "/dev/null", "--mem"]),
+            args(&["--mem", "--device", "/tmp/x.img"]),
+            args(&["--device", "/tmp/x.img", "--mem"]),
+            args(&["--mem", "--shared-hdd", "/tmp/a.img"]),
+            args(&["--shared-hdd", "/tmp/a.img", "--mem"]),
         ] {
             let err = match parse_args(&argv) {
                 Err(e) => e,
@@ -1987,26 +1925,38 @@ mod tests {
     }
 
     #[test]
-    fn no_backend_flag_keeps_the_dir_default() {
+    fn no_backend_flag_defaults_to_mem() {
         let (cfg, _, _) = parse_args(&args(&[])).unwrap();
-        assert!(matches!(cfg.backend, BackendConfig::Dir(_)));
+        assert!(matches!(cfg.backend, BackendConfig::Mem));
+    }
+
+    #[test]
+    fn legacy_flags_are_rejected() {
+        for argv in [
+            args(&["--dir", "/tmp/x"]),
+            args(&["--extent-device", "/tmp/x.img"]),
+            args(&["--segment-size", "1048576"]),
+            args(&["--pipelined"]),
+            args(&["--sync"]),
+        ] {
+            assert!(
+                parse_args(&argv).is_err(),
+                "legacy flag must be rejected: {argv:?}"
+            );
+        }
     }
 
     #[test]
     fn device_flush_durable_and_commit_ms_parse() {
-        let (cfg, _, _) = parse_args(&args(&[
+        let cli = Cli::try_parse_from(args(&[
             "--device",
             "/tmp/x.img",
             "--device-flush",
             "durable",
         ]))
         .unwrap();
-        match cfg.backend {
-            BackendConfig::Device(dc) => {
-                assert_eq!(dc.flush_policy, FlushPolicy::Durable { commit_ms: 2 });
-            }
-            _ => panic!("expected Device backend"),
-        }
+        assert_eq!(cli.device_flush, DeviceFlushArg::Durable);
+        assert_eq!(cli.durable_commit_ms, 2);
 
         // Flag order independence: --durable-commit-ms before or after --device-flush durable.
         for argv in [
@@ -2027,26 +1977,21 @@ mod tests {
                 "durable",
             ]),
         ] {
-            let (cfg, _, _) = parse_args(&argv).unwrap();
-            match cfg.backend {
-                BackendConfig::Device(dc) => {
-                    assert_eq!(dc.flush_policy, FlushPolicy::Durable { commit_ms: 5 });
-                }
-                _ => panic!("expected Device backend"),
-            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.device_flush, DeviceFlushArg::Durable);
+            assert_eq!(cli.durable_commit_ms, 5);
         }
 
-        let err = match parse_args(&args(&[
+        let err = Cli::try_parse_from(args(&[
             "--device",
             "/tmp/x.img",
             "--device-flush",
             "durable",
             "--durable-commit-ms",
             "abc",
-        ])) {
-            Err(e) => e,
-            Ok(_) => panic!("bad --durable-commit-ms must be rejected"),
-        };
+        ]))
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("--durable-commit-ms"), "{err}");
     }
 }

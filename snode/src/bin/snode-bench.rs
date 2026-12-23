@@ -137,6 +137,14 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     lanes: usize,
 
+    /// Steer lanes across consecutive server ports P..P+K-1 (e.g. AF_XDP multi-lane)
+    #[arg(long)]
+    port_per_lane: bool,
+
+    /// Extent-store shard count for lane steering when --lanes > 1
+    #[arg(long, default_value_t = 16)]
+    shards: usize,
+
     /// Issue 28-byte READ_RANGE ops across the first N populated 4 MiB chunks
     #[arg(long, default_value_t = 0)]
     range_read: u32,
@@ -160,6 +168,8 @@ struct Args {
     stackless: bool,
     mux: bool,
     lanes: usize,
+    port_per_lane: bool,
+    shards: usize,
     range_read: u32,
     bind_ip: String,
     /// --mtu override: None = per-lane discovery
@@ -241,6 +251,8 @@ fn resolve_cli(cli: Cli) -> Result<Args, String> {
         stackless: cli.stackless,
         mux: cli.mux,
         lanes: cli.lanes.max(1),
+        port_per_lane: cli.port_per_lane,
+        shards: cli.shards.max(1),
         range_read: cli.range_read,
         bind_ip: cli.bind_ip,
         mtu: cli.mtu,
@@ -1536,6 +1548,17 @@ fn parse_servers(raw: &str) -> Result<Vec<SocketAddr>, String> {
         .collect()
 }
 
+fn expand_lane_ports(ports: Vec<SocketAddr>, lanes: usize, port_per_lane: bool) -> Vec<SocketAddr> {
+    if port_per_lane && lanes > 1 && ports.len() == 1 {
+        let base = ports[0];
+        (0..lanes)
+            .map(|i| SocketAddr::new(base.ip(), base.port().saturating_add(i as u16)))
+            .collect()
+    } else {
+        ports
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let args = match resolve_cli(cli) {
@@ -1551,7 +1574,7 @@ fn main() {
     // them and only then this bench): a bad --server address is a
     // startup error, exit 1.
     let ports = match parse_servers(&args.server) {
-        Ok(ports) => ports,
+        Ok(ports) => expand_lane_ports(ports, args.lanes, args.port_per_lane),
         Err(msg) => {
             eprintln!("snode-bench: {}", msg);
             std::process::exit(1);
@@ -1690,7 +1713,7 @@ fn main() {
         });
         let mut session =
             Session::client(bearer, Budget::new((args.qd * 4).max(64), 65536), addr);
-        if args.lanes > 1 {
+        if args.lanes > 1 && !args.port_per_lane {
             session.set_target_lane(_w as usize % args.lanes);
         }
         session.set_limits(limits.clone());
@@ -1727,7 +1750,27 @@ fn main() {
         }
     } else {
     for (w, mut sessions) in per_worker.into_iter().enumerate() {
-        let owned: Vec<u32> = (0..args.chunks).filter(|i| i % args.clients == w as u32).collect();
+        let shard_count = args.shards;
+        let lanes = args.lanes;
+        let workers_per_lane = (args.clients as usize).div_ceil(lanes);
+        let owned: Vec<u32> = if lanes > 1 {
+            let my_lane = w % lanes;
+            let my_slot = w / lanes;
+            (0..args.chunks)
+                .filter(|&i| {
+                    let cid = u128::from_le_bytes(id_for(i));
+                    snode::cluster_caps::chunk_shard(
+                        cid,
+                        snode::cluster_caps::DEFAULT_PG_COUNT,
+                        shard_count,
+                    ) % lanes
+                        == my_lane
+                        && ((i as usize) / lanes) % workers_per_lane == my_slot
+                })
+                .collect()
+        } else {
+            (0..args.chunks).filter(|i| i % args.clients == w as u32).collect()
+        };
         // This worker talks only to server address w % ports.len()
         // (demux receive: any number of clients may share a lane).
         // The chunk ids still go through the server-side lane_for
@@ -1821,24 +1864,42 @@ fn main() {
             );
         }
     }
-    let total_ops = total.successes as f64 / wall_s;
+    let chunk_ops = total.successes as f64 / wall_s;
+    let mode = if args.get_only {
+        "read"
+    } else if args.put_only {
+        "write"
+    } else {
+        "rw"
+    };
+    let read_ops = if args.put_only { 0.0 } else { chunk_ops };
+    let write_ops = if args.get_only { 0.0 } else { chunk_ops };
+    let read_gbs = read_ops * args.size as f64 / 1e9;
+    let write_gbs = write_ops * args.size as f64 / 1e9;
+    let total_ops = chunk_ops;
     // Payload bandwidth: each chunk moves `size` bytes per op
     // (put + get, or ONE direction under --put-only/--get-only) --
     // the size-invariant metric for cross-shape comparison
-    // alongside ops/s.
-    let payload_gbs = total_ops * args.size as f64
-        * if args.put_only || args.get_only { 1.0 } else { 2.0 }
-        / 1e9;
+    // alongside explicit read/write ops/s.
+    let payload_gbs = read_gbs + write_gbs;
+    let throughput_str = match mode {
+        "read" => format!("read {:.1} ops/s | {:.2} GB/s", read_ops, read_gbs),
+        "write" => format!("write {:.1} ops/s | {:.2} GB/s", write_ops, write_gbs),
+        _ => format!(
+            "rw read={:.1} write={:.1} ops/s ({:.1} chunks/s) | read={:.2} write={:.2} total={:.2} GB/s",
+            read_ops, write_ops, chunk_ops, read_gbs, write_gbs, payload_gbs
+        ),
+    };
     if total_hist.is_empty() {
         println!(
-            "total   {}   -         -        -        -        - | {:.2} GB/s",
-            total.successes, payload_gbs
+            "total   {}   -         -        -        -        - | {}",
+            total.successes, throughput_str
         );
     } else {
         let l = LatencyMs::from_hist(&total_hist);
         println!(
-            "total   {:6}   {:.2}      {:.2}      {:.1} ops/s | {:.2} GB/s p99.9={:.2} max={:.2}",
-            total.successes, l.p50, l.p99, total_ops, payload_gbs, l.p999, l.max
+            "total   {:6}   {:.2}      {:.2}      {} p99.9={:.2} max={:.2}",
+            total.successes, l.p50, l.p99, throughput_str, l.p999, l.max
         );
     }
     println!(
@@ -1878,12 +1939,17 @@ fn main() {
 
 #[derive(Serialize)]
 struct ResultLine {
+    mode: &'static str,
     chunks: u32,
     succeeded: u32,
     failed: u32,
     refusals: u32,
     ops_per_sec: f64,
     gb_per_sec: f64,
+    read_ops_per_sec: f64,
+    write_ops_per_sec: f64,
+    read_gb_per_sec: f64,
+    write_gb_per_sec: f64,
     put_ms: LatencyMs,
     get_ms: LatencyMs,
     wall_ms: f64,
@@ -1896,8 +1962,8 @@ struct ResultLine {
 }
 
 /// The final `result <json>` line: single-line object with the run
-/// summary (chunk counts incl. 0x0ff2 refusals, throughput, per-op
-/// put/get latencies, run shape echo). Latencies in milliseconds.
+/// summary (chunk counts incl. 0x0ff2 refusals, explicit read/write
+/// throughput, per-op put/get latencies, run shape echo). Latencies in ms.
 fn result_json(
     args: &Args,
     total: &WorkerResult,
@@ -1908,13 +1974,29 @@ fn result_json(
 ) -> String {
     let put_hist = hist_from_ms(&total.put_ms);
     let get_hist = hist_from_ms(&total.get_ms);
+    let mode = if args.get_only {
+        "read"
+    } else if args.put_only {
+        "write"
+    } else {
+        "rw"
+    };
+    let read_ops = if args.put_only { 0.0 } else { total_ops };
+    let write_ops = if args.get_only { 0.0 } else { total_ops };
+    let read_gbs = read_ops * args.size as f64 / 1e9;
+    let write_gbs = write_ops * args.size as f64 / 1e9;
     let line = ResultLine {
+        mode,
         chunks: args.chunks,
         succeeded: total.successes,
         failed: total.failures,
         refusals: total.refusals,
         ops_per_sec: round3(total_ops),
         gb_per_sec: round3(payload_gbs),
+        read_ops_per_sec: round3(read_ops),
+        write_ops_per_sec: round3(write_ops),
+        read_gb_per_sec: round3(read_gbs),
+        write_gb_per_sec: round3(write_gbs),
         put_ms: LatencyMs::from_hist(&put_hist),
         get_ms: LatencyMs::from_hist(&get_hist),
         wall_ms: round3(wall_s * 1000.0),
@@ -1936,6 +2018,28 @@ mod tests {
         let mut v = vec!["snode-bench".to_string()];
         v.extend(flags.iter().map(|s| s.to_string()));
         v
+    }
+
+    #[test]
+    fn expand_lane_ports_expands_single_base_port() {
+        let base: Vec<SocketAddr> = vec!["10.77.0.1:9400".parse().unwrap()];
+        assert_eq!(expand_lane_ports(base.clone(), 4, false), base);
+        let expanded = expand_lane_ports(base.clone(), 4, true);
+        assert_eq!(
+            expanded,
+            vec![
+                "10.77.0.1:9400".parse().unwrap(),
+                "10.77.0.1:9401".parse().unwrap(),
+                "10.77.0.1:9402".parse().unwrap(),
+                "10.77.0.1:9403".parse().unwrap(),
+            ]
+        );
+        // Multiple explicit server addresses are left untouched.
+        let explicit = vec![
+            "10.77.0.1:9500".parse().unwrap(),
+            "10.77.0.1:9501".parse().unwrap(),
+        ];
+        assert_eq!(expand_lane_ports(explicit.clone(), 4, true), explicit);
     }
 
     #[test]
@@ -2017,8 +2121,13 @@ mod tests {
         assert_eq!(v["succeeded"], 2000);
         assert_eq!(v["failed"], 0);
         assert_eq!(v["refusals"], 0);
+        assert_eq!(v["mode"], "rw");
         assert_eq!(v["ops_per_sec"], 1620.0);
         assert_eq!(v["gb_per_sec"], 0.013);
+        assert_eq!(v["read_ops_per_sec"], 1620.0);
+        assert_eq!(v["write_ops_per_sec"], 1620.0);
+        assert_eq!(v["read_gb_per_sec"], round3(1620.0 * 4096.0 / 1e9));
+        assert_eq!(v["write_gb_per_sec"], round3(1620.0 * 4096.0 / 1e9));
         // HDR histogram (3 sig figs) buckets within ~0.1% of the recorded value.
         assert!((v["put_ms"]["p50"].as_f64().unwrap() - 2.0).abs() < 0.005);
         assert!((v["put_ms"]["p99"].as_f64().unwrap() - 3.0).abs() < 0.005);
@@ -2058,6 +2167,10 @@ mod tests {
         };
         let line = result_json(&args, &total, 2.0, 45.0, 0.00009216, 3);
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["mode"], "write");
+        assert_eq!(v["read_ops_per_sec"], 0.0);
+        assert_eq!(v["write_ops_per_sec"], 45.0);
+        assert_eq!(v["read_gb_per_sec"], 0.0);
         assert_eq!(v["failed"], 10);
         assert_eq!(v["refusals"], 7);
         assert_eq!(v["put_only"], true);
@@ -2109,6 +2222,10 @@ mod tests {
             "get_only must be the last key: {line}"
         );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["mode"], "read");
+        assert_eq!(v["read_ops_per_sec"], 71000.0);
+        assert_eq!(v["write_ops_per_sec"], 0.0);
+        assert_eq!(v["write_gb_per_sec"], 0.0);
         assert_eq!(v["put_ms"], serde_json::json!({"p50": 0.0, "p99": 0.0, "p999": 0.0, "max": 0.0}));
         assert_eq!(v["failed"], 0);
     }

@@ -7,10 +7,8 @@
 //!   path. One file per 16-byte id, named by the lowercase hex of the id.
 //! - `MemFs`: in-memory, the unit-test path. A `HashMap<[u8; 16], Vec<u8>>`
 //!   behind the same trait.
-//! - `DiskFs` (`disk_fs` module): the segment store -- one raw image
-//!   file (superblocks, metadata log, append-only segments with
-//!   commit blocks), index rebuilt by scan at open. The HDD-shape
-//!   prototype the bench/grind runs against.
+//! - `ExtentFs` (`extent_fs` module): the sharded fixed-unit MZEX
+//!   extent store (`diskio::LaneExtentStore`).
 //!
 //! Ops:
 //!
@@ -40,7 +38,6 @@ use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
 
 pub mod cluster_caps;
-pub mod disk_fs;
 pub mod extent_fs;
 
 // -- Operation trace vocabulary (event class `Ev::Op`) ----------------
@@ -266,6 +263,46 @@ pub trait FsBackend: Send + Sync + 'static {
         }))))
     }
 
+    /// Stage a pool-scoped put.
+    fn submit_pool_put(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        body: &[u8],
+    ) -> io::Result<Submit<()>> {
+        Ok(Submit::Done(self.pool_put(pool_id, &id, body)))
+    }
+
+    /// Stage a pool-scoped range read `[offset .. offset + len)`.
+    fn submit_pool_get_range(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Submit<Option<bytes::Bytes>>> {
+        Ok(Submit::Done(
+            self.pool_get_range(pool_id, &id, offset, len)
+                .map(|o| o.map(bytes::Bytes::from)),
+        ))
+    }
+
+    /// Stage a pool-scoped append.
+    fn submit_pool_append(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        offset: u64,
+        body: &[u8],
+    ) -> io::Result<Submit<u64>> {
+        Ok(Submit::Done(self.pool_append(pool_id, &id, offset, body)))
+    }
+
+    /// Stage a pool-scoped seal.
+    fn submit_pool_seal(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<u64>> {
+        Ok(Submit::Done(self.pool_seal(pool_id, &id)))
+    }
+
     /// Register the reply builder for a pipelined ticket: when
     /// the ticket finishes, `build` maps its outcome to the RPC
     /// handler outcome (Reply, or Stream for large bodies --
@@ -398,6 +435,7 @@ pub enum Submit<T> {
 pub enum TicketOutcome {
     Put(io::Result<()>),
     Get(io::Result<Option<bytes::Bytes>>),
+    WriteLen(io::Result<u64>),
 }
 
 /// Runtime configuration for one snode process (main.rs parses
@@ -716,13 +754,13 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPu
                     pk,
                     rid,
                     Box::new(move |outcome| match outcome {
-                        TicketOutcome::Put(Ok(())) => {
+                        TicketOutcome::Put(Ok(())) | TicketOutcome::WriteLen(Ok(_)) => {
                             if let Some(t) = &trace {
                                 trace!(t, Ev::Op, rid_of(&id), OP_PUT_DONE, payload_len as u64);
                             }
                             HandlerOutcome::Reply(Reply::ok(b"ok".to_vec()))
                         }
-                        TicketOutcome::Put(Err(e)) => {
+                        TicketOutcome::Put(Err(e)) | TicketOutcome::WriteLen(Err(e)) => {
                             if let Some(t) = &trace {
                                 trace!(t, Ev::Op, rid_of(&id), OP_PUT_ERR, 0x0002);
                             }
@@ -1099,10 +1137,12 @@ enum PoolAppendErr {
     ResourceExhausted,
 }
 
+type PoolChunkMap = HashMap<(u32, [u8; 16]), Vec<u8>>;
+
 /// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
 /// One instance is created per lane inside `build_server_with_limits`.
 struct PoolChunkTable {
-    map: UnsafeCell<HashMap<(u32, [u8; 16]), Vec<u8>>>,
+    map: UnsafeCell<PoolChunkMap>,
     sealed: UnsafeCell<std::collections::HashSet<(u32, [u8; 16])>>,
     total_bytes: UnsafeCell<usize>,
     cap_bytes: usize,
@@ -1295,8 +1335,41 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let body = &req.payload[20..];
         if self.fs.supports_durable_pools() {
-            match self.fs.pool_put(pool_id, &chunk_id, body) {
-                Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+            match self.fs.submit_pool_put(pool_id, chunk_id, body) {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        Box::new(|outcome| match outcome {
+                            TicketOutcome::Put(Ok(())) | TicketOutcome::WriteLen(Ok(_)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::ok(
+                                    b"ok".to_vec(),
+                                ))
+                            }
+                            TicketOutcome::Put(Err(e)) | TicketOutcome::WriteLen(Err(e)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::err_owned(
+                                    0x0002,
+                                    format!("pool_put failed: {e}"),
+                                ))
+                            }
+                            _ => shinkansen::rpc::dispatch::HandlerOutcome::Reply(
+                                Reply::err_owned(
+                                    0x0002,
+                                    "pool_put failed: outcome kind mismatch".to_string(),
+                                ),
+                            ),
+                        }),
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(()))) => Reply::ok(b"ok".to_vec()).into(),
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_put refused: overloaded".to_string()).into()
+                }
                 Err(e) => Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into(),
             }
         } else if self.lane_count > 1 {
@@ -1335,17 +1408,39 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B>
         }
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        let res = if self.fs.supports_durable_pools() {
-            self.fs.pool_get(pool_id, &chunk_id)
+        if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .submit_pool_get_range(pool_id, chunk_id, 0, usize::MAX)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        Box::new(move |outcome| get_outcome(&None, &chunk_id, outcome)),
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
+                Ok(Submit::Done(Ok(None))) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_get refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into(),
+            }
         } else if self.lane_count > 1 {
-            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
         } else {
-            Ok(self.table.get(pool_id, &chunk_id))
-        };
-        match res {
-            Ok(Some(data)) => Reply::ok(data).into(),
-            Ok(None) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
-            Err(e) => Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into(),
+            match self.table.get(pool_id, &chunk_id) {
+                Some(data) => Reply::ok(data).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
         }
     }
 }
@@ -1381,17 +1476,39 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGetRan
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
         let len = u32::from_le_bytes(req.payload[28..32].try_into().unwrap()) as usize;
-        let res = if self.fs.supports_durable_pools() {
-            self.fs.pool_get_range(pool_id, &chunk_id, offset, len)
+        if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .submit_pool_get_range(pool_id, chunk_id, offset, len)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        Box::new(move |outcome| get_outcome(&None, &chunk_id, outcome)),
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
+                Ok(Submit::Done(Ok(None))) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_get_range refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into(),
+            }
         } else if self.lane_count > 1 {
-            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
         } else {
-            Ok(self.table.get_range(pool_id, &chunk_id, offset, len))
-        };
-        match res {
-            Ok(Some(data)) => Reply::ok(data).into(),
-            Ok(None) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
-            Err(e) => Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into(),
+            match self.table.get_range(pool_id, &chunk_id, offset, len) {
+                Some(data) => Reply::ok(data).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
         }
     }
 }
@@ -1522,23 +1639,55 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend
         let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
         let body = &req.payload[28..];
         if self.fs.supports_durable_pools() {
-            match self.fs.pool_append(pool_id, &chunk_id, offset, body) {
-                Ok(new_len) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
-                Err(e) => match e.kind() {
+            fn map_err(e: io::Error) -> Reply {
+                match e.kind() {
                     io::ErrorKind::PermissionDenied => {
-                        Reply::err_owned(CODE_SEALED, format!("chunk is sealed: {e}")).into()
+                        Reply::err_owned(CODE_SEALED, format!("chunk is sealed: {e}"))
                     }
                     io::ErrorKind::InvalidInput => {
                         Reply::err_owned(CODE_OFFSET_MISMATCH, format!("offset mismatch: {e}"))
-                            .into()
                     }
                     io::ErrorKind::NotFound => Reply::err_owned(
                         shinkansen::rpc::dispatch::CODE_NOT_FOUND,
                         format!("not found: {e}"),
-                    )
-                    .into(),
-                    _ => Reply::err_owned(0x0002, format!("pool_append failed: {e}")).into(),
-                },
+                    ),
+                    _ => Reply::err_owned(0x0002, format!("pool_append failed: {e}")),
+                }
+            }
+            match self
+                .fs
+                .submit_pool_append(pool_id, chunk_id, offset, body)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        Box::new(|outcome| match outcome {
+                            TicketOutcome::WriteLen(Ok(new_len)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::ok(
+                                    new_len.to_le_bytes().to_vec(),
+                                ))
+                            }
+                            TicketOutcome::WriteLen(Err(e)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(map_err(e))
+                            }
+                            _ => shinkansen::rpc::dispatch::HandlerOutcome::Reply(
+                                Reply::err_owned(
+                                    0x0002,
+                                    "pool_append failed: outcome kind mismatch".to_string(),
+                                ),
+                            ),
+                        }),
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(new_len))) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
+                Ok(Submit::Done(Err(e))) => map_err(e).into(),
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_append refused: overloaded".to_string()).into()
+                }
+                Err(e) => map_err(e).into(),
             }
         } else if self.lane_count > 1 {
             Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
@@ -1593,8 +1742,54 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolSeal<B
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
         if self.fs.supports_durable_pools() {
-            match self.fs.pool_seal(pool_id, &chunk_id) {
-                Ok(final_len) => Reply::ok(final_len.to_le_bytes().to_vec()).into(),
+            match self.fs.submit_pool_seal(pool_id, chunk_id) {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        Box::new(|outcome| match outcome {
+                            TicketOutcome::WriteLen(Ok(final_len)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::ok(
+                                    final_len.to_le_bytes().to_vec(),
+                                ))
+                            }
+                            TicketOutcome::WriteLen(Err(e))
+                                if e.kind() == io::ErrorKind::NotFound =>
+                            {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::err(
+                                    shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                                    "not found",
+                                ))
+                            }
+                            TicketOutcome::WriteLen(Err(e)) => {
+                                shinkansen::rpc::dispatch::HandlerOutcome::Reply(Reply::err_owned(
+                                    0x0002,
+                                    format!("pool_seal failed: {e}"),
+                                ))
+                            }
+                            _ => shinkansen::rpc::dispatch::HandlerOutcome::Reply(
+                                Reply::err_owned(
+                                    0x0002,
+                                    "pool_seal failed: outcome kind mismatch".to_string(),
+                                ),
+                            ),
+                        }),
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(final_len))) => {
+                    Reply::ok(final_len.to_le_bytes().to_vec()).into()
+                }
+                Ok(Submit::Done(Err(e))) if e.kind() == io::ErrorKind::NotFound => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_seal failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_seal refused: overloaded".to_string()).into()
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
                 }
