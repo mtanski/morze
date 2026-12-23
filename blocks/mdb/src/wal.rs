@@ -211,8 +211,9 @@ pub fn scan_wal(wal_bytes: &[u8], start_off: usize, checkpoint_seq: u64) -> (Vec
             pos = 0;
         }
 
+        let expected_seq = last_seq.saturating_add(1);
         match decode_frame(&wal_bytes[pos..]) {
-            Some((seq, ops, frame_len)) if seq > last_seq => {
+            Some((seq, ops, frame_len)) if seq == expected_seq => {
                 last_seq = seq;
                 frames.push((seq, ops));
                 pos += frame_len;
@@ -221,23 +222,20 @@ pub fn scan_wal(wal_bytes: &[u8], start_off: usize, checkpoint_seq: u64) -> (Vec
                     pos = 0;
                 }
             }
-            Some(_) => {
-                // Encountered an older or duplicate sequence number (e.g. stale ring tail).
-                break;
-            }
-            None => {
+            _ => {
                 // If we haven't wrapped yet, check whether the writer wrapped around to 0
                 // because the next frame did not fit in the remaining tail bytes.
-                if !wrapped && pos > 0 && wal_bytes[pos..].iter().all(|&b| b == 0) {
+                // This handles both zeroed tails and reused rings with stale tail frames.
+                if !wrapped && pos > 0 {
                     if let Some((seq, _, _)) = decode_frame(wal_bytes) {
-                        if seq == last_seq.saturating_add(1) {
+                        if seq == expected_seq {
                             wrapped = true;
                             pos = 0;
                             continue;
                         }
                     }
                 }
-                // Torn tail or unwritten space: stop immediately.
+                // Torn tail, sequence gap, stale frame, or unwritten space: stop immediately.
                 break;
             }
         }

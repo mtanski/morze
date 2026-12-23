@@ -1,0 +1,402 @@
+use std::collections::HashSet;
+use std::io;
+
+use morze_mdb::manifest::{Manifest, MANIFEST_A_OFFSET, MANIFEST_B_OFFSET};
+use morze_mdb::page::{NodeKind, Page, MAX_KEY_LEN};
+use morze_mdb::wal::{encode_batch, scan_wal, WalOp};
+use morze_mdb::{GetResult, Mdb, ShardLayout, EMPTY_PAGE, PAGE_SIZE};
+
+struct MemDisk {
+    layout: ShardLayout,
+    buf: Vec<u8>,
+}
+
+impl MemDisk {
+    fn new(region_len: u64, wal_len: u64) -> Self {
+        let layout = ShardLayout::from_region(region_len, wal_len).unwrap();
+        Self {
+            layout,
+            buf: vec![0u8; region_len as usize],
+        }
+    }
+
+    fn write_at(&mut self, off: u64, data: &[u8]) {
+        let start = off as usize;
+        self.buf[start..start + data.len()].copy_from_slice(data);
+    }
+
+    fn read_page(&self, page_id: u32) -> io::Result<Vec<u8>> {
+        let off = self.layout.page_dev_off(page_id) as usize;
+        Ok(self.buf[off..off + PAGE_SIZE].to_vec())
+    }
+
+    fn manifest_a(&self) -> &[u8] {
+        &self.buf[MANIFEST_A_OFFSET as usize..MANIFEST_A_OFFSET as usize + PAGE_SIZE]
+    }
+
+    fn manifest_b(&self) -> &[u8] {
+        &self.buf[MANIFEST_B_OFFSET as usize..MANIFEST_B_OFFSET as usize + PAGE_SIZE]
+    }
+
+    fn wal_bytes(&self) -> &[u8] {
+        let s = self.layout.wal_offset as usize;
+        let e = s + self.layout.wal_len as usize;
+        &self.buf[s..e]
+    }
+
+    fn apply_cow_flush(&mut self, mdb: &mut Mdb) {
+        if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
+            for (off, data) in &cf.page_writes {
+                self.write_at(*off, data);
+            }
+            self.write_at(cf.manifest_write.0, &cf.manifest_write.1);
+            mdb.complete_cow_flush(cf.new_checkpoint_seq);
+        }
+    }
+
+    fn recover(&self, max_cached: usize) -> io::Result<Mdb> {
+        Mdb::recover(
+            self.layout,
+            max_cached,
+            self.manifest_a(),
+            self.manifest_b(),
+            self.wal_bytes(),
+            |pid| self.read_page(pid),
+        )
+    }
+
+    fn reachable_pages(&self) -> HashSet<u32> {
+        let mut seen = HashSet::new();
+        let Some((manifest, _)) = Manifest::pick_latest(self.manifest_a(), self.manifest_b())
+        else {
+            return seen;
+        };
+        if manifest.root_page == EMPTY_PAGE {
+            return seen;
+        }
+        let mut stack = vec![manifest.root_page];
+        while let Some(pid) = stack.pop() {
+            assert!(seen.insert(pid));
+            let raw = self.read_page(pid).unwrap();
+            let page = Page::decode(pid, &raw).unwrap();
+            if let NodeKind::Internal { children, .. } = page.kind {
+                stack.extend(children);
+            }
+        }
+        seen
+    }
+}
+
+fn fetch_get(mdb: &mut Mdb, disk: &MemDisk, key: &[u8]) -> Option<Vec<u8>> {
+    let mut hops = 0usize;
+    loop {
+        match mdb.get(key) {
+            GetResult::Hit(v) => return v,
+            GetResult::NeedPage { page_id, .. } => {
+                let raw = disk.read_page(page_id).unwrap();
+                mdb.on_page_loaded(page_id, &raw).unwrap();
+                hops += 1;
+                assert!(hops < 64);
+            }
+        }
+    }
+}
+
+#[test]
+fn abort_cow_flush_restores_non_inflight_and_reclaims_deferred_pages() {
+    let mut disk = MemDisk::new(256 * 1024, 32 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // No-op when nothing is in flight.
+    mdb.abort_cow_flush();
+
+    // Commit gen 1.
+    mdb.put(b"k1", b"v1").unwrap();
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(mdb.manifest_gen(), 1);
+    assert_eq!(mdb.committed_page_count(), 1);
+
+    // Prepare gen 2, verify second prepare fails with WouldBlock, then abort.
+    mdb.put(b"k1", b"v2").unwrap();
+    let _cf_aborted = mdb.prepare_cow_flush().unwrap().unwrap();
+    let err = mdb.prepare_cow_flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+    mdb.abort_cow_flush();
+    assert_eq!(mdb.manifest_gen(), 1);
+
+    // Additional mutation after abort, then retry CoW flush and verify commit.
+    mdb.put(b"k2", b"v2-extra").unwrap();
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(mdb.manifest_gen(), 2);
+
+    // Deferred superseded page from aborted flush must be reclaimed.
+    let reachable = disk.reachable_pages();
+    assert_eq!(reachable.len(), mdb.committed_page_count());
+
+    let mut reopened = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut reopened, &disk, b"k1"), Some(b"v2".to_vec()));
+    assert_eq!(
+        fetch_get(&mut reopened, &disk, b"k2"),
+        Some(b"v2-extra".to_vec())
+    );
+}
+
+#[test]
+fn p0_07_post_prepare_mutations_remain_dirty_after_complete() {
+    let mut disk = MemDisk::new(256 * 1024, 32 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // Commit gen 1.
+    mdb.put(b"a", b"v0").unwrap();
+    disk.apply_cow_flush(&mut mdb);
+
+    // Prepare gen 2 with a=v1.
+    mdb.put(b"a", b"v1").unwrap();
+    let cf2 = mdb.prepare_cow_flush().unwrap().unwrap();
+
+    // Mutate after prepare, before complete.
+    mdb.put(b"a", b"v2").unwrap();
+    mdb.put(b"b", b"vb").unwrap();
+
+    // Finish gen 2 (which contains a=v1, NOT a=v2 or b=vb).
+    for (off, data) in &cf2.page_writes {
+        disk.write_at(*off, data);
+    }
+    disk.write_at(cf2.manifest_write.0, &cf2.manifest_write.1);
+    mdb.complete_cow_flush(cf2.new_checkpoint_seq);
+
+    // Recovering from disk right now sees gen 2 snapshot (a=v1).
+    let mut at_gen2 = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut at_gen2, &disk, b"a"), Some(b"v1".to_vec()));
+    assert_eq!(fetch_get(&mut at_gen2, &disk, b"b"), None);
+
+    // The in-memory engine MUST still consider post-prepare mutations dirty!
+    let cf3 = mdb
+        .prepare_cow_flush()
+        .unwrap()
+        .expect("post-prepare mutation must stay dirty for next CoW flush");
+    for (off, data) in &cf3.page_writes {
+        disk.write_at(*off, data);
+    }
+    disk.write_at(cf3.manifest_write.0, &cf3.manifest_write.1);
+    mdb.complete_cow_flush(cf3.new_checkpoint_seq);
+
+    let mut at_gen3 = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut at_gen3, &disk, b"a"), Some(b"v2".to_vec()));
+    assert_eq!(fetch_get(&mut at_gen3, &disk, b"b"), Some(b"vb".to_vec()));
+}
+
+#[test]
+fn p0_08_prepare_wal_flush_rejects_oversized_and_uncheckpointed_overlap() {
+    // Region with 3-page (12 KiB) WAL ring.
+    let mut disk = MemDisk::new(256 * 1024, (3 * PAGE_SIZE) as u64);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // (a) Oversized batch (> 12 KiB WAL) must be rejected without losing pending ops.
+    for i in 0..10u32 {
+        let k = format!("big-{i:02}").into_bytes();
+        let v = vec![0xABu8; 1500];
+        mdb.put(&k, &v).unwrap();
+    }
+    assert!(
+        mdb.prepare_wal_flush().is_none(),
+        "frame_len > wal_len must be refused"
+    );
+    // Ops must still be absorbed cleanly by CoW checkpoint.
+    disk.apply_cow_flush(&mut mdb);
+    let mut reopened = disk.recover(64).unwrap();
+    for i in 0..10u32 {
+        let k = format!("big-{i:02}").into_bytes();
+        assert_eq!(fetch_get(&mut reopened, &disk, &k), Some(vec![0xABu8; 1500]));
+    }
+
+    // (b) Fill WAL ring completely with 3 un-checkpointed 4 KiB frames.
+    let mut mdb = Mdb::new(MemDisk::new(256 * 1024, (3 * PAGE_SIZE) as u64).layout, 64);
+    let mut disk = MemDisk::new(256 * 1024, (3 * PAGE_SIZE) as u64);
+
+    // Checkpoint frame 1 so wal_checkpoint_off advances to 4 KiB (non-zero).
+    mdb.put(b"c1", b"1").unwrap();
+    let wf1 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf1.dev_off, disk.layout.wal_offset);
+    disk.write_at(wf1.dev_off, &wf1.data);
+    disk.apply_cow_flush(&mut mdb);
+
+    // Flush frames 2 (at 4 KiB), 3 (at 8 KiB), 4 (wraps to 0).
+    for (k, v, exp_off) in [
+        (b"w2", b"2", PAGE_SIZE as u64),
+        (b"w3", b"3", (2 * PAGE_SIZE) as u64),
+        (b"w4", b"4", 0u64),
+    ] {
+        mdb.put(k, v).unwrap();
+        let wf = mdb.prepare_wal_flush().expect("ring should have room");
+        assert_eq!(wf.dev_off, disk.layout.wal_offset + exp_off);
+        disk.write_at(wf.dev_off, &wf.data);
+    }
+
+    // Frame 5 MUST be refused because ring is full of un-checkpointed frames.
+    mdb.put(b"w5", b"5").unwrap();
+    assert!(
+        mdb.prepare_wal_flush().is_none(),
+        "must refuse to overwrite un-checkpointed WAL frame"
+    );
+
+    // Recovering from disk sees c1 + w2 + w3 + w4 intact.
+    let mut rec = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut rec, &disk, b"c1"), Some(b"1".to_vec()));
+    assert_eq!(fetch_get(&mut rec, &disk, b"w2"), Some(b"2".to_vec()));
+    assert_eq!(fetch_get(&mut rec, &disk, b"w3"), Some(b"3".to_vec()));
+    assert_eq!(fetch_get(&mut rec, &disk, b"w4"), Some(b"4".to_vec()));
+    assert_eq!(fetch_get(&mut rec, &disk, b"w5"), None);
+
+    // After checkpointing, ring space is reclaimed and w5 can be flushed.
+    disk.apply_cow_flush(&mut mdb);
+    mdb.put(b"w6", b"6").unwrap();
+    let wf6 = mdb
+        .prepare_wal_flush()
+        .expect("checkpoint should free WAL ring space");
+    disk.write_at(wf6.dev_off, &wf6.data);
+
+    let mut rec2 = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut rec2, &disk, b"w5"), Some(b"5".to_vec()));
+    assert_eq!(fetch_get(&mut rec2, &disk, b"w6"), Some(b"6".to_vec()));
+}
+
+#[test]
+fn p0_09_scan_wal_follows_wrap_over_stale_non_zero_tail() {
+    let mut wal = vec![0u8; 3 * PAGE_SIZE];
+
+    // Stale frame at tail offset 2 * PAGE_SIZE (seq=5 < expected 12).
+    let stale = encode_batch(5, &[WalOp::Put(b"stale".to_vec(), b"old".to_vec())]);
+    wal[2 * PAGE_SIZE..3 * PAGE_SIZE].copy_from_slice(&stale);
+
+    // Valid frame seq=11 at start_off=PAGE_SIZE.
+    let f11 = encode_batch(11, &[WalOp::Put(b"k11".to_vec(), b"v11".to_vec())]);
+    wal[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&f11);
+
+    // Writer wrapped to offset 0 for seq=12 because tail had stale bytes (not zeroed).
+    let f12 = encode_batch(12, &[WalOp::Put(b"k12".to_vec(), b"v12".to_vec())]);
+    wal[0..PAGE_SIZE].copy_from_slice(&f12);
+
+    let (frames, last_seq, tail_off) = scan_wal(&wal, PAGE_SIZE, 10);
+    assert_eq!(last_seq, 12);
+    assert_eq!(tail_off, PAGE_SIZE as u32);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].0, 11);
+    assert_eq!(frames[1].0, 12);
+}
+
+#[test]
+fn p0_10_scan_wal_rejects_non_contiguous_sequence_numbers() {
+    let mut wal = vec![0u8; 3 * PAGE_SIZE];
+
+    let f1 = encode_batch(1, &[WalOp::Put(b"a".to_vec(), b"1".to_vec())]);
+    let f3 = encode_batch(3, &[WalOp::Put(b"c".to_vec(), b"3".to_vec())]); // gap: missing seq 2
+    let f4 = encode_batch(4, &[WalOp::Put(b"d".to_vec(), b"4".to_vec())]);
+
+    wal[0..PAGE_SIZE].copy_from_slice(&f1);
+    wal[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&f3);
+    wal[2 * PAGE_SIZE..3 * PAGE_SIZE].copy_from_slice(&f4);
+
+    let (frames, last_seq, tail_off) = scan_wal(&wal, 0, 0);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, 1);
+    assert_eq!(last_seq, 1);
+    assert_eq!(tail_off, PAGE_SIZE as u32);
+}
+
+#[test]
+fn p0_11_prepare_cow_flush_is_atomic_on_storage_full() {
+    // 2 manifests (8 KiB) + 1 WAL page (4 KiB) + 1 data page (4 KiB) = 16 KiB.
+    let mut disk = MemDisk::new((4 * PAGE_SIZE) as u64, PAGE_SIZE as u64);
+    let mut mdb = Mdb::new(disk.layout, 16);
+
+    // Commit gen 1 using the sole data page (page 0).
+    mdb.put(b"k1", b"v1").unwrap();
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(mdb.committed_page_count(), 1);
+    assert_eq!(mdb.free_page_count(), 0);
+
+    // Mutate page 0 in memory; pending_wal_ops holds k1=v2.
+    mdb.put(b"k1", b"v2").unwrap();
+
+    // CoW flush needs a free page and MUST fail with StorageFull.
+    let err = mdb.prepare_cow_flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+
+    // Engine must NOT have lost pending_wal_ops or entered inflight_cow.
+    let wf = mdb
+        .prepare_wal_flush()
+        .expect("pending_wal_ops must remain intact after failed prepare_cow_flush");
+    disk.write_at(wf.dev_off, &wf.data);
+
+    let mut recovered = disk.recover(16).unwrap();
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k1"), Some(b"v2".to_vec()));
+}
+
+#[test]
+fn p1_11_internal_node_split_by_byte_size_handles_skewed_keys() {
+    let mut disk = MemDisk::new(4 * 1024 * 1024, 256 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 256);
+
+    let mut expected = Vec::new();
+
+    // Many tiny separator keys on the left side of the tree.
+    for i in 0..80u32 {
+        let k = format!("a{i:02}").into_bytes();
+        let v = vec![b'x'; 1800];
+        mdb.put(&k, &v).unwrap();
+        expected.push((k, v));
+    }
+
+    // Skewed large (MAX_KEY_LEN) separator keys on the right side of the tree.
+    for i in 0..40u32 {
+        let mut k = vec![b'z'; MAX_KEY_LEN];
+        let tag = format!("{i:04}");
+        k[MAX_KEY_LEN - 4..].copy_from_slice(tag.as_bytes());
+        let v = vec![b'y'; 1400];
+        mdb.put(&k, &v).unwrap();
+        expected.push((k, v));
+    }
+
+    // Must encode and commit without internal page overflow!
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(disk.reachable_pages().len(), mdb.committed_page_count());
+
+    let mut reopened = disk.recover(128).unwrap();
+    for (k, v) in &expected {
+        assert_eq!(fetch_get(&mut reopened, &disk, k), Some(v.clone()));
+    }
+}
+
+#[test]
+fn p1_16_cow_alloc_skips_pages_present_in_cache() {
+    let mut disk = MemDisk::new((8 * PAGE_SIZE) as u64, PAGE_SIZE as u64);
+    let mut mdb = Mdb::new(disk.layout, 16);
+
+    // Commit gen 1 (uses page 0).
+    mdb.put(b"a", b"1").unwrap();
+    disk.apply_cow_flush(&mut mdb);
+
+    // Pre-populate page 1 in cache as a clean page (even though uncommitted/free).
+    let dummy_page = Page {
+        page_id: 1,
+        page_gen: 99,
+        kind: NodeKind::Leaf {
+            entries: vec![(b"cached".to_vec(), b"keep".to_vec())],
+        },
+    };
+    let dummy_bytes = dummy_page.encode().unwrap();
+    mdb.on_page_loaded(1, &dummy_bytes).unwrap();
+
+    // Mutate and run CoW flush; it must skip cached page 1 and pick another page.
+    mdb.put(b"a", b"2").unwrap();
+    let cf = mdb.prepare_cow_flush().unwrap().unwrap();
+    for (off, _) in &cf.page_writes {
+        assert_ne!(
+            *off,
+            disk.layout.page_dev_off(1),
+            "CoW flush must not allocate a page ID still present in cache"
+        );
+    }
+}

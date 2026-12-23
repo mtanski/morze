@@ -13,6 +13,7 @@ pub struct CacheEntry {
     pub page: Page,
     pub dirty: bool,
     pub oldest_wal_seq: u64,
+    pub mut_seq: u64,
     last_used: u64,
 }
 
@@ -20,6 +21,7 @@ pub struct CacheEntry {
 pub struct PageCache {
     max_cached_pages: usize,
     clock: u64,
+    mutation_seq: u64,
     entries: HashMap<u32, CacheEntry>,
     /// Ordered set of `(last_used, page_id)` for **clean** pages only.
     clean_lru: BTreeSet<(u64, u32)>,
@@ -30,9 +32,16 @@ impl PageCache {
         Self {
             max_cached_pages: max_cached_pages.max(1),
             clock: 0,
+            mutation_seq: 0,
             entries: HashMap::new(),
             clean_lru: BTreeSet::new(),
         }
+    }
+
+    #[inline]
+    fn next_mutation_seq(&mut self) -> u64 {
+        self.mutation_seq += 1;
+        self.mutation_seq
     }
 
     #[inline]
@@ -81,17 +90,30 @@ impl PageCache {
     }
 
     /// Returns a mutable reference to a cached page, marking it dirty if not already.
-    /// Records `oldest_wal_seq` on the clean -> dirty transition.
+    /// Records `oldest_wal_seq` on the clean -> dirty transition and bumps `mut_seq`.
     pub fn get_mut_dirty(&mut self, page_id: u32, wal_seq: u64) -> Option<&mut Page> {
         let tick = self.next_tick();
+        let mut_seq = self.next_mutation_seq();
         let entry = self.entries.get_mut(&page_id)?;
         if !entry.dirty {
             self.clean_lru.remove(&(entry.last_used, page_id));
             entry.dirty = true;
             entry.oldest_wal_seq = wal_seq;
         }
+        entry.mut_seq = mut_seq;
         entry.last_used = tick;
         Some(&mut entry.page)
+    }
+
+    /// Updates a dirty page's CoW header/pointer metadata without bumping `mut_seq`,
+    /// returning its current `mut_seq`.
+    pub fn update_page_for_cow<F>(&mut self, page_id: u32, f: F) -> Option<u64>
+    where
+        F: FnOnce(&mut Page),
+    {
+        let entry = self.entries.get_mut(&page_id)?;
+        f(&mut entry.page);
+        Some(entry.mut_seq)
     }
 
     /// Inserts a clean page loaded from disk, evicting the oldest clean page(s)
@@ -112,6 +134,7 @@ impl PageCache {
                 page,
                 dirty: false,
                 oldest_wal_seq: 0,
+                mut_seq: 0,
                 last_used: tick,
             },
         );
@@ -128,12 +151,14 @@ impl PageCache {
             }
         }
         let tick = self.next_tick();
+        let mut_seq = self.next_mutation_seq();
         self.entries.insert(
             page_id,
             CacheEntry {
                 page,
                 dirty: true,
                 oldest_wal_seq: wal_seq,
+                mut_seq,
                 last_used: tick,
             },
         );
@@ -181,11 +206,17 @@ impl PageCache {
         }
     }
 
-    /// Marks a page clean and updates its `page_gen` after a CoW flush commits.
-    pub fn mark_clean(&mut self, page_id: u32, page_gen: u64) {
+    /// Marks a page clean and updates its `page_gen` after a CoW flush commits,
+    /// only if it has not been mutated since `expected_mut_seq`.
+    pub fn mark_clean_if_unmodified(
+        &mut self,
+        page_id: u32,
+        page_gen: u64,
+        expected_mut_seq: u64,
+    ) {
         let tick = self.next_tick();
         if let Some(entry) = self.entries.get_mut(&page_id) {
-            if entry.dirty {
+            if entry.dirty && entry.mut_seq == expected_mut_seq {
                 entry.dirty = false;
                 entry.oldest_wal_seq = 0;
                 entry.page.page_gen = page_gen;
