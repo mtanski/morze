@@ -5,6 +5,7 @@ members = [
     "blocks/http",
     "blocks/log",
     "blocks/logging",
+    "blocks/lsm",
     "blocks/mdb",
     "blocks/metrics",
     "blocks/placement",

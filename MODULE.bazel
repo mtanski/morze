@@ -51,6 +51,7 @@ crate.from_cargo(
         "//blocks/http:Cargo.toml",
         "//blocks/log:Cargo.toml",
         "//blocks/logging:Cargo.toml",
+        "//blocks/lsm:Cargo.toml",
         "//blocks/mdb:Cargo.toml",
         "//blocks/metrics:Cargo.toml",
         "//blocks/placement:Cargo.toml",

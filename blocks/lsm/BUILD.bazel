@@ -1,0 +1,70 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "lsm",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_lsm",
+    deps = [
+        "//blocks/cache:morze_cache",
+        "@crates//:crc32fast",
+        "@crates//:lz4_flex",
+        "@crates//:rustc-hash",
+        "@crates//:xxhash-rust",
+        "@crates//:zstd",
+    ],
+)
+
+rust_test(
+    name = "morze_lsm_unit_test",
+    crate = ":lsm",
+)
+
+rust_test(
+    name = "lsm_tests",
+    srcs = ["tests/lsm_tests.rs"],
+    deps = [":lsm"],
+)
+
+rust_test(
+    name = "manifest_cursor_compaction_tests",
+    srcs = ["tests/manifest_cursor_compaction_tests.rs"],
+    deps = [
+        ":lsm",
+        "@crates//:crc32fast",
+    ],
+)
+
+rust_test(
+    name = "compaction_and_recovery_tests",
+    srcs = ["tests/compaction_and_recovery_tests.rs"],
+    deps = [
+        ":lsm",
+        "@crates//:crc32fast",
+    ],
+)
+
+morze_integration_test(
+    name = "torture",
+    srcs = ["tests/torture.rs"],
+    deps = [":lsm"],
+)
+
+rust_binary(
+    name = "lsm_bench",
+    srcs = ["examples/lsm_bench.rs"],
+    deps = [":lsm"],
+)
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+        "examples/**/*.rs",
+    ]),
+)

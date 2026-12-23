@@ -1,0 +1,14 @@
+[package]
+name = "morze-lsm"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Sans-IO LSM storage engine for immutable snode chunks and cnode manifest CAS"
+
+[dependencies]
+crc32fast = "1.5"
+lz4_flex = "0.14"
+morze-cache = { path = "../cache" }
+rustc-hash = "2"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+zstd = "0.13"
