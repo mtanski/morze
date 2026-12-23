@@ -1,0 +1,9 @@
+[package]
+name = "morze-lsm"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Sans-IO LSM storage engine for immutable snode chunks and cnode manifest CAS"
+
+[dependencies]
+crc32fast = "1.5"
