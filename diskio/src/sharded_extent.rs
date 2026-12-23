@@ -516,10 +516,11 @@ impl ShardHandle {
         pool_id: u32,
         chunk_id: ChunkId,
         meta: &ChunkExtentMeta,
+        durability: Durability,
     ) -> io::Result<()> {
         let encoded = encode_extent_meta(meta);
         let mut wtx = self.db.begin_write().map_err(map_err)?;
-        wtx.set_durability(Durability::Immediate).map_err(map_err)?;
+        wtx.set_durability(durability).map_err(map_err)?;
         {
             if pool_id == 0 {
                 let mut table = wtx.open_table(CHUNKS).map_err(map_err)?;
@@ -539,9 +540,10 @@ impl ShardHandle {
         &self,
         pool_id: u32,
         chunk_id: ChunkId,
+        durability: Durability,
     ) -> io::Result<Option<ChunkExtentMeta>> {
         let mut wtx = self.db.begin_write().map_err(map_err)?;
-        wtx.set_durability(Durability::Immediate).map_err(map_err)?;
+        wtx.set_durability(durability).map_err(map_err)?;
         let removed = if pool_id == 0 {
             let mut table = wtx.open_table(CHUNKS).map_err(map_err)?;
             let val = table.remove(chunk_id).map_err(map_err)?;
@@ -718,6 +720,15 @@ impl LaneExtentStore {
         Ok(())
     }
 
+    fn redb_durability(&self) -> Durability {
+        match self.flush_policy {
+            FlushPolicy::Fsync => Durability::Immediate,
+            FlushPolicy::Plp | FlushPolicy::Delayed | FlushPolicy::Durable { .. } => {
+                Durability::None
+            }
+        }
+    }
+
     pub fn shard_ids(&self) -> &[u16] {
         &self.shard_ids
     }
@@ -772,6 +783,7 @@ impl LaneExtentStore {
     /// Create an empty chunk in `(shard, pool_id)`. Refuses with `StorageFull`
     /// if the shard's metadata allocation exceeds 90% of `shard_meta_len`.
     pub fn create_in_pool(&mut self, shard: u16, pool_id: u32, chunk_id: ChunkId) -> io::Result<()> {
+        let durability = self.redb_durability();
         let sh = self.shard(shard)?;
         sh.check_headroom()?;
         if self.index.contains_key(&(shard, pool_id, chunk_id)) {
@@ -781,7 +793,13 @@ impl LaneExtentStore {
             ));
         }
         let meta = ChunkExtentMeta::default();
-        sh.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
+        sh.put_chunk_in_pool(pool_id, chunk_id, &meta, durability)?;
+        if matches!(
+            self.flush_policy,
+            FlushPolicy::Delayed | FlushPolicy::Durable { .. }
+        ) {
+            self.dirty = true;
+        }
         self.index.insert((shard, pool_id, chunk_id), meta);
         Ok(())
     }
@@ -876,8 +894,15 @@ impl LaneExtentStore {
                 cursor += chunk_len;
             }
 
-            // Data is already fsynced above; now commit metadata durably.
-            self.shard(shard)?.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
+            let durability = self.redb_durability();
+            self.shard(shard)?
+                .put_chunk_in_pool(pool_id, chunk_id, &meta, durability)?;
+            if matches!(
+            self.flush_policy,
+            FlushPolicy::Delayed | FlushPolicy::Durable { .. }
+        ) {
+                self.dirty = true;
+            }
             Ok(meta.len)
         })();
 
@@ -1042,7 +1067,15 @@ impl LaneExtentStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
         self.sync_data_for(shard)?;
         meta.sealed = true;
-        self.shard(shard)?.put_chunk_in_pool(pool_id, chunk_id, &meta)?;
+        let durability = self.redb_durability();
+        self.shard(shard)?
+            .put_chunk_in_pool(pool_id, chunk_id, &meta, durability)?;
+        if matches!(
+            self.flush_policy,
+            FlushPolicy::Delayed | FlushPolicy::Durable { .. }
+        ) {
+            self.dirty = true;
+        }
         self.index.insert((shard, pool_id, chunk_id), meta);
         Ok(())
     }
@@ -1062,10 +1095,17 @@ impl LaneExtentStore {
         pool_id: u32,
         chunk_id: ChunkId,
     ) -> io::Result<()> {
+        let durability = self.redb_durability();
         let removed = self
             .shard(shard)?
-            .delete_chunk_in_pool(pool_id, chunk_id)?
+            .delete_chunk_in_pool(pool_id, chunk_id, durability)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
+        if matches!(
+            self.flush_policy,
+            FlushPolicy::Delayed | FlushPolicy::Durable { .. }
+        ) {
+            self.dirty = true;
+        }
         self.index.remove(&(shard, pool_id, chunk_id));
         if !removed.extents.is_empty() {
             let _ = self.unit_cache.release(removed.extents);
@@ -1561,7 +1601,8 @@ mod tests {
         };
         for s in [0u16, 1u16] {
             let sh = ShardHandle::open_checked(Arc::clone(&file), &sb, s).unwrap();
-            sh.put_chunk_in_pool(0, 10 + s as ChunkId, &meta).unwrap();
+            sh.put_chunk_in_pool(0, 10 + s as ChunkId, &meta, Durability::Immediate)
+                .unwrap();
             drop(sh);
         }
         drop(file);
