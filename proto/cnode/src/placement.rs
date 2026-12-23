@@ -18,6 +18,14 @@ pub fn chunk_pg(chunk_id: u128, pg_count: u64) -> PgId {
     (z ^ (z >> 31)) & (pg_count - 1)
 }
 
+/// Map `chunk_id` to its virtual shard `0..shard_count`.
+///
+/// Mirrors the formula in `snode/src/cluster_caps.rs`.
+#[inline]
+pub fn chunk_shard(chunk_id: u128, pg_count: u64, shard_count: usize) -> usize {
+    (chunk_pg(chunk_id, pg_count) as usize) % shard_count
+}
+
 /// A resolved target drive + shard/lane for a chunk replica or EC shard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacementTarget {
@@ -457,6 +465,17 @@ mod tests {
             assert!(rack_counts.values().all(|&c| c <= 1));
             assert!(power_counts.values().all(|&c| c <= 2));
             assert!(net_counts.values().all(|&c| c <= 2));
+        }
+    }
+
+    #[test]
+    fn chunk_shard_matches_chunk_pg_modulo_shard_count() {
+        let pg_count = 1024;
+        let shard_count = 8;
+        for chunk_id in 0u128..64 {
+            let expected = (chunk_pg(chunk_id, pg_count) as usize) % shard_count;
+            assert_eq!(chunk_shard(chunk_id, pg_count, shard_count), expected);
+            assert!(chunk_shard(chunk_id, pg_count, shard_count) < shard_count);
         }
     }
 }

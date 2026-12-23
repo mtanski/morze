@@ -36,12 +36,17 @@ pub enum DeviceClass {
 pub enum LaneToMgr {
     Refill { lane: usize, want: usize },
     Release { lane: usize, units: Vec<UnitId> },
+    /// Unused (still-discarded) standby units returned in response to
+    /// `MgrToLane::Reclaim`. Safe to re-enter the free pool without discard.
+    Surrender { lane: usize, units: Vec<UnitId> },
 }
 
 /// Messages sent from `UnitManager` to a lane reactor over `rtrb` SPSC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MgrToLane {
     Grant { units: Vec<UnitId> },
+    /// Request that an idle lane surrender up to `want` unused standby units.
+    Reclaim { want: usize },
 }
 
 /// Off-lane unit discard strategy executed by the `UnitManager` thread before
@@ -144,8 +149,8 @@ impl Default for UnitManagerConfig {
             unit_count: 0,
             alloc_unit_bytes: 4 * 1024 * 1024,
             data_offset: 0,
-            standby_target: 8,
-            ring_capacity: 256,
+            standby_target: 128,
+            ring_capacity: 512,
         }
     }
 }
@@ -196,11 +201,37 @@ impl LaneUnitCache {
         }
     }
 
-    /// Drain all currently available grants from `UnitManager` without blocking.
+    /// Drain all currently available grants/reclaims from `UnitManager` without blocking.
     pub fn drain_grants(&mut self) {
         self.drain_releases();
-        while let Ok(MgrToLane::Grant { units }) = self.rx.pop() {
-            self.local_standby.extend(units);
+        let mut reclaim_want = 0usize;
+        while let Ok(msg) = self.rx.pop() {
+            match msg {
+                MgrToLane::Grant { units } => {
+                    self.local_standby.extend(units);
+                }
+                MgrToLane::Reclaim { want } => {
+                    reclaim_want = reclaim_want.saturating_add(want);
+                }
+            }
+        }
+        if reclaim_want > 0 && !self.local_standby.is_empty() {
+            let take = reclaim_want.min(self.local_standby.len());
+            let mut surrendered = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(u) = self.local_standby.pop_back() {
+                    surrendered.push(u);
+                }
+            }
+            if let Err(rtrb::PushError::Full(LaneToMgr::Surrender { units, .. })) =
+                self.tx.push(LaneToMgr::Surrender {
+                    lane: self.lane,
+                    units: surrendered,
+                })
+            {
+                // Ring full: keep units in local_standby so none are lost.
+                self.local_standby.extend(units);
+            }
         }
     }
 
@@ -367,29 +398,56 @@ impl UnitManagerHandle {
             .name("unit-manager".to_string())
             .spawn(move || {
                 let mut pending_releases: Vec<UnitId> = Vec::new();
+                let lane_count = mgr_channels.len();
+                let mut reclaim_sent = vec![false; lane_count];
                 while !stop_bg.load(Ordering::Relaxed) {
                     let mut did_work = false;
-                    for ch in &mut mgr_channels {
+                    let mut starved_lanes: Vec<usize> = Vec::new();
+                    for (lane_idx, ch) in mgr_channels.iter_mut().enumerate() {
                         while let Ok(msg) = ch.rx.pop() {
                             did_work = true;
                             match msg {
                                 LaneToMgr::Release { lane: _, units } => {
                                     pending_releases.extend(units);
                                 }
+                                LaneToMgr::Surrender { lane: _, units } => {
+                                    reclaim_sent[lane_idx] = false;
+                                    for unit in units {
+                                        pool.mark_free(unit);
+                                    }
+                                }
                                 LaneToMgr::Refill { lane: _, want } => {
+                                    reclaim_sent[lane_idx] = false;
                                     let granted = pool.alloc_batch(want);
                                     if !granted.is_empty() {
                                         let _ = ch.tx.push(MgrToLane::Grant { units: granted });
+                                    } else if lane_count > 1 && pending_releases.is_empty() {
+                                        starved_lanes.push(lane_idx);
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Run discard off-lane before returning units to the free list.
+                    // If a lane hit an empty global pool with no pending discards,
+                    // ask other lanes to surrender unused standby units.
+                    if !starved_lanes.is_empty() && pool.free_queue.is_empty() {
+                        for (lane_idx, ch) in mgr_channels.iter_mut().enumerate() {
+                            if !starved_lanes.contains(&lane_idx)
+                                && !reclaim_sent[lane_idx]
+                                && ch.tx.push(MgrToLane::Reclaim { want: 1 }).is_ok()
+                            {
+                                reclaim_sent[lane_idx] = true;
+                            }
+                        }
+                    }
+
+                    // Run a small batch of discards off-lane before returning
+                    // units to the free list so Refill requests are never starved.
                     if !pending_releases.is_empty() {
                         did_work = true;
-                        for unit in pending_releases.drain(..) {
+                        let batch = pending_releases.len().min(8);
+                        for unit in pending_releases.drain(..batch) {
                             let offset = data_offset + unit as u64 * alloc_unit_bytes;
                             if discarder.discard_range(unit, offset, alloc_unit_bytes).is_ok() {
                                 pool.mark_free(unit);
@@ -398,7 +456,7 @@ impl UnitManagerHandle {
                     }
 
                     if !did_work {
-                        thread::sleep(Duration::from_micros(200));
+                        thread::sleep(Duration::from_micros(20));
                     }
                 }
             })

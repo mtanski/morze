@@ -50,8 +50,8 @@ mod opt_device_class_serde {
 #[serde(remote = "FlushPolicy")]
 enum FlushPolicyDef {
     Fsync,
-    Delayed,
-    Plp,
+    Delayed { max_ms: u64 },
+    None,
     Durable { commit_ms: u64 },
 }
 
@@ -527,7 +527,7 @@ mod tests {
         PoolPolicy {
             device_class: Some(DeviceClass::Nvme),
             failure_domain_level: "rack".to_string(),
-            flush_policy: FlushPolicy::Plp,
+            flush_policy: FlushPolicy::None,
             default_protection: ProtectionSpec::Replicate { n: 3, w: 2 },
             allowed_protections: vec![
                 ProtectionSpec::Replicate { n: 3, w: 2 },

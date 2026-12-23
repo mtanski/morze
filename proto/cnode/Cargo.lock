@@ -38,6 +38,7 @@ dependencies = [
  "io-uring",
  "laneio",
  "libc",
+ "morze-mdb",
  "redb",
  "rtrb",
  "zerocopy",
@@ -89,6 +90,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "morze-mdb"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
 ]
 
 [[package]]

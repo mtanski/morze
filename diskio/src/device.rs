@@ -96,15 +96,16 @@ pub enum FlushPolicy {
     Fsync,
     /// Delayed group commit (default): batch writes complete without
     /// an accompanying flush; the caller periodically calls
-    /// `BlockDevice::sync`. This is the fast path for replicated
+    /// `BlockDevice::sync` after at most `max_ms` milliseconds (or
+    /// `SYNC_BYTES`). This is the fast path for replicated
     /// deployments that can recover recent writes from peers. It is
     /// not a durability guarantee for a single node.
-    Delayed,
-    /// PLP drive with volatile write cache off: write completion
-    /// == durable (platform.md 4.2 Media mode). No flush SQE is
-    /// issued; ordering is preserved by completing the data
-    /// writes before the commit block is submitted.
-    Plp,
+    Delayed { max_ms: u64 },
+    /// No flush barrier: skips `fdatasync`/`IORING_OP_FSYNC` SQEs after
+    /// writes complete. Unsafe for crash durability; intended for
+    /// benchmarking and ephemeral use only. Real PLP drives should use
+    /// `Durable` or `Fsync`, which benefit from fast hardware flushes.
+    None,
     /// Group-committed durable tier (R11): put tickets fire `Ok`
     /// only after an `fdatasync` covering their batch (records +
     /// commit block) completes. At most one `fdatasync` is in
@@ -152,7 +153,7 @@ impl Default for DeviceConfig {
             read_only: false,
             create_bytes: None,
             nsid: 1,
-            flush_policy: FlushPolicy::Delayed,
+            flush_policy: FlushPolicy::Delayed { max_ms: 50 },
         }
     }
 }
@@ -197,31 +198,37 @@ pub struct BatchWrite<'a> {
     pub data: &'a [u8],
 }
 
-/// Bounded per-device freelist of `AlignedBuf`s so fallback `opcode::Read`
+/// Bounded lane-local freelist of `AlignedBuf`s so fallback `opcode::Read`
 /// paths reuse already-faulted 4 KiB-aligned pages instead of calling
 /// `alloc`/`dealloc` (and triggering kernel page faults) on every read.
+///
+/// Safety: shared-nothing lane-owned state; `acquire` and `recycle` must
+/// run on the owning lane thread.
 pub struct AlignedBufPool {
     slot_size: usize,
     max_cached: usize,
-    free: std::sync::Mutex<Vec<AlignedBuf>>,
+    free: std::cell::UnsafeCell<Vec<AlignedBuf>>,
 }
+
+// SAFETY: one pool instance is owned per lane thread and only accessed there.
+unsafe impl Sync for AlignedBufPool {}
 
 impl AlignedBufPool {
     pub fn new(slot_size: usize, max_cached: usize) -> Arc<Self> {
         Arc::new(Self {
             slot_size,
             max_cached,
-            free: std::sync::Mutex::new(Vec::with_capacity(max_cached.min(64))),
+            free: std::cell::UnsafeCell::new(Vec::with_capacity(max_cached.min(64))),
         })
     }
 
     pub fn acquire(self: &Arc<Self>, len: usize) -> AlignedBuf {
         if len == self.slot_size {
-            if let Ok(mut guard) = self.free.lock() {
-                if let Some(mut buf) = guard.pop() {
-                    buf.pool = Some(Arc::clone(self));
-                    return buf;
-                }
+            // SAFETY: lane-local freelist; single-threaded access per lane.
+            let free = unsafe { &mut *self.free.get() };
+            if let Some(mut buf) = free.pop() {
+                buf.pool = Some(Arc::clone(self));
+                return buf;
             }
         }
         let mut buf = AlignedBuf::uninit(len);
@@ -236,10 +243,10 @@ impl AlignedBufPool {
         if buf.layout.size() != self.slot_size {
             return;
         }
-        if let Ok(mut guard) = self.free.lock() {
-            if guard.len() < self.max_cached {
-                guard.push(buf);
-            }
+        // SAFETY: lane-local freelist; single-threaded access per lane.
+        let free = unsafe { &mut *self.free.get() };
+        if free.len() < self.max_cached {
+            free.push(buf);
         }
     }
 }
@@ -460,6 +467,7 @@ pub struct BlockDevice {
 
 /// Extract the 0-based slab slot index from a generation-tagged device token.
 /// Returns `None` for token 0 / slot 0 (the harvest skip sentinel).
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn token_slot(token: u64) -> Option<usize> {
     DirectDev::token_slot(token)
@@ -468,7 +476,7 @@ pub(crate) fn token_slot(token: u64) -> Option<usize> {
 enum Backend {
     Direct(Box<DirectDev>),
     #[allow(dead_code)] // stub variant: fields reserved for the passthrough impl
-    Passthrough(PassthroughDev),
+    Passthrough(Box<PassthroughDev>),
 }
 
 struct DirectDev {
@@ -1036,13 +1044,13 @@ impl BlockDevice {
             .build(RING_DEPTH)?;
         let size = block_device_size(&file).unwrap_or(0);
         Ok(Self {
-            inner: Backend::Passthrough(PassthroughDev {
+            inner: Backend::Passthrough(Box::new(PassthroughDev {
                 path: cfg.path.clone(),
                 file,
                 nsid: cfg.nsid,
                 bounds: None,
                 ring: std::cell::UnsafeCell::new(ring),
-            }),
+            })),
             size,
         })
     }
@@ -1055,7 +1063,7 @@ impl BlockDevice {
     pub fn flush_policy(&self) -> FlushPolicy {
         match &self.inner {
             Backend::Direct(dev) => dev.flush_policy,
-            Backend::Passthrough(_) => FlushPolicy::Delayed,
+            Backend::Passthrough(_) => FlushPolicy::Delayed { max_ms: 50 },
         }
     }
 
@@ -1283,8 +1291,7 @@ impl BlockDevice {
 
     /// Whether any operation is in flight or an SQE sits queued
     /// but unsubmitted: the device's side of the store's
-    /// quiescence check (`SegmentStore::quiesced`) gating
-    /// attach/detach of a lane source.
+    /// quiescence check gating attach/detach of a lane source.
     pub fn has_inflight(&self) -> bool {
         match &self.inner {
             Backend::Direct(dev) => {
@@ -1725,7 +1732,7 @@ impl DirectDev {
     }
 
     /// Instance form of `submit_pending` for the store's
-    /// harvest-tail boundary (see `SegmentStore::harvest_inner`).
+    /// harvest-tail boundary.
     pub fn submit_pending_now(&self) {
         let state = self.state_mut();
         Self::submit_pending(state);
@@ -2037,7 +2044,7 @@ impl DirectDev {
         // PLP: completion already durable (Media mode). All other
         // policies pay one explicit flush for this synchronous write;
         // delayed flushing applies to write_batch, not this API.
-        if self.flush_policy != FlushPolicy::Plp {
+        if self.flush_policy != FlushPolicy::None {
             self.sync()?;
         }
         Ok(())
@@ -2323,14 +2330,14 @@ mod tests {
 
     #[test]
     fn plp_write_read_roundtrip() {
-        let p = tmp("plp");
+        let p = tmp("none");
         let cfg = DeviceConfig {
             path: p.clone(),
             mode: IoMode::Direct,
             read_only: false,
             create_bytes: Some(4 * 1024 * 1024),
             nsid: 1,
-            flush_policy: FlushPolicy::Plp,
+            flush_policy: FlushPolicy::None,
         };
         let dev = BlockDevice::open(&cfg).unwrap();
         dev.write_all_sync(0, b"plp-meta").unwrap();
@@ -2378,7 +2385,7 @@ mod tests {
             read_only: false,
             create_bytes: Some(4 * 1024 * 1024),
             nsid: 1,
-            flush_policy: FlushPolicy::Delayed,
+            flush_policy: FlushPolicy::Delayed { max_ms: 50 },
         };
         let dev = BlockDevice::open(&cfg).unwrap();
 

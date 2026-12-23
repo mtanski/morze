@@ -15,7 +15,7 @@ pub use map::{
     PoolPolicy, ProtectionSpec,
 };
 pub use morze_placement::DomainConstraint;
-pub use placement::{chunk_pg, place_chunk, rank_drives, PlacementError, PlacementTarget};
+pub use placement::{chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget};
 pub use wire::{
     Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER,
     CODE_RAFT_ERR, OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,

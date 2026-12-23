@@ -162,7 +162,7 @@ fn run_worker(
         read_only: true,
         create_bytes: None,
         nsid: 1,
-        flush_policy: FlushPolicy::Delayed,
+        flush_policy: FlushPolicy::Delayed { max_ms: 50 },
     };
     let dev = BlockDevice::open(&cfg).expect("open read-only BlockDevice failed");
     let dev_size = dev.size();
