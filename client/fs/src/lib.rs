@@ -318,6 +318,16 @@ impl FsClient {
         let cnode = CnodeClient::from_anchor(anchor)?;
         let mut snode = SnodeClient::from_anchor(anchor)?.with_timeout_ms(1_500);
         let _ = snode.refresh_map();
+        static NEXT_CLIENT_INSTANCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let inst = NEXT_CLIENT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seed = nanos
+            ^ ((std::process::id() as u64).rotate_left(32))
+            ^ inst.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut client = Self {
             anchor: anchor.clone(),
             cnode,
@@ -327,7 +337,7 @@ impl FsClient {
             sessions: BTreeMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             chunk_seq: 1,
-            seed_ms: now_ms(),
+            seed_ms: seed,
         };
         let _ = client.discover_nodes();
         Ok(client)
