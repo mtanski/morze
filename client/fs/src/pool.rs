@@ -6,9 +6,12 @@ use std::sync::{Condvar, Mutex, RwLock};
 
 use cnode::map::ProtectionSpec;
 use cnode::wire::Anchor;
-use lfsnode::model::{DirSettings, FileExtent};
+use lfsnode::model::{DirEntry, DirSettings, FileExtent, Inode, InodeKind};
 
-use crate::{fs_prot_to_snode, snode_prot_to_fs, FsClient, FsClientError};
+use crate::{
+    fs_prot_to_snode, snode_prot_to_fs, split_path, AppendHandle, AppendOpts, FsClient,
+    FsClientError,
+};
 
 /// Cached immutable extent metadata for a sealed file.
 #[derive(Clone, Debug)]
@@ -240,6 +243,58 @@ impl FsClientPool {
         self.invalidate(src);
         self.invalidate(dst);
         res
+    }
+
+    /// Create `path` and any missing parent directories.
+    ///
+    /// Existing directories along `path` are ignored. Returns an error if an
+    /// existing component is not a directory.
+    pub fn mkdir_p(&self, path: &str) -> Result<(), FsClientError> {
+        let parts = split_path(path)?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        self.with_client(|client| {
+            let mut cur = String::new();
+            for part in parts {
+                cur.push('/');
+                cur.push_str(part);
+                match client.stat(&cur) {
+                    Ok(ino) => {
+                        if ino.kind != InodeKind::Dir {
+                            return Err(FsClientError::Fs(format!(
+                                "path component is not a directory: {cur}"
+                            )));
+                        }
+                    }
+                    Err(FsClientError::NotFound(_)) => {
+                        if let Err(e) = client.mkdir(&cur, None) {
+                            match client.stat(&cur) {
+                                Ok(ino) if ino.kind == InodeKind::Dir => {}
+                                _ => return Err(e),
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Fetch inode metadata for `path` using a pooled [`FsClient`].
+    pub fn stat(&self, path: &str) -> Result<Inode, FsClientError> {
+        self.with_client(|client| client.stat(path))
+    }
+
+    /// List directory entries under `path` using a pooled [`FsClient`].
+    pub fn readdir(&self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
+        self.with_client(|client| client.readdir(path))
+    }
+
+    /// Open a fast [`AppendHandle`] for `path` using a pooled [`FsClient`].
+    pub fn open_append(&self, path: &str, opts: AppendOpts) -> Result<AppendHandle, FsClientError> {
+        self.with_client(|client| client.open_append(path, opts))
     }
 
     /// Re-encode `path` to `target_protection` and invalidate its cache entry.

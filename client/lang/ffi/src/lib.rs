@@ -1018,6 +1018,150 @@ pub unsafe extern "C" fn morze_pool_put_file(
 
 /// # Safety
 /// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string. `data` must be readable
+/// for `len` bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_put_file_ec(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+    k: u8,
+    m: u8,
+    stripe_unit: u32,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        if k == 0 || m == 0 || stripe_unit == 0 {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                format!("invalid EC spec k={k}, m={m}, stripe_unit={stripe_unit}"),
+            ));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        let slice = slice_arg(data, len, "data")?;
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        let _ = pool.0.put_file(path, slice, Some(prot)).map_err(fs_err)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_mkdir_p(pool: *mut MorzeFsPool, path: *const c_char) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        pool.0.mkdir_p(path).map_err(fs_err)
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_unlink(pool: *mut MorzeFsPool, path: *const c_char) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        pool.0.unlink(path).map_err(fs_err)
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `src` and `dst` must be null or valid, null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_rename(
+    pool: *mut MorzeFsPool,
+    src: *const c_char,
+    dst: *const c_char,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let src = cstr_arg(src, "src")?;
+        let dst = cstr_arg(dst, "dst")?;
+        pool.0.rename(src, dst).map_err(fs_err)
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string. `out_stat` must be null
+/// or a valid, writable pointer to a `MorzeStat`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_stat(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    out_stat: *mut MorzeStat,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        let out = mut_ref(out_stat, "out_stat")?;
+        let ino = pool.0.stat(path).map_err(fs_err)?;
+        *out = MorzeStat {
+            inode: ino.id,
+            kind: match ino.kind {
+                InodeKind::Dir => MORZE_KIND_DIR,
+                InodeKind::File => MORZE_KIND_FILE,
+            },
+            uid: ino.meta.uid,
+            gid: ino.meta.gid,
+            mode: ino.meta.mode,
+            size: ino.meta.size,
+            ctime_ms: ino.meta.ctime_ms,
+            mtime_ms: ino.meta.mtime_ms,
+        };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string. `out_json` must be null
+/// or a valid, writable pointer to a `MorzeBytes`. Returned bytes must be freed with
+/// `morze_bytes_free()`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_readdir(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    out_json: *mut MorzeBytes,
+) -> i32 {
+    run_i32(|| {
+        if pool.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*pool };
+        let path = cstr_arg(path, "path")?;
+        let out = mut_ref(out_json, "out_json")?;
+        let entries = pool.0.readdir(path).map_err(fs_err)?;
+        let bytes = serde_json::to_vec(&entries)
+            .map_err(|e| (MORZE_ERR_INTERNAL, format!("json encode failed: {e}")))?;
+        *out = MorzeBytes::from_vec(bytes);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
 /// threads). `path` must be null or a valid, null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_reencode_file(
@@ -1283,6 +1427,30 @@ mod tests {
             );
             assert_eq!(
                 morze_fs_unlock_file(ptr::null_mut(), ptr::null(), 1),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_put_file_ec(ptr::null_mut(), ptr::null(), ptr::null(), 0, 5, 2, 4096),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_mkdir_p(ptr::null_mut(), ptr::null()),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_unlink(ptr::null_mut(), ptr::null()),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_rename(ptr::null_mut(), ptr::null(), ptr::null()),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_stat(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_readdir(ptr::null_mut(), ptr::null(), ptr::null_mut()),
                 MORZE_ERR_INVALID_ARG
             );
 

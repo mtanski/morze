@@ -495,6 +495,51 @@ public:
         return Result<void>::ok_result();
     }
 
+    Result<void> put_file_ec(
+        const std::string& path,
+        std::span<const uint8_t> data,
+        uint8_t k,
+        uint8_t m,
+        uint32_t stripe_unit
+    ) const {
+        int32_t rc = morze_pool_put_file_ec(
+            ptr_, path.c_str(), data.data(), data.size(), k, m, stripe_unit);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<void> mkdir_p(const std::string& path) const {
+        int32_t rc = morze_pool_mkdir_p(ptr_, path.c_str());
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<void> unlink(const std::string& path) const {
+        int32_t rc = morze_pool_unlink(ptr_, path.c_str());
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<void> rename(const std::string& src, const std::string& dst) const {
+        int32_t rc = morze_pool_rename(ptr_, src.c_str(), dst.c_str());
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<Stat> stat(const std::string& path) const {
+        Stat st{};
+        int32_t rc = morze_pool_stat(ptr_, path.c_str(), &st);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return st;
+    }
+
+    Result<Bytes> readdir(const std::string& path) const {
+        MorzeBytes out{nullptr, 0, 0};
+        int32_t rc = morze_pool_readdir(ptr_, path.c_str(), &out);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Bytes(out);
+    }
+
     Result<void> reencode_file(
         const std::string& path,
         uint8_t k,
