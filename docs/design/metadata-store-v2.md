@@ -2,17 +2,18 @@
 
 Inline record headers and tail commit blocks break 4 KiB alignment and
 force read/write amplification on `O_DIRECT` devices. `diskio/` splits
-metadata into a dedicated `redb` region (`RedbMetaStore`) so data
-segments stay pure 4 KiB-aligned extents with exact `1.000x` I/O.
+metadata into per-shard `morze-mdb` regions (`blocks/mdb`, sans-IO CoW
+B+tree + delta WAL; zero `redb` in `diskio`) so data extents stay pure
+4 KiB-aligned `O_DIRECT` regions.
 
 ## 1. Architecture Overview
 
-- **Superblock (`SuperblockV6`, 96 B)**: alternating A/B 4 KiB slots at
-  offsets `0` and `4096`. Stores device layout geometry and points to
-  the `redb` metadata region.
-- **Metadata store (`diskio/src/meta/redb_store.rs`)**: `RedbMetaStore`
-  runs `redb 5.0.1` over `RegionBackend` on a dedicated non-`O_DIRECT`
-  file descriptor, separate from the data segment ring.
+- **Superblock (`ExtentSuperblock`, `MZEX`)**: alternating A/B 4 KiB
+  slots at offsets `0` and `4096`. Stores device layout geometry and
+  points to the `M` per-shard `morze-mdb` metadata regions.
+- **Metadata store (`blocks/mdb`, `morze-mdb`)**: sans-IO CoW B+tree +
+  delta WAL per shard with `io_uring`-driven async WAL flushes and CoW
+  checkpoints (zero `redb` in `diskio`).
 - **Data segments (`diskio/src/store/`)**: pure 4 KiB-aligned
   `O_DIRECT` extents with no inline record headers or tail commit
   blocks.
@@ -40,10 +41,10 @@ Measured I/O characteristics:
 +-----------+-----------+------------------------+---------------+-----+
 ```
 
-- Opening a store reads the A/B superblock slots and opens `redb`
-  directly. There is no full-segment payload scan on mount.
-- `snode` drops the backend cleanly on `SIGTERM` so `redb` closes
-  properly.
+- Opening a store reads the A/B superblock slots and loads each shard's
+  `morze-mdb` manifest and WAL tail directly into the lane-private RAM
+  index. There is no full-segment payload scan on mount.
+- `snode` flushes and closes each shard cleanly on `SIGTERM`.
 - `snode-fsck` (`diskio/src/store/fsck.rs`) validates the superblock,
   segment table, and index entries against disk.
 
@@ -109,16 +110,16 @@ strict `data_fsync -> meta_sync` ordering.
 | --- | --- |
 | `Fsync` | Every batch waits for `data_fsync` then `meta_sync` before acking. |
 | `Durable { commit_ms }` | Group-commit timer batches writes. Acks wait for the covering `data_fsync -> meta_sync`. |
-| `Delayed` | Acks before sync. Flushes batch on the sync boundary while preserving `data_fsync -> meta_sync`. |
-| `Plp` | Power-loss-protected device mode with the same ordering contract. |
+| `Delayed { max_ms }` | Acks before sync. Flushes batch on the sync boundary (`--delayed-sync-ms`) while preserving `data_fsync -> meta_sync`. |
+| `None` | `--device-flush none`: skips flush barriers. Benchmarking and ephemeral use only; unsafe for crash durability. |
 
 The barrier protocol is modeled in `models/snode/flush.qnt` and
 checked with Apalache (invariants F1-F5).
 
 ## 4. MetaStore Contract
 
-`diskio/src/meta/mod.rs` defines the `MetaStore` trait implemented by
-`RedbMetaStore`:
+`diskio/` stores per-shard chunk metadata in `morze-mdb` (`blocks/mdb`,
+sans-IO CoW B+tree + delta WAL). Key operations:
 
 | Method | Purpose |
 | --- | --- |
@@ -144,9 +145,9 @@ checked with Apalache (invariants F1-F5).
 
 ## 6. Verification
 
-- **Power-loss torture suite (`diskio/src/meta/torture.rs`, T1-T7)**:
-  tests `RedbMetaStore` through `FaultInjectingBackend`
-  (`diskio/src/meta/backend.rs`):
+- **Power-loss torture suite**: tests `morze-mdb` recovery, delta WAL
+  replay, and `diskio/` durability ordering under simulated crash
+  prefixes:
   - `DropAllUnsynced`: drops all unsynced writes on simulated power loss.
   - `PartialFlush`: persists an arbitrary subset of unsynced writes.
   - `TornSector`: injects partial or torn sector writes.

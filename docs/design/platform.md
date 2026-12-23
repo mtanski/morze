@@ -148,8 +148,8 @@ metadata plane in the per-chunk data path.
   grant/credit/repair, dedup, typed RPC, and client loop/executor.
 - **Quint models**: latency class, bulk class, per-peer ladder, and
   flush barrier protocol.
-- **`snode`**: chunk store, lanes, reactor, `RedbMetaStore` metadata
-  layer, and `snode-bench` load generator.
+- **`snode`**: chunk store, lanes, reactor, `morze-mdb` metadata
+  layer (`blocks/mdb`), and `snode-bench` load generator.
 
 Not built yet: metadata plane (root leader and shard leaders), object
 decomposition, and the S3 front end.
@@ -269,7 +269,7 @@ Versus BlueStore specifically:
 | BlueStore | This Design |
 | --- | --- |
 | In-place allocator with collision repair | Append-only segments, bump allocation, GC |
-| RocksDB per OSD with foreground compaction | Dedicated `redb` metadata region + `O_DIRECT` segments |
+| RocksDB per OSD with foreground compaction | Per-shard `morze-mdb` CoW B+tree + WAL + `O_DIRECT` extents |
 | One OSD process per device | One daemon per node; lanes share reactors and NICs |
 | Separate `kv_sync` metadata commit | Strict `data_fsync -> meta_sync` group commit |
 | Read-modify-write EC on partial writes | Immutable shards; overwrite is new chunks + manifest swap |
@@ -350,14 +350,14 @@ The runtime is a minimal custom executor in `reactor/` built on
 
 Random in-place writes fragment media and require complex allocators
 and separate metadata journals. Devices therefore use append-only
-4 KiB-aligned `O_DIRECT` data segments paired with a dedicated `redb`
-metadata region. See [metadata-store-v2.md](metadata-store-v2.md) for
-the exact `diskio/` layout:
+4 KiB-aligned `O_DIRECT` data extents paired with per-shard `morze-mdb`
+metadata regions (`blocks/mdb`; zero `redb` in `diskio`). See
+[metadata-store-v2.md](metadata-store-v2.md) for the layout:
 
 ```text
 +-------------+-------------+------------------------+---------------+-----+
-| superblock  | superblock  | redb metadata region   | data segment  | ... |
-| slot A (4K) | slot B (4K) | (non-O_DIRECT fd)      | 0 (4K-aligned |     |
+| superblock  | superblock  | morze-mdb shard        | data extent   | ... |
+| slot A (4K) | slot B (4K) | regions (CoW + WAL)    | pool (4K      |     |
 |             |             |                        |  O_DIRECT)    |     |
 +-------------+-------------+------------------------+---------------+-----+
 ```
@@ -365,8 +365,9 @@ the exact `diskio/` layout:
 - **Superblock**: alternating A/B checksummed slots holding format
   version, cluster UUID, device UUID, owner epoch, geometry, feature
   flags, and root-device flag.
-- **Metadata store**: `RedbMetaStore` (`redb`) on a dedicated region
-  holding chunk locations, CRCs, flags, and segment state.
+- **Metadata store**: `morze-mdb` (`blocks/mdb`) sans-IO CoW B+tree +
+  delta WAL per shard holding chunk locations, CRCs, flags, and extent
+  state.
 - **Data segments**: 4 KiB-aligned `O_DIRECT` extents appended
   sequentially (~1 GiB NVMe, 2-8 GiB HDD, or one zone on zoned
   devices).
@@ -390,8 +391,9 @@ the exact `diskio/` layout:
   gen, seq, payload_crc, flags)`.
 - Segment-range scans (`scan_segment`) run in `O(victim)` time for GC
   without scanning the whole index.
-- On open, the store reads the A/B superblocks and opens `redb`
-  directly. There is no full-segment payload scan on mount.
+- On open, the store reads the A/B superblocks and loads each shard's
+  `morze-mdb` manifest and WAL tail directly into the RAM index.
+  There is no full-segment payload scan on mount.
 - `snode-fsck` validates the superblock, segment table, and index
   entries against disk.
 
@@ -554,9 +556,8 @@ domain trait ready for future hardware.
 
 ## D4. The device layer
 
-Each device holds alternating A/B superblocks, a dedicated `redb`
-metadata region, and append-only 4 KiB-aligned `O_DIRECT` data
-segments.
+Each device holds alternating A/B superblocks, per-shard `morze-mdb`
+metadata regions, and 4 KiB-aligned `O_DIRECT` data extents.
 
 - Data flushes before metadata updates commit.
 - Uncommitted extents are reclaimed as orphans on recovery.
@@ -599,7 +600,7 @@ tradeoff without changing the batching engine.
 
 ## D7. Recovery
 
-- Mount reads the superblock and opens the `redb` metadata store.
+- Mount reads the superblock and loads the `morze-mdb` metadata shards.
 - Uncommitted data extents are ignored as orphans.
 - Replayed ops return the recorded seal or commit anew if lost before
   the barrier.
@@ -867,7 +868,7 @@ a grace window exceeding max create-commit latency.
 node-local index                    cluster metadata (stored on nodes)
 +-----------------------+           +----------------------------------+
 | per device, backed by |           | shard zero (root state)          |
-| superblock + redb     |           |   roster, leases, map, tenants,  |
+| superblock + mdb      |           |   roster, leases, map, tenants,  |
 | metadata store        |           |   shard table, policies          |
 |                       |           |   root group: 3 or 5 nodes       |
 | opens from superblock |           |                                  |

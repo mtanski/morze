@@ -18,8 +18,8 @@ When the ticket fires depends on `FlushPolicy`:
 
 | Mode | OK Reply Sent | Survives Process Crash | Survives Kernel Crash / Power Loss |
 | --- | --- | --- | --- |
-| `Delayed` (default) | After staging | Yes, once the batch write completes | No (unsynced window up to 50 ms or 256 MiB) |
-| `Plp` | After staging | Yes | Yes, on PLP hardware only |
+| `Delayed { max_ms }` (default) | After staging | Yes, once the batch write completes | No (unsynced window up to `--delayed-sync-ms`, default 50 ms, or 256 MiB) |
+| `None` (`--device-flush none`) | After staging | No barrier (unsafe) | No (benchmarking and ephemeral use only) |
 | `Durable { commit_ms }` | After group-commit `data_fsync -> meta_sync` | Yes | Yes |
 | `Fsync` | After per-batch `data_fsync -> meta_sync` | Yes | Yes |
 
@@ -80,7 +80,7 @@ sequenceDiagram
     participant C as Client
     participant L as Lane (WriteBatch)
     participant D as Data fd (O_DIRECT)
-    participant M as RedbMetaStore
+    participant M as morze-mdb (WAL/CoW)
 
     C->>L: PUT request
     L->>L: stage payload + park Submit::Ticket
@@ -155,7 +155,7 @@ Tests verify durability up to the `fdatasync` boundary:
    `flush: durable`.
 4. **Crash tests**: `SIGKILL` durability test plus sync-failure unit
    test.
-5. **Measurement**: compare `durable` against `delayed` and `plp`
+5. **Measurement**: compare `durable` against `delayed` and `none`
    for ops/s, p50/p99 latency, sync count, and total sync time.
 6. **Default policy decision**: evaluate whether `durable` should
    become the default after full benchmark data is collected.

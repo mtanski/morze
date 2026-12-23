@@ -1,95 +1,51 @@
-# Multi-Lane Fixed-Unit Storage
+# Multi-Lane Extent Storage
 
 One pinned lane cannot saturate a modern PCIe 5.0 NVMe SSD.
-This design splits one raw device into `M` independent `RedbMetaStore`
-shards backed by a shared pool of fixed-size storage units (`UnitId`s)
-and executed across `K` lock-free, atomic-free lane reactors per drive.
+This design splits one raw device into `M` independent shards and `G`
+per-lane Allocation Groups (AGs) using variable-length 4 KiB-aligned
+extents, segregated small-block packed zones, non-blocking async
+`io_uring` metadata WALs, and `K` shared-nothing lane reactors per drive.
 
-Inspired by Google Colossus `D`, Meta Tectonic, Ceph Crimson/SeaStore,
-WEKA, and VAST Data, `snode` stays thin and predictable: it serves
-append-only, range-readable, whole-deleted chunks with **zero blind
-local GC** on the primary path.
+## 1. Workload & Storage Hierarchy
 
-## 1. Why & Hardware Math
+Upper layers follow the storage hierarchy:
 
-A single lane hits a CPU wall before a PCIe 5.0 SSD runs out of
-bandwidth or IOPS.
-Adding cores with shared locks, shared atomics, or a shared database
-trades contention for latency spikes.
+```text
+File -> Stripes -> Chunks (per snode) -> Blocks (on disk)
+```
 
-| Metric | Single-lane measured | PCIe 5.0 NVMe target | Gap |
-| --- | ---: | ---: | ---: |
-| 64 KiB read throughput | 4.72 GB/s | 14.8 GB/s | 3.1x |
-| 4 KiB read IOPS | 283K IOPS | 1.85-2.2M IOPS | 6.5-7.8x |
+One drive must serve all three resulting chunk workloads at hardware
+speed without fighting itself:
 
-Why `M = 8` on NVMe instead of `M = 16`:
+1. **Large immutable chunks (`>= 4 MiB` LSM SSTables, EC stripes):**
+   contiguous extents, random 4 KiB / 64 KiB `READ_RANGE` via async
+   `io_uring` `ReadFixed`, whole-chunk delete with zero host GC.
+2. **Appendable log chunks (Raft / WAL):**
+   grow by appending **new immutable blocks** (never mutating written
+   blocks in place, so in-flight reads never race with appends), frequent
+   group-commit `fdatasync` (including single-commit bursts), whole-chunk
+   delete on rotation.
+3. **Small standalone chunks (4 KiB - 64 KiB PUTs, tail stripes, small files):**
+   packed sequentially into lane-owned packed zones with zero internal
+   waste and coalesced into large sequential `io_uring` `Write` SQEs.
+
+Hardware scaling targets:
 
 | Hardware generation | Drive ceiling | Lanes needed (BW / 4K IOPS) | Dense 12-24 drive server budget |
-| --- | --- | --- | --- |
+| --- | ---: | ---: | ---: |
 | PCIe 4.0 NVMe | ~7 GB/s, ~1.2M IOPS | 2 / 4 | 2-4 lanes/drive |
 | PCIe 5.0 NVMe | ~14.8 GB/s, ~2.2M IOPS | 3-4 / 8 | 2-4 lanes/drive |
 | PCIe 6.0 NVMe | ~28 GB/s, ~4.5M IOPS | 4-6 / 8-16 | 4-8 lanes/drive |
 | HM-SMR / CMR HDD | ~250 MB/s, ~200 IOPS | < 0.1 | 1 lane per 4-8 HDDs |
 
-In a 24-drive server, `16` lanes/drive would demand `384` cores.
-Setting `M = 8` on NVMe (`K in {1, 2, 4, 8}`, typical `K = 2` or `4`)
-halves metadata regions, standby units, and open-unit slack while
-covering PCIe 5.0 and PCIe 6.0.
+**Gate:** measure storage-only scaling (`Phase 0`) on real NVMe before
+claiming end-to-end wins, and keep every benchmark apples-to-apples
+(same bearer, MTU, lane count, and flush policy).
 
-Premise check before wiring everything end-to-end:
-
-- **Measure storage-only scaling first.** Confirm the local disk path
-  scales with lanes before coupling network changes.
-- **Avoid log-on-log write amplification.** Upper layers know which
-  logs, stripes, and objects expire together. When `snode` tries to
-  compact mixed lifetimes underneath them, it wastes most of its I/O
-  copying live bytes.
-
-Deterministic simulation evidence (`1 TiB` logical drive, 10% FTL OP,
-64 MiB erase blocks, `K = 16`):
-
-| Workload | Policy | LiveU% | IntFrag | HostWA | FtlWA | TotalWA | GcTax% |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `W1 colossus-log` | `seg-256m-greedy` | 88.5% | 0.0% | 4.92 | 1.00 | 4.93 | 79.7% |
-| `W1 colossus-log` | `seg-256m-hotcold` | 91.2% | 0.0% | 5.63 | 1.00 | 5.63 | 82.3% |
-| `W1 colossus-log` | `extent-4m` | 91.1% | 1.0% | 1.00 | 1.00 | 1.00 | 0.0% |
-| `W1 colossus-log` | `zoned-256m-1to1` | 54.8% | 45.2% | 1.00 | 1.00 | 1.00 | 0.0% |
-| `W4 skewed-16lane` | `seg-256m-hotcold` | 85.3% | 0.0% | 12.22 | 1.03 | 12.55 | 91.8% |
-| `W4 skewed-16lane` | `extent-4m` | 80.5% | 19.5% | 1.00 | 1.00 | 1.00 | 0.0% |
-
-Fixed-size `4 MiB` direct extents deliver **`1.00x` TotalWA** and
-**`1.0%` internal fragmentation** on Colossus-style logs with zero host
-GC. Packing large chunks into fixed `256 MiB` segments wasted ~80% of
-I/O on GC purely from tail mismatch.
-
-## 2. Coordination-Free Placement, `DriveCaps`, & Single-Port Steering
+## 2. Placement, `DriveCaps`, & Multi-Lane Steering (UDP + AF_XDP)
 
 Every client and storage node computes `(drive, shard, lane)` locally
-from the chunk ID and `ClusterMap`. No central coordinator sits on
-the data path.
-
-```text
-+-------------+     hash & mask     +---------------+
-|  chunk_id   | ------------------> |     pg_id     |
-|   (128 b)   |   (1024 or 4096)    | (power of 2)  |
-+-------------+                     +-------+-------+
-                                            |
-                          weighted HRW over | failure domains
-                          (rack -> host -> drive)
-                                            v
-+-------------+     pg_id % M       +---------------+
-|    shard    | <------------------ |     drive     |
-|  (0..M-1)   |    (M per drive)    |  (DriveCaps)  |
-+------+------+                     +---------------+
-       |
-       | shard % K (per drive)
-       | (runtime K in {1,2,4,8})
-       v
-+-------------+
-|    lane     |
-|  (0..K-1)   |
-+-------------+
-```
+from the chunk ID and `ClusterMap`:
 
 | Mapping step | Formula | Changes on topology event? |
 | --- | --- | --- |
@@ -98,261 +54,166 @@ the data path.
 | PG to shard | `shard = pg_id % M` | No (fixed at format time) |
 | Shard to lane | `lane = shard % K` | Only on restart (zero copy) |
 
-### `DriveCaps` and Epoch Fencing
+`ClusterMap` publishes `DriveCaps` (`device_class`, `ag_size`,
+`zone_size`, `lanes`) alongside `map_epoch`. Every write carries the
+sender's `map_epoch` so lanes reject stale-epoch retries.
 
-Different drives have different native unit sizes and lane counts.
-`ClusterMap` publishes `DriveCaps` per drive alongside `map_epoch`:
+Callers never manually pick a lane: they only call `put`, `get`,
+`append`, and `delete`. `client/snode` reads `lanes = K` (and base port
+`P` for AF_XDP) from `DriveCaps` / `HELLO` and routes
+`chunk_id -> shard -> lane` transparently.
 
-- `device_class`: `Nvme`, `Zns`, `Cmrhdd`, or `HmSmr`.
-- `alloc_unit_bytes`: native fixed unit size (`4 MiB`, `zone_cap`, etc.).
-- `lanes: u8`: active lane count `K` on the drive's single port.
+### UDP (`--bearer udp`)
 
-Every write carries the sender's `map_epoch`. A lane rejects writes
-whose `map_epoch` is behind the node's installed epoch so delayed
-retries cannot land on the wrong shard.
+- Single UDP port `P` regardless of `K`.
+- All `K` lanes bind with `SO_REUSEPORT` and attach a 3-instruction
+  classic BPF program (`SO_ATTACH_REUSEPORT_CBPF`) reading
+  `udp_payload[16] & (K - 1)` (zero `CAP_BPF`, no NIC queue limit).
 
-### Single-Port `SO_REUSEPORT` + eBPF Steering
+### AF_XDP (`--bearer afxdp`): 1:1 `queue i <-> lane i`
 
-Exposing `base_port + lane` breaks clients whenever `K` changes.
-Each drive exposes **one UDP port** regardless of `K`:
+Linux `xsk_rcv_check()` requires `xsk->queue_id == ctx->rx_queue_index`,
+so XDP cannot redirect packets across RX queues. To keep independent
+UMEMs, zero shared rings, zero cross-lane handoff, and full
+`XDP_ZEROCOPY`:
 
-- **Kernel UDP (`SO_REUSEPORT` + `SO_ATTACH_REUSEPORT_CBPF`).** All `K`
-  lanes bind to the same `(ip, port)`. An attached classic BPF program
-  (4 JIT-compiled instructions, no `CAP_BPF` required) picks the socket
-  index from `udp_payload[16] & (K - 1)`.
-- **AF_XDP (`XdpRedirectProg`).** Redirects packets via
-  `ctx->rx_queue_index` (unmasked, satisfying Linux `xsk_rcv_check` for
-  `K >= 1`; queues `>= K` fall through to `XDP_PASS`).
-- Power-of-two `K` keeps both `shard % K` balanced and steering
-  division-free.
+- Lane `i` (`0..K-1`) owns RX/TX queue `i` and UDP port `P + i`.
+- The XDP eBPF program checks `P <= dst_port < P + K` and redirects via
+  `XSKMAP[ctx->rx_queue_index]`.
+- **Real NICs (ConnectX-6/7, E810, ENA):** hardware flow-director steers
+  port `P + i` straight into RX queue `i`:
+  `ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>`.
+- **`veth` testbench:** `ethtool -L <veth> rx <K> tx <K>` plus `tc`
+  egress on the peer veth:
+  `tc filter add dev <peer> egress protocol ip flower ip_proto udp dst_port <P+i> action skbedit queue_mapping <i>`.
 
-## 3. Unified Fixed-Unit Extent Model & Chunk Contract
+Multi-drive (16-SSD) host constraints:
 
-Every drive is divided into fixed-size `UnitId`s of `alloc_unit_bytes`.
-Fixed-size units eliminate external fragmentation, AVL/buddy extent
-trees, and coalescing: any free `UnitId` satisfies any chunk's next
-extent.
+1. **One XDP program per NIC:** deploy either one multi-drive `snode`
+   process per host owning the single XDP program + `XSKMAP`, or a
+   pinned shared `XSKMAP` / SR-IOV VF per drive.
+2. **Hard queue ceiling:** `total_lanes_per_NIC <= NIC_RX_queues`.
+   16 SSDs x 1-4 lanes = 16-64 queues fits ConnectX-6/7 and E810. If a
+   host exceeds the NIC queue limit, cap lanes per drive or fall back to
+   `--bearer udp`.
+3. **Multiple slow drives per lane (HDDs):** `--shared-hdd` multiplexes
+   `N` independent HDD `LaneExtentStore`s onto one lane's shared
+   `laneio::Ring` asynchronously so a slow seek on one drive never
+   blocks the others.
 
-### On-Disk Region Layout
+## 3. Per-Lane Allocation Groups (AGs), Variable Extents, & Device Geometry
 
-```text
-0       4K      8K                                    data_offset
-+-------+-------+---------+---------+-----+---------+--------+--------+-----+--------+
-| SB A  | SB B  | Redb S0 | Redb S1 | ... | Redb SM | Unit 0 | Unit 1 | ... | Unit N |
-| MZSB  | bkup  | shard 0 | shard 1 |     | shard M | O_DIR  | O_DIR  |     | O_DIR  |
-+-------+-------+---------+---------+-----+---------+--------+--------+-----+--------+
-                |<--- M x RedbMetaStore regions --->|<--- Fixed-Size Unit Pool ----->|
+Divide the drive data region into a **dynamic global pool** of
+16-64 MiB zones managed by `UnitManager` (no static per-lane space
+slicing). Shards pull zones on demand and return empty/compacted zones
+globally via `BLKDISCARD` so no lane ever hits `ENOSPC` while other
+lanes still have free space. Each allocated zone is tagged with
+`owner_shard: u16`, so restarting with any `--lanes K` (`lane = shard % K`)
+is zero-copy.
+
+### Device-Dictated Geometry
+
+Format-time geometry follows the physical device instead of hardcoding a
+fixed slot size:
+
+| Device class | AG / zone alignment | Write discipline | Reclaim |
+| --- | --- | --- | --- |
+| NVMe FDP | Reclaim Unit (`RU`) size | Tag writes with per-class Placement ID (`RUH`) for hot packed zones/logs vs cold SSTables/EC stripes | `BLKDISCARD` whole RUs (FTL WAF ~1.0x) |
+| ZNS NVMe / HM-SMR | `zone_size` / `zone_cap` | Sequential write-pointer appends; respect `max_open_zones` | `BLKRESETZONE` |
+| Plain NVMe | Default `16-64 MiB` zone | Coalesced sequential zone writes + direct contiguous large extents | `BLKDISCARD` |
+
+### Free-Space Tracking
+
+Inside each AG, free space is tracked at **4 KiB block granularity** via
+a 2-level hierarchical bitmap:
+
+- 1 bit per 4 KiB block (`32 KiB` RAM per GiB of drive).
+- 64-bit summary words for O(1) `tzcnt` contiguous-run search.
+- Freeing and neighbor coalescing are O(1) bit flips (no B-tree
+  rebalancing or extent-tree locks).
+
+### Extent Metadata
+
+```rust
+struct Extent {
+    offset_blocks: u64, // 4 KiB block offset on device
+    len_blocks: u32,    // contiguous run length in 4 KiB blocks
+}
+
+struct ChunkExtentMeta {
+    len: u64,
+    sealed: bool,
+    crc: u32,
+    extents: SmallVec<[Extent; 1]>,
+}
 ```
 
-- `data_offset` rounds up to the next `alloc_unit_bytes` (or zone)
-  boundary after `8 KiB + M * region_size`.
-- Each shard `0..M-1` owns an independent `RegionBackend` slice and
-  its own `redb::Database`. No two shards share a write transaction
-  or B-tree page.
-- All `M` regions open with `set_check_integrity_on_open(true)`. If
-  any shard fails verification, startup refuses to run.
+### Allocation & Fragmentation Control
 
-### Device-Class Defaults
+1. **Small writes (`<= 64 KiB` PUTs & small immutable block appends):**
+   pack sequentially into a lane-owned 4-16 MiB **packed zone**
+   allocated from the AG. Coalesce each round's writes into **1
+   sequential `io_uring` `Write` SQE** using zero-copy
+   `submit_put_segments` gather + fused CRC32. Segregating small writes
+   into packed zones prevents 4 KiB churn from Swiss-cheesing the AG's
+   large-extent free space.
+2. **Large writes (`>= 256 KiB` / `1 MiB` / `16 MiB`):**
+   allocate from the AG's main free space via
+   `allocate(want_bytes, min_extent_bytes)`:
+   - Return a single contiguous extent when available.
+   - When free space is fragmented, greedily assemble the largest
+     available runs `>= min_extent_bytes` (falling back to smaller runs
+     only when the AG is nearly full) so a 16 MiB chunk fragments
+     gracefully into multiple extents instead of failing with false
+     `ENOSPC`.
+3. **Background zone cleaning (GC):**
+   runs **only** on packed small-block zones (and variable-ZNS zones)
+   when `live_bytes` drops below watermark (e.g. `< 50%`): evacuate
+   surviving live blocks into a fresh zone, `BLKDISCARD` /
+   `BLKRESETZONE` the old zone, and flip all its bits free in the AG
+   bitmap. Large whole-zone chunks never undergo GC.
 
-| Device class | `alloc_unit_bytes` | `M` / `K` | Reclaim (`discard_range`) | Notes |
-| --- | --- | --- | --- | --- |
-| Standard / FDP NVMe | `4 MiB` (or `16 MiB`) | `M=8`, `K=1..8` | `BLKDISCARD` | In-place reuse, 0 host GC |
-| CMR HDD | `16-64 MiB` | `M=1`, `K=1` | No-op | Large extents limit seeks |
-| ZNS NVMe | `zone_cap` (`1-2 GiB`) | `M=4`, `K=1..4` | `BLKRESETZONE` | Requires conventional zone |
-| HM-SMR HDD | `zone_size` (`256 MiB`) | `M=1`, `K=1` | `BLKRESETZONE` | Conventional zones hold `redb` |
+## 4. Non-Blocking Metadata (RAM Index + Async `io_uring` WAL + Checkpoints)
 
-Notes for zoned devices (`host-managed`):
+Hot-path lane threads must never block on synchronous metadata B-tree
+commits (zero `redb` in `diskio`; metadata is backed by `morze-mdb` in
+`blocks/mdb`):
 
-- Size units from `zone_cap`, not `zone_size`, when `zone_cap` is
-  smaller.
-- Enforce `MAX_INFLIGHT_PER_ZONE = 1` (or `IOSQE_IO_LINK`) per open
-  zone so writes never overtake the write pointer.
-- One future lane loop can multiplex 4-8 HDDs on a single core.
+- **GET:** 1 lane-private RAM lookup (`FxHashMap`) -> 1 async `io_uring`
+  `ReadFixed` SQE. Zero metadata disk I/O.
+- **PUT / APPEND / DELETE durability:** each shard writes compact
+  append-only metadata records into a per-shard **Metadata WAL**
+  submitted asynchronously on the lane's own `io_uring` ring.
+- **Pipelined group commit:**
+  `data_write -> fdatasync -> wal_write -> fdatasync -> ACK`.
+  Concurrent commits batch into one sync; single-commit bursts flush
+  immediately without timer stalls; batch `N+1` data writes pipeline
+  while batch `N` is syncing.
+- **Checkpointing & recovery:** periodically write a compact snapshot of
+  each shard's RAM index to a checkpoint zone off the hot path and flip
+  the 4 KiB manifest slot atomically. On boot, load the latest
+  checkpoint, replay the WAL tail, and rebuild AG free bitmaps from
+  live extents. `snode-fsck` verifies zero overlapping extents across
+  all `M` shards.
 
-### Zoned Devices: 256 MiB HM-SMR vs. Variable ZNS Packing & GC
+## 5. Hot-Path Discipline & Phased Implementation Plan
 
-HM-SMR HDDs and ZNS NVMe SSDs both require sequential writes and
-whole-zone reset, but their geometry differs enough to warrant distinct
-contracts:
+Every lane adheres to strict shared-nothing rules:
 
-- **HM-SMR (fixed `256 MiB` block requirement).** Drive zones are
-  standardized at `zone_cap == zone_size == 256 MiB`. Each `UnitId` maps
-  1:1 to one zone and one logical `256 MiB` chunk/EC shard. `DELETE`
-  returns the zone directly to `UnitManager` for `BLKRESETZONE` with
-  zero host copy.
-- **Variable ZNS (packing standardized chunks).** ZNS drives vary across
-  vendors and often have `zone_cap < zone_size` (for example,
-  `zone_size = 2 GiB`, `zone_cap = 1077 MiB`). Rather than leaking
-  drive-specific zone sizes into `ClusterMap` or `k+m` EC stripes:
-  - Separate `zone_stride_bytes` (`zone_size`) from usable `zone_cap`
-    via `BLKREPORTZONE` at format/open time.
-  - Pack standardized logical chunks (`64 MiB` or `256 MiB`)
-    sequentially into open ZNS zones, recording `(zone_id, zone_offset)`
-    in extent metadata.
-  - Enforce `max_open_zones` / `max_active_zones` per drive by sealing
-    or rejecting new open writers before hitting the hardware cap.
-- **ZNS zone GC.** Maintain per-zone `live_chunks` / `live_bytes` in
-  `UnitManager` / shard metadata:
-  - **Fast path (zero copy):** when `DELETE` drops `live_chunks == 0`,
-    immediately issue `BLKRESETZONE` and return the zone to the free
-    pool.
-  - **Straggler evacuation:** only when free zones fall below a
-    watermark, pick the lowest-utilization full zone and evacuate its
-    remaining live chunks (either locally to a fresh open zone or by
-    signaling the upper layer to rewrite them), then `BLKRESETZONE` the
-    emptied zone.
-
-### Chunk RPC Contract (Colossus `D` / Tectonic Style)
-
-`snode` exposes a small, append-only chunk interface instead of
-running blind compaction over mixed small blobs:
-
-- `CREATE(chunk_id)`: allocates chunk metadata in the owning shard.
-- `APPEND(chunk_id, offset, data)`: offset-checked sequential append
-  into the chunk's tail unit. When a unit fills, the lane pops the
-  next `UnitId` from its local standby cache.
-- `READ_RANGE(chunk_id, offset, len)`: O(1) lookup via
-  `extents[offset / alloc_unit]` at `offset % alloc_unit`.
-- `SEAL(chunk_id)`: marks the chunk immutable.
-- `DELETE(chunk_id)`: removes the chunk entry and returns all of its
-  `UnitId`s directly to `UnitManager` for async discard and in-place
-  reuse. **Zero host bytes copied.**
-
-### Metadata Sizing & `DELETE` Headroom
-
-Each shard stores `chunk_id -> { len, sealed, crc, extents: [UnitId] }`.
-Because chunks are coarse (`>= 4 MiB` on NVMe, `zone_cap` on ZNS/SMR),
-metadata is 100-1000x smaller than a 4 KiB object store:
-
-- On a `16 TB` NVMe drive with `4 MiB` extents, `M = 8` regions of
-  `64 MiB` (`512 MiB` total, **0.003%** of drive) comfortably hold
-  millions of chunk and extent entries at `195 B` measured overhead.
-- Each shard enforces a **metadata headroom floor** (reject new
-  `CREATE`/`APPEND` at ~90% of its `RedbMetaStore` region) so CoW
-  `DELETE` commits can always execute even when a shard is full.
-
-### Wire & On-Disk Contracts
-
-- **Device geometry:** `DeviceClass` (`Nvme`, `Zns`, `CmrHdd`,
-  `HmSmr`), `alloc_unit_bytes`, `unit_count`, `shard_count` (`M`),
-  `shard_meta_len`, and `data_offset`.
-- **Extent metadata:** `UnitId = u32` and
-  `ChunkExtentMeta { len: u64, sealed: bool, crc: u32, extents: Vec<UnitId> }`.
-- **`UnitManager` SPSC messages:**
-  `LaneToMgr::{Refill { lane, want }, Release { lane, units }}` and
-  `MgrToLane::Grant { units }`.
-
-## 4. Zero-Lock Per-Lane Execution & Async `UnitManager`
-
-A mutex-guarded `SegmentAllocator` on the lane hot path risks
-rollover stalls, empty-pool deadlocks, and noisy-neighbor starvation.
-Instead, each lane holds a private SPSC-fed standby cache backed by
-one background `UnitManager` thread.
-
-```text
-Lane L (pinned core, never blocks)          UnitManager (1 background thread)
-----------------------------------          ---------------------------------
-local_standby: VecDeque<UnitId>   <--SPSC-- flat free-unit list/bitmap (no mutex)
-  - rollover = pop_front() (~2 ns)          runs async discard_range off-lane:
-  - empty -> ENOSPC immediately   --SPSC-->   BLKDISCARD / BLKRESETZONE / PUNCH_HOLE
-```
-
-- **Exclusive shard ownership.** Lane `L` owns `{ s in 0..M | s % K == L }`.
-  Each lane keeps private `FxHashMap`, `RedbMetaStore` handles,
-  `O_DIRECT` fd, `io_uring` ring, and `ReadFixed` pool.
-- **Zero locks, zero atomics on the hot path.** Unit rollover is
-  `local_standby.pop_front()` (~2 ns), followed by a non-blocking
-  `Refill` message over `rtrb` SPSC.
-- **Tiny allocator footprint.** On a `16 TB` drive with `4 MiB` units
-  (`4M` units), a free bitmap takes just **`512 KiB` of RAM**.
-- **Full-drive behavior.** When `local_standby` is empty (drive is
-  genuinely full), `CREATE`/`APPEND` returns `ENOSPC` immediately.
-  The reactor never blocks: `READ_RANGE`, `DELETE`, heartbeats, and
-  scrub continue at full speed. As soon as `DELETE` returns units and
-  async discard finishes, `UnitManager` refills standbys and writes
-  resume automatically.
-
-## 5. Dynamic Core Scaling, Durability & Recovery
-
-Changing `K` on restart reassigns which lane opens which
-`RedbMetaStore` shards (`shard % K == L`) with zero data movement:
-
-```text
-K = 1:  Lane 0 owns [0..7]
-K = 2:  Lane 0 owns even, Lane 1 owns odd
-K = 4:  Each lane owns 2 shards
-K = 8:  Each lane owns 1 shard
-```
-
-Durability rules:
-
-- **Per-shard write ordering.** Every shard keeps strict
-  `data_fsync -> meta_sync` ordering (see
-  [metadata-store-v2.md](metadata-store-v2.md)). Note that on regular
-  files, `fsync` flushes the shared inode, and on raw block devices,
-  it flushes the device write cache; lanes share underlying flush
-  latency under `Fsync`.
-- **Standby units are stateless on crash.** A `UnitId` sitting in
-  `local_standby` is unreferenced on disk until committed by a shard.
-  Crashing drops the cache cleanly with zero leaked space.
-- **`DELETE` -> `discard` -> `reuse` ordering.**
-  1. Commit `DELETE(chunk_id)` durably in the owning shard's
-     `RedbMetaStore` (even under `Delayed` / `Plp`).
-  2. Push the freed `UnitId`s to `UnitManager` over SPSC.
-  3. Wait for async `discard_range` completion.
-  4. Return the `UnitId`s to the free list for reuse.
-- **Safe startup rebuild.** Open all `M` shards with
-  `set_check_integrity_on_open(true)`. Mark every `UnitId` free only
-  if zero shards reference it. `snode-fsck` checks all `M` shards and
-  verifies that no two shards claim the same `UnitId`.
-
-## 6. Higher-Layer Primitives: S3 & NVMe-oF / PD
-
-Keeping `snode` focused on append-only fixed-unit chunks lets one
-shared mid-layer serve both S3 and block storage (NVMe-oF / PD):
-
-```text
-+---------------------------+     +---------------------------+
-|      S3 Object Store      |     |   NVMe-oF / Block (PD)    |
-|  buckets, multipart, TTL  |     |  LBA -> (chunk, off, len) |
-+-------------+-------------+     +-------------+-------------+
-              |                                 |
-              +----------------+----------------+
-                               v
-+-------------------------------------------------------------+
-|       Shared Distributed Primitives (Client / Mid-Layer)    |
-|  1. ClusterMap & Placement (PG -> HRW -> DriveCaps + epoch) |
-|  2. Replicated / EC Append-Only Chunk Stream                |
-|     (r=3 quorum writes, k+m EC stripes, hedged range-reads, |
-|      lifetime-aware compaction & VAST-style tiering)        |
-|  3. Epoch / Lease Fencing + Catalog / Metadata Service      |
-+------------------------------+------------------------------+
-                               |  shinkansen RPC
-                               v
-+-------------------------------------------------------------+
-|            snode (Colossus D-style chunkserver)             |
-|  CREATE / APPEND(off) / READ_RANGE(off, len) / SEAL / DELETE|
-|  DriveCaps, M shards, K lanes, async UnitManager, scrub     |
-+-------------------------------------------------------------+
-```
-
-- **NVMe-oF / PD:** appends small writes to an `r=3` NVMe chunk
-  stream, maintains an LBA-to-`(chunk_id, offset, len)` map, and
-  compacts cold live blocks into `k+m` EC chunks aligned to
-  `alloc_unit_bytes` before deleting old log chunks whole.
-- **S3:** packs small objects into append-only streams; maps large
-  objects (`>= 4 MiB`) straight to dedicated chunks/EC stripes so
-  `DELETE` frees whole chunks with zero copying.
-- **VAST-style tiering:** hot writes land on fast TLC NVMe; cold
-  compacted stripes flush sequentially to QLC or HM-SMR matched to
-  `zone_cap`.
-
-## 7. Implementation & Verification Plan
+- Zero `Mutex`, `RwLock`, or cross-thread atomics on hot paths.
+- Zero per-op `Vec` allocations (reuse scratch buffers and
+  `AlignedBufPool`).
+- Flat `token_slot`-indexed completion tables (no SipHash `HashMap` on
+  submit/CQE paths).
+- In-lane admission queue (`PipeState`) to absorb bursts without
+  spurious `CODE_OVERLOADED` refusals.
+- Zero-copy `submit_put_segments` gather with fused CRC32 on writes and
+  `ReadFixed` with copyout watermark valve on reads.
 
 | Phase | Scope | Exit gate |
 | --- | --- | --- |
-| 0. Storage-only scaling | Run a no-network multi-lane benchmark on the target NVMe box. | Confirm disk path scales with lanes before full wiring. |
-| 1. `UnitManager` + fixed-unit chunks | Add background `UnitManager` with `rtrb` SPSC standbys and async `discard_range`; implement `CREATE`/`APPEND`/`READ_RANGE`/`SEAL`/`DELETE` over fixed `UnitId`s. | Zero locks on rollover; `1.00x` Host WA on delete/reuse; `ENOSPC` fails fast without blocking reads/deletes. |
-| 2. `M` shard regions + recovery | Format `M = 8` (NVMe) / `4` (ZNS) / `1` (HDD) `RedbMetaStore` regions with metadata headroom floor; enforce integrity check on open and disjoint `UnitId` `snode-fsck`. | Power-loss torture suite passes; corrupt shard refuses startup; zero leaked or double-owned units. |
-| 3. Multi-lane reactor + steering | Spawn `K` lanes/drive on one UDP port (`SO_REUSEPORT` eBPF / `XdpRedirectProg`), advertise `DriveCaps` + `map_epoch` fencing. | Cross-`K` restart (`K = 4 -> 1 -> 8`) preserves every chunk with zero copy. |
-| 4. Saturation & zoned tests | Sweep `K = 1, 2, 4, 8` on 1 NVMe drive; verify `zone_cap` and `BLKRESETZONE` on emulated ZNS/HM-SMR. | Baseline recorded in [perf.md](../perf.md). |
+| 0. Storage-only scaling | No-network AG + 2-level bitmap + packed zone + async WAL microbench on `/dev/nvme0n1p4`. | Confirm local IOPS/GB/s scale across `K = 1, 2, 4`. |
+| 1. Variable extents & GC | Replace fixed `Vec<UnitId>` with `SmallVec<[Extent; 1]>`, packed small-block zones, `allocate(want, min_extent)`, and background straggler GC. | Zero space waste on 4K/64K PUTs; fragmented 16 MiB alloc succeeds cleanly. |
+| 2. Async WAL & recovery | Per-shard `io_uring` WAL + checkpoint + manifest flip; migrate `durable_acks` and `snode-fsck`. | `SIGKILL` `durable_acks` passes; zero overlapping extents after crash. |
+| 3. 1:1 AF_XDP multi-lane | Port-range XDP eBPF (`P..P+K`), per-lane ports in `snode` + `snode-bench`, `tc skbedit` on `morze0`, `ethtool -N` guide for real NICs. | 4-lane AF_XDP steering verified end-to-end on `morze0`. |
+| 4. Saturation gate | Apples-to-apples 4K / 64K / 4M PUT, APPEND, and GET on `/dev/nvme0n1p4` (`plp` and `durable`). | Honest numbers recorded in [perf.md](../perf.md). |

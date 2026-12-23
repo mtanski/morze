@@ -267,3 +267,27 @@ Validation is organized into five tiers:
    `e2e_fs.rs` chaos tests, and GC of dissolved shard chunks.
 4. **Phase 4 (advanced EC and repair)**: enable `ProtectionSpec::Ec` and
    `Compose` tail packing, plus `rnode` repair service integration.
+
+## 8. Out-of-RAM Metadata Storage (`blocks/lsm`) & Fiber Execution
+
+To scale `lfsnode` shards beyond RAM without pulling in `tokio`, each shard
+replaces its all-in-RAM `BTreeMap` and monolithic `ShardCheckpoint` with the
+pure-Rust, sans-IO `blocks/lsm` (`morze-lsm`) crate:
+
+- **Key schema (enables native prefix-scan `readdir`):**
+  - `0x01 | inode_id (8B BE)` -> `Inode` (`InodeMeta`, `DirSettings`, `Vec<FileExtent>`)
+  - `0x02 | parent_inode_id (8B BE) | name` -> `DirEntry` (`Inode` or `Delegation`)
+- **Immutable `MZST` SSTables on `snode`:** MemTable flushes and compactions
+  write immutable SSTable chunks (default 16 KiB CRC32-checked data blocks,
+  index block, Bloom filter, 64 B `MZST` footer) via `OP_POOL_PUT`. Cold block
+  misses fetch single blocks via `OP_POOL_GET_RANGE` into a bounded LRU cache.
+- **User-selectable replication & EC:** both `wal_protection` (e.g. `rep:3:2`,
+  `rep:5:3` on `morze-log`) and `sst_protection` (e.g. `rep:3:2`, `ec:5:2:4096`,
+  `ec:8:3:4096`) are configurable per pool / `fs init`, validated against
+  `pool.allowed_protections`.
+- **Atomic manifest CAS:** `LsmManifest` (`manifest_gen`, `wal_checkpoint_lsn`,
+  `next_sst_id`, `levels`) commits via `cnode` KV CAS fenced by `lease_epoch`;
+  obsolete SSTables are deleted only after the new manifest commits.
+- **Tier 2 `reactor` stackful fibers:** RPC handlers, flushes, compactions,
+  and shard splits run on `reactor` stackful fibers sharing the lane's
+  `laneio::Ring` (zero `tokio`, zero cross-fiber blocking).

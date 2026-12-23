@@ -76,7 +76,9 @@ Current crates in the repository plus planned upper-layer crates:
 | `shinkansen` | Network engine: reactor integration, bearers, transport, RPC, client library |
 | `reactor` | Minimal thread-per-core loop, executor, buffer arena, and fibers |
 | `laneio` | Shared lane `io_uring` ring and domain multiplexing |
-| `diskio` | Block device, `SegmentStore`, `RedbMetaStore`, GC, scrub, and fsck |
+| `diskio` | Block device, `ShardedExtentStore` (`morze-mdb`), GC, scrub, and fsck |
+| `blocks/mdb` | Sans-IO CoW B+tree + delta WAL (`morze-mdb`) backing `snode` / `diskio` |
+| `blocks/lsm` | Sans-IO LSM (`morze-lsm`): `MZST` SSTables, Bloom filters, bounded LRU, `LsmManifest` CAS |
 | `snode` | Storage node daemon and `snode-bench` load generator |
 | `px-client` | Planned client SDK (thin, map-aware, full modes) |
 | `px-groups` | Planned replication/EC groups and coordinator mode |

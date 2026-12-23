@@ -12,6 +12,14 @@ other shell mechanism to modify file contents. Use only the `edit` and `write` t
 Shell file-editing has already caused real damage here: PowerShell writes CRLF line
 endings into these LF files, which then makes every subsequent `edit` fail to match.
 
+## Use a worktree for diagnostic modifications
+During reviews or debugging, never patch files in the main checkout — not even
+temporarily (test tweaks, repro probes, stderr capture). Create a throwaway
+`git worktree` (`git worktree add /tmp/morze-probe <commit>`) and make the
+change there, or run subagents with `isolation: "worktree"`. The main working
+tree must only ever receive intentional deliverables. The only standing
+exception is the untracked local `REVIEW.md` review document.
+
 ## Paths
 Use paths relative to the repository root (or the session
 workdir) in shell commands. Windows-style paths (`C:\...`) and
@@ -49,6 +57,12 @@ limit to make a failing run pass: report the failure.
   Lane-owned state uses `UnsafeCell` + `unsafe impl Sync` (one instance per
   lane thread, mirroring `DiskFs` and `ExtentFs`). Use lock-free `rtrb` SPSC
   rings for background-thread handoff (e.g., `UnitManager`).
+- Do NOT run synchronous disk or database calls (`redb::WriteTransaction::commit`,
+  `pread64`, `pwrite64`, `fsync`, `fdatasync`) on attached lane reactor threads.
+  Verify with `scripts/check-hotpath-syscalls.sh`.
+- Always audit subagent `git diff`s on hot paths before declaring a phase complete.
+- Optimize reads first and develop/test write paths on `tmpfs` before running
+  final validation benchmarks on raw NVMe hardware.
 - Do NOT allocate a fresh `Vec` per round or per op on hot paths. Reuse
   scratch buffers (`poll_completions_into`, `poll_read_completions_into`,
   `drain_completions_into`).

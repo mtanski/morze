@@ -52,12 +52,24 @@ Configuration: 1 pinned lane core, MTU `9000`, `devW=0.00`, `err=0/0`.
 Single-lane server CPU breakdown: >85% kernel UDP/IOMMU and AVX-512 CRC32; <10% userspace.
 
 Active data-path mechanisms in these measurements:
-- **Storage (`diskio/`)**: `SegmentStore` + `RedbMetaStore` (`redb 5.0.1` `RegionBackend` on a dedicated non-`O_DIRECT` fd), 4 KiB-aligned `O_DIRECT` segments, `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool with `Bytes::from_owner` lease recycling), and strict `data_fsync -> meta_sync` ordering.
-- **Transport (`shinkansen/`)**: `BatchIoUring` UDP (default), `AF_XDP` (`etherparse 0.21`, `SKB_MODE` fallback on veth, `fence(SeqCst)` wakeup), byte-quantum (`UDP_PAYLOAD_MAX`) GSO fair pump, trailing-shorter-segment `send_gathers`, in-place `OutboxSlab`, `has_tx_backlog()` wait guard, and duplicate pending idempotent request suppression (0% wasted `dev_reads`).
+- **Storage (`diskio/`, `blocks/mdb/`)**: `ShardedExtentStore` + `morze-mdb` (sans-IO CoW B+tree + async delta WAL, zero `redb` in `diskio`), 4 KiB-aligned `O_DIRECT` extents, `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool with `Bytes::from_owner` lease recycling), and strict `data_fsync -> meta_sync` ordering.
+- **Transport (`shinkansen/`)**: `BatchIoUring` UDP (default), `AF_XDP` (`etherparse 0.21`, `SKB_MODE` fallback on veth, `fence(SeqCst)` wakeup, 1:1 `queue i <-> lane i` steering via `dst_port = P + i` with `ethtool -N` / `tc skbedit`), byte-quantum (`UDP_PAYLOAD_MAX`) GSO fair pump, trailing-shorter-segment `send_gathers`, in-place `OutboxSlab`, `has_tx_backlog()` wait guard, and duplicate pending idempotent request suppression (0% wasted `dev_reads`).
 
 ## Multi-lane `ExtentFs` baselines
 
-Configuration: `K = 4` pinned lane cores, MTU `9000`.
+Configuration: `/dev/nvme0n1p4`, `K = 4` pinned lane cores, MTU `9000`.
+
+Latest `/dev/nvme0n1p4` measurements:
+
+| Mode / Shape | Result |
+| --- | ---: |
+| 4L UDP durable 4K `rw` | `r=215.9k` / `w=215.9k` ops/s |
+| 4L UDP durable 64K `rw` | 4.70 GB/s |
+| 4L UDP 64K read | 9.98 GB/s |
+| Storage-only 4K read | 2.30M IOPS |
+| Storage-only 64K read | 13.63 GB/s |
+
+Earlier baselines:
 
 | Backend | Shape | Throughput / Ops/s |
 | --- | --- | ---: |
@@ -78,7 +90,7 @@ Configuration: MTU `9000`, `XDP_USE_SG` (`Copy + SKB_MODE`, `just afxdp-bench`).
 
 ## Populate write amplification
 
-Measured with `RedbMetaStore` and 4 KiB-aligned segments.
+Historical baseline measured with the earlier 4 KiB-aligned segment store (since replaced by `ShardedExtentStore` + `morze-mdb`).
 
 | Record size | Write amp | Populate rate | Throughput |
 | --- | ---: | ---: | ---: |

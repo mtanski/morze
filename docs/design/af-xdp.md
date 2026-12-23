@@ -191,6 +191,26 @@ Raise `RLIMIT_MEMLOCK` to `RLIM_INFINITY` (or at least
 - **Jumbo MTU (9000)**: requires `XDP_UMEM_UNALIGNED_CHUNK_FLAG`.
 - **Multi-lane RSS**: bind each lane to a distinct `sxdp_queue_id`.
 
+### Multi-lane 1:1 queue steering
+
+Linux `xsk_rcv_check()` requires `xsk->queue_id == ctx->rx_queue_index`,
+so XDP cannot redirect a packet across RX queues. To keep independent
+UMEMs, zero shared rings, zero cross-lane handoff, and full
+`XDP_ZEROCOPY`, use 1:1 `queue i <-> lane i` with port-per-lane
+(`dst_port = P + i`):
+
+- **XDP eBPF**: match `P <= dst_port < P + K` and redirect via
+  `XSKMAP[ctx->rx_queue_index]`.
+- **Real NICs**: program hardware flow-director rules:
+  `ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>`.
+- **veth testbench**: configure `K` queues with `ethtool -L` and steer
+  on the peer veth with `tc` egress:
+  `tc filter add dev <peer> egress protocol ip flower ip_proto udp dst_port <P+i> action skbedit queue_mapping <i>`.
+- **Multi-drive host limits**: Linux allows one XDP program per NIC
+  (use one multi-drive `snode` process per host or a pinned shared
+  `XSKMAP` / SR-IOV VF per drive) and caps `total_lanes_per_NIC <=
+  NIC_RX_queues` (see [multi-lane-storage.md](multi-lane-storage.md)).
+
 ### Software checksums
 
 AF_XDP bypasses kernel checksum offload unless the driver supports

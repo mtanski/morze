@@ -7,7 +7,7 @@ This repository contains the `shinkansen` network engine, the `snode` storage no
 
 - **Custom UDP and `AF_XDP` transport (`shinkansen`)**: TCP couples unrelated streams with head-of-line blocking and kernel-managed buffering. A custom transport keeps small RPCs low-latency alongside bulk transfers and leaves a clean path to kernel bypass (`AF_XDP`, RDMA/DPDK).
 - **Thread-per-core reactor (`reactor`, `laneio`)**: Sharing locks or queues across threads hurts tail latency at NVMe speeds. One pinned loop per core polls both network completions and a single lane `io_uring` ring without cross-thread contention.
-- **`redb` metadata + `O_DIRECT` data segments (`diskio`)**: Storing chunk metadata in a dedicated `redb` region keeps small updates separate from bulk writes, while 4 KiB-aligned `O_DIRECT` data segments bypass page-cache copies and achieve exact `1.000x` write amplification.
+- **`morze-mdb` metadata + `O_DIRECT` data extents (`diskio`, `blocks/mdb`)**: Storing chunk metadata in per-shard sans-IO CoW B+trees with delta WALs keeps small updates off the read hot path with zero `redb` in `diskio`, while 4 KiB-aligned `O_DIRECT` extents bypass page-cache copies.
 - **Quint models (`models/`)**: Slot leaks, ring overflows, and power-loss flush races happen only on rare interleavings. Formal state-machine checks catch those bugs before relying on stress tests alone.
 
 ## Components
@@ -17,10 +17,12 @@ This repository contains the `shinkansen` network engine, the `snode` storage no
   - Features: byte-quantum GSO fair pump, in-place `OutboxSlab`, MTU negotiation, flow/stream control, loss recovery, duplicate pending idempotent request suppression, and `Session::submit()` RPC.
 - `reactor/` -- Thread-per-core task runtime with `rtrb` SPSC rings, a timer wheel, and a self-owned `run()` loop.
 - `laneio/` -- Single-ring-per-lane `io_uring` multiplexer with budgeted reserves.
-- `diskio/` -- Log-structured `SegmentStore` and `RedbMetaStore`.
-  - Metadata: `redb 5.0.1` `RegionBackend` on a dedicated non-`O_DIRECT` file descriptor.
-  - Data: 4 KiB-aligned `O_DIRECT` segments with `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool).
-  - Durability: strict `data_fsync -> meta_sync` ordering, delete tombstones, segment GC, persisted `SCRUB_BAD` scrub, and power-loss torture suite T1-T7.
+- `blocks/mdb/` (`morze-mdb`) -- Sans-IO CoW B+tree + delta WAL metadata engine backing `snode` / `diskio` (zero `redb` in `diskio`).
+- `blocks/lsm/` (`morze-lsm`) -- Sans-IO LSM with `MZST` SSTables, Bloom filters, bounded LRU, `LsmManifest` CAS, and user-selectable `wal_protection`/`sst_protection` for `lfsnode`.
+- `diskio/` -- Sharded extent store (`ShardedExtentStore` / `ExtentFs`) backed by `morze-mdb`.
+  - Metadata: per-shard `morze-mdb` CoW B+tree + async `io_uring` delta WAL (zero `redb` in `diskio`).
+  - Data: 4 KiB-aligned `O_DIRECT` fixed units / variable extents with `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool).
+  - Durability: `FlushPolicy` (`Fsync`, `Durable { commit_ms }`, `Delayed { max_ms }` via `--delayed-sync-ms`, and `None` via `--device-flush none` for benchmarking/ephemeral use only) with strict `data_fsync -> meta_sync` ordering.
 - `snode/` -- Storage node daemon (`snode`, with lane stall watchdog in `LaneTask`), benchmark driver (`snode-bench`), and offline checker (`snode-fsck`).
 
 Replication and erasure coding are specified in the design docs and are not built yet. The NVMe passthrough backend (`ExtentFs` over raw block devices) is built and available in `snode`.
@@ -40,8 +42,8 @@ Replication and erasure coding are specified in the design docs and are not buil
 |  reactor (thread-per-core loop) |  laneio (io_uring mux + budget) |
 |  rtrb SPSC rings, timer wheel   |  shared ring per lane           |
 +---------------------------------+---------------------------------+
-|  diskio (SegmentStore + RedbMetaStore)                            |
-|  SB A/B (v6) | redb RegionBackend | O_DIRECT 4K data segments     |
+|  diskio (ShardedExtentStore + morze-mdb)                          |
+|  SB A/B (MZEX) | morze-mdb CoW B+tree + WAL | O_DIRECT 4K extents |
 |  strict data_fsync -> meta_sync   | ReadFixed 128 x 64 KiB pool   |
 +-------------------------------------------------------------------+
 ```
@@ -97,7 +99,9 @@ Protocol terms are defined in [docs/network/protocol.md](docs/network/protocol.m
 | --- | --- |
 | `reactor/` | Thread-per-core task runtime (executor, timer wheel, SPSC rings) |
 | `laneio/` | Single-ring-per-lane `io_uring` multiplexer and budgeting |
-| `diskio/` | `SegmentStore`, `RedbMetaStore`, GC, scrub, and torture suite T1-T7 |
+| `diskio/` | `ShardedExtentStore`, `morze-mdb` metadata, GC, scrub, and `BlockDevice` |
+| `blocks/mdb/` | Sans-IO CoW B+tree + delta WAL (`morze-mdb`) backing `diskio` |
+| `blocks/lsm/` | Sans-IO LSM (`morze-lsm`): `MZST` SSTables, Bloom filters, bounded LRU, `LsmManifest` CAS |
 | `shinkansen/` | Network engine crate (bearers, transport, RPC, client library) |
 | `snode/` | `snode` daemon, `snode-bench`, and `snode-fsck` |
 | `models/shinkansen/` | Transport Quint specs and [validate.sh](models/shinkansen/validate.sh) |
