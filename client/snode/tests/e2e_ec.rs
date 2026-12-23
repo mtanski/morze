@@ -41,7 +41,7 @@ fn bin_path(name: &str) -> PathBuf {
     repo_root.join("target").join("release").join(name)
 }
 
-fn spawn_snode(snode_bin: &PathBuf, anchor_path: &PathBuf, node_id: u64, port: u16) -> Child {
+fn spawn_snode(snode_bin: &PathBuf, anchor_path: &std::path::Path, node_id: u64, port: u16) -> Child {
     Command::new(snode_bin)
         .args([
             "--bind-ip",
@@ -250,6 +250,6 @@ fn e2e_1x7_ec_5_2_put_failover_and_repair() {
 
     drop(snodes);
     cnode.stop();
-    let _ = cnode.join();
+    cnode.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

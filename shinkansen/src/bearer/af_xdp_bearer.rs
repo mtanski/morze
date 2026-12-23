@@ -628,7 +628,22 @@ fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>, lanes: u32) -> 
     prog.push(BpfInsn::new(0x07, 3, 0, 0, 8));
     emit_jmp(&mut prog, &mut fixups, 0x2d, 3, 5, 0, "pass");
     prog.push(BpfInsn::new(0x69, 0, 4, 2, 0)); // r0 = udp->dest
-    emit_jmp(&mut prog, &mut fixups, 0x15, 0, 0, port_be, "redirect");
+    if lanes <= 1 {
+        emit_jmp(&mut prog, &mut fixups, 0x15, 0, 0, port_be, "redirect");
+    } else {
+        // Check host-endian port in [port, port + lanes).
+        prog.push(BpfInsn::new(0xdc, 0, 0, 0, 16)); // r0 = be16(r0)
+        emit_jmp(&mut prog, &mut fixups, 0xa5, 0, 0, port as i32, "pass"); // if r0 < port goto pass
+        emit_jmp(
+            &mut prog,
+            &mut fixups,
+            0xa5,
+            0,
+            0,
+            port.saturating_add(lanes as u16) as i32,
+            "redirect",
+        ); // if r0 < port + lanes goto redirect
+    }
     emit_jmp(&mut prog, &mut fixups, 0x05, 0, 0, 0, "pass");
 
     // parse_v6:
@@ -648,7 +663,21 @@ fn build_xdp_redirect_prog(map_fd: RawFd, dst_port: Option<u16>, lanes: u32) -> 
     );
     prog.push(BpfInsn::new(0x69, 0, 4, 42, 0)); // r0 = udp->dest (40 + 2)
     prog.push(BpfInsn::new(0x07, 4, 0, 0, 40)); // r4 = udp_ptr
-    emit_jmp(&mut prog, &mut fixups, 0x15, 0, 0, port_be, "redirect");
+    if lanes <= 1 {
+        emit_jmp(&mut prog, &mut fixups, 0x15, 0, 0, port_be, "redirect");
+    } else {
+        prog.push(BpfInsn::new(0xdc, 0, 0, 0, 16)); // r0 = be16(r0)
+        emit_jmp(&mut prog, &mut fixups, 0xa5, 0, 0, port as i32, "pass");
+        emit_jmp(
+            &mut prog,
+            &mut fixups,
+            0xa5,
+            0,
+            0,
+            port.saturating_add(lanes as u16) as i32,
+            "redirect",
+        );
+    }
     emit_jmp(&mut prog, &mut fixups, 0x05, 0, 0, 0, "pass");
 
     // redirect:
@@ -1045,11 +1074,12 @@ impl AfXdpBearer {
             );
             let ring =
                 Arc::new(laneio::Ring::for_budget(&budget).map_err(AfXdpError::RingError)?);
+            let lane_local = SocketAddr::new(local.ip(), local.port() + lane_id as u16);
             bearers.push(Self::from_socket(
                 sock,
                 Some(Arc::clone(&xsk_prog)),
                 ring,
-                local,
+                lane_local,
                 src_mac,
                 NeighborResolver::new(&base_cfg.static_neighbors),
                 path_mtu,
@@ -2483,6 +2513,54 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn xdp_redirect_prog_port_range_be16_for_lanes_4() {
+        let prog = build_xdp_redirect_prog(7, Some(9400), 4);
+        // Locate the redirect block (loads ctx->rx_queue_index into r2) and
+        // the trailing pass block (r0 = XDP_PASS; exit).
+        let redirect_idx = prog
+            .iter()
+            .position(|i| i.code == 0x61 && i.regs == (2 | (1 << 4)) && i.off == 16)
+            .expect("redirect block loads ctx->rx_queue_index");
+        let pass_idx = prog.len() - 2;
+        assert_eq!(prog[pass_idx].code, 0xb7);
+        assert_eq!(prog[pass_idx].imm, 2);
+        assert_eq!(prog[pass_idx + 1].code, 0x95);
+        // Redirect calls bpf_redirect_map (helper 51).
+        assert!(prog[redirect_idx..]
+            .iter()
+            .any(|i| i.code == 0x85 && i.imm == 51));
+
+        // Both IPv4 and IPv6 branches must byte-swap udp->dest with be16
+        // (BPF_END | BPF_TO_BE = 0xdc, imm = 16) and check [9400, 9404).
+        let be16_positions: Vec<usize> = prog
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.code == 0xdc && i.regs == 0 && i.off == 0 && i.imm == 16)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(be16_positions.len(), 2, "expected be16 swap for IPv4 and IPv6");
+        for idx in be16_positions {
+            let j_lo = prog[idx + 1];
+            assert_eq!(j_lo.code, 0xa5, "expected BPF_JLT for lower bound");
+            assert_eq!(j_lo.imm, 9400);
+            assert_eq!(
+                (idx + 1) as isize + 1 + j_lo.off as isize,
+                pass_idx as isize,
+                "port < 9400 must jump to XDP_PASS"
+            );
+
+            let j_hi = prog[idx + 2];
+            assert_eq!(j_hi.code, 0xa5, "expected BPF_JLT for upper bound");
+            assert_eq!(j_hi.imm, 9404);
+            assert_eq!(
+                (idx + 2) as isize + 1 + j_hi.off as isize,
+                redirect_idx as isize,
+                "port < 9404 must jump to redirect"
+            );
         }
     }
 

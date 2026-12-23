@@ -5,7 +5,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
-use cnode::placement::{chunk_pg, place_chunk, rank_drives, PlacementError, PlacementTarget};
+use cnode::placement::{
+    chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget,
+};
 use cnode::wire::Anchor;
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::{
@@ -102,19 +104,23 @@ struct PlacementCacheKey {
     protection: ProtectionSpec,
 }
 
+/// Session routing key: `(device socket address, target lane index)`.
+type SessionKey = (SocketAddr, u8);
+
 /// Client for issuing pool-aware data-plane RPCs against `snode` servers.
 pub struct SnodeClient {
     cnode: CnodeClient,
     map: ClusterMap,
-    sessions: HashMap<SocketAddr, Session<BatchIoUring>>,
+    sessions: HashMap<SessionKey, Session<BatchIoUring>>,
     timeout_ms: u64,
+    port_per_lane: bool,
     write_seq: u32,
-    placement_cache: Vec<(PlacementCacheKey, Vec<SocketAddr>)>,
+    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
     placement_cache_epoch: u64,
     placement_cache_next: usize,
     payload_scratch: Vec<u8>,
     fanout_slots: Vec<FanoutSlot>,
-    fanout_addrs: Vec<SocketAddr>,
+    fanout_addrs: Vec<SessionKey>,
 }
 
 impl SnodeClient {
@@ -128,6 +134,7 @@ impl SnodeClient {
             map,
             sessions: HashMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            port_per_lane: false,
             write_seq: initial_write_seq(),
             placement_cache: Vec::with_capacity(PLACEMENT_CACHE_CAP),
             placement_cache_epoch: map_epoch,
@@ -141,6 +148,15 @@ impl SnodeClient {
     /// Set the per-RPC timeout in milliseconds.
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Enable port-per-lane routing (`base_port + lane_id`) for AF_XDP servers.
+    ///
+    /// When `false` (default), all lanes share `base_port` and `HELLO` steers
+    /// via `session_id` cBPF (`SO_REUSEPORT`).
+    pub fn with_port_per_lane(mut self, port_per_lane: bool) -> Self {
+        self.port_per_lane = port_per_lane;
         self
     }
 
@@ -194,7 +210,10 @@ impl SnodeClient {
         let mut last_err = None;
         for target in &targets {
             match resolve_target_addr(target) {
-                Ok(addr) => addrs.push(addr),
+                Ok(addr) => {
+                    let lane = target_lane(&self.map, pool_id, chunk_id, target);
+                    addrs.push((addr, lane));
+                }
                 Err(e) => last_err = Some(e),
             }
         }
@@ -365,7 +384,7 @@ impl SnodeClient {
             let epoch = self.map.map_epoch;
             let mut op_states: Vec<PipelinedOpState> = Vec::with_capacity(ops.len());
             let mut slots: Vec<PipelinedSlot> = Vec::with_capacity(ops.len() * full_replica_count(protection));
-            let mut unique_addrs: Vec<SocketAddr> = Vec::new();
+            let mut unique_addrs: Vec<SessionKey> = Vec::new();
             let mut pending_ops = ops.len();
 
             for (op_idx, &(pool_id, chunk_id, offset, data)) in ops.iter().enumerate() {
@@ -378,10 +397,11 @@ impl SnodeClient {
                 // Copy addrs out of placement cache for session setup.
                 let cached_addrs = self.placement_cache[cache_idx].1.clone();
                 for addr in cached_addrs {
-                    if !self.sessions.contains_key(&addr) {
-                        match open_session(addr) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr)
+                    {
+                        match open_session(addr.0, addr.1, self.port_per_lane) {
                             Ok(session) => {
-                                self.sessions.insert(addr, session);
+                                e.insert(session);
                             }
                             Err(e) => {
                                 last_error = e.to_string();
@@ -487,7 +507,7 @@ impl SnodeClient {
                     }
                 }
 
-                let mut evict_addrs: Vec<SocketAddr> = Vec::new();
+                let mut evict_addrs: Vec<SessionKey> = Vec::new();
                 for &addr in &unique_addrs {
                     let has_active = slots
                         .iter()
@@ -580,23 +600,22 @@ impl SnodeClient {
                                     }
                                 }
                             }
-                            Event::TimedOut { request_id, .. } => {
+                            Event::TimedOut { request_id, .. }
                                 if slots.iter().any(|s| {
                                     s.addr == addr && s.state == SlotState::InFlight(request_id)
-                                }) {
-                                    let msg =
-                                        SnodeClientError::Timeout(self.timeout_ms).to_string();
-                                    for slot in &mut slots {
-                                        if slot.addr == addr && slot.state != SlotState::Done {
-                                            slot.state = SlotState::Done;
-                                            let op = &mut op_states[slot.op_idx];
-                                            op.remaining = op.remaining.saturating_sub(1);
-                                            op.last_error = msg.clone();
-                                        }
+                                }) =>
+                            {
+                                let msg = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                                for slot in &mut slots {
+                                    if slot.addr == addr && slot.state != SlotState::Done {
+                                        slot.state = SlotState::Done;
+                                        let op = &mut op_states[slot.op_idx];
+                                        op.remaining = op.remaining.saturating_sub(1);
+                                        op.last_error = msg.clone();
                                     }
-                                    if !evict_addrs.contains(&addr) {
-                                        evict_addrs.push(addr);
-                                    }
+                                }
+                                if !evict_addrs.contains(&addr) {
+                                    evict_addrs.push(addr);
                                 }
                             }
                             _ => {}
@@ -997,6 +1016,7 @@ impl SnodeClient {
     }
 
     /// Erasure-coded byte-range GET: decodes the stripe and returns `[offset..offset+len]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_range_ec(
         &mut self,
         pool_id: PoolId,
@@ -1116,8 +1136,8 @@ impl SnodeClient {
         let reconstructed = reconstruct_missing_shards(&codec, &mut shards)?;
         let mut repaired = 0usize;
         for idx in reconstructed {
-            if let (Some(addr), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
-                self.put_to_device(*addr, pool_id, chunk_id, shard_bytes)?;
+            if let (Some(key), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
+                self.put_to_device(key.0, pool_id, chunk_id, shard_bytes)?;
                 repaired += 1;
             }
         }
@@ -1233,14 +1253,15 @@ impl SnodeClient {
                     self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
                 let addrs = self.placement_cache[cache_idx].1.clone();
                 let mut present: Vec<((u64, u32), Vec<u8>)> = Vec::new();
-                let mut missing_addrs: Vec<SocketAddr> = Vec::new();
-                for &addr in &addrs {
-                    match self.get_from_device(addr, pool_id, chunk_id) {
+                let mut missing_addrs: Vec<SessionKey> = Vec::new();
+                for &key in &addrs {
+                    let req = encode_key_payload(pool_id, chunk_id);
+                    match self.call_addr(key, OP_POOL_GET, self.map.map_epoch, &req) {
                         Ok(raw) => {
                             let (ver, _) = decode_versioned_data(&raw);
                             present.push((ver, raw));
                         }
-                        Err(_) => missing_addrs.push(addr),
+                        Err(_) => missing_addrs.push(key),
                     }
                 }
                 if missing_addrs.is_empty() {
@@ -1253,8 +1274,8 @@ impl SnodeClient {
                     });
                 };
                 let mut repaired = 0usize;
-                for addr in missing_addrs {
-                    self.put_to_device(addr, pool_id, chunk_id, &best_raw)?;
+                for key in missing_addrs {
+                    self.put_to_device(key.0, pool_id, chunk_id, &best_raw)?;
                     repaired += 1;
                 }
                 Ok(repaired)
@@ -1263,6 +1284,10 @@ impl SnodeClient {
     }
 
     /// List chunk IDs in `pool_id` on a specific `snode` address starting at `cursor`.
+    ///
+    /// When the target device advertises more than one lane in the cached cluster map,
+    /// queries every lane `0..lanes` and returns the merged, sorted, deduplicated list
+    /// truncated to `limit`.
     pub fn list_pool_chunks(
         &mut self,
         addr: SocketAddr,
@@ -1275,8 +1300,19 @@ impl SnodeClient {
         payload.extend_from_slice(&cursor.to_le_bytes());
         payload.extend_from_slice(&limit.to_le_bytes());
 
-        let body = self.call_addr(addr, OP_POOL_LIST, self.map.map_epoch, &payload)?;
-        decode_list_response(&body)
+        let lanes = self.device_lanes_for_addr(addr);
+        if lanes <= 1 {
+            let body = self.call_addr((addr, 0), OP_POOL_LIST, self.map.map_epoch, &payload)?;
+            return decode_list_response(&body);
+        }
+
+        let mut merged: Vec<ChunkId> = Vec::new();
+        for lane_id in 0..lanes {
+            let body = self.call_addr((addr, lane_id), OP_POOL_LIST, self.map.map_epoch, &payload)?;
+            merged.extend(decode_list_response(&body)?);
+        }
+        merge_list_chunks(&mut merged, limit);
+        Ok(merged)
     }
 
     /// List chunk IDs in `pool_id` on a specific `snode` device address.
@@ -1298,7 +1334,8 @@ impl SnodeClient {
         chunk_id: ChunkId,
     ) -> Result<Vec<u8>, SnodeClientError> {
         let payload = encode_key_payload(pool_id, chunk_id);
-        self.call_addr(addr, OP_POOL_GET, self.map.map_epoch, &payload)
+        let lane = self.lane_for_addr(addr, pool_id, chunk_id);
+        self.call_addr((addr, lane), OP_POOL_GET, self.map.map_epoch, &payload)
     }
 
     /// Write raw chunk bytes directly to a single `snode` device.
@@ -1314,7 +1351,8 @@ impl SnodeClient {
     ) -> Result<(), SnodeClientError> {
         let payload = encode_put_payload(pool_id, chunk_id, data);
         for attempt in 0..4 {
-            match self.call_addr(addr, OP_POOL_PUT, self.map.map_epoch, &payload) {
+            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
+            match self.call_addr((addr, lane), OP_POOL_PUT, self.map.map_epoch, &payload) {
                 Ok(_) => return Ok(()),
                 Err(SnodeClientError::Rpc { code, .. })
                     if code == CODE_STALE_EPOCH && attempt < 3 =>
@@ -1339,7 +1377,8 @@ impl SnodeClient {
     ) -> Result<(), SnodeClientError> {
         let payload = encode_key_payload(pool_id, chunk_id);
         for attempt in 0..4 {
-            match self.call_addr(addr, OP_POOL_DELETE, self.map.map_epoch, &payload) {
+            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
+            match self.call_addr((addr, lane), OP_POOL_DELETE, self.map.map_epoch, &payload) {
                 Ok(_) => return Ok(()),
                 Err(SnodeClientError::Rpc { code, .. })
                     if code == CODE_STALE_EPOCH && attempt < 3 =>
@@ -1352,16 +1391,56 @@ impl SnodeClient {
         unreachable!()
     }
 
+    fn device_geometry_for_addr(&self, addr: SocketAddr) -> Option<(usize, u8)> {
+        let target_ip = addr.ip();
+        let target_port = addr.port();
+        for node in self.map.nodes.values() {
+            let node_ip = node
+                .addr
+                .parse::<IpAddr>()
+                .ok()
+                .or_else(|| node.addr.parse::<SocketAddr>().ok().map(|s| s.ip()));
+            if node_ip != Some(target_ip) {
+                continue;
+            }
+            for dev in node.devices.values() {
+                if dev.udp_port == target_port {
+                    return Some((dev.shard_count.max(1) as usize, dev.caps.lanes.max(1)));
+                }
+            }
+        }
+        None
+    }
+
+    fn device_lanes_for_addr(&self, addr: SocketAddr) -> u8 {
+        self.device_geometry_for_addr(addr)
+            .map(|(_, lanes)| lanes)
+            .unwrap_or(1)
+    }
+
+    fn lane_for_addr(&self, addr: SocketAddr, pool_id: PoolId, chunk_id: ChunkId) -> u8 {
+        let Some(pg_count) = self.map.pools.get(&pool_id).map(|p| p.pg_count) else {
+            return 0;
+        };
+        if pg_count == 0 || !pg_count.is_power_of_two() {
+            return 0;
+        }
+        let Some((shard_count, lanes)) = self.device_geometry_for_addr(addr) else {
+            return 0;
+        };
+        chunk_lane_for(chunk_id, pg_count, shard_count, lanes)
+    }
+
     fn call_addr(
         &mut self,
-        addr: SocketAddr,
+        addr: SessionKey,
         op: u8,
         epoch: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, SnodeClientError> {
-        if !self.sessions.contains_key(&addr) {
-            let session = open_session(addr)?;
-            self.sessions.insert(addr, session);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr) {
+            let session = open_session(addr.0, addr.1, self.port_per_lane)?;
+            e.insert(session);
         }
         let session = self.sessions.get_mut(&addr).expect("session initialized");
 
@@ -1480,10 +1559,10 @@ impl SnodeClient {
         let cached_len = self.placement_cache[cache_idx].1.len();
         for i in 0..cached_len {
             let addr = self.placement_cache[cache_idx].1[i];
-            if !self.sessions.contains_key(&addr) {
-                match open_session(addr) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr) {
+                match open_session(addr.0, addr.1, self.port_per_lane) {
                     Ok(session) => {
-                        self.sessions.insert(addr, session);
+                        e.insert(session);
                     }
                     Err(e) => {
                         result.last_error = e.to_string();
@@ -1569,7 +1648,7 @@ impl SnodeClient {
                 }
             }
 
-            let mut evict_addrs: Vec<SocketAddr> = Vec::new();
+            let mut evict_addrs: Vec<SessionKey> = Vec::new();
             for &addr in &unique_addrs {
                 let has_active = active_slots
                     .iter()
@@ -1646,22 +1725,22 @@ impl SnodeClient {
                                 result.replies.push((addr, body));
                             }
                         }
-                        Event::TimedOut { request_id, .. } => {
+                        Event::TimedOut { request_id, .. }
                             if active_slots.iter().any(|s| {
                                 s.addr == addr && s.state == SlotState::InFlight(request_id)
-                            }) {
-                                result.degraded = true;
-                                result.last_error =
-                                    SnodeClientError::Timeout(self.timeout_ms).to_string();
-                                for slot in active_slots.iter_mut() {
-                                    if slot.addr == addr && slot.state != SlotState::Done {
-                                        slot.state = SlotState::Done;
-                                        remaining = remaining.saturating_sub(1);
-                                    }
+                            }) =>
+                        {
+                            result.degraded = true;
+                            result.last_error =
+                                SnodeClientError::Timeout(self.timeout_ms).to_string();
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
                                 }
-                                if !evict_addrs.contains(&addr) {
-                                    evict_addrs.push(addr);
-                                }
+                            }
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
                             }
                         }
                         _ => {}
@@ -1714,7 +1793,7 @@ impl SnodeClient {
 
 #[derive(Default)]
 struct FanoutResult {
-    replies: Vec<(SocketAddr, Vec<u8>)>,
+    replies: Vec<(SessionKey, Vec<u8>)>,
     stale: bool,
     degraded: bool,
     last_error: String,
@@ -1762,7 +1841,7 @@ impl PipelinedOpState {
 
 struct PipelinedSlot {
     op_idx: usize,
-    addr: SocketAddr,
+    addr: SessionKey,
     state: SlotState,
     stream_buf: Vec<u8>,
 }
@@ -1775,7 +1854,7 @@ enum SlotState {
 }
 
 struct FanoutSlot {
-    addr: SocketAddr,
+    addr: SessionKey,
     state: SlotState,
     stream_buf: Vec<u8>,
 }
@@ -1992,14 +2071,67 @@ fn resolve_target_addr(target: &PlacementTarget) -> Result<SocketAddr, SnodeClie
     })
 }
 
-fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, SnodeClientError> {
-    let bind_addr: SocketAddr = if target.ip().is_loopback() {
-        if target.is_ipv6() {
+#[inline]
+fn chunk_lane_for(chunk_id: ChunkId, pg_count: u64, shard_count: usize, lanes: u8) -> u8 {
+    let lanes = lanes.max(1) as usize;
+    if lanes <= 1 {
+        return 0;
+    }
+    let shard_count = shard_count.max(1);
+    (chunk_shard(chunk_id, pg_count, shard_count) % lanes) as u8
+}
+
+fn target_lane(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    target: &PlacementTarget,
+) -> u8 {
+    let Some(pool) = map.pools.get(&pool_id) else {
+        return target.lane;
+    };
+    let pg_count = pool.pg_count;
+    if pg_count == 0 || !pg_count.is_power_of_two() {
+        return target.lane;
+    }
+    let Some(dev) = map
+        .nodes
+        .get(&target.node_id)
+        .and_then(|n| n.devices.get(&target.device_id))
+    else {
+        return target.lane;
+    };
+    chunk_lane_for(chunk_id, pg_count, dev.shard_count as usize, dev.caps.lanes)
+}
+
+fn merge_list_chunks(merged: &mut Vec<ChunkId>, limit: u32) {
+    merged.sort_unstable();
+    merged.dedup();
+    merged.truncate(limit as usize);
+}
+
+#[inline]
+fn route_session_addr(base: SocketAddr, lane_id: u8, port_per_lane: bool) -> SocketAddr {
+    if port_per_lane && lane_id > 0 {
+        SocketAddr::new(base.ip(), base.port().saturating_add(lane_id as u16))
+    } else {
+        base
+    }
+}
+
+fn open_session(
+    target: SocketAddr,
+    lane_id: u8,
+    port_per_lane: bool,
+) -> Result<Session<BatchIoUring>, SnodeClientError> {
+    let dest = route_session_addr(target, lane_id, port_per_lane);
+    let bind_addr: SocketAddr = if dest.ip().is_loopback() {
+        if dest.is_ipv6() {
             "[::1]:0".parse().expect("valid ipv6 loopback")
         } else {
             "127.0.0.1:0".parse().expect("valid ipv4 loopback")
         }
-    } else if target.is_ipv6() {
+    } else if dest.is_ipv6() {
         "[::]:0".parse().expect("valid ipv6 unspecified")
     } else {
         "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
@@ -2009,11 +2141,15 @@ fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, SnodeClient
         addr: bind_addr,
         source,
     })?;
-    Ok(Session::client(
+    let mut session = Session::client(
         bearer,
         Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
-        target,
-    ))
+        dest,
+    );
+    if !port_per_lane {
+        session.set_target_lane(lane_id as usize);
+    }
+    Ok(session)
 }
 
 fn initial_write_seq() -> u32 {
@@ -2223,5 +2359,41 @@ mod tests {
             stripe_unit: 65536,
         };
         assert_eq!(full_replica_count(&ec42), 6);
+    }
+
+    #[test]
+    fn chunk_lane_for_matches_chunk_shard_modulo_lanes() {
+        let pg_count = 1024;
+        let shard_count = 8;
+        let lanes = 4u8;
+        for id in 0u128..64 {
+            let expected = (chunk_shard(id, pg_count, shard_count) % lanes as usize) as u8;
+            assert_eq!(chunk_lane_for(id, pg_count, shard_count, lanes), expected);
+            assert_eq!(chunk_lane_for(id, pg_count, shard_count, 1), 0);
+            assert_eq!(chunk_lane_for(id, pg_count, shard_count, 0), 0);
+        }
+    }
+
+    #[test]
+    fn route_session_addr_single_port_vs_port_per_lane() {
+        let base: SocketAddr = "10.77.0.1:9400".parse().unwrap();
+        // Single-port UDP mode keeps the base port for every lane (steered by session_id cBPF).
+        for lane in 0u8..4 {
+            assert_eq!(route_session_addr(base, lane, false), base);
+        }
+        // Port-per-lane AF_XDP mode maps lane -> base_port + lane.
+        for lane in 0u8..4 {
+            assert_eq!(
+                route_session_addr(base, lane, true),
+                SocketAddr::new(base.ip(), 9400 + lane as u16)
+            );
+        }
+    }
+
+    #[test]
+    fn merge_list_chunks_sorts_dedups_and_truncates() {
+        let mut chunks = vec![9, 3, 5, 3, 1, 7, 5, 2, 8];
+        merge_list_chunks(&mut chunks, 4);
+        assert_eq!(chunks, vec![1, 2, 3, 5]);
     }
 }

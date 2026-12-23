@@ -154,8 +154,8 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
         device_class: None,
         failure_domain_level: "rack".to_string(),
         flush_policy: FlushPolicy::Fsync,
-        default_protection: rep32.clone(),
-        allowed_protections: vec![rep32.clone(), rep33.clone()],
+        default_protection: rep32,
+        allowed_protections: vec![rep32, rep33],
         max_bytes: None,
         domain_constraints: Vec::new(),
     };
@@ -208,7 +208,7 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
     assert!(out_place.status.success(), "morze-ctl place failed: {out_place:?}");
 
     // 4c. Replicated append + get + seal + error codes for both 3/2 and 3/3.
-    for (idx, prot) in [rep32.clone(), rep33.clone()].iter().enumerate() {
+    for (idx, prot) in [rep32, rep33].iter().enumerate() {
         let chunk_id = 500 + idx as u128;
         let b1 = vec![0x11u8 + idx as u8; 4096];
         let b2 = vec![0x22u8 + idx as u8; 4096];
@@ -290,7 +290,7 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
     drop(snodes);
     for mut h in cnodes {
         h.stop();
-        let _ = h.join();
+        h.join();
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

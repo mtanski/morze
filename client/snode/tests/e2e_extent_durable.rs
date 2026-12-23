@@ -42,9 +42,9 @@ fn bin_path(name: &str) -> PathBuf {
 
 fn spawn_extent_snode(
     snode_bin: &PathBuf,
-    img_path: &PathBuf,
+    img_path: &std::path::Path,
     port: u16,
-    anchor_path: &PathBuf,
+    anchor_path: &std::path::Path,
     node_id: u64,
 ) -> Child {
     Command::new(snode_bin)
@@ -187,8 +187,8 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
         device_class: Some(DeviceClass::Nvme),
         failure_domain_level: "rack".to_string(),
         flush_policy: FlushPolicy::Fsync,
-        default_protection: rep32.clone(),
-        allowed_protections: vec![rep32.clone()],
+        default_protection: rep32,
+        allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
     };
@@ -296,7 +296,7 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
     drop(snodes_restarted);
     for mut h in cnodes {
         h.stop();
-        let _ = h.join();
+        h.join();
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
