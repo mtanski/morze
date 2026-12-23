@@ -29,12 +29,14 @@ speed without fighting itself:
    packed sequentially into lane-owned packed zones with zero internal
    waste and coalesced into large sequential `io_uring` `Write` SQEs.
 
-Hardware scaling targets:
+Hardware scaling targets (lanes needed depend on both the drive ceiling
+and CPU clock/IPC; see [../guides/hardware.md](../guides/hardware.md)
+for the closed-form sizing rule and device-type x CPU-speed matrix):
 
 | Hardware generation | Drive ceiling | Lanes needed (BW / 4K IOPS) | Dense 12-24 drive server budget |
 | --- | ---: | ---: | ---: |
-| PCIe 4.0 NVMe | ~7 GB/s, ~1.2M IOPS | 2 / 4 | 2-4 lanes/drive |
-| PCIe 5.0 NVMe | ~14.8 GB/s, ~2.2M IOPS | 3-4 / 8 | 2-4 lanes/drive |
+| PCIe 4.0 NVMe | ~7 GB/s, ~1.2M IOPS | 2 / 4 (2-4 on dense CPUs) | 2-4 lanes/drive |
+| PCIe 5.0 NVMe | ~14.8 GB/s, ~2.2M IOPS | 3-4 / 8 (4-8 on dense CPUs) | 2-4 lanes/drive |
 | PCIe 6.0 NVMe | ~28 GB/s, ~4.5M IOPS | 4-6 / 8-16 | 4-8 lanes/drive |
 
 Measure storage-only scaling on real NVMe before claiming end-to-end

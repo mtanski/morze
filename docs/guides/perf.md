@@ -1,5 +1,8 @@
 # Performance baseline
 
+See [hardware.md](hardware.md) for lane sizing, device-type configuration,
+durability flags, `RLIMIT_MEMLOCK`, and NIC queue budgets.
+
 Measured on the dev box:
 - CPU: Ryzen 9800X3D (16 threads)
 - Storage: Samsung 9100 PRO
