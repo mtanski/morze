@@ -840,6 +840,13 @@ impl LaneExtentStore {
             ));
         }
         if offset != meta.len {
+            if !data.is_empty() && offset.checked_add(data.len() as u64) == Some(meta.len) {
+                let existing =
+                    self.read_range_in_pool(shard, pool_id, chunk_id, offset, data.len())?;
+                if existing.as_slice() == data {
+                    return Ok(meta.len);
+                }
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("offset mismatch: expected {}, got {offset}", meta.len),

@@ -1175,6 +1175,12 @@ impl PoolChunkTable {
                 Some(existing) => {
                     let cur_len = existing.len() as u64;
                     if offset != cur_len {
+                        if !body.is_empty()
+                            && offset.checked_add(body.len() as u64) == Some(cur_len)
+                            && &existing[offset as usize..] == body
+                        {
+                            return Ok(cur_len);
+                        }
                         return Err(PoolAppendErr::OffsetMismatch {
                             expected: cur_len,
                             got: offset,
