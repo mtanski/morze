@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
 use lfsnode::model::{CompressionMode, DirSettings, FsProtectionSpec};

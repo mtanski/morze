@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
 use morze_cnode_client::CnodeClient;
@@ -30,7 +30,7 @@ struct TestCluster {
     tmp_dir: PathBuf,
     anchor: Anchor,
     snodes: ChildGuard,
-    cnode: Option<cnode::node::CnodeHandle>,
+    cnode: Option<cnode_server::node::CnodeHandle>,
 }
 
 impl Drop for TestCluster {

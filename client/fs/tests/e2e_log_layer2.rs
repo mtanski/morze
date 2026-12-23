@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
 use lfsnode::server::{LfsConfig, LfsServer};
@@ -30,7 +30,7 @@ struct TestCluster {
     anchor: Anchor,
     snodes: ChildGuard,
     lfs: Option<lfsnode::server::LfsHandle>,
-    cnode: Option<cnode::node::CnodeHandle>,
+    cnode: Option<cnode_server::node::CnodeHandle>,
 }
 
 impl Drop for TestCluster {

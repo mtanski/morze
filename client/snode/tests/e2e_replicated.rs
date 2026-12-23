@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeHandle, CnodeServer};
+use cnode_server::node::{CnodeHandle, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
 use morze_cnode_client::CnodeClient;
@@ -85,7 +85,7 @@ fn e2e_3x3_replicated_put_get_and_snode_failover() {
     for peer in &anchor.peers {
         let bind_addr: SocketAddr = peer.addr.parse().unwrap();
         let db_path = tmp_dir.join(format!("cnode-{}.redb", peer.id));
-        let h = CnodeServer::spawn(cnode::node::CnodeConfig::new(
+        let h = CnodeServer::spawn(cnode_server::node::CnodeConfig::new(
             peer.id,
             anchor.clone(),
             db_path,

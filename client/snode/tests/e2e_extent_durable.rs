@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeHandle, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::{format_extent_store, DeviceClass, ExtentFormatConfig, FlushPolicy};
 use morze_cnode_client::CnodeClient;

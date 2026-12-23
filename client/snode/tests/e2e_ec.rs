@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeHandle, CnodeServer};
+use cnode_server::node::{CnodeHandle, CnodeServer};
 use cnode::placement::place_chunk;
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;
@@ -92,7 +92,7 @@ fn e2e_1x7_ec_5_2_put_failover_and_repair() {
 
     let bind_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
     let db_path = tmp_dir.join("cnode-1.redb");
-    let mut cnode: CnodeHandle = CnodeServer::spawn(cnode::node::CnodeConfig::new(
+    let mut cnode: CnodeHandle = CnodeServer::spawn(cnode_server::node::CnodeConfig::new(
         1,
         anchor.clone(),
         db_path,

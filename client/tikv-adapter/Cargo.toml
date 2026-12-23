@@ -5,13 +5,14 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-cnode = { path = "../../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 lfsnode = { path = "../../lfsnode" }
 morze-fs-client = { path = "../fs" }
 raft-engine = { version = "0.4.2", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 morze-cnode-client = { path = "../cnode" }
 protobuf = "2"

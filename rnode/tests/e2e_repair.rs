@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeServer};
 use cnode::placement::chunk_pg;
 use cnode::wire::{Anchor, AnchorPeer};
 use diskio::FlushPolicy;

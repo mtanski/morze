@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-cnode = { path = "../../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 lfsnode = { path = "../../lfsnode" }
 morze-cnode-client = { path = "../cnode" }
 morze-log = { path = "../../blocks/log" }
@@ -16,6 +16,7 @@ shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 snode = { path = "../../snode" }
 

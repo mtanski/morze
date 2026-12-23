@@ -9,7 +9,7 @@ morze-cnode-client = { path = "../cnode" }
 morze-fs-client = { path = "../fs" }
 morze-snode-client = { path = "../snode" }
 morze-ec = { path = "../../blocks/ec" }
-cnode = { path = "../../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 diskio = { path = "../../diskio" }
 lfsnode = { path = "../../lfsnode" }
 rnode = { path = "../../rnode" }

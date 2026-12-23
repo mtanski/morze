@@ -7,7 +7,7 @@ description = "Sans-IO repair and rebalance engine for morze"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-cnode = { path = "../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 morze-cnode-client = { path = "../client/cnode" }
 morze-ec = { path = "../blocks/ec" }
 morze-snode-client = { path = "../client/snode" }
@@ -17,5 +17,6 @@ shinkansen = { path = "../shinkansen" }
 thiserror = "2"
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../cnode" }
 diskio = { path = "../diskio" }
 snode = { path = "../snode" }

@@ -5,13 +5,14 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-cnode = { path = "../../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 morze-cnode-client = { path = "../cnode" }
 morze-ec = { path = "../../blocks/ec" }
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 serde_json = "1"
 

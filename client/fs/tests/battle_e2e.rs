@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{PoolPolicy, ProtectionSpec};
-use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
+use cnode_server::node::{CnodeConfig, CnodeHandle, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use cnode::CnodeCommand;
 use diskio::FlushPolicy;

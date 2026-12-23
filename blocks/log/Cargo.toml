@@ -6,7 +6,7 @@ license-file = "../../LICENSE"
 description = "Sans-IO replicated append-only log built on morze pool/chunk primitives"
 
 [dependencies]
-cnode = { path = "../../cnode" }
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 crc32fast = "1"
 morze-cnode-client = { path = "../../client/cnode" }
 morze-snode-client = { path = "../../client/snode" }
@@ -15,5 +15,6 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 snode = { path = "../../snode" }
