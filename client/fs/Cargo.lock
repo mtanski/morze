@@ -226,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "diskio",
+ "morze-cnode-proto",
  "morze-placement",
  "prost",
  "raft",
@@ -289,9 +290,8 @@ dependencies = [
  "io-uring",
  "laneio",
  "libc",
- "redb",
+ "morze-mdb",
  "rtrb",
- "zerocopy",
 ]
 
 [[package]]
@@ -524,10 +524,11 @@ name = "lfsnode"
 version = "0.1.0"
 dependencies = [
  "clap",
- "cnode",
  "crc32fast",
  "morze-cnode-client",
+ "morze-cnode-proto",
  "morze-log",
+ "morze-lsm",
  "morze-snode-client",
  "serde",
  "serde_json",
@@ -595,7 +596,7 @@ dependencies = [
 name = "morze-cnode-client"
 version = "0.1.0"
 dependencies = [
- "cnode",
+ "morze-cnode-proto",
  "serde",
  "serde_json",
  "shinkansen",
@@ -603,12 +604,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-cnode-proto"
+version = "0.1.0"
+dependencies = [
+ "diskio",
+ "morze-placement",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "morze-ec"
 version = "0.1.0"
 dependencies = [
- "cnode",
- "crc32fast",
  "erasure-isa-l-sys",
+ "morze-cnode-proto",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -621,9 +632,9 @@ dependencies = [
  "diskio",
  "lfsnode",
  "morze-cnode-client",
+ "morze-cnode-proto",
  "morze-log",
  "morze-snode-client",
- "serde",
  "serde_json",
  "shinkansen",
  "snode",
@@ -634,13 +645,27 @@ dependencies = [
 name = "morze-log"
 version = "0.1.0"
 dependencies = [
- "cnode",
  "crc32fast",
  "morze-cnode-client",
+ "morze-cnode-proto",
  "morze-snode-client",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "morze-lsm"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
+name = "morze-mdb"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
 ]
 
 [[package]]
@@ -655,8 +680,8 @@ dependencies = [
 name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
- "cnode",
  "morze-cnode-client",
+ "morze-cnode-proto",
  "morze-ec",
  "shinkansen",
  "thiserror 2.0.21",
@@ -1110,12 +1135,12 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
- "cnode",
  "diskio",
  "hdrhistogram",
  "laneio",
  "libc",
  "morze-cnode-client",
+ "morze-cnode-proto",
  "serde",
  "serde_json",
  "shinkansen",

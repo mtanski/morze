@@ -55,7 +55,7 @@ limit to make a failing run pass: report the failure.
 ## Hot-path discipline (shared-nothing, no mutexes)
 - Do NOT put `Mutex`, `RwLock`, or cross-thread atomics on per-lane hot paths.
   Lane-owned state uses `UnsafeCell` + `unsafe impl Sync` (one instance per
-  lane thread, mirroring `DiskFs` and `ExtentFs`). Use lock-free `rtrb` SPSC
+  lane thread, mirroring `ExtentFs`). Use lock-free `rtrb` SPSC
   rings for background-thread handoff (e.g., `UnitManager`).
 - Do NOT run synchronous disk or database calls (`redb::WriteTransaction::commit`,
   `pread64`, `pwrite64`, `fsync`, `fdatasync`) on attached lane reactor threads.

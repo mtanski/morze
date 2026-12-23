@@ -698,9 +698,8 @@ fn battle_multi_seed_tree_and_settings() {
                 _ => {
                     // Periodic checkpoint + GC
                     let ckpt = next_chunk;
-                    let wal = next_chunk + 1;
-                    next_chunk += 2;
-                    engine.checkpoint_and_gc(ckpt, wal, &coord, &store).unwrap();
+                    next_chunk += 1;
+                    engine.checkpoint_and_gc(ckpt, &coord, &store).unwrap();
                 }
             }
         }
@@ -851,13 +850,11 @@ fn battle_repeated_split_merge_thrash() {
 
         // Checkpoint both parent and child.
         let p_ckpt = next_chunk;
-        let p_wal = next_chunk + 1;
-        let c_ckpt = next_chunk + 2;
-        let c_wal = next_chunk + 3;
-        next_chunk += 4;
-        root.checkpoint_and_gc(p_ckpt, p_wal, &coord, &store).unwrap();
+        let c_ckpt = next_chunk + 1;
+        next_chunk += 2;
+        root.checkpoint_and_gc(p_ckpt, &coord, &store).unwrap();
         child
-            .checkpoint_and_gc(c_ckpt, c_wal, &coord, &store)
+            .checkpoint_and_gc(c_ckpt, &coord, &store)
             .unwrap();
 
         // Verify no inode collisions between parent and child.
@@ -941,11 +938,10 @@ fn battle_crash_zombie_and_torn_wal() {
 
     // Zombie leader1 tries checkpoint_and_gc, split_subtree -> all rejected with TxnFailed.
     let zombie_ckpt = next_chunk;
-    let zombie_wal = next_chunk + 1;
     let err_ckpt = leader1
-        .checkpoint_and_gc(zombie_ckpt, zombie_wal, &coord, &store)
+        .checkpoint_and_gc(zombie_ckpt, &coord, &store)
         .unwrap_err();
-    next_chunk += 2;
+    next_chunk += 1;
     assert!(matches!(
         err_ckpt,
         FsError::Coord(CoordError::Map(cnode::MapError::TxnFailed(_)))
@@ -965,9 +961,9 @@ fn battle_crash_zombie_and_torn_wal() {
         .create(d, "after_failover", 0, 0, 0o644, None, now_ms + 10, &store)
         .unwrap();
     leader2
-        .checkpoint_and_gc(next_chunk, next_chunk + 1, &coord, &store)
+        .checkpoint_and_gc(next_chunk, &coord, &store)
         .unwrap();
-    next_chunk += 2;
+    next_chunk += 1;
 
     // Another crash + torn WAL tail + failover to leader3.
     store.corrupt_tail(META_POOL, leader2.active_wal_chunk(), &[0xFF, 0x00, 0x11]);
@@ -982,14 +978,14 @@ fn battle_crash_zombie_and_torn_wal() {
     assert_eq!(leader3.lookup(d, "after_failover").unwrap(), f2);
 
     let report = check_cluster(&coord, &store);
-    // The only unreferenced meta chunks allowed are the two chunks written by
+    // The only unreferenced meta chunk allowed is the checkpoint written by
     // the fenced zombie leader before cnode rejected its stale lease_epoch.
     for issue in &report.issues {
         assert!(
             matches!(
                 issue,
                 lfsnode::FsckIssue::LeakedMetaChunk { pool_id: META_POOL, chunk_id }
-                    if *chunk_id == zombie_ckpt || *chunk_id == zombie_wal
+                    if *chunk_id == zombie_ckpt
             ),
             "unexpected fsck issue: {issue:?}"
         );
@@ -1312,7 +1308,7 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
     let store = SimShardStore::default();
 
     // #19: acquire_shard_lease on nonexistent shard must not leave a junk lease.
-    let err = lfsnode::acquire_shard_lease(&coord, 999, 1, 10_000, 0, 50).unwrap_err();
+    let err = lfsnode::acquire_shard_lease(&coord, 999, 1, 10_000, 0).unwrap_err();
     assert!(matches!(err, FsError::InvalidState(_)));
     assert!(
         !coord

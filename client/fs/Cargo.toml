@@ -10,7 +10,6 @@ lfsnode = { path = "../../lfsnode" }
 morze-cnode-client = { path = "../cnode" }
 morze-log = { path = "../../blocks/log" }
 morze-snode-client = { path = "../snode" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"

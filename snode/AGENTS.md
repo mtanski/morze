@@ -33,4 +33,4 @@ Follow the repo-root [AGENTS.md](../AGENTS.md) rules plus these `snode`-specific
 - Unit tests: `scripts/capped.sh -m 4G -- cargo test --manifest-path snode/Cargo.toml --lib`
 - Single-lane ceiling: `bash scripts/lane-ceiling.sh`
 - Multi-lane sweeps: run real `snode` + `snode-bench` (`--mem` and
-  `--extent-device /dev/nvme0n1p4`) with `failed=0`.
+  `--device /dev/nvme0n1p4`) with `failed=0`.

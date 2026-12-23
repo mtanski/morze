@@ -1,7 +1,7 @@
-//! End-to-end 3-cnode + 3-snode (--extent-device) durable persistence test.
+//! End-to-end 3-cnode + 3-snode (--device) durable persistence test.
 //!
 //! Formats 3 temporary MZEX extent-store images, spawns 3 CnodeServers and 3
-//! real `snode --extent-device` processes, verifies real MZEX `DriveCaps`
+//! real `snode --device` processes, verifies real MZEX `DriveCaps`
 //! (`alloc_unit_bytes`, `shard_count`, `capacity_bytes`) in `ClusterMap`,
 //! writes/reads replicated chunks in pool 1, restarts ALL 3 `snode` processes
 //! on the same MZEX images, and verifies every chunk survives restart durably.
@@ -55,7 +55,7 @@ fn spawn_extent_snode(
             &port.to_string(),
             "--lanes",
             "1",
-            "--extent-device",
+            "--device",
             img_path.to_str().unwrap(),
             "--cnode-anchor",
             anchor_path.to_str().unwrap(),
@@ -67,7 +67,7 @@ fn spawn_extent_snode(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn snode --extent-device")
+        .expect("spawn snode --device")
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // 3. Spawn 3 real snode --extent-device processes.
+    // 3. Spawn 3 real snode --device processes.
     let snode_ports = [free_udp_port(), free_udp_port(), free_udp_port()];
     let mut snodes = ChildGuard(Vec::new());
     for i in 0..3usize {

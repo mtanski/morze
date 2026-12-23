@@ -164,8 +164,6 @@ pub enum FsRequest {
         parent: InodeId,
         name: String,
         child_shard_id: FsShardId,
-        child_inode_lo: InodeId,
-        child_inode_hi: InodeId,
     },
     PrepareMerge {
         shard_id: FsShardId,

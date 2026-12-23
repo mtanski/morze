@@ -106,9 +106,8 @@ dependencies = [
  "io-uring",
  "laneio",
  "libc",
- "redb",
+ "morze-mdb",
  "rtrb",
- "zerocopy",
 ]
 
 [[package]]
@@ -223,11 +222,17 @@ dependencies = [
 name = "morze-ec"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "erasure-isa-l-sys",
  "morze-cnode-proto",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "morze-mdb"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
 ]
 
 [[package]]
@@ -280,15 +285,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
-]
-
-[[package]]
-name = "redb"
-version = "5.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
-dependencies = [
- "libc",
 ]
 
 [[package]]
@@ -440,26 +436,6 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "zerocopy"
-version = "0.8.66"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
-dependencies = [
- "zerocopy-derive",
-]
-
-[[package]]
-name = "zerocopy-derive"
-version = "0.8.66"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "zmij"

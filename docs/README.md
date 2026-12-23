@@ -21,7 +21,8 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [network/client.md](network/client.md) | Client library | 4.11 |
 | [network/sequential-ids.md](network/sequential-ids.md) | Sequential request ids and the dedup window | |
 | [reactor/reactor.md](reactor/reactor.md) | Thread-per-core reactor | R1 |
-| [design/metadata-store-v2.md](design/metadata-store-v2.md) | `diskio` metadata & layout: `morze-mdb` CoW B+tree + delta WAL, barrier ordering, `FlushPolicy`, GC/scrub, and `flush.qnt` | 1-6 |
+| [design/blocks-mdb.md](design/blocks-mdb.md) | `blocks/mdb`: sans-IO CoW B+Tree + `MZWL` delta WAL, dual A/B `MZMD` manifests, `MZPG` pages, and crash recovery | 1-4 |
+| [design/metadata-store-v2.md](design/metadata-store-v2.md) | (Superseded by `blocks-mdb.md`) Historical split-metadata layout design | 1-6 |
 | [design/multi-lane-storage.md](design/multi-lane-storage.md) | Multi-lane fixed-unit storage: `M` shard regions, async `UnitManager`, `DriveCaps`, single-port steering, and chunk RPC | 1-7 |
 | [design/cnode.md](design/cnode.md) | Control plane (`cnode`): hierarchies, `Pool`, ranked HRW with per-stripe `ProtectionSpec`, `raft-rs` + `redb`, and `(pool_id, chunk_id)` | 1-6 |
 | [design/lfsnode.md](design/lfsnode.md) | Low-level filesystem node (`lfsnode`): non-POSIX namespace, append manifests, `snode` WAL/checkpoints, split/merge sharding, and harness | 1-7 |

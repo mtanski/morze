@@ -119,26 +119,21 @@ impl RepairStore for SnodeRepairStore {
         };
         let mut out = Vec::new();
         let mut cursor: ChunkId = 0;
-        loop {
-            match self
-                .client
-                .borrow_mut()
-                .list_device_chunks(addr, pool_id, cursor, DEFAULT_LIST_LIMIT)
-            {
-                Ok(batch) => {
-                    if batch.is_empty() {
-                        break;
-                    }
-                    let last = *batch.last().expect("non-empty batch");
-                    let count = batch.len();
-                    out.extend(batch);
-                    if count < DEFAULT_LIST_LIMIT as usize {
-                        break;
-                    }
-                    cursor = last.saturating_add(1);
-                }
-                Err(_) => break,
+        while let Ok(batch) = self
+            .client
+            .borrow_mut()
+            .list_device_chunks(addr, pool_id, cursor, DEFAULT_LIST_LIMIT)
+        {
+            if batch.is_empty() {
+                break;
             }
+            let last = *batch.last().expect("non-empty batch");
+            let count = batch.len();
+            out.extend(batch);
+            if count < DEFAULT_LIST_LIMIT as usize {
+                break;
+            }
+            cursor = last.saturating_add(1);
         }
         out
     }

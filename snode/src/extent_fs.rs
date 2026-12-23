@@ -2,10 +2,10 @@
 //! lane-owned `diskio::LaneExtentStore`.
 //!
 //! Each lane reactor thread owns one `ExtentFs` backed by a disjoint subset of
-//! `RedbMetaStore` shards (`shard % K == lane_id`) and a lock-free
+//! `morze-mdb` shards (`shard % K == lane_id`) and a lock-free
 //! `LaneUnitCache`. Attached to the lane's shared `laneio::Ring`, hot-path
 //! `submit_get_range()` resolves the extent from the lane-private RAM index
-//! (zero `redb` transactions, zero locks) and submits an async `io_uring`
+//! (zero metadata DB transactions, zero locks) and submits an async `io_uring`
 //! `ReadFixed` (or `Read`) directly on the shared lane ring.
 
 use std::cell::UnsafeCell;

@@ -8,8 +8,6 @@ use thiserror::Error;
 pub enum StoreError {
     #[error("chunk ({pool_id}, {chunk_id}) not found")]
     NotFound { pool_id: PoolId, chunk_id: ChunkId },
-    #[error("chunk ({pool_id}, {chunk_id}) already exists")]
-    AlreadyExists { pool_id: PoolId, chunk_id: ChunkId },
     #[error("append offset mismatch: expected {expected}, got {got}")]
     OffsetMismatch { expected: u64, got: u64 },
     #[error("injected store failure: {0}")]

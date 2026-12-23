@@ -268,7 +268,6 @@ impl LfsServer {
     fn renew_leases(&mut self, now: u64) {
         let shard_ids: Vec<FsShardId> = self.shards.keys().copied().collect();
         for shard_id in shard_ids {
-            let new_wal = self.next_chunk_id();
             let lease_until = now.saturating_add(self.lease_ttl_ms);
             match shard_table::acquire_shard_lease(
                 &self.coord,
@@ -276,7 +275,6 @@ impl LfsServer {
                 self.id,
                 lease_until,
                 now,
-                new_wal,
             ) {
                 Ok(rec) => {
                     if let Some(engine) = self.shards.get_mut(&shard_id) {
@@ -590,10 +588,9 @@ impl LfsServer {
             }
             FsRequest::Checkpoint { shard_id } => {
                 let ckpt_chunk = self.next_chunk_id();
-                let new_wal = self.next_chunk_id();
                 self.ensure_shard(shard_id, now)?;
                 let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.checkpoint_and_gc(ckpt_chunk, new_wal, &self.coord, &self.store)?;
+                engine.checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)?;
                 Ok(FsResponse::Checkpoint(ckpt_chunk))
             }
             FsRequest::SplitSubtree {
@@ -601,7 +598,6 @@ impl LfsServer {
                 parent,
                 name,
                 child_shard_id,
-                ..
             } => {
                 let child_ckpt = self.next_chunk_id();
                 self.ensure_shard(shard_id, now)?;

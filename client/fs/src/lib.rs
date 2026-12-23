@@ -1311,8 +1311,6 @@ impl FsClient {
                 parent,
                 name,
                 child_shard_id: child_shard,
-                child_inode_lo: 0,
-                child_inode_hi: 0,
             },
         )? {
             FsResponse::SplitSubtree => Ok(()),

@@ -120,7 +120,7 @@ impl ShardEngine {
         lfsnode_id: NodeId,
         lease_until_ms: u64,
         now_ms: u64,
-        new_wal_chunk: ChunkId,
+        _new_wal_chunk: ChunkId,
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<Self, FsError> {
@@ -130,7 +130,6 @@ impl ShardEngine {
             lfsnode_id,
             lease_until_ms,
             now_ms,
-            new_wal_chunk,
         )?;
 
         if rec.state == ShardState::Splitting {
@@ -922,7 +921,6 @@ impl ShardEngine {
     pub fn checkpoint_and_gc(
         &mut self,
         checkpoint_chunk: ChunkId,
-        _new_wal_chunk: ChunkId,
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<(), FsError> {
@@ -949,8 +947,6 @@ impl ShardEngine {
             self.shard_id,
             self.lease_epoch,
             checkpoint_chunk,
-            0,
-            None,
             self.applied_lsn,
         )?;
 

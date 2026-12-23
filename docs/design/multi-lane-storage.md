@@ -176,8 +176,7 @@ struct ChunkExtentMeta {
 ## 4. Non-Blocking Metadata (RAM Index + Async `io_uring` WAL + Checkpoints)
 
 Hot-path lane threads must never block on synchronous metadata B-tree
-commits (zero `redb` in `diskio`; metadata is backed by `morze-mdb` in
-`blocks/mdb`):
+commits (metadata is backed by `morze-mdb` in `blocks/mdb`):
 
 - **GET:** 1 lane-private RAM lookup (`FxHashMap`) -> 1 async `io_uring`
   `ReadFixed` SQE. Zero metadata disk I/O.

@@ -297,7 +297,7 @@ fn run_sigkill_crash_test(tag: &str, lanes: usize, flush_flag: &str, extra_args:
         acked.len()
     );
 
-    // Reopen after SIGKILL so redb runs automatic crash recovery:
+    // Reopen after SIGKILL so morze-mdb runs automatic crash recovery:
     // EVERY acknowledged PUT must be present and byte-identical.
     let (mgr, stores) = open_lanes(image.path(), lanes).expect("reopen extent store");
     let reopened: Vec<ExtentFs> = stores

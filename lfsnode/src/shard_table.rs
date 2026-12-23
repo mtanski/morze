@@ -128,7 +128,6 @@ pub fn acquire_shard_lease(
     lfsnode_id: NodeId,
     lease_until_ms: u64,
     now_ms: u64,
-    _new_wal_chunk: ChunkId,
 ) -> Result<FsShardRecord, FsError> {
     let pre_map = coord.get_map()?;
     let pre_rec = get_shard_record(&pre_map, shard_id)?;
@@ -193,8 +192,6 @@ pub fn update_shard_checkpoint(
     shard_id: FsShardId,
     lease_epoch: u64,
     checkpoint_chunk: ChunkId,
-    _trim_wal_count: usize,
-    _new_wal_chunk: Option<ChunkId>,
     applied_lsn: u64,
 ) -> Result<(), FsError> {
     let map = coord.get_map()?;

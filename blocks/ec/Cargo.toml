@@ -7,7 +7,6 @@ description = "GF(2^8) Reed-Solomon codec (Intel ISA-L), MZEC shard framing, and
 
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
-crc32fast = "1"
 erasure-isa-l-sys = "1.1.0"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

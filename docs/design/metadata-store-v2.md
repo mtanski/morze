@@ -1,5 +1,8 @@
 # Metadata Store and On-Disk Layout
 
+> **Status: superseded by [blocks-mdb.md](blocks-mdb.md) (`blocks/mdb`).**
+> Retained for historical context on the original split-metadata design.
+
 Inline record headers and tail commit blocks break 4 KiB alignment and
 force read/write amplification on `O_DIRECT` devices. `diskio/` splits
 metadata into per-shard `morze-mdb` regions (`blocks/mdb`, sans-IO CoW

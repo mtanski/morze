@@ -274,9 +274,8 @@ fn sim_random_ops_and_cold_replay() {
             _ => {
                 // Periodic checkpoint + GC
                 let ckpt = next_chunk;
-                let wal = next_chunk + 1;
-                next_chunk += 2;
-                engine.checkpoint_and_gc(ckpt, wal, &coord, &store).unwrap();
+                next_chunk += 1;
+                engine.checkpoint_and_gc(ckpt, &coord, &store).unwrap();
             }
         }
     }
@@ -387,7 +386,7 @@ fn sim_zombie_leader_fencing() {
 
     // Zombie leader 1 tries to checkpoint/commit with stale lease_epoch=1 -> rejected.
     let err = leader1
-        .checkpoint_and_gc(99, 100, &coord, &store)
+        .checkpoint_and_gc(99, &coord, &store)
         .unwrap_err();
     assert!(matches!(
         err,

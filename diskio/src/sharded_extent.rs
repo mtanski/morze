@@ -2914,7 +2914,7 @@ impl LaneExtentStore {
     /// buffer.
     ///
     /// - Read completions release on read CQE.
-    /// - `Plp` / `Delayed` write completions release on write CQE.
+    /// - `None` / `Delayed` write completions release on write CQE.
     /// - `Durable` / `Fsync` write completions are released ONLY after
     ///   `data_write -> FSYNC -> WAL_write -> FSYNC`.
     pub fn poll_op_completions_into(&mut self, out: &mut Vec<ExtentCompletion>) {
@@ -3075,7 +3075,7 @@ impl LaneExtentStore {
                                 if matches!(policy, FlushPolicy::Delayed { .. }) {
                                     self.unsynced_bytes += pw.aligned_bytes;
                                 } else {
-                                    // Do NOT reset `self.last_sync` under `Plp`:
+                                    // Do NOT reset `self.last_sync` under `None`:
                                     // resetting on every write CQE starves timers.
                                     self.unsynced_bytes = 0;
                                 }

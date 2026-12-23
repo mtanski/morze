@@ -1,9 +1,9 @@
 //! snode binary: reactor (io_uring) :: UDP :: shinkansen.
 //!
 //!   snode [--port <port>] [--bind-ip <ip>]
-//!         [--mem | --extent-device <path> | --shared-hdd <paths>]
+//!         [--mem | --device <path> | --shared-hdd <paths>]
 //!         [--lanes <N>] [--device-mode <direct|passthrough>]
-//!         [--device-flush <delayed|fsync|plp|durable>] [--durable-commit-ms <ms>]
+//!         [--device-flush <delayed|fsync|none|durable>] [--durable-commit-ms <ms>]
 //!         [--map-epoch <epoch>] --peer <addr> [--qd <N>] [--mtu <n>]
 //!         [--no-verify-read-crc] [--help]
 //!
@@ -116,7 +116,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = BearerKind::Udp)]
     bearer: BearerKind,
 
-    /// In-memory backend, no persistence (mutually exclusive with --extent-device/--shared-hdd)
+    /// In-memory backend, no persistence (mutually exclusive with --device/--shared-hdd)
     #[arg(long)]
     mem: bool,
 
@@ -191,7 +191,7 @@ struct Cli {
 
 fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String> {
     if cli.mem && (cli.extent_device.is_some() || cli.shared_hdd.is_some()) {
-        return Err("--mem cannot be combined with --extent-device/--shared-hdd".to_string());
+        return Err("--mem cannot be combined with --device/--shared-hdd".to_string());
     }
     let verify_on_read = if cli.verify_read_crc {
         true
@@ -521,7 +521,7 @@ struct Backend {
     desc: String,
     /// Ready-line backend kind: mem | dir | device.
     kind: &'static str,
-    /// Ready-line flush label: mem | delayed | fsync | plp | sync.
+    /// Ready-line flush label: mem | delayed | fsync | none | sync.
     flush: &'static str,
 }
 
@@ -534,7 +534,7 @@ fn build_backend(cfg: &NodeConfig) -> Backend {
             flush: "mem",
         },
         BackendConfig::Dir(_) | BackendConfig::Device(_) => {
-            eprintln!("snode: legacy --dir/--device backends have been removed; use --extent-device or --mem");
+            eprintln!("snode: legacy --dir/raw-device backends have been removed; use --device or --mem");
             std::process::exit(2);
         }
     }
