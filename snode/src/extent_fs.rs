@@ -25,6 +25,8 @@ type CompletionFn = Box<dyn FnOnce(TicketOutcome) -> HandlerOutcome + Send>;
 /// Cap for the in-lane admission queue absorbing bursts while waiting for
 /// `UnitManager` zone refills or SQ headroom.
 const ADMISSION_QUEUE_CAP: usize = 1024;
+/// Byte cap for the in-lane admission queue (64 MiB per lane).
+const ADMISSION_QUEUE_BYTES_CAP: usize = 64 * 1024 * 1024;
 /// Distinct high bit for synthetic admission-queue tickets so they never
 /// collide with `BlockDevice` tokens or `LaneExtentStore`'s `SYNTHETIC_TOKEN_BIT`.
 const ADMISSION_TOKEN_BIT: u64 = 1u64 << 62;
@@ -32,6 +34,16 @@ const ADMISSION_TOKEN_BIT: u64 = 1u64 << 62;
 enum QueuedPutBody {
     Flat(Vec<u8>),
     Segments(Vec<bytes::Bytes>),
+}
+
+impl QueuedPutBody {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Flat(v) => v.len(),
+            Self::Segments(segs) => segs.iter().map(|s| s.len()).sum(),
+        }
+    }
 }
 
 struct QueuedPut {
@@ -54,6 +66,7 @@ struct ExtentState {
     /// for ops that passed through `pending_puts`.
     token_alias: FxHashMap<u64, u64>,
     pending_puts: VecDeque<QueuedPut>,
+    pending_put_bytes: usize,
     next_admission: u64,
     ready: VecDeque<(u64, u64, HandlerOutcome)>,
     op_scratch: Vec<ExtentCompletion>,
@@ -84,6 +97,7 @@ impl ExtentFs {
                 registry: FxHashMap::default(),
                 token_alias: FxHashMap::default(),
                 pending_puts: VecDeque::new(),
+                pending_put_bytes: 0,
                 next_admission: 1,
                 ready: VecDeque::new(),
                 op_scratch: Vec::new(),
@@ -122,10 +136,14 @@ impl ExtentFs {
         cid: ChunkId,
         body: QueuedPutBody,
     ) -> Submit<()> {
-        if st.pending_puts.len() >= ADMISSION_QUEUE_CAP {
+        let body_len = body.byte_len();
+        if st.pending_puts.len() >= ADMISSION_QUEUE_CAP
+            || st.pending_put_bytes.saturating_add(body_len) > ADMISSION_QUEUE_BYTES_CAP
+        {
             return Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED);
         }
         let tok = Self::alloc_admission_token(st);
+        st.pending_put_bytes = st.pending_put_bytes.saturating_add(body_len);
         st.pending_puts.push_back(QueuedPut {
             admission_token: tok,
             shard,
@@ -153,10 +171,12 @@ impl ExtentFs {
             match res {
                 Ok(ExtentSubmit::Pending(store_tok)) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     st.token_alias.insert(store_tok, qp.admission_token);
                 }
                 Ok(ExtentSubmit::Done(outcome)) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Some((pk, rid, build)) = st.registry.remove(&qp.admission_token) {
                         st.ready
                             .push_back((pk, rid, build(TicketOutcome::WriteLen(outcome))));
@@ -167,6 +187,7 @@ impl ExtentFs {
                 }
                 Err(e) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Some((pk, rid, build)) = st.registry.remove(&qp.admission_token) {
                         st.ready
                             .push_back((pk, rid, build(TicketOutcome::WriteLen(Err(e)))));
@@ -243,7 +264,11 @@ impl FsBackend for ExtentFs {
         st.store.submit_pending_now();
         st.store.flush_async()?;
         Self::harvest_inner(st);
-        if st.store.has_inflight_io() || !st.registry.is_empty() || !st.pending_puts.is_empty() {
+        if st.store.has_inflight_io()
+            || !st.registry.is_empty()
+            || !st.pending_puts.is_empty()
+            || !st.ready.is_empty()
+        {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         Ok(())
@@ -392,11 +417,7 @@ impl FsBackend for ExtentFs {
         offset: u64,
         len: usize,
     ) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        let (shard, cid) = self.shard_for(&id);
-        match self.state_mut().store.submit_read_range(shard, cid, offset, len)? {
-            Some(token) => Ok(Submit::Ticket(token)),
-            None => Ok(Submit::Done(Ok(None))),
-        }
+        self.submit_pool_get_range(0, id, offset, len)
     }
 
     fn submit_pool_put(
@@ -558,7 +579,14 @@ impl FsBackend for ExtentFs {
         let (shard, cid) = self.shard_for(id);
         let st = self.state_mut();
         st.store.drain_standby();
-        st.store.put_whole_in_pool(shard, pool_id, cid, body)
+        st.store.put_whole_in_pool(shard, pool_id, cid, body)?;
+        // Synchronous ExtentFs::pool_put replies immediately, so under
+        // FlushPolicy::Durable we must not ACK before metadata and
+        // data are durable (until async submit_put batching exists).
+        if matches!(st.store.flush_policy(), diskio::FlushPolicy::Durable { .. }) {
+            st.store.sync()?;
+        }
+        Ok(())
     }
 
     fn pool_get(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
@@ -665,6 +693,7 @@ unsafe impl Sync for SharedHddFs {}
 
 impl SharedHddFs {
     pub fn new(drives: Vec<(diskio::UnitManagerHandle, LaneExtentStore)>) -> Self {
+        assert!(!drives.is_empty(), "SharedHddFs requires at least one drive");
         Self {
             drives: UnsafeCell::new(drives),
             pg_count: DEFAULT_PG_COUNT,

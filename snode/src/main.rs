@@ -851,6 +851,16 @@ fn main() {
     install_signal_handlers();
 
     let cli = Cli::parse();
+    if cli.mem && (cli.extent_device.is_some() || cli.shared_hdd.is_some()) {
+        eprintln!("snode: --mem cannot be combined with --device/--shared-hdd");
+        eprintln!("{}", Cli::command().render_usage());
+        std::process::exit(2);
+    }
+    if cli.extent_device.is_some() && cli.shared_hdd.is_some() {
+        eprintln!("snode: --device cannot be combined with --shared-hdd");
+        eprintln!("{}", Cli::command().render_usage());
+        std::process::exit(2);
+    }
     let flush_policy = match cli.device_flush {
         DeviceFlushArg::Delayed => FlushPolicy::Delayed {
             max_ms: cli.delayed_sync_ms,
@@ -861,6 +871,21 @@ fn main() {
             commit_ms: cli.durable_commit_ms,
         },
     };
+    if cli.extent_device.is_some() || cli.shared_hdd.is_some() {
+        match flush_policy {
+            FlushPolicy::None => {
+                eprintln!(
+                    "snode: WARNING: --device-flush none disables crash-durability barriers; acknowledged writes are NOT crash-durable"
+                );
+            }
+            FlushPolicy::Delayed { max_ms } => {
+                eprintln!(
+                    "snode: WARNING: --device-flush delayed may lose up to {max_ms} ms of acknowledged writes on crash"
+                );
+            }
+            FlushPolicy::Fsync | FlushPolicy::Durable { .. } => {}
+        }
+    }
 
     if cli.extent_device.is_some() || (cli.mem && cli.lanes > 1) {
         let ip: std::net::IpAddr = match cli.bind_ip.parse() {
@@ -1112,22 +1137,35 @@ fn main() {
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        for l in lanes {
-            let _ = l.handle.join();
+        let mut failed = false;
+        for (lane_id, l) in lanes.into_iter().enumerate() {
+            if l.handle.join().is_err() {
+                eprintln!("snode: lane {lane_id} thread panicked");
+                failed = true;
+            }
+            if let Some(Err(e)) = l.outcome.lock().expect("lane outcome lock").take() {
+                eprintln!("snode: lane {lane_id} shutdown failed: {e}");
+                failed = true;
+            }
         }
         for (lane_id, fs) in shutdown_fses.iter().enumerate() {
             let was_attached = fs.lane_attached();
             if let Err(e) = fs.detach_lane() {
                 if was_attached {
                     eprintln!("snode: lane {lane_id} detach_lane failed: {e}");
+                    failed = true;
                 }
             }
-            if let Err(e) = fs.sync_all() {
-                eprintln!("snode: lane {lane_id} sync_all failed: {e}");
+            if let Err(e) = fs.flush().and_then(|()| fs.sync_all()) {
+                eprintln!("snode: lane {lane_id} flush/sync_all failed: {e}");
+                failed = true;
             }
         }
         drop(shutdown_fses);
         drop(mgr_opt);
+        if failed {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -1145,6 +1183,10 @@ fn main() {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect();
+        if paths.is_empty() {
+            eprintln!("snode: --shared-hdd requires at least one path");
+            std::process::exit(2);
+        }
         let mut drives = Vec::with_capacity(paths.len());
         for p in &paths {
             let report = match diskio::fsck_extent_store(p) {
@@ -1174,6 +1216,7 @@ fn main() {
             drives.push((mgr, st));
         }
         let fs = Arc::new(snode::extent_fs::SharedHddFs::new(drives)) as Arc<dyn snode::FsBackend>;
+        let shutdown_fs = Arc::clone(&fs);
         let mtu = cli.mtu.unwrap_or(9000);
         let max_packet = (mtu as usize + 256).clamp(1536, 65536);
         let bearer = match BatchIoUring::bind_with_sizing_reuseport(bind, max_packet, 512, 512, 1) {
@@ -1217,7 +1260,23 @@ fn main() {
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let _ = lane.handle.join();
+        let mut failed = false;
+        if lane.handle.join().is_err() {
+            eprintln!("snode: shared-hdd lane thread panicked");
+            failed = true;
+        }
+        if let Some(Err(e)) = lane.outcome.lock().expect("lane outcome lock").take() {
+            eprintln!("snode: shared-hdd lane shutdown failed: {e}");
+            failed = true;
+        }
+        if let Err(e) = shutdown_fs.flush().and_then(|()| shutdown_fs.sync_all()) {
+            eprintln!("snode: shared-hdd flush/sync_all failed: {e}");
+            failed = true;
+        }
+        drop(shutdown_fs);
+        if failed {
+            std::process::exit(1);
+        }
         return;
     }
 
