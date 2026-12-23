@@ -54,6 +54,7 @@ filegroup(
         "scripts/*.sh",
     ]) + [
         "//blocks/cache:doc_sources",
+        "//blocks/ec:doc_sources",
         "//blocks/http:doc_sources",
         "//blocks/log:doc_sources",
         "//blocks/logging:doc_sources",

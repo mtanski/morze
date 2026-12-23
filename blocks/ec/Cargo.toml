@@ -1,0 +1,12 @@
+[package]
+name = "morze-ec"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "GF(2^8) Reed-Solomon codec (Intel ISA-L), MZEC shard framing, and sans-IO re-encoding"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
+erasure-isa-l-sys = "1.1.0"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
