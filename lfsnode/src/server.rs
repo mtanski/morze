@@ -300,14 +300,12 @@ impl LfsServer {
                     "shard {shard_id} is dissolved"
                 )));
             }
-            let new_wal = self.next_chunk_id();
             let lease_until = now.saturating_add(self.lease_ttl_ms);
             let engine = ShardEngine::open_from_store(
                 shard_id,
                 self.id,
                 lease_until,
                 now,
-                new_wal,
                 &self.coord,
                 &self.store,
             )?;

@@ -199,8 +199,7 @@ fn sim_random_ops_and_cold_replay() {
     let store = SimShardStore::default();
     let mut next_chunk: ChunkId = 100;
 
-    let mut engine =
-        ShardEngine::open_from_store(0, 1, 10_000, 0, next_chunk, &coord, &store).unwrap();
+    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     next_chunk += 1;
 
     // Simple RefFs: path name -> file bytes (all created under root for oracle clarity).
@@ -284,8 +283,7 @@ fn sim_random_ops_and_cold_replay() {
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 20_000 })
         .unwrap();
-    let replayed =
-        ShardEngine::open_from_store(0, 2, 40_000, 20_000, next_chunk, &coord, &store).unwrap();
+    let replayed = ShardEngine::open_from_store(0, 2, 40_000, 20_000, &coord, &store).unwrap();
 
     for (name, expected) in &ref_files {
         let id = replayed.lookup(1, name).unwrap();
@@ -301,7 +299,7 @@ fn sim_random_ops_and_cold_replay() {
 fn sim_split_and_merge_lifecycle() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
-    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
 
     let sub = root
         .mkdir(1, "hotdir", 0, 0, 0o755, Some(rep_settings()), 1, &store)
@@ -338,7 +336,7 @@ fn sim_split_and_merge_lifecycle() {
     ));
 
     // Open child shard 1 on lfsnode 2 and verify inherited data.
-    let child = ShardEngine::open_from_store(1, 2, 10_000, 4, 30, &coord, &store).unwrap();
+    let child = ShardEngine::open_from_store(1, 2, 10_000, 4, &coord, &store).unwrap();
     let child_f1 = child.lookup(sub, "alpha").unwrap();
     assert_eq!(read_file_bytes(&child, child_f1, &store), data);
 
@@ -368,7 +366,7 @@ fn sim_zombie_leader_fencing() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut leader1 = ShardEngine::open_from_store(0, 1, 1_000, 0, 10, &coord, &store).unwrap();
+    let mut leader1 = ShardEngine::open_from_store(0, 1, 1_000, 0, &coord, &store).unwrap();
     let _f = leader1
         .create(1, "committed", 0, 0, 0o644, None, 1, &store)
         .unwrap();
@@ -377,7 +375,7 @@ fn sim_zombie_leader_fencing() {
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 2_000 })
         .unwrap();
-    let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, 20, &coord, &store).unwrap();
+    let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, &coord, &store).unwrap();
     assert_eq!(leader2.lease_epoch, 2);
     assert_ne!(leader2.active_wal_chunk(), leader1.active_wal_chunk());
     leader2
@@ -398,7 +396,7 @@ fn sim_zombie_leader_fencing() {
 fn sim_dir_settings_field_inheritance() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
-    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
 
     // Unset root defaults to r=3 protection.
     let root_defaults = engine.get_dir_settings(1).unwrap();
@@ -466,7 +464,7 @@ fn sim_torn_wal_tail_and_bad_crc() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut engine = ShardEngine::open_from_store(0, 1, 1_000, 0, 10, &coord, &store).unwrap();
+    let mut engine = ShardEngine::open_from_store(0, 1, 1_000, 0, &coord, &store).unwrap();
     engine
         .create(1, "good_file", 0, 0, 0o644, None, 1, &store)
         .unwrap();
@@ -476,6 +474,6 @@ fn sim_torn_wal_tail_and_bad_crc() {
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 2_000 })
         .unwrap();
-    let recovered = ShardEngine::open_from_store(0, 2, 5_000, 2_000, 11, &coord, &store).unwrap();
+    let recovered = ShardEngine::open_from_store(0, 2, 5_000, 2_000, &coord, &store).unwrap();
     assert!(recovered.lookup(1, "good_file").is_ok());
 }

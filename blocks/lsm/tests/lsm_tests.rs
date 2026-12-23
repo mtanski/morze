@@ -127,11 +127,12 @@ impl MemChunkStore {
                 .map(|m| (m.sst_id, self.chunks[&m.sst_id].as_slice()))
                 .collect();
             let res = engine
-                .execute_compaction(&job, &refs, chunk_id)
+                .build_compaction(&job, &refs, chunk_id)
                 .expect("compaction should succeed");
             for (meta, bytes) in res.new_ssts {
                 self.put_sst(meta.sst_id, bytes);
             }
+            engine.commit_compaction(res.new_manifest, &res.obsolete_ssts);
             for obs in res.obsolete_ssts {
                 self.remove_sst(obs.sst_id);
             }
@@ -369,4 +370,105 @@ fn prefix_scan_readdir_and_tight_lru_eviction() {
     assert_eq!(collected, expected);
     assert!(engine.block_cache().len() <= 4);
     assert!(engine.block_cache().evictions() > 0, "tight LRU should have evicted blocks");
+}
+
+#[test]
+fn build_compaction_is_pure_and_commit_compaction_evicts_obsolete() {
+    let config = LsmConfig {
+        num_levels: 3,
+        block_size: 256,
+        l0_compaction_trigger: 2,
+        level_size_base_bytes: 1024,
+        level_size_multiplier: 2,
+        target_sst_bytes: 4096,
+        max_cached_blocks: 16,
+        bits_per_key: 10,
+    };
+    let mut engine = LsmEngine::new(config);
+    let mut store = MemChunkStore::new();
+
+    engine.put(b"a".to_vec(), b"1".to_vec(), 1);
+    store.flush_one(&mut engine).unwrap();
+    engine.put(b"b".to_vec(), b"2".to_vec(), 2);
+    store.flush_one(&mut engine).unwrap();
+
+    // Warm the block cache for both L0 SSTs.
+    assert_eq!(store.drive_get(&mut engine, b"a"), Some(b"1".to_vec()));
+    assert_eq!(store.drive_get(&mut engine, b"b"), Some(b"2".to_vec()));
+    let cache_len_before = engine.block_cache().len();
+    assert!(cache_len_before >= 2);
+    let manifest_before = engine.manifest().clone();
+
+    let job = engine.pick_compaction().expect("compaction job");
+    let refs: Vec<(u64, &[u8])> = job
+        .input_ssts
+        .iter()
+        .map(|m| (m.sst_id, store.chunks[&m.sst_id].as_slice()))
+        .collect();
+    let res = engine
+        .build_compaction(&job, &refs, 999)
+        .expect("build_compaction");
+
+    // build_compaction must not mutate manifest or evict caches.
+    assert_eq!(engine.manifest(), &manifest_before);
+    assert_eq!(engine.block_cache().len(), cache_len_before);
+
+    // After commit_compaction, manifest updates and obsolete SST blocks are evicted.
+    for (meta, bytes) in res.new_ssts {
+        store.put_sst(meta.sst_id, bytes);
+    }
+    engine.commit_compaction(res.new_manifest.clone(), &res.obsolete_ssts);
+    assert_eq!(engine.manifest(), &res.new_manifest);
+    assert_eq!(engine.block_cache().len(), 0);
+}
+
+#[test]
+fn on_block_loaded_ignores_evicted_or_unknown_sst() {
+    let config = LsmConfig::default();
+    let mut engine = LsmEngine::new(config);
+    let mut store = MemChunkStore::new();
+
+    engine.put(b"k".to_vec(), b"v".to_vec(), 1);
+    store.flush_one(&mut engine).unwrap();
+    let sst_id = engine.manifest().levels[0][0].sst_id;
+
+    // Fetch a real encoded block slice.
+    let sst_bytes = &store.chunks[&sst_id];
+    let block_bytes = match engine.get(b"k") {
+        LsmGet::NeedMeta { offset, len, .. } => {
+            engine
+                .on_meta_loaded(sst_id, &sst_bytes[offset as usize..(offset as usize + len as usize)])
+                .unwrap();
+            match engine.get(b"k") {
+                LsmGet::NeedBlock { offset, len, .. } => {
+                    (offset, sst_bytes[offset as usize..(offset as usize + len as usize)].to_vec())
+                }
+                other => panic!("expected NeedBlock, got {other:?}"),
+            }
+        }
+        other => panic!("expected NeedMeta, got {other:?}"),
+    };
+
+    // Unknown SST id must be ignored without caching.
+    engine
+        .on_block_loaded(sst_id + 42, block_bytes.0, &block_bytes.1)
+        .unwrap();
+    assert_eq!(engine.block_cache().len(), 0);
+}
+
+#[test]
+fn freeze_memtable_resets_active_max_lsn() {
+    let mut engine = LsmEngine::new(LsmConfig::default());
+    let mut store = MemChunkStore::new();
+
+    engine.put(b"k1".to_vec(), b"v1".to_vec(), 50);
+    engine.freeze_memtable();
+    assert_eq!(engine.oldest_frozen_lsn(), Some(50));
+    let m1 = store.flush_one(&mut engine).unwrap();
+    assert_eq!(m1.wal_checkpoint_lsn, 50);
+
+    // Next batch with lower LSN must report 10, not stale 50.
+    engine.put(b"k2".to_vec(), b"v2".to_vec(), 10);
+    engine.freeze_memtable();
+    assert_eq!(engine.oldest_frozen_lsn(), Some(10));
 }

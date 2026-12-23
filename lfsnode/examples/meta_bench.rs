@@ -176,7 +176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         1,
         NOW_MS + 60_000,
         NOW_MS,
-        1u128,
         &coord,
         &store,
     )?;

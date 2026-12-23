@@ -181,7 +181,7 @@ pub struct CompactionJob {
     pub is_bottom_level: bool,
 }
 
-/// Output produced by [`LsmEngine::execute_compaction`].
+/// Output produced by [`LsmEngine::build_compaction`].
 #[derive(Debug, Clone)]
 pub struct CompactionResult {
     /// Newly built immutable SSTables `(meta, bytes)` to persist to `new_chunk_id`.
@@ -302,7 +302,7 @@ impl LsmEngine {
             return;
         }
         let entries = std::mem::take(&mut self.active_memtable);
-        let max_lsn = self.active_max_lsn;
+        let max_lsn = std::mem::take(&mut self.active_max_lsn);
         self.frozen_memtables.push_back(MemTable { entries, max_lsn });
         self.scan_state = None;
     }
@@ -402,6 +402,9 @@ impl LsmEngine {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), LsmError> {
+        if self.manifest.find_sst(sst_id).is_none() {
+            return Ok(());
+        }
         let block = SstBlock::decode(bytes)?;
         self.block_cache.insert((sst_id, offset), block);
         Ok(())
@@ -680,11 +683,13 @@ impl LsmEngine {
         false
     }
 
-    /// Execute a compaction job from raw input SSTable bytes, verify all CRC32 checksums,
-    /// merge entries, drop shadowed keys and bottom-level tombstones, and emit new SSTables
-    /// plus an updated manifest.
-    pub fn execute_compaction(
-        &mut self,
+    /// Build a compaction result from raw input SSTable bytes without mutating
+    /// `self.manifest`, caches, or scan state.
+    ///
+    /// Call [`LsmEngine::commit_compaction`] only after the new SSTable chunks
+    /// are durable and the manifest CAS succeeds.
+    pub fn build_compaction(
+        &self,
         job: &CompactionJob,
         sst_bytes: &[(u64, &[u8])],
         new_chunk_id: u64,
@@ -780,18 +785,23 @@ impl LsmEngine {
         new_manifest.next_sst_id = next_id;
         new_manifest.manifest_gen += 1;
 
-        self.manifest = new_manifest.clone();
-        for &id in &obsolete_ids {
-            self.block_cache.evict_sst(id);
-            self.meta_cache.remove(&id);
-        }
-        self.scan_state = None;
-
         Ok(CompactionResult {
             new_ssts,
             obsolete_ssts: job.input_ssts.clone(),
             new_manifest,
         })
+    }
+
+    /// Commit a compaction whose new SSTables are durable and whose manifest
+    /// CAS has succeeded. Replaces `self.manifest`, evicts obsolete SSTs from
+    /// the block and metadata caches, and invalidates any in-flight scan.
+    pub fn commit_compaction(&mut self, new_manifest: LsmManifest, obsolete_ssts: &[SstMeta]) {
+        self.manifest = new_manifest;
+        for meta in obsolete_ssts {
+            self.block_cache.evict_sst(meta.sst_id);
+            self.meta_cache.remove(&meta.sst_id);
+        }
+        self.scan_state = None;
     }
 }
 

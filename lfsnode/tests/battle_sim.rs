@@ -473,7 +473,7 @@ fn battle_multi_seed_tree_and_settings() {
         let store = SimShardStore::default();
         let mut next_chunk: ChunkId = 100;
         let mut engine =
-            ShardEngine::open_from_store(0, 1, 50_000, 0, next_chunk, &coord, &store).unwrap();
+            ShardEngine::open_from_store(0, 1, 50_000, 0, &coord, &store).unwrap();
         next_chunk += 1;
 
         let mut oracle = RefFs::new(1);
@@ -712,7 +712,7 @@ fn battle_multi_seed_tree_and_settings() {
             .propose(CnodeCommand::ExpireLeases { now_ms: 60_000 })
             .unwrap();
         let replayed =
-            ShardEngine::open_from_store(0, 2, 120_000, 60_000, next_chunk, &coord, &store)
+            ShardEngine::open_from_store(0, 2, 120_000, 60_000, &coord, &store)
                 .unwrap();
         oracle.verify_against(&replayed, &store, &format!("{ctx} (replayed)"));
 
@@ -734,7 +734,7 @@ fn store_ref(s: &SimShardStore) -> &dyn ShardStore {
 fn battle_store_failure_rollback() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
-    let mut engine = ShardEngine::open_from_store(0, 1, 50_000, 0, 10, &coord, &store).unwrap();
+    let mut engine = ShardEngine::open_from_store(0, 1, 50_000, 0, &coord, &store).unwrap();
 
     let dir = engine.mkdir(1, "d", 0, 0, 0o755, None, 1, &store).unwrap();
     let f1 = engine.create(dir, "f1", 0, 0, 0o644, None, 2, &store).unwrap();
@@ -775,7 +775,7 @@ fn battle_store_failure_rollback() {
         .propose(CnodeCommand::ExpireLeases { now_ms: 60_000 })
         .unwrap();
     let replayed =
-        ShardEngine::open_from_store(0, 2, 120_000, 60_000, 20, &coord, &store).unwrap();
+        ShardEngine::open_from_store(0, 2, 120_000, 60_000, &coord, &store).unwrap();
     assert_eq!(replayed.applied_lsn, lsn_before + 1);
     assert_eq!(replayed.lookup(dir, "f1").unwrap(), f1);
     assert_eq!(replayed.lookup(dir, "f2").unwrap(), f2);
@@ -790,7 +790,7 @@ fn battle_repeated_split_merge_thrash() {
     let store = SimShardStore::default();
     let mut next_chunk: ChunkId = 100;
     let mut root =
-        ShardEngine::open_from_store(0, 1, 50_000, 0, next_chunk, &coord, &store).unwrap();
+        ShardEngine::open_from_store(0, 1, 50_000, 0, &coord, &store).unwrap();
     next_chunk += 1;
 
     let mut oracle = RefFs::new(1);
@@ -806,14 +806,11 @@ fn battle_repeated_split_merge_thrash() {
             .unwrap();
         assert_eq!(child_root, sub);
 
-        let child_wal = next_chunk;
-        next_chunk += 1;
         let mut child = ShardEngine::open_from_store(
             child_shard,
             2,
             50_000,
             cycle * 10,
-            child_wal,
             &coord,
             &store,
         )
@@ -906,7 +903,7 @@ fn battle_crash_zombie_and_torn_wal() {
     let mut next_chunk: ChunkId = 100;
 
     let mut leader1 =
-        ShardEngine::open_from_store(0, 1, now_ms + 1_000, now_ms, next_chunk, &coord, &store)
+        ShardEngine::open_from_store(0, 1, now_ms + 1_000, now_ms, &coord, &store)
             .unwrap();
     next_chunk += 1;
 
@@ -928,7 +925,7 @@ fn battle_crash_zombie_and_torn_wal() {
         .propose(CnodeCommand::ExpireLeases { now_ms })
         .unwrap();
     let mut leader2 =
-        ShardEngine::open_from_store(0, 2, now_ms + 5_000, now_ms, next_chunk, &coord, &store)
+        ShardEngine::open_from_store(0, 2, now_ms + 5_000, now_ms, &coord, &store)
             .unwrap();
     next_chunk += 1;
 
@@ -963,7 +960,6 @@ fn battle_crash_zombie_and_torn_wal() {
     leader2
         .checkpoint_and_gc(next_chunk, &coord, &store)
         .unwrap();
-    next_chunk += 1;
 
     // Another crash + torn WAL tail + failover to leader3.
     store.corrupt_tail(META_POOL, leader2.active_wal_chunk(), &[0xFF, 0x00, 0x11]);
@@ -972,7 +968,7 @@ fn battle_crash_zombie_and_torn_wal() {
         .propose(CnodeCommand::ExpireLeases { now_ms })
         .unwrap();
     let leader3 =
-        ShardEngine::open_from_store(0, 3, now_ms + 5_000, now_ms, next_chunk, &coord, &store)
+        ShardEngine::open_from_store(0, 3, now_ms + 5_000, now_ms, &coord, &store)
             .unwrap();
     assert_eq!(leader3.lease_epoch, 3);
     assert_eq!(leader3.lookup(d, "after_failover").unwrap(), f2);
@@ -998,7 +994,7 @@ fn atomic_file_overwrite_rename_and_cold_replay() {
     let store = SimShardStore::default();
     let mut now_ms = 1_000u64;
     let mut engine =
-        ShardEngine::open_from_store(0, 1, now_ms + 60_000, now_ms, 10, &coord, &store).unwrap();
+        ShardEngine::open_from_store(0, 1, now_ms + 60_000, now_ms, &coord, &store).unwrap();
     let root = engine.root_inode;
 
     let src_id = engine
@@ -1088,7 +1084,7 @@ fn atomic_file_overwrite_rename_and_cold_replay() {
         .propose(CnodeCommand::ExpireLeases { now_ms })
         .unwrap();
     let replayed =
-        ShardEngine::open_from_store(0, 2, now_ms + 60_000, now_ms, 100, &coord, &store).unwrap();
+        ShardEngine::open_from_store(0, 2, now_ms + 60_000, now_ms, &coord, &store).unwrap();
     assert!(matches!(
         replayed.lookup(root, "src"),
         Err(FsError::NotFound { .. })
@@ -1110,7 +1106,7 @@ fn same_epoch_restart_preserves_acked_writes() {
     let store = SimShardStore::default();
 
     // First incarnation commits `kept` under lease_epoch = 1.
-    let mut engine1 = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut engine1 = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     let kept = engine1
         .create(1, "kept", 0, 0, 0o644, None, 1, &store)
         .unwrap();
@@ -1120,7 +1116,7 @@ fn same_epoch_restart_preserves_acked_writes() {
 
     // Same owner restarts within the lease TTL (epoch unchanged).
     // `morze-log` seals the prior segment and opens a fresh active segment.
-    let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, 11, &coord, &store).unwrap();
+    let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, &coord, &store).unwrap();
     assert_eq!(engine2.lease_epoch, epoch1);
     assert_ne!(engine2.active_wal_chunk(), wal1);
     assert_eq!(engine2.active_wal_offset(), 0);
@@ -1132,7 +1128,7 @@ fn same_epoch_restart_preserves_acked_writes() {
         .unwrap();
     drop(engine2);
 
-    let engine3 = ShardEngine::open_from_store(0, 1, 20_000, 1_000, 12, &coord, &store).unwrap();
+    let engine3 = ShardEngine::open_from_store(0, 1, 20_000, 1_000, &coord, &store).unwrap();
     assert_eq!(engine3.lookup(1, "kept").unwrap(), kept);
     assert_eq!(engine3.lookup(1, "second").unwrap(), second);
     assert!(check_cluster(&coord, &store).is_clean());
@@ -1143,7 +1139,7 @@ fn same_epoch_torn_tail_rotates_wal_and_preserves_new_writes() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut engine1 = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut engine1 = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     let before = engine1
         .create(1, "before", 0, 0, 0o644, None, 1, &store)
         .unwrap();
@@ -1153,7 +1149,7 @@ fn same_epoch_torn_tail_rotates_wal_and_preserves_new_writes() {
     // Inject a torn WAL tail into the active chunk before same-epoch restart.
     store.corrupt_tail(META_POOL, torn_wal, b"MZLG\x20\x00\x00\x00\xDE\xAD\xBE\xEFgarbage");
 
-    let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, 11, &coord, &store).unwrap();
+    let mut engine2 = ShardEngine::open_from_store(0, 1, 15_000, 500, &coord, &store).unwrap();
     assert_eq!(engine2.lease_epoch, 1);
     assert_ne!(
         engine2.active_wal_chunk(), torn_wal,
@@ -1168,7 +1164,7 @@ fn same_epoch_torn_tail_rotates_wal_and_preserves_new_writes() {
         .unwrap();
     drop(engine2);
 
-    let engine3 = ShardEngine::open_from_store(0, 1, 20_000, 1_000, 12, &coord, &store).unwrap();
+    let engine3 = ShardEngine::open_from_store(0, 1, 20_000, 1_000, &coord, &store).unwrap();
     assert_eq!(engine3.lookup(1, "before").unwrap(), before);
     assert_eq!(engine3.lookup(1, "after").unwrap(), after);
     assert!(check_cluster(&coord, &store).is_clean());
@@ -1179,7 +1175,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut leader1 = ShardEngine::open_from_store(0, 1, 1_000, 0, 10, &coord, &store).unwrap();
+    let mut leader1 = ShardEngine::open_from_store(0, 1, 1_000, 0, &coord, &store).unwrap();
     let base_id = leader1
         .create(1, "base", 0, 0, 0o644, None, 1, &store)
         .unwrap();
@@ -1190,7 +1186,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 2_000 })
         .unwrap();
-    let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, 20, &coord, &store).unwrap();
+    let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, &coord, &store).unwrap();
     assert_eq!(leader2.lease_epoch, 2);
 
     // 1) Takeover sealed leader1's WAL chunk, so a zombie WAL append is rejected.
@@ -1231,7 +1227,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     coord
         .propose(CnodeCommand::ExpireLeases { now_ms: 6_000 })
         .unwrap();
-    let replayed = ShardEngine::open_from_store(0, 3, 10_000, 6_000, 30, &coord, &store).unwrap();
+    let replayed = ShardEngine::open_from_store(0, 3, 10_000, 6_000, &coord, &store).unwrap();
     assert_eq!(replayed.lookup(1, "base").unwrap(), base_id);
     assert_eq!(replayed.lookup(1, "owner2").unwrap(), owner2_id);
     assert!(matches!(
@@ -1320,7 +1316,7 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
     );
 
     // #6: reopening a shard stuck in Splitting aborts split back to Active.
-    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     let sub = root.mkdir(1, "sub", 0, 0, 0o755, None, 1, &store).unwrap();
     // Child shard ID overflow guard.
     let overflow_err = root
@@ -1330,7 +1326,7 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
 
     lfsnode::begin_split(&coord, 0, root.lease_epoch, 1, sub).unwrap();
     drop(root);
-    let reopened = ShardEngine::open_from_store(0, 1, 15_000, 500, 11, &coord, &store).unwrap();
+    let reopened = ShardEngine::open_from_store(0, 1, 15_000, 500, &coord, &store).unwrap();
     let map = coord.get_map().unwrap();
     let rec = lfsnode::load_shard_table(&map)[&0].clone();
     assert_eq!(rec.state, lfsnode::ShardState::Active);
@@ -1341,7 +1337,7 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
         .expect("sub still present after abort_split");
     let mut root = reopened;
     root.split_subtree(1, "sub", 1, 20, &coord, &store).unwrap();
-    let child = ShardEngine::open_from_store(1, 1, 15_000, 500, 21, &coord, &store).unwrap();
+    let child = ShardEngine::open_from_store(1, 1, 15_000, 500, &coord, &store).unwrap();
     lfsnode::begin_split(&coord, 1, child.lease_epoch, 2, sub).unwrap();
     let merge_err = lfsnode::begin_merge(&coord, 1, child.lease_epoch, 0).unwrap_err();
     assert!(matches!(merge_err, FsError::InvalidState(_)));
@@ -1352,7 +1348,7 @@ fn split_crash_after_commit_split_self_heals_on_reopen() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     let sub = root.mkdir(1, "sub", 0, 0, 0o755, None, 1, &store).unwrap();
     let child_file = root.create(sub, "f", 0, 0, 0o644, None, 2, &store).unwrap();
 
@@ -1399,7 +1395,7 @@ fn split_crash_after_commit_split_self_heals_on_reopen() {
         .any(|i| matches!(i, lfsnode::FsckIssue::DuplicateInode { .. })));
 
     // Reopening parent self-heals by installing the delegation and removing subtree inodes.
-    let reopened = ShardEngine::open_from_store(0, 1, 20_000, 500, 11, &coord, &store).unwrap();
+    let reopened = ShardEngine::open_from_store(0, 1, 20_000, 500, &coord, &store).unwrap();
     assert_eq!(
         reopened.dir_entries.get(&(1, "sub".into())),
         Some(&lfsnode::DirEntry::Delegation {
@@ -1411,7 +1407,7 @@ fn split_crash_after_commit_split_self_heals_on_reopen() {
         reopened.stat(child_file),
         Err(FsError::InodeNotFound(_))
     ));
-    let child = ShardEngine::open_from_store(1, 1, 20_000, 500, 21, &coord, &store).unwrap();
+    let child = ShardEngine::open_from_store(1, 1, 20_000, 500, &coord, &store).unwrap();
     assert_eq!(child.lookup(sub, "f").unwrap(), child_file);
     assert!(check_cluster(&coord, &store).is_clean());
 }
@@ -1421,11 +1417,11 @@ fn merge_crash_after_import_self_heals_on_reopen() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
 
-    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut root = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
     let sub = root.mkdir(1, "sub", 0, 0, 0o755, None, 1, &store).unwrap();
     root.split_subtree(1, "sub", 1, 20, &coord, &store).unwrap();
 
-    let mut child = ShardEngine::open_from_store(1, 1, 10_000, 10, 21, &coord, &store).unwrap();
+    let mut child = ShardEngine::open_from_store(1, 1, 10_000, 10, &coord, &store).unwrap();
     let g = child.create(sub, "g", 0, 0, 0o644, None, 11, &store).unwrap();
     let snap = child.prepare_merge(0, &coord).unwrap();
     let child_chunks_to_gc = snap.chunks_to_gc.clone();
@@ -1460,7 +1456,7 @@ fn merge_crash_after_import_self_heals_on_reopen() {
         .any(|i| matches!(i, lfsnode::FsckIssue::DuplicateInode { .. })));
 
     // Reopening parent completes commit_merge and GCs child metadata chunks.
-    let reopened = ShardEngine::open_from_store(0, 1, 20_000, 500, 11, &coord, &store).unwrap();
+    let reopened = ShardEngine::open_from_store(0, 1, 20_000, 500, &coord, &store).unwrap();
     assert_eq!(reopened.lookup(1, "sub").unwrap(), sub);
     assert_eq!(reopened.lookup(sub, "g").unwrap(), g);
 
@@ -1482,7 +1478,7 @@ fn merge_crash_after_import_self_heals_on_reopen() {
 fn rename_overwrite_returns_replaced_extents_and_fsck_catches_leaked_data() {
     let coord = SimCoord::new();
     let store = SimShardStore::default();
-    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, 10, &coord, &store).unwrap();
+    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
 
     let src = engine
         .create(1, "src", 0, 0, 0o644, None, 1, &store)
@@ -1541,4 +1537,42 @@ fn rename_overwrite_returns_replaced_extents_and_fsck_catches_leaked_data() {
     store.delete_chunk(DATA_POOL, dst_chunk).unwrap();
     let clean = check_cluster(&coord, &store);
     assert!(clean.is_clean(), "unexpected issues: {:?}", clean.issues);
+}
+
+#[test]
+fn fsck_reports_extent_offset_plus_len_overflow() {
+    let coord = SimCoord::new();
+    let store = SimShardStore::default();
+    let mut engine = ShardEngine::open_from_store(0, 1, 10_000, 0, &coord, &store).unwrap();
+
+    let f = engine
+        .create(1, "overflow", 0, 0, 0o644, None, 1, &store)
+        .unwrap();
+    let bad_ext = FileExtent {
+        file_offset: 0,
+        len: 16,
+        pool_id: DATA_POOL,
+        chunk_id: 9001,
+        chunk_offset: u64::MAX - 4,
+        protection: FsProtectionSpec::default_r3(),
+        sealed: true,
+    };
+    engine
+        .commit_rolling_append(f, bad_ext, 2, &store)
+        .unwrap();
+
+    let report = check_cluster(&coord, &store);
+    assert!(
+        report.issues.iter().any(|i| matches!(
+            i,
+            lfsnode::FsckIssue::ExtentOverflow {
+                shard_id: 0,
+                inode,
+                chunk_id: 9001,
+                ..
+            } if *inode == f
+        )),
+        "expected ExtentOverflow, got {:?}",
+        report.issues
+    );
 }

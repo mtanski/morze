@@ -221,11 +221,12 @@ fn differential_torture_50k_ops() {
                     .map(|m| (m.sst_id, store.ssts[&m.sst_id].as_slice()))
                     .collect();
                 let res = engine
-                    .execute_compaction(&job, &refs, chunk_id)
+                    .build_compaction(&job, &refs, chunk_id)
                     .expect("compaction failed");
                 for (meta, bytes) in res.new_ssts {
                     store.ssts.insert(meta.sst_id, bytes);
                 }
+                engine.commit_compaction(res.new_manifest.clone(), &res.obsolete_ssts);
                 for obs in res.obsolete_ssts {
                     store.ssts.remove(&obs.sst_id);
                 }

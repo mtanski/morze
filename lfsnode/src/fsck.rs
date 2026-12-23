@@ -12,10 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, PoolId, ProtectionSpec};
-use morze_lsm::{LsmManifest, SST_FOOTER_SIZE};
+use morze_log::model::LogManifest;
+use morze_lsm::{LsmManifest, SstFooter, SstIndex, SST_FOOTER_SIZE};
 
 use crate::log_bridge::load_manifest_from_map;
-use crate::lsm_store::load_lsm_manifest_from_map;
+use crate::lsm_store::{load_lsm_manifest_from_map, load_lsm_wal_state_from_map};
 use crate::model::{DirEntry, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
@@ -44,6 +45,14 @@ pub enum FsckIssue {
         chunk_id: ChunkId,
         need: u64,
         have: u64,
+    },
+    ExtentOverflow {
+        shard_id: FsShardId,
+        inode: InodeId,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u64,
     },
     LeakedMetaChunk { pool_id: PoolId, chunk_id: ChunkId },
     LeakedDataChunk { pool_id: PoolId, chunk_id: ChunkId },
@@ -146,10 +155,26 @@ pub fn check_lsm_manifest(
                 }
                 prev_max = Some(meta.max_key.as_slice());
             }
-            if meta.footer_off.saturating_add(SST_FOOTER_SIZE as u64) > meta.size_bytes {
+            let footer_end = meta.footer_off.checked_add(SST_FOOTER_SIZE as u64);
+            let footer_ok = footer_end.is_some_and(|e| e <= meta.size_bytes);
+            if !footer_ok {
                 report.issues.push(FsckIssue::InvalidLsmManifest {
                     shard_id,
                     err: format!("sst {} footer extends past size_bytes", meta.sst_id),
+                });
+            }
+            let idx_end = meta.index_off.checked_add(u64::from(meta.index_len));
+            if !idx_end.is_some_and(|e| e <= meta.size_bytes && e <= meta.footer_off) {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!("sst {} index range out of bounds or overlaps footer", meta.sst_id),
+                });
+            }
+            let bloom_end = meta.bloom_off.checked_add(u64::from(meta.bloom_len));
+            if !bloom_end.is_some_and(|e| e <= meta.size_bytes && e <= meta.footer_off) {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!("sst {} bloom range out of bounds or overlaps footer", meta.sst_id),
                 });
             }
 
@@ -166,7 +191,117 @@ pub fn check_lsm_manifest(
                         have,
                     });
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    if footer_ok {
+                        match store.get_range_protected(
+                            pool_id,
+                            cid,
+                            meta.footer_off,
+                            SST_FOOTER_SIZE,
+                            sst_protection,
+                        ) {
+                            Ok(footer_bytes) => match SstFooter::decode(&footer_bytes) {
+                                Ok(footer) => {
+                                    let f_idx_end =
+                                        footer.index_off.checked_add(u64::from(footer.index_len));
+                                    if !f_idx_end.is_some_and(|e| {
+                                        e <= meta.size_bytes && e <= meta.footer_off
+                                    }) {
+                                        report.issues.push(FsckIssue::InvalidLsmManifest {
+                                            shard_id,
+                                            err: format!(
+                                                "sst {} footer index range out of bounds or overlaps footer",
+                                                meta.sst_id
+                                            ),
+                                        });
+                                    } else if footer.index_off != meta.index_off
+                                        || footer.index_len != meta.index_len
+                                    {
+                                        report.issues.push(FsckIssue::InvalidLsmManifest {
+                                            shard_id,
+                                            err: format!(
+                                                "sst {} footer index range mismatches manifest",
+                                                meta.sst_id
+                                            ),
+                                        });
+                                    } else {
+                                        match store.get_range_protected(
+                                            pool_id,
+                                            cid,
+                                            footer.index_off,
+                                            footer.index_len as usize,
+                                            sst_protection,
+                                        ) {
+                                            Ok(index_bytes) => {
+                                                if let Err(e) = SstIndex::decode(&index_bytes) {
+                                                    report.issues.push(
+                                                        FsckIssue::InvalidLsmManifest {
+                                                            shard_id,
+                                                            err: format!(
+                                                                "sst {} corrupt index block: {e}",
+                                                                meta.sst_id
+                                                            ),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                report.issues.push(FsckIssue::InvalidLsmManifest {
+                                                    shard_id,
+                                                    err: format!(
+                                                        "sst {} failed reading index block: {e}",
+                                                        meta.sst_id
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let f_bloom_end =
+                                        footer.bloom_off.checked_add(u64::from(footer.bloom_len));
+                                    if !f_bloom_end.is_some_and(|e| {
+                                        e <= meta.size_bytes && e <= meta.footer_off
+                                    }) {
+                                        report.issues.push(FsckIssue::InvalidLsmManifest {
+                                            shard_id,
+                                            err: format!(
+                                                "sst {} footer bloom range out of bounds or overlaps footer",
+                                                meta.sst_id
+                                            ),
+                                        });
+                                    } else if footer.bloom_off != meta.bloom_off
+                                        || footer.bloom_len != meta.bloom_len
+                                    {
+                                        report.issues.push(FsckIssue::InvalidLsmManifest {
+                                            shard_id,
+                                            err: format!(
+                                                "sst {} footer bloom range mismatches manifest",
+                                                meta.sst_id
+                                            ),
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    report.issues.push(FsckIssue::InvalidLsmManifest {
+                                        shard_id,
+                                        err: format!(
+                                            "sst {} corrupt footer: {e}",
+                                            meta.sst_id
+                                        ),
+                                    });
+                                }
+                            },
+                            Err(e) => {
+                                report.issues.push(FsckIssue::InvalidLsmManifest {
+                                    shard_id,
+                                    err: format!(
+                                        "sst {} failed reading footer: {e}",
+                                        meta.sst_id
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
                 Err(_) => {
                     report.issues.push(FsckIssue::MissingSstChunk {
                         shard_id,
@@ -205,6 +340,29 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     let mut referenced_meta: BTreeMap<PoolId, BTreeSet<ChunkId>> = BTreeMap::new();
     let mut referenced_data: BTreeMap<PoolId, BTreeSet<ChunkId>> = BTreeMap::new();
 
+    // Protect Layer-2 log manifests stored under `fs/logs/{log_name}`.
+    for (key, entry) in &map.kv {
+        if !key.starts_with("fs/logs/") {
+            continue;
+        }
+        match serde_json::from_slice::<LogManifest>(&entry.value) {
+            Ok(log_manifest) => {
+                for seg in log_manifest.segments {
+                    referenced_meta
+                        .entry(seg.pool_id)
+                        .or_default()
+                        .insert(seg.chunk_id);
+                }
+            }
+            Err(e) => {
+                report.issues.push(FsckIssue::ReplayFailed {
+                    shard_id: 0,
+                    err: format!("invalid log manifest {key}: {e}"),
+                });
+            }
+        }
+    }
+
     for (&shard_id, rec) in &shards {
         if rec.state == ShardState::Dissolved {
             continue;
@@ -230,6 +388,21 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                     .entry(seg.pool_id)
                     .or_default()
                     .insert(seg.chunk_id);
+            }
+        }
+        match load_lsm_wal_state_from_map(&map, shard_id) {
+            Ok(Some(wal_state)) => {
+                referenced_meta
+                    .entry(rec.meta_pool_id)
+                    .or_default()
+                    .insert(wal_state.chunk_id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: e.to_string(),
+                });
             }
         }
         match load_lsm_manifest_from_map(&map, shard_id) {
@@ -298,7 +471,17 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                         .entry(ext.pool_id)
                         .or_default()
                         .insert(ext.chunk_id);
-                    let need = ext.chunk_offset + ext.len;
+                    let Some(need) = ext.chunk_offset.checked_add(ext.len) else {
+                        report.issues.push(FsckIssue::ExtentOverflow {
+                            shard_id,
+                            inode: inode_id,
+                            pool_id: ext.pool_id,
+                            chunk_id: ext.chunk_id,
+                            offset: ext.chunk_offset,
+                            len: ext.len,
+                        });
+                        continue;
+                    };
                     if need == 0 {
                         continue;
                     }

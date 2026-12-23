@@ -12,13 +12,45 @@
 use std::collections::BTreeSet;
 
 use cnode::{ChunkId, ClusterMap, CnodeCommand, KvCompare, KvOp, PoolId, ProtectionSpec};
+use crc32fast::Hasher as Crc32Hasher;
 use morze_lsm::{
     BlockCache, CompactionJob, LsmConfig, LsmEngine, LsmGet, LsmManifest, LsmScan, SstMeta,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::model::{DirEntry, FsError, Inode};
 use crate::shard_table::{self, FsShardId, InodeId};
-use crate::traits::{CoordClient, ShardStore, StoreError};
+use crate::traits::{CoordClient, CoordError, ShardStore, StoreError};
+
+/// Magic bytes identifying a framed LSM memtable WAL record (`MLWL`).
+pub const WAL_MAGIC: [u8; 4] = *b"MLWL";
+
+/// WAL record kind for a live key/value write.
+pub const WAL_KIND_PUT: u8 = 1;
+
+/// WAL record kind for a tombstone delete.
+pub const WAL_KIND_DELETE: u8 = 2;
+
+/// Header size of one `MLWL` record: `magic(4) + kind(1) + key_len(4) + val_len(4)`.
+const WAL_RECORD_HEADER_SIZE: usize = 13;
+
+/// Trailer size of one `MLWL` record: `crc32(4)`.
+const WAL_RECORD_TRAILER_SIZE: usize = 4;
+
+/// 40-bit per-shard chunk ID window mask.
+pub const SST_ID_WINDOW_MASK: u64 = (1u64 << 40) - 1;
+
+/// Upper-half base offset inside a shard's 40-bit window reserved for SSTable chunks.
+pub const SST_ID_BASE_OFFSET: u64 = 0x0080_0000_0000u64;
+
+/// Maximum number of SSTable IDs allowed inside one shard's reserved SST window (`2^39`).
+pub const SST_ID_WINDOW_LIMIT: u64 = 1u64 << 39;
+
+/// Base offset inside a shard's 40-bit window reserved for LSM memtable WAL chunks.
+pub const WAL_ID_BASE_OFFSET: u64 = 0x0040_0000_0000u64;
+
+/// Maximum number of rotated LSM WAL chunk IDs inside one shard's reserved window (`2^38`).
+pub const WAL_ID_WINDOW_LIMIT: u64 = 1u64 << 38;
 
 /// Key prefix byte for [`Inode`] records (`0x01 | inode_id (8B BE)`).
 pub const KEY_PREFIX_INODE: u8 = 0x01;
@@ -38,6 +70,192 @@ pub const DEFAULT_PROTECTION: ProtectionSpec = ProtectionSpec::Replicate { n: 3,
 /// `cnode` KV key storing the binary-encoded [`LsmManifest`] (`MZMF`) for `shard_id`.
 pub fn lsm_manifest_key(shard_id: FsShardId) -> String {
     format!("fs/shards/{shard_id}/lsm_manifest")
+}
+
+/// `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
+pub fn lsm_wal_key(shard_id: FsShardId) -> String {
+    format!("fs/shards/{shard_id}/lsm_wal")
+}
+
+/// Metadata persisted in `cnode` KV at [`lsm_wal_key`] identifying the active WAL chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsmWalState {
+    /// Active chunk ID holding framed `MLWL` records for the unflushed memtable.
+    pub chunk_id: ChunkId,
+    /// Monotonic rotation sequence number inside the shard's WAL ID window.
+    pub seq: u64,
+}
+
+/// Decoded `MLWL` WAL record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LsmWalRecord {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+}
+
+fn wal_crc32(data: &[u8]) -> u32 {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Encode one framed `MLWL` record:
+/// `[magic: 4B b"MLWL"][kind: 1B][key_len: u32 LE][val_len: u32 LE][key][val][crc32: u32 LE]`.
+pub fn encode_wal_record(kind: u8, key: &[u8], val: &[u8]) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(WAL_RECORD_HEADER_SIZE + key.len() + val.len() + WAL_RECORD_TRAILER_SIZE);
+    out.extend_from_slice(&WAL_MAGIC);
+    out.push(kind);
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(val);
+    let crc = wal_crc32(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Decode all valid `MLWL` records from `bytes`.
+///
+/// A partial trailing record (torn tail at EOF) is ignored and returned as truncated bytes
+/// discarded. A corrupt magic/kind or CRC mismatch followed by additional bytes (i.e. a
+/// corrupt middle record) returns `Err(FsError::Corrupt(...))`.
+pub fn decode_wal_records(bytes: &[u8]) -> Result<Vec<LsmWalRecord>, FsError> {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset;
+        if remaining < WAL_RECORD_HEADER_SIZE + WAL_RECORD_TRAILER_SIZE {
+            // Torn tail: not enough bytes for a full minimal frame.
+            if remaining >= 4 && bytes[offset..offset + 4] != WAL_MAGIC {
+                return Err(FsError::Corrupt(format!(
+                    "corrupt lsm wal magic at offset {offset}"
+                )));
+            }
+            break;
+        }
+        if bytes[offset..offset + 4] != WAL_MAGIC {
+            return Err(FsError::Corrupt(format!(
+                "corrupt lsm wal magic at offset {offset}"
+            )));
+        }
+        let kind = bytes[offset + 4];
+        let key_len = u32::from_le_bytes([
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+            bytes[offset + 8],
+        ]) as usize;
+        let val_len = u32::from_le_bytes([
+            bytes[offset + 9],
+            bytes[offset + 10],
+            bytes[offset + 11],
+            bytes[offset + 12],
+        ]) as usize;
+        let Some(frame_len) = WAL_RECORD_HEADER_SIZE
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(val_len))
+            .and_then(|n| n.checked_add(WAL_RECORD_TRAILER_SIZE))
+        else {
+            return Err(FsError::Corrupt(format!(
+                "lsm wal record length overflow at offset {offset}"
+            )));
+        };
+        if remaining < frame_len {
+            // Partial frame at the very end of the WAL chunk: ignore torn tail.
+            break;
+        }
+        let frame_end = offset + frame_len;
+        let crc_off = frame_end - WAL_RECORD_TRAILER_SIZE;
+        let stored_crc = u32::from_le_bytes([
+            bytes[crc_off],
+            bytes[crc_off + 1],
+            bytes[crc_off + 2],
+            bytes[crc_off + 3],
+        ]);
+        let actual_crc = wal_crc32(&bytes[offset..crc_off]);
+        if stored_crc != actual_crc {
+            if frame_end < bytes.len() {
+                return Err(FsError::Corrupt(format!(
+                    "corrupt middle lsm wal record at offset {offset}: crc mismatch"
+                )));
+            }
+            // Corrupt trailing frame (torn write at tail): stop replaying.
+            break;
+        }
+        let key_start = offset + WAL_RECORD_HEADER_SIZE;
+        let val_start = key_start + key_len;
+        let key = bytes[key_start..val_start].to_vec();
+        match kind {
+            WAL_KIND_PUT => {
+                let value = bytes[val_start..crc_off].to_vec();
+                records.push(LsmWalRecord::Put { key, value });
+            }
+            WAL_KIND_DELETE => {
+                if val_len != 0 {
+                    return Err(FsError::Corrupt(format!(
+                        "lsm wal delete record has non-zero val_len at offset {offset}"
+                    )));
+                }
+                records.push(LsmWalRecord::Delete { key });
+            }
+            other => {
+                return Err(FsError::Corrupt(format!(
+                    "unknown lsm wal record kind {other} at offset {offset}"
+                )));
+            }
+        }
+        offset = frame_end;
+    }
+
+    Ok(records)
+}
+
+/// Load a shard's active [`LsmWalState`] from a `ClusterMap` snapshot (or `None` if unset).
+pub fn load_lsm_wal_state_from_map(
+    map: &ClusterMap,
+    shard_id: FsShardId,
+) -> Result<Option<LsmWalState>, FsError> {
+    let key = lsm_wal_key(shard_id);
+    let Some(entry) = map.kv.get(&key) else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&entry.value)
+        .map(Some)
+        .map_err(|e| FsError::Corrupt(format!("invalid lsm wal state for shard {shard_id}: {e}")))
+}
+
+/// Atomically CAS a shard's active [`LsmWalState`] under the shard's `lease_epoch`.
+pub fn cas_lsm_wal_state(
+    coord: &dyn CoordClient,
+    shard_id: FsShardId,
+    expected_epoch: u64,
+    state: &LsmWalState,
+) -> Result<(), FsError> {
+    let lkey = shard_table::lease_key(shard_id);
+    let wkey = lsm_wal_key(shard_id);
+    let value = serde_json::to_vec(state)
+        .map_err(|e| FsError::Corrupt(format!("encode lsm wal state: {e}")))?;
+    let cmd = CnodeCommand::KvTxn {
+        compares: vec![KvCompare::LeaseEpochEq {
+            lease_key: lkey.clone(),
+            epoch: expected_epoch,
+        }],
+        ops: vec![KvOp::Put {
+            key: wkey,
+            value,
+            lease_key: Some(lkey),
+        }],
+    };
+    coord.propose(cmd).map(|_| ()).map_err(|e| {
+        let msg = e.to_string();
+        if is_stale_lease_msg(&msg) {
+            FsError::StaleLease(msg)
+        } else {
+            FsError::Coord(e)
+        }
+    })
 }
 
 /// Encode an inode lookup key: `0x01 | inode_id (8B BE)`.
@@ -191,6 +409,16 @@ fn is_stale_lease_msg(msg: &str) -> bool {
         || lower.contains("lease")
 }
 
+/// Return `true` only when a manifest CAS failure is an explicit rejection
+/// (`StaleLease` / `TxnFailed`), never on ambiguous transport or timeout errors.
+fn is_explicit_cas_rejection(err: &FsError) -> bool {
+    match err {
+        FsError::StaleLease(_) => true,
+        FsError::Coord(CoordError::Map(e)) => is_stale_lease_msg(&e.to_string()),
+        _ => false,
+    }
+}
+
 /// Configuration for [`LsmMetadataStore`].
 #[derive(Debug, Clone)]
 pub struct LsmStoreConfig {
@@ -213,7 +441,7 @@ pub struct LsmStoreConfig {
 impl LsmStoreConfig {
     /// Create a default configuration for `(shard_id, meta_pool_id)` with `rep:3:2` protection.
     pub fn new(shard_id: FsShardId, meta_pool_id: PoolId) -> Self {
-        let sst_chunk_id_base = (shard_id << 40) | 0x0080_0000_0000u64;
+        let sst_chunk_id_base = (shard_id << 40) | SST_ID_BASE_OFFSET;
         Self {
             shard_id,
             meta_pool_id,
@@ -255,6 +483,8 @@ pub struct LsmMetadataStore {
     config: LsmStoreConfig,
     engine: LsmEngine,
     max_fetch_steps: usize,
+    active_wal: Option<LsmWalState>,
+    wal_buf: Vec<u8>,
 }
 
 impl LsmMetadataStore {
@@ -266,6 +496,8 @@ impl LsmMetadataStore {
             config,
             engine,
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
+            active_wal: None,
+            wal_buf: Vec::new(),
         })
     }
 
@@ -277,6 +509,8 @@ impl LsmMetadataStore {
             config,
             engine,
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
+            active_wal: None,
+            wal_buf: Vec::new(),
         })
     }
 
@@ -288,6 +522,7 @@ impl LsmMetadataStore {
         config.validate()?;
         let map = coord.get_map()?;
         let manifest = load_lsm_manifest_from_map(&map, config.shard_id)?;
+        let active_wal = load_lsm_wal_state_from_map(&map, config.shard_id)?;
         let engine = match manifest {
             Some(m) => LsmEngine::open(config.lsm.clone(), m),
             None => LsmEngine::new(config.lsm.clone()),
@@ -296,7 +531,61 @@ impl LsmMetadataStore {
             config,
             engine,
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
+            active_wal,
+            wal_buf: Vec::new(),
         })
+    }
+
+    /// Load the shard's [`LsmManifest`] and replay any active `MLWL` memtable WAL
+    /// chunk referenced by `lsm_wal_key(shard_id)`.
+    pub fn open_with_wal(
+        config: LsmStoreConfig,
+        coord: &dyn CoordClient,
+        store: &dyn ShardStore,
+    ) -> Result<Self, FsError> {
+        let mut s = Self::open_from_coord(config, coord)?;
+        s.replay_active_wal(store)?;
+        Ok(s)
+    }
+
+    /// Replay the currently tracked active WAL chunk (if any) into the active memtable.
+    pub fn replay_active_wal(&mut self, store: &dyn ShardStore) -> Result<usize, FsError> {
+        let Some(ref wal_state) = self.active_wal else {
+            return Ok(0);
+        };
+        let bytes = match store.get_chunk_protected(
+            self.config.meta_pool_id,
+            wal_state.chunk_id,
+            &self.config.wal_protection,
+        ) {
+            Ok(b) => b,
+            Err(StoreError::NotFound { .. }) => {
+                // Freshly rotated WAL chunk that has not received any records yet.
+                self.wal_buf.clear();
+                return Ok(0);
+            }
+            Err(e) => return Err(FsError::Store(e)),
+        };
+        let records = decode_wal_records(&bytes)?;
+        let mut lsn = self.engine.manifest().wal_checkpoint_lsn.saturating_add(1);
+        for rec in &records {
+            match rec {
+                LsmWalRecord::Put { key, value } => {
+                    self.engine.put(key.clone(), value.clone(), lsn);
+                }
+                LsmWalRecord::Delete { key } => {
+                    self.engine.delete(key.clone(), lsn);
+                }
+            }
+            lsn = lsn.saturating_add(1);
+        }
+        self.wal_buf = bytes;
+        Ok(records.len())
+    }
+
+    /// Currently tracked active WAL state, if any.
+    pub fn active_wal(&self) -> Option<&LsmWalState> {
+        self.active_wal.as_ref()
     }
 
     /// Borrow store configuration.
@@ -329,9 +618,116 @@ impl LsmMetadataStore {
         self.engine.block_cache()
     }
 
-    /// Deterministic `u64` chunk ID mapping for a given `sst_id` (widens losslessly to `cnode::ChunkId`).
-    pub fn chunk_id_for_sst(&self, sst_id: u64) -> u64 {
-        self.config.sst_chunk_id_base.wrapping_add(sst_id)
+    /// Deterministic `u64` chunk ID mapping for a given `sst_id` bounded strictly
+    /// inside this shard's non-overlapping 39-bit SST ID window.
+    pub fn chunk_id_for_sst(&self, sst_id: u64) -> Result<u64, FsError> {
+        if sst_id >= SST_ID_WINDOW_LIMIT {
+            return Err(FsError::InvalidState(format!(
+                "sst_id {sst_id} exceeds shard {} SST ID window limit {SST_ID_WINDOW_LIMIT}",
+                self.config.shard_id
+            )));
+        }
+        let cid = self
+            .config
+            .sst_chunk_id_base
+            .checked_add(sst_id)
+            .ok_or_else(|| {
+                FsError::InvalidState(format!(
+                    "sst_id {sst_id} overflows sst_chunk_id_base {}",
+                    self.config.sst_chunk_id_base
+                ))
+            })?;
+        let base_shard_bits = self.config.sst_chunk_id_base & !SST_ID_WINDOW_MASK;
+        if (cid & !SST_ID_WINDOW_MASK) != base_shard_bits {
+            return Err(FsError::InvalidState(format!(
+                "sst_id {sst_id} crosses shard {} SST ID window boundary",
+                self.config.shard_id
+            )));
+        }
+        Ok(cid)
+    }
+
+    /// Deterministic `ChunkId` for a rotated LSM WAL sequence number inside this shard's window.
+    pub fn chunk_id_for_wal(&self, seq: u64) -> Result<ChunkId, FsError> {
+        if seq >= WAL_ID_WINDOW_LIMIT {
+            return Err(FsError::InvalidState(format!(
+                "wal seq {seq} exceeds shard {} WAL ID window limit {WAL_ID_WINDOW_LIMIT}",
+                self.config.shard_id
+            )));
+        }
+        let base = (self.config.shard_id << 40) | WAL_ID_BASE_OFFSET;
+        let cid = base.checked_add(seq).ok_or_else(|| {
+            FsError::InvalidState(format!(
+                "wal seq {seq} overflows shard {} WAL chunk base",
+                self.config.shard_id
+            ))
+        })?;
+        Ok(u128::from(cid))
+    }
+
+    fn append_wal_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        kind: u8,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), FsError> {
+        let wal_state = match self.active_wal.clone() {
+            Some(st) => st,
+            None => {
+                let st = LsmWalState {
+                    chunk_id: self.chunk_id_for_wal(0)?,
+                    seq: 0,
+                };
+                cas_lsm_wal_state(coord, self.config.shard_id, lease_epoch, &st)?;
+                self.active_wal = Some(st.clone());
+                st
+            }
+        };
+        let frame = encode_wal_record(kind, key, value);
+        let prev_len = self.wal_buf.len();
+        self.wal_buf.extend_from_slice(&frame);
+        if let Err(err) = store.put_chunk_protected(
+            self.config.meta_pool_id,
+            wal_state.chunk_id,
+            &self.wal_buf,
+            &self.config.wal_protection,
+        ) {
+            self.wal_buf.truncate(prev_len);
+            return Err(FsError::Store(err));
+        }
+        Ok(())
+    }
+
+    fn rotate_wal_after_flush(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+    ) -> Result<(), FsError> {
+        let Some(old_state) = self.active_wal.clone() else {
+            return Ok(());
+        };
+        let next_seq = old_state
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| FsError::InvalidState("lsm wal sequence overflow".into()))?;
+        let next_state = LsmWalState {
+            chunk_id: self.chunk_id_for_wal(next_seq)?,
+            seq: next_seq,
+        };
+        cas_lsm_wal_state(coord, self.config.shard_id, lease_epoch, &next_state)?;
+        self.active_wal = Some(next_state);
+        self.wal_buf.clear();
+        // Best-effort cleanup of the superseded WAL chunk strictly after KV update succeeds.
+        let _ = store.delete_chunk_protected(
+            self.config.meta_pool_id,
+            old_state.chunk_id,
+            &self.config.wal_protection,
+        );
+        Ok(())
     }
 
     /// Insert or overwrite a raw key/value pair in the active MemTable.
@@ -514,6 +910,93 @@ impl LsmMetadataStore {
         self.engine.delete(dirent_key(parent, name), lsn);
     }
 
+    /// Durably append a raw put record to the active `MLWL` WAL and insert into the MemTable.
+    pub fn put_raw_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        self.append_wal_durable(store, coord, lease_epoch, WAL_KIND_PUT, &key, &value)?;
+        self.engine.put(key, value, lsn);
+        Ok(())
+    }
+
+    /// Durably append a raw delete record to the active `MLWL` WAL and tombstone in the MemTable.
+    pub fn delete_raw_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        key: Vec<u8>,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        self.append_wal_durable(store, coord, lease_epoch, WAL_KIND_DELETE, &key, &[])?;
+        self.engine.delete(key, lsn);
+        Ok(())
+    }
+
+    /// Durably append an [`Inode`] put to the active `MLWL` WAL and insert into the MemTable.
+    pub fn put_inode_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        inode: &Inode,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        let key = inode_key(inode.id);
+        let val = serde_json::to_vec(inode)
+            .map_err(|e| FsError::Corrupt(format!("encode inode {}: {e}", inode.id)))?;
+        self.put_raw_durable(store, coord, lease_epoch, key, val, lsn)
+    }
+
+    /// Durably append an inode tombstone to the active `MLWL` WAL and delete from the MemTable.
+    pub fn delete_inode_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        inode_id: InodeId,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        self.delete_raw_durable(store, coord, lease_epoch, inode_key(inode_id), lsn)
+    }
+
+    /// Durably append a [`DirEntry`] put to the active `MLWL` WAL and insert into the MemTable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_dirent_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        parent: InodeId,
+        name: &str,
+        entry: &DirEntry,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        let key = dirent_key(parent, name);
+        let val = serde_json::to_vec(entry)
+            .map_err(|e| FsError::Corrupt(format!("encode dirent {parent}/{name}: {e}")))?;
+        self.put_raw_durable(store, coord, lease_epoch, key, val, lsn)
+    }
+
+    /// Durably append a dirent tombstone to the active `MLWL` WAL and delete from the MemTable.
+    pub fn delete_dirent_durable(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+        parent: InodeId,
+        name: &str,
+        lsn: u64,
+    ) -> Result<(), FsError> {
+        self.delete_raw_durable(store, coord, lease_epoch, dirent_key(parent, name), lsn)
+    }
+
     /// Paginated `readdir` prefix scan returning up to `limit` entries strictly after `after_name`.
     pub fn readdir(
         &mut self,
@@ -573,7 +1056,7 @@ impl LsmMetadataStore {
 
         while let Some(checkpoint_lsn) = self.engine.oldest_frozen_lsn() {
             let next_id = self.engine.manifest().next_sst_id;
-            let chunk_id = self.chunk_id_for_sst(next_id);
+            let chunk_id = self.chunk_id_for_sst(next_id)?;
             let prev_manifest = self.engine.manifest().clone();
             let Some((meta, bytes)) = self.engine.build_l0_sst(chunk_id) else {
                 break;
@@ -588,13 +1071,21 @@ impl LsmMetadataStore {
                 candidate_manifest.wal_checkpoint_lsn = checkpoint_lsn;
             }
 
-            if let Err(err) = cas_lsm_manifest(coord, self.config.shard_id, lease_epoch, &candidate_manifest) {
-                let _ = store.delete_chunk_protected(pool_id, u128::from(meta.chunk_id), &prot);
+            if let Err(err) =
+                cas_lsm_manifest(coord, self.config.shard_id, lease_epoch, &candidate_manifest)
+            {
+                if is_explicit_cas_rejection(&err) {
+                    let _ = store.delete_chunk_protected(pool_id, u128::from(meta.chunk_id), &prot);
+                }
                 return Err(err);
             }
 
             self.engine.commit_flush(meta.clone(), checkpoint_lsn);
             last_meta = Some(meta);
+        }
+
+        if last_meta.is_some() {
+            self.rotate_wal_after_flush(store, coord, lease_epoch)?;
         }
 
         Ok(last_meta)
@@ -648,10 +1139,10 @@ impl LsmMetadataStore {
         }
         let borrowed: Vec<(u64, &[u8])> = loaded.iter().map(|(id, b)| (*id, b.as_slice())).collect();
 
-        let placeholder_chunk = self.chunk_id_for_sst(prev_manifest.next_sst_id);
+        let placeholder_chunk = self.chunk_id_for_sst(prev_manifest.next_sst_id)?;
         let result = match self
             .engine
-            .execute_compaction(job, &borrowed, placeholder_chunk)
+            .build_compaction(job, &borrowed, placeholder_chunk)
         {
             Ok(res) => res,
             Err(e) => {
@@ -664,12 +1155,10 @@ impl LsmMetadataStore {
         let mut final_manifest = result.new_manifest.clone();
         let mut final_new_ssts = Vec::with_capacity(result.new_ssts.len());
         let mut written_chunks = Vec::with_capacity(result.new_ssts.len());
-        let mut chunk_remapped = false;
 
         for (mut meta, bytes) in result.new_ssts {
-            let target_chunk = self.chunk_id_for_sst(meta.sst_id);
+            let target_chunk = self.chunk_id_for_sst(meta.sst_id)?;
             if meta.chunk_id != target_chunk {
-                chunk_remapped = true;
                 meta.chunk_id = target_chunk;
                 if let Some(level) = final_manifest.levels.get_mut(meta.level as usize) {
                     if let Some(entry) = level.iter_mut().find(|m| m.sst_id == meta.sst_id) {
@@ -683,7 +1172,6 @@ impl LsmMetadataStore {
                 for cid in &written_chunks {
                     let _ = store.delete_chunk_protected(pool_id, *cid, &prot);
                 }
-                self.engine = LsmEngine::open(self.config.lsm.clone(), prev_manifest);
                 return Err(err.into());
             }
             written_chunks.push(u128::from(meta.chunk_id));
@@ -693,16 +1181,16 @@ impl LsmMetadataStore {
         if let Err(err) =
             cas_lsm_manifest(coord, self.config.shard_id, lease_epoch, &final_manifest)
         {
-            for cid in &written_chunks {
-                let _ = store.delete_chunk_protected(pool_id, *cid, &prot);
+            if is_explicit_cas_rejection(&err) {
+                for cid in &written_chunks {
+                    let _ = store.delete_chunk_protected(pool_id, *cid, &prot);
+                }
             }
-            self.engine = LsmEngine::open(self.config.lsm.clone(), prev_manifest);
             return Err(err);
         }
 
-        if chunk_remapped {
-            self.engine = LsmEngine::open(self.config.lsm.clone(), final_manifest.clone());
-        }
+        self.engine
+            .commit_compaction(final_manifest.clone(), &result.obsolete_ssts);
 
         // Delete obsolete SST chunks only after the new manifest is durably committed.
         let live_chunks: BTreeSet<u64> = final_manifest.all_live_chunk_ids();

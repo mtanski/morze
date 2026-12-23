@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, ClusterMap, CnodeCommand, MapEpoch, PoolId, ProtectionSpec};
 use lfsnode::{
-    check_lsm_manifest, decode_dirent_key, decode_inode_key, decode_lsm_manifest, dirent_key,
-    dirent_prefix, encode_lsm_manifest, format_protection_spec, inode_key, lease_key,
-    lsm_manifest_key, parse_protection_spec, CoordClient, CoordError, DirEntry, FsckIssue,
-    FsckReport, Inode, InodeMeta, LsmMetadataStore, LsmStoreConfig, ShardStore, StoreError,
-    KEY_PREFIX_DIRENT, KEY_PREFIX_INODE,
+    check_cluster, check_lsm_manifest, decode_dirent_key, decode_inode_key, decode_lsm_manifest,
+    dirent_key, dirent_prefix, encode_lsm_manifest, format_protection_spec, init_fs_root,
+    inode_key, lease_key, lsm_manifest_key, parse_protection_spec, CoordClient, CoordError,
+    DirEntry, FsError, FsckIssue, FsckReport, Inode, InodeMeta, LsmMetadataStore, LsmStoreConfig,
+    ShardStore, StoreError, KEY_PREFIX_DIRENT, KEY_PREFIX_INODE,
 };
+use lfsnode::lsm_store::{
+    decode_wal_records, lsm_wal_key, SST_ID_WINDOW_LIMIT,
+};
+use morze_log::model::{LogManifest, SegmentMeta};
 use morze_lsm::LsmConfig;
 
 const META_POOL: PoolId = 7;
@@ -548,4 +552,314 @@ fn stale_lease_flush_cleans_up_orphan_sst_chunk() {
     );
     assert_eq!(store.chunk_count(META_POOL), 0, "orphan SST chunk should be cleaned up");
     assert!(lsm.manifest().levels[0].is_empty());
+}
+
+struct AmbiguousFailCoord {
+    inner: SimCoord,
+    fail_unavailable: Cell<bool>,
+}
+
+impl AmbiguousFailCoord {
+    fn new(inner: SimCoord) -> Self {
+        Self {
+            inner,
+            fail_unavailable: Cell::new(false),
+        }
+    }
+}
+
+impl CoordClient for AmbiguousFailCoord {
+    fn get_map(&self) -> Result<ClusterMap, CoordError> {
+        self.inner.get_map()
+    }
+
+    fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {
+        if self.fail_unavailable.get() {
+            return Err(CoordError::Unavailable("rpc timeout".into()));
+        }
+        self.inner.propose(cmd)
+    }
+}
+
+#[test]
+fn compaction_preserves_memtable_and_cache_and_keeps_chunks_on_ambiguous_error() {
+    let base_coord = SimCoord::default();
+    let shard_id = 11;
+    let lease_epoch = base_coord.acquire_lease(shard_id);
+    let coord = AmbiguousFailCoord::new(base_coord);
+    let store = RecordingShardStore::default();
+
+    let cfg = make_config(shard_id, ProtectionSpec::Replicate { n: 3, w: 2 }, 16);
+    let mut lsm = LsmMetadataStore::new(cfg).expect("create store");
+
+    // Flush 4 L0 SSTs to trigger compaction.
+    for round in 0..4u64 {
+        let ino = 10 + round;
+        let node = Inode::new_file(ino, 1, InodeMeta::new(0, 0, 0o644, round), None);
+        lsm.put_inode(&node, round + 1).unwrap();
+        lsm.flush(&store, &coord, lease_epoch).unwrap();
+    }
+    let chunks_before = store.chunk_count(META_POOL);
+    assert_eq!(chunks_before, 4);
+
+    // Warm the block cache and insert an unflushed active MemTable entry.
+    assert!(lsm.get_inode(&store, 10).unwrap().is_some());
+    assert!(!lsm.block_cache().is_empty());
+    let hot_inode = Inode::new_file(999, 1, InodeMeta::new(0, 0, 0o644, 999), None);
+    lsm.put_inode(&hot_inode, 100).unwrap();
+
+    // 1. Ambiguous CAS timeout must NOT wipe active MemTable, warm cache, or new SST chunks.
+    coord.fail_unavailable.set(true);
+    let err = lsm
+        .compact_once(&store, &coord, lease_epoch)
+        .expect_err("ambiguous error must fail");
+    assert!(matches!(err, lfsnode::FsError::Coord(CoordError::Unavailable(_))));
+    assert_eq!(lsm.engine().active_memtable_len(), 1);
+    assert!(!lsm.block_cache().is_empty());
+    assert!(
+        store.chunk_count(META_POOL) > chunks_before,
+        "ambiguous CAS failure must NOT delete speculative new SST chunks"
+    );
+
+    // 2. Explicit StaleLease rejection MUST delete speculative chunks and keep MemTable/cache.
+    coord.fail_unavailable.set(false);
+    let err = lsm
+        .compact_once(&store, &coord, lease_epoch + 99)
+        .expect_err("stale lease must fail");
+    assert!(matches!(err, lfsnode::FsError::StaleLease(_)));
+    assert_eq!(lsm.engine().active_memtable_len(), 1);
+    assert!(!lsm.block_cache().is_empty());
+    assert_eq!(
+        store.chunk_count(META_POOL),
+        chunks_before,
+        "explicit CAS rejection must delete speculative new SST chunks"
+    );
+
+    // 3. Successful compaction preserves the unflushed active MemTable entry.
+    let outcome = lsm
+        .compact_once(&store, &coord, lease_epoch)
+        .expect("compact succeeds")
+        .expect("compaction ran");
+    assert!(!outcome.new_ssts.is_empty());
+    assert_eq!(lsm.engine().active_memtable_len(), 1);
+    assert_eq!(
+        lsm.get_inode(&store, 999).unwrap().map(|i| i.id),
+        Some(999)
+    );
+}
+
+#[test]
+fn lsm_memtable_wal_survives_restart_and_rotates_on_flush() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 5;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let cfg = make_config(shard_id, ProtectionSpec::Replicate { n: 3, w: 2 }, 8);
+    let mut lsm = LsmMetadataStore::new(cfg.clone()).expect("create store");
+
+    let node1 = Inode::new_file(10, 1, InodeMeta::new(0, 0, 0o644, 1), None);
+    let node2 = Inode::new_file(11, 1, InodeMeta::new(0, 0, 0o644, 2), None);
+    let node3 = Inode::new_file(12, 1, InodeMeta::new(0, 0, 0o644, 3), None);
+
+    // Write below memtable_flush_threshold so nothing is flushed to SST yet.
+    lsm.put_inode_durable(&store, &coord, lease_epoch, &node1, 1)
+        .expect("put_inode_durable 1");
+    lsm.put_inode_durable(&store, &coord, lease_epoch, &node2, 2)
+        .expect("put_inode_durable 2");
+    lsm.put_dirent_durable(&store, &coord, lease_epoch, 1, "a.txt", &DirEntry::Inode(10), 3)
+        .expect("put_dirent_durable");
+    lsm.put_inode_durable(&store, &coord, lease_epoch, &node3, 4)
+        .expect("put_inode_durable 3");
+    lsm.delete_inode_durable(&store, &coord, lease_epoch, 12, 5)
+        .expect("delete_inode_durable");
+
+    let old_wal = lsm.active_wal().expect("active wal registered").clone();
+    assert_eq!(old_wal.seq, 0);
+    assert!(coord.get_map().unwrap().kv.contains_key(&lsm_wal_key(shard_id)));
+    assert_eq!(store.chunk_count(META_POOL), 1);
+
+    // Simulate torn tail bytes appended after the last valid MLWL frame.
+    let mut wal_bytes = store
+        .get_chunk_protected(META_POOL, old_wal.chunk_id, &cfg.wal_protection)
+        .unwrap();
+    wal_bytes.extend_from_slice(b"MLWL\x01\x04\x00");
+    store
+        .put_chunk_protected(META_POOL, old_wal.chunk_id, &wal_bytes, &cfg.wal_protection)
+        .unwrap();
+
+    // Restart from coord + WAL: unflushed writes and tombstone must survive.
+    let mut reopened =
+        LsmMetadataStore::open_with_wal(cfg.clone(), &coord, &store).expect("open_with_wal");
+    assert_eq!(reopened.get_inode(&store, 10).unwrap().map(|i| i.id), Some(10));
+    assert_eq!(reopened.get_inode(&store, 11).unwrap().map(|i| i.id), Some(11));
+    assert_eq!(reopened.get_inode(&store, 12).unwrap(), None);
+    assert_eq!(
+        reopened.get_dirent(&store, 1, "a.txt").unwrap(),
+        Some(DirEntry::Inode(10))
+    );
+
+    // Flush commits the SST and rotates the WAL chunk, deleting the old WAL chunk.
+    let flushed = reopened
+        .flush(&store, &coord, lease_epoch)
+        .expect("flush")
+        .expect("flushed sst");
+    let new_wal = reopened.active_wal().expect("rotated wal").clone();
+    assert_eq!(new_wal.seq, 1);
+    assert_ne!(new_wal.chunk_id, old_wal.chunk_id);
+    assert!(
+        !store.chunk_ids(META_POOL).contains(&old_wal.chunk_id),
+        "superseded WAL chunk must be deleted after flush"
+    );
+    assert!(store.chunk_ids(META_POOL).contains(&u128::from(flushed.chunk_id)));
+
+    // Reopen again after flush: data served cleanly from SST with empty new WAL.
+    let mut post_flush =
+        LsmMetadataStore::open_with_wal(cfg, &coord, &store).expect("reopen post-flush");
+    assert_eq!(post_flush.engine().active_memtable_len(), 0);
+    assert_eq!(post_flush.get_inode(&store, 10).unwrap().map(|i| i.id), Some(10));
+    assert_eq!(post_flush.get_inode(&store, 11).unwrap().map(|i| i.id), Some(11));
+    assert_eq!(post_flush.get_inode(&store, 12).unwrap(), None);
+
+    // Corrupt middle record must return Err(FsError::Corrupt).
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&lfsnode::lsm_store::encode_wal_record(1, b"k1", b"v1"));
+    bad.extend_from_slice(&lfsnode::lsm_store::encode_wal_record(1, b"k2", b"v2"));
+    bad[13] ^= 0xff; // flip key byte in first (middle) record
+    assert!(matches!(decode_wal_records(&bad), Err(FsError::Corrupt(_))));
+}
+
+#[test]
+fn sst_chunk_id_bounds_reject_overflow() {
+    let cfg = make_config(2, ProtectionSpec::Replicate { n: 3, w: 2 }, 4);
+    let lsm = LsmMetadataStore::new(cfg).expect("create store");
+    assert!(lsm.chunk_id_for_sst(0).is_ok());
+    assert!(lsm.chunk_id_for_sst(SST_ID_WINDOW_LIMIT - 1).is_ok());
+    assert!(matches!(
+        lsm.chunk_id_for_sst(SST_ID_WINDOW_LIMIT),
+        Err(FsError::InvalidState(_))
+    ));
+    assert!(matches!(
+        lsm.chunk_id_for_sst(u64::MAX),
+        Err(FsError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn fsck_deep_sst_checks_and_layer2_log_protection() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 0;
+    init_fs_root(&coord, META_POOL, 1).expect("init_fs_root");
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let cfg = make_config(shard_id, prot, 4);
+    let mut lsm = LsmMetadataStore::new(cfg.clone()).expect("create store");
+    let node = Inode::new_file(42, 1, InodeMeta::new(0, 0, 0o644, 1), None);
+    lsm.put_inode(&node, 1).unwrap();
+    let flushed = lsm.flush(&store, &coord, lease_epoch).unwrap().unwrap();
+    let sst_cid = u128::from(flushed.chunk_id);
+
+    // 1. Register a valid Layer-2 log manifest under `fs/logs/` referencing a chunk in META_POOL.
+    let protected_log_chunk: ChunkId = 0x1111_2222;
+    store.put_chunk_protected(META_POOL, protected_log_chunk, b"log-seg", &prot).unwrap();
+    let log_manifest = LogManifest {
+        log_name: "audit".into(),
+        epoch: 1,
+        next_seg_id: 2,
+        trimmed_lsn: 0,
+        segments: vec![SegmentMeta {
+            seg_id: 1,
+            pool_id: META_POOL,
+            chunk_id: protected_log_chunk,
+            start_lsn: 1,
+            end_lsn: None,
+            byte_len: 7,
+            sealed: false,
+        }],
+    };
+    coord
+        .propose(CnodeCommand::KvTxn {
+            compares: vec![],
+            ops: vec![cnode::KvOp::Put {
+                key: "fs/logs/audit".into(),
+                value: serde_json::to_vec(&log_manifest).unwrap(),
+                lease_key: None,
+            }],
+        })
+        .unwrap();
+
+    // 2. Also plant an orphan SST chunk inside shard 0's reserved SST ID space.
+    let orphan_sst_cid = u128::from(lsm.chunk_id_for_sst(999).unwrap());
+    store.put_chunk_protected(META_POOL, orphan_sst_cid, b"orphan", &prot).unwrap();
+
+    let report = check_cluster(&coord, &store);
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::LeakedMetaChunk { chunk_id, .. } if *chunk_id == protected_log_chunk)),
+        "live fs/logs/ segment must NOT be flagged as leaked: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::LeakedMetaChunk { chunk_id, .. } if *chunk_id == orphan_sst_cid)),
+        "orphan SST chunk must be flagged as LeakedMetaChunk: {:?}",
+        report.issues
+    );
+
+    // 3. Malformed JSON under `fs/logs/` must report an issue.
+    coord
+        .propose(CnodeCommand::KvTxn {
+            compares: vec![],
+            ops: vec![cnode::KvOp::Put {
+                key: "fs/logs/broken".into(),
+                value: b"{not-json".to_vec(),
+                lease_key: None,
+            }],
+        })
+        .unwrap();
+    let bad_log_report = check_cluster(&coord, &store);
+    assert!(
+        bad_log_report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::ReplayFailed { shard_id: 0, err } if err.contains("fs/logs/broken"))),
+        "malformed fs/logs/ manifest must report ReplayFailed: {:?}",
+        bad_log_report.issues
+    );
+
+    // 4. Out-of-range index offset in manifest is caught by check_lsm_manifest.
+    let mut bad_manifest = lsm.manifest().clone();
+    bad_manifest.levels[0][0].index_off = bad_manifest.levels[0][0].size_bytes;
+    let mut off_report = FsckReport::default();
+    check_lsm_manifest(shard_id, META_POOL, &bad_manifest, &store, &prot, &mut off_report);
+    assert!(
+        off_report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::InvalidLsmManifest { err, .. } if err.contains("index range"))),
+        "out-of-range index offset must be caught: {:?}",
+        off_report.issues
+    );
+
+    // 5. Corrupted footer byte in the SST chunk is caught by check_lsm_manifest.
+    let mut sst_bytes = store.get_chunk_protected(META_POOL, sst_cid, &prot).unwrap();
+    let last = sst_bytes.len() - 1;
+    sst_bytes[last] ^= 0xaa;
+    store.put_chunk_protected(META_POOL, sst_cid, &sst_bytes, &prot).unwrap();
+    let mut footer_report = FsckReport::default();
+    check_lsm_manifest(shard_id, META_POOL, lsm.manifest(), &store, &prot, &mut footer_report);
+    assert!(
+        footer_report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::InvalidLsmManifest { err, .. } if err.contains("corrupt footer"))),
+        "corrupted footer byte must be caught: {:?}",
+        footer_report.issues
+    );
 }

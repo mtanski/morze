@@ -120,7 +120,6 @@ impl ShardEngine {
         lfsnode_id: NodeId,
         lease_until_ms: u64,
         now_ms: u64,
-        _new_wal_chunk: ChunkId,
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<Self, FsError> {
