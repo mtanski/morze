@@ -186,7 +186,7 @@ mod tests {
     fn lease_acquire_renew_expire_takeover_and_monotonic_epoch() {
         let mut map = ClusterMap::new(42);
 
-        // Node 10 acquires lease -> epoch 1, map_epoch 1.
+        // Node 10 acquires lease -> lease_epoch 1; map_epoch stays 0.
         let e1 = map
             .apply(CnodeCommand::AcquireLease {
                 key: "shard/0".to_string(),
@@ -195,7 +195,7 @@ mod tests {
                 now_ms: 100,
             })
             .unwrap();
-        assert_eq!(e1, 1);
+        assert_eq!(e1, 0);
         assert_eq!(map.leases["shard/0"].owner, Some(10));
         assert_eq!(map.leases["shard/0"].lease_epoch, 1);
 
@@ -226,7 +226,7 @@ mod tests {
                 now_ms: 500,
             })
             .unwrap();
-        assert_eq!(e_renew, 1);
+        assert_eq!(e_renew, 0);
         assert_eq!(map.leases["shard/0"].lease_epoch, 1);
         assert_eq!(map.leases["shard/0"].lease_until_ms, 1500);
 
@@ -234,7 +234,7 @@ mod tests {
         let e_exp = map
             .apply(CnodeCommand::ExpireLeases { now_ms: 1500 })
             .unwrap();
-        assert_eq!(e_exp, 2);
+        assert_eq!(e_exp, 1);
         assert_eq!(map.leases["shard/0"].owner, None);
         assert_eq!(map.leases["shard/0"].lease_epoch, 1);
 
@@ -242,7 +242,7 @@ mod tests {
         let e_exp2 = map
             .apply(CnodeCommand::ExpireLeases { now_ms: 2000 })
             .unwrap();
-        assert_eq!(e_exp2, 2);
+        assert_eq!(e_exp2, 1);
 
         // Node 20 takes over -> lease_epoch increments monotonically to 2.
         let e_take = map
@@ -253,7 +253,7 @@ mod tests {
                 now_ms: 2000,
             })
             .unwrap();
-        assert_eq!(e_take, 3);
+        assert_eq!(e_take, 1);
         assert_eq!(map.leases["shard/0"].owner, Some(20));
         assert_eq!(map.leases["shard/0"].lease_epoch, 2);
     }

@@ -309,7 +309,25 @@ pub struct FsClient {
     sessions: BTreeMap<SocketAddr, Session<BatchIoUring>>,
     timeout_ms: u64,
     chunk_seq: u64,
-    seed_ms: u64,
+    chunk_prefix: u128,
+}
+
+fn random_chunk_prefix() -> u128 {
+    let mut buf = [0u8; 10];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, &mut buf);
+    }
+    if buf.iter().all(|&b| b == 0) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let fallback = (nanos.max(1)) ^ ((std::process::id() as u128) << 64);
+        buf.copy_from_slice(&fallback.to_le_bytes()[..10]);
+    }
+    let mut wide = [0u8; 16];
+    wide[6..16].copy_from_slice(&buf);
+    u128::from_le_bytes(wide)
 }
 
 impl FsClient {
@@ -318,16 +336,6 @@ impl FsClient {
         let cnode = CnodeClient::from_anchor(anchor)?;
         let mut snode = SnodeClient::from_anchor(anchor)?.with_timeout_ms(1_500);
         let _ = snode.refresh_map();
-        static NEXT_CLIENT_INSTANCE: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let inst = NEXT_CLIENT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let seed = nanos
-            ^ ((std::process::id() as u64).rotate_left(32))
-            ^ inst.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut client = Self {
             anchor: anchor.clone(),
             cnode,
@@ -337,7 +345,7 @@ impl FsClient {
             sessions: BTreeMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             chunk_seq: 1,
-            seed_ms: seed,
+            chunk_prefix: random_chunk_prefix(),
         };
         let _ = client.discover_nodes();
         Ok(client)
@@ -361,7 +369,7 @@ impl FsClient {
     fn next_chunk_id(&mut self) -> ChunkId {
         let seq = self.chunk_seq;
         self.chunk_seq = self.chunk_seq.wrapping_add(1);
-        (0xF5_u128 << 112) | ((self.seed_ms as u128) << 48) | (seq as u128)
+        self.chunk_prefix | ((seq as u128) & 0xFFFF_FFFF_FFFF)
     }
 
     /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.

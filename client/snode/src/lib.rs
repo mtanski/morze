@@ -1302,6 +1302,9 @@ impl SnodeClient {
     }
 
     /// Write raw chunk bytes directly to a single `snode` device.
+    ///
+    /// Automatically refreshes the cluster map and retries on
+    /// [`CODE_STALE_EPOCH`].
     pub fn put_to_device(
         &mut self,
         addr: SocketAddr,
@@ -1310,11 +1313,24 @@ impl SnodeClient {
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
         let payload = encode_put_payload(pool_id, chunk_id, data);
-        self.call_addr(addr, OP_POOL_PUT, self.map.map_epoch, &payload)?;
-        Ok(())
+        for attempt in 0..4 {
+            match self.call_addr(addr, OP_POOL_PUT, self.map.map_epoch, &payload) {
+                Ok(_) => return Ok(()),
+                Err(SnodeClientError::Rpc { code, .. })
+                    if code == CODE_STALE_EPOCH && attempt < 3 =>
+                {
+                    self.refresh_map()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     /// Delete a chunk directly from a single `snode` device.
+    ///
+    /// Automatically refreshes the cluster map and retries on
+    /// [`CODE_STALE_EPOCH`].
     pub fn delete_from_device(
         &mut self,
         addr: SocketAddr,
@@ -1322,8 +1338,18 @@ impl SnodeClient {
         chunk_id: ChunkId,
     ) -> Result<(), SnodeClientError> {
         let payload = encode_key_payload(pool_id, chunk_id);
-        self.call_addr(addr, OP_POOL_DELETE, self.map.map_epoch, &payload)?;
-        Ok(())
+        for attempt in 0..4 {
+            match self.call_addr(addr, OP_POOL_DELETE, self.map.map_epoch, &payload) {
+                Ok(_) => return Ok(()),
+                Err(SnodeClientError::Rpc { code, .. })
+                    if code == CODE_STALE_EPOCH && attempt < 3 =>
+                {
+                    self.refresh_map()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     fn call_addr(

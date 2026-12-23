@@ -471,7 +471,10 @@ impl ClusterMap {
                 lease_until_ms,
                 now_ms,
             } => {
-                changed = crate::kv::acquire_lease(
+                // Leases and KV transactions do not alter cluster topology or
+                // placement, so they must not bump map_epoch (which fences
+                // in-flight snode writes).
+                let _ = crate::kv::acquire_lease(
                     &mut self.leases,
                     key,
                     owner,
@@ -480,7 +483,7 @@ impl ClusterMap {
                 )?;
             }
             CnodeCommand::KvTxn { compares, ops } => {
-                changed = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
+                let _ = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
             }
             CnodeCommand::NoOp => {}
         }
