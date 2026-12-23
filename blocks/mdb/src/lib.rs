@@ -1,0 +1,873 @@
+//! Pure-Rust, sans-IO CoW B+Tree + Delta WAL + Periodic Flush metadata engine.
+//!
+//! Designed to plug directly into `io_uring` (`diskio::BlockDevice`) with zero
+//! blocking syscalls and zero `redb` dependency.
+//!
+//! # On-disk shard region layout `[0 .. region_len)`
+//! - `0 .. 4096`: Manifest A (`MZMD`, CRC32)
+//! - `4096 .. 8192`: Manifest B (`MZMD`, CRC32)
+//! - `wal_offset .. wal_offset + wal_len`: 4 KiB-aligned `MZWL` delta WAL ring
+//! - `pages_offset .. region_len`: 4 KiB `MZPG` CoW B+Tree page area
+
+pub mod cache;
+pub mod manifest;
+pub mod page;
+pub mod wal;
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+
+use cache::PageCache;
+use manifest::{Manifest, ManifestSlot};
+use page::{NodeKind, Page, MAX_KEY_LEN, MAX_LEAF_ENTRY_BYTES, PAGE_BODY_CAPACITY};
+use wal::WalOp;
+
+pub use manifest::{MANIFEST_A_OFFSET, MANIFEST_B_OFFSET, MANIFEST_MAGIC};
+pub use page::{PAGE_HEADER_LEN, PAGE_MAGIC};
+pub use wal::{WAL_HEADER_LEN, WAL_MAGIC};
+
+/// Fixed page / manifest / WAL frame alignment size in bytes (4 KiB).
+pub const PAGE_SIZE: usize = 4096;
+
+/// On-disk format version.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Sentinel page ID indicating an empty tree or empty free list.
+pub const EMPTY_PAGE: u32 = u32::MAX;
+
+/// Describes the byte geometry of a single shard region on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardLayout {
+    pub region_len: u64,
+    pub wal_offset: u64,
+    pub wal_len: u64,
+    pub pages_offset: u64,
+    pub page_count: u32,
+}
+
+impl ShardLayout {
+    /// Constructs a layout with Manifest A/B at `[0..8192)`, WAL ring immediately
+    /// after, and the CoW B+Tree page area occupying the remainder of `region_len`.
+    pub fn from_region(region_len: u64, wal_len: u64) -> io::Result<Self> {
+        let ps = PAGE_SIZE as u64;
+        if !region_len.is_multiple_of(ps) || !wal_len.is_multiple_of(ps) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "region_len and wal_len must be 4 KiB-aligned",
+            ));
+        }
+        let wal_offset = 2 * ps;
+        if wal_len < ps {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "wal_len must be at least 4 KiB",
+            ));
+        }
+        let pages_offset = wal_offset
+            .checked_add(wal_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wal range overflow"))?;
+        if pages_offset + ps > region_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "region_len too small for manifests, WAL, and at least one page",
+            ));
+        }
+        let page_count = ((region_len - pages_offset) / ps) as u32;
+        Ok(Self {
+            region_len,
+            wal_offset,
+            wal_len,
+            pages_offset,
+            page_count,
+        })
+    }
+
+    /// Returns the shard-relative byte offset of `page_id`.
+    #[inline]
+    pub fn page_dev_off(&self, page_id: u32) -> u64 {
+        self.pages_offset + (page_id as u64) * (PAGE_SIZE as u64)
+    }
+}
+
+/// Result of a sans-IO point lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetResult {
+    /// Key lookup completed from cached pages.
+    Hit(Option<Vec<u8>>),
+    /// A B+Tree page must be read from disk before lookup can continue.
+    NeedPage { page_id: u32, dev_off: u64 },
+}
+
+/// Descriptor for a single 4 KiB-aligned WAL write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFlush {
+    pub dev_off: u64,
+    pub data: Vec<u8>,
+    pub seq: u64,
+}
+
+/// Descriptor for a CoW checkpoint flush (pages first, then inactive A/B Manifest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowFlush {
+    /// `(dev_off, page_bytes)` pairs for newly written CoW pages.
+    /// These MUST be durable before writing `manifest_write`.
+    pub page_writes: Vec<(u64, Vec<u8>)>,
+    /// `(manifest_dev_off, manifest_bytes)` for the inactive A/B Manifest slot.
+    pub manifest_write: (u64, Vec<u8>),
+    /// WAL checkpoint sequence number encoded into the new Manifest.
+    pub new_checkpoint_seq: u64,
+}
+
+#[derive(Debug)]
+struct InflightCow {
+    new_manifest_gen: u64,
+    new_root_page: u32,
+    new_checkpoint_seq: u64,
+    new_slot: ManifestSlot,
+    written_pages: Vec<u32>,
+    pending_pages: Vec<u32>,
+    superseded_pages: Vec<u32>,
+}
+
+/// Simple dense bitset for tracking committed on-disk pages.
+#[derive(Debug, Clone)]
+struct BitSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        let words = len.div_ceil(64);
+        Self {
+            words: vec![0u64; words],
+            len,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, idx: u32) -> bool {
+        let i = idx as usize;
+        if i >= self.len {
+            return false;
+        }
+        (self.words[i / 64] & (1u64 << (i % 64))) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: u32) {
+        let i = idx as usize;
+        if i < self.len {
+            self.words[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: u32) {
+        let i = idx as usize;
+        if i < self.len {
+            self.words[i / 64] &= !(1u64 << (i % 64));
+        }
+    }
+
+    fn first_unset(&self, start: usize) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let s = start % self.len;
+        for i in s..self.len {
+            if !self.contains(i as u32) {
+                return Some(i as u32);
+            }
+        }
+        for i in 0..s {
+            if !self.contains(i as u32) {
+                return Some(i as u32);
+            }
+        }
+        None
+    }
+}
+
+/// Sans-IO CoW B+Tree + Delta WAL + Periodic Flush metadata engine.
+pub struct Mdb {
+    layout: ShardLayout,
+    cache: PageCache,
+
+    // Manifest / durable state
+    active_slot: ManifestSlot,
+    manifest_gen: u64,
+    committed_root_page: u32,
+    wal_checkpoint_seq: u64,
+
+    // Live in-memory tree state
+    root_page: u32,
+
+    // WAL state
+    next_wal_seq: u64,
+    last_flushed_wal_seq: u64,
+    wal_write_off: u32,
+    pending_wal_ops: Vec<WalOp>,
+
+    // Free-page tracking
+    committed_pages: BitSet,
+    uncommitted_pages: HashSet<u32>,
+    pending_pages: HashSet<u32>,
+    alloc_cursor: u32,
+
+    // In-flight CoW flush, if any
+    inflight_cow: Option<InflightCow>,
+}
+
+impl Mdb {
+    /// Creates a fresh empty `Mdb` instance for an uninitialized shard region.
+    pub fn new(layout: ShardLayout, max_cached_pages: usize) -> Self {
+        Self {
+            layout,
+            cache: PageCache::new(max_cached_pages),
+            active_slot: ManifestSlot::B, // First flush writes Manifest A
+            manifest_gen: 0,
+            committed_root_page: EMPTY_PAGE,
+            wal_checkpoint_seq: 0,
+            root_page: EMPTY_PAGE,
+            next_wal_seq: 1,
+            last_flushed_wal_seq: 0,
+            wal_write_off: 0,
+            pending_wal_ops: Vec::new(),
+            committed_pages: BitSet::new(layout.page_count as usize),
+            uncommitted_pages: HashSet::new(),
+            pending_pages: HashSet::new(),
+            alloc_cursor: 0,
+            inflight_cow: None,
+        }
+    }
+
+    /// Returns the shard layout.
+    pub fn layout(&self) -> ShardLayout {
+        self.layout
+    }
+
+    /// Returns the current committed manifest generation.
+    pub fn manifest_gen(&self) -> u64 {
+        self.manifest_gen
+    }
+
+    /// Returns the current committed WAL checkpoint sequence number.
+    pub fn wal_checkpoint_seq(&self) -> u64 {
+        self.wal_checkpoint_seq
+    }
+
+    /// Returns the current live root page ID (`EMPTY_PAGE` if empty).
+    pub fn root_page(&self) -> u32 {
+        self.root_page
+    }
+
+    /// Returns the number of pages currently resident in the RAM cache.
+    pub fn cached_pages(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Returns the number of committed on-disk pages tracked as allocated.
+    pub fn committed_page_count(&self) -> usize {
+        let mut count = 0usize;
+        for &w in &self.committed_pages.words {
+            count += w.count_ones() as usize;
+        }
+        count
+    }
+
+    /// Returns the number of free pages available in the shard region.
+    pub fn free_page_count(&self) -> usize {
+        (self.layout.page_count as usize).saturating_sub(self.committed_page_count())
+    }
+
+    /// Recovers an `Mdb` instance from dual Manifests, WAL ring bytes, and a
+    /// synchronous page-loader callback.
+    ///
+    /// Picks the valid A/B Manifest with the highest `manifest_gen`, verifies
+    /// all committed tree pages reachable from its root, and replays every
+    /// contiguous valid WAL frame with `seq > wal_checkpoint_seq` until EOF
+    /// or the first torn/corrupted tail frame.
+    pub fn recover(
+        layout: ShardLayout,
+        max_cached_pages: usize,
+        manifest_a: &[u8],
+        manifest_b: &[u8],
+        wal_bytes: &[u8],
+        read_page: impl Fn(u32) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Self> {
+        let mut mdb = Self::new(layout, max_cached_pages);
+
+        if let Some((manifest, slot)) = Manifest::pick_latest(manifest_a, manifest_b) {
+            mdb.active_slot = slot;
+            mdb.manifest_gen = manifest.manifest_gen;
+            mdb.committed_root_page = manifest.root_page;
+            mdb.root_page = manifest.root_page;
+            mdb.wal_checkpoint_seq = manifest.wal_checkpoint_seq;
+            mdb.last_flushed_wal_seq = manifest.wal_checkpoint_seq;
+            mdb.next_wal_seq = manifest.wal_checkpoint_seq.saturating_add(1);
+            mdb.wal_write_off = if (manifest.wal_tail_off as u64) < layout.wal_len
+                && manifest.wal_tail_off.is_multiple_of(PAGE_SIZE as u32)
+            {
+                manifest.wal_tail_off
+            } else {
+                0
+            };
+
+            // Verify the committed tree and mark every live page in `committed_pages`.
+            if manifest.root_page != EMPTY_PAGE {
+                let mut stack = vec![manifest.root_page];
+                while let Some(pid) = stack.pop() {
+                    if pid >= layout.page_count {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("committed page {pid} out of bounds"),
+                        ));
+                    }
+                    if mdb.committed_pages.contains(pid) {
+                        continue;
+                    }
+                    let raw = read_page(pid)?;
+                    let decoded = Page::decode(pid, &raw)?;
+                    if let NodeKind::Internal { ref children, .. } = decoded.kind {
+                        for &c in children {
+                            stack.push(c);
+                        }
+                    }
+                    mdb.committed_pages.insert(pid);
+                    mdb.cache.insert_clean(decoded);
+                }
+            }
+        }
+
+        // Scan and replay WAL delta batches with `seq > wal_checkpoint_seq`.
+        let wal_slice = if wal_bytes.len() as u64 > layout.wal_len {
+            &wal_bytes[..layout.wal_len as usize]
+        } else {
+            wal_bytes
+        };
+        let (frames, last_seq, new_tail_off) =
+            wal::scan_wal(wal_slice, mdb.wal_write_off as usize, mdb.wal_checkpoint_seq);
+
+        for (_seq, ops) in frames {
+            for op in ops {
+                match op {
+                    WalOp::Put(k, v) => {
+                        mdb.ensure_path_loaded(&k, &read_page)?;
+                        mdb.apply_put_internal(&k, &v)?;
+                    }
+                    WalOp::Delete(k) => {
+                        mdb.ensure_path_loaded(&k, &read_page)?;
+                        let _ = mdb.apply_delete_internal(&k)?;
+                    }
+                }
+            }
+        }
+
+        if last_seq > mdb.last_flushed_wal_seq {
+            mdb.last_flushed_wal_seq = last_seq;
+            mdb.next_wal_seq = last_seq.saturating_add(1);
+            mdb.wal_write_off = new_tail_off;
+        }
+
+        Ok(mdb)
+    }
+
+    fn ensure_path_loaded(
+        &mut self,
+        key: &[u8],
+        read_page: &impl Fn(u32) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        loop {
+            match self.get(key) {
+                GetResult::Hit(_) => return Ok(()),
+                GetResult::NeedPage { page_id, .. } => {
+                    let raw = read_page(page_id)?;
+                    self.on_page_loaded(page_id, &raw)?;
+                }
+            }
+        }
+    }
+
+    /// Performs a sans-IO point lookup.
+    pub fn get(&mut self, key: &[u8]) -> GetResult {
+        if self.root_page == EMPTY_PAGE {
+            return GetResult::Hit(None);
+        }
+        let mut cur_id = self.root_page;
+        loop {
+            let Some(page) = self.cache.get(cur_id) else {
+                return GetResult::NeedPage {
+                    page_id: cur_id,
+                    dev_off: self.layout.page_dev_off(cur_id),
+                };
+            };
+            match &page.kind {
+                NodeKind::Leaf { entries } => {
+                    let res = entries
+                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+                        .ok()
+                        .map(|idx| entries[idx].1.clone());
+                    return GetResult::Hit(res);
+                }
+                NodeKind::Internal { children, keys } => {
+                    let idx = keys.partition_point(|sep| sep.as_slice() <= key);
+                    cur_id = children[idx];
+                }
+            }
+        }
+    }
+
+    /// Feeds a 4 KiB page loaded from disk into the RAM cache.
+    pub fn on_page_loaded(&mut self, page_id: u32, page_bytes: &[u8]) -> io::Result<()> {
+        let page = Page::decode(page_id, page_bytes)?;
+        self.cache.insert_clean(page);
+        Ok(())
+    }
+
+    /// Inserts or overwrites a key/value pair in cached RAM pages and appends
+    /// the delta to the pending WAL buffer.
+    ///
+    /// Returns `ErrorKind::WouldBlock` if a required page is not currently cached.
+    pub fn put(&mut self, key: &[u8], val: &[u8]) -> io::Result<()> {
+        if key.len() > MAX_KEY_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("key length {} exceeds MAX_KEY_LEN ({MAX_KEY_LEN})", key.len()),
+            ));
+        }
+        let entry_bytes = 6 + key.len() + val.len();
+        if entry_bytes > MAX_LEAF_ENTRY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "entry size {entry_bytes} exceeds MAX_LEAF_ENTRY_BYTES ({MAX_LEAF_ENTRY_BYTES})"
+                ),
+            ));
+        }
+        self.apply_put_internal(key, val)?;
+        self.pending_wal_ops
+            .push(WalOp::Put(key.to_vec(), val.to_vec()));
+        Ok(())
+    }
+
+    /// Deletes a key from cached RAM pages and appends the delta to the pending
+    /// WAL buffer if the key existed.
+    ///
+    /// Returns `Ok(true)` if the key was present and removed, `Ok(false)` if absent.
+    /// Returns `ErrorKind::WouldBlock` if a required page is not currently cached.
+    pub fn delete(&mut self, key: &[u8]) -> io::Result<bool> {
+        let deleted = self.apply_delete_internal(key)?;
+        if deleted {
+            self.pending_wal_ops.push(WalOp::Delete(key.to_vec()));
+        }
+        Ok(deleted)
+    }
+
+    fn apply_put_internal(&mut self, key: &[u8], val: &[u8]) -> io::Result<()> {
+        let wal_seq = self.next_wal_seq;
+        if self.root_page == EMPTY_PAGE {
+            let pid = self.alloc_uncommitted_page()?;
+            let page = Page {
+                page_id: pid,
+                page_gen: self.manifest_gen + 1,
+                kind: NodeKind::Leaf {
+                    entries: vec![(key.to_vec(), val.to_vec())],
+                },
+            };
+            self.cache.insert_dirty(page, wal_seq);
+            self.uncommitted_pages.insert(pid);
+            self.root_page = pid;
+            return Ok(());
+        }
+
+        if let Some((sep, right_id)) = self.insert_into(self.root_page, key, val, wal_seq)? {
+            let new_root = self.alloc_uncommitted_page()?;
+            let old_root = self.root_page;
+            let page = Page {
+                page_id: new_root,
+                page_gen: self.manifest_gen + 1,
+                kind: NodeKind::Internal {
+                    children: vec![old_root, right_id],
+                    keys: vec![sep],
+                },
+            };
+            self.cache.insert_dirty(page, wal_seq);
+            self.uncommitted_pages.insert(new_root);
+            self.root_page = new_root;
+        }
+        Ok(())
+    }
+
+    fn insert_into(
+        &mut self,
+        page_id: u32,
+        key: &[u8],
+        val: &[u8],
+        wal_seq: u64,
+    ) -> io::Result<Option<(Vec<u8>, u32)>> {
+        // Peek first to decide whether this is a leaf or internal node and locate child.
+        let (is_leaf, child_target) = match self.cache.peek(page_id) {
+            Some(entry) => match &entry.page.kind {
+                NodeKind::Leaf { .. } => (true, None),
+                NodeKind::Internal { children, keys } => {
+                    let idx = keys.partition_point(|sep| sep.as_slice() <= key);
+                    (false, Some((idx, children[idx])))
+                }
+            },
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("page {page_id} not cached"),
+                ));
+            }
+        };
+
+        if is_leaf {
+            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            let NodeKind::Leaf { entries } = &mut page.kind else {
+                unreachable!()
+            };
+            match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                Ok(idx) => entries[idx].1 = val.to_vec(),
+                Err(idx) => entries.insert(idx, (key.to_vec(), val.to_vec())),
+            }
+
+            if Page::leaf_body_bytes(entries) <= PAGE_BODY_CAPACITY || entries.len() < 2 {
+                return Ok(None);
+            }
+
+            // Split leaf near half by serialized byte size.
+            let mid = find_leaf_split_index(entries);
+            let right_entries = entries.split_off(mid);
+            let sep_key = right_entries[0].0.clone();
+
+            let right_id = self.alloc_uncommitted_page()?;
+            let right_page = Page {
+                page_id: right_id,
+                page_gen: self.manifest_gen + 1,
+                kind: NodeKind::Leaf {
+                    entries: right_entries,
+                },
+            };
+            self.cache.insert_dirty(right_page, wal_seq);
+            self.uncommitted_pages.insert(right_id);
+            return Ok(Some((sep_key, right_id)));
+        }
+
+        let (child_idx, child_id) = child_target.unwrap();
+        let split = self.insert_into(child_id, key, val, wal_seq)?;
+
+        // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
+        let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+        let NodeKind::Internal { children, keys } = &mut page.kind else {
+            unreachable!()
+        };
+
+        let Some((sep, right_child_id)) = split else {
+            return Ok(None);
+        };
+
+        keys.insert(child_idx, sep);
+        children.insert(child_idx + 1, right_child_id);
+
+        if Page::internal_body_bytes(keys) <= PAGE_BODY_CAPACITY || keys.len() < 2 {
+            return Ok(None);
+        }
+
+        let mid = keys.len() / 2;
+        let promoted = keys.remove(mid);
+        let right_keys = keys.split_off(mid);
+        let right_children = children.split_off(mid + 1);
+
+        let right_id = self.alloc_uncommitted_page()?;
+        let right_page = Page {
+            page_id: right_id,
+            page_gen: self.manifest_gen + 1,
+            kind: NodeKind::Internal {
+                children: right_children,
+                keys: right_keys,
+            },
+        };
+        self.cache.insert_dirty(right_page, wal_seq);
+        self.uncommitted_pages.insert(right_id);
+
+        Ok(Some((promoted, right_id)))
+    }
+
+    fn apply_delete_internal(&mut self, key: &[u8]) -> io::Result<bool> {
+        if self.root_page == EMPTY_PAGE {
+            return Ok(false);
+        }
+        let wal_seq = self.next_wal_seq;
+        self.delete_from(self.root_page, key, wal_seq)
+    }
+
+    fn delete_from(&mut self, page_id: u32, key: &[u8], wal_seq: u64) -> io::Result<bool> {
+        let (is_leaf, child_id) = match self.cache.peek(page_id) {
+            Some(entry) => match &entry.page.kind {
+                NodeKind::Leaf { .. } => (true, None),
+                NodeKind::Internal { children, keys } => {
+                    let idx = keys.partition_point(|sep| sep.as_slice() <= key);
+                    (false, Some(children[idx]))
+                }
+            },
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("page {page_id} not cached"),
+                ));
+            }
+        };
+
+        if is_leaf {
+            let entry = self.cache.peek(page_id).unwrap();
+            let NodeKind::Leaf { entries } = &entry.page.kind else {
+                unreachable!()
+            };
+            let Ok(idx) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
+                return Ok(false);
+            };
+            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            let NodeKind::Leaf { entries } = &mut page.kind else {
+                unreachable!()
+            };
+            entries.remove(idx);
+            return Ok(true);
+        }
+
+        let deleted = self.delete_from(child_id.unwrap(), key, wal_seq)?;
+        if deleted {
+            // Mark ancestor dirty for CoW flush propagation.
+            let _ = self.cache.get_mut_dirty(page_id, wal_seq);
+        }
+        Ok(deleted)
+    }
+
+    /// Drains pending delta operations into a 4 KiB-aligned `MZWL` WAL write descriptor.
+    pub fn prepare_wal_flush(&mut self) -> Option<WalFlush> {
+        if self.pending_wal_ops.is_empty() {
+            return None;
+        }
+        let seq = self.next_wal_seq;
+        self.next_wal_seq = self.next_wal_seq.saturating_add(1);
+        self.last_flushed_wal_seq = seq;
+
+        let ops = std::mem::take(&mut self.pending_wal_ops);
+        let data = wal::encode_batch(seq, &ops);
+        let frame_len = data.len() as u64;
+
+        // Wrap to 0 if this frame does not fit at the tail of the ring.
+        if (self.wal_write_off as u64) + frame_len > self.layout.wal_len {
+            self.wal_write_off = 0;
+        }
+        let dev_off = self.layout.wal_offset + (self.wal_write_off as u64);
+        self.wal_write_off = ((self.wal_write_off as u64 + frame_len) % self.layout.wal_len) as u32;
+
+        Some(WalFlush { dev_off, data, seq })
+    }
+
+    /// Prepares a CoW checkpoint flush.
+    ///
+    /// Copies all dirty leaves and ancestors to fresh free 4 KiB pages without
+    /// mutating any committed page in place, and encodes the inactive A/B Manifest.
+    pub fn prepare_cow_flush(&mut self) -> io::Result<Option<CowFlush>> {
+        if self.inflight_cow.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a CoW flush is already in flight",
+            ));
+        }
+
+        let dirty_ids = self.cache.dirty_page_ids();
+        if dirty_ids.is_empty() && self.root_page == self.committed_root_page {
+            return Ok(None);
+        }
+
+        let new_manifest_gen = self.manifest_gen.saturating_add(1);
+        let new_slot = self.active_slot.other();
+
+        // Determine checkpoint seq. If pending_wal_ops were not yet flushed via
+        // prepare_wal_flush, absorb them into this snapshot's checkpoint seq.
+        let new_checkpoint_seq = if !self.pending_wal_ops.is_empty() {
+            let seq = self.next_wal_seq;
+            self.next_wal_seq = self.next_wal_seq.saturating_add(1);
+            self.last_flushed_wal_seq = seq;
+            self.pending_wal_ops.clear();
+            seq
+        } else {
+            self.last_flushed_wal_seq
+        };
+
+        // Collect reachable dirty pages in post-order (children before parents).
+        let dirty_set: HashSet<u32> = dirty_ids.into_iter().collect();
+        let mut order = Vec::with_capacity(dirty_set.len());
+        if self.root_page != EMPTY_PAGE {
+            self.collect_dirty_postorder(self.root_page, &dirty_set, &mut order);
+        }
+
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        let mut pending_pages = Vec::with_capacity(order.len());
+        let mut superseded_pages = Vec::new();
+        let mut written_pages = Vec::with_capacity(order.len());
+        let mut page_writes = Vec::with_capacity(order.len());
+
+        for &old_id in &order {
+            let new_id = if self.committed_pages.contains(old_id) {
+                let fresh = self.alloc_cow_page(&pending_pages)?;
+                superseded_pages.push(old_id);
+                fresh
+            } else {
+                self.uncommitted_pages.remove(&old_id);
+                old_id
+            };
+            remap.insert(old_id, new_id);
+            pending_pages.push(new_id);
+            self.pending_pages.insert(new_id);
+        }
+
+        for &old_id in &order {
+            let new_id = remap[&old_id];
+            if new_id != old_id {
+                self.cache.rekey_page(old_id, new_id);
+            }
+            let page = self.cache.get_mut_dirty(new_id, new_checkpoint_seq).unwrap();
+            page.page_id = new_id;
+            page.page_gen = new_manifest_gen;
+            if let NodeKind::Internal { children, .. } = &mut page.kind {
+                for c in children.iter_mut() {
+                    if let Some(&mapped) = remap.get(c) {
+                        *c = mapped;
+                    }
+                }
+            }
+            let bytes = page.encode()?;
+            page_writes.push((self.layout.page_dev_off(new_id), bytes));
+            written_pages.push(new_id);
+        }
+
+        let new_root_page = if self.root_page == EMPTY_PAGE {
+            EMPTY_PAGE
+        } else {
+            *remap.get(&self.root_page).unwrap_or(&self.root_page)
+        };
+        self.root_page = new_root_page;
+
+        let manifest = Manifest {
+            manifest_gen: new_manifest_gen,
+            root_page: new_root_page,
+            wal_checkpoint_seq: new_checkpoint_seq,
+            wal_tail_off: self.wal_write_off,
+            free_list_head: self.committed_pages.first_unset(0).unwrap_or(EMPTY_PAGE),
+        };
+        let manifest_write = (new_slot.offset(), manifest.encode());
+
+        self.inflight_cow = Some(InflightCow {
+            new_manifest_gen,
+            new_root_page,
+            new_checkpoint_seq,
+            new_slot,
+            written_pages,
+            pending_pages,
+            superseded_pages,
+        });
+
+        Ok(Some(CowFlush {
+            page_writes,
+            manifest_write,
+            new_checkpoint_seq,
+        }))
+    }
+
+    fn collect_dirty_postorder(&self, page_id: u32, dirty_set: &HashSet<u32>, out: &mut Vec<u32>) {
+        if !dirty_set.contains(&page_id) {
+            return;
+        }
+        if let Some(entry) = self.cache.peek(page_id) {
+            if let NodeKind::Internal { children, .. } = &entry.page.kind {
+                for &c in children {
+                    self.collect_dirty_postorder(c, dirty_set, out);
+                }
+            }
+            out.push(page_id);
+        }
+    }
+
+    /// Completes an in-flight CoW flush after both `page_writes` and `manifest_write`
+    /// are durable on disk. Reclaims superseded pages and advances `wal_checkpoint_seq`.
+    pub fn complete_cow_flush(&mut self, new_checkpoint_seq: u64) {
+        let Some(cow) = self.inflight_cow.take() else {
+            return;
+        };
+        debug_assert_eq!(cow.new_checkpoint_seq, new_checkpoint_seq);
+
+        for pid in cow.pending_pages {
+            self.pending_pages.remove(&pid);
+            self.committed_pages.insert(pid);
+        }
+        for pid in cow.superseded_pages {
+            self.committed_pages.remove(pid);
+            self.cache.remove(pid);
+        }
+        for pid in cow.written_pages {
+            self.cache.mark_clean(pid, cow.new_manifest_gen);
+        }
+
+        self.active_slot = cow.new_slot;
+        self.manifest_gen = cow.new_manifest_gen;
+        self.committed_root_page = cow.new_root_page;
+        self.wal_checkpoint_seq = cow.new_checkpoint_seq;
+        self.cache.evict_if_needed();
+    }
+
+    fn alloc_uncommitted_page(&mut self) -> io::Result<u32> {
+        let count = self.layout.page_count;
+        for step in 0..count {
+            let pid = (self.alloc_cursor + step) % count;
+            if !self.committed_pages.contains(pid)
+                && !self.pending_pages.contains(&pid)
+                && !self.uncommitted_pages.contains(&pid)
+                && !self.cache.contains(pid)
+            {
+                self.alloc_cursor = (pid + 1) % count;
+                return Ok(pid);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "no free pages available in shard region",
+        ))
+    }
+
+    fn alloc_cow_page(&mut self, extra_used: &[u32]) -> io::Result<u32> {
+        let count = self.layout.page_count;
+        for step in 0..count {
+            let pid = (self.alloc_cursor + step) % count;
+            if !self.committed_pages.contains(pid)
+                && !self.pending_pages.contains(&pid)
+                && !self.uncommitted_pages.contains(&pid)
+                && !extra_used.contains(&pid)
+            {
+                self.alloc_cursor = (pid + 1) % count;
+                return Ok(pid);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "no free pages available for CoW flush",
+        ))
+    }
+}
+
+fn find_leaf_split_index(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let total: usize = entries.iter().map(|(k, v)| 6 + k.len() + v.len()).sum();
+    let half = total / 2;
+    let mut acc = 0usize;
+    for (i, (k, v)) in entries.iter().enumerate() {
+        acc += 6 + k.len() + v.len();
+        if acc >= half {
+            return i.clamp(1, entries.len() - 1);
+        }
+    }
+    entries.len() / 2
+}

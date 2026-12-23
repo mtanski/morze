@@ -1,0 +1,9 @@
+[package]
+name = "morze-mdb"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Sans-IO CoW B+Tree + Delta WAL + Periodic Flush metadata engine for Morze"
+
+[dependencies]
+crc32fast = "1.5"
