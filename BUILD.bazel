@@ -68,6 +68,7 @@ filegroup(
         "//cnode:doc_sources",
         "//diskio:doc_sources",
         "//laneio:doc_sources",
+        "//lfsnode:doc_sources",
         "//proto/cnode:doc_sources",
         "//proto/lfsnode:doc_sources",
         "//reactor:doc_sources",

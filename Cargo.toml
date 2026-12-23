@@ -17,6 +17,7 @@ members = [
     "cnode",
     "diskio",
     "laneio",
+    "lfsnode",
     "proto/cnode",
     "proto/lfsnode",
     "reactor",

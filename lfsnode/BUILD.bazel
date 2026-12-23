@@ -1,0 +1,70 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob(
+        ["**/*.rs"],
+        exclude = ["target/**"],
+    ) + ["Cargo.toml"],
+)
+
+_LFSNODE_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_LFSNODE_DEPS = [
+    "//blocks/log",
+    "//blocks/lsm",
+    "//client/cnode",
+    "//client/snode",
+    "//proto/cnode",
+    "//proto/lfsnode",
+    "@crates//:capnp",
+    "@crates//:crc32fast",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:thiserror",
+]
+
+rust_library(
+    name = "lfsnode_lib",
+    crate_name = "lfsnode",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = _LFSNODE_DEPS,
+)
+
+rust_test(
+    name = "lfsnode_unit_test",
+    crate = ":lfsnode_lib",
+)
+
+morze_integration_test(
+    name = "battle_sim_test",
+    srcs = ["tests/battle_sim.rs"],
+    aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "lsm_store_tests",
+    srcs = ["tests/lsm_store_tests.rs"],
+    aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "sim_harness_test",
+    srcs = ["tests/sim_harness.rs"],
+    aliases = _LFSNODE_ALIASES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
