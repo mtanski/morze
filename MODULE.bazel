@@ -63,6 +63,7 @@ crate.from_cargo(
         "//diskio:Cargo.toml",
         "//laneio:Cargo.toml",
         "//proto/cnode:Cargo.toml",
+        "//proto/lfsnode:Cargo.toml",
         "//reactor:Cargo.toml",
         "//shinkansen:Cargo.toml",
         "//snode:Cargo.toml",
