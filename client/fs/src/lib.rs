@@ -79,13 +79,27 @@ impl AppendHandle {
         if self.chunk_offset > 0 && self.chunk_offset + data.len() as u64 > self.max_chunk_bytes {
             self.rollover(fs)?;
         }
-        let new_len = fs.snode.append_replicated(
+        let new_len = match fs.snode.append_replicated(
             self.pool_id,
             self.chunk_id,
             self.chunk_offset,
             data,
             &self.protection,
-        )?;
+        ) {
+            Ok(len) => len,
+            Err(err) if is_rollover_on_degraded_err(&err) => {
+                let _ = fs.snode.refresh_map();
+                self.rollover_on_degraded(fs)?;
+                fs.snode.append_replicated(
+                    self.pool_id,
+                    self.chunk_id,
+                    self.chunk_offset,
+                    data,
+                    &self.protection,
+                )?
+            }
+            Err(err) => return Err(err.into()),
+        };
         self.chunk_offset = new_len;
         if self.commit_mode == AppendCommitMode::PerFlush {
             self.flush_meta(fs)?;
@@ -148,6 +162,21 @@ impl AppendHandle {
         self.flush_meta(fs)?;
         fs.snode
             .seal_replicated(self.pool_id, self.chunk_id, &self.protection)?;
+        self.seal_and_open_next_chunk(fs)
+    }
+
+    fn rollover_on_degraded(&mut self, fs: &mut FsClient) -> Result<(), FsClientError> {
+        if self.chunk_offset > self.committed_len {
+            self.flush_meta(fs)?;
+        }
+        // Best-effort seal on the old chunk; it may be degraded or missing.
+        let _ = fs
+            .snode
+            .seal_replicated(self.pool_id, self.chunk_id, &self.protection);
+        self.seal_and_open_next_chunk(fs)
+    }
+
+    fn seal_and_open_next_chunk(&mut self, fs: &mut FsClient) -> Result<(), FsClientError> {
         match fs.call_shard(
             self.shard_id,
             FsRequest::SealFile {
@@ -401,7 +430,7 @@ impl FsClient {
     /// Initialize the root filesystem shard (`shard 0`, inode `1`) in `cnode` KV.
     pub fn init_root(&mut self, meta_pool_id: PoolId) -> Result<(), FsClientError> {
         let coord = CnodeCoordClient::from_anchor(&self.anchor)?;
-        let _ = shard_table::init_fs_root(&coord, meta_pool_id, ROOT_INODE_ID)
+        shard_table::init_fs_root(&coord, meta_pool_id, ROOT_INODE_ID)
             .map_err(|e| FsClientError::Fs(e.to_string()))?;
         Ok(())
     }
@@ -844,7 +873,7 @@ impl FsClient {
         let commit_mode = opts.commit_mode.unwrap_or(resolved.commit_mode);
         let max_chunk_bytes = opts
             .max_chunk_bytes
-            .or_else(|| match resolved.default_write_mode {
+            .or(match resolved.default_write_mode {
                 Some(WriteMode::TailAppend { max_chunk_bytes }) => Some(max_chunk_bytes),
                 _ => None,
             })
@@ -1445,9 +1474,9 @@ impl FsClient {
         op: u8,
         payload: &[u8],
     ) -> Result<Vec<u8>, FsClientError> {
-        if !self.sessions.contains_key(&addr) {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.sessions.entry(addr) {
             let session = open_session(addr)?;
-            self.sessions.insert(addr, session);
+            e.insert(session);
         }
         let session = self.sessions.get_mut(&addr).expect("session inserted");
 
@@ -1547,6 +1576,17 @@ pub(crate) fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
             m: *m,
             stripe_unit: *stripe_unit,
         },
+    }
+}
+
+fn is_rollover_on_degraded_err(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::QuorumNotReached { .. } => true,
+        SnodeClientError::Rpc { code, .. } => {
+            *code == shinkansen::rpc::dispatch::CODE_NOT_FOUND
+                || *code == morze_snode_client::CODE_SEALED
+        }
+        _ => false,
     }
 }
 
