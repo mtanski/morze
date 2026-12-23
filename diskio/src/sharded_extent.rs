@@ -685,11 +685,37 @@ pub struct LaneExtentStore {
     alloc_unit_bytes: u64,
     dev_scratch: Vec<crate::device::DevCompletion>,
     read_fixed_copyout_ops: u64,
+    flush_policy: FlushPolicy,
+    dirty: bool,
+    last_sync: std::time::Instant,
 }
 
 impl LaneExtentStore {
     pub fn lane(&self) -> usize {
         self.lane
+    }
+
+    pub fn set_flush_policy(&mut self, policy: FlushPolicy) {
+        self.flush_policy = policy;
+    }
+
+    pub fn flush_policy(&self) -> FlushPolicy {
+        self.flush_policy
+    }
+
+    /// Flush dirty writes when `FlushPolicy::Durable { commit_ms }` is active
+    /// and at least `commit_ms` has elapsed since the last sync.
+    pub fn maybe_group_commit(&mut self) -> io::Result<()> {
+        if let FlushPolicy::Durable { commit_ms } = self.flush_policy {
+            if self.dirty
+                && self.last_sync.elapsed() >= std::time::Duration::from_millis(commit_ms)
+            {
+                self.flush_file_data()?;
+                self.dirty = false;
+                self.last_sync = std::time::Instant::now();
+            }
+        }
+        Ok(())
     }
 
     pub fn shard_ids(&self) -> &[u16] {
@@ -932,13 +958,49 @@ impl LaneExtentStore {
         self.seal_in_pool(shard, 0, chunk_id)
     }
 
-    fn sync_write_at(&self, shard: u16, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn flush_file_data(&self) -> io::Result<()> {
+        if self.dev.attached() {
+            if let Some(&sid) = self.shard_ids.first() {
+                self.shard(sid)?.file.sync_data()?;
+            }
+            Ok(())
+        } else {
+            self.dev.sync()
+        }
+    }
+
+    fn sync_write_at(&mut self, shard: u16, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.dev.attached() {
             let sh = self.shard(shard)?;
             sh.file.write_all_at(data, offset)?;
-            sh.file.sync_data()
+            match self.flush_policy {
+                FlushPolicy::Fsync => {
+                    sh.file.sync_data()?;
+                    self.dirty = false;
+                    self.last_sync = std::time::Instant::now();
+                }
+                FlushPolicy::Plp => {}
+                FlushPolicy::Delayed | FlushPolicy::Durable { .. } => {
+                    self.dirty = true;
+                }
+            }
+            Ok(())
         } else {
-            self.dev.write_all_sync(offset, data)
+            match self.flush_policy {
+                FlushPolicy::Fsync => {
+                    self.dev.write_all_sync(offset, data)?;
+                    self.dirty = false;
+                    self.last_sync = std::time::Instant::now();
+                }
+                FlushPolicy::Plp => {
+                    self.shard(shard)?.file.write_all_at(data, offset)?;
+                }
+                FlushPolicy::Delayed | FlushPolicy::Durable { .. } => {
+                    self.shard(shard)?.file.write_all_at(data, offset)?;
+                    self.dirty = true;
+                }
+            }
+            Ok(())
         }
     }
 
@@ -950,11 +1012,23 @@ impl LaneExtentStore {
         }
     }
 
-    fn sync_data_for(&self, shard: u16) -> io::Result<()> {
-        if self.dev.attached() {
-            self.shard(shard)?.file.sync_data()
-        } else {
-            self.dev.sync()
+    fn sync_data_for(&mut self, shard: u16) -> io::Result<()> {
+        match self.flush_policy {
+            FlushPolicy::Fsync => {
+                if self.dev.attached() {
+                    self.shard(shard)?.file.sync_data()?;
+                } else {
+                    self.dev.sync()?;
+                }
+                self.dirty = false;
+                self.last_sync = std::time::Instant::now();
+                Ok(())
+            }
+            FlushPolicy::Plp => Ok(()),
+            FlushPolicy::Delayed | FlushPolicy::Durable { .. } => {
+                self.dirty = true;
+                Ok(())
+            }
         }
     }
 
@@ -1064,9 +1138,14 @@ impl LaneExtentStore {
         ids
     }
 
-    /// Flush the underlying block device.
-    pub fn sync(&self) -> io::Result<()> {
-        self.dev.sync()
+    /// Flush the underlying block device when dirty or under `FlushPolicy::Fsync`.
+    pub fn sync(&mut self) -> io::Result<()> {
+        if self.dirty || self.flush_policy == FlushPolicy::Fsync {
+            self.flush_file_data()?;
+            self.dirty = false;
+            self.last_sync = std::time::Instant::now();
+        }
+        Ok(())
     }
 
     /// Attach the lane's shared `laneio` ring to this store's `BlockDevice`.
@@ -1279,6 +1358,9 @@ pub fn open_lanes(
             alloc_unit_bytes: sb.alloc_unit_bytes,
             dev_scratch: Vec::new(),
             read_fixed_copyout_ops: 0,
+            flush_policy: FlushPolicy::Fsync,
+            dirty: false,
+            last_sync: std::time::Instant::now(),
         });
     }
 
@@ -1692,6 +1774,89 @@ mod tests {
         assert_eq!(report.chunk_count, 3);
         assert_eq!(report.used_units, 3);
         assert_eq!(report.free_units, 13);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn flush_policies_and_group_commit_persist_across_reopen() {
+        let path = temp_path("flush_policies");
+        let _sb = format_extent_store(&path, &test_fmt()).expect("format");
+
+        let cases = [
+            (0u16, 101u128, FlushPolicy::Fsync, vec![0x11u8; 4096]),
+            (1u16, 102u128, FlushPolicy::Plp, vec![0x22u8; 4096]),
+            (2u16, 103u128, FlushPolicy::Delayed, vec![0x33u8; 4096]),
+            (
+                3u16,
+                104u128,
+                FlushPolicy::Durable { commit_ms: 20 },
+                vec![0x44u8; 4096],
+            ),
+        ];
+
+        {
+            let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+            let store = &mut lanes[0];
+            assert_eq!(store.flush_policy(), FlushPolicy::Fsync);
+
+            for (shard, cid, policy, payload) in &cases {
+                store.set_flush_policy(*policy);
+                assert_eq!(store.flush_policy(), *policy);
+                store.create(*shard, *cid).unwrap();
+                store.append(*shard, *cid, 0, payload).unwrap();
+                store.seal(*shard, *cid).unwrap();
+
+                match policy {
+                    FlushPolicy::Fsync | FlushPolicy::Plp => {
+                        assert!(!store.dirty, "dirty must be false for {policy:?}");
+                    }
+                    FlushPolicy::Delayed => {
+                        assert!(store.dirty, "dirty must be true for Delayed");
+                        store.maybe_group_commit().unwrap();
+                        assert!(store.dirty, "Delayed does not auto-sync on maybe_group_commit");
+                        store.sync().unwrap();
+                        assert!(!store.dirty, "sync must clear dirty");
+                    }
+                    FlushPolicy::Durable { commit_ms } => {
+                        assert!(store.dirty, "dirty must be true for Durable");
+                        // Immediately calling maybe_group_commit before timer elapses stays dirty.
+                        store.maybe_group_commit().unwrap();
+                        if store.last_sync.elapsed() < std::time::Duration::from_millis(*commit_ms) {
+                            assert!(store.dirty);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(*commit_ms + 10));
+                        store.maybe_group_commit().unwrap();
+                        assert!(!store.dirty, "maybe_group_commit must flush after commit_ms");
+                    }
+                }
+            }
+
+            // Verify writes are readable immediately before reopen.
+            for (shard, cid, _, payload) in &cases {
+                assert_eq!(store.read_range(*shard, *cid, 0, payload.len()).unwrap(), *payload);
+            }
+
+            store.sync().unwrap();
+            drop(lanes);
+            mgr.shutdown();
+        }
+
+        // Reopen and verify all chunks persisted across policies.
+        {
+            let (mgr, lanes) = open_lanes(&path, 1).expect("reopen");
+            let store = &lanes[0];
+            for (shard, cid, _, payload) in &cases {
+                assert_eq!(store.read_range(*shard, *cid, 0, payload.len()).unwrap(), *payload);
+            }
+            drop(lanes);
+            mgr.shutdown();
+        }
+
+        let report = fsck_extent_store(&path).expect("fsck");
+        assert_eq!(report.chunk_count, 4);
+        assert_eq!(report.used_units, 4);
+        assert_eq!(report.free_units, 12);
 
         let _ = std::fs::remove_file(path);
     }

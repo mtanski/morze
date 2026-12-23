@@ -284,6 +284,12 @@ impl FsBackend for ExtentFs {
             let st = self.state_mut();
             st.store.submit_pending_now();
             Self::harvest_inner(st);
+            if matches!(
+                st.store.flush_policy(),
+                diskio::FlushPolicy::Durable { .. } | diskio::FlushPolicy::Delayed
+            ) {
+                st.store.maybe_group_commit()?;
+            }
             return Ok(());
         }
         self.state_mut().store.sync()
@@ -351,7 +357,7 @@ impl FsBackend for SharedHddFs {
 
     fn flush(&self) -> io::Result<()> {
         let drives = self.drives_mut();
-        for (_mgr, st) in drives.iter() {
+        for (_mgr, st) in drives.iter_mut() {
             st.sync()?;
         }
         Ok(())

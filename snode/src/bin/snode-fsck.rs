@@ -32,7 +32,7 @@ use diskio::{
 };
 use snode::hex_of;
 
-const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|format-extent|populate-extent|check-extent> <image> [args]
+const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|format-extent|populate-extent|check-extent|extent-format|extent-fsck> <image> [args]
   format          <image> [--gib N]     create/format an image (25 GiB default)
   check           <image> [--repair]    verify superblocks, records, commits, index
   compact         <image>               compact/GC sealed segments offline and verify
@@ -41,7 +41,9 @@ const USAGE: &str = "usage: snode-fsck <format|check|compact|list|get|extract|fo
   extract         <image> <dir>         write all chunks as <dir>/<hex> files
   format-extent   <image> [--class nvme|zns|cmrhdd|hmsmr] [--shards M] [--unit-mib N] [--units N] [--meta-mib N]
   populate-extent <image> [--chunks N] [--size BYTES]
-  check-extent    <image>               verify MZEX superblocks, shards, and disjoint UnitIds";
+  check-extent    <image>               verify MZEX superblocks, shards, and disjoint UnitIds
+  extent-format   <image> [--size-mb N] [--shards M] [--unit-kb K]
+  extent-fsck     <image>               verify MZEX superblocks, shards, and disjoint UnitIds";
 
 fn ro_cfg(image: &str) -> DeviceConfig {
     DeviceConfig {
@@ -350,7 +352,7 @@ fn main() -> ExitCode {
                 Err(e) => err_exit(&e),
             }
         }
-        "check-extent" => {
+        "check-extent" | "extent-fsck" => {
             let Some(image) = args.get(1) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -364,6 +366,79 @@ fn main() -> ExitCode {
                         r.chunk_count,
                         r.used_units,
                         r.free_units
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => err_exit(&e),
+            }
+        }
+        "extent-format" => {
+            let Some(image) = args.get(1) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let mut size_mb: u64 = 64;
+            let mut shard_count: Option<u16> = None;
+            let mut unit_kb: u64 = 4096;
+            let mut rest = &args[2..];
+            while let [flag, val, tail @ ..] = rest {
+                match flag.as_str() {
+                    "--size-mb" => match val.parse::<u64>() {
+                        Ok(n) if n > 0 => size_mb = n,
+                        _ => {
+                            eprintln!("snode-fsck: invalid --size-mb {val:?}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--shards" => match val.parse::<u16>() {
+                        Ok(m) if m > 0 => shard_count = Some(m),
+                        _ => {
+                            eprintln!("snode-fsck: invalid --shards {val:?}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--unit-kb" => match val.parse::<u64>() {
+                        Ok(k) if k > 0 && k % 4 == 0 => unit_kb = k,
+                        _ => {
+                            eprintln!("snode-fsck: invalid --unit-kb {val:?} (must be positive multiple of 4)");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            let unit_count_u64 = (size_mb * 1024) / unit_kb;
+            if unit_count_u64 == 0 || unit_count_u64 > u32::MAX as u64 {
+                eprintln!(
+                    "snode-fsck: --size-mb {size_mb} with --unit-kb {unit_kb} produces invalid unit_count {unit_count_u64}"
+                );
+                return ExitCode::from(2);
+            }
+            match format_extent_store(
+                &PathBuf::from(image),
+                &ExtentFormatConfig {
+                    device_class: DeviceClass::Nvme,
+                    shard_count,
+                    alloc_unit_bytes: unit_kb * 1024,
+                    unit_count: unit_count_u64 as u32,
+                    shard_meta_len: 8 * 1024 * 1024,
+                },
+            ) {
+                Ok(sb) => {
+                    println!(
+                        "formatted extent store {image}: shards={} unit={}B units={} total={}B",
+                        sb.shard_count,
+                        sb.alloc_unit_bytes,
+                        sb.unit_count,
+                        sb.total_bytes()
                     );
                     ExitCode::SUCCESS
                 }

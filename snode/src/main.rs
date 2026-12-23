@@ -922,6 +922,14 @@ fn main() {
     install_signal_handlers();
 
     let cli = Cli::parse();
+    let flush_policy = match cli.device_flush {
+        DeviceFlushArg::Delayed => FlushPolicy::Delayed,
+        DeviceFlushArg::Fsync => FlushPolicy::Fsync,
+        DeviceFlushArg::Plp => FlushPolicy::Plp,
+        DeviceFlushArg::Durable => FlushPolicy::Durable {
+            commit_ms: cli.durable_commit_ms,
+        },
+    };
 
     if cli.extent_device.is_some() || (cli.mem && cli.lanes > 1) {
         let ip: std::net::IpAddr = match cli.bind_ip.parse() {
@@ -985,13 +993,20 @@ fn main() {
                     sb.shard_count,
                     sb.unit_count as u64 * sb.alloc_unit_bytes,
                 );
-                let (mgr, stores) = match diskio::open_lanes(extent_path, k) {
+                let (mgr, mut stores) = match diskio::open_lanes(extent_path, k) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("snode: cannot open extent device {extent_path:?}: {e}");
                         std::process::exit(1);
                     }
                 };
+                for st in &mut stores {
+                    st.set_flush_policy(flush_policy);
+                }
+                eprintln!(
+                    "snode: extent device {} flush_policy={flush_policy:?}",
+                    extent_path.display()
+                );
                 let fses = stores
                     .into_iter()
                     .map(|st| Arc::new(snode::extent_fs::ExtentFs::new(st, shard_count)) as Arc<dyn snode::FsBackend>)
@@ -1211,7 +1226,13 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            drives.push((mgr, stores.remove(0)));
+            let mut st = stores.remove(0);
+            st.set_flush_policy(flush_policy);
+            eprintln!(
+                "snode: shared hdd {} flush_policy={flush_policy:?}",
+                p.display()
+            );
+            drives.push((mgr, st));
         }
         let fs = Arc::new(snode::extent_fs::SharedHddFs::new(drives)) as Arc<dyn snode::FsBackend>;
         let mtu = cli.mtu.unwrap_or(9000);
