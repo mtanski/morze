@@ -12,8 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, PoolId, ProtectionSpec};
+use morze_lsm::{LsmManifest, SST_FOOTER_SIZE};
 
 use crate::log_bridge::load_manifest_from_map;
+use crate::lsm_store::load_lsm_manifest_from_map;
 use crate::model::{DirEntry, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
@@ -45,6 +47,21 @@ pub enum FsckIssue {
     },
     LeakedMetaChunk { pool_id: PoolId, chunk_id: ChunkId },
     LeakedDataChunk { pool_id: PoolId, chunk_id: ChunkId },
+    InvalidLsmManifest { shard_id: FsShardId, err: String },
+    MissingSstChunk {
+        shard_id: FsShardId,
+        sst_id: u64,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+    },
+    TruncatedSstChunk {
+        shard_id: FsShardId,
+        sst_id: u64,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        need: u64,
+        have: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +87,98 @@ fn fs_prot_to_cnode(p: &FsProtectionSpec) -> ProtectionSpec {
         },
         FsProtectionSpec::Compose { tail, .. } => fs_prot_to_cnode(tail),
     }
+}
+
+/// Validate an [`LsmManifest`] against `store` and return all live SST chunk IDs.
+pub fn check_lsm_manifest(
+    shard_id: FsShardId,
+    pool_id: PoolId,
+    manifest: &LsmManifest,
+    store: &dyn ShardStore,
+    sst_protection: &ProtectionSpec,
+    report: &mut FsckReport,
+) -> BTreeSet<ChunkId> {
+    let mut live_chunks = BTreeSet::new();
+    if manifest.levels.is_empty() {
+        report.issues.push(FsckIssue::InvalidLsmManifest {
+            shard_id,
+            err: "manifest has no levels".into(),
+        });
+        return live_chunks;
+    }
+
+    let mut seen_ssts = BTreeSet::new();
+    for (level_idx, level) in manifest.levels.iter().enumerate() {
+        let mut prev_max: Option<&[u8]> = None;
+        for meta in level {
+            if !seen_ssts.insert(meta.sst_id) {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!("duplicate sst_id {}", meta.sst_id),
+                });
+            }
+            if meta.sst_id >= manifest.next_sst_id {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!(
+                        "sst_id {} >= next_sst_id {}",
+                        meta.sst_id, manifest.next_sst_id
+                    ),
+                });
+            }
+            if meta.min_key > meta.max_key {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!("sst {} has min_key > max_key", meta.sst_id),
+                });
+            }
+            if level_idx > 0 {
+                if let Some(prev) = prev_max {
+                    if meta.min_key.as_slice() <= prev {
+                        report.issues.push(FsckIssue::InvalidLsmManifest {
+                            shard_id,
+                            err: format!(
+                                "overlapping keys in L{level_idx} before sst {}",
+                                meta.sst_id
+                            ),
+                        });
+                    }
+                }
+                prev_max = Some(meta.max_key.as_slice());
+            }
+            if meta.footer_off.saturating_add(SST_FOOTER_SIZE as u64) > meta.size_bytes {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: format!("sst {} footer extends past size_bytes", meta.sst_id),
+                });
+            }
+
+            let cid = u128::from(meta.chunk_id);
+            live_chunks.insert(cid);
+            match store.chunk_len_protected(pool_id, cid, sst_protection) {
+                Ok(have) if have < meta.size_bytes => {
+                    report.issues.push(FsckIssue::TruncatedSstChunk {
+                        shard_id,
+                        sst_id: meta.sst_id,
+                        pool_id,
+                        chunk_id: cid,
+                        need: meta.size_bytes,
+                        have,
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    report.issues.push(FsckIssue::MissingSstChunk {
+                        shard_id,
+                        sst_id: meta.sst_id,
+                        pool_id,
+                        chunk_id: cid,
+                    });
+                }
+            }
+        }
+    }
+    live_chunks
 }
 
 pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckReport {
@@ -121,6 +230,34 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                     .entry(seg.pool_id)
                     .or_default()
                     .insert(seg.chunk_id);
+            }
+        }
+        match load_lsm_manifest_from_map(&map, shard_id) {
+            Ok(Some(lsm_manifest)) => {
+                let sst_prot = map
+                    .pools
+                    .get(&rec.meta_pool_id)
+                    .map(|p| p.policy.default_protection)
+                    .unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 });
+                let live_sst_chunks = check_lsm_manifest(
+                    shard_id,
+                    rec.meta_pool_id,
+                    &lsm_manifest,
+                    store,
+                    &sst_prot,
+                    &mut report,
+                );
+                referenced_meta
+                    .entry(rec.meta_pool_id)
+                    .or_default()
+                    .extend(live_sst_chunks);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                report.issues.push(FsckIssue::InvalidLsmManifest {
+                    shard_id,
+                    err: e.to_string(),
+                });
             }
         }
 

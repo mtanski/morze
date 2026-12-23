@@ -7,6 +7,7 @@
 pub mod cnode_coord;
 pub mod fsck;
 pub mod log_bridge;
+pub mod lsm_store;
 pub mod model;
 pub mod server;
 pub mod shard;
@@ -17,7 +18,13 @@ pub mod wal;
 pub mod wire;
 
 pub use cnode_coord::CnodeCoordClient;
-pub use fsck::{check_cluster, FsckIssue, FsckReport};
+pub use fsck::{check_cluster, check_lsm_manifest, FsckIssue, FsckReport};
+pub use lsm_store::{
+    cas_lsm_manifest, decode_dirent_key, decode_inode_key, decode_lsm_manifest, dirent_key,
+    dirent_prefix, encode_lsm_manifest, format_protection_spec, inode_key,
+    load_lsm_manifest_from_map, lsm_manifest_key, parse_protection_spec, CompactionOutcome,
+    LsmMetadataStore, LsmStoreConfig, KEY_PREFIX_DIRENT, KEY_PREFIX_INODE,
+};
 pub use model::{
     CompressionMode, DirEntry, DirSettings, FileExtent, FsError, FsProtectionSpec, Inode,
     InodeKind, InodeMeta, ResolvedDirSettings, WriteMode,

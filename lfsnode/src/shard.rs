@@ -549,6 +549,7 @@ impl ShardEngine {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mkdir(
         &mut self,
         parent: InodeId,
@@ -586,6 +587,7 @@ impl ShardEngine {
         Ok(inode)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &mut self,
         parent: InodeId,
@@ -970,6 +972,7 @@ impl ShardEngine {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn collect_subtree(
         &self,
         root: InodeId,

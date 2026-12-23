@@ -28,6 +28,15 @@ pub enum CoordError {
 /// in-memory fault-injecting store in simulation).
 pub trait ShardStore {
     fn put_chunk(&self, pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Result<(), StoreError>;
+    fn put_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        _protection: &ProtectionSpec,
+    ) -> Result<(), StoreError> {
+        self.put_chunk(pool_id, chunk_id, data)
+    }
     fn append_chunk(
         &self,
         pool_id: PoolId,
@@ -36,6 +45,14 @@ pub trait ShardStore {
         data: &[u8],
     ) -> Result<u64, StoreError>;
     fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError>;
+    fn get_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        _protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.get_chunk(pool_id, chunk_id)
+    }
     fn get_range(
         &self,
         pool_id: PoolId,
@@ -43,7 +60,25 @@ pub trait ShardStore {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, StoreError>;
+    fn get_range_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+        _protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.get_range(pool_id, chunk_id, offset, len)
+    }
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError>;
+    fn delete_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        _protection: &ProtectionSpec,
+    ) -> Result<(), StoreError> {
+        self.delete_chunk(pool_id, chunk_id)
+    }
     fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
     fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError>;
     fn chunk_len_protected(

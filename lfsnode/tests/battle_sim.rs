@@ -278,6 +278,7 @@ impl RefFs {
         resolved
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mkdir(
         &mut self,
         parent: InodeId,
@@ -310,6 +311,7 @@ impl RefFs {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         &mut self,
         parent: InodeId,

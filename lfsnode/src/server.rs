@@ -171,9 +171,9 @@ impl LfsServer {
         }));
 
         let coord = CnodeCoordClient::from_anchor(&config.anchor)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         let store = SnodeShardStore::from_anchor(&config.anchor)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         let registered = Self::try_register(&coord, config.id, local_addr);
 

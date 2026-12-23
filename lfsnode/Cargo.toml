@@ -11,6 +11,7 @@ cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 crc32fast = "1"
 morze-cnode-client = { path = "../client/cnode" }
 morze-log = { path = "../blocks/log" }
+morze-lsm = { path = "../blocks/lsm" }
 morze-snode-client = { path = "../client/snode" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

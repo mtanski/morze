@@ -86,6 +86,23 @@ impl ShardStore for SnodeShardStore {
             .map_err(Self::map_err)
     }
 
+    fn put_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<(), StoreError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .borrow_mut()
+            .put_protected(pool_id, chunk_id, data, protection)
+            .map(|_| ())
+            .map_err(Self::map_err)
+    }
+
     fn append_chunk(
         &self,
         pool_id: PoolId,
@@ -106,6 +123,25 @@ impl ShardStore for SnodeShardStore {
             .inner
             .borrow_mut()
             .get_replicated(pool_id, chunk_id, &prot)
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(ref e) if Self::is_not_found(e) => {
+                Err(StoreError::NotFound { pool_id, chunk_id })
+            }
+            Err(e) => Err(Self::map_err(e)),
+        }
+    }
+
+    fn get_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, StoreError> {
+        match self
+            .inner
+            .borrow_mut()
+            .get_protected(pool_id, chunk_id, protection)
         {
             Ok(bytes) => Ok(bytes),
             Err(ref e) if Self::is_not_found(e) => {
@@ -138,11 +174,47 @@ impl ShardStore for SnodeShardStore {
         }
     }
 
+    fn get_range_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: usize,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, StoreError> {
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| StoreError::Io(format!("get_range len {len} exceeds u32::MAX")))?;
+        match self
+            .inner
+            .borrow_mut()
+            .get_range_protected(pool_id, chunk_id, offset, len_u32, protection)
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(ref e) if Self::is_not_found(e) => {
+                Err(StoreError::NotFound { pool_id, chunk_id })
+            }
+            Err(e) => Err(Self::map_err(e)),
+        }
+    }
+
     fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
         let prot = self.protection_for(pool_id);
         self.inner
             .borrow_mut()
             .delete_replicated(pool_id, chunk_id, &prot)
+            .map(|_| ())
+            .map_err(Self::map_err)
+    }
+
+    fn delete_chunk_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .borrow_mut()
+            .delete_protected(pool_id, chunk_id, protection)
             .map(|_| ())
             .map_err(Self::map_err)
     }
@@ -210,26 +282,21 @@ impl ShardStore for SnodeShardStore {
         let mut unique = BTreeSet::new();
         for addr in addrs {
             let mut cursor: ChunkId = 0;
-            loop {
-                match self
-                    .inner
-                    .borrow_mut()
-                    .list_pool_chunks(addr, pool_id, cursor, LIST_LIMIT)
-                {
-                    Ok(batch) => {
-                        if batch.is_empty() {
-                            break;
-                        }
-                        let last = *batch.last().expect("non-empty batch");
-                        let count = batch.len();
-                        unique.extend(batch);
-                        if count < LIST_LIMIT as usize {
-                            break;
-                        }
-                        cursor = last.saturating_add(1);
-                    }
-                    Err(_) => break,
+            while let Ok(batch) = self
+                .inner
+                .borrow_mut()
+                .list_pool_chunks(addr, pool_id, cursor, LIST_LIMIT)
+            {
+                if batch.is_empty() {
+                    break;
                 }
+                let last = *batch.last().expect("non-empty batch");
+                let count = batch.len();
+                unique.extend(batch);
+                if count < LIST_LIMIT as usize {
+                    break;
+                }
+                cursor = last.saturating_add(1);
             }
         }
         Ok(unique.into_iter().collect())
