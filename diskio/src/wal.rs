@@ -55,7 +55,7 @@ pub enum WalRecord {
 }
 
 impl WalRecord {
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Put {
                 pool_id,
@@ -65,16 +65,22 @@ impl WalRecord {
                 crc,
                 extents,
             } => {
+                let slice = extents.as_slice();
+                if slice.len() > u16::MAX as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("WAL Put extent count {} exceeds u16::MAX", slice.len()),
+                    ));
+                }
+                let count = slice.len() as u16;
                 out.push(TAG_PUT);
                 out.extend_from_slice(&pool_id.to_le_bytes());
                 out.extend_from_slice(&chunk_id.to_le_bytes());
                 out.extend_from_slice(&len.to_le_bytes());
                 out.push(*sealed as u8);
                 out.extend_from_slice(&crc.to_le_bytes());
-                let slice = extents.as_slice();
-                let count = slice.len().min(u16::MAX as usize) as u16;
                 out.extend_from_slice(&count.to_le_bytes());
-                for ext in &slice[..count as usize] {
+                for ext in slice {
                     out.extend_from_slice(&ext.offset_blocks.to_le_bytes());
                     out.extend_from_slice(&ext.len_blocks.to_le_bytes());
                 }
@@ -100,6 +106,12 @@ impl WalRecord {
                 out.push(*sealed as u8);
             }
         }
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        self.try_encode_into(out)
+            .expect("WAL record exceeds encoding limits");
     }
 
     pub fn decode_from(buf: &[u8], pos: &mut usize) -> Option<Self> {
@@ -186,15 +198,36 @@ fn read_u128(buf: &[u8], pos: &mut usize) -> Option<u128> {
     Some(u128::from_le_bytes(s.try_into().ok()?))
 }
 
-/// Encode a batch of `WalRecord`s into a 4 KiB-aligned frame appended to `out`.
-pub fn encode_wal_batch(seq: u64, records: &[WalRecord], out: &mut Vec<u8>) -> usize {
+/// Encode a batch of `WalRecord`s into a 4 KiB-aligned frame appended to `out`,
+/// rejecting batches that exceed `u16::MAX` records, `u16::MAX` extents per record,
+/// or `u32::MAX` payload bytes.
+pub fn try_encode_wal_batch(seq: u64, records: &[WalRecord], out: &mut Vec<u8>) -> io::Result<usize> {
+    if records.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("WAL batch record count {} exceeds u16::MAX", records.len()),
+        ));
+    }
     let start = out.len();
     out.resize(start + WAL_HDR_LEN, 0);
     for rec in records {
-        rec.encode_into(out);
+        if let Err(e) = rec.try_encode_into(out) {
+            out.truncate(start);
+            return Err(e);
+        }
     }
-    let payload_len = (out.len() - start - WAL_HDR_LEN) as u32;
-    let count = records.len().min(u16::MAX as usize) as u16;
+    let payload_len_usize = out.len() - start - WAL_HDR_LEN;
+    let payload_len = match u32::try_from(payload_len_usize) {
+        Ok(n) => n,
+        Err(_) => {
+            out.truncate(start);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("WAL batch payload length {payload_len_usize} exceeds u32::MAX"),
+            ));
+        }
+    };
+    let count = records.len() as u16;
 
     out[start..start + 4].copy_from_slice(&WAL_MAGIC);
     out[start + 4] = WAL_VERSION;
@@ -212,17 +245,22 @@ pub fn encode_wal_batch(seq: u64, records: &[WalRecord], out: &mut Vec<u8>) -> u
     let raw_len = WAL_HDR_LEN + payload_len as usize;
     let aligned = raw_len.div_ceil(ALIGN as usize) * ALIGN as usize;
     out.resize(start + aligned, 0);
-    aligned
+    Ok(aligned)
+}
+
+/// Encode a batch of `WalRecord`s into a 4 KiB-aligned frame appended to `out`.
+pub fn encode_wal_batch(seq: u64, records: &[WalRecord], out: &mut Vec<u8>) -> usize {
+    try_encode_wal_batch(seq, records, out).expect("WAL batch exceeds encoding limits")
 }
 
 /// Decode one 4 KiB-aligned WAL batch from `buf`.
-/// Returns `Ok(Some((seq, records, aligned_len)))` on a valid batch,
-/// `Ok(None)` at clean EOF or torn tail.
+/// Returns `Some((seq, records, aligned_len))` on a valid batch,
+/// `None` at clean EOF or torn tail.
 pub fn decode_wal_batch(buf: &[u8]) -> Option<(u64, Vec<WalRecord>, usize)> {
     if buf.len() < WAL_HDR_LEN {
         return None;
     }
-    if buf[0..4] != WAL_MAGIC || buf[4] != WAL_VERSION {
+    if buf[0..4] != WAL_MAGIC || buf[4] != WAL_VERSION || buf[5] != 0 {
         return None;
     }
     let count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
@@ -248,11 +286,14 @@ pub fn decode_wal_batch(buf: &[u8]) -> Option<(u64, Vec<WalRecord>, usize)> {
     for _ in 0..count {
         records.push(WalRecord::decode_from(payload, &mut pos)?);
     }
+    if pos != payload.len() {
+        return None;
+    }
     Some((seq, records, aligned))
 }
 
-/// Replay all valid sequential batches starting at `min_seq` from `buf`.
-/// Stops cleanly at the first invalid/torn batch.
+/// Replay all valid sequential batches strictly after `min_seq` from `buf`.
+/// Stops cleanly at the first invalid/torn or non-increasing batch.
 pub fn replay_wal_region(buf: &[u8], min_seq: u64) -> io::Result<(u64, Vec<WalRecord>, usize)> {
     let mut off = 0usize;
     let mut last_seq = min_seq;
@@ -261,7 +302,7 @@ pub fn replay_wal_region(buf: &[u8], min_seq: u64) -> io::Result<(u64, Vec<WalRe
         let Some((seq, recs, aligned)) = decode_wal_batch(&buf[off..]) else {
             break;
         };
-        if seq < last_seq {
+        if seq <= last_seq {
             break;
         }
         last_seq = seq;

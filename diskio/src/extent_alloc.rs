@@ -653,6 +653,34 @@ impl LaneZoneAllocator {
         }
 
         if remaining > 0 {
+            // Pull additional fresh zone(s) before rolling back on ENOSPC.
+            while remaining > 0 {
+                let Some(uid) = unit_cache.try_alloc() else {
+                    break;
+                };
+                let take = remaining.min(self.zone_blocks);
+                let mut bm = HierarchicalBitmap::new_all_free(self.zone_blocks);
+                bm.mark_used(0, take);
+                let base = self.zone_base_blocks(uid);
+                self.zones.insert(
+                    uid,
+                    ZoneState {
+                        unit_id: uid,
+                        owner_shard: shard,
+                        kind: ZoneKind::FreeExtent,
+                        cursor_blocks: 0,
+                        live_blocks: 0,
+                        sealed: false,
+                        bitmap: Some(bm),
+                    },
+                );
+                self.extent_zones.entry(shard).or_default().push(uid);
+                out.push(Extent::new(base, take));
+                remaining -= take;
+            }
+        }
+
+        if remaining > 0 {
             // Roll back partial allocations cleanly.
             self.free_extents(&out, unit_cache);
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));

@@ -17,7 +17,7 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fixed-size storage unit identifier.
 pub type UnitId = u32;
@@ -162,6 +162,8 @@ pub struct LaneUnitCache {
     standby_target: usize,
     pending_releases: Vec<UnitId>,
     spilled_releases: u64,
+    in_flight_refill: usize,
+    last_refill_at: Option<Instant>,
     tx: rtrb::Producer<LaneToMgr>,
     rx: rtrb::Consumer<MgrToLane>,
 }
@@ -208,6 +210,8 @@ impl LaneUnitCache {
         while let Ok(msg) = self.rx.pop() {
             match msg {
                 MgrToLane::Grant { units } => {
+                    self.in_flight_refill = 0;
+                    self.last_refill_at = None;
                     self.local_standby.extend(units);
                 }
                 MgrToLane::Reclaim { want } => {
@@ -241,12 +245,18 @@ impl LaneUnitCache {
         if want == 0 {
             return true;
         }
-        self.tx
+        let ok = self
+            .tx
             .push(LaneToMgr::Refill {
                 lane: self.lane,
                 want,
             })
-            .is_ok()
+            .is_ok();
+        if ok {
+            self.in_flight_refill = self.in_flight_refill.saturating_add(want);
+            self.last_refill_at = Some(Instant::now());
+        }
+        ok
     }
 
     /// Pop one free `UnitId` from the local standby cache without blocking.
@@ -255,8 +265,20 @@ impl LaneUnitCache {
         self.drain_grants();
         let unit = self.local_standby.pop_front();
         if self.local_standby.len() < self.standby_target {
-            let want = self.standby_target - self.local_standby.len();
-            let _ = self.request_refill(want);
+            let have = self.local_standby.len().saturating_add(self.in_flight_refill);
+            if have < self.standby_target {
+                let want = self.standby_target - have;
+                let _ = self.request_refill(want);
+            } else if self.in_flight_refill > 0
+                && self
+                    .last_refill_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1))
+            {
+                self.in_flight_refill = 0;
+                self.last_refill_at = None;
+                let want = self.standby_target - self.local_standby.len();
+                let _ = self.request_refill(want);
+            }
         }
         unit
     }
@@ -382,6 +404,8 @@ impl UnitManagerHandle {
                 standby_target: cfg.standby_target,
                 pending_releases: Vec::new(),
                 spilled_releases: 0,
+                in_flight_refill: 0,
+                last_refill_at: None,
                 tx: to_mgr_tx,
                 rx: to_lane_rx,
             });
@@ -398,6 +422,7 @@ impl UnitManagerHandle {
             .name("unit-manager".to_string())
             .spawn(move || {
                 let mut pending_releases: Vec<UnitId> = Vec::new();
+                let mut retry_discards: VecDeque<(UnitId, u32, Instant)> = VecDeque::new();
                 let lane_count = mgr_channels.len();
                 let mut reclaim_sent = vec![false; lane_count];
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -420,7 +445,14 @@ impl UnitManagerHandle {
                                     reclaim_sent[lane_idx] = false;
                                     let granted = pool.alloc_batch(want);
                                     if !granted.is_empty() {
-                                        let _ = ch.tx.push(MgrToLane::Grant { units: granted });
+                                        if let Err(rtrb::PushError::Full(MgrToLane::Grant {
+                                            units,
+                                        })) = ch.tx.push(MgrToLane::Grant { units: granted })
+                                        {
+                                            for unit in units {
+                                                pool.mark_free(unit);
+                                            }
+                                        }
                                     } else if lane_count > 1 && pending_releases.is_empty() {
                                         starved_lanes.push(lane_idx);
                                     }
@@ -442,6 +474,21 @@ impl UnitManagerHandle {
                         }
                     }
 
+                    // Move due retry discards back into the pending queue.
+                    if !retry_discards.is_empty() {
+                        let now = Instant::now();
+                        let len = retry_discards.len();
+                        for _ in 0..len {
+                            if let Some((unit, attempts, due)) = retry_discards.pop_front() {
+                                if now >= due {
+                                    pending_releases.push(unit);
+                                } else {
+                                    retry_discards.push_back((unit, attempts, due));
+                                }
+                            }
+                        }
+                    }
+
                     // Run a small batch of discards off-lane before returning
                     // units to the free list so Refill requests are never starved.
                     if !pending_releases.is_empty() {
@@ -449,7 +496,16 @@ impl UnitManagerHandle {
                         let batch = pending_releases.len().min(8);
                         for unit in pending_releases.drain(..batch) {
                             let offset = data_offset + unit as u64 * alloc_unit_bytes;
-                            if discarder.discard_range(unit, offset, alloc_unit_bytes).is_ok() {
+                            if let Err(err) = discarder.discard_range(unit, offset, alloc_unit_bytes) {
+                                eprintln!(
+                                    "unit-manager: discard failed for unit {unit} (off={offset} len={alloc_unit_bytes}): {err}; retaining for retry"
+                                );
+                                retry_discards.push_back((
+                                    unit,
+                                    1,
+                                    Instant::now() + Duration::from_millis(500),
+                                ));
+                            } else {
                                 pool.mark_free(unit);
                             }
                         }
