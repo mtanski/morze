@@ -1,11 +1,9 @@
 """High-level Python wrappers for Morze FsClient and SnodeClient."""
 
-from __future__ import annotations
-
 import ctypes
 import json
 import os
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Self
 
 from ._ffi import (
     MORZE_COMMIT_DEFAULT,
@@ -25,8 +23,8 @@ from ._ffi import (
     take_bytes,
 )
 
-PathLikeStr = Union[str, os.PathLike[str]]
-BufferLike = Union[bytes, bytearray, memoryview]
+type PathLikeStr = str | os.PathLike[str]
+type BufferLike = bytes | bytearray | memoryview
 
 try:
     from . import _native as _native_mod  # type: ignore[attr-defined]
@@ -105,13 +103,13 @@ def _native_error_to_morze(exc: BaseException) -> MorzeError:
     return MorzeError(str(exc), code=code)
 
 
-def _native_exc_type() -> Tuple[type[BaseException], ...]:
+def _native_exc_type() -> tuple[type[BaseException], ...]:
     if _native_mod is None:
         return ()
     return (_native_mod.MorzeError,)
 
 
-def _as_u8_ptr(data: BufferLike) -> Tuple[Any, int, Any]:
+def _as_u8_ptr(data: BufferLike) -> tuple[Any, int, Any]:
     """Return (POINTER(c_uint8), length, keepalive) without copying when contiguous."""
     mv = memoryview(data)
     length = mv.nbytes
@@ -132,7 +130,7 @@ def _as_u8_ptr(data: BufferLike) -> Tuple[Any, int, Any]:
     return ptr, length, (raw, c_buf)
 
 
-def _as_writable_u8_ptr(buf: BufferLike) -> Tuple[Any, int, Any]:
+def _as_writable_u8_ptr(buf: BufferLike) -> tuple[Any, int, Any]:
     """Return (POINTER(c_uint8), capacity, keepalive) for a writable contiguous buffer."""
     mv = memoryview(buf)
     if mv.readonly:
@@ -182,8 +180,8 @@ class FsClient:
     def __init__(
         self,
         handle: int,
-        lib: Optional[ctypes.CDLL] = None,
-        _native_client: Optional[Any] = None,
+        lib: ctypes.CDLL | None = None,
+        _native_client: Any | None = None,
     ) -> None:
         self._native_client = _native_client
         if _native_client is None and not handle:
@@ -193,11 +191,11 @@ class FsClient:
             if lib is not None
             else (None if _native_client is not None else load_library())
         )
-        self._handle: Optional[int] = handle if _native_client is None else None
+        self._handle: int | None = handle if _native_client is None else None
         self._closed = False
 
     @classmethod
-    def open_anchor(cls, anchor_path: PathLikeStr) -> "FsClient":
+    def open_anchor(cls, anchor_path: PathLikeStr) -> Self:
         path_str = _fspath_str(anchor_path, "anchor_path")
         if _native_mod is not None:
             try:
@@ -214,7 +212,7 @@ class FsClient:
         return cls(handle, lib=lib)
 
     @classmethod
-    def open_peers(cls, peers_csv: str) -> "FsClient":
+    def open_peers(cls, peers_csv: str) -> Self:
         lib = load_library()
         c_peers = _encode_cstr(peers_csv, "peers_csv")
         handle = lib.morze_fs_open_peers(c_peers)
@@ -248,7 +246,7 @@ class FsClient:
             self._handle = None
             self._lib.morze_fs_close(handle)
 
-    def __enter__(self) -> "FsClient":
+    def __enter__(self) -> Self:
         self._require_open()
         return self
 
@@ -362,7 +360,7 @@ class FsClient:
         )
         _check_status(self._lib, code, "morze_fs_rename")
 
-    def stat(self, path: PathLikeStr) -> Dict[str, int]:
+    def stat(self, path: PathLikeStr) -> dict[str, int]:
         self._require_open()
         if self._native_client is not None:
             path_str = _fspath_str(path, "path")
@@ -387,11 +385,11 @@ class FsClient:
             "mtime_ms": int(st.mtime_ms),
         }
 
-    def readdir(self, path: PathLikeStr) -> List[str]:
+    def readdir(self, path: PathLikeStr) -> list[str]:
         """Return directory entry names as a consistent list[str] on all backends."""
         return self.listdir(path)
 
-    def listdir(self, path: PathLikeStr) -> List[str]:
+    def listdir(self, path: PathLikeStr) -> list[str]:
         """Return directory entry names as list[str] on both PyO3 and ctypes."""
         self._require_open()
         if self._native_client is not None:
@@ -487,7 +485,7 @@ class FsClient:
         rep_w: int = 1,
         commit_mode: int = MORZE_COMMIT_DEFAULT,
         max_chunk_bytes: int = 0,
-    ) -> Union["MorzeReadFile", "MorzeWriteFile"]:
+    ) -> "MorzeReadFile | MorzeWriteFile":
         """Open a Pythonic context-managed file handle for reading or appending.
 
         Supported modes:
@@ -507,7 +505,7 @@ class FsClient:
             return MorzeWriteFile(self, path, truncate=(mode == "wb"), opts=opts)
         raise ValueError(f"unsupported mode: {mode!r} (expected 'rb', 'ab', or 'wb')")
 
-    def fsck(self) -> Dict[str, int]:
+    def fsck(self) -> dict[str, int]:
         handle = self._require_handle()
         report = MorzeFsckReport()
         code = self._lib.morze_fs_fsck(handle, ctypes.byref(report))
@@ -532,7 +530,7 @@ class MorzeReadFile:
         if self._native:
             fs._require_open()
             st = fs.stat(self._path)
-            self._handle: Optional[int] = None
+            self._handle: int | None = None
             self._size = int(st["size"])
             return
         c_path = self._path.encode("utf-8")
@@ -648,7 +646,7 @@ class MorzeReadFile:
             self._handle = None
             self._lib.morze_read_close(handle)
 
-    def __enter__(self) -> "MorzeReadFile":
+    def __enter__(self) -> Self:
         self._require_open()
         return self
 
@@ -671,7 +669,7 @@ class MorzeWriteFile:
         path: PathLikeStr,
         *,
         truncate: bool = False,
-        opts: Optional[MorzeAppendOpts] = None,
+        opts: MorzeAppendOpts | None = None,
     ) -> None:
         self._fs = fs
         self._lib = fs._lib
@@ -688,7 +686,7 @@ class MorzeWriteFile:
                     if exc.code != MORZE_ERR_NOT_FOUND:
                         raise
                 fs.create(self._path)
-            self._handle: Optional[int] = None
+            self._handle: int | None = None
             return
         c_path = self._path.encode("utf-8")
         fs_handle = fs._require_handle()
@@ -768,7 +766,7 @@ class MorzeWriteFile:
             else:
                 self._lib.morze_append_free(handle)
 
-    def __enter__(self) -> "MorzeWriteFile":
+    def __enter__(self) -> Self:
         self._require_open()
         return self
 
@@ -785,14 +783,14 @@ class MorzeWriteFile:
 class SnodeClient:
     """Non-thread-safe handle to a raw Morze snode client."""
 
-    def __init__(self, handle: int, lib: Optional[ctypes.CDLL] = None) -> None:
+    def __init__(self, handle: int, lib: ctypes.CDLL | None = None) -> None:
         if not handle:
             raise ValueError("SnodeClient handle must be non-null")
         self._lib = lib if lib is not None else load_library()
-        self._handle: Optional[int] = handle
+        self._handle: int | None = handle
 
     @classmethod
-    def open_anchor(cls, anchor_path: PathLikeStr) -> "SnodeClient":
+    def open_anchor(cls, anchor_path: PathLikeStr) -> Self:
         lib = load_library()
         c_path = _encode_path(anchor_path, "anchor_path")
         handle = lib.morze_snode_open_anchor(c_path)
@@ -812,7 +810,7 @@ class SnodeClient:
             self._handle = None
             self._lib.morze_snode_close(handle)
 
-    def __enter__(self) -> "SnodeClient":
+    def __enter__(self) -> Self:
         self._require_handle()
         return self
 

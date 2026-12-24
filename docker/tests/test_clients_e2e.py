@@ -1,7 +1,5 @@
 """Client E2E tests (Python + C++ FFI + morze-ctl + snode-fsck) in Compose."""
 
-from __future__ import annotations
-
 import os
 import shutil
 import subprocess

@@ -1,7 +1,5 @@
 """Unit tests for the Morze Python client (PyO3 native backend and ctypes fallback)."""
 
-from __future__ import annotations
-
 import ctypes
 import os
 import pathlib

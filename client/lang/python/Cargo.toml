@@ -14,7 +14,7 @@ rdma = ["morze-fs-client/rdma", "morze-snode-client/rdma", "dep:morze-rdma"]
 gpu-rdma = ["rdma", "dep:morze-gpu-rdma"]
 
 [dependencies]
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py312"] }
 morze-fs-client = { path = "../../fs" }
 morze-snode-client = { path = "../../snode" }
 morze-cnode-client = { path = "../../cnode" }

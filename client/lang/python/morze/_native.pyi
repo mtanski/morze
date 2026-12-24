@@ -1,10 +1,8 @@
 """Type stubs for the native PyO3 extension module morze._native."""
 
-from __future__ import annotations
+from typing import Self
 
-from typing import Dict, List, Optional, Union
-
-BufferLike = Union[bytes, bytearray, memoryview]
+type BufferLike = bytes | bytearray | memoryview
 
 class MorzeError(Exception): ...
 class MorzeNotFoundError(MorzeError): ...
@@ -20,43 +18,43 @@ class NativeFsClient:
     @staticmethod
     def open_anchor(path: str) -> NativeFsClient: ...
     def close(self) -> None: ...
-    def __enter__(self) -> NativeFsClient: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        traceback: Optional[object],
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        traceback: object | None,
     ) -> None: ...
     def mkdir(self, path: str) -> int: ...
-    def create(self, path: str, data: Optional[BufferLike] = None) -> int: ...
+    def create(self, path: str, data: BufferLike | None = None) -> int: ...
     def write_append(self, path: str, data: BufferLike) -> int: ...
     def read_file(self, path: str) -> bytes: ...
     def read_range(self, path: str, offset: int, len: int) -> bytes: ...
-    def stat(self, path: str) -> Dict[str, int]: ...
-    def listdir(self, path: str) -> List[str]: ...
+    def stat(self, path: str) -> dict[str, int]: ...
+    def listdir(self, path: str) -> list[str]: ...
     def unlink(self, path: str) -> None: ...
     def rmdir(self, path: str) -> None: ...
     def enable_rdma(
         self,
         dev_name: str,
-        gid_index: Optional[int] = None,
-        threshold_bytes: Optional[int] = None,
+        gid_index: int | None = None,
+        threshold_bytes: int | None = None,
     ) -> None: ...
 
 class NativeGpuFsClient:
     @staticmethod
     def open_anchor(
         anchor_path: str,
-        rdma_dev: Optional[str] = None,
+        rdma_dev: str | None = None,
         mode: int = 0,
     ) -> NativeGpuFsClient: ...
     def close(self) -> None: ...
-    def __enter__(self) -> NativeGpuFsClient: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        traceback: Optional[object],
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        traceback: object | None,
     ) -> None: ...
     def read_into_ptr(
         self,
@@ -64,19 +62,19 @@ class NativeGpuFsClient:
         offset: int,
         len: int,
         dev_ptr: int,
-        stream: Optional[int] = None,
+        stream: int | None = None,
     ) -> int: ...
     def write_from_ptr(
         self,
         path: str,
         dev_ptr: int,
         len: int,
-        stream: Optional[int] = None,
+        stream: int | None = None,
     ) -> int: ...
     def append_from_ptr(
         self,
         path: str,
         dev_ptr: int,
         len: int,
-        stream: Optional[int] = None,
+        stream: int | None = None,
     ) -> int: ...

@@ -1,7 +1,5 @@
 """Shared pytest fixtures for Morze Docker Compose integration suites."""
 
-from __future__ import annotations
-
 import json
 import os
 import shutil

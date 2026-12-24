@@ -1,11 +1,10 @@
 """Low-level ctypes loader and C ABI declarations for libmorze_ffi.so."""
 
-from __future__ import annotations
-
 import ctypes
 import os
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any
 
 # Status codes matching client/lang/ffi/include/morze.h
 MORZE_OK = 0
@@ -32,7 +31,7 @@ MORZE_GPU_RDMA_STRICT = 0
 MORZE_GPU_RDMA_ALLOW_HOST_STAGING = 1
 
 _LIB_NAME = "libmorze_ffi.so"
-_cached_lib: Optional[ctypes.CDLL] = None
+_cached_lib: ctypes.CDLL | None = None
 
 
 class MorzeBytes(ctypes.Structure):
@@ -73,9 +72,9 @@ class MorzeFsckReport(ctypes.Structure):
     ]
 
 
-def candidate_library_paths() -> List[Path]:
+def candidate_library_paths() -> list[Path]:
     """Return the ordered list of paths searched for libmorze_ffi.so."""
-    candidates: List[Path] = []
+    candidates: list[Path] = []
     env_path = os.environ.get("MORZE_FFI_LIB")
     if env_path:
         candidates.append(Path(env_path))
@@ -104,7 +103,7 @@ def _bind_optional(
     name: str,
     argtypes: Sequence[Any],
     restype: Any,
-) -> Optional[Any]:
+) -> Any | None:
     fn = getattr(lib, name, None)
     if fn is None:
         return None
@@ -332,7 +331,7 @@ def load_library() -> ctypes.CDLL:
     if _cached_lib is not None:
         return _cached_lib
 
-    errors: List[str] = []
+    errors: list[str] = []
     for path in candidate_library_paths():
         if not path.is_file():
             errors.append(f"{path}: not found")
@@ -358,7 +357,7 @@ def library_available() -> bool:
         return False
 
 
-def last_error(lib: Optional[ctypes.CDLL] = None) -> str:
+def last_error(lib: ctypes.CDLL | None = None) -> str:
     """Return the thread-local error message from morze_last_error()."""
     if lib is None:
         lib = load_library()

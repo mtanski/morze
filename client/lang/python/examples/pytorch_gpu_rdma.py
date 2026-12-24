@@ -1,7 +1,5 @@
 """Optional PyTorch GPUDirect RDMA state_dict checkpoint round-trip example."""
 
-from __future__ import annotations
-
 import argparse
 import sys
 

@@ -1,7 +1,5 @@
 """Optional PyTorch CUDA staging E2E test against live cluster."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from pathlib import Path

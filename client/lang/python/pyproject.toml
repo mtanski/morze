@@ -7,7 +7,7 @@ name = "morze"
 version = "0.1.0"
 description = "Python client for Morze LFS with native PyO3 extension and ctypes fallback"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = []
 
@@ -17,4 +17,4 @@ pytorch = ["torch>=2.0"]
 [tool.maturin]
 module-name = "morze._native"
 python-source = "."
-features = ["pyo3/extension-module", "pyo3/abi3-py39"]
+features = ["pyo3/extension-module", "pyo3/abi3-py312"]

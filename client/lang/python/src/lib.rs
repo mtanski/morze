@@ -1,5 +1,6 @@
 //! Native PyO3 extension module (`morze._native`) for the Morze Python client.
 
+use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -109,7 +110,6 @@ fn fs_err_to_py(err: FsClientError) -> PyErr {
 
 /// Extract bytes from Python `bytes`, `bytearray`, or any buffer-like object.
 /// Copies into an owned `Vec<u8>` so it is safe to send across `allow_threads`.
-/// Compatible with `abi3-py39` (where `PyBuffer` is unavailable).
 fn extract_bytes_owned(data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(b) = data.downcast::<PyBytes>() {
         return Ok(b.as_bytes().to_vec());
@@ -119,9 +119,13 @@ fn extract_bytes_owned(data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
         return Ok(unsafe { ba.as_bytes() }.to_vec());
     }
     let py = data.py();
-    let mv = py.import("builtins")?.call_method1("memoryview", (data,))?;
-    let raw = mv.call_method0("tobytes")?;
-    Ok(raw.downcast::<PyBytes>()?.as_bytes().to_vec())
+    let buf = PyBuffer::<u8>::get(data)?;
+    if buf.is_c_contiguous() {
+        let mut out = vec![0u8; buf.len_bytes()];
+        buf.copy_to_slice(py, &mut out)?;
+        return Ok(out);
+    }
+    buf.to_vec(py)
 }
 
 /// Return True if this extension was built with `feature = "rdma"`.
@@ -207,16 +211,7 @@ impl NativeFsClient {
         path: &str,
         data: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
-        let payload = match data {
-            Some(obj) => {
-                if let Ok(b) = obj.downcast::<PyBytes>() {
-                    Some(b.as_bytes().to_vec())
-                } else {
-                    Some(extract_bytes_owned(obj)?)
-                }
-            }
-            None => None,
-        };
+        let payload = data.map(extract_bytes_owned).transpose()?;
         let mut client = self.take_client()?;
         let path_owned = path.to_owned();
         let (client, res) = py.allow_threads(move || {

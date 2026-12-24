@@ -1,9 +1,9 @@
 # Morze Python Client
 
 Python bindings backed by a native PyO3 extension (`morze._native`, built from
-`client/lang/python/` as an `abi3-py39` wheel) with a pure-stdlib `ctypes`
-fallback against `libmorze_ffi.so`. No third-party Python packages are
-required at import time.
+`client/lang/python/` as an `abi3-py312` wheel for Python >= 3.12) with a
+pure-stdlib `ctypes` fallback against `libmorze_ffi.so`. No third-party Python
+packages are required at import time.
 
 ## Library discovery
 

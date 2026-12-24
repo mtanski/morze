@@ -10,10 +10,9 @@ contiguous CUDA tensors exposing ``data_ptr()``, ``numel()``,
 ``element_size()``, ``is_cuda``, ``dtype``, and ``shape``.
 """
 
-from __future__ import annotations
-
 import json
-from typing import Any, Dict, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any
 
 from ._ffi import MORZE_ERR_ALREADY_EXISTS
 from .client import MorzeError, PathLikeStr, _fspath_str
@@ -75,8 +74,8 @@ def save_state_dict(
     gpu_fs: Any,
     checkpoint_dir: PathLikeStr,
     state_dict: Mapping[str, Any],
-    stream: Optional[Any] = None,
-) -> Dict[str, Any]:
+    stream: Any | None = None,
+) -> dict[str, Any]:
     """Save a mapping of contiguous CUDA tensors to Morze LFS via ``gpu_fs``.
 
     Uses direct GPUDirect RDMA only when ``gpu_fs`` is configured with
@@ -112,7 +111,7 @@ def save_state_dict(
 
     fs.create(weights_path)
 
-    tensors_meta: Dict[str, Dict[str, Any]] = {}
+    tensors_meta: dict[str, dict[str, Any]] = {}
     offset = 0
     for name, tensor in state_dict.items():
         nbytes, dtype_str, shape_list = _validate_ckpt_tensor(name, tensor)
@@ -125,7 +124,7 @@ def save_state_dict(
         }
         offset += nbytes
 
-    manifest: Dict[str, Any] = {
+    manifest: dict[str, Any] = {
         "format": FORMAT_V1,
         "tensors": tensors_meta,
     }
@@ -140,7 +139,7 @@ def load_state_dict(
     gpu_fs: Any,
     checkpoint_dir: PathLikeStr,
     target_state_dict: Mapping[str, Any],
-    stream: Optional[Any] = None,
+    stream: Any | None = None,
 ) -> int:
     """Load tensors from Morze LFS into live GPU target tensors via ``gpu_fs``.
 

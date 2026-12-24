@@ -1,11 +1,9 @@
 """Optional GPUDirect RDMA wrappers for raw device pointers and CUDA tensors."""
 
-from __future__ import annotations
-
 import ctypes
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Self
 
 from ._ffi import last_error, load_library
 from .client import (
@@ -31,7 +29,7 @@ class GpuRdmaMode(IntEnum):
     ALLOW_HOST_STAGING = 1
 
 
-def _validate_tensor(tensor: Any) -> Tuple[int, int]:
+def _validate_tensor(tensor: Any) -> tuple[int, int]:
     """Validate a duck-typed CUDA tensor and return (data_ptr, nbytes).
 
     Accepts any object exposing `.data_ptr()`, `.numel()`, `.element_size()`,
@@ -62,7 +60,7 @@ def _validate_tensor(tensor: Any) -> Tuple[int, int]:
     return ptr, nbytes
 
 
-def _validate_ptr(dev_ptr: int, length: int) -> Tuple[int, int]:
+def _validate_ptr(dev_ptr: int, length: int) -> tuple[int, int]:
     ptr = int(dev_ptr)
     nbytes = int(length)
     if nbytes < 0:
@@ -72,7 +70,7 @@ def _validate_ptr(dev_ptr: int, length: int) -> Tuple[int, int]:
     return ptr, nbytes
 
 
-def _resolve_stream(stream: Optional[Any]) -> Optional[int]:
+def _resolve_stream(stream: Any | None) -> int | None:
     if stream is None:
         return None
     if hasattr(stream, "cuda_stream"):
@@ -91,24 +89,24 @@ class GpuFsClient:
     def __init__(
         self,
         handle: int,
-        lib: Optional[ctypes.CDLL] = None,
+        lib: ctypes.CDLL | None = None,
         mode: GpuRdmaMode = GpuRdmaMode.STRICT,
-        _native_client: Optional[Any] = None,
+        _native_client: Any | None = None,
     ) -> None:
         self._native_client = _native_client
         if _native_client is None and not handle:
             raise ValueError("GpuFsClient handle must be non-null")
         self._lib = lib if lib is not None else (None if _native_client is not None else load_library())
         self._mode = GpuRdmaMode(mode)
-        self._handle: Optional[int] = handle if _native_client is None else None
+        self._handle: int | None = handle if _native_client is None else None
 
     @classmethod
     def open_anchor(
         cls,
         anchor_path: PathLikeStr,
-        rdma_dev: Optional[str] = None,
+        rdma_dev: str | None = None,
         mode: GpuRdmaMode = GpuRdmaMode.STRICT,
-    ) -> "GpuFsClient":
+    ) -> Self:
         """Read an anchor JSON file from disk and open a GpuFsClient."""
         path_str = _fspath_str(anchor_path, "anchor_path")
         gpu_mode = GpuRdmaMode(mode)
@@ -130,9 +128,9 @@ class GpuFsClient:
     def open_anchor_json(
         cls,
         anchor_json: str,
-        rdma_dev: Optional[str] = None,
+        rdma_dev: str | None = None,
         mode: GpuRdmaMode = GpuRdmaMode.STRICT,
-    ) -> "GpuFsClient":
+    ) -> Self:
         """Open a GpuFsClient directly from an anchor JSON string."""
         lib = load_library()
         open_fn = getattr(lib, "morze_gpu_fs_open", None)
@@ -169,7 +167,7 @@ class GpuFsClient:
             if free_fn is not None:
                 free_fn(handle)
 
-    def __enter__(self) -> "GpuFsClient":
+    def __enter__(self) -> Self:
         if self._native_client is None:
             self._require_handle()
         return self
@@ -189,7 +187,7 @@ class GpuFsClient:
         dev_ptr: int,
         length: int,
         offset: int = 0,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Read up to length bytes from path at offset into CUDA dev_ptr."""
         if offset < 0:
@@ -229,7 +227,7 @@ class GpuFsClient:
         path: PathLikeStr,
         dev_ptr: int,
         length: int,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Write length bytes from CUDA dev_ptr to path and return length."""
         ptr, nbytes = _validate_ptr(dev_ptr, length)
@@ -264,7 +262,7 @@ class GpuFsClient:
         path: PathLikeStr,
         dev_ptr: int,
         length: int,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Append length bytes from CUDA dev_ptr to path and return new size."""
         ptr, nbytes = _validate_ptr(dev_ptr, length)
@@ -301,7 +299,7 @@ class GpuFsClient:
         path: PathLikeStr,
         tensor: Any,
         offset: int = 0,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Read from path at offset into a contiguous duck-typed CUDA tensor."""
         ptr, nbytes = _validate_tensor(tensor)
@@ -311,7 +309,7 @@ class GpuFsClient:
         self,
         path: PathLikeStr,
         tensor: Any,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Write a contiguous duck-typed CUDA tensor to path."""
         ptr, nbytes = _validate_tensor(tensor)
@@ -321,7 +319,7 @@ class GpuFsClient:
         self,
         path: PathLikeStr,
         tensor: Any,
-        stream: Optional[Any] = None,
+        stream: Any | None = None,
     ) -> int:
         """Append a contiguous duck-typed CUDA tensor to path and return new size."""
         ptr, nbytes = _validate_tensor(tensor)
