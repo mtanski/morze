@@ -24,6 +24,7 @@ pub use morze_lfs_proto::disk_codec;
 pub use cnode_coord::CnodeCoordClient;
 pub use fsck::{
     check_cluster, check_lsm_manifest, gc_orphan_chunks, FsckIssue, FsckReport, PendingGcEntry,
+    PENDING_GC_PREFIX,
 };
 pub use lsm_shard::{
     apply_wal_op, request_shard_id, select_child_shard_for_least_loaded_lane, BatchOutcome,

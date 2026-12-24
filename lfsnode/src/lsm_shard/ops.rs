@@ -1,10 +1,11 @@
 //! Read and mutation enqueue methods for [`LsmShard`].
 
-use crate::lsm_shard::wal_apply::apply_op_to_overlay;
+use crate::lsm_shard::wal_apply::{apply_op_to_overlay, wal_op_allocated_inode};
 use crate::lsm_shard::{LsmShard, PendingMutation, ReplyTarget};
 use crate::model::{DirEntry, FsError, Inode, InodeKind, InodeMeta, ResolvedDirSettings};
 use crate::shard::{
-    slice_extents_for_reflink, validate_extent_ranges, validate_reflink_extents, ShardEngine,
+    slice_extents_for_reflink, validate_extent_ranges, validate_reflink_extents,
+    validate_replace_extents, ShardEngine,
 };
 use crate::shard_table::InodeId;
 use crate::traits::ShardStore;
@@ -17,6 +18,22 @@ impl LsmShard {
         if cur >= self.engine.inode_hi {
             return Err(FsError::InodeRangeExhausted(self.engine.shard_id));
         }
+        assert!(
+            cur >= self.engine.next_inode,
+            "allocated inode {cur} < engine.next_inode {}",
+            self.engine.next_inode
+        );
+        assert!(
+            !self.overlay_inodes.contains_key(&cur),
+            "allocated inode {cur} already present in overlay_inodes"
+        );
+        assert!(
+            !self
+                .next_batch
+                .iter()
+                .any(|m| wal_op_allocated_inode(&m.op) == Some(cur)),
+            "allocated inode {cur} already queued in next_batch"
+        );
         self.virtual_next_inode = Some(cur + 1);
         Ok(cur)
     }
@@ -89,16 +106,22 @@ impl LsmShard {
     pub(super) fn rebuild_overlay(&mut self) {
         self.overlay_inodes.clear();
         self.overlay_dirents.clear();
-        self.virtual_next_inode = None;
+        let mut next_inode = self.engine.next_inode;
         let ops: Vec<WalOp> = self.next_batch.iter().map(|m| m.op.clone()).collect();
         for op in &ops {
             apply_op_to_overlay(
                 &self.engine,
                 &mut self.overlay_inodes,
                 &mut self.overlay_dirents,
+                &mut next_inode,
                 op,
             );
         }
+        self.virtual_next_inode = if next_inode > self.engine.next_inode {
+            Some(next_inode)
+        } else {
+            None
+        };
     }
 
     pub fn lookup_cached(&mut self, parent: InodeId, name: &str, now_ms: u64) -> Option<DirEntry> {
@@ -112,7 +135,6 @@ impl LsmShard {
             .get(&(parent, name.to_string()))
             .cloned()?;
         self.hot_cache.put_dirent(parent, name.to_string(), entry.clone());
-        self.touch_dirent_clock_ref(parent, name);
         Some(entry)
     }
 
@@ -151,7 +173,6 @@ impl LsmShard {
         self.engine
             .dir_entries
             .insert((parent, name.to_string()), entry.clone());
-        self.touch_dirent_clock_ref(parent, name);
         Ok(Some(entry))
     }
 
@@ -243,7 +264,6 @@ impl LsmShard {
         if let Some(entry) = lsm.get_dirent(st, parent, name)? {
             self.hot_cache.put_dirent(parent, name.to_string(), entry.clone());
             self.engine.dir_entries.insert(key, entry);
-            self.touch_dirent_clock_ref(parent, name);
         }
         Ok(())
     }
@@ -402,6 +422,7 @@ impl LsmShard {
             )));
         }
         self.fault_mutation_targets(&req, store)?;
+        let prev_virtual_next_inode = self.virtual_next_inode;
         let (op, response, heat_dir) = match req {
             FsRequest::Mkdir {
                 parent,
@@ -728,28 +749,8 @@ impl LsmShard {
                 let node = self
                     .effective_inode(inode)
                     .ok_or(FsError::InodeNotFound(inode))?;
-                if node.kind != InodeKind::File {
-                    return Err(FsError::NotAFile(inode));
-                }
-                if node.extents.iter().any(|e| !e.sealed) {
-                    return Err(FsError::InvalidState(format!(
-                        "cannot replace extents on inode {inode}: unsealed extent present"
-                    )));
-                }
-                if node.extents.len() != expected_extents_len {
-                    return Err(FsError::InvalidState(format!(
-                        "extent count mismatch on inode {inode}: expected {expected_extents_len}, got {}",
-                        node.extents.len()
-                    )));
-                }
-                for ext in &new_extents {
-                    validate_extent_ranges(ext)?;
-                }
-                let old_extents = node
-                    .extents
-                    .into_iter()
-                    .filter(|e| !e.shared)
-                    .collect();
+                let old_extents =
+                    validate_replace_extents(&node, expected_extents_len, &new_extents)?;
                 let op = WalOp::ReplaceExtents {
                     inode,
                     expected_extents_len,
@@ -808,7 +809,8 @@ impl LsmShard {
                 if src.kind != InodeKind::File {
                     return Err(FsError::NotAFile(src_inode));
                 }
-                let _ = slice_extents_for_reflink(&src.extents, src.meta.size, src_offset, len)?;
+                let _ = slice_extents_for_reflink(&src.extents, src.meta.size, src_offset, len)
+                    .map_err(FsError::InvalidState)?;
                 match self.effective_inode_exists(dst_parent) {
                     Some(InodeKind::Dir) => {}
                     Some(_) => return Err(FsError::NotADir(dst_parent)),
@@ -896,12 +898,27 @@ impl LsmShard {
         self.heat.record_op(heat_dir, now_ms);
         let wal_bytes = morze_lfs_proto::disk_codec::encode_wal_op_packed(&op)
             .map_err(FsError::Corrupt)?;
+        let framed_len = morze_log::HEADER_LEN.saturating_add(wal_bytes.len());
+        if framed_len > morze_log::DEFAULT_MAX_RPC_BYTES {
+            self.virtual_next_inode = prev_virtual_next_inode;
+            return Err(FsError::RecordTooLarge {
+                encoded_bytes: framed_len,
+                max_bytes: morze_log::DEFAULT_MAX_RPC_BYTES,
+            });
+        }
+        let mut next_inode = self.virtual_next_inode.unwrap_or(self.engine.next_inode);
         apply_op_to_overlay(
             &self.engine,
             &mut self.overlay_inodes,
             &mut self.overlay_dirents,
+            &mut next_inode,
             &op,
         );
+        self.virtual_next_inode = if next_inode > self.engine.next_inode {
+            Some(next_inode)
+        } else {
+            None
+        };
         self.next_batch.push(PendingMutation {
             op,
             target,

@@ -5,7 +5,8 @@ use crate::model::{
     DirSettings, FileExtent, FsError, Inode, InodeKind, InodeMeta, ResolvedDirSettings,
 };
 use crate::shard::{
-    slice_extents_for_reflink, validate_extent_ranges, validate_reflink_extents, ShardEngine,
+    slice_extents_for_reflink, validate_extent_ranges, validate_reflink_extents,
+    validate_replace_extents, ShardEngine,
 };
 use crate::shard_table::InodeId;
 use crate::traits::ShardStore;
@@ -67,7 +68,8 @@ impl ShardEngine {
         if src.kind != InodeKind::File {
             return Err(FsError::NotAFile(src_inode));
         }
-        let _ = slice_extents_for_reflink(&src.extents, src.meta.size, src_offset, len)?;
+        let _ = slice_extents_for_reflink(&src.extents, src.meta.size, src_offset, len)
+            .map_err(FsError::InvalidState)?;
         let dst = self.stat(dst_parent)?;
         if dst.kind != InodeKind::Dir {
             return Err(FsError::NotADir(dst_parent));
@@ -320,24 +322,7 @@ impl ShardEngine {
         store: &dyn ShardStore,
     ) -> Result<Vec<FileExtent>, FsError> {
         let node = self.stat(inode)?;
-        if node.kind != InodeKind::File {
-            return Err(FsError::NotAFile(inode));
-        }
-        if node.extents.iter().any(|e| !e.sealed) {
-            return Err(FsError::InvalidState(format!(
-                "cannot replace extents on inode {inode}: unsealed extent present"
-            )));
-        }
-        if node.extents.len() != expected_extents_len {
-            return Err(FsError::InvalidState(format!(
-                "extent count mismatch on inode {inode}: expected {expected_extents_len}, got {}",
-                node.extents.len()
-            )));
-        }
-        for ext in &new_extents {
-            validate_extent_ranges(ext)?;
-        }
-        let old_extents = node.extents.clone();
+        let old_extents = validate_replace_extents(node, expected_extents_len, &new_extents)?;
         self.commit_wal(
             WalOp::ReplaceExtents {
                 inode,

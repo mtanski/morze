@@ -247,7 +247,8 @@ impl ShardEngine {
                     return Err(FsError::InodeNotFound(*src_inode));
                 };
                 let (cloned_extents, dst_size, touched) =
-                    slice_extents_for_reflink(&src.extents, src.meta.size, *src_offset, *len)?;
+                    slice_extents_for_reflink(&src.extents, src.meta.size, *src_offset, *len)
+                        .map_err(FsError::InvalidState)?;
                 let mut dst_meta = src.meta.clone();
                 dst_meta.size = dst_size;
                 dst_meta.ctime_ms = *now_ms;

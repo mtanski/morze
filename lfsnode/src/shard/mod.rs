@@ -7,7 +7,7 @@ mod apply;
 mod data_ops;
 mod split_merge;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 
@@ -87,21 +87,11 @@ pub struct SubtreeSnapshot {
     pub chunks_to_gc: Vec<ChunkId>,
 }
 
+pub use morze_lfs_proto::slice_extents_for_reflink;
+
 /// Validate a single extent's `file_offset + len` and `chunk_offset + len` arithmetic.
 pub fn validate_extent_ranges(ext: &FileExtent) -> Result<(u64, u64), FsError> {
-    let file_end = ext.file_offset.checked_add(ext.len).ok_or_else(|| {
-        FsError::InvalidState(format!(
-            "extent file range overflow: {} + {}",
-            ext.file_offset, ext.len
-        ))
-    })?;
-    let chunk_end = ext.chunk_offset.checked_add(ext.len).ok_or_else(|| {
-        FsError::InvalidState(format!(
-            "extent chunk range overflow: {} + {}",
-            ext.chunk_offset, ext.len
-        ))
-    })?;
-    Ok((file_end, chunk_end))
+    morze_lfs_proto::validate_extent_ranges(ext).map_err(FsError::InvalidState)
 }
 
 /// Validate incoming extents for `CreateReflink`: all sealed, checked arithmetic,
@@ -130,82 +120,81 @@ pub fn validate_reflink_extents(extents: &[FileExtent]) -> Result<(u64, Vec<File
     Ok((prev_end, out))
 }
 
-/// Slice a sealed file's extents for `[src_offset, src_offset + len)` (or to EOF
-/// when `len` is `None`). Returns `(cloned_extents, dst_size, touched_indices)`.
-pub fn slice_extents_for_reflink(
-    extents: &[FileExtent],
-    file_size: u64,
-    src_offset: u64,
-    len: Option<u64>,
-) -> Result<(Vec<FileExtent>, u64, Vec<usize>), FsError> {
-    if extents.iter().any(|e| !e.sealed) {
-        return Err(FsError::InvalidState(
-            "cannot reflink file with unsealed extent".into(),
-        ));
+/// Validate `ReplaceExtents` against the current inode state.
+///
+/// Enforces:
+/// - `node` is a regular file with all existing extents sealed
+/// - `node.extents.len() == expected_extents_len`
+/// - every replacement extent is sealed with valid arithmetic ranges
+/// - replacement extents are ascending, non-overlapping, gap-free, and sum to `node.meta.size`
+/// - any replacement extent overlapping an existing `shared` extent on the same
+///   `(pool_id, chunk_id)` range preserves `shared == true`
+///
+/// Returns the obsolete **unshared** extents eligible for reclamation.
+pub fn validate_replace_extents(
+    node: &Inode,
+    expected_extents_len: usize,
+    new_extents: &[FileExtent],
+) -> Result<Vec<FileExtent>, FsError> {
+    if node.kind != InodeKind::File {
+        return Err(FsError::NotAFile(node.id));
     }
-    let slice_len = match len {
-        Some(l) => {
-            let end = src_offset.checked_add(l).ok_or_else(|| {
-                FsError::InvalidState(format!("reflink range overflow: {src_offset} + {l}"))
-            })?;
-            if end > file_size {
-                return Err(FsError::InvalidState(format!(
-                    "reflink range [{src_offset}, {end}) exceeds file size {file_size}"
-                )));
-            }
-            l
-        }
-        None => {
-            if src_offset > file_size {
-                return Err(FsError::InvalidState(format!(
-                    "reflink offset {src_offset} exceeds file size {file_size}"
-                )));
-            }
-            file_size - src_offset
-        }
-    };
-    let slice_end = src_offset.checked_add(slice_len).ok_or_else(|| {
-        FsError::InvalidState(format!(
-            "reflink end overflow: {src_offset} + {slice_len}"
-        ))
-    })?;
-
-    let mut out = Vec::new();
-    let mut touched = Vec::new();
-    for (idx, ext) in extents.iter().enumerate() {
-        let (ext_end, _) = validate_extent_ranges(ext)?;
-        let overlap_start = ext.file_offset.max(src_offset);
-        let overlap_end = ext_end.min(slice_end);
-        if overlap_start >= overlap_end {
-            continue;
-        }
-        let delta = overlap_start - ext.file_offset;
-        let overlap_len = overlap_end - overlap_start;
-        let new_chunk_offset = ext.chunk_offset.checked_add(delta).ok_or_else(|| {
-            FsError::InvalidState(format!(
-                "reflink chunk_offset overflow: {} + {delta}",
-                ext.chunk_offset
-            ))
-        })?;
-        let _ = new_chunk_offset.checked_add(overlap_len).ok_or_else(|| {
-            FsError::InvalidState(format!(
-                "reflink chunk range overflow: {new_chunk_offset} + {overlap_len}"
-            ))
-        })?;
-        let new_file_offset = overlap_start - src_offset;
-        out.push(FileExtent {
-            file_offset: new_file_offset,
-            len: overlap_len,
-            pool_id: ext.pool_id,
-            chunk_id: ext.chunk_id,
-            chunk_offset: new_chunk_offset,
-            protection: ext.protection.clone(),
-            sealed: true,
-            shared: true,
-        });
-        touched.push(idx);
+    if node.extents.iter().any(|e| !e.sealed) {
+        return Err(FsError::InvalidState(format!(
+            "cannot replace extents on inode {}: unsealed extent present",
+            node.id
+        )));
     }
-    Ok((out, slice_len, touched))
+    if node.extents.len() != expected_extents_len {
+        return Err(FsError::InvalidState(format!(
+            "extent count mismatch on inode {}: expected {expected_extents_len}, got {}",
+            node.id,
+            node.extents.len()
+        )));
+    }
+    let mut expected_offset = 0u64;
+    for ext in new_extents {
+        if !ext.sealed {
+            return Err(FsError::InvalidState(format!(
+                "cannot replace extents on inode {}: new extent is unsealed",
+                node.id
+            )));
+        }
+        let (file_end, _) = validate_extent_ranges(ext)?;
+        if ext.file_offset != expected_offset {
+            return Err(FsError::InvalidState(format!(
+                "replacement extents for inode {} must be contiguous and ascending: expected offset {expected_offset}, got {}",
+                node.id, ext.file_offset
+            )));
+        }
+        expected_offset = file_end;
+    }
+    if expected_offset != node.meta.size {
+        return Err(FsError::InvalidState(format!(
+            "replacement extents total size mismatch on inode {}: expected {}, got {expected_offset}",
+            node.id, node.meta.size
+        )));
+    }
+    for old in node.extents.iter().filter(|e| e.shared) {
+        let old_end = old.chunk_offset.saturating_add(old.len);
+        for ext in new_extents {
+            if ext.pool_id == old.pool_id && ext.chunk_id == old.chunk_id {
+                let new_end = ext.chunk_offset.saturating_add(ext.len);
+                if ext.chunk_offset < old_end && old.chunk_offset < new_end && !ext.shared {
+                    return Err(FsError::InvalidState(format!(
+                        "cannot clear shared flag on reflinked chunk {} for inode {}",
+                        old.chunk_id, node.id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(node
+        .extents
+        .iter()
+        .filter(|e| !e.shared)
+        .cloned()
+        .collect())
 }
 
 /// In-memory state of one active metadata shard, replayable from checkpoint + WAL.
@@ -330,6 +319,60 @@ impl ShardEngine {
         )
     }
 
+    /// Clone this read-only standby engine's metadata state (without `log_writer`).
+    pub fn clone_readonly(&self) -> Self {
+        Self {
+            shard_id: self.shard_id,
+            root_inode: self.root_inode,
+            meta_pool_id: self.meta_pool_id,
+            leader_lfsnode: self.leader_lfsnode,
+            lease_epoch: self.lease_epoch,
+            log_writer: None,
+            applied_lsn: self.applied_lsn,
+            next_inode: self.next_inode,
+            inode_hi: self.inode_hi,
+            inodes: self.inodes.clone(),
+            dir_entries: self.dir_entries.clone(),
+        }
+    }
+
+    /// Delta-replay WAL records starting from `self.applied_lsn` against a
+    /// warm standby engine. Returns `Ok(true)` if delta-replay succeeded or
+    /// `Ok(false)` if the log was trimmed past `self.applied_lsn` and the
+    /// caller must fall back to a full reload.
+    pub fn delta_replay_standby(
+        &mut self,
+        manifest: Option<&LogManifest>,
+        store: &dyn ShardStore,
+    ) -> Result<bool, FsError> {
+        let Some(m) = manifest else {
+            return Ok(true);
+        };
+        if self.applied_lsn < m.trimmed_lsn {
+            return Ok(false);
+        }
+        let static_manifest = StaticManifestStore(m);
+        let reader = LogReader::open(&m.log_name, DEFAULT_MAX_RPC_BYTES, &static_manifest)
+            .map_err(map_log_err)?;
+        let chunk_store = ShardLogChunkStore(store);
+        let records = reader
+            .read_from(self.applied_lsn, usize::MAX, &chunk_store)
+            .map_err(map_log_err)?;
+        let mut max_epoch = self.lease_epoch;
+        for rec in records {
+            if rec.epoch < max_epoch || rec.lsn < self.applied_lsn {
+                continue;
+            }
+            max_epoch = rec.epoch;
+            let op: WalOp = morze_lfs_proto::disk_codec::decode_wal_op_packed(&rec.payload)
+                .map_err(FsError::Corrupt)?;
+            self.apply_op(&op)?;
+            self.applied_lsn = rec.lsn + 1;
+        }
+        self.lease_epoch = max_epoch;
+        Ok(true)
+    }
+
     /// Promote a warm standby `ShardEngine` to active leader by acquiring the
     /// shard lease, opening the `LogWriter`, and delta-replaying any WAL
     /// records written after `standby.applied_lsn`.
@@ -370,26 +413,7 @@ impl ShardEngine {
         .map_err(map_log_err)?;
 
         let manifest = log_writer.manifest();
-        if standby.applied_lsn >= manifest.trimmed_lsn {
-            let static_manifest = StaticManifestStore(manifest);
-            let reader =
-                LogReader::open(&manifest.log_name, DEFAULT_MAX_RPC_BYTES, &static_manifest)
-                    .map_err(map_log_err)?;
-            let chunk_store = ShardLogChunkStore(store);
-            let records = reader
-                .read_from(standby.applied_lsn, usize::MAX, &chunk_store)
-                .map_err(map_log_err)?;
-            let mut max_epoch = standby.lease_epoch;
-            for rec in records {
-                if rec.epoch < max_epoch || rec.lsn < standby.applied_lsn {
-                    continue;
-                }
-                max_epoch = rec.epoch;
-                let op: WalOp = morze_lfs_proto::disk_codec::decode_wal_op_packed(&rec.payload)
-                    .map_err(FsError::Corrupt)?;
-                standby.apply_op(&op)?;
-                standby.applied_lsn = rec.lsn + 1;
-            }
+        if standby.delta_replay_standby(Some(manifest), store)? {
             standby.leader_lfsnode = lfsnode_id;
             standby.lease_epoch = rec.lease_epoch;
             standby.log_writer = Some(log_writer);
@@ -539,6 +563,7 @@ impl ShardEngine {
                 engine.apply_op(&op)?;
                 engine.applied_lsn = rec.lsn + 1;
             }
+            engine.lease_epoch = max_epoch;
         }
         Ok(engine)
     }

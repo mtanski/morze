@@ -22,9 +22,10 @@ pub mod rpc_codec;
 pub mod wire;
 
 pub use model::{
-    AppendCommitMode, CompressionMode, DirEntry, DirSettings, FileExtent, FsProtectionSpec,
-    FsShardId, FsShardRecord, Inode, InodeId, InodeKind, InodeMeta, LogManifest, LsmWalState,
-    ResolvedDirSettings, SegmentMeta, ShardCheckpoint, ShardState, WalOp, WriteMode,
+    slice_extents_for_reflink, validate_extent_ranges, AppendCommitMode, CompressionMode,
+    DirEntry, DirSettings, FileExtent, FsProtectionSpec, FsShardId, FsShardRecord, Inode, InodeId,
+    InodeKind, InodeMeta, LogManifest, LsmWalState, PendingGcEntry, ResolvedDirSettings,
+    SegmentMeta, ShardCheckpoint, ShardState, WalOp, WriteMode, PENDING_GC_PREFIX,
 };
 pub use wire::{
     FsRequest, FsResponse, LfsNodeInfo, LfsStatus, SubtreeSnapshotWire, ALL_LFS_FS_OPS,

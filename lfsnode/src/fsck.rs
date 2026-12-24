@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, NodeState, PoolId, ProtectionSpec};
 use morze_lsm::{LsmManifest, SstBlock, SstFooter, SstIndex, SST_FOOTER_SIZE};
-use serde::{Deserialize, Serialize};
+
+pub use morze_lfs_proto::{PendingGcEntry, PENDING_GC_PREFIX};
 
 use crate::log_bridge::load_manifest_from_coord;
 use crate::lsm_store::{load_lsm_manifest, load_lsm_wal_state};
@@ -26,13 +27,6 @@ use crate::model::{DirEntry, FsError, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table_checked, FsShardId, InodeId, ShardState};
 use crate::traits::{CoordClient, ShardStore, StoreError};
-
-/// A chunk reference recorded under `fs/pending_gc/*` in `cnode` KV.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingGcEntry {
-    pub pool_id: PoolId,
-    pub chunk_id: ChunkId,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FsckIssue {
@@ -422,7 +416,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     }
 
     // Protect chunks referenced in `fs/pending_gc/*` and fail closed on decode errors.
-    match coord.kv_list("fs/pending_gc/") {
+    match coord.kv_list(PENDING_GC_PREFIX) {
         Ok(entries) => {
             for (key, entry) in entries {
                 match decode_pending_gc_entries(&entry.value) {

@@ -461,3 +461,209 @@ pub struct LogManifest {
     pub trimmed_lsn: u64,
     pub segments: Vec<SegmentMeta>,
 }
+
+/// Key prefix in `cnode` KV protecting chunks awaiting garbage collection.
+pub const PENDING_GC_PREFIX: &str = "fs/pending_gc/";
+
+/// A chunk reference recorded under `fs/pending_gc/*` in `cnode` KV.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingGcEntry {
+    pub pool_id: PoolId,
+    pub chunk_id: ChunkId,
+}
+
+/// Validate a single extent's `file_offset + len` and `chunk_offset + len` arithmetic.
+pub fn validate_extent_ranges(ext: &FileExtent) -> Result<(u64, u64), String> {
+    let file_end = ext.file_offset.checked_add(ext.len).ok_or_else(|| {
+        format!(
+            "extent file range overflow: {} + {}",
+            ext.file_offset, ext.len
+        )
+    })?;
+    let chunk_end = ext.chunk_offset.checked_add(ext.len).ok_or_else(|| {
+        format!(
+            "extent chunk range overflow: {} + {}",
+            ext.chunk_offset, ext.len
+        )
+    })?;
+    Ok((file_end, chunk_end))
+}
+
+/// Slice a sealed file's extents for `[src_offset, src_offset + len)` (or to EOF
+/// when `len` is `None`). Returns `(cloned_extents, dst_size, touched_indices)`.
+pub fn slice_extents_for_reflink(
+    extents: &[FileExtent],
+    file_size: u64,
+    src_offset: u64,
+    len: Option<u64>,
+) -> Result<(Vec<FileExtent>, u64, Vec<usize>), String> {
+    if extents.iter().any(|e| !e.sealed) {
+        return Err("cannot reflink file with unsealed extent".into());
+    }
+    let slice_len = match len {
+        Some(l) => {
+            let end = src_offset
+                .checked_add(l)
+                .ok_or_else(|| format!("reflink range overflow: {src_offset} + {l}"))?;
+            if end > file_size {
+                return Err(format!(
+                    "reflink range [{src_offset}, {end}) exceeds file size {file_size}"
+                ));
+            }
+            l
+        }
+        None => {
+            if src_offset > file_size {
+                return Err(format!(
+                    "reflink offset {src_offset} exceeds file size {file_size}"
+                ));
+            }
+            file_size - src_offset
+        }
+    };
+    let slice_end = src_offset
+        .checked_add(slice_len)
+        .ok_or_else(|| format!("reflink end overflow: {src_offset} + {slice_len}"))?;
+
+    let mut out = Vec::new();
+    let mut touched = Vec::new();
+    for (idx, ext) in extents.iter().enumerate() {
+        let (ext_end, _) = validate_extent_ranges(ext)?;
+        let overlap_start = ext.file_offset.max(src_offset);
+        let overlap_end = ext_end.min(slice_end);
+        if overlap_start >= overlap_end {
+            continue;
+        }
+        let delta = overlap_start - ext.file_offset;
+        let overlap_len = overlap_end - overlap_start;
+        let new_chunk_offset = ext.chunk_offset.checked_add(delta).ok_or_else(|| {
+            format!(
+                "reflink chunk_offset overflow: {} + {delta}",
+                ext.chunk_offset
+            )
+        })?;
+        let _ = new_chunk_offset.checked_add(overlap_len).ok_or_else(|| {
+            format!("reflink chunk range overflow: {new_chunk_offset} + {overlap_len}")
+        })?;
+        let new_file_offset = overlap_start - src_offset;
+        out.push(FileExtent {
+            file_offset: new_file_offset,
+            len: overlap_len,
+            pool_id: ext.pool_id,
+            chunk_id: ext.chunk_id,
+            chunk_offset: new_chunk_offset,
+            protection: ext.protection.clone(),
+            sealed: true,
+            shared: true,
+        });
+        touched.push(idx);
+    }
+    Ok((out, slice_len, touched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed_extent(file_offset: u64, len: u64, chunk_id: ChunkId, chunk_offset: u64) -> FileExtent {
+        FileExtent {
+            file_offset,
+            len,
+            pool_id: 2,
+            chunk_id,
+            chunk_offset,
+            protection: FsProtectionSpec::default_r3(),
+            sealed: true,
+            shared: false,
+        }
+    }
+
+    #[test]
+    fn slice_extents_multi_extent_and_boundaries() {
+        let extents = vec![
+            sealed_extent(0, 1000, 10, 100),
+            sealed_extent(1000, 500, 11, 0),
+            sealed_extent(1500, 1000, 12, 50),
+        ];
+
+        // Slice spanning tail of ext 0, all of ext 1, and head of ext 2.
+        let (sliced, dst_size, touched) =
+            slice_extents_for_reflink(&extents, 2500, 500, Some(1200)).unwrap();
+        assert_eq!(dst_size, 1200);
+        assert_eq!(touched, vec![0, 1, 2]);
+        assert_eq!(sliced.len(), 3);
+        assert_eq!(
+            (sliced[0].file_offset, sliced[0].len, sliced[0].chunk_id, sliced[0].chunk_offset),
+            (0, 500, 10, 600)
+        );
+        assert_eq!(
+            (sliced[1].file_offset, sliced[1].len, sliced[1].chunk_id, sliced[1].chunk_offset),
+            (500, 500, 11, 0)
+        );
+        assert_eq!(
+            (sliced[2].file_offset, sliced[2].len, sliced[2].chunk_id, sliced[2].chunk_offset),
+            (1000, 200, 12, 50)
+        );
+        assert!(sliced.iter().all(|e| e.sealed && e.shared));
+
+        // Open-ended slice to EOF.
+        let (eof_slice, eof_size, eof_touched) =
+            slice_extents_for_reflink(&extents, 2500, 1500, None).unwrap();
+        assert_eq!(eof_size, 1000);
+        assert_eq!(eof_touched, vec![2]);
+        assert_eq!(eof_slice.len(), 1);
+        assert_eq!(
+            (eof_slice[0].file_offset, eof_slice[0].len, eof_slice[0].chunk_id, eof_slice[0].chunk_offset),
+            (0, 1000, 12, 50)
+        );
+
+        // Zero-length slice and EOF boundary slice.
+        let (empty1, len1, touched1) =
+            slice_extents_for_reflink(&extents, 2500, 1000, Some(0)).unwrap();
+        assert!(empty1.is_empty() && len1 == 0 && touched1.is_empty());
+
+        let (empty2, len2, touched2) =
+            slice_extents_for_reflink(&extents, 2500, 2500, None).unwrap();
+        assert!(empty2.is_empty() && len2 == 0 && touched2.is_empty());
+
+        // Empty extents list.
+        let (empty3, len3, touched3) = slice_extents_for_reflink(&[], 0, 0, None).unwrap();
+        assert!(empty3.is_empty() && len3 == 0 && touched3.is_empty());
+    }
+
+    #[test]
+    fn slice_extents_rejects_unsealed_oob_and_overflow() {
+        let mut unsealed = sealed_extent(0, 100, 1, 0);
+        unsealed.sealed = false;
+        assert!(slice_extents_for_reflink(&[unsealed], 100, 0, None).is_err());
+
+        let extents = vec![sealed_extent(0, 100, 1, 0)];
+        assert!(slice_extents_for_reflink(&extents, 100, 50, Some(51)).is_err());
+        assert!(slice_extents_for_reflink(&extents, 100, 101, None).is_err());
+        assert!(slice_extents_for_reflink(&extents, 100, u64::MAX, Some(1)).is_err());
+
+        let overflow_chunk = sealed_extent(0, 100, 1, u64::MAX - 10);
+        assert!(slice_extents_for_reflink(&[overflow_chunk], 100, 0, Some(50)).is_err());
+    }
+
+    #[test]
+    fn pending_gc_entry_json_round_trip_uses_native_integer_chunk_id() {
+        assert_eq!(PENDING_GC_PREFIX, "fs/pending_gc/");
+
+        let chunk_id: ChunkId = 0x0123_4567_89ab_cdef_u128;
+        let entry = PendingGcEntry {
+            pool_id: 7,
+            chunk_id,
+        };
+        let encoded = serde_json::to_string(&entry).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["pool_id"], serde_json::json!(7));
+        match &value["chunk_id"] {
+            serde_json::Value::Number(n) => assert_eq!(n.as_u128(), Some(chunk_id)),
+            other => panic!("expected JSON integer chunk_id, got {other:?}"),
+        }
+
+        let decoded: PendingGcEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, entry);
+    }
+}
