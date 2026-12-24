@@ -117,6 +117,10 @@ impl LogManifestStore for LfsManifestStore {
 
         fs.create(&tmp_path, None).map_err(map_fs_err)?;
         fs.write_append(&tmp_path, &payload).map_err(map_fs_err)?;
+        // Register the manifest in cnode KV before rename so fsck sees every
+        // live segment even if the process crashes right after rename.
+        fs.put_kv(&format!("fs/logs/{}", manifest.log_name), &payload)
+            .map_err(map_fs_err)?;
         fs.rename(&tmp_path, &path).map_err(map_fs_err)?;
         Ok(())
     }

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{CnodeCommand, PoolId, ProtectionSpec};
 use cnode::wire::Anchor;
-use cnode::ChunkId;
+use cnode::{ChunkId, KvOp};
 use lfsnode::model::{
     AppendCommitMode, DirEntry, DirSettings, FileExtent, FsProtectionSpec, Inode, InodeMeta,
     ResolvedDirSettings, WriteMode,
@@ -1224,6 +1224,22 @@ impl FsClient {
         Ok(map.leases.get(&key).map(|l| l.lease_epoch).unwrap_or(0))
     }
 
+    /// Put a key/value entry into `cnode` KV.
+    ///
+    /// Used by [`LfsManifestStore`] to register Layer-2 log manifests under
+    /// `fs/logs/<log_name>` so cluster `fsck` tracks their live segments.
+    pub fn put_kv(&mut self, key: &str, value: &[u8]) -> Result<(), FsClientError> {
+        self.cnode.propose(&CnodeCommand::KvTxn {
+            compares: Vec::new(),
+            ops: vec![KvOp::Put {
+                key: key.to_owned(),
+                value: value.to_vec(),
+                lease_key: None,
+            }],
+        })?;
+        Ok(())
+    }
+
     /// Release a lease-backed advisory file lock held by `owner_id`.
     pub fn unlock_file(&mut self, path: &str, owner_id: u64) -> Result<(), FsClientError> {
         let norm = split_path(path)?.join("/");
@@ -1641,15 +1657,18 @@ impl FsClient {
                         return Ok(stream_buf);
                     }
                     Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
+                        self.sessions.remove(&addr);
                         return Err(FsClientError::Timeout(self.timeout_ms));
                     }
                     Event::HandshakeFailed { reason } => {
+                        self.sessions.remove(&addr);
                         return Err(FsClientError::Handshake(format!("{reason:?}")));
                     }
                     _ => {}
                 }
             }
             if now >= deadline_ms {
+                self.sessions.remove(&addr);
                 return Err(FsClientError::Timeout(self.timeout_ms));
             }
             if spins < 64 {
@@ -1751,4 +1770,79 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cnode::wire::AnchorPeer;
+    use cnode_server::node::{CnodeConfig, CnodeServer};
+    use std::net::UdpSocket;
+
+    #[test]
+    fn call_addr_evicts_session_on_timeout() {
+        let cnode_sock = UdpSocket::bind("127.0.0.1:0").expect("bind cnode port");
+        let cnode_addr = cnode_sock.local_addr().expect("cnode local addr");
+        drop(cnode_sock);
+
+        let dead_peer = UdpSocket::bind("127.0.0.1:0").expect("bind dead peer");
+        let dead_addr = dead_peer.local_addr().expect("dead peer local addr");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "morze_fs_evict_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let anchor = Anchor {
+            cluster_uuid: 0x1060_0001_0002_0099,
+            peers: vec![AnchorPeer {
+                id: 1,
+                addr: cnode_addr.to_string(),
+            }],
+            auth_token: None,
+        };
+        let mut cnode = CnodeServer::spawn(CnodeConfig::new(
+            1,
+            anchor.clone(),
+            tmp_dir.join("cnode-1.redb"),
+            cnode_addr,
+        ))
+        .expect("spawn CnodeServer");
+
+        let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(st) = cnode_client.status() {
+                if st.leader_id != 0 {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cnode failed to elect leader"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut fs = FsClient::from_anchor(&anchor)
+            .expect("fs client")
+            .with_timeout_ms(150);
+        let err = fs
+            .node_status(dead_addr)
+            .expect_err("silent peer should time out");
+        assert!(
+            matches!(err, FsClientError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            !fs.sessions.contains_key(&dead_addr),
+            "timed-out session must be evicted from FsClient::sessions"
+        );
+
+        cnode.stop();
+        cnode.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
