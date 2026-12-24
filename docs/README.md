@@ -11,6 +11,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 
 | File | Summary | Sections |
 | --- | --- | --- |
+| [development.md](development.md) | Contributor guide: architecture diagrams, repository layout, build/test, RDMA/C++/Python builds | |
 | [design/platform.md](design/platform.md) | System story, layering, principles, node engine, durability (D1-D7), node protocol (P1-P11), and cluster contracts (5.1-5.6) | 1-9, 2-3, 6, 4.1-4.10, 8, D1-D7, P1-P11, 5.1-5.6 |
 | [design/dev-environment.md](design/dev-environment.md) | Dev box, emulation tiers, RDMA lab, and workspace layout | 1, 1a, 1b, 1c |
 | [network/design.md](network/design.md) | Network engine design: traffic classes, mechanisms, defenses, config, gates, and deferred work | N3-N23 |
@@ -32,6 +33,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/blocks-lsm.md](design/blocks-lsm.md) | `blocks/lsm`: sans-IO `MZST` SSTables, `MZMF` manifest CAS, pure compaction, `MLWL` memtable WAL, bounded SST/WAL ID windows, and `fsck` checks | 1-5 |
 | [design/blocks-ec.md](design/blocks-ec.md) | `blocks/ec`: `EcCodec`/`RsCodec` GF(2^8) Cauchy RS(k, m), `MZEC` 16-byte shard framing, `plan_repair`, in-place re-encoding, and dual repair paths | 1-6 |
 | [design/blocks-placement.md](design/blocks-placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, LRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
+| [design/rdma.md](design/rdma.md) | RDMA and GPUDirect RDMA design: Shinkansen control + one-sided data plane, SW/HW `libibverbs`, `dmabuf`/`peermem`, `Strict` vs `AllowHostStaging` | 1-8 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
 
@@ -80,5 +82,5 @@ Wire and client vocabulary (unit, class, grant, credit, report, client mode) is 
 ## Tooling
 
 Run tasks from the repository root with `just` (see `just --list`).
-Quint models live under `models/shinkansen/` and `models/snode/`.
+Quint models live under `models/shinkansen/`, `models/snode/`, and `models/rdma_rendezvous/`.
 The main network crate lives in `shinkansen/`.

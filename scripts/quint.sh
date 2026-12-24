@@ -4,6 +4,7 @@
 #   - models/cnode/cluster_map.qnt
 #   - models/lfsnode/subtree_split_merge.qnt
 #   - models/rnode/repair_queue.qnt
+#   - models/rdma_rendezvous/rdma_rendezvous.qnt
 #   - models/snode/extent_store.qnt
 #   - models/shinkansen/validate.sh (unless --quick is passed)
 set -euo pipefail
@@ -50,6 +51,7 @@ run_model "models/blocks/ec_reencode.qnt" "AllInvariants"
 run_model "models/cnode/cluster_map.qnt" "AllInvariants"
 run_model "models/lfsnode/subtree_split_merge.qnt" "AllInvariants"
 run_model "models/rnode/repair_queue.qnt" "AllInvariants"
+run_model "models/rdma_rendezvous/rdma_rendezvous.qnt" "AllInvariants"
 run_model "models/snode/extent_store.qnt" "AllInvariants"
 
 if [[ "$QUICK" -eq 0 ]]; then
