@@ -20,7 +20,12 @@ diskio = { path = "../diskio" }
 # (compile-time tie with the bearer's shared ring; see the
 # `device_ring_reserve_mirrors_the_store_ring_depth` test).
 laneio = { path = "../laneio" }
+morze-rdma = { path = "../blocks/rdma", optional = true }
 tikv-jemallocator = "0.6"
+
+[features]
+default = []
+rdma = ["dep:morze-rdma"]
 
 [dev-dependencies]
 # The lane-ring unit test pushes a probe SQE; io-uring is already

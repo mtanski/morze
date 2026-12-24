@@ -39,6 +39,8 @@ use shinkansen::reactor::trace::{Ev, TraceRing};
 
 pub mod cluster_caps;
 pub mod extent_fs;
+#[cfg(feature = "rdma")]
+pub mod rdma_lane;
 
 // -- Operation trace vocabulary (event class `Ev::Op`) ----------------
 //
@@ -1993,6 +1995,77 @@ pub fn spawn_lane_steered_with_epoch<T: Bearer + Send + 'static, B: FsBackend + 
     initial_map_epoch: u64,
     shared_epoch: Option<Arc<AtomicU64>>,
 ) -> io::Result<Lane> {
+    spawn_lane_steered_with_epoch_impl(
+        bearer,
+        fs,
+        local,
+        lane,
+        lane_count,
+        trace,
+        dump,
+        limits,
+        profile,
+        stop,
+        initial_map_epoch,
+        shared_epoch,
+        #[cfg(feature = "rdma")]
+        None,
+    )
+}
+
+/// Like `spawn_lane_steered_with_epoch`, with an opt-in lane-owned RDMA data plane.
+#[cfg(feature = "rdma")]
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_lane_steered_with_rdma<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
+    bearer: T,
+    fs: Arc<B>,
+    local: SocketAddr,
+    lane: usize,
+    lane_count: usize,
+    trace: Option<Arc<TraceRing>>,
+    dump: Arc<AtomicBool>,
+    limits: shinkansen::config::Limits,
+    profile: bool,
+    stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
+    shared_epoch: Option<Arc<AtomicU64>>,
+    rdma_lane: Option<Arc<rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
+) -> io::Result<Lane> {
+    spawn_lane_steered_with_epoch_impl(
+        bearer,
+        fs,
+        local,
+        lane,
+        lane_count,
+        trace,
+        dump,
+        limits,
+        profile,
+        stop,
+        initial_map_epoch,
+        shared_epoch,
+        rdma_lane,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lane_steered_with_epoch_impl<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
+    bearer: T,
+    fs: Arc<B>,
+    local: SocketAddr,
+    lane: usize,
+    lane_count: usize,
+    trace: Option<Arc<TraceRing>>,
+    dump: Arc<AtomicBool>,
+    limits: shinkansen::config::Limits,
+    profile: bool,
+    stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
+    shared_epoch: Option<Arc<AtomicU64>>,
+    #[cfg(feature = "rdma")] rdma_lane: Option<
+        Arc<rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>,
+    >,
+) -> io::Result<Lane> {
     let port = local.port();
     let fs_flush = Arc::clone(&fs);
     // The lane's ONE ring, if the bearer runs on one (a plain
@@ -2027,6 +2100,10 @@ pub fn spawn_lane_steered_with_epoch<T: Bearer + Send + 'static, B: FsBackend + 
         initial_map_epoch,
         lane_count,
     );
+    #[cfg(feature = "rdma")]
+    if let Some(ref rdma) = rdma_lane {
+        rdma_lane::register_rdma_handlers(&mut server, Arc::clone(rdma), Arc::clone(&fs_flush));
+    }
     if lane_count > 1 {
         server.set_lane_steering(lane, lane_count);
     }
@@ -2119,6 +2196,10 @@ pub fn spawn_lane_steered_with_epoch<T: Bearer + Send + 'static, B: FsBackend + 
             fs: fs_flush,
             fence: Some(fence),
             shared_epoch,
+            #[cfg(feature = "rdma")]
+            rdma_lane,
+            #[cfg(feature = "rdma")]
+            rdma_completions_buf: Vec::with_capacity(64),
             profile,
             lane,
             trace,
@@ -2198,6 +2279,10 @@ struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     fs: Arc<B>,
     fence: Option<Arc<cluster_caps::LaneEpochFence>>,
     shared_epoch: Option<Arc<AtomicU64>>,
+    #[cfg(feature = "rdma")]
+    rdma_lane: Option<Arc<rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
+    #[cfg(feature = "rdma")]
+    rdma_completions_buf: Vec<rdma_lane::RdmaCompletion>,
     profile: bool,
     lane: usize,
     /// The lane event ring (None = off): the same Arc the session,
@@ -2351,6 +2436,9 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
             self.server.begin_batched_sends();
             let mut batched = 0u32;
             for (pk, rid, reply) in self.completions_buf.drain(..) {
+                if matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                    continue;
+                }
                 self.server
                     .complete_by_key(pk, rid, reply, now, &mut self.events_buf);
                 batched += 1;
@@ -2379,10 +2467,35 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
             if !self.completions_buf.is_empty() {
                 self.server.begin_batched_sends();
                 for (pk, rid, reply) in self.completions_buf.drain(..) {
-                    self.server
-                        .complete_by_key(pk, rid, reply, now, &mut self.events_buf);
+                    if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                        self.server
+                            .complete_by_key(pk, rid, reply, now, &mut self.events_buf);
+                    }
                 }
                 self.server.end_batched_sends();
+            }
+        }
+        #[cfg(feature = "rdma")]
+        if let Some(ref rdma) = self.rdma_lane {
+            self.rdma_completions_buf.clear();
+            if let Ok(n) = rdma.poll_completions_into(&mut self.rdma_completions_buf, 64) {
+                if n > 0 {
+                    disk_tickets_done += n as u64;
+                    self.server.begin_batched_sends();
+                    for c in self.rdma_completions_buf.drain(..) {
+                        let reply = rdma.complete_rdma_op(c, &*self.fs);
+                        if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                            self.server.complete_by_key(
+                                c.peer_key,
+                                c.request_id,
+                                reply,
+                                now,
+                                &mut self.events_buf,
+                            );
+                        }
+                    }
+                    self.server.end_batched_sends();
+                }
             }
         }
         let productive = !self.events_buf.is_empty();
@@ -2672,8 +2785,10 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
             if !self.completions_buf.is_empty() {
                 self.server.begin_batched_sends();
                 for (pk, rid, reply) in self.completions_buf.drain(..) {
-                    self.server
-                        .complete_by_key(pk, rid, reply, now, &mut self.events_buf);
+                    if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                        self.server
+                            .complete_by_key(pk, rid, reply, now, &mut self.events_buf);
+                    }
                 }
                 self.server.end_batched_sends();
             }
@@ -3154,6 +3269,10 @@ mod tests {
             fs: Arc::new(MemFs::new()),
             fence: None,
             shared_epoch: None,
+            #[cfg(feature = "rdma")]
+            rdma_lane: None,
+            #[cfg(feature = "rdma")]
+            rdma_completions_buf: Vec::new(),
             profile: false,
             lane: 0,
             trace: None,
@@ -3548,6 +3667,10 @@ mod tests {
             fs,
             fence: None,
             shared_epoch: None,
+            #[cfg(feature = "rdma")]
+            rdma_lane: None,
+            #[cfg(feature = "rdma")]
+            rdma_completions_buf: Vec::new(),
             profile: false,
             lane: 0,
             trace: Some(Arc::clone(&trace)),

@@ -187,6 +187,14 @@ struct Cli {
     /// Rack failure-domain label advertised to cnode when --cnode-anchor is set
     #[arg(long, default_value = "rack-0")]
     rack: String,
+
+    /// Optional RDMA device name to enable the lane RDMA data plane (requires --features rdma)
+    #[arg(long)]
+    rdma_dev: Option<String>,
+
+    /// Optional RDMA GID index for RoCEv2/IB endpoint selection
+    #[arg(long)]
+    rdma_gid_index: Option<u8>,
 }
 
 fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String> {
@@ -820,6 +828,48 @@ mod configured_mtu_parity {
     }
 }
 
+#[cfg(feature = "rdma")]
+fn build_rdma_lane<T: Bearer>(
+    dev_name: &str,
+    bind_ip: std::net::IpAddr,
+    gid_index: Option<u8>,
+    bearer: &T,
+) -> (
+    Arc<snode::rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>,
+    cnode::RdmaCaps,
+) {
+    let Some(ring) = bearer.shared_ring() else {
+        eprintln!("snode: --rdma-dev requires a bearer with a shared io_uring ring");
+        std::process::exit(1);
+    };
+    let Some(read_pool) = ring.ensure_read_buf_pool(64, snode::rdma_lane::DEFAULT_STAGING_SLOT_SIZE)
+    else {
+        eprintln!("snode: --rdma-dev failed to register lane FixedReadPool");
+        std::process::exit(1);
+    };
+    let cfg = snode::rdma_lane::RdmaLaneConfig::default();
+    let (_, read_pool_bytes) = read_pool.backing_region();
+    let staging_bytes = cfg.staging_slot_size.saturating_mul(cfg.staging_slot_count);
+    let required_memlock = (read_pool_bytes.saturating_add(staging_bytes)) as u64;
+    if let Err(e) = raise_memlock(required_memlock) {
+        eprintln!(
+            "snode: --rdma-dev requires RLIMIT_MEMLOCK >= {required_memlock} bytes for lane MRs: {e}"
+        );
+        std::process::exit(1);
+    }
+    let lane = match snode::rdma_lane::open_verbs_lane(
+        dev_name, 1, bind_ip, gid_index, read_pool, cfg,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("snode: failed to open RDMA device {dev_name:?}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let caps = lane.rdma_caps(dev_name);
+    (Arc::new(lane), caps)
+}
+
 /// The one spawn the two bearer shapes share (plain, or
 /// `ConfiguredMtu`-wrapped under `--mtu`): everything but the
 /// bearer is passed through to `spawn_lane` unchanged.
@@ -851,6 +901,11 @@ fn main() {
     install_signal_handlers();
 
     let cli = Cli::parse();
+    #[cfg(not(feature = "rdma"))]
+    if cli.rdma_dev.is_some() {
+        eprintln!("snode: --rdma-dev requires building with --features rdma");
+        std::process::exit(2);
+    }
     if cli.mem && (cli.extent_device.is_some() || cli.shared_hdd.is_some()) {
         eprintln!("snode: --mem cannot be combined with --device/--shared-hdd");
         eprintln!("{}", Cli::command().render_usage());
@@ -979,6 +1034,8 @@ fn main() {
 
         let shared_epoch = Arc::new(std::sync::atomic::AtomicU64::new(cli.map_epoch));
         let shutdown_fses = fses.clone();
+        #[cfg(feature = "rdma")]
+        let mut rdma_caps: Option<cnode::RdmaCaps> = None;
         let (bound, lanes) = match cli.bearer {
             BearerKind::Udp => {
                 let mut bearers = Vec::with_capacity(k);
@@ -1011,7 +1068,33 @@ fn main() {
                 for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate()
                 {
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
-                    match snode::spawn_lane_steered_with_epoch(
+                    #[cfg(feature = "rdma")]
+                    let spawn_res = {
+                        let rdma_lane = cli.rdma_dev.as_deref().map(|dev| {
+                            let (lane, caps) = build_rdma_lane(dev, ip, cli.rdma_gid_index, &bearer);
+                            if rdma_caps.is_none() {
+                                rdma_caps = Some(caps);
+                            }
+                            lane
+                        });
+                        snode::spawn_lane_steered_with_rdma(
+                            bearer,
+                            fs,
+                            bound,
+                            lane_id,
+                            k,
+                            None,
+                            Arc::clone(&dump),
+                            limits.clone(),
+                            false,
+                            Arc::clone(&stop),
+                            cli.map_epoch,
+                            Some(Arc::clone(&shared_epoch)),
+                            rdma_lane,
+                        )
+                    };
+                    #[cfg(not(feature = "rdma"))]
+                    let spawn_res = snode::spawn_lane_steered_with_epoch(
                         bearer,
                         fs,
                         bound,
@@ -1024,7 +1107,8 @@ fn main() {
                         Arc::clone(&stop),
                         cli.map_epoch,
                         Some(Arc::clone(&shared_epoch)),
-                    ) {
+                    );
+                    match spawn_res {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
                             eprintln!("snode: failed to spawn lane {lane_id}: {e}");
@@ -1115,6 +1199,8 @@ fn main() {
             let ctrl_node_id = cli.node_id;
             let ctrl_rack = cli.rack.clone();
             let ctrl_initial_epoch = cli.map_epoch;
+            #[cfg(not(feature = "rdma"))]
+            let rdma_caps: Option<cnode::RdmaCaps> = None;
             let _ = std::thread::Builder::new()
                 .name("snode-cnode-ctrl".to_string())
                 .spawn(move || {
@@ -1128,6 +1214,7 @@ fn main() {
                         k as u32,
                         ctrl_initial_epoch,
                         real_caps,
+                        rdma_caps,
                         Some(shared_epoch),
                         ctrl_stop,
                     );
@@ -1285,6 +1372,10 @@ fn main() {
     let cnode_rack = cli.rack.clone();
     let cnode_lanes = cli.lanes.max(1) as u32;
     let cnode_initial_epoch = cli.map_epoch;
+    #[cfg(feature = "rdma")]
+    let rdma_dev = cli.rdma_dev.clone();
+    #[cfg(feature = "rdma")]
+    let rdma_gid_index = cli.rdma_gid_index;
 
     let (cfg, mtu_override, bearer_kind) = match resolve_cli(cli) {
         Ok(parsed) => parsed,
@@ -1359,6 +1450,10 @@ fn main() {
         .saturating_mul(shinkansen::config::UNIT_BYTES))
     .min(limits.assembly_bytes_per_peer);
     let profile = std::env::var_os("SNODE_PROFILE").is_some();
+    #[cfg(feature = "rdma")]
+    let mut single_rdma_caps: Option<cnode::RdmaCaps> = None;
+    #[cfg(not(feature = "rdma"))]
+    let single_rdma_caps: Option<cnode::RdmaCaps> = None;
     let (lane, bound, path_mtu) = match bearer_kind {
         BearerKind::Udp => {
             let (mut bearer, discovered_mtu) = match BatchIoUring::bind_for_path(
@@ -1417,7 +1512,32 @@ fn main() {
 
             // One lane per process: `spawn_lane` moves the session to its
             // own thread and runs the production lane loop there.
+            #[cfg(feature = "rdma")]
+            let rdma_lane = rdma_dev.as_deref().map(|dev| {
+                let (lane, caps) = build_rdma_lane(dev, local.ip(), rdma_gid_index, &bearer);
+                single_rdma_caps = Some(caps);
+                lane
+            });
             let lane = if mtu_override == Some(discovered_mtu) {
+                #[cfg(feature = "rdma")]
+                {
+                    snode::spawn_lane_steered_with_rdma(
+                        bearer,
+                        backend.fs.clone(),
+                        bound,
+                        0,
+                        1,
+                        trace.clone(),
+                        Arc::clone(&dump),
+                        limits.clone(),
+                        profile,
+                        Arc::clone(&stop),
+                        cnode_initial_epoch,
+                        None,
+                        rdma_lane,
+                    )
+                }
+                #[cfg(not(feature = "rdma"))]
                 serve_lane(
                     bearer,
                     backend.fs.clone(),
@@ -1429,6 +1549,28 @@ fn main() {
                     Arc::clone(&stop),
                 )
             } else {
+                #[cfg(feature = "rdma")]
+                {
+                    snode::spawn_lane_steered_with_rdma(
+                        ConfiguredMtu {
+                            inner: bearer,
+                            mtu: path_mtu,
+                        },
+                        backend.fs.clone(),
+                        bound,
+                        0,
+                        1,
+                        trace.clone(),
+                        Arc::clone(&dump),
+                        limits.clone(),
+                        profile,
+                        Arc::clone(&stop),
+                        cnode_initial_epoch,
+                        None,
+                        rdma_lane,
+                    )
+                }
+                #[cfg(not(feature = "rdma"))]
                 serve_lane(
                     ConfiguredMtu {
                         inner: bearer,
@@ -1537,6 +1679,7 @@ fn main() {
                     cnode_lanes,
                     cnode_initial_epoch,
                     None,
+                    single_rdma_caps,
                     None,
                     ctrl_stop,
                 );
@@ -1696,6 +1839,7 @@ fn run_cnode_control_loop(
     lanes: u32,
     initial_epoch: u64,
     real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
+    rdma_caps: Option<cnode::RdmaCaps>,
     shared_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -1738,7 +1882,7 @@ fn run_cnode_control_loop(
         capacity_bytes,
         used_bytes: 0,
         state: DeviceState::In,
-        rdma: None,
+        rdma: rdma_caps,
     };
     let failure_domain = FailureDomain(vec![
         ("rack".to_string(), rack),
