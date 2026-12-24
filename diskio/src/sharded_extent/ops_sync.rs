@@ -446,7 +446,7 @@ impl LaneExtentStore {
         self.put_whole_in_pool(shard, 0, chunk_id, data)
     }
 
-    /// Whole-chunk put helper in `(shard, pool_id)` with version `(0, 0)`.
+    /// Whole-chunk put helper in `(shard, pool_id)` with version `(0, 0)` and `encoding_id = 0`.
     pub fn put_whole_in_pool(
         &mut self,
         shard: u16,
@@ -454,16 +454,17 @@ impl LaneExtentStore {
         chunk_id: ChunkId,
         data: &[u8],
     ) -> io::Result<()> {
-        self.put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), data)
+        self.put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), 0, data)
     }
 
-    /// Whole-chunk put helper in `(shard, pool_id)` with out-of-band version metadata.
+    /// Whole-chunk put helper in `(shard, pool_id)` with out-of-band version and encoding metadata.
     pub fn put_whole_versioned_in_pool(
         &mut self,
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         data: &[u8],
     ) -> io::Result<()> {
         reactor::assert_not_in_reactor_lane("LaneExtentStore::put_whole_versioned_in_pool");
@@ -477,12 +478,109 @@ impl LaneExtentStore {
         if !data.is_empty() {
             self.append_in_pool(shard, pool_id, chunk_id, 0, data)?;
         }
-        if version != (0, 0) {
+        if version != (0, 0) || encoding_id != 0 {
             if let Some(meta) = self.index.get_mut(&(shard, pool_id, chunk_id)) {
                 meta.version = version;
+                meta.encoding_id = encoding_id;
             }
         }
         self.seal_in_pool(shard, pool_id, chunk_id)
+    }
+
+    /// Zero-copy metadata-only update of a chunk's `encoding_id`.
+    /// Returns `Ok(false)` if the chunk does not exist on this lane.
+    /// Preserves `len`, `sealed`, `crc`, `extents`, `block_extents`, and `version`.
+    pub fn set_encoding_id(
+        &mut self,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        encoding_id: u8,
+    ) -> io::Result<bool> {
+        reactor::assert_not_in_reactor_lane("LaneExtentStore::set_encoding_id");
+        if self.dev.attached() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        if encoding_id == super::ENCODING_ID_ANY {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoding_id 0xFF is reserved",
+            ));
+        }
+        let Some(shard) = self
+            .shard_ids
+            .iter()
+            .copied()
+            .find(|&s| self.index.contains_key(&(s, pool_id, chunk_id)))
+        else {
+            return Ok(false);
+        };
+        self.shard(shard)?.check_headroom()?;
+        let mut meta = self.index[&(shard, pool_id, chunk_id)].clone();
+        if meta.encoding_id == encoding_id {
+            return Ok(true);
+        }
+        meta.encoding_id = encoding_id;
+        self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
+        if self.flush_policy == FlushPolicy::Fsync {
+            self.flush_shard_wal_sync(shard)?;
+        } else if matches!(
+            self.flush_policy,
+            FlushPolicy::Delayed { .. } | FlushPolicy::Durable { .. }
+        ) {
+            self.dirty = true;
+        }
+        self.index_insert((shard, pool_id, chunk_id), meta);
+        Ok(true)
+    }
+
+    /// List `(chunk_id, encoding_id)` pairs in `pool_id` belonging to `pg_id`
+    /// (modulo `pg_count`) across this lane's owned shards, optionally filtered
+    /// by `encoding_filter`, strictly ascending by native `u128` `chunk_id > cursor`,
+    /// and capped at `limit`.
+    pub fn pool_list_pg(
+        &self,
+        pool_id: u32,
+        pg_id: u64,
+        pg_count: u64,
+        encoding_filter: Option<u8>,
+        cursor: ChunkId,
+        limit: usize,
+    ) -> io::Result<Vec<(ChunkId, u8)>> {
+        if pg_count == 0 || !pg_count.is_power_of_two() || pg_id >= pg_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid pg_id={pg_id} for pg_count={pg_count}"),
+            ));
+        }
+        if limit == 0 || cursor == ChunkId::MAX {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(limit.min(64));
+        for &(_, cid) in self.pool_keys.range((
+            std::ops::Bound::Excluded((pool_id, cursor)),
+            std::ops::Bound::Included((pool_id, ChunkId::MAX)),
+        )) {
+            if super::chunk_pg(cid, pg_count) != pg_id {
+                continue;
+            }
+            let enc = self
+                .shard_ids
+                .iter()
+                .find_map(|&s| self.index.get(&(s, pool_id, cid)).map(|m| m.encoding_id));
+            let Some(enc_id) = enc else {
+                continue;
+            };
+            if let Some(want) = encoding_filter {
+                if enc_id != want {
+                    continue;
+                }
+            }
+            out.push((cid, enc_id));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Whole-chunk read helper using the lane-private RAM index.

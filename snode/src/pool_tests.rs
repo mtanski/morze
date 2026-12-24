@@ -50,6 +50,7 @@ fn pool_scoped_handlers_and_epoch_fencing() {
     let mut put1 = Vec::new();
     put1.extend_from_slice(&1u32.to_le_bytes());
     put1.extend_from_slice(&id);
+    put1.push(0);
     put1.extend_from_slice(b"pool-one");
     match put.handle(&make_req(OP_POOL_PUT, 1, &put1)) {
         HandlerOutcome::Reply(Reply::Err { code, .. }) => {
@@ -66,6 +67,7 @@ fn pool_scoped_handlers_and_epoch_fencing() {
     let mut put2 = Vec::new();
     put2.extend_from_slice(&2u32.to_le_bytes());
     put2.extend_from_slice(&id);
+    put2.push(0);
     put2.extend_from_slice(b"pool-two");
     match put.handle(&make_req(OP_POOL_PUT, 2, &put2)) {
         HandlerOutcome::Reply(Reply::Ok { .. }) => {}
@@ -305,6 +307,7 @@ fn pool_append_and_seal_ram_handlers() {
     }
 
     let mut overwrite = key_body(1, &id);
+    overwrite.push(0);
     overwrite.extend_from_slice(b"new");
     match put.handle(&make_req(OP_POOL_PUT, 3, &overwrite)) {
         HandlerOutcome::Reply(Reply::Ok { .. }) => {}
@@ -502,9 +505,10 @@ fn pool_get_range_ram_and_durable() {
     }
 
     fn put_body(pool_id: u32, id: &[u8; 16], body: &[u8]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(20 + body.len());
+        let mut v = Vec::with_capacity(21 + body.len());
         v.extend_from_slice(&pool_id.to_le_bytes());
         v.extend_from_slice(id);
+        v.push(0);
         v.extend_from_slice(body);
         v
     }
@@ -522,7 +526,6 @@ fn pool_get_range_ram_and_durable() {
             segments: None,
         }
     }
-
     fn assert_range_cases<B: FsBackend + ?Sized>(
         put: &mut PoolPut<B>,
         get_range: &mut PoolGetRange<B>,
@@ -663,6 +666,7 @@ fn pool_put_and_append_multi_segment_zero_copy() {
     let mut full_put = Vec::new();
     full_put.extend_from_slice(&3u32.to_le_bytes());
     full_put.extend_from_slice(&id);
+    full_put.push(2);
     full_put.extend_from_slice(b"hello-world-segments");
 
     let put_segs = [
@@ -686,6 +690,7 @@ fn pool_put_and_append_multi_segment_zero_copy() {
         other => panic!("expected Ok on multi-segment pool_put, got {other:?}"),
     }
     assert_eq!(table.get(3, &id).unwrap(), b"hello-world-segments");
+    assert_eq!(table.encoding_id(3, &id), 2);
 
     let id2 = [0x66u8; 16];
     let mut full_app = Vec::new();
@@ -782,11 +787,12 @@ fn pool_versioned_opcodes_ram_and_multi_segment() {
     let id = [0x33u8; 16];
     let raw_payload = b"MZVR-raw-user-bytes-not-a-header";
 
-    let mut req_body = Vec::with_capacity(32 + raw_payload.len());
+    let mut req_body = Vec::with_capacity(33 + raw_payload.len());
     req_body.extend_from_slice(&pool_id.to_le_bytes());
     req_body.extend_from_slice(&id);
     req_body.extend_from_slice(&9u64.to_le_bytes());
     req_body.extend_from_slice(&7u32.to_le_bytes());
+    req_body.push(3);
     req_body.extend_from_slice(raw_payload);
 
     // Stale epoch rejected.
@@ -849,8 +855,9 @@ fn pool_versioned_opcodes_ram_and_multi_segment() {
     }
 
     // Unversioned overwrite resets version to (0, 0).
-    let mut overwrite = Vec::with_capacity(20 + 5);
+    let mut overwrite = Vec::with_capacity(21 + 5);
     overwrite.extend_from_slice(&key);
+    overwrite.push(0);
     overwrite.extend_from_slice(b"fresh");
     assert!(matches!(
         put.handle(&make_req(OP_POOL_PUT, 2, &overwrite)),
@@ -903,7 +910,6 @@ fn pool_versioned_opcodes_extent_fs_durable_reopen() {
             segments: None,
         }
     }
-
     let pool_id = 11u32;
     let id = [0x77u8; 16];
     let raw_payload = b"MZVR-durable-user-bytes-0123456789";
@@ -923,10 +929,11 @@ fn pool_versioned_opcodes_extent_fs_durable_reopen() {
             lane_count: 1,
             seg_scratch: Vec::new(),
         };
-        let mut body = Vec::with_capacity(32 + raw_payload.len());
+        let mut body = Vec::with_capacity(33 + raw_payload.len());
         body.extend_from_slice(&key);
         body.extend_from_slice(&42u64.to_le_bytes());
         body.extend_from_slice(&3u32.to_le_bytes());
+        body.push(1);
         body.extend_from_slice(raw_payload);
         assert!(matches!(
             put_ver.handle(&make_req(OP_POOL_PUT_VER, 1, &body)),
@@ -990,8 +997,9 @@ fn pool_versioned_opcodes_extent_fs_durable_reopen() {
         }
 
         // Unversioned overwrite resets version to (0, 0).
-        let mut overwrite = Vec::with_capacity(20 + 9);
+        let mut overwrite = Vec::with_capacity(21 + 9);
         overwrite.extend_from_slice(&key);
+        overwrite.push(0);
         overwrite.extend_from_slice(b"overwrite");
         assert!(matches!(
             put.handle(&make_req(OP_POOL_PUT, 1, &overwrite)),
@@ -1011,4 +1019,230 @@ fn pool_versioned_opcodes_extent_fs_durable_reopen() {
         drop(fs);
         mgr.shutdown();
     }
+}
+
+#[test]
+fn chunk_pg_matches_cnode_placement_formula() {
+    for pg_count in [1u64, 4, 64, 1024, 65536] {
+        for seed in 0u128..128 {
+            let cid = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834)
+                ^ (seed << 65);
+            let want = morze_cnode_proto::placement::chunk_pg(cid, pg_count);
+            assert_eq!(diskio::chunk_pg(cid, pg_count), want);
+            assert_eq!(cluster_caps::chunk_pg(cid, pg_count), want);
+        }
+    }
+}
+
+#[test]
+fn pool_list_pg_and_retag_ram_handlers_and_validation() {
+    use crate::pool_pg_ops::{PoolListPg, PoolRetag};
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+
+    let fs = Arc::new(MemFs::new());
+    let table = Arc::new(PoolChunkTable::new());
+    let fence = Arc::new(cluster_caps::LaneEpochFence::new(5));
+    let mut put = PoolPut {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        seg_scratch: Vec::new(),
+    };
+    let mut list_pg = PoolListPg {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        lane_count: 1,
+    };
+    let mut retag = PoolRetag {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+    };
+    fn make_req(op: u8, epoch: u64, payload: &[u8]) -> Request<'_> {
+        Request {
+            op,
+            flags: 0,
+            tenant: 0,
+            epoch,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload,
+            segments: None,
+        }
+    }
+    let make_list_pg = |pool_id: u32, pg_id: u64, pg_count: u64, enc: u8, cursor: u128, limit: u32| {
+        let mut v = Vec::with_capacity(41);
+        v.extend_from_slice(&pool_id.to_le_bytes());
+        v.extend_from_slice(&pg_id.to_le_bytes());
+        v.extend_from_slice(&pg_count.to_le_bytes());
+        v.push(enc);
+        v.extend_from_slice(&cursor.to_le_bytes());
+        v.extend_from_slice(&limit.to_le_bytes());
+        v
+    };
+    let make_retag = |pool_id: u32, cid: u128, enc: u8| {
+        let mut v = Vec::with_capacity(21);
+        v.extend_from_slice(&pool_id.to_le_bytes());
+        v.extend_from_slice(&cid.to_le_bytes());
+        v.push(enc);
+        v
+    };
+
+    // Malformed OP_POOL_LIST_PG requests return CODE_BAD_REQUEST.
+    for bad in [
+        vec![0u8; 40],
+        make_list_pg(1, 0, 0, ENCODING_ID_ANY, 0, 10),
+        make_list_pg(1, 0, 3, ENCODING_ID_ANY, 0, 10),
+        make_list_pg(1, 4, 4, ENCODING_ID_ANY, 0, 10),
+    ] {
+        match list_pg.handle(&make_req(OP_POOL_LIST_PG, 0, &bad)) {
+            HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+            other => panic!("expected CODE_BAD_REQUEST, got {other:?}"),
+        }
+    }
+
+    // Insert chunks into pool 1 with mixed encoding IDs.
+    let pg_count = 4u64;
+    let target_pg = 1u64;
+    let mut expected = Vec::new();
+    for cid in [1u128, 2, 3, 4, 5, 6, 7, 8, 255, 256, 257, 512] {
+        let enc = (cid % 3) as u8;
+        let mut req = Vec::with_capacity(25);
+        req.extend_from_slice(&1u32.to_le_bytes());
+        req.extend_from_slice(&cid.to_le_bytes());
+        req.push(enc);
+        req.extend_from_slice(b"data");
+        assert!(matches!(
+            put.handle(&make_req(OP_POOL_PUT, 5, &req)),
+            HandlerOutcome::Reply(Reply::Ok { .. })
+        ));
+        if cluster_caps::chunk_pg(cid, pg_count) == target_pg {
+            expected.push((cid, enc));
+        }
+    }
+    expected.sort_by_key(|&(c, _)| c);
+    assert!(!expected.is_empty());
+
+    // List all encodings in target_pg.
+    let req = make_list_pg(1, target_pg, pg_count, ENCODING_ID_ANY, 0, 100);
+    match list_pg.handle(&make_req(OP_POOL_LIST_PG, 0, &req)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            let count = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+            assert_eq!(count, expected.len());
+            for (i, &(want_cid, want_enc)) in expected.iter().enumerate() {
+                let off = 4 + i * 17;
+                assert_eq!(
+                    u128::from_le_bytes(body[off..off + 16].try_into().unwrap()),
+                    want_cid
+                );
+                assert_eq!(body[off + 16], want_enc);
+            }
+        }
+        other => panic!("expected Ok on pool_list_pg, got {other:?}"),
+    }
+
+    // Stale epoch rejected on retag; missing chunk returns CODE_NOT_FOUND.
+    let (target_cid, old_enc) = expected[0];
+    let new_enc = old_enc.wrapping_add(1) % 3;
+    match retag.handle(&make_req(OP_POOL_RETAG, 4, &make_retag(1, target_cid, new_enc))) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+        }
+        other => panic!("expected CODE_STALE_EPOCH, got {other:?}"),
+    }
+    match retag.handle(&make_req(OP_POOL_RETAG, 5, &make_retag(1, 99999, new_enc))) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+        }
+        other => panic!("expected CODE_NOT_FOUND, got {other:?}"),
+    }
+    assert!(matches!(
+        retag.handle(&make_req(OP_POOL_RETAG, 5, &make_retag(1, target_cid, new_enc))),
+        HandlerOutcome::Reply(Reply::Ok { .. })
+    ));
+    assert_eq!(table.encoding_id(1, &target_cid.to_le_bytes()), new_enc);
+    assert_eq!(table.get(1, &target_cid.to_le_bytes()).unwrap(), b"data");
+
+    // Reserved encoding_id 0xFF must be rejected with CODE_BAD_REQUEST on PUT, PUT_VER, and RETAG.
+    match retag.handle(&make_req(
+        OP_POOL_RETAG,
+        5,
+        &make_retag(1, target_cid, ENCODING_ID_ANY),
+    )) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST on retag 0xFF, got {other:?}"),
+    }
+    assert_eq!(table.encoding_id(1, &target_cid.to_le_bytes()), new_enc);
+
+    let mut bad_put = Vec::with_capacity(25);
+    bad_put.extend_from_slice(&1u32.to_le_bytes());
+    bad_put.extend_from_slice(&target_cid.to_le_bytes());
+    bad_put.push(ENCODING_ID_ANY);
+    bad_put.extend_from_slice(b"nope");
+    match put.handle(&make_req(OP_POOL_PUT, 5, &bad_put)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST on flat put 0xFF, got {other:?}"),
+    }
+    let bad_put_segs = [
+        bytes::Bytes::copy_from_slice(&bad_put[..12]),
+        bytes::Bytes::copy_from_slice(&bad_put[12..]),
+    ];
+    let bad_put_seg_req = Request {
+        op: OP_POOL_PUT,
+        flags: 0,
+        tenant: 0,
+        epoch: 5,
+        deadline_ms: 0,
+        request_id: 2,
+        peer_key: 1,
+        payload: &[],
+        segments: Some(&bad_put_segs),
+    };
+    match put.handle(&bad_put_seg_req) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST on segmented put 0xFF, got {other:?}"),
+    }
+
+    let mut put_ver = PoolPutVersioned {
+        fs: Arc::clone(&fs),
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+        seg_scratch: Vec::new(),
+    };
+    let mut bad_put_ver = Vec::with_capacity(37);
+    bad_put_ver.extend_from_slice(&1u32.to_le_bytes());
+    bad_put_ver.extend_from_slice(&target_cid.to_le_bytes());
+    bad_put_ver.extend_from_slice(&9u64.to_le_bytes());
+    bad_put_ver.extend_from_slice(&1u32.to_le_bytes());
+    bad_put_ver.push(ENCODING_ID_ANY);
+    bad_put_ver.extend_from_slice(b"nope");
+    match put_ver.handle(&make_req(OP_POOL_PUT_VER, 5, &bad_put_ver)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST on flat put_ver 0xFF, got {other:?}"),
+    }
+    let bad_put_ver_segs = [
+        bytes::Bytes::copy_from_slice(&bad_put_ver[..16]),
+        bytes::Bytes::copy_from_slice(&bad_put_ver[16..]),
+    ];
+    let bad_put_ver_seg_req = Request {
+        op: OP_POOL_PUT_VER,
+        flags: 0,
+        tenant: 0,
+        epoch: 5,
+        deadline_ms: 0,
+        request_id: 3,
+        peer_key: 1,
+        payload: &[],
+        segments: Some(&bad_put_ver_segs),
+    };
+    match put_ver.handle(&bad_put_ver_seg_req) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST on segmented put_ver 0xFF, got {other:?}"),
+    }
+    assert_eq!(table.encoding_id(1, &target_cid.to_le_bytes()), new_enc);
+    assert_eq!(table.get(1, &target_cid.to_le_bytes()).unwrap(), b"data");
 }

@@ -545,12 +545,14 @@ impl SnodeClient {
         ret
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fanout_put_shards(
         &mut self,
         addrs: &[SessionKey],
         slot_indices: &[usize],
         pool_id: PoolId,
         chunk_id: ChunkId,
+        encoding_id: u8,
         epoch: u64,
         shards: &[Vec<u8>],
     ) -> ShardPutResult {
@@ -579,10 +581,16 @@ impl SnodeClient {
                 unique_addrs.push(addr);
             }
             if payload_count < payloads.len() {
-                write_put_payload(&mut payloads[payload_count], pool_id, chunk_id, shard);
+                write_put_payload(
+                    &mut payloads[payload_count],
+                    pool_id,
+                    chunk_id,
+                    encoding_id,
+                    shard,
+                );
             } else {
                 let mut payload = Vec::new();
-                write_put_payload(&mut payload, pool_id, chunk_id, shard);
+                write_put_payload(&mut payload, pool_id, chunk_id, encoding_id, shard);
                 payloads.push(payload);
             }
             payload_count += 1;

@@ -10,6 +10,7 @@ use shinkansen::client::Session;
 use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
 
+use crate::pool_pg_ops::{PoolListPg, PoolRetag};
 use crate::pool_table::{
     PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolGetRangeVersioned,
     PoolGetVersioned, PoolList, PoolPut, PoolPutVersioned, PoolSeal,
@@ -394,8 +395,19 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         lane_count,
     }));
     server.add_handler(Box::new(PoolGetRangeVersioned {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolListPg {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        lane_count,
+    }));
+    server.add_handler(Box::new(PoolRetag {
         fs,
         table: pool_table,
+        fence: Arc::clone(&fence),
         lane_count,
     }));
 

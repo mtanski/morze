@@ -183,6 +183,7 @@ fn fsck_detects_duplicate_unit_id() {
         extents: vec![0],
         block_extents: ExtentList::empty(),
         version: (0, 0),
+        encoding_id: 0,
     };
     for s in [0u16, 1u16] {
         let mut sh = ShardHandle::open_checked(&file, &sb, s).unwrap();
@@ -1147,7 +1148,7 @@ fn delayed_policy_continuous_writes_trigger_cow_without_would_block() {
     {
         let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
         let store = &mut lanes[0];
-        store.set_flush_policy(FlushPolicy::Delayed { max_ms: 60_000 });
+        store.set_flush_policy(FlushPolicy::Delayed { max_ms: 0 });
         store.drain_standby();
 
         let mut completions = Vec::new();
@@ -1358,6 +1359,7 @@ fn failed_deferred_wal_apply_frees_newly_allocated_extents() {
         extents: Vec::new(),
         block_extents: blocks.clone(),
         version: (0, 0),
+        encoding_id: 0,
     };
     let pw = PendingWrite {
         key: (0, 0, 1),
@@ -1442,6 +1444,7 @@ fn extent_meta_version_roundtrip_and_validation() {
         extents: vec![3, 7],
         block_extents: ExtentList::empty(),
         version: (0, 0),
+        encoding_id: 0,
     };
     let enc_fu = encode_extent_meta(&fixed_unver);
     assert_eq!(enc_fu.len(), 17 + 2 * 4);
@@ -1457,6 +1460,29 @@ fn extent_meta_version_roundtrip_and_validation() {
     assert_eq!(enc_fv[8], 1 | FLAG_HAS_VERSION);
     assert_eq!(decode_extent_meta(&enc_fv).unwrap(), fixed_ver);
 
+    let fixed_enc = ChunkExtentMeta {
+        encoding_id: 3,
+        ..fixed_unver.clone()
+    };
+    let enc_fe = encode_extent_meta(&fixed_enc);
+    assert_eq!(enc_fe.len(), enc_fu.len() + 1);
+    assert_eq!(enc_fe[8], 1 | FLAG_HAS_ENCODING_ID);
+    assert_eq!(*enc_fe.last().unwrap(), 3);
+    assert_eq!(decode_extent_meta(&enc_fe).unwrap(), fixed_enc);
+
+    let fixed_both = ChunkExtentMeta {
+        version: (7, 42),
+        encoding_id: 5,
+        ..fixed_unver.clone()
+    };
+    let enc_fb = encode_extent_meta(&fixed_both);
+    assert_eq!(enc_fb.len(), enc_fu.len() + 12 + 1);
+    assert_eq!(enc_fb[8], 1 | FLAG_HAS_VERSION | FLAG_HAS_ENCODING_ID);
+    assert_eq!(&enc_fb[enc_fb.len() - 13..enc_fb.len() - 5], &7u64.to_le_bytes());
+    assert_eq!(&enc_fb[enc_fb.len() - 5..enc_fb.len() - 1], &42u32.to_le_bytes());
+    assert_eq!(enc_fb[enc_fb.len() - 1], 5);
+    assert_eq!(decode_extent_meta(&enc_fb).unwrap(), fixed_both);
+
     let block_unver = ChunkExtentMeta {
         len: 24576,
         sealed: false,
@@ -1464,6 +1490,7 @@ fn extent_meta_version_roundtrip_and_validation() {
         extents: Vec::new(),
         block_extents,
         version: (0, 0),
+        encoding_id: 0,
     };
     let enc_bu = encode_extent_meta(&block_unver);
     assert_eq!(enc_bu.len(), 17 + 2 * 12);
@@ -1479,9 +1506,32 @@ fn extent_meta_version_roundtrip_and_validation() {
     assert_eq!(enc_bv[8], 2 | FLAG_HAS_VERSION);
     assert_eq!(decode_extent_meta(&enc_bv).unwrap(), block_ver);
 
-    // Truncated version tail must fail.
+    let block_enc = ChunkExtentMeta {
+        encoding_id: 2,
+        ..block_unver.clone()
+    };
+    let enc_be = encode_extent_meta(&block_enc);
+    assert_eq!(enc_be.len(), enc_bu.len() + 1);
+    assert_eq!(enc_be[8], 2 | FLAG_HAS_ENCODING_ID);
+    assert_eq!(decode_extent_meta(&enc_be).unwrap(), block_enc);
+
+    let block_both = ChunkExtentMeta {
+        version: (7, 42),
+        encoding_id: 9,
+        ..block_unver.clone()
+    };
+    let enc_bb = encode_extent_meta(&block_both);
+    assert_eq!(enc_bb.len(), enc_bu.len() + 12 + 1);
+    assert_eq!(enc_bb[8], 2 | FLAG_HAS_VERSION | FLAG_HAS_ENCODING_ID);
+    assert_eq!(decode_extent_meta(&enc_bb).unwrap(), block_both);
+
+    // Truncated version / encoding tails must fail.
     assert!(decode_extent_meta(&enc_fv[..enc_fv.len() - 1]).is_err());
     assert!(decode_extent_meta(&enc_bv[..enc_bv.len() - 12]).is_err());
+    assert!(decode_extent_meta(&enc_fe[..enc_fe.len() - 1]).is_err());
+    assert!(decode_extent_meta(&enc_fb[..enc_fb.len() - 1]).is_err());
+    assert!(decode_extent_meta(&enc_fb[..enc_fb.len() - 13]).is_err());
+    assert!(decode_extent_meta(&enc_bb[..enc_bb.len() - 1]).is_err());
     // Trailing garbage byte must fail.
     let mut extra_fv = enc_fv.clone();
     extra_fv.push(0);
@@ -1489,9 +1539,12 @@ fn extent_meta_version_roundtrip_and_validation() {
     let mut extra_bv = enc_bv.clone();
     extra_bv.push(0xaa);
     assert!(decode_extent_meta(&extra_bv).is_err());
+    let mut extra_fb = enc_fb.clone();
+    extra_fb.push(0xbb);
+    assert!(decode_extent_meta(&extra_fb).is_err());
     // Unknown flag bit must fail.
     let mut bad_flag = enc_fv.clone();
-    bad_flag[8] |= 0x08;
+    bad_flag[8] |= 0x10;
     assert!(decode_extent_meta(&bad_flag).is_err());
 }
 
@@ -1512,9 +1565,10 @@ fn put_whole_versioned_in_pool_persists_and_resets_on_unversioned_overwrite() {
         let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
         lanes[0].set_flush_policy(FlushPolicy::Fsync);
         lanes[0]
-            .put_whole_versioned_in_pool(1, 5, 42, (7, 42), &payload)
+            .put_whole_versioned_in_pool(1, 5, 42, (7, 42), 2, &payload)
             .expect("versioned put");
         assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((7, 42)));
+        assert_eq!(lanes[0].index[&(1, 5, 42)].encoding_id, 2);
         assert_eq!(
             lanes[0].chunk_len_in_pool(1, 5, 42),
             Some(payload.len() as u64)
@@ -1531,18 +1585,33 @@ fn put_whole_versioned_in_pool_persists_and_resets_on_unversioned_overwrite() {
         let (mgr, mut lanes) = open_lanes(&path, 1).expect("reopen");
         lanes[0].set_flush_policy(FlushPolicy::Fsync);
         assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((7, 42)));
+        assert_eq!(lanes[0].index[&(1, 5, 42)].encoding_id, 2);
         let got = lanes[0]
             .read_range_in_pool(1, 5, 42, 0, payload.len())
             .expect("read after reopen");
         assert_eq!(got, payload);
         assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 999), None);
 
-        // Overwrite with unversioned put resets version to (0, 0).
+        // set_encoding_id updates only encoding_id and preserves all other fields.
+        let before = lanes[0].index[&(1, 5, 42)].clone();
+        assert!(!lanes[0].set_encoding_id(5, 999, 4).unwrap());
+        assert!(lanes[0].set_encoding_id(5, 42, 4).unwrap());
+        let after = &lanes[0].index[&(1, 5, 42)];
+        assert_eq!(after.encoding_id, 4);
+        assert_eq!(after.len, before.len);
+        assert_eq!(after.sealed, before.sealed);
+        assert_eq!(after.crc, before.crc);
+        assert_eq!(after.extents, before.extents);
+        assert_eq!(after.block_extents, before.block_extents);
+        assert_eq!(after.version, before.version);
+
+        // Overwrite with unversioned put resets version to (0, 0) and encoding_id to 0.
         let replacement = b"plain-overwrite".to_vec();
         lanes[0]
             .put_whole_in_pool(1, 5, 42, &replacement)
             .expect("unversioned overwrite");
         assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((0, 0)));
+        assert_eq!(lanes[0].index[&(1, 5, 42)].encoding_id, 0);
         drop(lanes);
         mgr.shutdown();
     }
@@ -1550,6 +1619,7 @@ fn put_whole_versioned_in_pool_persists_and_resets_on_unversioned_overwrite() {
     {
         let (mgr, lanes) = open_lanes(&path, 1).expect("reopen after overwrite");
         assert_eq!(lanes[0].chunk_version_in_pool(1, 5, 42), Some((0, 0)));
+        assert_eq!(lanes[0].index[&(1, 5, 42)].encoding_id, 0);
         let got = lanes[0]
             .read_range_in_pool(1, 5, 42, 0, b"plain-overwrite".len())
             .expect("read after overwrite reopen");
@@ -1558,5 +1628,278 @@ fn put_whole_versioned_in_pool_persists_and_resets_on_unversioned_overwrite() {
         mgr.shutdown();
     }
 
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn pool_list_pg_filters_by_pg_encoding_and_exclusive_u128_cursor() {
+    let path = temp_path("pool_list_pg");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(2),
+        alloc_unit_bytes: 64 * 1024,
+        unit_count: 128,
+        shard_meta_len: 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    lanes[0].set_flush_policy(FlushPolicy::Fsync);
+
+    let pg_count = 4u64;
+    let target_pg = 2u64;
+    let mut expected_pg2: Vec<(ChunkId, u8)> = Vec::new();
+    let mut id_gen = 1u128;
+    // Include IDs spanning a 256-carry boundary.
+    let candidates: Vec<ChunkId> = (1..=64u128).chain([255, 256, 257, 511, 512]).collect();
+    for cid in candidates {
+        let pg = chunk_pg(cid, pg_count);
+        let enc = (id_gen % 3) as u8;
+        id_gen += 1;
+        let shard = (pg as usize % 2) as u16;
+        lanes[0]
+            .put_whole_versioned_in_pool(shard, 7, cid, (1, 1), enc, b"x")
+            .unwrap();
+        if pg == target_pg {
+            expected_pg2.push((cid, enc));
+        }
+    }
+    expected_pg2.sort_by_key(|&(c, _)| c);
+    assert!(expected_pg2.len() >= 4);
+
+    // Filter None returns all chunks in target_pg strictly ascending.
+    let got_all = lanes[0]
+        .pool_list_pg(7, target_pg, pg_count, None, 0, 100)
+        .unwrap();
+    assert_eq!(got_all, expected_pg2);
+
+    // Exclusive cursor strictly returns chunk_id > cursor.
+    let first = expected_pg2[0].0;
+    let got_after = lanes[0]
+        .pool_list_pg(7, target_pg, pg_count, None, first, 100)
+        .unwrap();
+    assert_eq!(got_after, expected_pg2[1..]);
+
+    // Filter by encoding_id.
+    for enc in 0..3u8 {
+        let want: Vec<(ChunkId, u8)> = expected_pg2
+            .iter()
+            .copied()
+            .filter(|&(_, e)| e == enc)
+            .collect();
+        let got = lanes[0]
+            .pool_list_pg(7, target_pg, pg_count, Some(enc), 0, 100)
+            .unwrap();
+        assert_eq!(got, want);
+    }
+
+    // Invalid pg_count / pg_id rejected.
+    assert!(lanes[0].pool_list_pg(7, 0, 0, None, 0, 10).is_err());
+    assert!(lanes[0].pool_list_pg(7, 0, 3, None, 0, 10).is_err());
+    assert!(lanes[0].pool_list_pg(7, 4, 4, None, 0, 10).is_err());
+    assert!(lanes[0]
+        .pool_list_pg(7, target_pg, pg_count, None, ChunkId::MAX, 10)
+        .unwrap()
+        .is_empty());
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn submit_set_encoding_id_rejects_inflight_put_and_reserved_id() {
+    let path = temp_path("retag_inflight_reject");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 64 * 1024,
+        unit_count: 16,
+        shard_meta_len: 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    let store = &mut lanes[0];
+    store.set_flush_policy(FlushPolicy::Durable { commit_ms: 0 });
+    store.drain_standby();
+
+    // Reserved 0xFF rejected synchronously and asynchronously.
+    store
+        .put_whole_versioned_in_pool(0, 3, 10, (1, 1), 1, b"orig")
+        .expect("seed chunk");
+    assert_eq!(
+        store.set_encoding_id(3, 10, 0xFF).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        store
+            .submit_set_encoding_id_in_pool(0, 3, 10, 0xFF)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Stage an in-flight Put on key (0, 3, 10) so it enters KeyPipeline as InFlight.
+    let small = vec![0x5Au8; 4096];
+    let _ = store
+        .submit_put_whole_versioned_in_pool(0, 3, 10, (2, 1), 1, &small)
+        .expect("submit inflight put");
+    assert!(store.key_has_inflight(&(0, 3, 10)));
+
+    // Retag while Put is in flight must return WouldBlock (never queue behind Put).
+    assert_eq!(
+        store
+            .submit_set_encoding_id_in_pool(0, 3, 10, 2)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Even after a simulated CQE failure of the in-flight Put, metadata must stay consistent.
+    let op_tok = store
+        .key_pipelines
+        .get(&(0, 3, 10))
+        .unwrap()
+        .entries
+        .front()
+        .unwrap()
+        .op_token;
+    let mut out = Vec::new();
+    store.pipeline_mark_result(
+        (0, 3, 10),
+        op_tok,
+        Err(io::Error::other("injected write error")),
+        ExtentList::empty(),
+        Vec::new(),
+        &mut out,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(store.index[&(0, 3, 10)].encoding_id, 1);
+    assert_eq!(store.index[&(0, 3, 10)].len, 4);
+    assert_eq!(store.index[&(0, 3, 10)].version, (1, 1));
+
+    // Discard staging buffer so quiesce doesn't flush the aborted op.
+    store.staging = None;
+
+    // Now that no write is in flight, retag succeeds cleanly.
+    match store
+        .submit_set_encoding_id_in_pool(0, 3, 10, 2)
+        .expect("retag after failure")
+    {
+        ExtentSubmit::Pending(_) | ExtentSubmit::Done(Ok(_)) => {}
+        ExtentSubmit::Done(Err(e)) => panic!("unexpected retag err: {e}"),
+    }
+    assert_eq!(store.index[&(0, 3, 10)].encoding_id, 2);
+    assert_eq!(store.index[&(0, 3, 10)].len, 4);
+    assert_eq!(store.index[&(0, 3, 10)].version, (1, 1));
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn delayed_flush_gates_wal_behind_data_sync_and_records_sync_errors() {
+    let path = temp_path("delayed_wal_barrier");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 64 * 1024,
+        unit_count: 16,
+        shard_meta_len: 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    let store = &mut lanes[0];
+    store.set_flush_policy(FlushPolicy::Delayed { max_ms: 0 });
+    store.drain_standby();
+
+    let payload = vec![0xA5u8; 4096];
+    let _ = store
+        .submit_put_whole_in_pool(0, 0, 1, &payload)
+        .expect("submit put");
+    store.flush_staging().expect("flush staging");
+    store.submit_pending_now();
+    let mut out = Vec::new();
+    for _ in 0..1000 {
+        store.poll_op_completions_into(&mut out);
+        if store.has_dirty_wal_shards() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(store.has_dirty_wal_shards(), "WAL must be dirty after write");
+
+    // Delayed flush must issue DelayedDataSync before submitting WAL writes.
+    store.flush_async().expect("flush_async");
+    assert!(
+        store.sync_inflight,
+        "Delayed flush must gate WAL behind DelayedDataSync"
+    );
+    assert!(
+        store.wal_batch.is_none(),
+        "Delayed flush must not submit WAL writes ahead of DelayedDataSync"
+    );
+    assert!(store
+        .meta_ops
+        .values()
+        .any(|k| matches!(k, MetaIoKind::DelayedDataSync { .. })));
+
+    let mut saw_wal_without_post_sync = false;
+    store.submit_pending_now();
+    for _ in 0..1000 {
+        out.clear();
+        store.poll_op_completions_into(&mut out);
+        if let Some(ref wb) = store.wal_batch {
+            assert!(!wb.need_post_sync, "Delayed WAL batch must skip post-WAL sync");
+            saw_wal_without_post_sync = true;
+            break;
+        }
+        if !store.sync_inflight && !store.has_dirty_wal_shards() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        saw_wal_without_post_sync || !store.has_dirty_wal_shards(),
+        "DelayedDataSync completion must submit WAL without post-WAL sync"
+    );
+
+    let _ = store.quiesce().expect("quiesce");
+    let before = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    store.last_sync = before;
+    store.sync_inflight = true;
+    store.retired_awaiting_sync.legacy_units.push(999);
+    let fake_tok = 0xDEAD_BEEF_CAFE_0001u64;
+    store.meta_ops.insert(
+        fake_tok,
+        MetaIoKind::DelayedDataSync {
+            covered_bytes: 4096,
+            covered_retired: std::mem::take(&mut store.retired_awaiting_sync),
+            staged_wal: std::collections::VecDeque::new(),
+            had_full: false,
+        },
+    );
+    store.dev.push_done_for_test(DevCompletion::Sync {
+        token: fake_tok,
+        result: Err(io::Error::other("injected sync err")),
+    });
+    store.poll_op_completions_into(&mut out);
+    assert_eq!(store.delayed_sync_errors(), 1);
+    assert!(store.delayed_sync_failed());
+    assert!(store.take_last_delayed_sync_err().is_some());
+    assert_eq!(
+        store.last_sync, before,
+        "failed DelayedDataSync must not reset last_sync"
+    );
+    assert_eq!(
+        store.retired_awaiting_sync.legacy_units,
+        vec![999],
+        "failed DelayedDataSync must preserve retired_awaiting_sync"
+    );
+
+    store.retired_awaiting_sync.legacy_units.clear();
+    store.sync_inflight = false;
+    drop(lanes);
+    mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }

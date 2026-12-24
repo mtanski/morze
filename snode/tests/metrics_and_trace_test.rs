@@ -419,7 +419,7 @@ fn extent_fs_and_test_fs_payload_counters_track_puts_and_gets() {
     assert_eq!(efs.get(&missing).expect("extent miss"), None);
     assert_eq!(efs.payload_counters(), (1, payload.len() as u64, 2, payload.len() as u64));
 
-    efs.pool_put(3, &id, b"abcdef").expect("extent pool_put");
+    efs.pool_put(3, &id, 0, b"abcdef").expect("extent pool_put");
     assert_eq!(
         efs.pool_get(3, &id).expect("extent pool_get"),
         Some(b"abcdef".to_vec())

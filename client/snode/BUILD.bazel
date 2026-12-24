@@ -80,6 +80,16 @@ morze_integration_test(
 )
 
 morze_integration_test(
+    name = "e2e_encoding_tag",
+    srcs = ["tests/e2e_encoding_tag.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
     name = "e2e_extent_durable",
     srcs = ["tests/e2e_extent_durable.rs"],
     aliases = _SNODE_TEST_ALIASES,

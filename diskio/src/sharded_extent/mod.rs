@@ -25,6 +25,7 @@ use crate::FxHashMap;
 
 mod flush;
 mod ops_async;
+mod ops_async_admin;
 mod ops_sync;
 mod recovery;
 #[cfg(test)]
@@ -35,6 +36,17 @@ pub use recovery::{format_extent_store, fsck_extent_store, open_lanes, ExtentFsc
 
 /// 128-bit chunk identifier.
 pub type ChunkId = u128;
+
+/// Deterministic splitmix64 placement group hash matching
+/// `morze-cnode-proto` (`cnode::placement::chunk_pg`).
+#[inline]
+pub fn chunk_pg(chunk_id: ChunkId, pg_count: u64) -> u64 {
+    assert!(pg_count.is_power_of_two() && pg_count > 0);
+    let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) & (pg_count - 1)
+}
 
 /// Per-chunk extent metadata stored in each shard's `morze-mdb` CoW B+tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +60,8 @@ pub struct ChunkExtentMeta {
     /// Out-of-band chunk version `(epoch, seq)` for replicated pool writes.
     /// `(0, 0)` is unversioned and adds zero bytes on disk.
     pub version: (u64, u32),
+    /// Per-pool implicit encoding / subpool tag (`0` = pool default, adds zero bytes on disk).
+    pub encoding_id: u8,
 }
 
 pub const EXTENT_SB_MAGIC: [u8; 4] = *b"MZEX";
@@ -335,6 +349,9 @@ pub(super) enum MetaIoKind {
     },
     DelayedDataSync {
         covered_bytes: u64,
+        covered_retired: RetiredExtents,
+        staged_wal: VecDeque<PendingWalWrite>,
+        had_full: bool,
     },
     CowPageWrite,
     CowPageSync {
@@ -613,21 +630,32 @@ pub fn load_superblock(file: &File) -> io::Result<ExtentSuperblock> {
 
 /// Flag bit indicating an optional 12-byte `(epoch: u64 LE, seq: u32 LE)` tail.
 const FLAG_HAS_VERSION: u8 = 0x04;
+/// Flag bit indicating an optional 1-byte `encoding_id: u8` tail.
+const FLAG_HAS_ENCODING_ID: u8 = 0x08;
+/// Reserved encoding ID sentinel (not valid for stored chunks).
+pub(super) const ENCODING_ID_ANY: u8 = 0xFF;
 
 /// Encode `ChunkExtentMeta` into compact little-endian bytes.
 ///
 /// Flag byte 0/1 = fixed-unit (`extents: Vec<UnitId>`).
 /// Flag byte 2/3 = variable 4 KiB extents (`block_extents: ExtentList`).
-/// Flag bit `0x04` marks a trailing 12-byte `(epoch: u64 LE, seq: u32 LE)`.
+/// Optional tail layout: `[version 12B if 0x04][encoding_id 1B if 0x08]`.
 pub fn encode_extent_meta(meta: &ChunkExtentMeta) -> Vec<u8> {
     let has_version = meta.version != (0, 0);
+    let has_encoding = meta.encoding_id != 0;
     let ver_len = if has_version { 12 } else { 0 };
-    let ver_bit = if has_version { FLAG_HAS_VERSION } else { 0 };
+    let enc_len = if has_encoding { 1 } else { 0 };
+    let tail_bits = (if has_version { FLAG_HAS_VERSION } else { 0 })
+        | (if has_encoding {
+            FLAG_HAS_ENCODING_ID
+        } else {
+            0
+        });
     let mut out = if !meta.block_extents.is_empty() {
         let slice = meta.block_extents.as_slice();
-        let mut buf = Vec::with_capacity(17 + slice.len() * 12 + ver_len);
+        let mut buf = Vec::with_capacity(17 + slice.len() * 12 + ver_len + enc_len);
         buf.extend_from_slice(&meta.len.to_le_bytes());
-        buf.push((if meta.sealed { 3 } else { 2 }) | ver_bit);
+        buf.push((if meta.sealed { 3 } else { 2 }) | tail_bits);
         buf.extend_from_slice(&meta.crc.to_le_bytes());
         buf.extend_from_slice(&(slice.len() as u32).to_le_bytes());
         for ext in slice {
@@ -636,9 +664,9 @@ pub fn encode_extent_meta(meta: &ChunkExtentMeta) -> Vec<u8> {
         }
         buf
     } else {
-        let mut buf = Vec::with_capacity(17 + meta.extents.len() * 4 + ver_len);
+        let mut buf = Vec::with_capacity(17 + meta.extents.len() * 4 + ver_len + enc_len);
         buf.extend_from_slice(&meta.len.to_le_bytes());
-        buf.push((if meta.sealed { 1 } else { 0 }) | ver_bit);
+        buf.push((if meta.sealed { 1 } else { 0 }) | tail_bits);
         buf.extend_from_slice(&meta.crc.to_le_bytes());
         buf.extend_from_slice(&(meta.extents.len() as u32).to_le_bytes());
         for &u in &meta.extents {
@@ -649,6 +677,9 @@ pub fn encode_extent_meta(meta: &ChunkExtentMeta) -> Vec<u8> {
     if has_version {
         out.extend_from_slice(&meta.version.0.to_le_bytes());
         out.extend_from_slice(&meta.version.1.to_le_bytes());
+    }
+    if has_encoding {
+        out.push(meta.encoding_id);
     }
     out
 }
@@ -664,31 +695,45 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
     let len = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let flag = bytes[8];
     let has_version = (flag & FLAG_HAS_VERSION) != 0;
-    let kind_flag = flag & !FLAG_HAS_VERSION;
+    let has_encoding = (flag & FLAG_HAS_ENCODING_ID) != 0;
+    let kind_flag = flag & !(FLAG_HAS_VERSION | FLAG_HAS_ENCODING_ID);
     let ver_len = if has_version { 12 } else { 0 };
+    let enc_len = if has_encoding { 1 } else { 0 };
+    let tail_len = ver_len + enc_len;
     let crc = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
     let ext_count = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
-    let parse_version = |end: usize| -> (u64, u32) {
-        if has_version {
-            let epoch = u64::from_le_bytes(bytes[end - 12..end - 4].try_into().unwrap());
-            let seq = u32::from_le_bytes(bytes[end - 4..end].try_into().unwrap());
+    let parse_tail = |body_end: usize| -> ((u64, u32), u8) {
+        let version = if has_version {
+            let epoch = u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().unwrap());
+            let seq = u32::from_le_bytes(bytes[body_end + 8..body_end + 12].try_into().unwrap());
             (epoch, seq)
         } else {
             (0, 0)
-        }
+        };
+        let encoding_id = if has_encoding {
+            bytes[body_end + ver_len]
+        } else {
+            0
+        };
+        (version, encoding_id)
     };
     match kind_flag {
         0 | 1 => {
-            let expected = ext_count
+            let body_end = ext_count
                 .checked_mul(4)
                 .and_then(|n| n.checked_add(17))
-                .and_then(|n| n.checked_add(ver_len))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ChunkExtentMeta ext_count overflow",
                     )
                 })?;
+            let expected = body_end.checked_add(tail_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ChunkExtentMeta ext_count overflow",
+                )
+            })?;
             if bytes.len() != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -703,26 +748,33 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
                 let off = 17 + i * 4;
                 extents.push(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()));
             }
+            let (version, encoding_id) = parse_tail(body_end);
             Ok(ChunkExtentMeta {
                 len,
                 sealed: kind_flag == 1,
                 crc,
                 extents,
                 block_extents: ExtentList::empty(),
-                version: parse_version(expected),
+                version,
+                encoding_id,
             })
         }
         2 | 3 => {
-            let expected = ext_count
+            let body_end = ext_count
                 .checked_mul(12)
                 .and_then(|n| n.checked_add(17))
-                .and_then(|n| n.checked_add(ver_len))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ChunkExtentMeta v2 ext_count overflow",
                     )
                 })?;
+            let expected = body_end.checked_add(tail_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ChunkExtentMeta v2 ext_count overflow",
+                )
+            })?;
             if bytes.len() != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -739,13 +791,15 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
                 let len_blocks = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
                 block_extents.push(Extent::new(offset_blocks, len_blocks));
             }
+            let (version, encoding_id) = parse_tail(body_end);
             Ok(ChunkExtentMeta {
                 len,
                 sealed: kind_flag == 3,
                 crc,
                 extents: Vec::new(),
                 block_extents,
-                version: parse_version(expected),
+                version,
+                encoding_id,
             })
         }
         _ => Err(io::Error::new(
@@ -800,6 +854,9 @@ pub struct LaneExtentStore {
     pub(super) retired_awaiting_sync: RetiredExtents,
     pub(super) cow_inflight: Option<CowInflight>,
     pub(super) last_cow_err: Option<io::Error>,
+    pub(super) delayed_sync_errors: std::sync::atomic::AtomicU64,
+    pub(super) delayed_sync_failed: std::sync::atomic::AtomicBool,
+    pub(super) last_delayed_sync_err: Option<io::Error>,
     pub(super) unsynced_bytes: u64,
     pub(super) next_synth_token: u64,
     pub(super) staging: Option<StagingBatch>,
@@ -1097,6 +1154,23 @@ impl LaneExtentStore {
     /// Take the most recent async CoW B+tree checkpoint flush error, if any.
     pub fn take_last_cow_err(&mut self) -> Option<io::Error> {
         self.last_cow_err.take()
+    }
+
+    /// Number of failed `DelayedDataSync` barriers or post-barrier WAL submits.
+    pub fn delayed_sync_errors(&self) -> u64 {
+        self.delayed_sync_errors
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the most recent `DelayedDataSync` barrier failed.
+    pub fn delayed_sync_failed(&self) -> bool {
+        self.delayed_sync_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take the most recent `DelayedDataSync` error, if any.
+    pub fn take_last_delayed_sync_err(&mut self) -> Option<io::Error> {
+        self.last_delayed_sync_err.take()
     }
 }
 

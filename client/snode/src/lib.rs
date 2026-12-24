@@ -60,7 +60,7 @@ pub const OP_POOL_SEAL: u8 = 0x1A;
 /// Pool-aware GET_RANGE: `[pool_id: u32 LE][chunk_id: 16B LE][offset: u64 LE][len: u32 LE]` -> raw bytes (clamped at EOF).
 pub const OP_POOL_GET_RANGE: u8 = 0x1B;
 /// Pool-aware versioned PUT:
-/// `[pool_id: u32 LE][chunk_id: 16B LE][ver_epoch: u64 LE][ver_seq: u32 LE][raw_body...]` -> empty OK.
+/// `[pool_id: u32 LE][chunk_id: 16B LE][ver_epoch: u64 LE][ver_seq: u32 LE][encoding_id: u8][raw_body...]` -> empty OK.
 pub const OP_POOL_PUT_VER: u8 = 0x1C;
 /// Pool-aware versioned GET:
 /// `[pool_id: u32 LE][chunk_id: 16B LE]` -> `[ver_epoch: u64 LE][ver_seq: u32 LE][raw_body...]`.
@@ -69,6 +69,16 @@ pub const OP_POOL_GET_VER: u8 = 0x1D;
 /// `[pool_id: u32 LE][chunk_id: 16B LE][offset: u64 LE][len: u32 LE]`
 /// -> `[ver_epoch: u64 LE][ver_seq: u32 LE][raw_range_body...]`.
 pub const OP_POOL_GET_RANGE_VER: u8 = 0x1E;
+/// Pool-aware PG-filtered LIST:
+/// `[pool_id: u32 LE][pg_id: u64 LE][pg_count: u64 LE][encoding_filter: u8][cursor: 16B LE][limit: u32 LE]`
+/// -> `[count: u32 LE][{chunk_id: 16B LE, encoding_id: u8} * count]`.
+pub const OP_POOL_LIST_PG: u8 = 0x1F;
+/// Pool-aware zero-copy RETAG:
+/// `[pool_id: u32 LE][chunk_id: 16B LE][encoding_id: u8]` -> empty OK.
+pub const OP_POOL_RETAG: u8 = 0x20;
+
+/// Re-exported encoding ID constants matching `cnode::map`.
+pub use cnode::map::{ENCODING_ID_ANY, ENCODING_ID_DEFAULT};
 
 /// Returned by `snode` when `req.epoch < installed` map epoch.
 pub const CODE_STALE_EPOCH: u16 = 0x0005;
@@ -640,6 +650,19 @@ pub(crate) fn open_shared_session_on_ring(
 pub(crate) fn initial_write_seq() -> u32 {
     let seed = (now_ms() & 0xFFFF_FFFF) as u32;
     if seed == 0 { 1 } else { seed }
+}
+
+pub(crate) fn encoding_id_for_pool(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    protection: &ProtectionSpec,
+) -> Result<u8, SnodeClientError> {
+    let pool = map
+        .pools
+        .get(&pool_id)
+        .ok_or(PlacementError::UnknownPool(pool_id))?;
+    pool.encoding_id_for(protection)
+        .ok_or_else(|| PlacementError::ProtectionNotAllowed.into())
 }
 
 pub(crate) fn next_pool_list_cursor(

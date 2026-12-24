@@ -496,6 +496,7 @@ impl LaneExtentStore {
         pool_id: u32,
         chunk_id: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         prev_meta: Option<ChunkExtentMeta>,
     ) -> io::Result<ExtentSubmit> {
         let key = (shard, pool_id, chunk_id);
@@ -506,6 +507,7 @@ impl LaneExtentStore {
             extents: Vec::new(),
             block_extents: ExtentList::empty(),
             version,
+            encoding_id,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -578,6 +580,7 @@ impl LaneExtentStore {
         pool_id: u32,
         chunk_id: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         data_len: usize,
         aligned_len: usize,
         want_blocks: u32,
@@ -638,6 +641,7 @@ impl LaneExtentStore {
             extents: Vec::new(),
             block_extents,
             version,
+            encoding_id,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -687,7 +691,7 @@ impl LaneExtentStore {
         Ok(ExtentSubmit::Pending(op_token))
     }
 
-    /// Async gather whole-chunk put in `(shard, pool_id)` with version `(0, 0)`.
+    /// Async gather whole-chunk put in `(shard, pool_id)` with version `(0, 0)` and `encoding_id = 0`.
     pub fn submit_put_gather_in_pool(
         &mut self,
         shard: u16,
@@ -695,16 +699,17 @@ impl LaneExtentStore {
         chunk_id: ChunkId,
         segments: &[bytes::Bytes],
     ) -> io::Result<ExtentSubmit> {
-        self.submit_put_gather_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), segments)
+        self.submit_put_gather_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), 0, segments)
     }
 
-    /// Async gather whole-chunk put in `(shard, pool_id)` with out-of-band version metadata.
+    /// Async gather whole-chunk put in `(shard, pool_id)` with out-of-band version and encoding metadata.
     pub fn submit_put_gather_versioned_in_pool(
         &mut self,
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<ExtentSubmit> {
         self.shard(shard)?.check_headroom()?;
@@ -714,7 +719,7 @@ impl LaneExtentStore {
         self.tail_cache_remove(&key);
 
         if data_len == 0 {
-            return self.submit_empty_put(shard, pool_id, chunk_id, version, prev_meta);
+            return self.submit_empty_put(shard, pool_id, chunk_id, version, encoding_id, prev_meta);
         }
 
         let align_sz = ALIGN as usize;
@@ -728,6 +733,7 @@ impl LaneExtentStore {
                 pool_id,
                 chunk_id,
                 version,
+                encoding_id,
                 data_len,
                 aligned_len,
                 want_blocks,
@@ -805,6 +811,7 @@ impl LaneExtentStore {
             extents: Vec::new(),
             block_extents: block_extents.clone(),
             version,
+            encoding_id,
         };
         let old_legacy = prev_meta
             .as_ref()
@@ -856,7 +863,7 @@ impl LaneExtentStore {
         Ok(ExtentSubmit::Pending(op_token))
     }
 
-    /// Async whole-chunk put in `(shard, pool_id)` with version `(0, 0)`.
+    /// Async whole-chunk put in `(shard, pool_id)` with version `(0, 0)` and `encoding_id = 0`.
     pub fn submit_put_whole_in_pool(
         &mut self,
         shard: u16,
@@ -864,16 +871,17 @@ impl LaneExtentStore {
         chunk_id: ChunkId,
         data: &[u8],
     ) -> io::Result<ExtentSubmit> {
-        self.submit_put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), data)
+        self.submit_put_whole_versioned_in_pool(shard, pool_id, chunk_id, (0, 0), 0, data)
     }
 
-    /// Async whole-chunk put in `(shard, pool_id)` with out-of-band version metadata.
+    /// Async whole-chunk put in `(shard, pool_id)` with out-of-band version and encoding metadata.
     pub fn submit_put_whole_versioned_in_pool(
         &mut self,
         shard: u16,
         pool_id: u32,
         chunk_id: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         data: &[u8],
     ) -> io::Result<ExtentSubmit> {
         self.shard(shard)?.check_headroom()?;
@@ -883,7 +891,7 @@ impl LaneExtentStore {
         self.tail_cache_remove(&key);
 
         if data_len == 0 {
-            return self.submit_empty_put(shard, pool_id, chunk_id, version, prev_meta);
+            return self.submit_empty_put(shard, pool_id, chunk_id, version, encoding_id, prev_meta);
         }
 
         let align_sz = ALIGN as usize;
@@ -897,6 +905,7 @@ impl LaneExtentStore {
                 pool_id,
                 chunk_id,
                 version,
+                encoding_id,
                 data_len,
                 aligned_len,
                 want_blocks,
@@ -915,6 +924,7 @@ impl LaneExtentStore {
         assert!(rmw_opt.is_none());
         meta.sealed = true;
         meta.version = version;
+        meta.encoding_id = encoding_id;
         self.tail_cache_remove(&key);
         let new_len = meta.len;
         let old_legacy = prev_meta
@@ -1097,6 +1107,91 @@ impl LaneExtentStore {
         }
 
         Ok((segments, new_units, rmw_first))
+    }
+
+    /// Atomically create a new unsealed chunk at offset 0 and append `data` to
+    /// it in `(shard, pool_id)`. On `WouldBlock` or any error before the write
+    /// SQE is accepted, no 0-byte chunk is inserted into `index` or `mdb` and
+    /// no synthetic token is leaked.
+    pub fn submit_create_and_append_in_pool(
+        &mut self,
+        shard: u16,
+        pool_id: u32,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> io::Result<ExtentSubmit> {
+        if data.is_empty() {
+            return self.submit_create_in_pool(shard, pool_id, chunk_id);
+        }
+        self.shard(shard)?.check_headroom()?;
+        let key = (shard, pool_id, chunk_id);
+        if self.key_has_rmw_pending(&key) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        if self.index.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "chunk already exists",
+            ));
+        }
+        let mut meta = ChunkExtentMeta::default();
+        let (segments, new_units, rmw_first) =
+            match self.prepare_append_segments(shard, pool_id, chunk_id, 0, data, &mut meta, true) {
+                Ok(res) => res,
+                Err(e) => {
+                    self.tail_cache_remove(&key);
+                    return Err(e);
+                }
+            };
+        debug_assert!(rmw_first.is_none(), "offset 0 append cannot require RMW");
+        let _ = rmw_first;
+        let new_len = meta.len;
+        let meta_update = PendingMetaUpdate {
+            shard,
+            pool_id,
+            chunk_id,
+            meta: meta.clone(),
+            prev_meta: None,
+            old_legacy: Vec::new(),
+            old_blocks: ExtentList::empty(),
+            is_delete: false,
+        };
+        let is_durable = matches!(
+            self.flush_policy,
+            FlushPolicy::Fsync | FlushPolicy::Durable { .. }
+        );
+        let op_token = match self.submit_write_segments(
+            key,
+            &segments,
+            new_len,
+            ExtentList::empty(),
+            new_units,
+            Some(meta_update),
+        ) {
+            Ok(tok) => tok,
+            Err(e) => {
+                self.tail_cache_remove(&key);
+                return Err(e);
+            }
+        };
+        self.pipeline_push(
+            key,
+            None,
+            KeyPipelineEntry {
+                op_token,
+                kind: KeyOpKind::Append,
+                state: KeyOpState::InFlight,
+                meta_update: None,
+                new_len,
+                sync_token: if is_durable { Some(op_token) } else { None },
+                is_durable_wait: is_durable,
+                owned_blocks: ExtentList::empty(),
+                owned_units: Vec::new(),
+            },
+        );
+        self.index_insert(key, meta);
+        self.dirty = true;
+        Ok(ExtentSubmit::Pending(op_token))
     }
 
     /// Async offset-checked sequential append in `(shard, pool_id)`.
@@ -1300,76 +1395,6 @@ impl LaneExtentStore {
             ExtentSubmit::Pending(tok)
         } else {
             ExtentSubmit::Done(Ok(new_len))
-        })
-    }
-
-    /// Async delete in `(shard, pool_id)`. Queues behind any `InFlight` op on
-    /// the same key; applies immediately when no earlier op is in flight.
-    pub fn submit_delete_in_pool(
-        &mut self,
-        shard: u16,
-        pool_id: u32,
-        chunk_id: ChunkId,
-    ) -> io::Result<ExtentSubmit> {
-        let key = (shard, pool_id, chunk_id);
-        let removed = self
-            .index_remove(&key)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
-        self.tail_cache_remove(&key);
-        let is_durable = matches!(
-            self.flush_policy,
-            FlushPolicy::Fsync | FlushPolicy::Durable { .. }
-        );
-
-        if self.key_has_inflight(&key) {
-            self.dirty = true;
-            let tok = self.alloc_synth_token();
-            let old_legacy = removed.extents.clone();
-            let old_blocks = removed.block_extents.clone();
-            self.pipeline_push(
-                key,
-                Some(removed.clone()),
-                KeyPipelineEntry {
-                    op_token: tok,
-                    kind: KeyOpKind::Delete,
-                    state: KeyOpState::Succeeded,
-                    meta_update: Some(PendingMetaUpdate {
-                        shard,
-                        pool_id,
-                        chunk_id,
-                        meta: ChunkExtentMeta::default(),
-                        prev_meta: Some(removed),
-                        old_legacy,
-                        old_blocks,
-                        is_delete: true,
-                    }),
-                    new_len: 1,
-                    sync_token: if is_durable { Some(tok) } else { None },
-                    is_durable_wait: is_durable,
-                    owned_blocks: ExtentList::empty(),
-                    owned_units: Vec::new(),
-                },
-            );
-            return Ok(ExtentSubmit::Pending(tok));
-        }
-
-        if let Err(e) = self.mdb_delete_in_pool(shard, pool_id, chunk_id) {
-            self.index_insert(key, removed);
-            return Err(e);
-        }
-        self.retired_pending.push_blocks(removed.block_extents);
-        self.retired_pending.push_legacy(removed.extents);
-        self.dirty = true;
-
-        Ok(if is_durable {
-            let tok = self.alloc_synth_token();
-            self.awaiting_sync.push(AwaitingSyncOp {
-                token: tok,
-                new_len: 1,
-            });
-            ExtentSubmit::Pending(tok)
-        } else {
-            ExtentSubmit::Done(Ok(1))
         })
     }
 }

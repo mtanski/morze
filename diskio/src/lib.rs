@@ -35,8 +35,8 @@ pub mod unit_manager;
 
 pub use device::{BatchWrite, BlockDevice, DeviceConfig, FlushPolicy, IoMode};
 pub use sharded_extent::{
-    default_shard_count, format_extent_store, fsck_extent_store, open_lanes, ChunkExtentMeta,
-    ChunkId, ExtentCompletion, ExtentFormatConfig, ExtentFsckReport, ExtentSubmit,
+    chunk_pg, default_shard_count, format_extent_store, fsck_extent_store, open_lanes,
+    ChunkExtentMeta, ChunkId, ExtentCompletion, ExtentFormatConfig, ExtentFsckReport, ExtentSubmit,
     ExtentSuperblock, LaneExtentStore, EXTENT_META_OFFSET, EXTENT_SB_A_OFFSET,
     EXTENT_SB_B_OFFSET, EXTENT_SB_MAGIC, EXTENT_SB_VERSION,
 };

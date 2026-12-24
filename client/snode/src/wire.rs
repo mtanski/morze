@@ -24,36 +24,77 @@ pub(crate) fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20]
     buf
 }
 
+/// Encode `OP_POOL_PUT` (`0x15`) request payload:
+/// `[pool_id: u32 LE][chunk_id: 16B LE][encoding_id: u8][data...]`.
 pub(crate) fn write_put_payload(
     out: &mut Vec<u8>,
     pool_id: PoolId,
     chunk_id: ChunkId,
+    encoding_id: u8,
     data: &[u8],
 ) {
     out.clear();
-    out.reserve(20 + data.len());
+    out.reserve(21 + data.len());
     out.extend_from_slice(&pool_id.to_le_bytes());
     out.extend_from_slice(&chunk_id.to_le_bytes());
+    out.push(encoding_id);
     out.extend_from_slice(data);
 }
 
 /// Encode `OP_POOL_PUT_VER` (`0x1C`) request payload:
-/// `[pool_id: u32 LE][chunk_id: 16B LE][ver_epoch: u64 LE][ver_seq: u32 LE][raw_body...]`.
+/// `[pool_id: u32 LE][chunk_id: 16B LE][ver_epoch: u64 LE][ver_seq: u32 LE][encoding_id: u8][raw_body...]`.
 pub(crate) fn write_versioned_put_ver_payload(
     out: &mut Vec<u8>,
     pool_id: PoolId,
     chunk_id: ChunkId,
     ver_epoch: u64,
     ver_seq: u32,
+    encoding_id: u8,
     raw_body: &[u8],
 ) {
     out.clear();
-    out.reserve(32 + raw_body.len());
+    out.reserve(33 + raw_body.len());
     out.extend_from_slice(&pool_id.to_le_bytes());
     out.extend_from_slice(&chunk_id.to_le_bytes());
     out.extend_from_slice(&ver_epoch.to_le_bytes());
     out.extend_from_slice(&ver_seq.to_le_bytes());
+    out.push(encoding_id);
     out.extend_from_slice(raw_body);
+}
+
+/// Encode `OP_POOL_LIST_PG` (`0x1F`) request payload (41 bytes):
+/// `[pool_id: u32 LE][pg_id: u64 LE][pg_count: u64 LE][encoding_filter: u8][cursor: 16B LE][limit: u32 LE]`.
+/// Note: `Some(ENCODING_ID_ANY)` (`0xFF`) encodes identically to `None` (unfiltered).
+pub(crate) fn encode_list_pg_payload(
+    pool_id: PoolId,
+    pg_id: u64,
+    pg_count: u64,
+    encoding_filter: Option<u8>,
+    cursor: ChunkId,
+    limit: u32,
+) -> [u8; 41] {
+    let mut buf = [0u8; 41];
+    buf[0..4].copy_from_slice(&pool_id.to_le_bytes());
+    buf[4..12].copy_from_slice(&pg_id.to_le_bytes());
+    buf[12..20].copy_from_slice(&pg_count.to_le_bytes());
+    buf[20] = encoding_filter.unwrap_or(crate::ENCODING_ID_ANY);
+    buf[21..37].copy_from_slice(&cursor.to_le_bytes());
+    buf[37..41].copy_from_slice(&limit.to_le_bytes());
+    buf
+}
+
+/// Encode `OP_POOL_RETAG` (`0x20`) request payload (21 bytes):
+/// `[pool_id: u32 LE][chunk_id: 16B LE][encoding_id: u8]`.
+pub(crate) fn encode_retag_payload(
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    encoding_id: u8,
+) -> [u8; 21] {
+    let mut buf = [0u8; 21];
+    buf[0..4].copy_from_slice(&pool_id.to_le_bytes());
+    buf[4..20].copy_from_slice(&chunk_id.to_le_bytes());
+    buf[20] = encoding_id;
+    buf
 }
 
 /// Encode `OP_POOL_APPEND` (`0x19`) request payload with pure unprefixed user bytes:
@@ -120,10 +161,19 @@ pub(crate) fn encode_versioned_put_ver_payload(
     chunk_id: ChunkId,
     ver_epoch: u64,
     ver_seq: u32,
+    encoding_id: u8,
     raw_body: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + raw_body.len());
-    write_versioned_put_ver_payload(&mut out, pool_id, chunk_id, ver_epoch, ver_seq, raw_body);
+    let mut out = Vec::with_capacity(33 + raw_body.len());
+    write_versioned_put_ver_payload(
+        &mut out,
+        pool_id,
+        chunk_id,
+        ver_epoch,
+        ver_seq,
+        encoding_id,
+        raw_body,
+    );
     out
 }
 
@@ -157,6 +207,36 @@ pub(crate) fn decode_list_response(bytes: &[u8]) -> Result<Vec<ChunkId>, SnodeCl
         out.push(ChunkId::from_le_bytes(
             rest[start..start + 16].try_into().unwrap(),
         ));
+    }
+    Ok(out)
+}
+
+/// Decode an `OP_POOL_LIST_PG` response payload:
+/// `[count: u32 LE][{chunk_id: 16B LE, encoding_id: u8} * count]`.
+pub(crate) fn decode_list_pg_response(bytes: &[u8]) -> Result<Vec<(ChunkId, u8)>, SnodeClientError> {
+    if bytes.len() < 4 {
+        return Err(SnodeClientError::MalformedResponse(
+            "list_pg response shorter than 4 bytes",
+        ));
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let rest = &bytes[4..];
+    let need = count
+        .checked_mul(17)
+        .ok_or(SnodeClientError::MalformedResponse(
+            "list_pg count overflow",
+        ))?;
+    if rest.len() != need {
+        return Err(SnodeClientError::MalformedResponse(
+            "list_pg response length mismatch",
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = i * 17;
+        let cid = ChunkId::from_le_bytes(rest[start..start + 16].try_into().unwrap());
+        let enc = rest[start + 16];
+        out.push((cid, enc));
     }
     Ok(out)
 }

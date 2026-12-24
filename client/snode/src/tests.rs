@@ -7,8 +7,9 @@ use morze_client_core::now_ms;
 
 use crate::async_client::{AsyncSnodeClient, AsyncSnodeOutcome, MAX_PEERS};
 use crate::wire::{
-    decode_list_response, decode_u64_reply, decode_versioned_reply, decode_versioned_reply_bytes,
-    encode_append_payload, encode_get_range_payload, encode_versioned_put_ver_payload,
+    decode_list_pg_response, decode_list_response, decode_u64_reply, decode_versioned_reply,
+    decode_versioned_reply_bytes, encode_append_payload, encode_get_range_payload,
+    encode_list_pg_payload, encode_retag_payload, encode_versioned_put_ver_payload,
     select_highest_version, select_highest_version_bytes, write_append_payload,
     write_get_range_payload, write_versioned_put_ver_payload, VERSION_HEADER_WIRE_LEN,
 };
@@ -74,10 +75,11 @@ fn encode_put_ver_payload_layout() {
     let chunk_id: ChunkId = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
     let epoch = 99u64;
     let seq = 17u32;
+    let enc = 2u8;
     let raw = b"hello-raw";
 
-    let encoded = encode_versioned_put_ver_payload(pool_id, chunk_id, epoch, seq, raw);
-    assert_eq!(encoded.len(), 32 + raw.len());
+    let encoded = encode_versioned_put_ver_payload(pool_id, chunk_id, epoch, seq, enc, raw);
+    assert_eq!(encoded.len(), 33 + raw.len());
     assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), pool_id);
     assert_eq!(
         ChunkId::from_le_bytes(encoded[4..20].try_into().unwrap()),
@@ -88,7 +90,8 @@ fn encode_put_ver_payload_layout() {
         epoch
     );
     assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), seq);
-    assert_eq!(&encoded[32..], raw);
+    assert_eq!(encoded[32], enc);
+    assert_eq!(&encoded[33..], raw);
 }
 
 #[test]
@@ -137,11 +140,46 @@ fn scratch_payload_writers_match_wire_layout() {
     assert_eq!(buf, encode_get_range_payload(pool_id, chunk_id, 512, 1024));
     assert!(buf.capacity() >= cap);
 
-    write_versioned_put_ver_payload(&mut buf, pool_id, chunk_id, 7, 3, b"xyz");
+    write_versioned_put_ver_payload(&mut buf, pool_id, chunk_id, 7, 3, 2, b"xyz");
     assert_eq!(
         buf,
-        encode_versioned_put_ver_payload(pool_id, chunk_id, 7, 3, b"xyz")
+        encode_versioned_put_ver_payload(pool_id, chunk_id, 7, 3, 2, b"xyz")
     );
+}
+
+#[test]
+fn encode_decode_list_pg_and_retag_payloads() {
+    let cid: ChunkId = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+    let req = encode_list_pg_payload(3, 5, 16, Some(2), cid, 128);
+    assert_eq!(req.len(), 41);
+    assert_eq!(u32::from_le_bytes(req[0..4].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(req[4..12].try_into().unwrap()), 5);
+    assert_eq!(u64::from_le_bytes(req[12..20].try_into().unwrap()), 16);
+    assert_eq!(req[20], 2);
+    assert_eq!(ChunkId::from_le_bytes(req[21..37].try_into().unwrap()), cid);
+    assert_eq!(u32::from_le_bytes(req[37..41].try_into().unwrap()), 128);
+
+    let req_any = encode_list_pg_payload(3, 5, 16, None, 0, 10);
+    assert_eq!(req_any[20], crate::ENCODING_ID_ANY);
+
+    let retag = encode_retag_payload(7, cid, 4);
+    assert_eq!(retag.len(), 21);
+    assert_eq!(u32::from_le_bytes(retag[0..4].try_into().unwrap()), 7);
+    assert_eq!(ChunkId::from_le_bytes(retag[4..20].try_into().unwrap()), cid);
+    assert_eq!(retag[20], 4);
+
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&2u32.to_le_bytes());
+    resp.extend_from_slice(&10u128.to_le_bytes());
+    resp.push(1);
+    resp.extend_from_slice(&256u128.to_le_bytes());
+    resp.push(2);
+    assert_eq!(decode_list_pg_response(&resp).unwrap(), vec![(10, 1), (256, 2)]);
+    assert!(decode_list_pg_response(&[0u8; 3]).is_err());
+    assert!(decode_list_pg_response(&resp[..resp.len() - 1]).is_err());
+    let mut extra = resp.clone();
+    extra.push(0);
+    assert!(decode_list_pg_response(&extra).is_err());
 }
 
 #[test]
@@ -500,6 +538,144 @@ fn list_pool_chunks_merges_multiple_lanes_in_u128_order_across_256_carry() {
         j.join().expect("join server");
     }
     assert_eq!(all, vec![254, 255, 256, 257, 511, 512, 513, 514]);
+}
+
+#[test]
+fn list_pg_chunks_from_device_clamps_limit_above_1024_without_gap() {
+    use cnode::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain, NodeRecord, NodeState};
+    use shinkansen::bearer::BatchIoUring;
+    use shinkansen::client::Session;
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    use shinkansen::transport::Budget;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    struct StaticListPgHandler {
+        entries: Vec<(ChunkId, u8)>,
+    }
+
+    impl RpcHandler for StaticListPgHandler {
+        fn name(&self) -> &'static str {
+            "pool_list_pg"
+        }
+        fn tag(&self) -> u8 {
+            crate::OP_POOL_LIST_PG
+        }
+        fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+            assert_eq!(req.payload.len(), 41);
+            let cursor = ChunkId::from_le_bytes(req.payload[21..37].try_into().unwrap());
+            let limit = u32::from_le_bytes(req.payload[37..41].try_into().unwrap()) as usize;
+            let page: Vec<(ChunkId, u8)> = self
+                .entries
+                .iter()
+                .copied()
+                .filter(|&(id, _)| id > cursor)
+                .take(limit.min(1024))
+                .collect();
+            let mut out = Vec::with_capacity(4 + page.len() * 17);
+            out.extend_from_slice(&(page.len() as u32).to_le_bytes());
+            for (id, enc) in page {
+                out.extend_from_slice(&id.to_le_bytes());
+                out.push(enc);
+            }
+            Reply::ok(out).into()
+        }
+    }
+
+    let base_port = {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let p = s.local_addr().unwrap().port();
+        if p == u16::MAX { p - 1 } else { p }
+    };
+    let base_addr: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let lane1_addr: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+
+    // 1024 entries on lane 0 (1, 3, 5, ...) and 1024 on lane 1 (2, 4, 6, ...).
+    let lane0: Vec<(ChunkId, u8)> = (0..1024u128).map(|i| (1 + i * 2, 0)).collect();
+    let lane1: Vec<(ChunkId, u8)> = (0..1024u128).map(|i| (2 + i * 2, 1)).collect();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut joins = Vec::new();
+    for (addr, entries) in [(base_addr, lane0), (lane1_addr, lane1)] {
+        let stop_t = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        joins.push(thread::spawn(move || {
+            let bearer = BatchIoUring::bind(addr, 65_507).expect("bind bearer");
+            let mut sess = Session::server(bearer, Budget::new(64, 4096));
+            sess.add_handler(Box::new(StaticListPgHandler { entries }));
+            let _ = tx.send(());
+            while !stop_t.load(Ordering::Relaxed) {
+                let _ = sess.poll(now_ms());
+                thread::yield_now();
+            }
+        }));
+        rx.recv().expect("server started");
+    }
+
+    let mut map = ClusterMap::new(1);
+    let mut node = NodeRecord {
+        node_id: 1,
+        addr: "127.0.0.1".to_string(),
+        failure_domain: FailureDomain(vec![]),
+        devices: std::collections::BTreeMap::new(),
+        state: NodeState::Up,
+        lease_until_ms: u64::MAX,
+    };
+    node.devices.insert(
+        1,
+        DeviceRecord {
+            device_id: 1,
+            udp_port: base_port,
+            caps: DriveCaps {
+                device_class: diskio::DeviceClass::Nvme,
+                alloc_unit_bytes: 1024 * 1024,
+                lanes: 2,
+            },
+            shard_count: 4,
+            capacity_bytes: 1024 * 1024 * 1024,
+            used_bytes: 0,
+            state: DeviceState::In,
+            rdma: None,
+        },
+    );
+    map.nodes.insert(1, node);
+
+    let anchor = Anchor {
+        cluster_uuid: 1,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: "127.0.0.1:9".to_string(),
+            raft_secret: None,
+        }],
+        auth_token: None,
+        raft_token: None,
+    };
+    let mut client = SnodeClient::from_map(&anchor, map)
+        .expect("client")
+        .with_port_per_lane(true)
+        .with_timeout_ms(2_000);
+
+    // Asking for limit=1500 must clamp to 1024 (contiguous 1..=1024) so the next
+    // page starting at cursor=1024 produces 1025..=2048 with zero skipped IDs.
+    let page1 = client
+        .list_pg_chunks_from_device(base_addr, 1, 0, 4, None, 0, 1500)
+        .expect("page1");
+    assert_eq!(page1.len(), 1024);
+    assert_eq!(page1.first().unwrap().0, 1);
+    assert_eq!(page1.last().unwrap().0, 1024);
+
+    let page2 = client
+        .list_pg_chunks_from_device(base_addr, 1, 0, 4, None, 1024, 1500)
+        .expect("page2");
+    assert_eq!(page2.len(), 1024);
+    assert_eq!(page2.first().unwrap().0, 1025);
+    assert_eq!(page2.last().unwrap().0, 2048);
+
+    stop.store(true, Ordering::Relaxed);
+    for j in joins {
+        let _ = j.join();
+    }
 }
 
 #[test]

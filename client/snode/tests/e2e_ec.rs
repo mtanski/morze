@@ -591,7 +591,7 @@ fn mock_stale_epoch_refresh_on_put_get_repair_and_delete() {
                 .data
                 .lock()
                 .unwrap()
-                .insert((pool, id), req.payload[20..].to_vec());
+                .insert((pool, id), req.payload[21..].to_vec());
             Reply::ok(Vec::new()).into()
         }
     }

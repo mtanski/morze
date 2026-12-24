@@ -7,11 +7,12 @@ use shinkansen::client::session::SubmitError;
 use shinkansen::rpc::dispatch::{Event, Reply};
 
 use crate::{
-    decode_u64_reply, decode_versioned_reply, full_replica_count, read_quorum,
-    select_highest_version, write_append_payload, write_get_range_payload, write_key_payload,
-    write_quorum, write_versioned_put_ver_payload, PipelinedOpState, PipelinedSlot, SessionKey,
-    SlotState, SnodeClient, SnodeClientError, CODE_NOT_FOUND, OP_POOL_APPEND, OP_POOL_DELETE,
-    OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER, OP_POOL_PUT_VER, OP_POOL_SEAL, POLL_CLOCK_STRIDE,
+    decode_u64_reply, decode_versioned_reply, encoding_id_for_pool, full_replica_count,
+    read_quorum, select_highest_version, write_append_payload, write_get_range_payload,
+    write_key_payload, write_quorum, write_versioned_put_ver_payload, PipelinedOpState,
+    PipelinedSlot, SessionKey, SlotState, SnodeClient, SnodeClientError, CODE_NOT_FOUND,
+    OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER, OP_POOL_PUT_VER,
+    OP_POOL_SEAL, POLL_CLOCK_STRIDE,
 };
 
 const STREAM_THRESHOLD_BYTES: usize = 8192;
@@ -53,12 +54,14 @@ impl SnodeClient {
                 &mut refreshed,
             )?;
             let epoch = self.map.map_epoch;
+            let encoding_id = encoding_id_for_pool(&self.map, pool_id, protection)?;
             write_versioned_put_ver_payload(
                 &mut self.payload_scratch,
                 pool_id,
                 chunk_id,
                 epoch,
                 seq,
+                encoding_id,
                 data,
             );
             let result = self.fanout_call_cached(cache_idx, OP_POOL_PUT_VER, epoch, need);
@@ -596,6 +599,9 @@ impl SnodeClient {
         let r_quorum = read_quorum(protection);
         let mut refreshed = false;
         let mut overloaded_retries = 0usize;
+        let mut excluded_keys: Vec<SessionKey> = Vec::new();
+        let mut reads: Vec<((u64, u32), Vec<u8>)> = Vec::with_capacity(r_quorum);
+        let mut last_malformed_err: Option<String> = None;
 
         loop {
             let cache_idx = self.resolve_cached_targets_with_refresh(
@@ -606,11 +612,62 @@ impl SnodeClient {
                 &mut refreshed,
             )?;
             let epoch = self.map.map_epoch;
-            let result = self.fanout_call_cached(cache_idx, op, epoch, r_quorum);
-            let reply_count = result.replies.len();
-            let is_not_found = result.last_status_code == Some(CODE_NOT_FOUND);
+            let remaining_need = r_quorum.saturating_sub(reads.len());
+            let result = self.fanout_call_cached_excluding(
+                cache_idx,
+                op,
+                epoch,
+                remaining_need,
+                &excluded_keys,
+                false,
+            );
+            let mut malformed_in_round = 0usize;
+            for (key, body) in result.replies {
+                match decode_versioned_reply(&body) {
+                    Ok((ver, raw)) => {
+                        if !excluded_keys.contains(&key) {
+                            excluded_keys.push(key);
+                            reads.push((ver, raw.to_vec()));
+                        }
+                    }
+                    Err(e) => {
+                        if !excluded_keys.contains(&key) {
+                            excluded_keys.push(key);
+                        }
+                        last_malformed_err = Some(e.to_string());
+                        malformed_in_round += 1;
+                    }
+                }
+            }
 
-            if reply_count < r_quorum
+            if reads.len() >= r_quorum {
+                return select_highest_version(reads)
+                    .map(|(_, data)| data)
+                    .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error: "empty reply quorum".to_string(),
+                        last_status_code: None,
+                    });
+            }
+
+            if malformed_in_round > 0 {
+                let total_targets = self.placement_cache[cache_idx].1.len();
+                let has_unqueried = self.placement_cache[cache_idx]
+                    .1
+                    .iter()
+                    .any(|k| !excluded_keys.contains(k));
+                if has_unqueried && total_targets >= r_quorum {
+                    continue;
+                }
+            }
+
+            let is_not_found = result.last_status_code == Some(CODE_NOT_FOUND);
+            let last_error = last_malformed_err
+                .clone()
+                .filter(|_| result.last_error.is_empty())
+                .unwrap_or_else(|| result.last_error.clone());
+
+            if reads.len() < r_quorum
                 && is_overloaded_code(result.last_status_code)
                 && overloaded_retries + 1 < OVERLOADED_RETRY_MAX
             {
@@ -618,39 +675,24 @@ impl SnodeClient {
                 overloaded_retries += 1;
                 continue;
             }
-            if reply_count < r_quorum && !refreshed && (result.stale || !is_not_found) {
+            if reads.len() < r_quorum && !refreshed && (result.stale || !is_not_found) {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
             }
-            if reply_count < r_quorum {
-                if reply_count == 0 {
-                    return Err(SnodeClientError::AllReplicasFailed {
-                        chunk_id,
-                        last_error: result.last_error,
-                        last_status_code: result.last_status_code,
-                    });
-                }
-                return Err(SnodeClientError::QuorumNotReached {
-                    acked: reply_count,
-                    need: r_quorum,
-                    last_error: result.last_error,
+            if reads.is_empty() {
+                return Err(SnodeClientError::AllReplicasFailed {
+                    chunk_id,
+                    last_error,
                     last_status_code: result.last_status_code,
                 });
             }
-
-            let mut reads = Vec::with_capacity(reply_count);
-            for (_, body) in result.replies {
-                let (ver, raw) = decode_versioned_reply(&body)?;
-                reads.push((ver, raw.to_vec()));
-            }
-            return select_highest_version(reads)
-                .map(|(_, data)| data)
-                .ok_or_else(|| SnodeClientError::AllReplicasFailed {
-                    chunk_id,
-                    last_error: "empty reply quorum".to_string(),
-                    last_status_code: None,
-                });
+            return Err(SnodeClientError::QuorumNotReached {
+                acked: reads.len(),
+                need: r_quorum,
+                last_error,
+                last_status_code: result.last_status_code,
+            });
         }
     }
 

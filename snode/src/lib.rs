@@ -31,6 +31,7 @@ pub mod cnode_ctrl;
 pub mod device_guard;
 pub mod extent_fs;
 pub mod lane;
+mod pool_pg_ops;
 pub mod pool_table;
 
 #[cfg(test)]
@@ -43,9 +44,10 @@ pub use lane::{
     spawn_lanes_with_limits, Lane, LaneConfig, SPIN_ROUNDS_AFTER_WORK, STALL_ROUNDS,
 };
 pub use pool_table::{
-    CODE_OFFSET_MISMATCH, CODE_RESOURCE_EXHAUSTED, CODE_SEALED, OP_POOL_APPEND, OP_POOL_DELETE,
-    OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER, OP_POOL_LIST,
-    OP_POOL_PUT, OP_POOL_PUT_VER, OP_POOL_SEAL, RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES,
+    CODE_OFFSET_MISMATCH, CODE_RESOURCE_EXHAUSTED, CODE_SEALED, ENCODING_ID_ANY, OP_POOL_APPEND,
+    OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER,
+    OP_POOL_LIST, OP_POOL_LIST_PG, OP_POOL_PUT, OP_POOL_PUT_VER, OP_POOL_RETAG, OP_POOL_SEAL,
+    RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES,
 };
 
 /// Shared counter definitions for `snode` lane metrics.
@@ -169,7 +171,13 @@ pub trait FsBackend: Send + Sync + 'static {
     fn supports_durable_pools(&self) -> bool {
         false
     }
-    fn pool_put(&self, _pool_id: u32, _id: &[u8; 16], _body: &[u8]) -> io::Result<()> {
+    fn pool_put(
+        &self,
+        _pool_id: u32,
+        _id: &[u8; 16],
+        _encoding_id: u8,
+        _body: &[u8],
+    ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "durable pools unsupported",
@@ -180,6 +188,7 @@ pub trait FsBackend: Send + Sync + 'static {
         _pool_id: u32,
         _id: &[u8; 16],
         _version: (u64, u32),
+        _encoding_id: u8,
         _body: &[u8],
     ) -> io::Result<()> {
         Err(io::Error::new(
@@ -215,6 +224,26 @@ pub trait FsBackend: Send + Sync + 'static {
         ))
     }
     fn pool_list(&self, _pool_id: u32, _cursor: u128, _limit: usize) -> io::Result<Vec<u128>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_list_pg(
+        &self,
+        _pool_id: u32,
+        _pg_id: u64,
+        _pg_count: u64,
+        _encoding_filter: Option<u8>,
+        _cursor: u128,
+        _limit: usize,
+    ) -> io::Result<Vec<(u128, u8)>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable pools unsupported",
+        ))
+    }
+    fn pool_retag(&self, _pool_id: u32, _id: &[u8; 16], _encoding_id: u8) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "durable pools unsupported",
@@ -322,26 +351,28 @@ pub trait FsBackend: Send + Sync + 'static {
         &self,
         pool_id: u32,
         id: [u8; 16],
+        encoding_id: u8,
         body: &[u8],
     ) -> io::Result<Submit<()>> {
-        Ok(Submit::Done(self.pool_put(pool_id, &id, body)))
+        Ok(Submit::Done(self.pool_put(pool_id, &id, encoding_id, body)))
     }
 
     fn submit_pool_put_segments(
         &self,
         pool_id: u32,
         id: [u8; 16],
+        encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
         if segments.len() == 1 {
-            return self.submit_pool_put(pool_id, id, &segments[0]);
+            return self.submit_pool_put(pool_id, id, encoding_id, &segments[0]);
         }
         let total: usize = segments.iter().map(|s| s.len()).sum();
         let mut buf = Vec::with_capacity(total);
         for s in segments {
             buf.extend_from_slice(s);
         }
-        self.submit_pool_put(pool_id, id, &buf)
+        self.submit_pool_put(pool_id, id, encoding_id, &buf)
     }
 
     fn submit_pool_put_versioned(
@@ -349,10 +380,11 @@ pub trait FsBackend: Send + Sync + 'static {
         pool_id: u32,
         id: [u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         body: &[u8],
     ) -> io::Result<Submit<()>> {
         Ok(Submit::Done(
-            self.pool_put_versioned(pool_id, &id, version, body),
+            self.pool_put_versioned(pool_id, &id, version, encoding_id, body),
         ))
     }
 
@@ -361,17 +393,24 @@ pub trait FsBackend: Send + Sync + 'static {
         pool_id: u32,
         id: [u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
         if segments.len() == 1 {
-            return self.submit_pool_put_versioned(pool_id, id, version, &segments[0]);
+            return self.submit_pool_put_versioned(
+                pool_id,
+                id,
+                version,
+                encoding_id,
+                &segments[0],
+            );
         }
         let total: usize = segments.iter().map(|s| s.len()).sum();
         let mut buf = Vec::with_capacity(total);
         for s in segments {
             buf.extend_from_slice(s);
         }
-        self.submit_pool_put_versioned(pool_id, id, version, &buf)
+        self.submit_pool_put_versioned(pool_id, id, version, encoding_id, &buf)
     }
 
     fn submit_pool_get_range(
@@ -403,6 +442,15 @@ pub trait FsBackend: Send + Sync + 'static {
 
     fn submit_pool_delete(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<bool>> {
         Ok(Submit::Done(self.pool_delete(pool_id, &id)))
+    }
+
+    fn submit_pool_retag(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        encoding_id: u8,
+    ) -> io::Result<Submit<bool>> {
+        Ok(Submit::Done(self.pool_retag(pool_id, &id, encoding_id)))
     }
 
     fn register_completion(
@@ -502,6 +550,7 @@ pub enum PendingReply {
     PoolAppend,
     PoolSeal,
     PoolDelete,
+    PoolRetag,
 }
 
 impl PendingReply {
@@ -600,6 +649,25 @@ impl PendingReply {
                 _ => HandlerOutcome::Reply(Reply::err_owned(
                     CODE_FS_ERR,
                     "pool_delete failed: outcome kind mismatch".to_string(),
+                )),
+            },
+            Self::PoolRetag => match outcome {
+                TicketOutcome::WriteLen(Ok(_)) => {
+                    HandlerOutcome::Reply(Reply::ok_bytes(bytes::Bytes::from_static(b"ok")))
+                }
+                TicketOutcome::WriteLen(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    HandlerOutcome::Reply(Reply::err(
+                        shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                        "not found",
+                    ))
+                }
+                TicketOutcome::WriteLen(Err(e)) => HandlerOutcome::Reply(Reply::err_owned(
+                    CODE_FS_ERR,
+                    format!("pool_retag failed: {e}"),
+                )),
+                _ => HandlerOutcome::Reply(Reply::err_owned(
+                    CODE_FS_ERR,
+                    "pool_retag failed: outcome kind mismatch".to_string(),
                 )),
             },
         }

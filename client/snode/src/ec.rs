@@ -9,7 +9,8 @@ use morze_ec::{
 
 use crate::fanout::ShardGetState;
 use crate::{
-    encode_key_payload, SnodeClient, SnodeClientError, CODE_STALE_EPOCH, OP_POOL_GET,
+    encode_key_payload, encoding_id_for_pool, SnodeClient, SnodeClientError, CODE_STALE_EPOCH,
+    OP_POOL_GET,
 };
 
 const OVERLOADED_RETRY_MAX: usize = 8;
@@ -320,10 +321,20 @@ impl SnodeClient {
                     return Err(e.into());
                 }
             };
+            let encoding_id = match encoding_id_for_pool(&self.map, pool_id, &protection) {
+                Ok(id) => id,
+                Err(e) => {
+                    shards.clear();
+                    self.stripe_shards_scratch = shards;
+                    return Err(e);
+                }
+            };
             let mut repaired = 0usize;
             for idx in reconstructed {
                 if let (Some(key), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
-                    if let Err(e) = self.put_to_device(key.0, pool_id, chunk_id, shard_bytes) {
+                    if let Err(e) =
+                        self.put_to_device(key.0, pool_id, chunk_id, encoding_id, shard_bytes)
+                    {
                         shards.clear();
                         self.stripe_shards_scratch = shards;
                         return Err(e);

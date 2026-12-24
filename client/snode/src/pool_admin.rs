@@ -1,17 +1,19 @@
 //! Protection-dispatch operations, pool/device listing, and direct device
 //! RPC helpers for [`SnodeClient`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 use cnode::map::{ChunkId, PoolId, ProtectionSpec};
 
 use crate::{
-    decode_list_response, decode_versioned_reply, encode_key_payload, full_replica_count,
+    decode_list_pg_response, decode_list_response, decode_versioned_reply, encode_key_payload,
+    encode_list_pg_payload, encode_retag_payload, encoding_id_for_pool, full_replica_count,
     next_pool_list_cursor, read_quorum, select_highest_version, write_get_range_payload,
     write_key_payload, write_put_payload, write_versioned_put_ver_payload, SessionKey, SnodeClient,
     SnodeClientError, CODE_NOT_FOUND, CODE_STALE_EPOCH, OP_POOL_DELETE, OP_POOL_GET,
-    OP_POOL_GET_RANGE, OP_POOL_GET_VER, OP_POOL_LIST, OP_POOL_PUT, OP_POOL_PUT_VER,
+    OP_POOL_GET_RANGE, OP_POOL_GET_VER, OP_POOL_LIST, OP_POOL_LIST_PG, OP_POOL_PUT,
+    OP_POOL_PUT_VER, OP_POOL_RETAG,
 };
 
 const OVERLOADED_RETRY_MAX: usize = 8;
@@ -272,6 +274,7 @@ impl SnodeClient {
                             last_status_code: None,
                         });
                     };
+                    let encoding_id = encoding_id_for_pool(&self.map, pool_id, protection)?;
                     let mut repaired = 0usize;
                     for key in missing_addrs {
                         self.put_versioned_to_device(
@@ -280,6 +283,7 @@ impl SnodeClient {
                             chunk_id,
                             best_epoch,
                             best_seq,
+                            encoding_id,
                             &best_raw,
                         )?;
                         repaired += 1;
@@ -313,6 +317,7 @@ impl SnodeClient {
             )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
+            let encoding_id = encoding_id_for_pool(&self.map, pool_id, protection)?;
             let count = shard_count.min(addrs.len());
             let mut pending = std::mem::take(&mut self.stripe_indices_scratch);
             pending.clear();
@@ -325,6 +330,7 @@ impl SnodeClient {
                     &pending,
                     pool_id,
                     chunk_id,
+                    encoding_id,
                     epoch,
                     &shards[..shard_count],
                 );
@@ -464,6 +470,89 @@ impl SnodeClient {
         unreachable!()
     }
 
+    /// List `(chunk_id, encoding_id)` pairs stored on a single `snode` device
+    /// for `(pool_id, pg_id)` with optional `encoding_filter`, strictly ascending
+    /// by native `u128` `chunk_id > cursor`, capped at `limit`.
+    ///
+    /// Queries all lanes `0..K` on `addr` and merges their pages in ascending
+    /// native `u128` order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_pg_chunks_from_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        pg_id: u64,
+        pg_count: u64,
+        encoding_filter: Option<u8>,
+        cursor: ChunkId,
+        limit: usize,
+    ) -> Result<Vec<(ChunkId, u8)>, SnodeClientError> {
+        let clamped_limit = limit.min(1024);
+        let payload = encode_list_pg_payload(
+            pool_id,
+            pg_id,
+            pg_count,
+            encoding_filter,
+            cursor,
+            clamped_limit as u32,
+        );
+        let lanes = self.lanes_for_addr(addr);
+        if lanes <= 1 {
+            return self.call_list_pg_lane(addr, 0, &payload);
+        }
+        let mut merged: BTreeMap<ChunkId, u8> = BTreeMap::new();
+        for lane in 0..lanes {
+            let page = self.call_list_pg_lane(addr, lane, &payload)?;
+            for (cid, enc) in page {
+                merged.insert(cid, enc);
+            }
+        }
+        Ok(merged.into_iter().take(clamped_limit).collect())
+    }
+
+    fn call_list_pg_lane(
+        &mut self,
+        addr: SocketAddr,
+        lane: u8,
+        payload: &[u8; 41],
+    ) -> Result<Vec<(ChunkId, u8)>, SnodeClientError> {
+        for attempt in 0..OVERLOADED_RETRY_MAX {
+            match self.call_addr((addr, lane), OP_POOL_LIST_PG, self.map.map_epoch, payload) {
+                Ok(body) => return decode_list_pg_response(&body),
+                Err(ref e) if is_overloaded_err(e) && attempt + 1 < OVERLOADED_RETRY_MAX => {
+                    sleep_overloaded_backoff(attempt);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Zero-copy metadata-only update of a chunk's `encoding_id` on `addr`,
+    /// retrying on `CODE_STALE_EPOCH` after refreshing the cluster map.
+    pub fn retag_chunk_on_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        encoding_id: u8,
+    ) -> Result<(), SnodeClientError> {
+        let payload = encode_retag_payload(pool_id, chunk_id, encoding_id);
+        for attempt in 0..4 {
+            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
+            match self.call_addr((addr, lane), OP_POOL_RETAG, self.map.map_epoch, &payload) {
+                Ok(_) => return Ok(()),
+                Err(SnodeClientError::Rpc { code, .. })
+                    if code == CODE_STALE_EPOCH && attempt < 3 =>
+                {
+                    self.refresh_map()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
     /// Return the sorted, deduplicated union of all chunk IDs in `pool_id` across
     /// every matching non-`Out` device in the cluster.
     ///
@@ -578,6 +667,7 @@ impl SnodeClient {
 
     /// Write versioned chunk bytes directly to a single `snode` device via
     /// `OP_POOL_PUT_VER` (`0x1C`), retrying on `CODE_STALE_EPOCH`.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_versioned_to_device(
         &mut self,
         addr: SocketAddr,
@@ -585,6 +675,7 @@ impl SnodeClient {
         chunk_id: ChunkId,
         ver_epoch: u64,
         ver_seq: u32,
+        encoding_id: u8,
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
         write_versioned_put_ver_payload(
@@ -593,6 +684,7 @@ impl SnodeClient {
             chunk_id,
             ver_epoch,
             ver_seq,
+            encoding_id,
             data,
         );
         let payload = std::mem::take(&mut self.payload_scratch);
@@ -645,9 +737,10 @@ impl SnodeClient {
         addr: SocketAddr,
         pool_id: PoolId,
         chunk_id: ChunkId,
+        encoding_id: u8,
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
-        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, data);
+        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, encoding_id, data);
         let payload = std::mem::take(&mut self.payload_scratch);
         let mut out = Ok(());
         for attempt in 0..4 {

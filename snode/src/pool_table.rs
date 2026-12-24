@@ -13,13 +13,13 @@ use crate::{cluster_caps, FsBackend, PendingReply, Submit, TicketOutcome, CODE_B
 fn split_pool_put_segments(
     segs: &[bytes::Bytes],
     out_body: &mut Vec<bytes::Bytes>,
-) -> Option<(u32, [u8; 16])> {
-    let mut hdr = [0u8; 20];
+) -> Option<(u32, [u8; 16], u8)> {
+    let mut hdr = [0u8; 21];
     let mut filled = 0usize;
     out_body.clear();
     for seg in segs {
-        if filled < 20 {
-            let take = (20 - filled).min(seg.len());
+        if filled < 21 {
+            let take = (21 - filled).min(seg.len());
             hdr[filled..filled + take].copy_from_slice(&seg[..take]);
             filled += take;
             if take < seg.len() {
@@ -29,25 +29,26 @@ fn split_pool_put_segments(
             out_body.push(seg.clone());
         }
     }
-    if filled < 20 {
+    if filled < 21 {
         out_body.clear();
         return None;
     }
     let pool_id = u32::from_le_bytes(hdr[..4].try_into().unwrap());
     let chunk_id: [u8; 16] = hdr[4..20].try_into().unwrap();
-    Some((pool_id, chunk_id))
+    let encoding_id = hdr[20];
+    Some((pool_id, chunk_id, encoding_id))
 }
 
 fn split_pool_put_ver_segments(
     segs: &[bytes::Bytes],
     out_body: &mut Vec<bytes::Bytes>,
-) -> Option<(u32, [u8; 16], (u64, u32))> {
-    let mut hdr = [0u8; 32];
+) -> Option<(u32, [u8; 16], (u64, u32), u8)> {
+    let mut hdr = [0u8; 33];
     let mut filled = 0usize;
     out_body.clear();
     for seg in segs {
-        if filled < 32 {
-            let take = (32 - filled).min(seg.len());
+        if filled < 33 {
+            let take = (33 - filled).min(seg.len());
             hdr[filled..filled + take].copy_from_slice(&seg[..take]);
             filled += take;
             if take < seg.len() {
@@ -57,7 +58,7 @@ fn split_pool_put_ver_segments(
             out_body.push(seg.clone());
         }
     }
-    if filled < 32 {
+    if filled < 33 {
         out_body.clear();
         return None;
     }
@@ -65,7 +66,8 @@ fn split_pool_put_ver_segments(
     let chunk_id: [u8; 16] = hdr[4..20].try_into().unwrap();
     let ver_epoch = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
     let ver_seq = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
-    Some((pool_id, chunk_id, (ver_epoch, ver_seq)))
+    let encoding_id = hdr[32];
+    Some((pool_id, chunk_id, (ver_epoch, ver_seq), encoding_id))
 }
 
 /// Pool-scoped chunk RPC opcodes.
@@ -79,6 +81,11 @@ pub const OP_POOL_GET_RANGE: u8 = 0x1B;
 pub const OP_POOL_PUT_VER: u8 = 0x1C;
 pub const OP_POOL_GET_VER: u8 = 0x1D;
 pub const OP_POOL_GET_RANGE_VER: u8 = 0x1E;
+pub const OP_POOL_LIST_PG: u8 = 0x1F;
+pub const OP_POOL_RETAG: u8 = 0x20;
+
+/// Sentinel `encoding_filter` matching any encoding in `OP_POOL_LIST_PG`.
+pub const ENCODING_ID_ANY: u8 = 0xFF;
 
 /// Error code returned when appending to a sealed chunk.
 pub const CODE_SEALED: u16 = 0x0013;
@@ -103,12 +110,14 @@ pub(crate) enum PoolAppendErr {
 type PoolChunkMap = FxHashMap<(u32, [u8; 16]), Vec<u8>>;
 type PoolChunkSet = FxHashSet<(u32, [u8; 16])>;
 type PoolVersionMap = FxHashMap<(u32, [u8; 16]), (u64, u32)>;
+type PoolEncodingMap = FxHashMap<(u32, [u8; 16]), u8>;
 
 /// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
 /// One instance is created per lane inside `build_server_with_limits`.
 pub(crate) struct PoolChunkTable {
     map: UnsafeCell<PoolChunkMap>,
     versions: UnsafeCell<PoolVersionMap>,
+    encodings: UnsafeCell<PoolEncodingMap>,
     ordered_keys: UnsafeCell<BTreeSet<(u32, u128)>>,
     sealed: UnsafeCell<PoolChunkSet>,
     total_bytes: UnsafeCell<usize>,
@@ -128,6 +137,7 @@ impl PoolChunkTable {
         Self {
             map: UnsafeCell::new(PoolChunkMap::default()),
             versions: UnsafeCell::new(PoolVersionMap::default()),
+            encodings: UnsafeCell::new(PoolEncodingMap::default()),
             ordered_keys: UnsafeCell::new(BTreeSet::new()),
             sealed: UnsafeCell::new(PoolChunkSet::default()),
             total_bytes: UnsafeCell::new(0),
@@ -136,8 +146,9 @@ impl PoolChunkTable {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn put(&self, pool_id: u32, chunk_id: [u8; 16], body: &[u8]) -> Result<(), ()> {
-        self.put_versioned(pool_id, chunk_id, (0, 0), body)
+        self.put_versioned(pool_id, chunk_id, (0, 0), 0, body)
     }
 
     pub(crate) fn put_versioned(
@@ -145,12 +156,14 @@ impl PoolChunkTable {
         pool_id: u32,
         chunk_id: [u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         body: &[u8],
     ) -> Result<(), ()> {
         // SAFETY: lane-local single-threaded access.
         unsafe {
             let map = &mut *self.map.get();
             let versions = &mut *self.versions.get();
+            let encodings = &mut *self.encodings.get();
             let sealed = &mut *self.sealed.get();
             let total = &mut *self.total_bytes.get();
             let key = (pool_id, chunk_id);
@@ -168,6 +181,11 @@ impl PoolChunkTable {
             } else {
                 versions.insert(key, version);
             }
+            if encoding_id == 0 {
+                encodings.remove(&key);
+            } else {
+                encodings.insert(key, encoding_id);
+            }
             (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(chunk_id)));
             sealed.remove(&key);
             *total = new_total;
@@ -179,9 +197,10 @@ impl PoolChunkTable {
         &self,
         pool_id: u32,
         chunk_id: &[u8; 16],
+        encoding_id: u8,
         body_segs: &[bytes::Bytes],
     ) -> Result<(), &'static str> {
-        self.put_segments_versioned(pool_id, chunk_id, (0, 0), body_segs)
+        self.put_segments_versioned(pool_id, chunk_id, (0, 0), encoding_id, body_segs)
     }
 
     pub(crate) fn put_segments_versioned(
@@ -189,6 +208,7 @@ impl PoolChunkTable {
         pool_id: u32,
         chunk_id: &[u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         body_segs: &[bytes::Bytes],
     ) -> Result<(), &'static str> {
         let total_len: usize = body_segs.iter().map(|s| s.len()).sum();
@@ -196,6 +216,7 @@ impl PoolChunkTable {
         unsafe {
             let map = &mut *self.map.get();
             let versions = &mut *self.versions.get();
+            let encodings = &mut *self.encodings.get();
             let sealed = &mut *self.sealed.get();
             let total = &mut *self.total_bytes.get();
             let key = (pool_id, *chunk_id);
@@ -217,6 +238,11 @@ impl PoolChunkTable {
             } else {
                 versions.insert(key, version);
             }
+            if encoding_id == 0 {
+                encodings.remove(&key);
+            } else {
+                encodings.insert(key, encoding_id);
+            }
             (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(*chunk_id)));
             sealed.remove(&key);
             *total = new_total;
@@ -231,6 +257,34 @@ impl PoolChunkTable {
                 .get(&(pool_id, *chunk_id))
                 .copied()
                 .unwrap_or((0, 0))
+        }
+    }
+
+    pub(crate) fn encoding_id(&self, pool_id: u32, chunk_id: &[u8; 16]) -> u8 {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            (*self.encodings.get())
+                .get(&(pool_id, *chunk_id))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    pub(crate) fn retag(&self, pool_id: u32, chunk_id: &[u8; 16], encoding_id: u8) -> bool {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &*self.map.get();
+            let key = (pool_id, *chunk_id);
+            if !map.contains_key(&key) {
+                return false;
+            }
+            let encodings = &mut *self.encodings.get();
+            if encoding_id == 0 {
+                encodings.remove(&key);
+            } else {
+                encodings.insert(key, encoding_id);
+            }
+            true
         }
     }
 
@@ -337,6 +391,7 @@ impl PoolChunkTable {
             let total = &mut *self.total_bytes.get();
             let key = (pool_id, *chunk_id);
             (*self.versions.get()).remove(&key);
+            (*self.encodings.get()).remove(&key);
             sealed.remove(&key);
             if let Some(removed) = map.remove(&key) {
                 (*self.ordered_keys.get()).remove(&(pool_id, u128::from_le_bytes(*chunk_id)));
@@ -358,10 +413,46 @@ impl PoolChunkTable {
             .map(|&(_, id)| id.to_le_bytes())
             .collect()
     }
+
+    pub(crate) fn list_pg(
+        &self,
+        pool_id: u32,
+        pg_id: u64,
+        pg_count: u64,
+        encoding_filter: Option<u8>,
+        cursor: u128,
+        limit: usize,
+    ) -> Vec<(u128, u8)> {
+        if limit == 0 || cursor == u128::MAX {
+            return Vec::new();
+        }
+        // SAFETY: lane-local single-threaded access.
+        let ordered = unsafe { &*self.ordered_keys.get() };
+        let mut out = Vec::with_capacity(limit.min(64));
+        for &(_, id) in ordered.range((
+            std::ops::Bound::Excluded((pool_id, cursor)),
+            std::ops::Bound::Included((pool_id, u128::MAX)),
+        )) {
+            if cluster_caps::chunk_pg(id, pg_count) != pg_id {
+                continue;
+            }
+            let enc = self.encoding_id(pool_id, &id.to_le_bytes());
+            if let Some(want) = encoding_filter {
+                if enc != want {
+                    continue;
+                }
+            }
+            out.push((id, enc));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
 }
 
 /// Pool-scoped PUT handler (tag `0x15`).
-/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][body...]`.
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][encoding_id: u8][body...]`.
 pub(crate) struct PoolPut<B: FsBackend + ?Sized> {
     pub(crate) fs: Arc<B>,
     pub(crate) table: Arc<PoolChunkTable>,
@@ -390,19 +481,30 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         }
         if let Some(segs) = req.segments {
             if segs.len() > 1 {
-                let Some((pool_id, chunk_id)) =
+                let Some((pool_id, chunk_id, encoding_id)) =
                     split_pool_put_segments(segs, &mut self.seg_scratch)
                 else {
                     return Reply::err(
                         CODE_BAD_REQUEST,
-                        "pool_put expects [pool_id:4][chunk_id:16][body]",
+                        "pool_put expects [pool_id:4][chunk_id:16][encoding_id:1][body]",
                     )
                     .into();
                 };
+                if encoding_id == ENCODING_ID_ANY {
+                    self.seg_scratch.clear();
+                    return Reply::err(
+                        CODE_BAD_REQUEST,
+                        "pool_put encoding_id 0xFF is reserved",
+                    )
+                    .into();
+                }
                 if self.fs.supports_durable_pools() {
-                    let res = self
-                        .fs
-                        .submit_pool_put_segments(pool_id, chunk_id, &self.seg_scratch);
+                    let res = self.fs.submit_pool_put_segments(
+                        pool_id,
+                        chunk_id,
+                        encoding_id,
+                        &self.seg_scratch,
+                    );
                     self.seg_scratch.clear();
                     return match res {
                         Ok(Submit::Ticket(ticket)) => {
@@ -438,7 +540,12 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
                     )
                     .into();
                 } else {
-                    let res = self.table.put_segments(pool_id, &chunk_id, &self.seg_scratch);
+                    let res = self.table.put_segments(
+                        pool_id,
+                        &chunk_id,
+                        encoding_id,
+                        &self.seg_scratch,
+                    );
                     self.seg_scratch.clear();
                     return match res {
                         Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
@@ -456,18 +563,22 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         } else {
             req.payload
         };
-        if payload.len() < 20 {
+        if payload.len() < 21 {
             return Reply::err(
                 CODE_BAD_REQUEST,
-                "pool_put expects [pool_id:4][chunk_id:16][body]",
+                "pool_put expects [pool_id:4][chunk_id:16][encoding_id:1][body]",
             )
             .into();
         }
         let pool_id = u32::from_le_bytes(payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = payload[4..20].try_into().unwrap();
-        let body = &payload[20..];
+        let encoding_id = payload[20];
+        if encoding_id == ENCODING_ID_ANY {
+            return Reply::err(CODE_BAD_REQUEST, "pool_put encoding_id 0xFF is reserved").into();
+        }
+        let body = &payload[21..];
         if self.fs.supports_durable_pools() {
-            match self.fs.submit_pool_put(pool_id, chunk_id, body) {
+            match self.fs.submit_pool_put(pool_id, chunk_id, encoding_id, body) {
                 Ok(Submit::Ticket(ticket)) => {
                     self.fs.register_completion(
                         ticket,
@@ -495,7 +606,10 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
             )
             .into()
         } else {
-            match self.table.put(pool_id, chunk_id, body) {
+            match self
+                .table
+                .put_versioned(pool_id, chunk_id, (0, 0), encoding_id, body)
+            {
                 Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
                 Err(()) => {
                     Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool capacity exceeded").into()
@@ -981,7 +1095,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolSeal<B
 }
 
 /// Pool-scoped versioned PUT handler (tag `0x1C`).
-/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][ver_epoch: u64 LE][ver_seq: u32 LE][body...]`.
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][ver_epoch: u64 LE][ver_seq: u32 LE][encoding_id: u8][body...]`.
 pub(crate) struct PoolPutVersioned<B: FsBackend + ?Sized> {
     pub(crate) fs: Arc<B>,
     pub(crate) table: Arc<PoolChunkTable>,
@@ -1010,20 +1124,29 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPutVer
         }
         if let Some(segs) = req.segments {
             if segs.len() > 1 {
-                let Some((pool_id, chunk_id, version)) =
+                let Some((pool_id, chunk_id, version, encoding_id)) =
                     split_pool_put_ver_segments(segs, &mut self.seg_scratch)
                 else {
                     return Reply::err(
                         CODE_BAD_REQUEST,
-                        "pool_put_ver expects [pool_id:4][chunk_id:16][ver_epoch:8][ver_seq:4][body]",
+                        "pool_put_ver expects [pool_id:4][chunk_id:16][ver_epoch:8][ver_seq:4][encoding_id:1][body]",
                     )
                     .into();
                 };
+                if encoding_id == ENCODING_ID_ANY {
+                    self.seg_scratch.clear();
+                    return Reply::err(
+                        CODE_BAD_REQUEST,
+                        "pool_put_ver encoding_id 0xFF is reserved",
+                    )
+                    .into();
+                }
                 if self.fs.supports_durable_pools() {
                     let res = self.fs.submit_pool_put_segments_versioned(
                         pool_id,
                         chunk_id,
                         version,
+                        encoding_id,
                         &self.seg_scratch,
                     );
                     self.seg_scratch.clear();
@@ -1067,6 +1190,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPutVer
                         pool_id,
                         &chunk_id,
                         version,
+                        encoding_id,
                         &self.seg_scratch,
                     );
                     self.seg_scratch.clear();
@@ -1086,10 +1210,10 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPutVer
         } else {
             req.payload
         };
-        if payload.len() < 32 {
+        if payload.len() < 33 {
             return Reply::err(
                 CODE_BAD_REQUEST,
-                "pool_put_ver expects [pool_id:4][chunk_id:16][ver_epoch:8][ver_seq:4][body]",
+                "pool_put_ver expects [pool_id:4][chunk_id:16][ver_epoch:8][ver_seq:4][encoding_id:1][body]",
             )
             .into();
         }
@@ -1097,12 +1221,23 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPutVer
         let chunk_id: [u8; 16] = payload[4..20].try_into().unwrap();
         let ver_epoch = u64::from_le_bytes(payload[20..28].try_into().unwrap());
         let ver_seq = u32::from_le_bytes(payload[28..32].try_into().unwrap());
-        let body = &payload[32..];
+        let encoding_id = payload[32];
+        if encoding_id == ENCODING_ID_ANY {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_put_ver encoding_id 0xFF is reserved",
+            )
+            .into();
+        }
+        let body = &payload[33..];
         if self.fs.supports_durable_pools() {
-            match self
-                .fs
-                .submit_pool_put_versioned(pool_id, chunk_id, (ver_epoch, ver_seq), body)
-            {
+            match self.fs.submit_pool_put_versioned(
+                pool_id,
+                chunk_id,
+                (ver_epoch, ver_seq),
+                encoding_id,
+                body,
+            ) {
                 Ok(Submit::Ticket(ticket)) => {
                     self.fs.register_completion(
                         ticket,
@@ -1130,10 +1265,13 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPutVer
             )
             .into()
         } else {
-            match self
-                .table
-                .put_versioned(pool_id, chunk_id, (ver_epoch, ver_seq), body)
-            {
+            match self.table.put_versioned(
+                pool_id,
+                chunk_id,
+                (ver_epoch, ver_seq),
+                encoding_id,
+                body,
+            ) {
                 Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
                 Err(()) => {
                     Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool capacity exceeded").into()

@@ -48,6 +48,7 @@ struct QueuedPut {
     pool_id: u32,
     cid: ChunkId,
     version: (u64, u32),
+    encoding_id: u8,
     body: QueuedPutBody,
 }
 
@@ -196,12 +197,14 @@ impl ExtentFs {
         tok
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_put(
         st: &mut ExtentState,
         shard: u16,
         pool_id: u32,
         cid: ChunkId,
         version: (u64, u32),
+        encoding_id: u8,
         body: QueuedPutBody,
     ) -> Submit<()> {
         let body_len = body.byte_len();
@@ -219,6 +222,7 @@ impl ExtentFs {
             pool_id,
             cid,
             version,
+            encoding_id,
             body,
         });
         Submit::Ticket(tok)
@@ -248,6 +252,7 @@ impl ExtentFs {
                     front.pool_id,
                     front.cid,
                     front.version,
+                    front.encoding_id,
                     bytes,
                 ),
                 QueuedPutBody::Segments(segs) => st.store.submit_put_gather_versioned_in_pool(
@@ -255,6 +260,7 @@ impl ExtentFs {
                     front.pool_id,
                     front.cid,
                     front.version,
+                    front.encoding_id,
                     segs,
                 ),
             };
@@ -477,7 +483,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn submit_put(&self, id: [u8; 16], body: &[u8]) -> io::Result<Submit<()>> {
-        self.submit_pool_put(0, id, body)
+        self.submit_pool_put(0, id, 0, body)
     }
 
     fn submit_put_segments(
@@ -485,7 +491,7 @@ impl FsBackend for ExtentFs {
         id: [u8; 16],
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
-        self.submit_pool_put_segments(0, id, segments)
+        self.submit_pool_put_segments(0, id, 0, segments)
     }
 
     fn submit_get_range(
@@ -501,9 +507,10 @@ impl FsBackend for ExtentFs {
         &self,
         pool_id: u32,
         id: [u8; 16],
+        encoding_id: u8,
         body: &[u8],
     ) -> io::Result<Submit<()>> {
-        self.submit_pool_put_versioned(pool_id, id, (0, 0), body)
+        self.submit_pool_put_versioned(pool_id, id, (0, 0), encoding_id, body)
     }
 
     fn submit_pool_put_versioned(
@@ -511,6 +518,7 @@ impl FsBackend for ExtentFs {
         pool_id: u32,
         id: [u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         body: &[u8],
     ) -> io::Result<Submit<()>> {
         if let Err(code) = self.ensure_pool_pg_known(pool_id) {
@@ -518,7 +526,7 @@ impl FsBackend for ExtentFs {
         }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(
-                self.pool_put_versioned(pool_id, &id, version, body),
+                self.pool_put_versioned(pool_id, &id, version, encoding_id, body),
             ));
         }
         let (shard, cid) = self.shard_for_pool(pool_id, &id);
@@ -533,13 +541,14 @@ impl FsBackend for ExtentFs {
                 pool_id,
                 cid,
                 version,
+                encoding_id,
                 QueuedPutBody::Flat(body.to_vec()),
             ));
         }
         st.store.drain_standby();
         match st
             .store
-            .submit_put_whole_versioned_in_pool(shard, pool_id, cid, version, body)
+            .submit_put_whole_versioned_in_pool(shard, pool_id, cid, version, encoding_id, body)
         {
             Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
             Ok(ExtentSubmit::Done(Ok(n))) => {
@@ -554,6 +563,7 @@ impl FsBackend for ExtentFs {
                 pool_id,
                 cid,
                 version,
+                encoding_id,
                 QueuedPutBody::Flat(body.to_vec()),
             )),
             Err(e) => Err(e),
@@ -564,9 +574,10 @@ impl FsBackend for ExtentFs {
         &self,
         pool_id: u32,
         id: [u8; 16],
+        encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
-        self.submit_pool_put_segments_versioned(pool_id, id, (0, 0), segments)
+        self.submit_pool_put_segments_versioned(pool_id, id, (0, 0), encoding_id, segments)
     }
 
     fn submit_pool_put_segments_versioned(
@@ -574,6 +585,7 @@ impl FsBackend for ExtentFs {
         pool_id: u32,
         id: [u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
         if let Err(code) = self.ensure_pool_pg_known(pool_id) {
@@ -585,7 +597,7 @@ impl FsBackend for ExtentFs {
                 body.extend_from_slice(s);
             }
             return Ok(Submit::Done(
-                self.pool_put_versioned(pool_id, &id, version, &body),
+                self.pool_put_versioned(pool_id, &id, version, encoding_id, &body),
             ));
         }
         let (shard, cid) = self.shard_for_pool(pool_id, &id);
@@ -600,13 +612,14 @@ impl FsBackend for ExtentFs {
                 pool_id,
                 cid,
                 version,
+                encoding_id,
                 QueuedPutBody::Segments(segments.to_vec()),
             ));
         }
         st.store.drain_standby();
         match st
             .store
-            .submit_put_gather_versioned_in_pool(shard, pool_id, cid, version, segments)
+            .submit_put_gather_versioned_in_pool(shard, pool_id, cid, version, encoding_id, segments)
         {
             Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
             Ok(ExtentSubmit::Done(Ok(n))) => {
@@ -621,6 +634,7 @@ impl FsBackend for ExtentFs {
                 pool_id,
                 cid,
                 version,
+                encoding_id,
                 QueuedPutBody::Segments(segments.to_vec()),
             )),
             Err(e) => Err(e),
@@ -805,8 +819,14 @@ impl FsBackend for ExtentFs {
         true
     }
 
-    fn pool_put(&self, pool_id: u32, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
-        self.pool_put_versioned(pool_id, id, (0, 0), body)
+    fn pool_put(
+        &self,
+        pool_id: u32,
+        id: &[u8; 16],
+        encoding_id: u8,
+        body: &[u8],
+    ) -> io::Result<()> {
+        self.pool_put_versioned(pool_id, id, (0, 0), encoding_id, body)
     }
 
     fn pool_put_versioned(
@@ -814,13 +834,14 @@ impl FsBackend for ExtentFs {
         pool_id: u32,
         id: &[u8; 16],
         version: (u64, u32),
+        encoding_id: u8,
         body: &[u8],
     ) -> io::Result<()> {
         let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         st.store.drain_standby();
         st.store
-            .put_whole_versioned_in_pool(shard, pool_id, cid, version, body)?;
+            .put_whole_versioned_in_pool(shard, pool_id, cid, version, encoding_id, body)?;
         if matches!(st.store.flush_policy(), diskio::FlushPolicy::Durable { .. }) {
             st.store.sync()?;
         }
@@ -955,6 +976,80 @@ impl FsBackend for ExtentFs {
             .state_mut()
             .store
             .list_pool_chunks(pool_id, cursor, limit))
+    }
+
+    fn pool_list_pg(
+        &self,
+        pool_id: u32,
+        pg_id: u64,
+        pg_count: u64,
+        encoding_filter: Option<u8>,
+        cursor: u128,
+        limit: usize,
+    ) -> io::Result<Vec<(u128, u8)>> {
+        if self.ensure_pool_pg_known(pool_id).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "pool pg_count syncing",
+            ));
+        }
+        self.state_mut()
+            .store
+            .pool_list_pg(pool_id, pg_id, pg_count, encoding_filter, cursor, limit)
+    }
+
+    fn pool_retag(&self, pool_id: u32, id: &[u8; 16], encoding_id: u8) -> io::Result<bool> {
+        let (_shard, cid) = self.shard_for_pool(pool_id, id);
+        let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot retag chunk with pending queued put",
+            ));
+        }
+        let updated = st.store.set_encoding_id(pool_id, cid, encoding_id)?;
+        if updated
+            && !self.attached.load(Ordering::Acquire)
+            && matches!(
+                st.store.flush_policy(),
+                diskio::FlushPolicy::Durable { .. } | diskio::FlushPolicy::Fsync
+            )
+        {
+            st.store.sync()?;
+        }
+        Ok(updated)
+    }
+
+    fn submit_pool_retag(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        encoding_id: u8,
+    ) -> io::Result<Submit<bool>> {
+        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
+            return Ok(Submit::Refused(code));
+        }
+        if !self.attached.load(Ordering::Acquire) {
+            return Ok(Submit::Done(self.pool_retag(pool_id, &id, encoding_id)));
+        }
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
+        let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED));
+        }
+        match st
+            .store
+            .submit_set_encoding_id_in_pool(shard, pool_id, cid, encoding_id)
+        {
+            Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
+            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(true))),
+            Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Submit::Done(Ok(false))),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn flush(&self) -> io::Result<()> {

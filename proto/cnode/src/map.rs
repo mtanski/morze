@@ -17,6 +17,12 @@ pub type ChunkId = u128;
 /// Maximum number of placement groups allowed per pool.
 pub const MAX_POOL_PG_COUNT: u64 = 1 << 20;
 
+/// Reserved encoding ID for a pool's `default_protection`.
+pub const ENCODING_ID_DEFAULT: u8 = 0;
+
+/// Sentinel encoding ID matching any encoding in filtered PG listings.
+pub const ENCODING_ID_ANY: u8 = 0xFF;
+
 /// Validate that a pool `pg_count` is a non-zero power of two within [`MAX_POOL_PG_COUNT`].
 pub fn validate_pg_count(pg_count: u64) -> Result<(), MapError> {
     if pg_count == 0 || !pg_count.is_power_of_two() || pg_count > MAX_POOL_PG_COUNT {
@@ -271,6 +277,79 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Return the stable per-pool `encoding_id` (`0` for `default_protection`,
+    /// `1..=254` for distinct entries in `allowed_protections` excluding
+    /// `default_protection`, preserving order).
+    pub fn encoding_id_for(&self, spec: &ProtectionSpec) -> Option<u8> {
+        if *spec == self.policy.default_protection {
+            return Some(ENCODING_ID_DEFAULT);
+        }
+        let mut next_id: u8 = 1;
+        for (idx, allowed) in self.policy.allowed_protections.iter().enumerate() {
+            if *allowed == self.policy.default_protection {
+                continue;
+            }
+            if self.policy.allowed_protections[..idx].contains(allowed) {
+                continue;
+            }
+            if next_id == ENCODING_ID_ANY {
+                return None;
+            }
+            if allowed == spec {
+                return Some(next_id);
+            }
+            next_id += 1;
+        }
+        None
+    }
+
+    /// Resolve a per-pool `encoding_id` back to its [`ProtectionSpec`].
+    pub fn protection_for_encoding_id(&self, id: u8) -> Option<ProtectionSpec> {
+        if id == ENCODING_ID_DEFAULT {
+            return Some(self.policy.default_protection);
+        }
+        if id == ENCODING_ID_ANY {
+            return None;
+        }
+        let mut next_id: u8 = 1;
+        for (idx, allowed) in self.policy.allowed_protections.iter().enumerate() {
+            if *allowed == self.policy.default_protection {
+                continue;
+            }
+            if self.policy.allowed_protections[..idx].contains(allowed) {
+                continue;
+            }
+            if next_id == ENCODING_ID_ANY {
+                return None;
+            }
+            if next_id == id {
+                return Some(*allowed);
+            }
+            next_id += 1;
+        }
+        None
+    }
+
+    /// Enumerate all `(encoding_id, ProtectionSpec)` pairs registered on this pool.
+    pub fn all_encoding_specs(&self) -> Vec<(u8, ProtectionSpec)> {
+        let mut out = vec![(ENCODING_ID_DEFAULT, self.policy.default_protection)];
+        let mut next_id: u8 = 1;
+        for (idx, allowed) in self.policy.allowed_protections.iter().enumerate() {
+            if *allowed == self.policy.default_protection {
+                continue;
+            }
+            if self.policy.allowed_protections[..idx].contains(allowed) {
+                continue;
+            }
+            if next_id == ENCODING_ID_ANY {
+                break;
+            }
+            out.push((next_id, *allowed));
+            next_id += 1;
+        }
+        out
+    }
+
     /// Validate this pool's `pg_count` and policy invariants.
     pub fn validate(&self) -> Result<(), MapError> {
         validate_pg_count(self.pg_count)?;
@@ -290,6 +369,23 @@ impl Pool {
                 .contains(&self.policy.default_protection)
         {
             return Err(MapError::DefaultProtectionNotAllowed);
+        }
+        // Distinct protection count must fit in 0..=254 (0xFF is reserved for ENCODING_ID_ANY).
+        let mut distinct = 1usize;
+        for (idx, allowed) in self.policy.allowed_protections.iter().enumerate() {
+            if *allowed == self.policy.default_protection {
+                continue;
+            }
+            if self.policy.allowed_protections[..idx].contains(allowed) {
+                continue;
+            }
+            distinct += 1;
+            if distinct > 255 {
+                return Err(MapError::InvalidProtection(
+                    "pool exceeds maximum of 255 distinct protection specs (0xFF reserved)"
+                        .to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -785,5 +881,110 @@ mod tests {
 
         assert!(ClusterMap::decode(&[]).is_err());
         assert!(ClusterMap::decode(b"not-a-cluster-map").is_err());
+    }
+
+    #[test]
+    fn pool_encoding_id_mapping_and_limit() {
+        let rep = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let ec = ProtectionSpec::Ec {
+            k: 4,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let ulrc = ProtectionSpec::UniformLrc {
+            k: 3,
+            l: 2,
+            g: 1,
+            stripe_unit: 4096,
+        };
+        let other = ProtectionSpec::Replicate { n: 2, w: 1 };
+
+        // Order preserves distinct non-default entries even when default appears in the middle.
+        let pool = Pool {
+            pool_id: 1,
+            name: "mixed".to_string(),
+            pg_count: 64,
+            policy: PoolPolicy {
+                device_class: Some(DeviceClass::Nvme),
+                failure_domain_level: "rack".to_string(),
+                flush_policy: FlushPolicy::None,
+                default_protection: rep,
+                allowed_protections: vec![ec, rep, ec, ulrc, ulrc],
+                max_bytes: None,
+                domain_constraints: Vec::new(),
+                is_meta: false,
+            },
+        };
+        pool.validate().unwrap();
+        assert_eq!(pool.encoding_id_for(&rep), Some(ENCODING_ID_DEFAULT));
+        assert_eq!(pool.encoding_id_for(&ec), Some(1));
+        assert_eq!(pool.encoding_id_for(&ulrc), Some(2));
+        assert_eq!(pool.encoding_id_for(&other), None);
+        assert_eq!(pool.protection_for_encoding_id(0), Some(rep));
+        assert_eq!(pool.protection_for_encoding_id(1), Some(ec));
+        assert_eq!(pool.protection_for_encoding_id(2), Some(ulrc));
+        assert_eq!(pool.protection_for_encoding_id(3), None);
+        assert_eq!(pool.protection_for_encoding_id(ENCODING_ID_ANY), None);
+        assert_eq!(
+            pool.all_encoding_specs(),
+            vec![(0, rep), (1, ec), (2, ulrc)]
+        );
+
+        // Exactly 255 distinct protections (ids 0..=254) succeeds.
+        let mut allowed_255 = Vec::with_capacity(255);
+        for i in 0..255u32 {
+            let su = 1u32 << (i % 20);
+            let k = ((i / 20) + 1) as u8;
+            allowed_255.push(ProtectionSpec::Ec {
+                k,
+                m: 1,
+                stripe_unit: su,
+            });
+        }
+        let pool_ok = Pool {
+            pool_id: 2,
+            name: "max-255".to_string(),
+            pg_count: 64,
+            policy: PoolPolicy {
+                device_class: None,
+                failure_domain_level: "rack".to_string(),
+                flush_policy: FlushPolicy::None,
+                default_protection: allowed_255[0],
+                allowed_protections: allowed_255.clone(),
+                max_bytes: None,
+                domain_constraints: Vec::new(),
+                is_meta: false,
+            },
+        };
+        pool_ok.validate().unwrap();
+        assert_eq!(pool_ok.all_encoding_specs().len(), 255);
+        assert_eq!(pool_ok.encoding_id_for(&allowed_255[254]), Some(254));
+        assert_eq!(
+            pool_ok.protection_for_encoding_id(254),
+            Some(allowed_255[254])
+        );
+
+        // 256 distinct protections must be rejected (0xFF is reserved for ENCODING_ID_ANY).
+        let mut allowed_256 = allowed_255;
+        allowed_256.push(ProtectionSpec::Replicate { n: 1, w: 1 });
+        let pool_too_many = Pool {
+            pool_id: 3,
+            name: "too-many".to_string(),
+            pg_count: 64,
+            policy: PoolPolicy {
+                device_class: None,
+                failure_domain_level: "rack".to_string(),
+                flush_policy: FlushPolicy::None,
+                default_protection: allowed_256[0],
+                allowed_protections: allowed_256,
+                max_bytes: None,
+                domain_constraints: Vec::new(),
+                is_meta: false,
+            },
+        };
+        assert!(matches!(
+            pool_too_many.validate(),
+            Err(MapError::InvalidProtection(_))
+        ));
     }
 }

@@ -10,8 +10,8 @@ use morze_ec::{
 
 use crate::fanout::ShardGetState;
 use crate::{
-    encode_key_payload, write_get_range_payload, SessionKey, SnodeClient, SnodeClientError,
-    CODE_NOT_FOUND, CODE_STALE_EPOCH, OP_POOL_GET, OP_POOL_GET_RANGE,
+    encode_key_payload, encoding_id_for_pool, write_get_range_payload, SessionKey, SnodeClient,
+    SnodeClientError, CODE_NOT_FOUND, CODE_STALE_EPOCH, OP_POOL_GET, OP_POOL_GET_RANGE,
 };
 
 const OVERLOADED_RETRY_MAX: usize = 8;
@@ -642,9 +642,22 @@ impl SnodeClient {
                             reconstruct_ulrc_local_shard(&codec, target_idx, &helpers)
                         {
                             if let Some(key) = addrs.get(target_idx) {
-                                if let Err(e) =
-                                    self.put_to_device(key.0, pool_id, chunk_id, &reconstructed)
-                                {
+                                let encoding_id =
+                                    match encoding_id_for_pool(&self.map, pool_id, &protection) {
+                                        Ok(id) => id,
+                                        Err(e) => {
+                                            shards.clear();
+                                            self.stripe_shards_scratch = shards;
+                                            return Err(e);
+                                        }
+                                    };
+                                if let Err(e) = self.put_to_device(
+                                    key.0,
+                                    pool_id,
+                                    chunk_id,
+                                    encoding_id,
+                                    &reconstructed,
+                                ) {
                                     shards.clear();
                                     self.stripe_shards_scratch = shards;
                                     return Err(e);
@@ -721,9 +734,19 @@ impl SnodeClient {
                     return Err(e.into());
                 }
             };
+            let encoding_id = match encoding_id_for_pool(&self.map, pool_id, &protection) {
+                Ok(id) => id,
+                Err(e) => {
+                    shards.clear();
+                    self.stripe_shards_scratch = shards;
+                    return Err(e);
+                }
+            };
             for idx in reconstructed {
                 if let (Some(key), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
-                    if let Err(e) = self.put_to_device(key.0, pool_id, chunk_id, shard_bytes) {
+                    if let Err(e) =
+                        self.put_to_device(key.0, pool_id, chunk_id, encoding_id, shard_bytes)
+                    {
                         shards.clear();
                         self.stripe_shards_scratch = shards;
                         return Err(e);

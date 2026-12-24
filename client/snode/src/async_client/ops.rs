@@ -15,11 +15,11 @@ use super::{
     OpState, PeerState, SlotState, MAX_PEERS, STREAM_THRESHOLD_BYTES,
 };
 use crate::{
-    encode_key_payload, ensure_replicate, full_replica_count, place_chunk_or_degraded,
-    read_quorum, resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
-    write_quorum, write_versioned_put_ver_payload, PlacementCacheKey, SessionKey,
-    SnodeClientError, OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER,
-    OP_POOL_PUT_VER, OP_POOL_SEAL, PLACEMENT_CACHE_CAP,
+    encode_key_payload, encoding_id_for_pool, ensure_replicate, full_replica_count,
+    place_chunk_or_degraded, read_quorum, resolve_target_addr, target_lane, write_append_payload,
+    write_get_range_payload, write_quorum, write_versioned_put_ver_payload, PlacementCacheKey,
+    SessionKey, SnodeClientError, OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET_RANGE_VER,
+    OP_POOL_GET_VER, OP_POOL_PUT_VER, OP_POOL_SEAL, PLACEMENT_CACHE_CAP,
 };
 
 impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
@@ -67,8 +67,17 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         let need = write_quorum(prot);
         let full_n = full_replica_count(prot);
         let epoch = self.map.map_epoch;
-        let mut payload = Vec::with_capacity(32 + data.len());
-        write_versioned_put_ver_payload(&mut payload, pool_id, chunk_id, epoch, seq, data);
+        let encoding_id = encoding_id_for_pool(&self.map, pool_id, prot)?;
+        let mut payload = Vec::with_capacity(33 + data.len());
+        write_versioned_put_ver_payload(
+            &mut payload,
+            pool_id,
+            chunk_id,
+            epoch,
+            seq,
+            encoding_id,
+            data,
+        );
         self.submit_uniform_op(
             pool_id,
             chunk_id,
