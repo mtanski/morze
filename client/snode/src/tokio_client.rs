@@ -20,8 +20,24 @@ use tokio::time::Instant;
 
 use crate::{
     anchor_auth_token, AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome,
-    SnodeClientError,
+    SnodeClientError, CODE_STALE_EPOCH,
 };
+
+fn is_stale_epoch(err: &SnodeClientError) -> bool {
+    matches!(
+        err,
+        SnodeClientError::Rpc { code, .. }
+            | SnodeClientError::QuorumNotReached {
+                last_status_code: Some(code),
+                ..
+            }
+            | SnodeClientError::AllReplicasFailed {
+                last_status_code: Some(code),
+                ..
+            }
+            if *code == CODE_STALE_EPOCH
+    )
+}
 
 const CMD_CHANNEL_CAP: usize = 4096;
 const SANSIO_QUEUE_CAP: usize = 1024;
@@ -182,6 +198,55 @@ impl TokioSnodeClient {
             .map_err(|_| SnodeClientError::Submit("tokio snode driver dropped reply".to_string()))
     }
 
+    /// Execute a protected PUT (`Replicate`, `Ec`, or `UniformLrc`),
+    /// returning `(acked, degraded)`. Refreshes the cached [`ClusterMap`]
+    /// and retries once on `CODE_STALE_EPOCH` when constructed from an anchor.
+    pub async fn put_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: Vec<u8>,
+        prot: ProtectionSpec,
+    ) -> Result<(usize, bool), SnodeClientError> {
+        let mut refreshed = false;
+        let mut first_data = Some(data);
+        let backup = if self.cnode.is_some() {
+            first_data.clone()
+        } else {
+            None
+        };
+        loop {
+            let payload = first_data
+                .take()
+                .or_else(|| backup.clone())
+                .expect("put_protected payload available for retry");
+            let (reply, rx) = oneshot::channel();
+            match self
+                .send_cmd(
+                    SnodeCmd::Put {
+                        pool_id,
+                        chunk_id,
+                        data: payload,
+                        prot,
+                        reply,
+                    },
+                    rx,
+                )
+                .await?
+            {
+                AsyncSnodeOutcome::PutOk { acked, degraded } => return Ok((acked, degraded)),
+                AsyncSnodeOutcome::Error(err)
+                    if !refreshed && self.cnode.is_some() && is_stale_epoch(&err) =>
+                {
+                    refreshed = true;
+                    let _ = self.refresh_map().await?;
+                }
+                AsyncSnodeOutcome::Error(err) => return Err(err),
+                _ => return Err(SnodeClientError::UnexpectedReply("expected PutOk")),
+            }
+        }
+    }
+
     /// Execute a protected PUT, returning `(acked, degraded)`.
     pub async fn put(
         &self,
@@ -190,23 +255,43 @@ impl TokioSnodeClient {
         data: Vec<u8>,
         prot: ProtectionSpec,
     ) -> Result<(usize, bool), SnodeClientError> {
-        let (reply, rx) = oneshot::channel();
-        match self
-            .send_cmd(
-                SnodeCmd::Put {
-                    pool_id,
-                    chunk_id,
-                    data,
-                    prot,
-                    reply,
-                },
-                rx,
-            )
-            .await?
-        {
-            AsyncSnodeOutcome::PutOk { acked, degraded } => Ok((acked, degraded)),
-            AsyncSnodeOutcome::Error(err) => Err(err),
-            _ => Err(SnodeClientError::UnexpectedReply("expected PutOk")),
+        self.put_protected(pool_id, chunk_id, data, prot).await
+    }
+
+    /// Execute a protected GET (`Replicate`, `Ec`, or `UniformLrc`).
+    /// Refreshes the cached [`ClusterMap`] and retries once on
+    /// `CODE_STALE_EPOCH` when constructed from an anchor.
+    pub async fn get_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let mut refreshed = false;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            match self
+                .send_cmd(
+                    SnodeCmd::Get {
+                        pool_id,
+                        chunk_id,
+                        prot,
+                        reply,
+                    },
+                    rx,
+                )
+                .await?
+            {
+                AsyncSnodeOutcome::GetOk { data } => return Ok(data),
+                AsyncSnodeOutcome::Error(err)
+                    if !refreshed && self.cnode.is_some() && is_stale_epoch(&err) =>
+                {
+                    refreshed = true;
+                    let _ = self.refresh_map().await?;
+                }
+                AsyncSnodeOutcome::Error(err) => return Err(err),
+                _ => return Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+            }
         }
     }
 
@@ -217,26 +302,51 @@ impl TokioSnodeClient {
         chunk_id: ChunkId,
         prot: ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        let (reply, rx) = oneshot::channel();
-        match self
-            .send_cmd(
-                SnodeCmd::Get {
-                    pool_id,
-                    chunk_id,
-                    prot,
-                    reply,
-                },
-                rx,
-            )
-            .await?
-        {
-            AsyncSnodeOutcome::GetOk { data } => Ok(data),
-            AsyncSnodeOutcome::Error(err) => Err(err),
-            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+        self.get_protected(pool_id, chunk_id, prot).await
+    }
+
+    /// Execute a protected byte-range GET (`Replicate`, `Ec`, or `UniformLrc`).
+    /// Refreshes the cached [`ClusterMap`] and retries once on
+    /// `CODE_STALE_EPOCH` when constructed from an anchor.
+    pub async fn get_range_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let mut refreshed = false;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            match self
+                .send_cmd(
+                    SnodeCmd::GetRange {
+                        pool_id,
+                        chunk_id,
+                        offset,
+                        len,
+                        prot,
+                        reply,
+                    },
+                    rx,
+                )
+                .await?
+            {
+                AsyncSnodeOutcome::GetOk { data } => return Ok(data),
+                AsyncSnodeOutcome::Error(err)
+                    if !refreshed && self.cnode.is_some() && is_stale_epoch(&err) =>
+                {
+                    refreshed = true;
+                    let _ = self.refresh_map().await?;
+                }
+                AsyncSnodeOutcome::Error(err) => return Err(err),
+                _ => return Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+            }
         }
     }
 
-    /// Execute a single-RTT replicated byte-range GET.
+    /// Execute a protected byte-range GET.
     pub async fn get_range(
         &self,
         pool_id: PoolId,
@@ -245,25 +355,8 @@ impl TokioSnodeClient {
         len: u32,
         prot: ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        let (reply, rx) = oneshot::channel();
-        match self
-            .send_cmd(
-                SnodeCmd::GetRange {
-                    pool_id,
-                    chunk_id,
-                    offset,
-                    len,
-                    prot,
-                    reply,
-                },
-                rx,
-            )
-            .await?
-        {
-            AsyncSnodeOutcome::GetOk { data } => Ok(data),
-            AsyncSnodeOutcome::Error(err) => Err(err),
-            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
-        }
+        self.get_range_protected(pool_id, chunk_id, offset, len, prot)
+            .await
     }
 
     /// Execute a replicated raw append, returning `(new_len, degraded)`.
@@ -322,6 +415,43 @@ impl TokioSnodeClient {
         }
     }
 
+    /// Execute a protected DELETE (`Replicate`, `Ec`, or `UniformLrc`),
+    /// returning `acked`. Refreshes the cached [`ClusterMap`] and retries once
+    /// on `CODE_STALE_EPOCH` when constructed from an anchor.
+    pub async fn delete_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        let mut refreshed = false;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            match self
+                .send_cmd(
+                    SnodeCmd::Delete {
+                        pool_id,
+                        chunk_id,
+                        prot,
+                        reply,
+                    },
+                    rx,
+                )
+                .await?
+            {
+                AsyncSnodeOutcome::DeleteOk { acked } => return Ok(acked),
+                AsyncSnodeOutcome::Error(err)
+                    if !refreshed && self.cnode.is_some() && is_stale_epoch(&err) =>
+                {
+                    refreshed = true;
+                    let _ = self.refresh_map().await?;
+                }
+                AsyncSnodeOutcome::Error(err) => return Err(err),
+                _ => return Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
+            }
+        }
+    }
+
     /// Execute a protected DELETE, returning `acked`.
     pub async fn delete(
         &self,
@@ -329,23 +459,7 @@ impl TokioSnodeClient {
         chunk_id: ChunkId,
         prot: ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let (reply, rx) = oneshot::channel();
-        match self
-            .send_cmd(
-                SnodeCmd::Delete {
-                    pool_id,
-                    chunk_id,
-                    prot,
-                    reply,
-                },
-                rx,
-            )
-            .await?
-        {
-            AsyncSnodeOutcome::DeleteOk { acked } => Ok(acked),
-            AsyncSnodeOutcome::Error(err) => Err(err),
-            _ => Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
-        }
+        self.delete_protected(pool_id, chunk_id, prot).await
     }
 }
 
@@ -413,7 +527,7 @@ async fn run_driver(
                         register(&mut pending, res, reply);
                     }
                     SnodeCmd::GetRange { pool_id, chunk_id, offset, len, prot, reply } => {
-                        let res = core.submit_get_range_replicated(pool_id, chunk_id, offset, len, &prot, ts);
+                        let res = core.submit_get_range_protected(pool_id, chunk_id, offset, len, &prot, ts);
                         register(&mut pending, res, reply);
                     }
                     SnodeCmd::Append { pool_id, chunk_id, offset, data, prot, reply } => {

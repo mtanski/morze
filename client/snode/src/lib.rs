@@ -8,7 +8,8 @@ pub use async_client::{
 };
 pub mod fiber_client;
 pub use fiber_client::{
-    snode_append, snode_delete, snode_get, snode_get_range, snode_put, snode_seal,
+    snode_append, snode_delete, snode_delete_protected, snode_get, snode_get_protected,
+    snode_get_range, snode_get_range_protected, snode_put, snode_put_protected, snode_seal,
     FiberSnodeHandle, SnodeFiberOp, SnodeFiberReactor,
 };
 #[cfg(feature = "tokio")]
@@ -20,6 +21,8 @@ mod ec;
 mod fanout;
 mod pool_admin;
 mod replicated;
+#[cfg(test)]
+mod async_stripe_tests;
 #[cfg(test)]
 mod tests;
 mod ulrc;

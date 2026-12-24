@@ -1,6 +1,16 @@
 //! Non-blocking, sans-sleep async client for pool-aware replicated `snode` RPCs.
 
 mod ops;
+#[cfg(not(test))]
+mod stripe;
+#[cfg(test)]
+pub(crate) mod stripe;
+#[cfg(not(test))]
+mod stripe_range;
+#[cfg(test)]
+pub(crate) mod stripe_range;
+
+use stripe::StripeOpState;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -66,6 +76,10 @@ pub(crate) enum OpKind {
     GetRange { max_len: u32 },
     Seal,
     Delete,
+    PutStripe,
+    DeleteStripe,
+    GetStripe,
+    GetRangeUlrc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +94,8 @@ pub(crate) struct OpSlot {
     pub(crate) stream_buf: Vec<u8>,
     pub(crate) overloaded_retries: u8,
     pub(crate) retry_at_ms: u64,
+    pub(crate) payload: Option<Vec<u8>>,
+    pub(crate) shard_idx: usize,
 }
 
 pub(crate) struct OpState {
@@ -101,7 +117,9 @@ pub(crate) struct OpState {
     pub(crate) last_status_code: Option<u16>,
     pub(crate) priority_rpc_error: Option<(u16, String)>,
     pub(crate) not_found_error: Option<(u16, String)>,
+    pub(crate) saw_stale: bool,
     pub(crate) versioned_reads: Vec<((u64, u32), Bytes)>,
+    pub(crate) stripe: Option<Box<StripeOpState>>,
 }
 
 impl OpState {
@@ -143,6 +161,7 @@ impl OpState {
         self.degraded = true;
         self.last_status_code = Some(code);
         if code == CODE_STALE_EPOCH {
+            self.saw_stale = true;
             self.last_error = format!("stale epoch (code={code:#x})");
             return;
         }
@@ -163,6 +182,55 @@ impl OpState {
         now_ms: u64,
         timeout_ms: u64,
     ) -> Option<AsyncSnodeOutcome> {
+        match self.kind {
+            OpKind::PutStripe => {
+                if self.acked + self.remaining < self.need {
+                    return Some(AsyncSnodeOutcome::Error(stripe::stripe_error(
+                        self.acked,
+                        self.need,
+                        self.saw_stale,
+                        self.not_found_error.as_ref(),
+                        &self.last_error,
+                        self.last_status_code,
+                        timeout_ms,
+                    )));
+                }
+                if self.remaining > 0 && now_ms < self.deadline_ms {
+                    return None;
+                }
+                if self.acked >= self.need {
+                    return Some(self.build_success_outcome());
+                }
+                return Some(AsyncSnodeOutcome::Error(stripe::stripe_error(
+                    self.acked,
+                    self.need,
+                    self.saw_stale,
+                    self.not_found_error.as_ref(),
+                    &self.last_error,
+                    self.last_status_code,
+                    timeout_ms,
+                )));
+            }
+            OpKind::DeleteStripe => {
+                if self.remaining > 0 && now_ms < self.deadline_ms {
+                    return None;
+                }
+                if self.acked >= self.need {
+                    return Some(self.build_success_outcome());
+                }
+                return Some(AsyncSnodeOutcome::Error(stripe::stripe_error(
+                    self.acked,
+                    self.need,
+                    self.saw_stale,
+                    self.not_found_error.as_ref(),
+                    &self.last_error,
+                    self.last_status_code,
+                    timeout_ms,
+                )));
+            }
+            OpKind::GetStripe | OpKind::GetRangeUlrc => return None,
+            _ => {}
+        }
         if self.acked >= self.need {
             return Some(self.build_success_outcome());
         }
@@ -188,7 +256,11 @@ impl OpState {
             return SnodeClientError::AllReplicasFailed {
                 chunk_id: self.chunk_id,
                 last_error,
-                last_status_code: self.last_status_code,
+                last_status_code: if self.saw_stale {
+                    Some(CODE_STALE_EPOCH)
+                } else {
+                    self.last_status_code
+                },
             };
         }
         let last_error = if self.last_error.is_empty() {
@@ -200,7 +272,11 @@ impl OpState {
             acked: self.acked,
             need: self.need,
             last_error,
-            last_status_code: self.last_status_code,
+            last_status_code: if self.saw_stale {
+                Some(CODE_STALE_EPOCH)
+            } else {
+                self.last_status_code
+            },
         }
     }
 
@@ -217,6 +293,13 @@ impl OpState {
             OpKind::Put => AsyncSnodeOutcome::PutOk {
                 acked: self.acked,
                 degraded: self.degraded || self.target_count < self.full_n || abandoned_overloaded,
+            },
+            OpKind::PutStripe => AsyncSnodeOutcome::PutOk {
+                acked: self.acked,
+                degraded: self.degraded
+                    || self.acked < self.full_n
+                    || self.target_count < self.full_n
+                    || abandoned_overloaded,
             },
             OpKind::Get => match select_highest_version_bytes(&mut self.versioned_reads) {
                 Some((_, data)) => AsyncSnodeOutcome::GetOk {
@@ -245,7 +328,10 @@ impl OpState {
             OpKind::Seal => AsyncSnodeOutcome::SealOk {
                 final_len: self.max_len,
             },
-            OpKind::Delete => AsyncSnodeOutcome::DeleteOk { acked: self.acked },
+            OpKind::Delete | OpKind::DeleteStripe => AsyncSnodeOutcome::DeleteOk { acked: self.acked },
+            OpKind::GetStripe | OpKind::GetRangeUlrc => {
+                unreachable!("stripe GET completion is built by stripe::advance_stripe_op")
+            }
         }
     }
 
@@ -261,7 +347,7 @@ impl OpState {
                     self.last_error = e.to_string();
                 }
             },
-            OpKind::Put | OpKind::Delete => {
+            OpKind::Put | OpKind::PutStripe | OpKind::Delete | OpKind::DeleteStripe => {
                 self.acked += 1;
             }
             OpKind::Get | OpKind::GetRange { .. } => {
@@ -275,6 +361,9 @@ impl OpState {
                         self.last_error = e.to_string();
                     }
                 }
+            }
+            OpKind::GetStripe | OpKind::GetRangeUlrc => {
+                unreachable!("stripe GET replies go through apply_stripe_ok_reply")
             }
         }
     }

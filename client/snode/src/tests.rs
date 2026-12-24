@@ -329,7 +329,9 @@ fn unsupported_protection_rejected_in_sync_and_async() {
     let mut async_c = AsyncSnodeClient::from_map(ClusterMap::new(1));
     assert!(matches!(
         async_c.submit_put_protected(1, 1, b"x", &ec, 100),
-        Err(SnodeClientError::UnsupportedProtection(_))
+        Err(SnodeClientError::Placement(
+            cnode::placement::PlacementError::UnknownPool(1)
+        ))
     ));
     assert!(matches!(
         async_c.submit_get_range_replicated(1, 1, 0, 16, &ulrc, 100),
@@ -1489,6 +1491,8 @@ fn schedule_overloaded_retry_saturates_at_u64_max_and_skips_past_deadline() {
             stream_buf: b"stale".to_vec(),
             overloaded_retries: 0,
             retry_at_ms: 0,
+            payload: None,
+            shard_idx: 0,
         }],
         acked: 0,
         remaining: 1,
@@ -1498,7 +1502,9 @@ fn schedule_overloaded_retry_saturates_at_u64_max_and_skips_past_deadline() {
         last_status_code: None,
         priority_rpc_error: None,
         not_found_error: None,
+        saw_stale: false,
         versioned_reads: Vec::new(),
+        stripe: None,
     };
 
     assert!(op.schedule_overloaded_retry(0, u64::MAX - 1, CODE_OVERLOADED, "edge"));
@@ -1763,6 +1769,159 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
         calls[1].load(Ordering::Relaxed) >= 2 || calls[2].load(Ordering::Relaxed) >= 2,
         "at least one overloaded replica must be retried"
     );
+
+    stop.store(true, Ordering::Relaxed);
+    for h in servers {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn get_replicated_isolates_malformed_replica_reply() {
+    use cnode::map::{
+        DeviceRecord, DeviceState, DriveCaps, FailureDomain, NodeRecord, NodeState, Pool,
+        PoolPolicy,
+    };
+    use diskio::{DeviceClass, FlushPolicy};
+    use shinkansen::bearer::BatchIoUring;
+    use shinkansen::client::Session;
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    use shinkansen::transport::Budget;
+    use std::collections::BTreeMap;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct GetMock {
+        tag: u8,
+        reply: Vec<u8>,
+        delay_ms: u64,
+    }
+    impl RpcHandler for GetMock {
+        fn name(&self) -> &'static str {
+            "mock_get_ver"
+        }
+        fn tag(&self) -> u8 {
+            self.tag
+        }
+        fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+            if self.delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            }
+            Reply::ok(self.reply.clone()).into()
+        }
+    }
+
+    fn versioned_body(epoch: u64, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VERSION_HEADER_WIRE_LEN + payload.len());
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let mut map = ClusterMap::new(1);
+    let mut servers = Vec::new();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Replica 1 replies immediately with malformed garbage (< 12 bytes).
+    // Replica 2 replies with an older valid version.
+    // Replica 3 replies slightly later with the newest valid version.
+    let replies = [
+        (b"bad".to_vec(), 0u64),
+        (versioned_body(1, 1, b"stale-data"), 0u64),
+        (versioned_body(2, 5, b"fresh-data"), 20u64),
+    ];
+
+    for (idx, (reply, delay_ms)) in replies.into_iter().enumerate() {
+        let nid = (idx + 1) as u64;
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        drop(sock);
+        let stop_t = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let bearer = BatchIoUring::bind(addr, 65_507).expect("bind bearer");
+            let mut srv = Session::server(bearer, Budget::new(32, 1500));
+            srv.add_handler(Box::new(GetMock {
+                tag: crate::OP_POOL_GET_VER,
+                reply,
+                delay_ms,
+            }));
+            let _ = tx.send(());
+            while !stop_t.load(Ordering::Relaxed) {
+                let _ = srv.poll(now_ms());
+                std::thread::yield_now();
+            }
+        });
+        rx.recv().expect("server started");
+        servers.push(h);
+
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            nid,
+            DeviceRecord {
+                device_id: nid,
+                udp_port: addr.port(),
+                caps: DriveCaps {
+                    device_class: DeviceClass::Nvme,
+                    alloc_unit_bytes: 64 * 1024,
+                    lanes: 1,
+                },
+                shard_count: 1,
+                capacity_bytes: 1_000_000,
+                used_bytes: 0,
+                state: DeviceState::In,
+                rdma: None,
+            },
+        );
+        map.nodes.insert(
+            nid,
+            NodeRecord {
+                node_id: nid,
+                addr: "127.0.0.1".to_string(),
+                failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{nid}"))]),
+                state: NodeState::Up,
+                lease_until_ms: 100_000,
+                devices,
+            },
+        );
+    }
+
+    map.pools.insert(
+        1,
+        Pool {
+            pool_id: 1,
+            name: "rep".to_string(),
+            policy: PoolPolicy {
+                device_class: Some(DeviceClass::Nvme),
+                failure_domain_level: "rack".to_string(),
+                flush_policy: FlushPolicy::None,
+                default_protection: prot,
+                allowed_protections: vec![prot],
+                max_bytes: None,
+                domain_constraints: Vec::new(),
+                is_meta: false,
+            },
+            pg_count: 64,
+        },
+    );
+    let anchor = Anchor {
+        cluster_uuid: 1,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: "127.0.0.1:9".to_string(),
+            raft_secret: None,
+        }],
+        auth_token: None,
+        raft_token: None,
+    };
+    let mut client = SnodeClient::from_map(&anchor, map).expect("client");
+    let got = client
+        .get_replicated(1, 555, &prot)
+        .expect("read quorum must survive one malformed replica reply");
+    assert_eq!(got, b"fresh-data");
 
     stop.store(true, Ordering::Relaxed);
     for h in servers {

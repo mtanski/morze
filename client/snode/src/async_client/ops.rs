@@ -52,7 +52,8 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         )
     }
 
-    /// Submit a protected PUT using `OP_POOL_PUT_VER` (`0x1C`).
+    /// Submit a protected PUT using `OP_POOL_PUT_VER` (`0x1C`) for replicated
+    /// pools or per-shard `OP_POOL_PUT` (`0x15`) for EC/ULRC pools.
     pub fn submit_put_protected(
         &mut self,
         pool_id: PoolId,
@@ -61,7 +62,9 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         prot: &ProtectionSpec,
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
-        ensure_replicate(prot)?;
+        if !matches!(prot, ProtectionSpec::Replicate { .. }) {
+            return self.submit_put_stripe(pool_id, chunk_id, data, prot, now_ms);
+        }
         self.write_seq = self.write_seq.wrapping_add(1);
         let seq = self.write_seq;
         let need = write_quorum(prot);
@@ -91,7 +94,8 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         )
     }
 
-    /// Submit a protected GET using `OP_POOL_GET_VER` (`0x1D`).
+    /// Submit a protected GET using `OP_POOL_GET_VER` (`0x1D`) for replicated
+    /// pools or striped `OP_POOL_GET` (`0x16`) for EC/ULRC pools.
     pub fn submit_get_protected(
         &mut self,
         pool_id: PoolId,
@@ -99,7 +103,9 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         prot: &ProtectionSpec,
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
-        ensure_replicate(prot)?;
+        if !matches!(prot, ProtectionSpec::Replicate { .. }) {
+            return self.submit_get_stripe(pool_id, chunk_id, prot, None, now_ms);
+        }
         let need = read_quorum(prot);
         let full_n = full_replica_count(prot);
         let payload = encode_key_payload(pool_id, chunk_id).to_vec();
@@ -187,7 +193,9 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         prot: &ProtectionSpec,
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
-        ensure_replicate(prot)?;
+        if !matches!(prot, ProtectionSpec::Replicate { .. }) {
+            return self.submit_delete_stripe(pool_id, chunk_id, prot, now_ms);
+        }
         let need = write_quorum(prot);
         let full_n = full_replica_count(prot);
         let payload = encode_key_payload(pool_id, chunk_id).to_vec();
@@ -252,10 +260,16 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         }
         for i in 0..self.expired_scratch.len() {
             let op_id = self.expired_scratch[i];
+            let is_stripe_get = self
+                .ops
+                .get(&op_id)
+                .is_some_and(|op| matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc));
+            if is_stripe_get {
+                self.advance_stripe_op(op_id, now_ms, out);
+                continue;
+            }
             if let Some(mut op) = self.ops.remove(&op_id) {
-                if op.slots.iter().any(|s| s.state == SlotState::Pending) {
-                    self.discard_pending_for(op_id);
-                }
+                self.cancel_op_slots(op_id);
                 let outcome = op
                     .take_terminal(now_ms, self.timeout_ms)
                     .unwrap_or_else(|| AsyncSnodeOutcome::Error(op.quorum_error(self.timeout_ms)));
@@ -394,14 +408,15 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         Ok(())
     }
 
-    fn discard_pending_for(&mut self, op_id: AsyncSnodeOpId) {
+    pub(crate) fn cancel_op_slots(&mut self, op_id: AsyncSnodeOpId) {
         for peer in self.peers.values_mut() {
             peer.pending.retain(|&(id, _)| id != op_id);
+            peer.in_flight.retain(|_, &mut (id, _)| id != op_id);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_uniform_op(
+    pub(crate) fn submit_uniform_op(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
@@ -436,6 +451,8 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 stream_buf: Vec::new(),
                 overloaded_retries: 0,
                 retry_at_ms: 0,
+                payload: None,
+                shard_idx: i,
             });
             self.peers
                 .get_mut(&addr)
@@ -446,7 +463,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
 
         let remaining = slots.len();
         if remaining < need {
-            self.discard_pending_for(op_id);
+            self.cancel_op_slots(op_id);
             return Err(SnodeClientError::QuorumNotReached {
                 acked: 0,
                 need,
@@ -476,7 +493,9 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 last_status_code: None,
                 priority_rpc_error: None,
                 not_found_error: None,
+                saw_stale: false,
                 versioned_reads: Vec::new(),
+                stripe: None,
             },
         );
 
@@ -484,10 +503,15 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
             let addr = self.target_addrs_scratch[i];
             self.flush_peer_pending(addr, now_ms, None);
         }
+        let mut out = Vec::new();
+        self.maybe_finish_op(op_id, now_ms, &mut out);
+        if !out.is_empty() {
+            self.immediate_completions.append(&mut out);
+        }
         Ok(op_id)
     }
 
-    fn flush_peer_pending(
+    pub(crate) fn flush_peer_pending(
         &mut self,
         addr: SessionKey,
         now_ms: u64,
@@ -510,15 +534,21 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
             let Some(op) = self.ops.get_mut(&op_id) else {
                 continue;
             };
-            if op.slots[slot_idx].state != SlotState::Pending {
+            let Some(slot) = op.slots.get(slot_idx) else {
+                continue;
+            };
+            if slot.state != SlotState::Pending {
                 continue;
             }
-            if now_ms < op.slots[slot_idx].retry_at_ms {
+            if now_ms < slot.retry_at_ms {
                 peer.pending.push_back((op_id, slot_idx));
                 continue;
             }
             peer.session.set_auth_token(self.auth_token.clone());
-            let payload = &op.shared_payload;
+            let payload = op.slots[slot_idx]
+                .payload
+                .as_deref()
+                .unwrap_or(&op.shared_payload);
             let res = if payload.len() > STREAM_THRESHOLD_BYTES {
                 peer.session.submit_stream_idempotent(
                     op.op_code,
@@ -605,10 +635,16 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 let mut finish_err = false;
                 let mut retry_overloaded = false;
                 if let Some(op) = self.ops.get_mut(&op_id) {
-                    if op.slots[slot_idx].state == SlotState::InFlight(request_id) {
+                    let is_in_flight = op
+                        .slots
+                        .get(slot_idx)
+                        .is_some_and(|s| s.state == SlotState::InFlight(request_id));
+                    if is_in_flight {
                         match reply {
                             Reply::Ok { body } | Reply::Chunk { body } => {
-                                op.slots[slot_idx].stream_buf.extend_from_slice(&body);
+                                if let Some(slot) = op.slots.get_mut(slot_idx) {
+                                    slot.stream_buf.extend_from_slice(&body);
+                                }
                             }
                             Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
                                 if code == CODE_OVERLOADED
@@ -617,8 +653,8 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                                     )
                                 {
                                     retry_overloaded = true;
-                                } else {
-                                    op.slots[slot_idx].state = SlotState::Done;
+                                } else if let Some(slot) = op.slots.get_mut(slot_idx) {
+                                    slot.state = SlotState::Done;
                                     op.remaining = op.remaining.saturating_sub(1);
                                     op.record_rpc_error(code, message);
                                     finish_err = true;
@@ -647,15 +683,28 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 let Some((op_id, slot_idx)) = entry else {
                     return;
                 };
+                let mut stripe_body: Option<Bytes> = None;
                 if let Some(op) = self.ops.get_mut(&op_id) {
-                    if op.slots[slot_idx].state == SlotState::InFlight(request_id) {
+                    if op
+                        .slots
+                        .get(slot_idx)
+                        .is_some_and(|s| s.state == SlotState::InFlight(request_id))
+                    {
                         op.slots[slot_idx].state = SlotState::Done;
                         op.remaining = op.remaining.saturating_sub(1);
-                        let body = std::mem::take(&mut op.slots[slot_idx].stream_buf);
-                        op.apply_ok_reply(Bytes::from(body));
+                        let body = Bytes::from(std::mem::take(&mut op.slots[slot_idx].stream_buf));
+                        if matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc) {
+                            stripe_body = Some(body);
+                        } else {
+                            op.apply_ok_reply(body);
+                        }
                     }
                 }
-                self.maybe_finish_op(op_id, now_ms, out);
+                if let Some(body) = stripe_body {
+                    self.apply_stripe_ok_reply(op_id, slot_idx, body, now_ms, out);
+                } else {
+                    self.maybe_finish_op(op_id, now_ms, out);
+                }
             }
             Event::TimedOut { request_id, .. } => {
                 let has = self
@@ -685,15 +734,23 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         out: &mut Vec<AsyncSnodeCompletion>,
     ) {
         let mut retry_overloaded = false;
+        let mut stripe_body: Option<Bytes> = None;
         if let Some(op) = self.ops.get_mut(&op_id) {
-            if op.slots[slot_idx].state == SlotState::Done {
+            let Some(slot) = op.slots.get(slot_idx) else {
+                return;
+            };
+            if slot.state == SlotState::Done {
                 return;
             }
             match reply {
                 Reply::Ok { body } => {
                     op.slots[slot_idx].state = SlotState::Done;
                     op.remaining = op.remaining.saturating_sub(1);
-                    op.apply_ok_reply(body);
+                    if matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc) {
+                        stripe_body = Some(body);
+                    } else {
+                        op.apply_ok_reply(body);
+                    }
                 }
                 Reply::Err { code, message } => {
                     if code == CODE_OVERLOADED
@@ -720,10 +777,14 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
             }
             return;
         }
-        self.maybe_finish_op(op_id, now_ms, out);
+        if let Some(body) = stripe_body {
+            self.apply_stripe_ok_reply(op_id, slot_idx, body, now_ms, out);
+        } else {
+            self.maybe_finish_op(op_id, now_ms, out);
+        }
     }
 
-    fn fail_peer_slots(
+    pub(crate) fn fail_peer_slots(
         &mut self,
         addr: SessionKey,
         msg: &str,
@@ -739,35 +800,49 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 self.fail_scratch.push(pair);
             }
         }
+        let mut affected_ops: Vec<AsyncSnodeOpId> = Vec::with_capacity(self.fail_scratch.len());
         for i in 0..self.fail_scratch.len() {
             let (op_id, slot_idx) = self.fail_scratch[i];
             if let Some(op) = self.ops.get_mut(&op_id) {
-                if op.slots[slot_idx].state != SlotState::Done {
-                    op.slots[slot_idx].state = SlotState::Done;
-                    op.remaining = op.remaining.saturating_sub(1);
-                    op.degraded = true;
-                    op.last_error = msg.to_string();
+                if let Some(slot) = op.slots.get_mut(slot_idx) {
+                    if slot.state != SlotState::Done {
+                        slot.state = SlotState::Done;
+                        op.remaining = op.remaining.saturating_sub(1);
+                        op.degraded = true;
+                        op.last_error = msg.to_string();
+                        if !affected_ops.contains(&op_id) {
+                            affected_ops.push(op_id);
+                        }
+                    }
                 }
             }
+        }
+        for op_id in affected_ops {
             self.maybe_finish_op(op_id, now_ms, out);
         }
     }
 
-    fn maybe_finish_op(
+    pub(crate) fn maybe_finish_op(
         &mut self,
         op_id: AsyncSnodeOpId,
         now_ms: u64,
         out: &mut Vec<AsyncSnodeCompletion>,
     ) {
+        let is_stripe_get = match self.ops.get(&op_id) {
+            Some(op) => matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc),
+            None => return,
+        };
+        if is_stripe_get {
+            self.advance_stripe_op(op_id, now_ms, out);
+            return;
+        }
         let outcome = match self.ops.get_mut(&op_id) {
             Some(op) => op.take_terminal(now_ms, self.timeout_ms),
             None => return,
         };
         if let Some(outcome) = outcome {
-            if let Some(op) = self.ops.remove(&op_id) {
-                if op.slots.iter().any(|s| s.state == SlotState::Pending) {
-                    self.discard_pending_for(op_id);
-                }
+            if self.ops.remove(&op_id).is_some() {
+                self.cancel_op_slots(op_id);
             }
             out.push(AsyncSnodeCompletion { op_id, outcome });
         }

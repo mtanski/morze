@@ -70,6 +70,17 @@ morze_integration_test(
 )
 
 morze_integration_test(
+    name = "e2e_async_ec",
+    srcs = ["tests/e2e_async_ec.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    crate_features = ["tokio"],
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
     name = "e2e_ec",
     srcs = ["tests/e2e_ec.rs"],
     aliases = _SNODE_TEST_ALIASES,

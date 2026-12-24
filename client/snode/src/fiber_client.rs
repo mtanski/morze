@@ -127,6 +127,53 @@ pub fn snode_delete(
     FiberSnodeHandle::direct(api).delete(pool_id, chunk_id, prot)
 }
 
+/// Suspend the current fiber to execute a protected byte-range GET
+/// (`Replicate`, `Ec`, or `UniformLrc`).
+pub fn snode_get_range_protected(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    offset: u64,
+    len: u32,
+    prot: ProtectionSpec,
+) -> Result<Vec<u8>, SnodeClientError> {
+    FiberSnodeHandle::direct(api).get_range_protected(pool_id, chunk_id, offset, len, prot)
+}
+
+/// Suspend the current fiber to execute a protected PUT (`Replicate`, `Ec`, or
+/// `UniformLrc`). Returns `(acked, degraded)` on success.
+pub fn snode_put_protected(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    data: Vec<u8>,
+    prot: ProtectionSpec,
+) -> Result<(usize, bool), SnodeClientError> {
+    FiberSnodeHandle::direct(api).put_protected(pool_id, chunk_id, data, prot)
+}
+
+/// Suspend the current fiber to execute a protected GET (`Replicate`, `Ec`, or
+/// `UniformLrc`).
+pub fn snode_get_protected(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    prot: ProtectionSpec,
+) -> Result<Vec<u8>, SnodeClientError> {
+    FiberSnodeHandle::direct(api).get_protected(pool_id, chunk_id, prot)
+}
+
+/// Suspend the current fiber to execute a protected DELETE (`Replicate`, `Ec`,
+/// or `UniformLrc`). Returns `acked` on success.
+pub fn snode_delete_protected(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    prot: ProtectionSpec,
+) -> Result<usize, SnodeClientError> {
+    FiberSnodeHandle::direct(api).delete_protected(pool_id, chunk_id, prot)
+}
+
 impl SnodeFiberOp {
     /// Submit this operation onto an [`AsyncSnodeClient`], returning the
     /// opaque [`AsyncSnodeOpId`] to match against future completions.
@@ -142,7 +189,7 @@ impl SnodeFiberOp {
                 offset,
                 len,
                 prot,
-            } => client.submit_get_range_replicated(pool_id, chunk_id, offset, len, &prot, now_ms),
+            } => client.submit_get_range_protected(pool_id, chunk_id, offset, len, &prot, now_ms),
             SnodeFiberOp::Put {
                 pool_id,
                 chunk_id,
@@ -326,6 +373,45 @@ impl<'a, 'b, Y: 'static, R: 'static> FiberSnodeHandle<'a, 'b, Y, R> {
             _ => Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
         }
     }
+
+    pub fn put_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: Vec<u8>,
+        prot: ProtectionSpec,
+    ) -> Result<(usize, bool), SnodeClientError> {
+        self.put(pool_id, chunk_id, data, prot)
+    }
+
+    pub fn get_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        self.get(pool_id, chunk_id, prot)
+    }
+
+    pub fn get_range_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        self.get_range(pool_id, chunk_id, offset, len, prot)
+    }
+
+    pub fn delete_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        self.delete(pool_id, chunk_id, prot)
+    }
 }
 
 /// Single-threaded cooperative scheduler driving [`GenericFiber`] instances
@@ -374,6 +460,12 @@ impl<R: 'static> SnodeFiberReactor<R> {
     /// Mutably borrow the underlying [`AsyncSnodeClient`].
     pub fn client_mut(&mut self) -> &mut AsyncSnodeClient {
         &mut self.client
+    }
+
+    /// Replace the cached [`ClusterMap`] on the underlying [`AsyncSnodeClient`]
+    /// without blocking (e.g., after observing `CODE_STALE_EPOCH`).
+    pub fn update_map(&mut self, map: ClusterMap) {
+        self.client.update_map(map);
     }
 
     /// Number of fibers currently parked waiting on an in-flight `snode` op.
