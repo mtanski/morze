@@ -15,6 +15,7 @@ pub mod chunk_alloc;
 pub mod kv;
 pub mod map;
 pub mod placement;
+pub mod placement_index;
 pub mod state;
 pub mod wire;
 
@@ -38,6 +39,10 @@ pub use morze_placement::DomainConstraint;
 pub use placement::{
     assess_pool_feasibility, chunk_pg, chunk_shard, place_chunk, rank_drives, FeasibilitySeverity,
     PlacementError, PlacementTarget, PoolFeasibility, ProtectionFeasibility,
+};
+pub use placement_index::{
+    rank_drives_indexed, rank_drives_indexed_into, rank_ideal_drives_indexed, PlacementIndex,
+    PlacementScratch,
 };
 pub use state::{CnodeState, ProposeEnvelope, MAX_APPLIED_PROPOSALS};
 pub use wire::{

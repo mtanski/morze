@@ -3,8 +3,7 @@
 use morze_placement::{DomainConstraint, PlacementCandidate};
 
 use crate::map::{
-    ChunkId, ClusterMap, DeviceId, DeviceRecord, DeviceState, NodeId, NodeRecord, NodeState, PgId,
-    PoolId, ProtectionSpec,
+    ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec,
 };
 
 /// Compute the placement group for a chunk ID using splitmix64.
@@ -51,102 +50,70 @@ pub enum PlacementError {
     InvalidOverrideDevice(DeviceId),
 }
 
-#[inline]
-fn make_target(node: &NodeRecord, dev: &DeviceRecord, pg_id: PgId) -> PlacementTarget {
-    let shard = (pg_id as usize % dev.shard_count.max(1) as usize) as u16;
-    let lane = (shard as usize % dev.caps.lanes.max(1) as usize) as u8;
-    PlacementTarget {
-        node_id: node.node_id,
-        device_id: dev.device_id,
-        addr: node.addr.clone(),
-        udp_port: dev.udp_port,
-        shard,
-        lane,
+fn resolve_override_targets(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    pg_id: PgId,
+) -> Result<Option<Vec<PlacementTarget>>, PlacementError> {
+    let Some(override_devs) = map.acting_overrides.get(&(pool_id, pg_id)) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(override_devs.len());
+    for &dev_id in override_devs {
+        let (node, dev) = map
+            .nodes
+            .values()
+            .find_map(|n| n.devices.get(&dev_id).map(|d| (n, d)))
+            .ok_or(PlacementError::InvalidOverrideDevice(dev_id))?;
+        let shard = (pg_id as usize % dev.shard_count.max(1) as usize) as u16;
+        let lane = (shard as usize % dev.caps.lanes.max(1) as usize) as u8;
+        out.push(PlacementTarget {
+            node_id: node.node_id,
+            device_id: dev.device_id,
+            addr: node.addr.clone(),
+            udp_port: dev.udp_port,
+            shard,
+            lane,
+        });
     }
+    Ok(Some(out))
 }
 
 /// Rank eligible drives for `(pool_id, pg_id)` using capacity-weighted HRW,
 /// enforcing `pool.policy.domain_constraints` (or at most one drive per
 /// `pool.policy.failure_domain_level` when `domain_constraints` is empty).
 ///
+/// Pools eligible for hierarchical placement (empty `domain_constraints` or a
+/// single `max_one` constraint) run through the same [`morze_placement::TopologyTree`]
+/// ordering as [`crate::placement_index::rank_drives_indexed`].
+///
 /// If `map.acting_overrides` has an entry for `(pool_id, pg_id)`, those devices
-/// are resolved in order and returned directly.
+/// are resolved in order and returned directly without building the full pool
+/// index. Multi-PG callers should build and reuse a
+/// [`crate::placement_index::PlacementIndex`] via
+/// [`ClusterMap::build_placement_index`] instead of calling this repeatedly.
 pub fn rank_drives(
     map: &ClusterMap,
     pool_id: PoolId,
     pg_id: PgId,
 ) -> Result<Vec<PlacementTarget>, PlacementError> {
-    let pool = map
-        .pools
-        .get(&pool_id)
-        .ok_or(PlacementError::UnknownPool(pool_id))?;
-
-    if let Some(override_devs) = map.acting_overrides.get(&(pool_id, pg_id)) {
-        let mut out = Vec::with_capacity(override_devs.len());
-        for &dev_id in override_devs {
-            let found = map
-                .nodes
-                .values()
-                .find_map(|n| n.devices.get(&dev_id).map(|d| (n, d)))
-                .ok_or(PlacementError::InvalidOverrideDevice(dev_id))?;
-            out.push(make_target(found.0, found.1, pg_id));
-        }
-        return Ok(out);
+    if !map.pools.contains_key(&pool_id) {
+        return Err(PlacementError::UnknownPool(pool_id));
     }
-
-    let mut candidates: Vec<PlacementCandidate> = Vec::new();
-    let mut refs: Vec<(&NodeRecord, &DeviceRecord)> = Vec::new();
-    for node in map.nodes.values() {
-        if node.state != NodeState::Up {
-            continue;
-        }
-        for dev in node.devices.values() {
-            if dev.state != DeviceState::In {
-                continue;
-            }
-            if let Some(ref required_class) = pool.policy.device_class {
-                if dev.caps.device_class != *required_class {
-                    continue;
-                }
-            }
-            candidates.push(PlacementCandidate {
-                id: dev.device_id,
-                weight: dev.capacity_bytes.max(1) as f64,
-                domains: node.failure_domain.0.clone(),
-                fallback_domain: node.node_id.to_string(),
-            });
-            refs.push((node, dev));
-        }
+    if let Some(targets) = resolve_override_targets(map, pool_id, pg_id)? {
+        return Ok(targets);
     }
-
-    let default_constraints;
-    let constraints: &[DomainConstraint] = if pool.policy.domain_constraints.is_empty() {
-        default_constraints = [DomainConstraint::max_one(&pool.policy.failure_domain_level)];
-        &default_constraints
-    } else {
-        &pool.policy.domain_constraints
-    };
-
-    let selected = morze_placement::rank_candidates(
-        u64::from(pool_id),
-        pg_id,
-        &candidates,
-        constraints,
-        None,
-        None,
-    );
-
-    Ok(selected
-        .into_iter()
-        .map(|idx| make_target(refs[idx].0, refs[idx].1, pg_id))
-        .collect())
+    let index = map.build_placement_index(pool_id)?;
+    crate::placement_index::rank_drives_indexed(&index, pg_id, usize::MAX)
 }
 
 /// Place a chunk in `pool_id` with the given `protection` spec.
 ///
 /// Because `rank_drives` produces a deterministic total order independent of
 /// `protection`, any smaller `ProtectionSpec` is an exact prefix of a larger one
-/// for the same `(pool_id, chunk_id)`.
+/// for the same `(pool_id, chunk_id)`. Multi-PG callers should build and reuse
+/// a [`crate::placement_index::PlacementIndex`] via
+/// [`ClusterMap::build_placement_index`] instead of calling this repeatedly.
 pub fn place_chunk(
     map: &ClusterMap,
     pool_id: PoolId,
@@ -166,15 +133,25 @@ pub fn place_chunk(
     }
 
     let pg_id = chunk_pg(chunk_id, pool.pg_count);
-    let mut ranked = rank_drives(map, pool_id, pg_id)?;
     let need = protection.total_shards();
+    if let Some(mut targets) = resolve_override_targets(map, pool_id, pg_id)? {
+        if targets.len() < need {
+            return Err(PlacementError::InsufficientDrives {
+                need,
+                got: targets.len(),
+            });
+        }
+        targets.truncate(need);
+        return Ok(targets);
+    }
+    let index = map.build_placement_index(pool_id)?;
+    let ranked = crate::placement_index::rank_drives_indexed(&index, pg_id, need)?;
     if ranked.len() < need {
         return Err(PlacementError::InsufficientDrives {
             need,
             got: ranked.len(),
         });
     }
-    ranked.truncate(need);
     Ok(ranked)
 }
 
@@ -475,7 +452,7 @@ pub fn assess_pool_feasibility(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{DriveCaps, FailureDomain, Pool, PoolPolicy};
+    use crate::map::{DeviceRecord, DriveCaps, FailureDomain, NodeRecord, Pool, PoolPolicy};
     use diskio::{DeviceClass, FlushPolicy};
     use std::collections::{BTreeMap, HashMap, HashSet};
 

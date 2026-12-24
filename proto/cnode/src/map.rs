@@ -15,7 +15,7 @@ pub type PgId = u64;
 pub type ChunkId = u128;
 
 /// Maximum number of placement groups allowed per pool.
-pub const MAX_POOL_PG_COUNT: u64 = 8192;
+pub const MAX_POOL_PG_COUNT: u64 = 1 << 20;
 
 /// Validate that a pool `pg_count` is a non-zero power of two within [`MAX_POOL_PG_COUNT`].
 pub fn validate_pg_count(pg_count: u64) -> Result<(), MapError> {

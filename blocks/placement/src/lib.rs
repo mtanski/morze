@@ -1,9 +1,16 @@
 //! Sans-IO hierarchical and overlapping failure-domain placement.
 //!
 //! Ranks candidates using capacity-weighted HRW (rendezvous hashing) computed
-//! with a `splitmix64` mixing function over `(seed_a, seed_b, candidate.id)`,
-//! while enforcing arbitrary simultaneous failure-domain constraints and
-//! optional local-group anti-affinity.
+//! with a `splitmix64` mixing function over `(seed_a, seed_b, candidate.id)`.
+//! Supports both arbitrary simultaneous failure-domain constraints (via
+//! [`rank_candidates`]) and O(domains + fanout) integer-indexed hierarchical
+//! trees (via [`TopologyTree`] and [`rank_hierarchical`]).
+
+pub mod hierarchy;
+
+pub use hierarchy::{
+    rank_hierarchical, rank_hierarchical_into, TopologyBuilder, TopologyTree,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -107,7 +114,7 @@ pub struct PlacementAudit {
 
 /// Splitmix64 mixing step used for deterministic HRW scoring.
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = x;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -115,12 +122,22 @@ fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Deterministic open-interval `(0.0, 1.0)` hash over `(seed_a, seed_b, id)`.
+const MAX_OPEN_01: f64 = f64::from_bits(1.0_f64.to_bits() - 1);
+
 #[inline]
-fn hash_unit_open_01(seed_a: u64, seed_b: u64, id: u64) -> f64 {
-    let h = splitmix64(seed_a ^ splitmix64(seed_b ^ splitmix64(id)));
+fn mantissa_to_open_01(h: u64) -> f64 {
     let mantissa = (h >> 11) as f64;
-    (mantissa + 0.5) / ((1u64 << 53) as f64)
+    ((mantissa + 0.5) / ((1u64 << 53) as f64)).min(MAX_OPEN_01)
+}
+
+/// Deterministic open-interval `(0.0, 1.0)` hash over `(seed_a, seed_b, id)`.
+///
+/// Clamps the top bucket to the largest `f64` strictly below `1.0` so
+/// `-u.ln()` is strictly positive and `weight / (-u.ln())` never hits `-inf`.
+#[inline]
+pub(crate) fn hash_unit_open_01(seed_a: u64, seed_b: u64, id: u64) -> f64 {
+    let h = splitmix64(seed_a ^ splitmix64(seed_b ^ splitmix64(id)));
+    mantissa_to_open_01(h)
 }
 
 /// Collect unique domain values for `dimension` on `candidate` into `out`,
@@ -378,8 +395,16 @@ mod tests {
         let u = hash_unit_open_01(seed_a, seed_b, id);
         assert!(u > 0.0 && u < 1.0);
         let h = splitmix64(seed_a ^ splitmix64(seed_b ^ splitmix64(id)));
-        let expected = ((h >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+        let expected = mantissa_to_open_01(h);
         assert_eq!(u.to_bits(), expected.to_bits());
+
+        // Extreme mantissa values must stay strictly inside (0.0, 1.0).
+        let u_min = mantissa_to_open_01(0);
+        let u_max = mantissa_to_open_01(u64::MAX);
+        assert!(u_min > 0.0 && u_min < 1.0);
+        assert!(u_max > 0.0 && u_max < 1.0);
+        assert!((-u_max.ln()) > 0.0);
+        assert!((1.0 / (-u_max.ln())).is_finite());
     }
 
     #[test]
