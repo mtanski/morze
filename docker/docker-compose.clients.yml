@@ -1,0 +1,217 @@
+# Modular Docker Compose suite: Python + C++ FFI clients against live cluster.
+# Topology:
+#   - 1 cnode (single-node Raft cluster)
+#   - 3 disk-backed snode (--device with MZEX extent stores formatted on start)
+#   - 1 lfsnode (metadata server)
+#   - pytest-clients runner (runs pytest -m clients -v against /tests)
+#
+# Host release binaries and client sources are bind-mounted read-only.
+# Build host artifacts first:
+#   cargo build --release -p cnode -p snode -p lfsnode -p morze-ctl
+#   cargo build --release --manifest-path client/lang/ffi/Cargo.toml
+
+x-morze-common: &morze-common
+  image: morze-cluster:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  mem_limit: 1g
+  security_opt:
+    - seccomp:unconfined
+  ulimits:
+    memlock: -1
+  volumes:
+    - ../target/release:/usr/local/bin:ro
+    - cluster-state:/cluster
+
+x-cnode-peers: &cnode-peers "1=172.31.0.11:7001"
+
+services:
+  cluster-init:
+    <<: *morze-common
+    restart: "no"
+    command:
+      - cnode
+      - init
+      - --peers
+      - *cnode-peers
+      - --out
+      - /cluster/anchor.json
+
+  cnode-1:
+    <<: *morze-common
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command:
+      - cnode
+      - serve
+      - --id
+      - "1"
+      - --anchor
+      - /cluster/anchor.json
+      - --data
+      - /data/cnode-1.redb
+      - --bind
+      - 172.31.0.11:7001
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - cnode-1-data:/data
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.11
+
+  snode-1:
+    <<: *morze-common
+    depends_on: [cnode-1]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - snode-1-data:/data
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ ! -f /data/snode-1.mzex ]; then
+          snode-fsck format-extent /data/snode-1.mzex --class nvme --shards 4 --unit-mib 4 --units 32 --meta-mib 16
+        fi
+        exec snode --device /data/snode-1.mzex --lanes 1 --bind-ip 172.31.0.21 --port 9000 --cnode-anchor /cluster/anchor.json --node-id 1 --rack rack-1
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.21
+
+  snode-2:
+    <<: *morze-common
+    depends_on: [cnode-1]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - snode-2-data:/data
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ ! -f /data/snode-2.mzex ]; then
+          snode-fsck format-extent /data/snode-2.mzex --class nvme --shards 4 --unit-mib 4 --units 32 --meta-mib 16
+        fi
+        exec snode --device /data/snode-2.mzex --lanes 1 --bind-ip 172.31.0.22 --port 9000 --cnode-anchor /cluster/anchor.json --node-id 2 --rack rack-2
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.22
+
+  snode-3:
+    <<: *morze-common
+    depends_on: [cnode-1]
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - snode-3-data:/data
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ ! -f /data/snode-3.mzex ]; then
+          snode-fsck format-extent /data/snode-3.mzex --class nvme --shards 4 --unit-mib 4 --units 32 --meta-mib 16
+        fi
+        exec snode --device /data/snode-3.mzex --lanes 1 --bind-ip 172.31.0.23 --port 9000 --cnode-anchor /cluster/anchor.json --node-id 3 --rack rack-3
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.23
+
+  cluster-setup:
+    <<: *morze-common
+    restart: "no"
+    depends_on: [cnode-1, snode-1, snode-2, snode-3]
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        i=0
+        until morze-ctl --anchor /cluster/anchor.json status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("leader_id") else 1)'; do
+          i=$$((i + 1))
+          [ "$$i" -lt 30 ] || { echo "timed out waiting for cnode leader" >&2; exit 1; }
+          sleep 1
+        done
+        i=0
+        until morze-ctl --anchor /cluster/anchor.json nodes --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if len(d) >= 3 else 1)'; do
+          i=$$((i + 1))
+          [ "$$i" -lt 30 ] || { echo "timed out waiting for 3 snodes" >&2; exit 1; }
+          sleep 1
+        done
+        morze-ctl --anchor /cluster/anchor.json pool create --id 1 --name default --domain rack --default-protection rep:3:2 --allowed rep:3:2,rep:1:1 || true
+        morze-ctl --anchor /cluster/anchor.json fs init --meta-pool 1 || true
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.15
+
+  lfsnode-1:
+    <<: *morze-common
+    depends_on:
+      cluster-setup:
+        condition: service_completed_successfully
+    command:
+      - lfsnode
+      - --id
+      - "1"
+      - --bind
+      - 172.31.0.31:8001
+      - --cnode-anchor
+      - /cluster/anchor.json
+      - --lease-ttl-ms
+      - "4000"
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.31
+
+  pytest-clients:
+    <<: *morze-common
+    restart: "no"
+    depends_on:
+      cluster-setup:
+        condition: service_completed_successfully
+      lfsnode-1:
+        condition: service_started
+    environment:
+      MORZE_ANCHOR: /cluster/anchor.json
+      MORZE_EXPECT_SNODES: "3"
+      MORZE_LFSNODE_ADDR: "172.31.0.31:8001"
+      MORZE_FFI_LIB: /usr/local/bin/libmorze_ffi.so
+      PYTHONPATH: /opt/morze/python
+      LD_LIBRARY_PATH: /usr/local/bin
+      MORZE_CPP_INCLUDE: /opt/morze/cpp/include
+      MORZE_FFI_INCLUDE: /opt/morze/ffi/include
+      MORZE_SNODE_IMAGES: /snode-data/snode-1/snode-1.mzex,/snode-data/snode-2/snode-2.mzex,/snode-data/snode-3/snode-3.mzex
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - cluster-state:/cluster:ro
+      - ./tests:/tests:ro
+      - ../client/lang/python:/opt/morze/python:ro
+      - ../client/lang/cpp:/opt/morze/cpp:ro
+      - ../client/lang/ffi/include:/opt/morze/ffi/include:ro
+      - snode-1-data:/snode-data/snode-1:ro
+      - snode-2-data:/snode-data/snode-2:ro
+      - snode-3-data:/snode-data/snode-3:ro
+    working_dir: /tests
+    command: ["pytest", "-m", "clients", "-v"]
+    networks:
+      morze-clients:
+        ipv4_address: 172.31.0.50
+
+networks:
+  morze-clients:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+
+volumes:
+  cluster-state:
+  cnode-1-data:
+  snode-1-data:
+  snode-2-data:
+  snode-3-data:

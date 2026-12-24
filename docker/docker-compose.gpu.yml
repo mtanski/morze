@@ -1,0 +1,170 @@
+# Modular Docker Compose suite: optional PyTorch + CUDA staging e2e tests.
+# Requires NVIDIA Container Toolkit and an accessible CUDA GPU.
+
+x-morze-gpu-common: &morze-gpu-common
+  image: morze-cluster:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  mem_limit: 1g
+  security_opt:
+    - seccomp:unconfined
+  ulimits:
+    memlock: -1
+  volumes:
+    - ../target/release:/usr/local/bin:ro
+    - gpu-cluster-state:/cluster
+
+x-gpu-cnode-peers: &gpu-cnode-peers "1=172.32.0.11:7001"
+
+services:
+  cluster-init:
+    <<: *morze-gpu-common
+    restart: "no"
+    command:
+      - cnode
+      - init
+      - --peers
+      - *gpu-cnode-peers
+      - --out
+      - /cluster/anchor.json
+
+  cnode-1:
+    <<: *morze-gpu-common
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command:
+      - cnode
+      - serve
+      - --id
+      - "1"
+      - --anchor
+      - /cluster/anchor.json
+      - --data
+      - /data/cnode-1.redb
+      - --bind
+      - 172.32.0.11:7001
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - gpu-cluster-state:/cluster:ro
+      - gpu-cnode-data:/data
+    networks:
+      morze-gpu:
+        ipv4_address: 172.32.0.11
+
+  snode-1:
+    <<: *morze-gpu-common
+    depends_on: [cnode-1]
+    command:
+      - snode
+      - --mem
+      - --bind-ip
+      - 172.32.0.21
+      - --port
+      - "9000"
+      - --cnode-anchor
+      - /cluster/anchor.json
+      - --node-id
+      - "1"
+      - --rack
+      - rack-1
+    networks:
+      morze-gpu:
+        ipv4_address: 172.32.0.21
+
+  cluster-setup:
+    <<: *morze-gpu-common
+    restart: "no"
+    depends_on: [cnode-1, snode-1]
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        i=0
+        until morze-ctl --anchor /cluster/anchor.json status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("leader_id") else 1)'; do
+          i=$$((i + 1))
+          [ "$$i" -lt 30 ] || { echo "timed out waiting for cnode leader" >&2; exit 1; }
+          sleep 1
+        done
+        i=0
+        until morze-ctl --anchor /cluster/anchor.json nodes --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if len(d) >= 1 else 1)'; do
+          i=$$((i + 1))
+          [ "$$i" -lt 30 ] || { echo "timed out waiting for snode-1" >&2; exit 1; }
+          sleep 1
+        done
+        morze-ctl --anchor /cluster/anchor.json pool create --id 1 --name default --domain rack --default-protection rep:1:1 --allowed rep:1:1 || true
+        morze-ctl --anchor /cluster/anchor.json fs init --meta-pool 1 || true
+    networks:
+      morze-gpu:
+        ipv4_address: 172.32.0.15
+
+  lfsnode-1:
+    <<: *morze-gpu-common
+    depends_on:
+      cluster-setup:
+        condition: service_completed_successfully
+    command:
+      - lfsnode
+      - --id
+      - "1"
+      - --bind
+      - 172.32.0.31:8001
+      - --cnode-anchor
+      - /cluster/anchor.json
+      - --lease-ttl-ms
+      - "4000"
+    networks:
+      morze-gpu:
+        ipv4_address: 172.32.0.31
+
+  pytest-gpu:
+    image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+    restart: "no"
+    depends_on:
+      cluster-setup:
+        condition: service_completed_successfully
+      lfsnode-1:
+        condition: service_started
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      MORZE_ANCHOR: /cluster/anchor.json
+      MORZE_EXPECT_SNODES: "1"
+      MORZE_LFSNODE_ADDR: "172.32.0.31:8001"
+      MORZE_FFI_LIB: /usr/local/bin/libmorze_ffi.so
+      PYTHONPATH: /opt/morze/python
+      LD_LIBRARY_PATH: /usr/local/bin
+    volumes:
+      - ../target/release:/usr/local/bin:ro
+      - gpu-cluster-state:/cluster:ro
+      - ./tests:/tests:ro
+      - ../client/lang/python:/opt/morze/python:ro
+    working_dir: /tests
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        python3 -m pip install --no-cache-dir --quiet pytest
+        exec pytest -m gpu -v
+    networks:
+      morze-gpu:
+        ipv4_address: 172.32.0.50
+
+networks:
+  morze-gpu:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.32.0.0/24
+
+volumes:
+  gpu-cluster-state:
+  gpu-cnode-data:
