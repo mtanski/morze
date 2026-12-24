@@ -1,6 +1,8 @@
 mod cluster;
+mod ec;
 mod format;
 mod kv_lease;
+mod repair;
 mod tui;
 mod viz;
 
@@ -10,6 +12,47 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use cnode::wire::{Anchor, AnchorPeer};
 use morze_cnode_client::CnodeClient;
+use rnode::CnodeRepairCoord;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CliError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl CliError {
+    pub(crate) fn usage(msg: impl Into<String>) -> Self {
+        Self::Usage(msg.into())
+    }
+
+    pub(crate) fn runtime(msg: impl Into<String>) -> Self {
+        Self::Runtime(msg.into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Usage(m) | Self::Runtime(m) => m,
+        }
+    }
+
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Usage(_) => ExitCode::from(2),
+            Self::Runtime(_) => ExitCode::FAILURE,
+        }
+    }
+}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        if msg.starts_with("either --cnode-anchor") || msg.starts_with("invalid ") {
+            Self::Usage(msg)
+        } else {
+            Self::Runtime(msg)
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "morze-ctl", about = "Cluster control-plane CLI and TUI for morze")]
@@ -91,6 +134,16 @@ enum Command {
     ConfChange {
         #[command(subcommand)]
         action: ConfChangeAction,
+    },
+    /// Repair queue, scan, and corrupt-chunk reporting commands
+    Repair {
+        #[command(subcommand)]
+        action: repair::RepairAction,
+    },
+    /// Offline EC/LRC/ULRC/replication overhead and durability calculator
+    Ec {
+        #[command(subcommand)]
+        action: ec::EcAction,
     },
     /// ASCII failure-domain and PG placement visualizer
     Viz(VizArgs),
@@ -353,38 +406,55 @@ fn connect(cli: &Cli) -> Result<(CnodeClient, Anchor), String> {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn run(cli: Cli) -> Result<(), CliError> {
+    if let Command::Ec { ref action } = cli.command {
+        return ec::run_ec(action, cli.json);
+    }
+
     if let Command::Viz(ref args) = cli.command {
         let map = if cli.anchor.is_some() || !cli.peers.is_empty() {
             let (mut client, _) = connect(&cli)?;
             Some(
                 client
                     .get_map(0)
-                    .map_err(|e| format!("get_map failed: {e}"))?,
+                    .map_err(|e| CliError::runtime(format!("get_map failed: {e}")))?,
             )
         } else {
             None
         };
-        return viz::run_viz(map.as_ref(), args, cli.json);
+        return viz::run_viz(map.as_ref(), args, cli.json).map_err(CliError::from);
     }
 
     let (mut client, anchor) = connect(&cli)?;
     match &cli.command {
-        Command::Status => cluster::handle_status(&mut client, cli.json),
-        Command::Map => cluster::handle_map(&mut client, cli.json),
-        Command::Node { action } => cluster::handle_node(&mut client, action, cli.json),
-        Command::Device { action } => cluster::handle_device(&mut client, action, cli.json),
-        Command::Pool { action } => cluster::handle_pool(&mut client, &anchor, action, cli.json),
+        Command::Status => cluster::handle_status(&mut client, cli.json).map_err(CliError::from),
+        Command::Map => cluster::handle_map(&mut client, cli.json).map_err(CliError::from),
+        Command::Node { action } => {
+            cluster::handle_node(&mut client, action, cli.json).map_err(CliError::from)
+        }
+        Command::Device { action } => {
+            cluster::handle_device(&mut client, action, cli.json).map_err(CliError::from)
+        }
+        Command::Pool { action } => {
+            cluster::handle_pool(&mut client, &anchor, action, cli.json).map_err(CliError::from)
+        }
         Command::Place { pool, chunk, rep } => {
             cluster::handle_place(&mut client, *pool, *chunk, rep.as_deref(), cli.json)
+                .map_err(CliError::from)
         }
         Command::Kv { action } => kv_lease::handle_kv(&mut client, action, cli.json),
         Command::Lease { action } => kv_lease::handle_lease(&mut client, action, cli.json),
         Command::ConfChange { action } => {
-            cluster::handle_conf_change(&mut client, action, cli.json)
+            cluster::handle_conf_change(&mut client, action, cli.json).map_err(CliError::from)
         }
+        Command::Repair { action } => {
+            let mut coord = CnodeRepairCoord::new(client)
+                .map_err(|e| CliError::runtime(format!("failed to init repair coord: {e}")))?;
+            repair::run_repair(action, &mut coord, cli.json)
+        }
+        Command::Ec { .. } => unreachable!("handled before connect"),
         Command::Viz(_) => unreachable!("handled before connect"),
-        Command::Tui => tui::run(&mut client),
+        Command::Tui => tui::run(&mut client).map_err(CliError::from),
     }
 }
 
@@ -393,8 +463,10 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
+            match &e {
+                CliError::Usage(msg) | CliError::Runtime(msg) => eprintln!("error: {msg}"),
+            }
+            e.exit_code()
         }
     }
 }

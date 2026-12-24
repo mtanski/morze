@@ -1,8 +1,17 @@
 //! Shared formatting and parsing helpers for `morze-ctl`.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cnode::{DeviceState, NodeState, ProtectionSpec};
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Format a [`ProtectionSpec`] consistently across CLI tables, viz, and TUI.
 pub(crate) fn format_protection(spec: &ProtectionSpec) -> String {

@@ -74,6 +74,7 @@ filegroup(
         "//proto/cnode:doc_sources",
         "//proto/lfsnode:doc_sources",
         "//reactor:doc_sources",
+        "//rnode:doc_sources",
         "//shinkansen:doc_sources",
         "//snode:doc_sources",
     ],

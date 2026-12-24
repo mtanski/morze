@@ -1,0 +1,105 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:capnp.bzl", "capnp_rust_library")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+capnp_rust_library(
+    name = "repair_capnp",
+    src = "schema/repair.capnp",
+)
+
+_RNODE_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_RNODE_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_RNODE_DEPS = [
+    ":repair_capnp",
+    "//blocks/ec",
+    "//blocks/logging",
+    "//blocks/metrics",
+    "//blocks/placement",
+    "//client/cli-args:cli_args",
+    "//client/cnode",
+    "//client/snode",
+    "//proto/cnode",
+    "@crates//:capnp",
+    "@crates//:clap",
+    "@crates//:libc",
+    "@crates//:serde",
+    "@crates//:thiserror",
+]
+
+_RNODE_DEV_DEPS = [
+    "//cnode:cnode_lib",
+    "//diskio",
+    "@crates//:serde_json",
+]
+
+rust_library(
+    name = "rnode_lib",
+    crate_name = "rnode",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = _RNODE_ALIASES,
+    edition = "2021",
+    rustc_flags = ["--cfg=bazel"],
+    deps = _RNODE_DEPS,
+)
+
+rust_binary(
+    name = "rnode",
+    srcs = ["src/main.rs"],
+    aliases = _RNODE_ALIASES,
+    edition = "2021",
+    deps = [":rnode_lib"] + _RNODE_DEPS,
+)
+
+rust_test(
+    name = "rnode_unit_test",
+    aliases = _RNODE_TEST_ALIASES,
+    crate = ":rnode_lib",
+    rustc_flags = ["--cfg=bazel"],
+    deps = _RNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_repair_test",
+    srcs = ["tests/e2e_repair.rs"],
+    aliases = _RNODE_TEST_ALIASES,
+    data = [
+        ":rnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_RNODE_BIN": "$(rootpath :rnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    deps = [":rnode_lib"] + _RNODE_DEPS + _RNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "sim_repair_test",
+    srcs = ["tests/sim_repair.rs"],
+    aliases = _RNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = [":rnode_lib"] + _RNODE_DEPS + _RNODE_DEV_DEPS,
+)

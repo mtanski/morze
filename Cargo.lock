@@ -911,9 +911,11 @@ dependencies = [
  "diskio",
  "morze-cnode-client",
  "morze-cnode-proto",
+ "morze-ec",
  "morze-placement",
  "morze-snode-client",
  "ratatui",
+ "rnode",
  "serde_json",
 ]
 
@@ -1420,6 +1422,29 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rnode"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnpc",
+ "clap",
+ "cnode",
+ "diskio",
+ "libc",
+ "morze-cli-args",
+ "morze-cnode-client",
+ "morze-cnode-proto",
+ "morze-ec",
+ "morze-logging",
+ "morze-metrics",
+ "morze-placement",
+ "morze-snode-client",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]

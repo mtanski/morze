@@ -1,19 +1,11 @@
 //! KV store and lease command handlers for `morze-ctl`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use cnode::kv::KvOp;
 use cnode::CnodeCommand;
 use morze_cnode_client::CnodeClient;
 
-use crate::{KvAction, LeaseAction};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use crate::format::now_ms;
+use crate::{CliError, KvAction, LeaseAction};
 
 fn format_value(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
@@ -34,10 +26,12 @@ pub(crate) fn handle_kv(
     client: &mut CnodeClient,
     action: &KvAction,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     match action {
         KvAction::Get { key } => {
-            let entry = client.kv_get(key).map_err(|e| format!("kv get failed: {e}"))?;
+            let entry = client
+                .kv_get(key)
+                .map_err(|e| CliError::runtime(format!("kv get failed: {e}")))?;
             if json {
                 let payload = match entry {
                     Some(e) => serde_json::json!({
@@ -55,7 +49,8 @@ pub(crate) fn handle_kv(
                 };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
                 );
             } else if let Some(e) = entry {
                 println!("key:       {key}");
@@ -76,13 +71,13 @@ pub(crate) fn handle_kv(
         } => {
             let bytes = match (value, file) {
                 (Some(v), None) => v.as_bytes().to_vec(),
-                (None, Some(path)) => std::fs::read(path)
-                    .map_err(|e| format!("failed to read '{}': {e}", path.display()))?,
+                (None, Some(path)) => std::fs::read(path).map_err(|e| {
+                    CliError::runtime(format!("failed to read '{}': {e}", path.display()))
+                })?,
                 _ => {
-                    return Err(
-                        "provide either a value argument or --file <path> for `kv put`"
-                            .to_string(),
-                    );
+                    return Err(CliError::usage(
+                        "provide either a value argument or --file <path> for `kv put`",
+                    ));
                 }
             };
             let epoch = client
@@ -94,7 +89,7 @@ pub(crate) fn handle_kv(
                         lease_key: lease_key.clone(),
                     }],
                 })
-                .map_err(|e| format!("kv put failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("kv put failed: {e}")))?;
             if json {
                 println!(
                     "{}",
@@ -114,7 +109,7 @@ pub(crate) fn handle_kv(
                     compares: Vec::new(),
                     ops: vec![KvOp::Delete { key: key.clone() }],
                 })
-                .map_err(|e| format!("kv delete failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("kv delete failed: {e}")))?;
             if json {
                 println!(
                     "{}",
@@ -131,7 +126,7 @@ pub(crate) fn handle_kv(
         KvAction::List { prefix } => {
             let entries = client
                 .kv_list(prefix)
-                .map_err(|e| format!("kv list failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("kv list failed: {e}")))?;
             if json {
                 let items: Vec<_> = entries
                     .iter()
@@ -147,7 +142,8 @@ pub(crate) fn handle_kv(
                     .collect();
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&items)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
                 );
             } else {
                 println!("{:<32} {:<8} {:<16} VALUE", "KEY", "VERSION", "LEASE");
@@ -170,16 +166,17 @@ pub(crate) fn handle_lease(
     client: &mut CnodeClient,
     action: &LeaseAction,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     match action {
         LeaseAction::Get { key } => {
             let rec = client
                 .lease_get(key)
-                .map_err(|e| format!("lease get failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("lease get failed: {e}")))?;
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&rec)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
                 );
             } else if let Some(r) = rec {
                 let owner = r
@@ -200,7 +197,7 @@ pub(crate) fn handle_lease(
             ttl_ms,
         } => {
             if *ttl_ms == 0 {
-                return Err("--ttl-ms must be greater than 0".to_string());
+                return Err(CliError::usage("--ttl-ms must be greater than 0"));
             }
             let now = now_ms();
             let lease_until_ms = now.saturating_add(*ttl_ms);
@@ -211,10 +208,10 @@ pub(crate) fn handle_lease(
                     lease_until_ms,
                     now_ms: now,
                 })
-                .map_err(|e| format!("lease acquire failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("lease acquire failed: {e}")))?;
             let rec = client
                 .lease_get(key)
-                .map_err(|e| format!("lease get after acquire failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("lease get after acquire failed: {e}")))?;
             if json {
                 println!(
                     "{}",
@@ -242,7 +239,7 @@ pub(crate) fn handle_lease(
         } => {
             let epoch = client
                 .release_lease(key.clone(), *owner, *lease_epoch)
-                .map_err(|e| format!("lease release failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("lease release failed: {e}")))?;
             if json {
                 println!(
                     "{}",
@@ -261,12 +258,13 @@ pub(crate) fn handle_lease(
         LeaseAction::List { prefix } => {
             let records = client
                 .lease_list(prefix)
-                .map_err(|e| format!("lease list failed: {e}"))?;
+                .map_err(|e| CliError::runtime(format!("lease list failed: {e}")))?;
             if json {
                 let items: Vec<_> = records.values().collect();
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&items)
+                        .map_err(|e| CliError::runtime(e.to_string()))?
                 );
             } else {
                 println!(

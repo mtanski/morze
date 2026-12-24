@@ -17,11 +17,13 @@ rust_binary(
     },
     edition = "2021",
     deps = [
+        "//blocks/ec",
         "//blocks/placement",
         "//client/cnode",
         "//client/snode",
         "//diskio",
         "//proto/cnode",
+        "//rnode:rnode_lib",
         "@crates//:clap",
         "@crates//:crossterm",
         "@crates//:ratatui",
