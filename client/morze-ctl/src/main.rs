@@ -1,6 +1,7 @@
 mod cluster;
 mod ec;
 mod format;
+mod fs;
 mod kv_lease;
 mod repair;
 mod tui;
@@ -134,6 +135,11 @@ enum Command {
     ConfChange {
         #[command(subcommand)]
         action: ConfChangeAction,
+    },
+    /// Distributed filesystem commands
+    Fs {
+        #[command(subcommand)]
+        action: fs::FsAction,
     },
     /// Repair queue, scan, and corrupt-chunk reporting commands
     Repair {
@@ -363,52 +369,82 @@ struct VizArgs {
     domain_constraints: Vec<String>,
 }
 
-fn connect(cli: &Cli) -> Result<(CnodeClient, Anchor), String> {
+fn resolve_anchor(cli: &Cli) -> Result<Anchor, CliError> {
     if let Some(ref anchor_path) = cli.anchor {
-        let mut anchor =
-            Anchor::load(anchor_path).map_err(|e| format!("failed to load anchor: {e}"))?;
+        let mut anchor = Anchor::load(anchor_path)
+            .map_err(|e| CliError::runtime(format!("failed to load anchor: {e}")))?;
         if let Some(ref token) = cli.auth_token {
             anchor.auth_token = Some(token.clone());
         }
-        let client = CnodeClient::from_anchor(&anchor)
-            .map_err(|e| format!("failed to connect from anchor: {e}"))?;
-        Ok((client, anchor))
+        Ok(anchor)
     } else if !cli.peers.is_empty() {
-        let addrs: Vec<std::net::SocketAddr> = cli
+        let parsed: Vec<(Option<u64>, std::net::SocketAddr)> = cli
             .peers
             .iter()
             .map(|s| format::parse_peer_arg(s))
-            .collect::<Result<_, _>>()?;
-        let peers = addrs
-            .iter()
-            .enumerate()
-            .map(|(idx, addr)| AnchorPeer {
-                id: (idx + 1) as u64,
-                addr: addr.to_string(),
-                raft_secret: None,
+            .collect::<Result<_, _>>()
+            .map_err(CliError::usage)?;
+        let mut seen = std::collections::HashSet::with_capacity(parsed.len());
+        for (opt_id, _) in &parsed {
+            if let Some(id) = *opt_id {
+                if !seen.insert(id) {
+                    return Err(CliError::usage(format!(
+                        "invalid peer list: duplicate peer id {id}"
+                    )));
+                }
+            }
+        }
+        let mut next_id = 1u64;
+        let peers = parsed
+            .into_iter()
+            .map(|(opt_id, addr)| {
+                let id = match opt_id {
+                    Some(id) => id,
+                    None => {
+                        while !seen.insert(next_id) {
+                            next_id = next_id.saturating_add(1);
+                        }
+                        let assigned = next_id;
+                        next_id = next_id.saturating_add(1);
+                        assigned
+                    }
+                };
+                AnchorPeer {
+                    id,
+                    addr: addr.to_string(),
+                    raft_secret: None,
+                }
             })
             .collect();
-        let anchor = Anchor {
+        Ok(Anchor {
             cluster_uuid: 0,
             peers,
             auth_token: cli.auth_token.clone(),
             raft_token: None,
-        };
-        let client = CnodeClient::from_peers(addrs)
-            .map_err(|e| format!("failed to connect to peers: {e}"))?
-            .with_auth_token(cli.auth_token.clone());
-        Ok((client, anchor))
+        })
     } else {
-        Err(
-            "either --cnode-anchor <path> or --cnode-peers <[id=]addr,...> must be provided"
-                .to_string(),
-        )
+        Err(CliError::usage(
+            "either --cnode-anchor <path> or --cnode-peers <[id=]addr,...> must be provided",
+        ))
     }
+}
+
+fn connect(cli: &Cli) -> Result<(CnodeClient, Anchor), CliError> {
+    let anchor = resolve_anchor(cli)?;
+    let client = CnodeClient::from_anchor(&anchor)
+        .map_err(|e| CliError::runtime(format!("failed to connect from anchor: {e}")))?;
+    Ok((client, anchor))
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Ec { ref action } = cli.command {
         return ec::run_ec(action, cli.json);
+    }
+
+    if let Command::Fs { ref action } = cli.command {
+        fs::validate_fs_action(action)?;
+        let anchor = resolve_anchor(&cli)?;
+        return fs::run_fs_from_anchor(action, &anchor, cli.json);
     }
 
     if let Command::Viz(ref args) = cli.command {
@@ -452,6 +488,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .map_err(|e| CliError::runtime(format!("failed to init repair coord: {e}")))?;
             repair::run_repair(action, &mut coord, cli.json)
         }
+        Command::Fs { .. } => unreachable!("handled before connect"),
         Command::Ec { .. } => unreachable!("handled before connect"),
         Command::Viz(_) => unreachable!("handled before connect"),
         Command::Tui => tui::run(&mut client).map_err(CliError::from),
@@ -477,7 +514,7 @@ mod tests {
     use cnode::ProtectionSpec;
 
     #[test]
-    fn parse_and_format_protection_replicate() {
+    fn parse_and_format_protection_specs() {
         let p = format::parse_protection("rep:3:2").unwrap();
         assert_eq!(p, ProtectionSpec::Replicate { n: 3, w: 2 });
         assert_eq!(format::format_protection(&p), "rep 3/2");
@@ -485,9 +522,40 @@ mod tests {
             format::parse_protection("3/2").unwrap(),
             ProtectionSpec::Replicate { n: 3, w: 2 }
         );
-        assert!(format::parse_protection("ec:8:2:4096").is_err());
-        assert!(format::parse_protection("8+2").is_err());
-        assert!(format::parse_protection("ulrc:24:3:3").is_err());
+        assert_eq!(
+            format::parse_protection("ec:8:2:4096").unwrap(),
+            ProtectionSpec::Ec {
+                k: 8,
+                m: 2,
+                stripe_unit: 4096,
+            }
+        );
+        assert_eq!(
+            format::parse_protection("8+2").unwrap(),
+            ProtectionSpec::Ec {
+                k: 8,
+                m: 2,
+                stripe_unit: 4096,
+            }
+        );
+        assert_eq!(
+            format::parse_protection("ulrc:24:3:3").unwrap(),
+            ProtectionSpec::UniformLrc {
+                k: 24,
+                l: 3,
+                g: 3,
+                stripe_unit: 4096,
+            }
+        );
+        assert_eq!(
+            format::parse_protection("ulrc:24:3:3:8192").unwrap(),
+            ProtectionSpec::UniformLrc {
+                k: 24,
+                l: 3,
+                g: 3,
+                stripe_unit: 8192,
+            }
+        );
         assert!(format::parse_protection("invalid").is_err());
     }
 
@@ -538,12 +606,61 @@ mod tests {
         assert!(cli2.json);
         assert_eq!(
             format::parse_peer_arg(&cli2.peers[0]).unwrap(),
-            "127.0.0.1:7001".parse().unwrap()
+            (Some(1), "127.0.0.1:7001".parse().unwrap())
         );
         assert_eq!(
             format::parse_peer_arg(&cli2.peers[1]).unwrap(),
-            "[::1]:7002".parse().unwrap()
+            (Some(2), "[::1]:7002".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn resolve_anchor_preserves_explicit_peer_ids_and_rejects_bad_ids() {
+        let cli = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-peers=10=127.0.0.1:7001,20=127.0.0.1:7002",
+            "status",
+        ])
+        .unwrap();
+        let anchor = resolve_anchor(&cli).unwrap();
+        assert_eq!(anchor.peers.len(), 2);
+        assert_eq!(anchor.peers[0].id, 10);
+        assert_eq!(anchor.peers[0].addr, "127.0.0.1:7001");
+        assert_eq!(anchor.peers[1].id, 20);
+        assert_eq!(anchor.peers[1].addr, "127.0.0.1:7002");
+
+        // Mixed explicit and implicit IDs avoid colliding with explicit IDs.
+        let mixed = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-peers=127.0.0.1:7001,1=127.0.0.1:7002",
+            "status",
+        ])
+        .unwrap();
+        let mixed_anchor = resolve_anchor(&mixed).unwrap();
+        assert_eq!(mixed_anchor.peers[0].id, 2);
+        assert_eq!(mixed_anchor.peers[1].id, 1);
+
+        // Duplicate explicit IDs are rejected.
+        let dup = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-peers=10=127.0.0.1:7001,10=127.0.0.1:7002",
+            "status",
+        ])
+        .unwrap();
+        let dup_err = resolve_anchor(&dup).unwrap_err();
+        assert!(matches!(dup_err, CliError::Usage(_)));
+        assert!(dup_err.message().contains("duplicate peer id 10"));
+
+        // Zero ID is rejected.
+        let zero = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-peers=0=127.0.0.1:7001",
+            "status",
+        ])
+        .unwrap();
+        let zero_err = resolve_anchor(&zero).unwrap_err();
+        assert!(matches!(zero_err, CliError::Usage(_)));
+        assert!(zero_err.message().contains("non-zero"));
     }
 
     #[test]

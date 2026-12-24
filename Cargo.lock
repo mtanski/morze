@@ -909,9 +909,11 @@ dependencies = [
  "clap",
  "crossterm",
  "diskio",
+ "lfsnode",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
+ "morze-fs-client",
  "morze-placement",
  "morze-snode-client",
  "ratatui",
@@ -927,6 +929,29 @@ dependencies = [
  "morze-cnode-proto",
  "serde",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "morze-fs-client"
+version = "0.1.0"
+dependencies = [
+ "cnode",
+ "diskio",
+ "laneio",
+ "lfsnode",
+ "morze-client-core",
+ "morze-cnode-client",
+ "morze-cnode-proto",
+ "morze-lfs-proto",
+ "morze-log",
+ "morze-snode-client",
+ "reactor",
+ "serde",
+ "serde_json",
+ "shinkansen",
+ "snode",
+ "thiserror 2.0.27",
+ "tokio",
 ]
 
 [[package]]

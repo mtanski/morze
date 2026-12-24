@@ -1,0 +1,31 @@
+[package]
+name = "morze-fs-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
+laneio.workspace = true
+morze-client-core = { path = "../core" }
+morze-cnode-client = { path = "../cnode" }
+morze-lfs-proto = { path = "../../proto/lfsnode" }
+morze-log = { path = "../../blocks/log" }
+morze-snode-client = { path = "../snode" }
+reactor.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shinkansen = { path = "../../shinkansen" }
+thiserror = "2"
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+tokio = ["dep:tokio", "morze-cnode-client/tokio", "morze-snode-client/tokio"]
+
+[dev-dependencies]
+cnode-server = { package = "cnode", path = "../../cnode" }
+diskio = { path = "../../diskio" }
+lfsnode-server = { package = "lfsnode", path = "../../lfsnode" }
+snode = { path = "../../snode" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

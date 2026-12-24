@@ -89,53 +89,40 @@ pub(crate) fn parse_device_state(s: &str) -> Result<DeviceState, String> {
     }
 }
 
-/// Parse a replication spec of the form `N/W` (e.g. `3/2`) or `rep:N:W`.
+/// Parse a protection spec: `N/W`, `rep:N:W`, `K+M`, `ec:K:M[:STRIPE]`, or
+/// `ulrc:K:L:G[:STRIPE]`.
 pub(crate) fn parse_protection(s: &str) -> Result<ProtectionSpec, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err("protection spec must not be empty".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("ec:") || lower.contains('+') {
-        return Err(format!(
-            "erasure-coding spec '{trimmed}' is not supported yet; use replication (e.g. rep:3:2 or 3/2)"
-        ));
-    }
-    if lower.starts_with("ulrc:") {
-        return Err(format!(
-            "uniform LRC spec '{trimmed}' is not supported yet; use replication (e.g. rep:3:2 or 3/2)"
-        ));
-    }
-
-    let (n_str, w_str) = if let Some(rest) = lower.strip_prefix("rep:") {
-        let mut parts = rest.split(':');
-        let n = parts.next().ok_or_else(|| {
-            format!("invalid protection spec '{trimmed}': expected rep:<n>:<w>")
-        })?;
-        let w = parts.next().ok_or_else(|| {
-            format!("invalid protection spec '{trimmed}': expected rep:<n>:<w>")
-        })?;
-        if parts.next().is_some() {
-            return Err(format!(
-                "invalid protection spec '{trimmed}': expected rep:<n>:<w>"
-            ));
+    let spec = if let Some((n_str, w_str)) = lower.split_once('/') {
+        let n: u8 = n_str
+            .parse()
+            .map_err(|_| format!("invalid replication factor '{n_str}' in '{trimmed}'"))?;
+        let w: u8 = w_str
+            .parse()
+            .map_err(|_| format!("invalid write quorum '{w_str}' in '{trimmed}'"))?;
+        ProtectionSpec::Replicate { n, w }
+    } else if !lower.contains(':') && lower.contains('+') {
+        let (k_str, m_str) = lower
+            .split_once('+')
+            .ok_or_else(|| format!("invalid EC spec '{trimmed}': expected <k>+<m>"))?;
+        let k: u8 = k_str
+            .parse()
+            .map_err(|_| format!("invalid EC data shard count '{k_str}' in '{trimmed}'"))?;
+        let m: u8 = m_str
+            .parse()
+            .map_err(|_| format!("invalid EC parity shard count '{m_str}' in '{trimmed}'"))?;
+        ProtectionSpec::Ec {
+            k,
+            m,
+            stripe_unit: 4096,
         }
-        (n, w)
-    } else if let Some((n, w)) = lower.split_once('/') {
-        (n, w)
     } else {
-        return Err(format!(
-            "invalid protection spec '{trimmed}': expected rep:<n>:<w> or <n>/<w>"
-        ));
+        lfsnode::parse_protection_spec(trimmed).map_err(|e| e.to_string())?
     };
-
-    let n: u8 = n_str
-        .parse()
-        .map_err(|_| format!("invalid replication factor '{n_str}' in '{trimmed}'"))?;
-    let w: u8 = w_str
-        .parse()
-        .map_err(|_| format!("invalid write quorum '{w_str}' in '{trimmed}'"))?;
-    let spec = ProtectionSpec::Replicate { n, w };
     spec.validate().map_err(|e| e.to_string())?;
     Ok(spec)
 }
