@@ -62,6 +62,7 @@ filegroup(
         "//blocks/mdb:doc_sources",
         "//blocks/metrics:doc_sources",
         "//blocks/placement:doc_sources",
+        "//blocks/rdma:doc_sources",
         "//client/cli-args:doc_sources",
         "//client/cnode:doc_sources",
         "//client/core:doc_sources",

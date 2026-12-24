@@ -1054,6 +1054,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-rdma"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
