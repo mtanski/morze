@@ -9,17 +9,36 @@
 use std::collections::HashSet;
 use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cnode::map::ProtectionSpec;
-use lfsnode::model::{AppendCommitMode, DirSettings, FsProtectionSpec};
+use cnode::map::{PoolId, ProtectionSpec};
+use cnode::ChunkId;
+use lfsnode::model::{AppendCommitMode, DirSettings, FsProtectionSpec, Inode};
 use morze_fs_client::{AppendHandle, AppendOpts, FsClient, FsClientError, FsClientPool};
 use raft_engine::env::{FileSystem, Handle, Permission, WriteExt};
 use thiserror::Error;
 
 /// Default LFS directory prefix under which `raft-engine` log files are stored.
 pub const DEFAULT_ROOT_PREFIX: &str = "/tikv-raft";
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_tmp_path(lfs_path: &str) -> String {
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{lfs_path}.tmp.{}.{seq}", std::process::id())
+}
+
+/// Clamp the size returned by `recover_unsealed_tail` to the committed,
+/// extent-backed boundary so corrupt metadata, empty extents, or missing/
+/// truncated unsealed tails never expose phantom bytes.
+fn clamp_recovered_size(recovered_size: u64, inode: &Inode) -> u64 {
+    let Some(last) = inode.extents.last() else {
+        return 0;
+    };
+    let extent_end = last.file_offset.saturating_add(last.len);
+    recovered_size.min(extent_end).min(inode.meta.size)
+}
 
 /// Default protection spec for Raft log chunks (`Replicate { n: 3, w: 2 }`).
 pub fn default_protection() -> ProtectionSpec {
@@ -258,11 +277,41 @@ impl MorzeRaftFs {
     }
 }
 
-struct WriteState {
+#[derive(Clone, Copy, Debug)]
+struct TailSnapshot {
+    file_offset: u64,
+    chunk_offset: u64,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    protection: ProtectionSpec,
+}
+
+impl TailSnapshot {
+    fn from_handle(h: &AppendHandle) -> Self {
+        Self {
+            file_offset: h.file_offset,
+            chunk_offset: h.chunk_offset,
+            pool_id: h.pool_id,
+            chunk_id: h.chunk_id,
+            protection: h.protection,
+        }
+    }
+}
+
+/// Writer-only RPC state guarded by `io_lock`.
+/// Strict lock order: `io_lock` (outer) -> `state` (inner). Never reverse.
+struct WriterIo {
     pinned_client: Option<FsClient>,
     append_handle: Option<AppendHandle>,
+}
+
+/// In-memory file state guarded briefly by `state`.
+/// Never held across any network RPC.
+struct WriteState {
     pending: Vec<u8>,
     flushed_len: usize,
+    generation: u64,
+    tail: Option<TailSnapshot>,
 }
 
 /// File handle for a Raft log file stored in Morze LFS.
@@ -275,6 +324,9 @@ pub struct MorzeRaftHandle {
     max_chunk_bytes: Option<u64>,
     read_only: bool,
     logical_size: AtomicUsize,
+    /// Serializes writers/truncates/syncs/rewrites. Readers never acquire this.
+    io_lock: Mutex<WriterIo>,
+    /// Brief in-memory metadata lock; never held across network RPCs.
     state: Mutex<WriteState>,
 }
 
@@ -305,43 +357,38 @@ impl MorzeRaftHandle {
         &self.local_path
     }
 
-    fn ensure_pinned_client(&self, st: &mut WriteState) -> IoResult<()> {
-        if st.pinned_client.is_none() {
+    fn ensure_pinned_client(&self, io: &mut WriterIo) -> IoResult<()> {
+        if io.pinned_client.is_none() {
             let anchor = self
                 .pool
                 .with_client(|c| Ok(c.anchor().clone()))
                 .map_err(to_io_err)?;
             let client = FsClient::from_anchor(&anchor).map_err(to_io_err)?;
-            st.pinned_client = Some(client);
+            io.pinned_client = Some(client);
         }
         Ok(())
     }
 
-    fn read_flushed_range(
+    fn read_flushed_range_with_tail(
         &self,
-        st: &mut WriteState,
+        flushed_len: usize,
+        tail: Option<TailSnapshot>,
         offset: usize,
         len: usize,
+        pinned: Option<&mut FsClient>,
     ) -> IoResult<Vec<u8>> {
-        if len == 0 || offset >= st.flushed_len {
+        if len == 0 || offset >= flushed_len {
             return Ok(Vec::new());
         }
-        let end = offset.saturating_add(len).min(st.flushed_len);
-        let tail_info = st.append_handle.as_ref().map(|h| {
-            (
-                h.file_offset as usize,
-                (h.file_offset.saturating_add(h.chunk_offset)) as usize,
-                h.pool_id,
-                h.chunk_id,
-                h.protection,
-            )
-        });
-        let Some((tail_start, tail_end, pool_id, chunk_id, protection)) = tail_info else {
+        let end = offset.saturating_add(len).min(flushed_len);
+        let Some(tail) = tail else {
             return self
                 .pool
                 .read_range_cached(&self.lfs_path, offset as u64, end - offset)
                 .map_err(to_io_err);
         };
+        let tail_start = tail.file_offset as usize;
+        let tail_end = tail.file_offset.saturating_add(tail.chunk_offset) as usize;
 
         let mut out = Vec::with_capacity(end - offset);
         if offset < tail_start {
@@ -368,48 +415,89 @@ impl MorzeRaftHandle {
                         format!("range read length {req_len} exceeds u32::MAX"),
                     )
                 })?;
-                self.ensure_pinned_client(st)?;
-                let client = st.pinned_client.as_mut().expect("pinned client set");
-                let tail_bytes = client
-                    .snode_mut()
-                    .get_range_protected(pool_id, chunk_id, chunk_off, req_len_u32, &protection)
-                    .map_err(|e| to_io_err(e.into()))?;
+                let tail_bytes = match pinned {
+                    Some(client) => client
+                        .snode_mut()
+                        .get_range_protected(
+                            tail.pool_id,
+                            tail.chunk_id,
+                            chunk_off,
+                            req_len_u32,
+                            &tail.protection,
+                        )
+                        .map_err(|e| to_io_err(e.into()))?,
+                    None => self
+                        .pool
+                        .with_client(|c| {
+                            c.snode_mut()
+                                .get_range_protected(
+                                    tail.pool_id,
+                                    tail.chunk_id,
+                                    chunk_off,
+                                    req_len_u32,
+                                    &tail.protection,
+                                )
+                                .map_err(Into::into)
+                        })
+                        .map_err(to_io_err)?,
+                };
                 out.extend_from_slice(&tail_bytes[..tail_bytes.len().min(req_len)]);
             }
         }
         Ok(out)
     }
 
-    fn rewrite_all(
-        &self,
-        st: &mut WriteState,
-        new_data: &[u8],
-    ) -> IoResult<()> {
-        self.ensure_pinned_client(st)?;
-        let client = st.pinned_client.as_mut().expect("pinned client set");
-        st.append_handle = None;
-        self.pool.invalidate(&self.lfs_path);
-        match client.stat(&self.lfs_path) {
-            Ok(_) => {
-                client.unlink_and_gc(&self.lfs_path).map_err(to_io_err)?;
-            }
-            Err(FsClientError::NotFound(_)) => {}
-            Err(e) => return Err(to_io_err(e)),
-        }
-        client
-            .create(&self.lfs_path, Some(self.file_settings()))
-            .map_err(to_io_err)?;
-        if !new_data.is_empty() {
-            let mut h = client
-                .open_append(&self.lfs_path, self.append_opts())
+    fn rewrite_all(&self, io: &mut WriterIo, new_data: &[u8]) -> IoResult<()> {
+        self.ensure_pinned_client(io)?;
+        let client = io.pinned_client.as_mut().expect("pinned client set");
+        let tmp_path = next_tmp_path(&self.lfs_path);
+
+        let result = (|| -> IoResult<Option<AppendHandle>> {
+            client
+                .create(&tmp_path, Some(self.file_settings()))
                 .map_err(to_io_err)?;
-            h.append(client, new_data).map_err(to_io_err)?;
-            st.append_handle = Some(h);
+            let handle = if new_data.is_empty() {
+                None
+            } else {
+                let mut h = client
+                    .open_append(&tmp_path, self.append_opts())
+                    .map_err(to_io_err)?;
+                h.append(client, new_data).map_err(to_io_err)?;
+                h.flush_meta(client).map_err(to_io_err)?;
+                Some(h)
+            };
+            client
+                .rename(&tmp_path, &self.lfs_path)
+                .map_err(to_io_err)?;
+            Ok(handle)
+        })();
+
+        let mut new_handle = match result {
+            Ok(h) => h,
+            Err(e) => {
+                // Best-effort cleanup so failed rewrites leave no orphan temp
+                // file and keep the original self.lfs_path intact.
+                let _ = client.unlink_and_gc(&tmp_path);
+                self.pool.invalidate(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        if let Some(ref mut h) = new_handle {
+            h.path = self.lfs_path.clone();
         }
-        st.pending.clear();
-        st.flushed_len = new_data.len();
+        let tail = new_handle.as_ref().map(TailSnapshot::from_handle);
+        io.append_handle = new_handle;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.clear();
+            st.flushed_len = new_data.len();
+            st.generation = st.generation.wrapping_add(1);
+            st.tail = tail;
+        }
         self.logical_size.store(new_data.len(), Ordering::Release);
         self.pool.invalidate(&self.lfs_path);
+        self.pool.invalidate(&tmp_path);
         Ok(())
     }
 
@@ -417,40 +505,86 @@ impl MorzeRaftHandle {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let total_size = st.flushed_len + st.pending.len();
-        if offset >= total_size {
-            return Ok(0);
-        }
-        let want_end = offset.saturating_add(buf.len()).min(total_size);
-        let want_len = want_end - offset;
-        let flushed_len = st.flushed_len;
+        // Snapshot metadata under `state`, release the lock for network I/O,
+        // and retry cleanly if a concurrent rewrite bumped `generation`.
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let (flushed_len, want_end, snap_gen, tail, pend_copy) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let flushed_len = st.flushed_len;
+                let total_size = flushed_len + st.pending.len();
+                if offset >= total_size {
+                    return Ok(0);
+                }
+                let want_end = offset.saturating_add(buf.len()).min(total_size);
+                if offset >= flushed_len {
+                    // Pure in-memory read from pending tail; no RPC needed.
+                    let pend_start = offset - flushed_len;
+                    let pend_end = want_end - flushed_len;
+                    let n = pend_end - pend_start;
+                    buf[..n].copy_from_slice(&st.pending[pend_start..pend_end]);
+                    return Ok(n);
+                }
+                let pend_copy = if want_end > flushed_len {
+                    let pend_end = want_end - flushed_len;
+                    st.pending[..pend_end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                (flushed_len, want_end, st.generation, st.tail, pend_copy)
+            };
 
-        let mut copied = 0usize;
-        if offset < flushed_len {
             let lfs_end = want_end.min(flushed_len);
             let lfs_len = lfs_end - offset;
-            // Read flushed portion (sealed prefix on lfsnode + unsealed tail on
-            // snode) while holding state lock so a concurrent truncate/rewrite
-            // cannot race with the offset window.
-            let data = self.read_flushed_range(&mut st, offset, lfs_len)?;
+            let data = match self.read_flushed_range_with_tail(
+                flushed_len,
+                tail,
+                offset,
+                lfs_len,
+                None,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    let cur_gen = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation;
+                    if cur_gen != snap_gen && attempt + 1 < MAX_ATTEMPTS {
+                        self.pool.invalidate(&self.lfs_path);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+
+            let cur_gen = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation;
+            if cur_gen != snap_gen && attempt + 1 < MAX_ATTEMPTS {
+                self.pool.invalidate(&self.lfs_path);
+                continue;
+            }
+
             let n = data.len().min(lfs_len);
             buf[..n].copy_from_slice(&data[..n]);
-            copied += n;
+            let mut copied = n;
             if n < lfs_len {
                 return Ok(copied);
             }
+            if !pend_copy.is_empty() {
+                let pend_n = pend_copy.len();
+                buf[copied..copied + pend_n].copy_from_slice(&pend_copy);
+                copied += pend_n;
+            }
+            return Ok(copied);
         }
-
-        if want_end > flushed_len {
-            let pend_start = offset.saturating_sub(flushed_len);
-            let pend_end = want_end - flushed_len;
-            let n = pend_end - pend_start;
-            buf[copied..copied + n].copy_from_slice(&st.pending[pend_start..pend_end]);
-            copied += n;
-        }
-        debug_assert_eq!(copied, want_len);
-        Ok(copied)
+        Err(IoError::new(
+            ErrorKind::Interrupted,
+            "concurrent rewrite interrupted read_at",
+        ))
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> IoResult<usize> {
@@ -463,40 +597,50 @@ impl MorzeRaftHandle {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let flushed_len = st.flushed_len;
-        let cur_len = flushed_len + st.pending.len();
-
-        if offset >= flushed_len {
-            // Fast sequential/tail path: append or overwrite inside pending buffer.
-            let rel = offset - flushed_len;
-            let end_rel = rel + buf.len();
-            if rel > st.pending.len() {
-                st.pending.resize(rel, 0);
+        let mut io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (flushed_len, cur_len, tail, pend_snapshot) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let flushed_len = st.flushed_len;
+            let cur_len = flushed_len + st.pending.len();
+            if offset >= flushed_len {
+                // Fast sequential/tail path: append or overwrite inside pending buffer.
+                let rel = offset - flushed_len;
+                let end_rel = rel + buf.len();
+                if rel > st.pending.len() {
+                    st.pending.resize(rel, 0);
+                }
+                if end_rel > st.pending.len() {
+                    st.pending.resize(end_rel, 0);
+                }
+                st.pending[rel..end_rel].copy_from_slice(buf);
+                let new_len = flushed_len + st.pending.len();
+                self.logical_size.store(new_len, Ordering::Release);
+                return Ok(buf.len());
             }
-            if end_rel > st.pending.len() {
-                st.pending.resize(end_rel, 0);
-            }
-            st.pending[rel..end_rel].copy_from_slice(buf);
-            let new_len = flushed_len + st.pending.len();
-            self.logical_size.store(new_len, Ordering::Release);
-            return Ok(buf.len());
-        }
+            (flushed_len, cur_len, st.tail, st.pending.clone())
+        };
 
         // Non-sequential write overlapping already-flushed prefix: read existing
-        // data, patch in memory, and replace the LFS file.
+        // data with `state` unlocked, patch in memory, and atomically replace.
         let new_len = cur_len.max(offset + buf.len());
         let mut full = vec![0u8; new_len];
         if flushed_len > 0 {
-            let existing = self.read_flushed_range(&mut st, 0, flushed_len)?;
+            self.ensure_pinned_client(&mut io)?;
+            let existing = self.read_flushed_range_with_tail(
+                flushed_len,
+                tail,
+                0,
+                flushed_len,
+                io.pinned_client.as_mut(),
+            )?;
             let copy_len = existing.len().min(flushed_len);
             full[..copy_len].copy_from_slice(&existing[..copy_len]);
         }
-        if !st.pending.is_empty() {
-            full[flushed_len..cur_len].copy_from_slice(&st.pending);
+        if !pend_snapshot.is_empty() {
+            full[flushed_len..cur_len].copy_from_slice(&pend_snapshot);
         }
         full[offset..offset + buf.len()].copy_from_slice(buf);
-        self.rewrite_all(&mut st, &full)?;
+        self.rewrite_all(&mut io, &full)?;
         Ok(buf.len())
     }
 }
@@ -509,28 +653,40 @@ impl Handle for MorzeRaftHandle {
                 "morze raft handle opened read-only",
             ));
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let flushed_len = st.flushed_len;
-        let cur = flushed_len + st.pending.len();
-        if offset == cur {
-            return Ok(());
-        }
-        if offset > cur {
-            st.pending.resize(offset - flushed_len, 0);
-            self.logical_size.store(offset, Ordering::Release);
-            return Ok(());
-        }
-        if offset >= flushed_len {
-            st.pending.truncate(offset - flushed_len);
-            self.logical_size.store(offset, Ordering::Release);
-            return Ok(());
-        }
+        let mut io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (flushed_len, tail) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let flushed_len = st.flushed_len;
+            let cur = flushed_len + st.pending.len();
+            if offset == cur {
+                return Ok(());
+            }
+            if offset > cur {
+                st.pending.resize(offset - flushed_len, 0);
+                self.logical_size.store(offset, Ordering::Release);
+                return Ok(());
+            }
+            if offset >= flushed_len {
+                st.pending.truncate(offset - flushed_len);
+                self.logical_size.store(offset, Ordering::Release);
+                return Ok(());
+            }
+            (flushed_len, st.tail)
+        };
 
-        // Truncate shrinks into already-flushed bytes.
+        // Truncate shrinks into already-flushed bytes: read prefix with `state`
+        // unlocked, then atomically replace the LFS file.
         let prefix = if offset == 0 {
             Vec::new()
         } else {
-            self.read_flushed_range(&mut st, 0, offset)?
+            self.ensure_pinned_client(&mut io)?;
+            self.read_flushed_range_with_tail(
+                flushed_len,
+                tail,
+                0,
+                offset,
+                io.pinned_client.as_mut(),
+            )?
         };
         if prefix.len() < offset {
             return Err(IoError::new(
@@ -538,7 +694,7 @@ impl Handle for MorzeRaftHandle {
                 format!("short read during truncate: need {offset}, got {}", prefix.len()),
             ));
         }
-        self.rewrite_all(&mut st, &prefix)
+        self.rewrite_all(&mut io, &prefix)
     }
 
     fn file_size(&self) -> IoResult<usize> {
@@ -549,42 +705,44 @@ impl Handle for MorzeRaftHandle {
         if self.read_only {
             return Ok(());
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending.is_empty() {
-            return Ok(());
-        }
-        let pending = std::mem::take(&mut st.pending);
-        let res = (|| -> IoResult<()> {
-            self.ensure_pinned_client(&mut st)?;
-            let WriteState {
-                pinned_client,
-                append_handle,
-                flushed_len,
-                ..
-            } = &mut *st;
-            let client = pinned_client.as_mut().expect("pinned client set");
-            if append_handle.is_none() {
-                let h = client
-                    .open_append(&self.lfs_path, self.append_opts())
-                    .map_err(to_io_err)?;
-                *append_handle = Some(h);
+        let mut io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.pending.is_empty() {
+                return Ok(());
             }
-            let h = append_handle.as_mut().expect("append handle set");
-            // 1-RTT fast path: append directly to snode quorum with zero
-            // lfsnode flush_meta RPCs. Unsealed tail length is recovered via
-            // seal_replicated on cold reopen.
-            h.append(client, &pending).map_err(to_io_err)?;
-            *flushed_len += pending.len();
-            Ok(())
-        })();
-        if res.is_err() {
-            // Put unsent bytes back so callers see consistent state.
-            let mut restored = pending;
-            restored.extend_from_slice(&st.pending);
-            st.pending = restored;
-            return res;
+            // Keep `st.pending` intact in `state` while the RPC is in flight so
+            // concurrent readers still observe the exact bytes without blocking.
+            st.pending.clone()
+        };
+
+        self.ensure_pinned_client(&mut io)?;
+        let WriterIo {
+            pinned_client,
+            append_handle,
+        } = &mut *io;
+        let client = pinned_client.as_mut().expect("pinned client set");
+        if append_handle.is_none() {
+            let h = client
+                .open_append(&self.lfs_path, self.append_opts())
+                .map_err(to_io_err)?;
+            *append_handle = Some(h);
         }
-        self.logical_size.store(st.flushed_len, Ordering::Release);
+        let h = append_handle.as_mut().expect("append handle set");
+        // 1-RTT fast path: append directly to snode quorum with zero
+        // lfsnode flush_meta RPCs. Unsealed tail length is recovered via
+        // seal_replicated on cold reopen.
+        h.append(client, &pending).map_err(to_io_err)?;
+        let tail = Some(TailSnapshot::from_handle(h));
+
+        let new_flushed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.clear();
+            st.flushed_len += pending.len();
+            st.tail = tail;
+            st.flushed_len
+        };
+        self.logical_size.store(new_flushed, Ordering::Release);
         Ok(())
     }
 }
@@ -689,6 +847,7 @@ impl FileSystem for MorzeRaftFs {
             .map_err(to_io_err)?;
         Self::create_local_stub(&local_path)?;
 
+        let tail = Some(TailSnapshot::from_handle(&append_handle));
         Ok(MorzeRaftHandle {
             pool: Arc::clone(&self.pool),
             lfs_path,
@@ -698,11 +857,15 @@ impl FileSystem for MorzeRaftFs {
             max_chunk_bytes: self.max_chunk_bytes,
             read_only: false,
             logical_size: AtomicUsize::new(0),
-            state: Mutex::new(WriteState {
+            io_lock: Mutex::new(WriterIo {
                 pinned_client: Some(writer_client),
                 append_handle: Some(append_handle),
+            }),
+            state: Mutex::new(WriteState {
                 pending: Vec::new(),
                 flushed_len: 0,
+                generation: 0,
+                tail,
             }),
         })
     }
@@ -712,8 +875,10 @@ impl FileSystem for MorzeRaftFs {
         let lfs_path = self.map_path(&local_path);
         let mut client = self.pool.acquire().map_err(to_io_err)?;
         let recovered_size = client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?;
+        let inode = client.stat(&lfs_path).map_err(to_io_err)?;
+        let clamped_size = clamp_recovered_size(recovered_size, &inode);
         self.pool.invalidate(&lfs_path);
-        let size = usize::try_from(recovered_size)
+        let size = usize::try_from(clamped_size)
             .map_err(|_| IoError::new(ErrorKind::InvalidData, "file size exceeds usize"))?;
 
         Ok(MorzeRaftHandle {
@@ -725,11 +890,15 @@ impl FileSystem for MorzeRaftFs {
             max_chunk_bytes: self.max_chunk_bytes,
             read_only: perm == Permission::ReadOnly,
             logical_size: AtomicUsize::new(size),
-            state: Mutex::new(WriteState {
+            io_lock: Mutex::new(WriterIo {
                 pinned_client: None,
                 append_handle: None,
+            }),
+            state: Mutex::new(WriteState {
                 pending: Vec::new(),
                 flushed_len: size,
+                generation: 0,
+                tail: None,
             }),
         })
     }
@@ -803,6 +972,19 @@ impl FileSystem for MorzeRaftFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lfsnode::model::{FileExtent, InodeMeta};
+
+    fn test_extent(file_offset: u64, len: u64, sealed: bool) -> FileExtent {
+        FileExtent {
+            file_offset,
+            len,
+            pool_id: 1,
+            chunk_id: 42,
+            chunk_offset: 0,
+            protection: FsProtectionSpec::Replicate { n: 3, w: 2 },
+            sealed,
+        }
+    }
 
     #[test]
     fn normalize_prefix_cases() {
@@ -810,5 +992,45 @@ mod tests {
         assert_eq!(normalize_prefix("/"), "/");
         assert_eq!(normalize_prefix("tikv-raft"), "/tikv-raft");
         assert_eq!(normalize_prefix("/tikv-raft/"), "/tikv-raft");
+    }
+
+    #[test]
+    fn next_tmp_path_is_sibling_and_unique() {
+        let a = next_tmp_path("/tikv-raft/00000001.raftlog");
+        let b = next_tmp_path("/tikv-raft/00000001.raftlog");
+        assert_ne!(a, b);
+        assert!(a.starts_with("/tikv-raft/00000001.raftlog.tmp."));
+        assert!(b.starts_with("/tikv-raft/00000001.raftlog.tmp."));
+        assert_eq!(a.rfind('/'), "/tikv-raft/00000001.raftlog".rfind('/'));
+    }
+
+    #[test]
+    fn clamp_recovered_size_invariants() {
+        // Empty extents must never expose phantom bytes even if meta.size is corrupt.
+        let mut empty = Inode::new_file(2, 1, InodeMeta::new(0, 0, 0o644, 0), None);
+        empty.meta.size = 4096;
+        assert_eq!(clamp_recovered_size(4096, &empty), 0);
+
+        // Sealed extent matches committed size exactly.
+        let mut sealed = Inode::new_file(3, 1, InodeMeta::new(0, 0, 0o644, 0), None);
+        sealed.meta.size = 1024;
+        sealed.extents.push(test_extent(0, 1024, true));
+        assert_eq!(clamp_recovered_size(1024, &sealed), 1024);
+
+        // Phantom recovered_size beyond extent end is clamped.
+        assert_eq!(clamp_recovered_size(2048, &sealed), 1024);
+
+        // Unsealed missing/truncated tail where meta.size exceeds extent end is clamped.
+        let mut unsealed = Inode::new_file(4, 1, InodeMeta::new(0, 0, 0o644, 0), None);
+        unsealed.meta.size = 4096;
+        unsealed.extents.push(test_extent(512, 0, false));
+        assert_eq!(clamp_recovered_size(4096, &unsealed), 512);
+
+        // Valid sealed multi-extent file uses last extent end.
+        let mut multi = Inode::new_file(5, 1, InodeMeta::new(0, 0, 0o644, 0), None);
+        multi.meta.size = 3072;
+        multi.extents.push(test_extent(0, 1024, true));
+        multi.extents.push(test_extent(1024, 2048, true));
+        assert_eq!(clamp_recovered_size(3072, &multi), 3072);
     }
 }
