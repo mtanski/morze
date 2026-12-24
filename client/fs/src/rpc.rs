@@ -184,8 +184,9 @@ impl FsClient {
         payload: &[u8],
     ) -> Result<Vec<u8>, FsClientError> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.sessions.entry(addr) {
-            let session =
+            let mut session =
                 open_udp_session(addr, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None)?;
+            session.set_auth_token(crate::async_helpers::anchor_auth_bytes(&self.anchor));
             e.insert(session);
         }
         let session = self.sessions.get_mut(&addr).expect("session inserted");

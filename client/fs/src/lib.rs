@@ -19,6 +19,7 @@ pub use data_io::{AppendHandle, AppendOpts, ReadHandle};
 pub use fiber::{FiberFsClient, FiberFsReactor, FsFiberOp, FsFiberOutcome};
 pub use locks_gc::{PendingGcEntry, PENDING_GC_PREFIX};
 pub use log_adapter::LfsManifestStore;
+pub use morze_snode_client::{RdmaClientConfig, RdmaHostMode, RemoteMrSlice};
 pub use pool::{CachedFile, FsClientPool, PooledFsClient};
 #[cfg(feature = "tokio")]
 pub use tokio_client::TokioFsClient;
@@ -169,6 +170,32 @@ impl FsClient {
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
         self
+    }
+
+    /// Enable RDMA on the underlying [`SnodeClient`] (builder form).
+    pub fn with_rdma(mut self, cfg: RdmaClientConfig) -> Self {
+        self.snode.enable_rdma(cfg);
+        self
+    }
+
+    /// Enable or replace the RDMA configuration on the underlying [`SnodeClient`].
+    pub fn enable_rdma(&mut self, cfg: RdmaClientConfig) {
+        self.snode.enable_rdma(cfg);
+    }
+
+    /// Disconnect cached QPs and disable RDMA on the underlying [`SnodeClient`].
+    pub fn disable_rdma(&mut self) {
+        self.snode.disable_rdma();
+    }
+
+    /// Return the configured [`RdmaClientConfig`], if RDMA is enabled.
+    pub fn rdma_config(&self) -> Option<&RdmaClientConfig> {
+        self.snode.rdma_config()
+    }
+
+    /// Return `true` when the underlying verbs RDMA device is open and active.
+    pub fn rdma_active(&self) -> bool {
+        self.snode.rdma_state().is_some()
     }
 
     /// Return this client's cluster [`Anchor`].
@@ -461,5 +488,53 @@ mod tests {
             }
         }
         assert!(data_io::ensure_replicate_for_append(&ProtectionSpec::Replicate { n: 3, w: 2 }).is_ok());
+    }
+
+    #[test]
+    fn fs_client_and_pool_rdma_config_helpers() {
+        let anchor = Anchor {
+            cluster_uuid: 1,
+            peers: vec![cnode::wire::AnchorPeer {
+                id: 1,
+                addr: "127.0.0.1:9000".to_string(),
+                raft_secret: None,
+            }],
+            auth_token: None,
+            raft_token: None,
+        };
+        let cfg = RdmaClientConfig::new("nonexistent_dev_test")
+            .with_host_mode(RdmaHostMode::Auto)
+            .with_max_outstanding_ops(4)
+            .with_max_outstanding_bytes(4096);
+        let pool = FsClientPool::from_anchor(anchor.clone(), 2).with_rdma(cfg.clone());
+        assert_eq!(pool.rdma_config(), Some(&cfg));
+
+        let cnode = CnodeClient::from_anchor(&anchor).expect("cnode client");
+        let snode =
+            SnodeClient::from_map(&anchor, cnode::map::ClusterMap::new(1)).expect("snode client");
+        let mut fs = FsClient {
+            anchor,
+            cnode,
+            snode,
+            nodes: BTreeMap::new(),
+            node_lanes: BTreeMap::new(),
+            shard_owners: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            chunk_alloc: ChunkIdAllocator::new(ChunkKind::DataExtent),
+            client_id: 1,
+            next_req_id: 1,
+        };
+        assert!(fs.rdma_config().is_none());
+        assert!(!fs.rdma_active());
+
+        fs.enable_rdma(cfg.clone());
+        assert_eq!(fs.rdma_config(), Some(&cfg));
+        assert!(!fs.rdma_active());
+        fs.disable_rdma();
+        assert!(fs.rdma_config().is_none());
+
+        let fs2 = fs.with_rdma(cfg.clone());
+        assert_eq!(fs2.rdma_config(), Some(&cfg));
     }
 }

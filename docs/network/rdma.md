@@ -268,10 +268,10 @@ builds without `libibverbs-dev` / `rdma-core` stay unchanged.
   transfers exceeding a configurable threshold (e.g., 64 KiB), falling back
   transparently to Shinkansen chunk RPCs when RDMA is unavailable or disabled.
 
-## 6. GPUDirect RDMA (Planned: `client/gpu-rdma` / `morze-gpu-rdma`)
+## 6. GPUDirect RDMA (`client/gpu-rdma` / `morze-gpu-rdma`)
 
-A planned opt-in crate `client/gpu-rdma` (package name `morze-gpu-rdma`, not
-yet present on this branch) enables GPU VRAM <-> `snode` HCA transfers. Direct
+The opt-in crate `client/gpu-rdma` (package name `morze-gpu-rdma`) enables
+GPU VRAM <-> `snode` HCA transfers. Direct
 device-to-HCA transfer without host staging requires `dmabuf` or
 `nvidia-peermem` registration (`GpuRdmaMode::Strict`); otherwise,
 `GpuRdmaMode::AllowHostStaging` stages payloads through pinned host RAM.
@@ -281,9 +281,10 @@ device-to-HCA transfer without host staging requires `dmabuf` or
 `morze-gpu-rdma` has no build-time dependency on `nvcc`, `cuda.h`, or
 `libcudart`. It loads `libcuda.so.1` dynamically at runtime via `dlopen` /
 `dlsym` and resolves only the required CUDA Driver API symbols (such as
-`cuMemGetHandleForAddressRange`, `cuDeviceGetAttribute`, `cuDeviceGetPCIBusId`,
-and stream event queries). Machines without CUDA drivers still compile the
-workspace cleanly and fail gracefully only if GPU RDMA is requested at runtime.
+`cuMemGetHandleForAddressRange`, `cuDeviceGetPCIBusId`, `cuStreamSynchronize`,
+`cuPointerGetAttribute`, `cuMemAlloc_v2`, and `cuMemHostAlloc`). Machines
+without CUDA drivers still compile the workspace cleanly and fail gracefully
+only if GPU RDMA is requested at runtime.
 
 ### 6.2 Memory Registration Paths
 
@@ -304,8 +305,10 @@ pub enum GpuRdmaMode {
     /// Fail immediately if neither dmabuf nor nvidia-peermem succeeds.
     /// No silent CPU bounce buffers.
     Strict,
-    /// Permit staging through pinned host RAM when true GPUDirect is
-    /// unavailable (e.g., rdma_rxe SoftRoCE, CI, or dev workstations).
+    /// Permit staging through pinned host RAM (falling back to a bounded
+    /// pageable `Vec<u8>` if `cuMemHostAlloc` is unavailable) when true
+    /// GPUDirect is unavailable (e.g., rdma_rxe SoftRoCE, CI, or dev
+    /// workstations).
     AllowHostStaging,
 }
 ```
@@ -317,10 +320,16 @@ Calling `ibv_reg_dmabuf_mr` or `ibv_reg_mr` on every I/O is prohibitively slow.
 `(dev_ptr, len, generation)`, preventing stale registrations from aliasing a
 reused CUDA device virtual address after a free/realloc cycle. The pool tracks
 active reference counts for in-flight RPCs, enforces a configurable `max_bytes`
-byte cap with LRU eviction of idle entries, and exposes `evict(dev_ptr)` so
-callers can explicitly invalidate and deregister idle entries for a freed
-device allocation (failing or deferring if an entry still holds active
-in-flight references).
+byte cap with LRU eviction of idle entries, and exposes `evict(backend, dev_ptr)` (and `evict_key(backend, dev_ptr, len, generation)`)
+so callers can explicitly invalidate and deregister idle entries for a freed
+device allocation (failing with `MrInUse` if an entry still holds active
+in-flight references, and calling `dereg_mr` before removing the entry so
+deregistration errors never leak handles). Callers using the convenience
+`GpuSnodeClient` / `GpuFsClient` methods (which register at generation `0`)
+must call `evict_ptr(dev_ptr)` before freeing or reallocating that device
+address. Dropping a non-empty `GpuMrPool` increments
+`gpu_mr_pool_leak_count()` and panics (unless already unwinding) to catch
+missing `deregister_all` calls.
 
 ### 6.5 CUDA Stream Synchronization Ordering
 
@@ -349,7 +358,7 @@ Erasure-coded and Uniform LRC pools (`ProtectionSpec::Ec`, `ProtectionSpec::Unif
 - **Host-memory RDMA with per-shard UDP fallback**: Standard `put_ec`, `get_ec`, `put_ulrc`, `get_ulrc`, and `get_range_ulrc` use the pre-registered host `MrPool` (`try_rdma_get_to_vec`, `try_rdma_get_range_to_vec`, `try_rdma_put_from_slice`) and fall back transparently to `shinkansen` UDP on transport/QP/slot/`CODE_RDMA_FAILED`/`CODE_UNKNOWN_OP`/`CODE_OVERLOADED` errors (propagating `CODE_STALE_EPOCH`, `CODE_NOT_FOUND`, `CODE_SEALED`, `CODE_OFFSET_MISMATCH`).
 - **Write guards**: `put_from_mr` and `append_from_mr` explicitly return `RdmaFallbackRequired` for EC/ULRC since parity encoding runs on the host CPU.
 - **Bulk MR slot allocation**: `MrPool::lease_n` and `MrPool::release_n` provide atomic batched slot acquisition and release for multi-shard fan-out (rolling back on `PoolExhausted` or foreign-pool errors).
-- **GPU-RDMA fallback & partial CPU recovery**: Under `GpuRdmaMode::AllowHostStaging`, `GpuSnodeClient::{get_into_gpu, get_range_into_gpu, put_from_gpu}` and `GpuFsClient::{read_file_into_gpu, read_at_into_gpu}` catch fallback-eligible errors and delegate to host-staged `get_protected`/`get_range_protected`/`put_protected`. `recover_missing_spans_on_cpu` + `copy_recovered_spans_to_gpu` allow reconstructing only missing spans on CPU (local-XOR for ULRC or RS decode for EC) instead of re-fetching healthy spans.
+- **GPU-RDMA fallback & partial CPU recovery**: Under `GpuRdmaMode::AllowHostStaging`, `GpuSnodeClient::{get_into_gpu, get_range_into_gpu, put_from_gpu, append_from_gpu}` and `GpuFsClient::{read_file_into_gpu, read_at_into_gpu, write_from_gpu, append_from_gpu}` delegate to host-staged transfers when direct GPU registration is unavailable (read paths also fall back on fallback-eligible errors; `GpuFsClient::write_from_gpu` never retries via `write_append` after `open_append` / `append_from_mr` has started). `recover_missing_spans_on_cpu` + `copy_recovered_spans_to_gpu` allow reconstructing only missing spans on CPU (local-XOR for ULRC or RS decode for EC) instead of re-fetching healthy spans.
 - **Validation**: `MockRdmaBackend` scatter-gather unit tests cover both healthy (including `wc.byte_len == 0`) and degraded EC/ULRC range reads; SoftRoCE (`rdma_rxe`) / real-HCA hardware validation remains optional.
 
 ## 8. Testing Strategy and Formal Verification
@@ -357,7 +366,7 @@ Erasure-coded and Uniform LRC pools (`ProtectionSpec::Ec`, `ProtectionSpec::Unif
 ### 8.1 Automated and Hardware Test Layers
 
 1. **Unit tests with `MockRdmaBackend`** (`blocks/rdma/tests/rdma_tests.rs`
-   and planned `snode` / `client/gpu-rdma` test suites):
+   and `snode` / `client/gpu-rdma` test suites):
    Deterministic in-process mock implementing the RDMA verb trait validates QP
    state transitions, `map_epoch` fencing, CRC32C mismatch rejection, slot
    exhaustion, `dereg_mr` busy refcounting, `OP_RDMA_DISCONNECT` cleanup, and

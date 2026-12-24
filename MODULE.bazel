@@ -61,6 +61,7 @@ crate.from_cargo(
         "//client/cnode:Cargo.toml",
         "//client/core:Cargo.toml",
         "//client/fs:Cargo.toml",
+        "//client/gpu-rdma:Cargo.toml",
         "//client/morze-ctl:Cargo.toml",
         "//client/snode:Cargo.toml",
         "//cnode:Cargo.toml",

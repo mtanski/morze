@@ -955,6 +955,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-gpu-rdma"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "morze-cnode-proto",
+ "morze-ec",
+ "morze-fs-client",
+ "morze-rdma",
+ "morze-snode-client",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "morze-http"
 version = "0.1.0"
 dependencies = [

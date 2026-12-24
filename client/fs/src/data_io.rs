@@ -78,7 +78,9 @@ impl AppendHandle {
         if self.commit_mode == AppendCommitMode::PerFlush {
             self.flush_meta(fs)?;
         }
-        Ok(self.file_offset + self.chunk_offset)
+        self.file_offset
+            .checked_add(self.chunk_offset)
+            .ok_or_else(|| FsClientError::Fs("append handle offset overflow".to_string()))
     }
 
     /// Commit any unpersisted tail length growth to `lfsnode`.
@@ -226,6 +228,108 @@ impl ReadHandle {
     ) -> Result<Vec<u8>, FsClientError> {
         read_extents_range(fs, &self.inode.extents, self.inode.meta.size, offset, len)
     }
+
+    /// Read up to `dst.len` bytes starting at `offset` directly into caller-owned
+    /// registered memory `dst` via pipelined RDMA.
+    ///
+    /// Performs zero `lfsnode` RPCs per call. Returns `0` if `offset >= self.size()`
+    /// or `dst.len == 0`. For automatic host-RAM RDMA with transparent UDP/EC
+    /// recovery fallback, use [`Self::read_at`] with [`FsClient::with_rdma`].
+    pub fn read_at_into_mr(
+        &self,
+        fs: &mut FsClient,
+        offset: u64,
+        dst: morze_snode_client::RemoteMrSlice,
+    ) -> Result<usize, FsClientError> {
+        if offset >= self.inode.meta.size || dst.len == 0 {
+            return Ok(0);
+        }
+        let end = offset
+            .saturating_add(dst.len as u64)
+            .min(self.inode.meta.size);
+        let mut reqs = Vec::new();
+        let mut meta = Vec::new();
+
+        for ext in &self.inode.extents {
+            if ext.len == 0 {
+                continue;
+            }
+            let ext_start = ext.file_offset;
+            let ext_end = ext.file_offset.checked_add(ext.len).ok_or_else(|| {
+                FsClientError::Fs(format!("extent file range overflow for chunk {}", ext.chunk_id))
+            })?;
+            if ext_end <= offset || ext_start >= end {
+                continue;
+            }
+            let req_start = offset.max(ext_start);
+            let req_end = end.min(ext_end);
+            let rel_off = req_start - ext_start;
+            let chunk_off = ext.chunk_offset.checked_add(rel_off).ok_or_else(|| {
+                FsClientError::Fs(format!(
+                    "extent chunk offset overflow for chunk {}",
+                    ext.chunk_id
+                ))
+            })?;
+            let req_len = (req_end - req_start) as usize;
+            let dst_off = req_start - offset;
+            let slice_addr = dst.addr.checked_add(dst_off).ok_or_else(|| {
+                FsClientError::Fs(format!(
+                    "destination MR address overflow for chunk {}",
+                    ext.chunk_id
+                ))
+            })?;
+            reqs.push(morze_snode_client::RdmaExtentReadReq {
+                pool_id: ext.pool_id,
+                chunk_id: ext.chunk_id,
+                chunk_offset: chunk_off,
+                dst: morze_snode_client::RemoteMrSlice {
+                    addr: slice_addr,
+                    len: req_len,
+                    rkey: dst.rkey,
+                },
+                protection: fs_prot_to_snode(&ext.protection),
+                orig_len_hint: extent_orig_len_hint(ext),
+            });
+            meta.push((ext.chunk_id, chunk_off, req_len));
+        }
+
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        let outcomes = fs.snode.get_extents_into_mr_pipelined(&reqs)?;
+        let mut total_read = 0usize;
+        for (outcome, (chunk_id, chunk_off, req_len)) in outcomes.into_iter().zip(meta) {
+            let got = match outcome {
+                morze_snode_client::RdmaExtentReadOutcome::Complete(n) => n,
+                morze_snode_client::RdmaExtentReadOutcome::PartialStriped(_) => {
+                    return Err(FsClientError::Snode(
+                        morze_snode_client::SnodeClientError::RdmaFallbackRequired(format!(
+                            "striped RDMA read partial for chunk {chunk_id}"
+                        )),
+                    ));
+                }
+            };
+            if got < req_len {
+                return Err(FsClientError::Fs(format!(
+                    "chunk {chunk_id} too short at offset {chunk_off}: need {req_len}, got {got}",
+                )));
+            }
+            total_read = total_read.checked_add(req_len).ok_or_else(|| {
+                FsClientError::Fs("RDMA read total byte count overflow".to_string())
+            })?;
+        }
+        Ok(total_read)
+    }
+}
+
+/// Return a safe logical chunk length hint for unshared sealed `DataExtent`s
+/// starting at `chunk_offset == 0` (skips the `MZEC` header probe RTT).
+pub(crate) fn extent_orig_len_hint(ext: &FileExtent) -> Option<u64> {
+    (ext.sealed
+        && !ext.shared
+        && ext.chunk_offset == 0
+        && cnode::chunk_kind(ext.chunk_id) == cnode::ChunkKind::DataExtent)
+        .then_some(ext.len)
 }
 
 pub(crate) fn ensure_replicate_for_append(protection: &ProtectionSpec) -> Result<(), FsClientError> {
@@ -235,6 +339,21 @@ pub(crate) fn ensure_replicate_for_append(protection: &ProtectionSpec) -> Result
         )));
     }
     Ok(())
+}
+
+pub(crate) fn validate_tail_protection(
+    path: &str,
+    requested: Option<&ProtectionSpec>,
+    stored: &ProtectionSpec,
+) -> Result<(), FsClientError> {
+    if let Some(req) = requested {
+        if req != stored {
+            return Err(FsClientError::Fs(format!(
+                "open_append protection mismatch on unsealed tail extent of '{path}': requested {req:?}, stored {stored:?}"
+            )));
+        }
+    }
+    ensure_replicate_for_append(stored)
 }
 
 pub(crate) fn read_extents_range(
@@ -405,14 +524,13 @@ impl FsClient {
 
         if let Some(tail) = cur.extents.last() {
             if !tail.sealed {
-                let tail_prot = opts
-                    .protection
-                    .unwrap_or_else(|| fs_prot_to_snode(&tail.protection));
-                let tail_fs_prot = snode_prot_to_fs(&tail_prot);
+                let stored_prot = fs_prot_to_snode(&tail.protection);
+                validate_tail_protection(path, opts.protection.as_ref(), &stored_prot)?;
+                let tail_fs_prot = tail.protection.clone();
                 let actual_len =
                     match self
                         .snode
-                        .get_replicated(tail.pool_id, tail.chunk_id, &tail_prot)
+                        .get_replicated(tail.pool_id, tail.chunk_id, &stored_prot)
                     {
                         Ok(bytes) => bytes.len() as u64,
                         Err(ref e) if is_not_found_snode_err(e) => 0,
@@ -425,7 +543,7 @@ impl FsClient {
                     inode,
                     pool_id: tail.pool_id,
                     chunk_id: tail.chunk_id,
-                    protection: tail_prot,
+                    protection: stored_prot,
                     fs_protection: tail_fs_prot,
                     commit_mode,
                     max_chunk_bytes,
@@ -679,6 +797,39 @@ impl FsClient {
         Ok(out)
     }
 
+    /// Read the full file at `path` directly into caller-owned registered memory
+    /// `dst` via RDMA.
+    ///
+    /// Opens a short-lived [`ReadHandle`] and delegates to
+    /// [`ReadHandle::read_at_into_mr`]. For automatic host-RAM RDMA with
+    /// transparent UDP/EC recovery fallback, use [`Self::read_file`] with
+    /// [`Self::with_rdma`].
+    pub fn read_file_into_mr(
+        &mut self,
+        path: &str,
+        dst: morze_snode_client::RemoteMrSlice,
+    ) -> Result<usize, FsClientError> {
+        let handle = self.open_read(path)?;
+        handle.read_at_into_mr(self, 0, dst)
+    }
+
+    /// Read up to `dst.len` bytes of `path` starting at `offset` directly into
+    /// caller-owned registered memory `dst` via RDMA.
+    ///
+    /// Opens a short-lived [`ReadHandle`] and delegates to
+    /// [`ReadHandle::read_at_into_mr`]. For automatic host-RAM RDMA with
+    /// transparent UDP/EC recovery fallback, use [`ReadHandle::read_at`] with
+    /// [`Self::with_rdma`].
+    pub fn read_at_into_mr(
+        &mut self,
+        path: &str,
+        offset: u64,
+        dst: morze_snode_client::RemoteMrSlice,
+    ) -> Result<usize, FsClientError> {
+        let handle = self.open_read(path)?;
+        handle.read_at_into_mr(self, offset, dst)
+    }
+
     /// Re-encode a sealed file in-place to `target_protection`:
     /// 1. Stat the file and verify all existing extents are sealed.
     /// 2. Read the file's logical bytes from `snode`.
@@ -789,5 +940,31 @@ impl FsClient {
 
         self.gc_replaced_extents(&old_extents)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_append_tail_protection_rejects_mismatch_and_ec() {
+        let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let rep33 = ProtectionSpec::Replicate { n: 3, w: 3 };
+        let ec42 = ProtectionSpec::Ec {
+            k: 4,
+            m: 2,
+            stripe_unit: 4096,
+        };
+
+        assert!(validate_tail_protection("/f", None, &rep32).is_ok());
+        assert!(validate_tail_protection("/f", Some(&rep32), &rep32).is_ok());
+        let mismatch = validate_tail_protection("/f", Some(&rep33), &rep32).unwrap_err();
+        assert!(
+            matches!(mismatch, FsClientError::Fs(ref msg) if msg.contains("protection mismatch")),
+            "unexpected error: {mismatch:?}"
+        );
+        assert!(validate_tail_protection("/f", Some(&ec42), &rep32).is_err());
+        assert!(validate_tail_protection("/f", None, &ec42).is_err());
     }
 }

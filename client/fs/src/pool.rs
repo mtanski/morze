@@ -35,6 +35,7 @@ struct PoolState {
 pub struct FsClientPool {
     anchor: Anchor,
     max_clients: usize,
+    rdma_config: Option<morze_snode_client::RdmaClientConfig>,
     state: Mutex<PoolState>,
     available: Condvar,
     cache: RwLock<HashMap<String, Arc<CachedFile>>>,
@@ -93,6 +94,7 @@ impl FsClientPool {
         Self {
             anchor,
             max_clients: max_clients.max(1),
+            rdma_config: None,
             state: Mutex::new(PoolState {
                 idle: Vec::new(),
                 created: 0,
@@ -100,6 +102,17 @@ impl FsClientPool {
             available: Condvar::new(),
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Enable RDMA on every [`FsClient`] lazily created by this pool.
+    pub fn with_rdma(mut self, cfg: morze_snode_client::RdmaClientConfig) -> Self {
+        self.rdma_config = Some(cfg);
+        self
+    }
+
+    /// Return the configured [`morze_snode_client::RdmaClientConfig`], if set.
+    pub fn rdma_config(&self) -> Option<&morze_snode_client::RdmaClientConfig> {
+        self.rdma_config.as_ref()
     }
 
     /// Acquire an [`FsClient`] from the pool, creating one lazily if below
@@ -117,7 +130,10 @@ impl FsClientPool {
                 state.created += 1;
                 drop(state);
                 match FsClient::from_anchor(&self.anchor) {
-                    Ok(client) => {
+                    Ok(mut client) => {
+                        if let Some(ref cfg) = self.rdma_config {
+                            client.enable_rdma(cfg.clone());
+                        }
                         return Ok(PooledFsClient {
                             pool: self,
                             client: Some(client),

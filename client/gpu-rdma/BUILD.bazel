@@ -1,0 +1,91 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+rust_library(
+    name = "gpu-rdma",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_name = "morze_gpu_rdma",
+    edition = "2021",
+    deps = [
+        "//blocks/ec",
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+        "//proto/lfsnode",
+        "@crates//:libloading",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "gpu_rdma_unit_test",
+    crate = ":gpu-rdma",
+)
+
+morze_integration_test(
+    name = "gpu_rdma_tests",
+    srcs = ["tests/gpu_rdma_tests.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    deps = [
+        ":gpu-rdma",
+        "//blocks/ec",
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+    ],
+)
+
+morze_integration_test(
+    name = "gpu_cluster_e2e",
+    srcs = ["tests/gpu_cluster_e2e.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+        "//snode:snode-fsck",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_FSCK_BIN": "$(rootpath //snode:snode-fsck)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = [
+        "gpu",
+        "rdma",
+    ],
+    deps = [
+        ":gpu-rdma",
+        "//blocks/ec",
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+    ],
+)
