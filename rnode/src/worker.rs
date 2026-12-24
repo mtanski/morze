@@ -2,10 +2,10 @@
 
 use cnode::placement::{chunk_pg, rank_drives};
 use cnode::{ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec};
-use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, RsCodec};
+use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, EcError, RsCodec};
 
 use crate::model::{RepairJob, RepairTarget};
-use crate::queue::{claim_next_job, complete_job, RepairCoord, RepairError};
+use crate::queue::{claim_next_job, complete_job, mark_unrecoverable, RepairCoord, RepairError};
 
 /// Storage abstraction used by `RepairWorker` (real `snode` RPC or simulator store).
 pub trait RepairStore {
@@ -80,9 +80,17 @@ impl RepairWorker {
             return Ok(None);
         };
 
-        let repaired_chunks = self.execute_job(&job, coord, store)?;
-        let completed = complete_job(coord, &job.job_id, job.lease_epoch, repaired_chunks)?;
-        Ok(Some(completed))
+        match self.execute_job(&job, coord, store) {
+            Ok(repaired_chunks) => {
+                let completed = complete_job(coord, &job.job_id, job.lease_epoch, repaired_chunks)?;
+                Ok(Some(completed))
+            }
+            Err(RepairError::Unrecoverable(_, reason)) => {
+                let marked = mark_unrecoverable(coord, &job.job_id, job.lease_epoch, reason)?;
+                Ok(Some(marked))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn execute_job<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
@@ -93,12 +101,15 @@ impl RepairWorker {
     ) -> Result<u64, RepairError> {
         match *job.target.protection() {
             ProtectionSpec::Replicate { .. } => self.execute_replicate(&job.target, coord, store),
-            ProtectionSpec::Ec { k, m, .. } => self.execute_ec(&job.target, k, m, coord, store),
+            ProtectionSpec::Ec { k, m, .. } => {
+                self.execute_ec(&job.job_id, &job.target, k, m, coord, store)
+            }
         }
     }
 
     fn execute_ec<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         &self,
+        job_id: &str,
         target: &RepairTarget,
         k: u8,
         m: u8,
@@ -117,6 +128,7 @@ impl RepairWorker {
                 pg_id,
                 ..
             } => repair_ec_chunk(
+                job_id,
                 &codec,
                 k,
                 m,
@@ -154,6 +166,7 @@ impl RepairWorker {
                 let mut repaired = 0u64;
                 for cid in chunks {
                     repaired += repair_ec_chunk(
+                        job_id,
                         &codec,
                         k,
                         m,
@@ -303,6 +316,7 @@ fn collect_devices(map: &ClusterMap) -> (Vec<DeviceId>, Vec<DeviceId>) {
 
 #[allow(clippy::too_many_arguments)]
 fn repair_ec_chunk<S: RepairStore + ?Sized>(
+    job_id: &str,
     codec: &RsCodec,
     k: u8,
     m: u8,
@@ -341,16 +355,25 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
     for &idx in &missing {
         if codec.plan_repair(idx, &available).is_none() {
             let have = available.iter().filter(|&&b| b).count();
-            return Err(RepairError::Execution(format!(
-                "EC({k},{m}) unrecoverable for pool {pool_id} chunk {chunk_id}: only {have}/{k} shards available"
-            )));
+            return Err(RepairError::Unrecoverable(
+                job_id.to_string(),
+                format!(
+                    "EC({k},{m}) unrecoverable for pool {pool_id} chunk {chunk_id}: only {have}/{k} shards available"
+                ),
+            ));
         }
     }
 
-    let reconstructed = reconstruct_missing_shards(codec, &mut shards).map_err(|e| {
-        RepairError::Execution(format!(
-            "EC({k},{m}) reconstruct failed for pool {pool_id} chunk {chunk_id}: {e}"
-        ))
+    let reconstructed = reconstruct_missing_shards(codec, &mut shards).map_err(|e| match e {
+        EcError::TooFewShards { .. } | EcError::SingularMatrix => RepairError::Unrecoverable(
+            job_id.to_string(),
+            format!(
+                "EC({k},{m}) unrecoverable for pool {pool_id} chunk {chunk_id}: {e}"
+            ),
+        ),
+        other => RepairError::Execution(format!(
+            "EC({k},{m}) reconstruct failed for pool {pool_id} chunk {chunk_id}: {other}"
+        )),
     })?;
 
     let ideal = rank_drives(map, pool_id, pg_id).map_err(|e| {

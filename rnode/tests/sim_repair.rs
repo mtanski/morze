@@ -858,8 +858,16 @@ fn ec_5_2_repair_fails_cleanly_with_three_missing_shards() {
     .unwrap();
 
     let mut worker = RepairWorker::new(3).with_pool(1).with_ec(true);
-    let err = worker.tick(100, 1000, &mut coord, &mut store).unwrap_err();
-    assert!(matches!(err, RepairError::Execution(_)), "got {err:?}");
+    let job = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .expect("worker should mark unrecoverable job");
+    assert_eq!(job.status, RepairStatus::Unrecoverable);
+    let err = job.last_error.as_deref().unwrap_or("");
+    assert!(err.contains("only 4/5 shards available"), "got {err:?}");
+
+    // Must not be re-claimed or retried endlessly.
+    assert!(worker.tick(200, 1000, &mut coord, &mut store).unwrap().is_none());
 }
 
 #[test]
