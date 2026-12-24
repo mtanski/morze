@@ -1,0 +1,614 @@
+//! Opt-in RDMA abstraction layer for morze.
+//!
+//! Provides:
+//! - Wire opcodes and binary descriptors (`wire`).
+//! - The `RdmaBackend` trait for device query, MR registration, RC QP lifecycle,
+//!   one-sided RDMA WRITE/READ, zero-alloc CQ polling, and completion channels.
+//! - `MrPool`, a pre-registered host buffer slab with zero-alloc lease/release.
+//! - `discover_gid_index` for RoCEv2/IB GID discovery without hardcoding index 0.
+//! - `MockRdmaBackend` (`mock`) for deterministic loopback and fault injection.
+//! - `VerbsBackend` (`verbs`) loading `libibverbs.so.1` dynamically at runtime.
+
+pub mod mock;
+pub mod verbs;
+pub mod wire;
+
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::fs;
+use std::net::{IpAddr, Ipv6Addr};
+use std::os::unix::io::RawFd;
+use std::path::Path;
+use std::ptr::NonNull;
+
+use thiserror::Error;
+use wire::{RdmaDesc, RdmaEndpointInfo, WireError};
+
+/// Access flag: allow local HCA writes to the memory region.
+pub const IBV_ACCESS_LOCAL_WRITE: u32 = 1 << 0;
+/// Access flag: allow remote RDMA writes to the memory region.
+pub const IBV_ACCESS_REMOTE_WRITE: u32 = 1 << 1;
+/// Access flag: allow remote RDMA reads from the memory region.
+pub const IBV_ACCESS_REMOTE_READ: u32 = 1 << 2;
+/// Access flag: allow remote atomic operations on the memory region.
+pub const IBV_ACCESS_REMOTE_ATOMIC: u32 = 1 << 3;
+/// Access flags for local-only MRs (no remote read or write exposure).
+pub const MR_ACCESS_LOCAL_ONLY: u32 = IBV_ACCESS_LOCAL_WRITE;
+/// Access flags for MRs that only allow remote RDMA writes (e.g. GET target buffers).
+pub const MR_ACCESS_REMOTE_WRITE: u32 = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+/// Access flags for MRs that only allow remote RDMA reads (e.g. PUT/APPEND source buffers).
+pub const MR_ACCESS_REMOTE_READ: u32 = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
+/// Default access flags for bidirectional data-plane buffer pools.
+///
+/// Prefer [`MR_ACCESS_LOCAL_ONLY`], [`MR_ACCESS_REMOTE_WRITE`], or
+/// [`MR_ACCESS_REMOTE_READ`] when the transfer direction is known.
+pub const DEFAULT_MR_ACCESS: u32 =
+    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+
+/// Errors returned by RDMA backends, MR pools, and discovery helpers.
+#[derive(Debug, Error)]
+pub enum RdmaError {
+    #[error("RDMA not available: {0}")]
+    NotAvailable(String),
+    #[error("RDMA device not found: {0}")]
+    DeviceNotFound(String),
+    #[error("no matching GID on device {dev} for IP {ip}")]
+    GidNotFound { dev: String, ip: IpAddr },
+    #[error("invalid QP state: expected {expected:?}, actual {actual:?}")]
+    InvalidState { expected: QpState, actual: QpState },
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("completion queue is full")]
+    CqFull,
+    #[error("work completion error on qp {qp_id} wr_id {wr_id}: {status:?}")]
+    WorkCompletion {
+        status: WcStatus,
+        wr_id: u64,
+        qp_id: u32,
+    },
+    #[error("MR pool exhausted")]
+    PoolExhausted,
+    #[error("RDMA call `{op}` failed with errno {errno}")]
+    Syscall { op: &'static str, errno: i32 },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireError),
+    #[error("failed to load libibverbs: {0}")]
+    LibLoad(String),
+}
+
+/// Hardware capabilities reported by an RDMA device and port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdmaCapabilities {
+    pub max_qp_wr: u32,
+    pub max_sge: u32,
+    pub max_rd_atomic: u8,
+    pub active_mtu: u32,
+    pub max_mr_size: u64,
+}
+
+impl RdmaCapabilities {
+    /// Clamp a requested QP configuration to the device limits.
+    pub fn clamp_qp_config(&self, cfg: &QpInitConfig) -> QpInitConfig {
+        let max_wr = self.max_qp_wr.max(1);
+        let max_sge = self.max_sge.max(1);
+        QpInitConfig {
+            max_send_wr: cfg.max_send_wr.clamp(1, max_wr),
+            max_recv_wr: cfg.max_recv_wr.clamp(1, max_wr),
+            max_send_sge: cfg.max_send_sge.clamp(1, max_sge),
+            max_recv_sge: cfg.max_recv_sge.clamp(1, max_sge),
+            max_inline_data: cfg.max_inline_data,
+        }
+    }
+}
+
+/// Reliable Connection (RC) queue pair states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QpState {
+    Reset = 0,
+    Init = 1,
+    Rtr = 2,
+    Rts = 3,
+    Sqd = 4,
+    Sqe = 5,
+    Error = 6,
+}
+
+/// Subset of `ibv_wc_status` codes surfaced to callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WcStatus {
+    Success,
+    LocLenErr,
+    LocQpOpErr,
+    LocProtErr,
+    WrFlushErr,
+    RemAccessErr,
+    RemOpErr,
+    RetryExcErr,
+    RnrRetryExcErr,
+    BadRespErr,
+    Other(i32),
+}
+
+impl WcStatus {
+    /// Convert a raw `ibv_wc_status` integer into `WcStatus`.
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Success,
+            1 => Self::LocLenErr,
+            2 => Self::LocQpOpErr,
+            4 => Self::LocProtErr,
+            5 => Self::WrFlushErr,
+            10 => Self::RemAccessErr,
+            11 => Self::RemOpErr,
+            12 => Self::RetryExcErr,
+            13 => Self::RnrRetryExcErr,
+            9 => Self::BadRespErr,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// Completion entry returned by `poll_cq_into`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkCompletion {
+    pub wr_id: u64,
+    pub status: WcStatus,
+    pub opcode: u32,
+    pub byte_len: u32,
+    pub qp_num: u32,
+}
+
+/// Registered memory region metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MrInfo {
+    pub addr: u64,
+    pub len: usize,
+    pub lkey: u32,
+    pub rkey: u32,
+}
+
+impl MrInfo {
+    /// Build a remote descriptor covering `[offset, offset + len)` of this MR.
+    pub fn remote_desc(&self, offset: usize, len: u32, qp_id: u32) -> Result<RdmaDesc, RdmaError> {
+        let end = offset
+            .checked_add(len as usize)
+            .ok_or_else(|| RdmaError::InvalidArgument("MR slice overflow".into()))?;
+        if end > self.len {
+            return Err(RdmaError::InvalidArgument(format!(
+                "MR slice [{offset}, {end}) exceeds length {}",
+                self.len
+            )));
+        }
+        Ok(RdmaDesc {
+            remote_addr: self.addr + offset as u64,
+            rkey: self.rkey,
+            len,
+            qp_id,
+        })
+    }
+}
+
+/// Opaque handle to a registered memory region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MrHandle {
+    pub id: u64,
+    pub info: MrInfo,
+}
+
+/// Opaque handle to a completion queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CqHandle {
+    pub id: u32,
+    pub depth: u32,
+}
+
+/// Opaque handle to a queue pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QpHandle {
+    pub id: u32,
+    pub qpn: u32,
+}
+
+/// Requested RC queue pair sizing parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QpInitConfig {
+    pub max_send_wr: u32,
+    pub max_recv_wr: u32,
+    pub max_send_sge: u32,
+    pub max_recv_sge: u32,
+    pub max_inline_data: u32,
+}
+
+impl Default for QpInitConfig {
+    fn default() -> Self {
+        Self {
+            max_send_wr: 64,
+            max_recv_wr: 64,
+            max_send_sge: 1,
+            max_recv_sge: 1,
+            max_inline_data: 0,
+        }
+    }
+}
+
+/// Shared interface implemented by both `MockRdmaBackend` and `VerbsBackend`.
+pub trait RdmaBackend {
+    /// Device and active port capabilities.
+    fn capabilities(&self) -> &RdmaCapabilities;
+
+    /// Query the 16-byte GID at `(port, gid_index)`.
+    fn query_gid(&self, port: u8, gid_index: u8) -> Result<[u8; 16], RdmaError>;
+
+    /// Query the port LID (0 on RoCEv2, non-zero on InfiniBand).
+    fn query_port_lid(&self, port: u8) -> Result<u16, RdmaError>;
+
+    /// Register a host memory buffer `[addr, addr + len)`.
+    ///
+    /// # Safety
+    /// The caller must keep the backing memory valid and unmoved until
+    /// `dereg_mr` returns successfully.
+    unsafe fn reg_mr(
+        &mut self,
+        addr: *mut u8,
+        len: usize,
+        access: u32,
+    ) -> Result<MrHandle, RdmaError>;
+
+    /// Register a dma-buf backed memory region for zero-copy P2P/GPU/NVMe transfers.
+    fn reg_dmabuf_mr(
+        &mut self,
+        fd: RawFd,
+        offset: u64,
+        len: usize,
+        iova: u64,
+        access: u32,
+    ) -> Result<MrHandle, RdmaError>;
+
+    /// Deregister a previously registered memory region.
+    fn dereg_mr(&mut self, mr: MrHandle) -> Result<(), RdmaError>;
+
+    /// Create a completion queue with at least `depth` entries.
+    fn create_cq(&mut self, depth: u32, use_comp_channel: bool) -> Result<CqHandle, RdmaError>;
+
+    /// Destroy a completion queue.
+    fn destroy_cq(&mut self, cq: CqHandle) -> Result<(), RdmaError>;
+
+    /// Create an RC queue pair in the `RESET` state.
+    fn create_qp(
+        &mut self,
+        send_cq: CqHandle,
+        recv_cq: CqHandle,
+        cfg: &QpInitConfig,
+    ) -> Result<QpHandle, RdmaError>;
+
+    /// Transition an RC queue pair from `RESET` to `INIT`.
+    fn modify_qp_init(
+        &mut self,
+        qp: QpHandle,
+        port: u8,
+        pkey_index: u16,
+        access: u32,
+    ) -> Result<(), RdmaError>;
+
+    /// Transition an RC queue pair from `INIT` to `RTR`.
+    fn modify_qp_rtr(
+        &mut self,
+        qp: QpHandle,
+        port: u8,
+        remote: &RdmaEndpointInfo,
+        local_gid_index: u8,
+    ) -> Result<(), RdmaError>;
+
+    /// Transition an RC queue pair from `RTR` to `RTS`.
+    fn modify_qp_rts(
+        &mut self,
+        qp: QpHandle,
+        sq_psn: u32,
+        timeout: u8,
+        retry_cnt: u8,
+        rnr_retry: u8,
+        max_rd_atomic: u8,
+    ) -> Result<(), RdmaError>;
+
+    /// Destroy a queue pair.
+    fn destroy_qp(&mut self, qp: QpHandle) -> Result<(), RdmaError>;
+
+    /// Post a one-sided RDMA WRITE work request from local MR slice to remote descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn post_rdma_write(
+        &mut self,
+        qp: QpHandle,
+        wr_id: u64,
+        local: &MrInfo,
+        local_offset: usize,
+        len: usize,
+        remote: &RdmaDesc,
+        signaled: bool,
+    ) -> Result<(), RdmaError>;
+
+    /// Post a one-sided RDMA READ work request from remote descriptor into local MR slice.
+    #[allow(clippy::too_many_arguments)]
+    fn post_rdma_read(
+        &mut self,
+        qp: QpHandle,
+        wr_id: u64,
+        local: &MrInfo,
+        local_offset: usize,
+        len: usize,
+        remote: &RdmaDesc,
+        signaled: bool,
+    ) -> Result<(), RdmaError>;
+
+    /// Poll up to `max_entries` completions into `out`, reusing its capacity.
+    /// Does not allocate if `out` already has room for `max_entries`.
+    fn poll_cq_into(
+        &mut self,
+        cq: CqHandle,
+        out: &mut Vec<WorkCompletion>,
+        max_entries: usize,
+    ) -> Result<usize, RdmaError>;
+
+    /// Arm the completion queue notification channel.
+    fn req_notify_cq(&mut self, cq: CqHandle, solicited_only: bool) -> Result<(), RdmaError>;
+
+    /// Return the underlying completion channel file descriptor, if created with one.
+    fn comp_channel_fd(&self, cq: CqHandle) -> Option<RawFd>;
+}
+
+/// A leased fixed-size slot from `MrPool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MrSlot {
+    pub index: usize,
+    pub offset: usize,
+    pub len: usize,
+    pub info: MrInfo,
+}
+
+impl MrSlot {
+    /// Return a remote descriptor covering the first `len` bytes of this slot.
+    pub fn remote_desc(&self, len: u32, qp_id: u32) -> Result<RdmaDesc, RdmaError> {
+        if len as usize > self.len {
+            return Err(RdmaError::InvalidArgument(format!(
+                "requested len {len} exceeds slot size {}",
+                self.len
+            )));
+        }
+        Ok(RdmaDesc {
+            remote_addr: self.info.addr,
+            rkey: self.info.rkey,
+            len,
+            qp_id,
+        })
+    }
+}
+
+/// Pre-registered reusable host buffer slab with zero-alloc `lease` and `release`.
+///
+/// The backing memory is allocated once with 4096-byte page alignment and registered
+/// as a single `MrHandle`. Callers must deregister `pool.mr()` via `pool.deregister(backend)`
+/// before dropping the pool when using a real verbs backend.
+pub struct MrPool {
+    base: NonNull<u8>,
+    layout: Layout,
+    slot_size: usize,
+    slot_count: usize,
+    mr: MrHandle,
+    free_list: Vec<usize>,
+    leased: Vec<bool>,
+    deregistered: bool,
+}
+
+// SAFETY: `MrPool` uniquely owns its page-aligned heap allocation and does not
+// share interior pointers across threads.
+unsafe impl Send for MrPool {}
+
+impl MrPool {
+    /// Allocate and register a slab of `slot_count` slots, each `slot_size` bytes.
+    pub fn new<B: RdmaBackend>(
+        backend: &mut B,
+        slot_size: usize,
+        slot_count: usize,
+        access: u32,
+    ) -> Result<Self, RdmaError> {
+        if slot_size == 0 || slot_count == 0 {
+            return Err(RdmaError::InvalidArgument(
+                "slot_size and slot_count must be non-zero".into(),
+            ));
+        }
+        let total = slot_size
+            .checked_mul(slot_count)
+            .ok_or_else(|| RdmaError::InvalidArgument("pool size overflow".into()))?;
+        let layout = Layout::from_size_align(total, 4096)
+            .map_err(|e| RdmaError::InvalidArgument(format!("invalid layout: {e}")))?;
+        // SAFETY: `total > 0` and alignment is a power of two (4096).
+        let ptr = unsafe { alloc_zeroed(layout) };
+        let base = NonNull::new(ptr)
+            .ok_or_else(|| RdmaError::NotAvailable("host slab allocation failed".into()))?;
+
+        // SAFETY: `base` points to `total` valid bytes kept alive by `Self`.
+        let mr = match unsafe { backend.reg_mr(base.as_ptr(), total, access) } {
+            Ok(mr) => mr,
+            Err(err) => {
+                unsafe { dealloc(base.as_ptr(), layout) };
+                return Err(err);
+            }
+        };
+
+        let mut free_list = Vec::with_capacity(slot_count);
+        for i in (0..slot_count).rev() {
+            free_list.push(i);
+        }
+
+        Ok(Self {
+            base,
+            layout,
+            slot_size,
+            slot_count,
+            mr,
+            free_list,
+            leased: vec![false; slot_count],
+            deregistered: false,
+        })
+    }
+
+    /// Return the underlying registered MR handle.
+    pub fn mr(&self) -> MrHandle {
+        self.mr
+    }
+
+    /// Size of each slot in bytes.
+    pub fn slot_size(&self) -> usize {
+        self.slot_size
+    }
+
+    /// Total number of slots in the slab.
+    pub fn slot_count(&self) -> usize {
+        self.slot_count
+    }
+
+    /// Number of currently free slots.
+    pub fn available(&self) -> usize {
+        self.free_list.len()
+    }
+
+    /// Lease a free slot without allocating.
+    pub fn lease(&mut self) -> Result<MrSlot, RdmaError> {
+        let index = self.free_list.pop().ok_or(RdmaError::PoolExhausted)?;
+        self.leased[index] = true;
+        let offset = index * self.slot_size;
+        let info = MrInfo {
+            addr: self.mr.info.addr + offset as u64,
+            len: self.slot_size,
+            lkey: self.mr.info.lkey,
+            rkey: self.mr.info.rkey,
+        };
+        Ok(MrSlot {
+            index,
+            offset,
+            len: self.slot_size,
+            info,
+        })
+    }
+
+    /// Return a previously leased slot to the free list without allocating.
+    pub fn release(&mut self, slot: MrSlot) -> Result<(), RdmaError> {
+        if slot.index >= self.slot_count {
+            return Err(RdmaError::InvalidArgument(format!(
+                "slot index {} out of range {}",
+                slot.index, self.slot_count
+            )));
+        }
+        if !self.leased[slot.index] {
+            return Err(RdmaError::InvalidArgument(
+                "double release of MrPool slot".into(),
+            ));
+        }
+        if self.free_list.len() >= self.slot_count {
+            return Err(RdmaError::InvalidArgument("MR pool free list full".into()));
+        }
+        self.leased[slot.index] = false;
+        self.free_list.push(slot.index);
+        Ok(())
+    }
+
+    /// Borrow a slot's backing memory as a shared slice.
+    pub fn slot_slice(&self, slot: &MrSlot) -> &[u8] {
+        // SAFETY: slot offset and len are bounded by the allocated slab.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(slot.offset), slot.len) }
+    }
+
+    /// Borrow a slot's backing memory as a mutable slice.
+    pub fn slot_slice_mut(&mut self, slot: &MrSlot) -> &mut [u8] {
+        // SAFETY: slot offset and len are bounded by the allocated slab and `&mut self`
+        // guarantees unique access.
+        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(slot.offset), slot.len) }
+    }
+
+    /// Explicitly deregister the backing MR before dropping the slab.
+    pub fn deregister<B: RdmaBackend>(&mut self, backend: &mut B) -> Result<(), RdmaError> {
+        if !self.deregistered {
+            backend.dereg_mr(self.mr)?;
+            self.deregistered = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MrPool {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `alloc_zeroed(self.layout)`.
+        unsafe { dealloc(self.base.as_ptr(), self.layout) };
+    }
+}
+
+/// Discover the GID index for `target_ip` on port 1 of `dev_name`.
+///
+/// Inspects `/sys/class/infiniband/<dev>/ports/1/gid_attrs/types/*` and
+/// `/sys/class/infiniband/<dev>/ports/1/gids/*`, preferring RoCE v2 entries
+/// and never hardcoding `gid_index = 0`.
+pub fn discover_gid_index(dev_name: &str, target_ip: IpAddr) -> Result<u8, RdmaError> {
+    discover_gid_index_in(Path::new("/sys/class/infiniband"), dev_name, 1, target_ip)
+}
+
+/// Variant of `discover_gid_index` accepting an explicit sysfs root and port number.
+pub fn discover_gid_index_in(
+    sysfs_root: &Path,
+    dev_name: &str,
+    port: u8,
+    target_ip: IpAddr,
+) -> Result<u8, RdmaError> {
+    let port_dir = sysfs_root.join(dev_name).join("ports").join(port.to_string());
+    let gids_dir = port_dir.join("gids");
+    let types_dir = port_dir.join("gid_attrs").join("types");
+    if !gids_dir.is_dir() {
+        return Err(RdmaError::DeviceNotFound(dev_name.to_string()));
+    }
+
+    let target_v6 = match target_ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) => v6,
+    };
+
+    let mut fallback: Option<u8> = None;
+    let mut entries: Vec<(u8, String)> = Vec::new();
+    for entry in fs::read_dir(&gids_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(idx) = name_str.parse::<u8>() else {
+            continue;
+        };
+        entries.push((idx, name_str.to_string()));
+    }
+    entries.sort_by_key(|(idx, _)| *idx);
+
+    for (idx, name_str) in entries {
+        let gid_text = match fs::read_to_string(gids_dir.join(&name_str)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let gid_ip: Ipv6Addr = match gid_text.trim().parse() {
+            Ok(ip) => ip,
+            Err(_) => continue,
+        };
+        if gid_ip != target_v6 {
+            continue;
+        }
+        let gid_type = fs::read_to_string(types_dir.join(&name_str)).unwrap_or_default();
+        let gid_type = gid_type.trim();
+        if gid_type.eq_ignore_ascii_case("RoCE v2") {
+            return Ok(idx);
+        }
+        if fallback.is_none() {
+            fallback = Some(idx);
+        }
+    }
+
+    fallback.ok_or_else(|| RdmaError::GidNotFound {
+        dev: dev_name.to_string(),
+        ip: target_ip,
+    })
+}
