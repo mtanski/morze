@@ -35,12 +35,7 @@ pub fn id_for(i: u32) -> [u8; 16] {
     let mut nonce: u64 = 0;
     loop {
         id[8..16].copy_from_slice(&nonce.to_le_bytes());
-        if snode::cluster_caps::chunk_shard(
-            u128::from_le_bytes(id),
-            snode::cluster_caps::DEFAULT_PG_COUNT,
-            8,
-        ) == target_shard
-        {
+        if snode::cluster_caps::chunk_shard(u128::from_le_bytes(id), 8) == target_shard {
             return id;
         }
         nonce += 1;

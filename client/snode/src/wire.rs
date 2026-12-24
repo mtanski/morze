@@ -4,17 +4,23 @@
 use bytes::Bytes;
 use cnode::map::{ChunkId, PoolId};
 
-use crate::SnodeClientError;
+use crate::{SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED};
 
 /// Length in bytes of the out-of-band wire version header:
 /// `[ver_epoch: u64 LE][ver_seq: u32 LE]`.
 pub const VERSION_HEADER_WIRE_LEN: usize = 12;
 
-pub(crate) fn write_key_payload(out: &mut Vec<u8>, pool_id: PoolId, chunk_id: ChunkId) {
-    out.clear();
-    out.reserve(20);
-    out.extend_from_slice(&pool_id.to_le_bytes());
-    out.extend_from_slice(&chunk_id.to_le_bytes());
+/// Record a priority RPC error (`CODE_SEALED` always wins over `CODE_OFFSET_MISMATCH`).
+pub(crate) fn update_priority_rpc_error(
+    slot: &mut Option<(u16, String)>,
+    code: u16,
+    message: &str,
+) {
+    if code == CODE_SEALED {
+        *slot = Some((code, message.to_string()));
+    } else if code == CODE_OFFSET_MISMATCH && !matches!(slot, Some((CODE_SEALED, _))) {
+        *slot = Some((code, message.to_string()));
+    }
 }
 
 pub(crate) fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20] {

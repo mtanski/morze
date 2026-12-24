@@ -12,10 +12,9 @@
 //! - `put_chunk` `0x10`: body `[id: 16 bytes][payload]`. Reply body is `b"ok"`.
 //! - `get_chunk` `0x11`: body `[id: 16 bytes]` or `[id: 16 bytes][offset: u64 LE][len: u32 LE]`.
 //!   Reply body is the payload bytes; a miss returns `CODE_NOT_FOUND`.
-//! - `list_chunks` `0x12`: optional `[cursor: u32 LE]`. Returns pages of
-//!   `[count: u32 LE][id: 16 bytes]...` up to 1024 ids per page.
+//! - `list_chunks` `0x12`: empty payload or `[cursor: u128 LE][limit: u32 LE]`.
+//!   Returns `[count: u32 LE][id: 16 bytes]...` up to 1024 ids per page.
 
-use std::cell::UnsafeCell;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -33,6 +32,7 @@ pub mod extent_fs;
 pub mod lane;
 mod pool_pg_ops;
 pub mod pool_table;
+pub mod rdma_lane;
 
 #[cfg(test)]
 mod pool_tests;
@@ -47,7 +47,7 @@ pub use pool_table::{
     CODE_OFFSET_MISMATCH, CODE_RESOURCE_EXHAUSTED, CODE_SEALED, ENCODING_ID_ANY, OP_POOL_APPEND,
     OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_GET_RANGE_VER, OP_POOL_GET_VER,
     OP_POOL_LIST, OP_POOL_LIST_PG, OP_POOL_PUT, OP_POOL_PUT_VER, OP_POOL_RETAG, OP_POOL_SEAL,
-    RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES,
+    OP_POOL_STAT, RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES,
 };
 
 /// Shared counter definitions for `snode` lane metrics.
@@ -167,6 +167,18 @@ pub trait FsBackend: Send + Sync + 'static {
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>>;
     fn list(&self) -> io::Result<Vec<[u8; 16]>>;
 
+    /// List up to `limit` pool-0 chunk IDs numerically `>= cursor` in ascending
+    /// `u128` order without materializing the full chunk set.
+    fn list_page(&self, cursor: u128, limit: usize) -> io::Result<Vec<[u8; 16]>> {
+        let mut ids = self.list()?;
+        ids.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
+        Ok(ids
+            .into_iter()
+            .filter(|id| u128::from_le_bytes(*id) >= cursor)
+            .take(limit)
+            .collect())
+    }
+
     /// Whether this backend supports durable pool-scoped chunk RPCs (`0x15..=0x1B`).
     fn supports_durable_pools(&self) -> bool {
         false
@@ -198,6 +210,16 @@ pub trait FsBackend: Send + Sync + 'static {
     }
     fn pool_chunk_version(&self, _pool_id: u32, _id: &[u8; 16]) -> (u64, u32) {
         (0, 0)
+    }
+    /// Return the in-memory known byte length of a chunk, if available without
+    /// blocking disk I/O.
+    fn pool_chunk_len(&self, _pool_id: u32, _id: &[u8; 16]) -> Option<u64> {
+        None
+    }
+    /// O(1) in-memory metadata-only stat returning `Some(((ver_epoch, ver_seq), len))`
+    /// without disk I/O, or `Err(code)` when refused/overloaded.
+    fn pool_stat(&self, _pool_id: u32, _id: &[u8; 16]) -> Result<Option<((u64, u32), u64)>, u16> {
+        Ok(None)
     }
     fn pool_get(&self, _pool_id: u32, _id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
         Err(io::Error::new(
@@ -551,6 +573,28 @@ pub enum PendingReply {
     PoolSeal,
     PoolDelete,
     PoolRetag,
+    RdmaGet {
+        lane: Arc<dyn rdma_lane::RdmaGetSink>,
+        op: u8,
+        peer_key: u64,
+        request_id: u64,
+        desc: morze_rdma::wire::RdmaDesc,
+        version: (u64, u32),
+        shard_mode: rdma_lane::ShardReadMode,
+    },
+    RdmaShardHeaderCheck {
+        lane: Arc<dyn rdma_lane::RdmaGetSink>,
+        pool_id: u32,
+        chunk_id: [u8; 16],
+        payload_offset: u64,
+        expected_k: u8,
+        expected_m: u8,
+        expected_shard_idx: u8,
+        peer_key: u64,
+        request_id: u64,
+        desc: morze_rdma::wire::RdmaDesc,
+        version: (u64, u32),
+    },
 }
 
 impl PendingReply {
@@ -670,6 +714,27 @@ impl PendingReply {
                     "pool_retag failed: outcome kind mismatch".to_string(),
                 )),
             },
+            Self::RdmaGet {
+                lane,
+                op,
+                peer_key,
+                request_id,
+                desc,
+                version,
+                shard_mode,
+            } => lane.complete_get_rdma(
+                op,
+                peer_key,
+                request_id,
+                desc,
+                version,
+                shard_mode,
+                outcome,
+            ),
+            Self::RdmaShardHeaderCheck { .. } => HandlerOutcome::Reply(Reply::err_owned(
+                CODE_FS_ERR,
+                "RdmaShardHeaderCheck must be resolved by ExtentFs::pump_completions".to_string(),
+            )),
         }
     }
 }
@@ -685,7 +750,7 @@ struct PayloadCounters {
 /// Disk-backed test filesystem: one file per 16-byte lowercase hex chunk id.
 pub struct TestFs {
     dir: PathBuf,
-    counters: LaneCell<PayloadCounters>,
+    counters: reactor::LaneCell<PayloadCounters>,
 }
 
 impl TestFs {
@@ -693,7 +758,7 @@ impl TestFs {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
-            counters: LaneCell::new(PayloadCounters::default()),
+            counters: reactor::LaneCell::new(PayloadCounters::default()),
         })
     }
 
@@ -705,10 +770,10 @@ impl TestFs {
 impl FsBackend for TestFs {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
         fs::write(self.dir.join(hex_of(id)), body)?;
-        // SAFETY: `TestFs` is owned by a single lane thread.
-        let c = unsafe { self.counters.get() };
-        c.puts = c.puts.wrapping_add(1);
-        c.put_bytes = c.put_bytes.wrapping_add(body.len() as u64);
+        self.counters.with_mut(|c| {
+            c.puts = c.puts.wrapping_add(1);
+            c.put_bytes = c.put_bytes.wrapping_add(body.len() as u64);
+        });
         Ok(())
     }
 
@@ -718,19 +783,18 @@ impl FsBackend for TestFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        // SAFETY: `TestFs` is owned by a single lane thread.
-        let c = unsafe { self.counters.get() };
-        c.gets = c.gets.wrapping_add(1);
-        if let Some(ref v) = res {
-            c.get_bytes = c.get_bytes.wrapping_add(v.len() as u64);
-        }
+        self.counters.with_mut(|c| {
+            c.gets = c.gets.wrapping_add(1);
+            if let Some(ref v) = res {
+                c.get_bytes = c.get_bytes.wrapping_add(v.len() as u64);
+            }
+        });
         Ok(res)
     }
 
     fn payload_counters(&self) -> (u64, u64, u64, u64) {
-        // SAFETY: `TestFs` is owned by a single lane thread.
-        let c = unsafe { self.counters.get() };
-        (c.puts, c.put_bytes, c.gets, c.get_bytes)
+        self.counters
+            .with(|c| (c.puts, c.put_bytes, c.gets, c.get_bytes))
     }
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
@@ -759,26 +823,9 @@ impl FsBackend for TestFs {
     }
 }
 
-/// Interior mutability for a value owned by a single lane thread.
-pub(crate) struct LaneCell<T>(UnsafeCell<T>);
-
-unsafe impl<T: Send> Sync for LaneCell<T> {}
-
-impl<T> LaneCell<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
-    }
-
-    /// # Safety
-    /// Caller must uphold single-owner lane-thread access.
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn get(&self) -> &mut T {
-        unsafe { &mut *self.0.get() }
-    }
-}
-
 struct MemFsInner {
     map: diskio::FxHashMap<[u8; 16], bytes::Bytes>,
+    ordered: std::collections::BTreeSet<u128>,
     puts: u64,
     put_bytes: u64,
     gets: u64,
@@ -787,14 +834,15 @@ struct MemFsInner {
 
 /// In-memory backend for unit tests.
 pub struct MemFs {
-    cells: LaneCell<MemFsInner>,
+    cells: reactor::LaneCell<MemFsInner>,
 }
 
 impl MemFs {
     pub fn new() -> Self {
         Self {
-            cells: LaneCell::new(MemFsInner {
+            cells: reactor::LaneCell::new(MemFsInner {
                 map: diskio::FxHashMap::default(),
+                ordered: std::collections::BTreeSet::new(),
                 puts: 0,
                 put_bytes: 0,
                 gets: 0,
@@ -812,33 +860,36 @@ impl Default for MemFs {
 
 impl FsBackend for MemFs {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let inner = unsafe { self.cells.get() };
-        inner.map.insert(*id, bytes::Bytes::copy_from_slice(body));
-        inner.puts = inner.puts.wrapping_add(1);
-        inner.put_bytes = inner.put_bytes.wrapping_add(body.len() as u64);
+        self.cells.with_mut(|inner| {
+            inner.map.insert(*id, bytes::Bytes::copy_from_slice(body));
+            inner.ordered.insert(u128::from_le_bytes(*id));
+            inner.puts = inner.puts.wrapping_add(1);
+            inner.put_bytes = inner.put_bytes.wrapping_add(body.len() as u64);
+        });
         Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let inner = unsafe { self.cells.get() };
-        let res = inner.map.get(id).map(|b| b.to_vec());
-        inner.gets = inner.gets.wrapping_add(1);
-        if let Some(ref v) = res {
-            inner.get_bytes = inner.get_bytes.wrapping_add(v.len() as u64);
-        }
+        let res = self.cells.with_mut(|inner| {
+            let res = inner.map.get(id).map(|b| b.to_vec());
+            inner.gets = inner.gets.wrapping_add(1);
+            if let Some(ref v) = res {
+                inner.get_bytes = inner.get_bytes.wrapping_add(v.len() as u64);
+            }
+            res
+        });
         Ok(res)
     }
 
     fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let inner = unsafe { self.cells.get() };
-        let res = inner.map.get(&id).cloned();
-        inner.gets = inner.gets.wrapping_add(1);
-        if let Some(ref b) = res {
-            inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
-        }
+        let res = self.cells.with_mut(|inner| {
+            let res = inner.map.get(&id).cloned();
+            inner.gets = inner.gets.wrapping_add(1);
+            if let Some(ref b) = res {
+                inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
+            }
+            res
+        });
         Ok(Submit::Done(Ok(res)))
     }
 
@@ -848,31 +899,47 @@ impl FsBackend for MemFs {
         offset: u64,
         len: usize,
     ) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let inner = unsafe { self.cells.get() };
-        let res = inner.map.get(&id).map(|b| {
-            let start = (offset as usize).min(b.len());
-            let end = start.saturating_add(len).min(b.len());
-            b.slice(start..end)
+        let res = self.cells.with_mut(|inner| {
+            let res = inner.map.get(&id).map(|b| {
+                let start = (offset as usize).min(b.len());
+                let end = start.saturating_add(len).min(b.len());
+                b.slice(start..end)
+            });
+            inner.gets = inner.gets.wrapping_add(1);
+            if let Some(ref b) = res {
+                inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
+            }
+            res
         });
-        inner.gets = inner.gets.wrapping_add(1);
-        if let Some(ref b) = res {
-            inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
-        }
         Ok(Submit::Done(Ok(res)))
     }
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let mut ids: Vec<[u8; 16]> = unsafe { self.cells.get() }.map.keys().copied().collect();
-        ids.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
-        Ok(ids)
+        Ok(self.cells.with(|inner| {
+            inner
+                .ordered
+                .iter()
+                .copied()
+                .map(u128::to_le_bytes)
+                .collect()
+        }))
+    }
+
+    fn list_page(&self, cursor: u128, limit: usize) -> io::Result<Vec<[u8; 16]>> {
+        Ok(self.cells.with(|inner| {
+            inner
+                .ordered
+                .range(cursor..=u128::MAX)
+                .take(limit)
+                .copied()
+                .map(u128::to_le_bytes)
+                .collect()
+        }))
     }
 
     fn payload_counters(&self) -> (u64, u64, u64, u64) {
-        // SAFETY: `MemFs` is owned by a single lane thread.
-        let inner = unsafe { self.cells.get() };
-        (inner.puts, inner.put_bytes, inner.gets, inner.get_bytes)
+        self.cells
+            .with(|inner| (inner.puts, inner.put_bytes, inner.gets, inner.get_bytes))
     }
 }
 

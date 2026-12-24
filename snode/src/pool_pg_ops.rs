@@ -4,7 +4,9 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::pool_table::{PoolChunkTable, ENCODING_ID_ANY, OP_POOL_LIST_PG, OP_POOL_RETAG};
+use crate::pool_table::{
+    PoolChunkTable, ENCODING_ID_ANY, OP_POOL_LIST_PG, OP_POOL_RETAG, OP_POOL_STAT,
+};
 use crate::{cluster_caps, FsBackend, PendingReply, Submit, CODE_BAD_REQUEST, CODE_FS_ERR};
 
 /// Pool-scoped PG-filtered LIST handler (tag `0x1F`).
@@ -178,6 +180,70 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolRetag<
             Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into()
         } else {
             Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+        }
+    }
+}
+
+/// Pool-scoped metadata-only STAT handler (tag `0x27`).
+/// Request (20 B): `[pool_id:4][chunk_id:16]`.
+/// Reply (20 B): `[ver_epoch:8][ver_seq:4][chunk_len:8]`.
+pub(crate) struct PoolStat<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolStat<B> {
+    fn name(&self) -> &'static str {
+        "pool_stat"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_STAT
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() != 20 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_stat expects [pool_id:4][chunk_id:16]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let entry = if self.fs.supports_durable_pools() {
+            match self.fs.pool_stat(pool_id, &chunk_id) {
+                Ok(v) => v,
+                Err(code) => {
+                    return Reply::err_owned(code, "pool_stat refused: overloaded".to_string())
+                        .into();
+                }
+            }
+        } else if self.lane_count > 1 {
+            return Reply::err(
+                CODE_FS_ERR,
+                "pool ops on in-memory backend require --lanes 1",
+            )
+            .into();
+        } else {
+            self.table.stat(pool_id, &chunk_id)
+        };
+        match entry {
+            Some(((ver_epoch, ver_seq), len)) => {
+                let mut reply = [0u8; 20];
+                reply[0..8].copy_from_slice(&ver_epoch.to_le_bytes());
+                reply[8..12].copy_from_slice(&ver_seq.to_le_bytes());
+                reply[12..20].copy_from_slice(&len.to_le_bytes());
+                Reply::ok(reply.to_vec()).into()
+            }
+            None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
         }
     }
 }

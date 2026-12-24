@@ -1,4 +1,4 @@
-//! Drive capability advertisement, per-pool PG routing, and `map_epoch` fencing types.
+//! Drive capability advertisement, chunk shard routing, and `map_epoch` fencing types.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -9,172 +9,35 @@ pub use diskio::DeviceClass;
 /// Default placement group count (power of two).
 pub const DEFAULT_PG_COUNT: u64 = 1024;
 
+/// Deterministic splitmix64 hash for a 128-bit `chunk_id`.
+#[inline]
+pub fn chunk_hash(chunk_id: u128) -> u64 {
+    let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Deterministic splitmix-style hash mapping a 128-bit `chunk_id` to a PG.
 #[inline]
 pub fn chunk_pg(chunk_id: u128, pg_count: u64) -> u64 {
     debug_assert!(pg_count.is_power_of_two());
-    let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (z ^ (z >> 31)) & (pg_count - 1)
+    chunk_hash(chunk_id) & (pg_count - 1)
 }
 
 /// Map `chunk_id` to its virtual shard `0..shard_count`.
+///
+/// For power-of-two `shard_count <= pg_count`, this matches
+/// `chunk_pg(chunk_id, pg_count) % shard_count` without requiring `pg_count`.
 #[inline]
-pub fn chunk_shard(chunk_id: u128, pg_count: u64, shard_count: usize) -> usize {
-    (chunk_pg(chunk_id, pg_count) as usize) % shard_count
+pub fn chunk_shard(chunk_id: u128, shard_count: usize) -> usize {
+    (chunk_hash(chunk_id) as usize) % shard_count
 }
 
 /// Map `chunk_id` to its owning lane `0..lane_count`.
 #[inline]
-pub fn chunk_lane(
-    chunk_id: u128,
-    pg_count: u64,
-    shard_count: usize,
-    lane_count: usize,
-) -> usize {
-    chunk_shard(chunk_id, pg_count, shard_count) % lane_count
-}
-
-/// Lane-local per-pool `pg_count` lookup table (zero mutexes, zero atomics).
-///
-/// Pools not present in the table fall back to [`DEFAULT_PG_COUNT`].
-#[derive(Clone, Debug, Default)]
-pub struct PoolPgTable {
-    pools: diskio::FxHashMap<u32, u64>,
-}
-
-impl PoolPgTable {
-    pub fn new() -> Self {
-        Self {
-            pools: diskio::FxHashMap::default(),
-        }
-    }
-
-    /// Record `pg_count` for `pool_id` if `pg_count` is a non-zero power of two.
-    pub fn set_pool(&mut self, pool_id: u32, pg_count: u64) {
-        if pg_count > 0 && pg_count.is_power_of_two() {
-            self.pools.insert(pool_id, pg_count);
-        }
-    }
-
-    /// Replace all pool entries from a flat `(pool_id, pg_count)` slice.
-    pub fn update_from_pairs(&mut self, pairs: &[(u32, u64)]) {
-        self.pools.clear();
-        for &(pool_id, pg_count) in pairs {
-            if pg_count > 0 && pg_count.is_power_of_two() {
-                self.pools.insert(pool_id, pg_count);
-            }
-        }
-    }
-
-    /// Return `true` if `pool_id` has an explicit `pg_count` entry.
-    #[inline]
-    pub fn has_pool(&self, pool_id: u32) -> bool {
-        self.pools.contains_key(&pool_id)
-    }
-
-    /// Return the configured `pg_count` for `pool_id`, or `DEFAULT_PG_COUNT`
-    /// if `pool_id` is unknown (e.g. standalone mode).
-    #[inline]
-    pub fn pg_count(&self, pool_id: u32) -> u64 {
-        self.pools.get(&pool_id).copied().unwrap_or(DEFAULT_PG_COUNT)
-    }
-
-    #[inline]
-    pub fn chunk_pg_for_pool(&self, pool_id: u32, chunk_id: u128) -> u64 {
-        chunk_pg(chunk_id, self.pg_count(pool_id))
-    }
-
-    #[inline]
-    pub fn chunk_shard_for_pool(
-        &self,
-        pool_id: u32,
-        chunk_id: u128,
-        shard_count: usize,
-    ) -> usize {
-        chunk_shard(chunk_id, self.pg_count(pool_id), shard_count)
-    }
-}
-
-/// Cross-thread publisher for pool `pg_count` snapshots.
-///
-/// Lane threads check a single `Acquire` atomic version once per flush round
-/// (never per op) and only lock `entries` when the version advances.
-pub struct SharedPoolPgTable {
-    version: std::sync::atomic::AtomicU64,
-    entries: std::sync::Mutex<Vec<(u32, u64)>>,
-    ctrl_thread: std::sync::OnceLock<std::thread::Thread>,
-    refresh_requested: std::sync::atomic::AtomicBool,
-}
-
-impl Default for SharedPoolPgTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SharedPoolPgTable {
-    pub fn new() -> Self {
-        Self {
-            version: std::sync::atomic::AtomicU64::new(0),
-            entries: std::sync::Mutex::new(Vec::new()),
-            ctrl_thread: std::sync::OnceLock::new(),
-            refresh_requested: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// Register the background `snode-cnode-ctrl` thread for urgent refreshes.
-    pub fn register_ctrl_thread(&self, thread: std::thread::Thread) {
-        let _ = self.ctrl_thread.set(thread);
-    }
-
-    /// Request an immediate `cnode` map refresh and wake the control thread.
-    #[inline]
-    pub fn request_refresh(&self) {
-        if !self
-            .refresh_requested
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            if let Some(t) = self.ctrl_thread.get() {
-                t.unpark();
-            }
-        }
-    }
-
-    /// Consume a pending refresh request, returning `true` if one was set.
-    #[inline]
-    pub fn take_refresh_requested(&self) -> bool {
-        self.refresh_requested
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-
-    /// Publish all valid `(pool_id, pg_count)` pairs.
-    pub fn publish_pairs(&self, pairs: &[(u32, u64)]) {
-        let mut next = Vec::with_capacity(pairs.len());
-        for &(pool_id, pg_count) in pairs {
-            if pg_count > 0 && pg_count.is_power_of_two() {
-                next.push((pool_id, pg_count));
-            }
-        }
-        let mut guard = self.entries.lock().expect("shared pool pg table lock");
-        *guard = next;
-        drop(guard);
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Refresh `dst` if a newer snapshot has been published since `local_version`.
-    #[inline]
-    pub fn sync_into(&self, local_version: &mut u64, dst: &mut PoolPgTable) {
-        let v = self.version.load(std::sync::atomic::Ordering::Acquire);
-        if v == *local_version {
-            return;
-        }
-        let guard = self.entries.lock().expect("shared pool pg table lock");
-        dst.update_from_pairs(&guard);
-        *local_version = v;
-    }
+pub fn chunk_lane(chunk_id: u128, shard_count: usize, lane_count: usize) -> usize {
+    chunk_shard(chunk_id, shard_count) % lane_count
 }
 
 #[derive(Serialize, Deserialize)]
@@ -278,34 +141,30 @@ impl EpochFence {
 ///
 /// One instance is owned by a single lane thread (shared via `Arc` only
 /// between that lane's RPC handlers on the same thread).
-pub struct LaneEpochFence(std::cell::UnsafeCell<EpochFence>);
-
-// SAFETY: accessed exclusively from the single owning lane thread.
-unsafe impl Sync for LaneEpochFence {}
+pub struct LaneEpochFence(reactor::LaneCell<EpochFence>);
 
 impl LaneEpochFence {
     pub fn new(initial: MapEpoch) -> Self {
-        Self(std::cell::UnsafeCell::new(EpochFence::new(initial)))
+        Self(reactor::LaneCell::new(EpochFence::new(initial)))
     }
 
     #[inline]
     pub fn installed(&self) -> MapEpoch {
-        unsafe { (*self.0.get()).installed() }
+        self.0.with(EpochFence::installed)
     }
 
     /// Install a newer (or equal) epoch. Returns the installed epoch or `StaleEpochError`.
     #[inline]
     pub fn install(&self, epoch: MapEpoch) -> Result<MapEpoch, StaleEpochError> {
-        unsafe {
-            let f = &mut *self.0.get();
+        self.0.with_mut(|f| {
             f.install(epoch)?;
             Ok(f.installed())
-        }
+        })
     }
 
     #[inline]
     pub fn check_write(&self, incoming: MapEpoch) -> Result<(), StaleEpochError> {
-        unsafe { (*self.0.get()).check_write(incoming) }
+        self.0.with(|f| f.check_write(incoming))
     }
 }
 
@@ -382,31 +241,14 @@ mod tests {
     }
 
     #[test]
-    fn pool_pg_table_and_shared_publish_pairs() {
-        let shared = SharedPoolPgTable::new();
-        shared.publish_pairs(&[(1, 65_536), (2, 262_144), (3, 0), (4, 12)]);
-
-        let mut table = PoolPgTable::new();
-        let mut ver = 0;
-        shared.sync_into(&mut ver, &mut table);
-
-        assert_eq!(ver, 1);
-        assert_eq!(table.pg_count(1), 65_536);
-        assert_eq!(table.pg_count(2), 262_144);
-        assert_eq!(table.pg_count(3), DEFAULT_PG_COUNT);
-        assert_eq!(table.pg_count(4), DEFAULT_PG_COUNT);
-        assert_eq!(table.pg_count(999), DEFAULT_PG_COUNT);
-
-        for pool_id in [1u32, 2u32] {
-            let pg = table.pg_count(pool_id);
-            for i in 0..64u128 {
-                let cid = i.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
-                let expected = chunk_pg(cid, pg);
-                assert_eq!(table.chunk_pg_for_pool(pool_id, cid), expected);
-                assert_eq!(
-                    table.chunk_shard_for_pool(pool_id, cid, 16),
-                    (expected as usize) % 16
-                );
+    fn chunk_shard_matches_chunk_pg_for_power_of_two_shapes() {
+        for shard_count in [1usize, 4, 8, 16] {
+            for pg_count in [16u64, 64, 1024, 65_536, 262_144] {
+                for i in 0..64u128 {
+                    let cid = i.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
+                    let expected = (chunk_pg(cid, pg_count) as usize) % shard_count;
+                    assert_eq!(chunk_shard(cid, shard_count), expected);
+                }
             }
         }
     }

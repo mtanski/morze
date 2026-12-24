@@ -1,9 +1,8 @@
-//! Off-lane `cnode` registration, heartbeat, pool PG table sync, and epoch fencing publisher.
+//! Off-lane `cnode` registration, heartbeat, and epoch fencing publisher.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use diskio::DeviceClass;
 use morze_client_core::unix_now_ms;
@@ -12,12 +11,11 @@ use morze_cnode_proto::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain
 use morze_cnode_proto::wire::Anchor;
 use morze_metrics::MetricsRegistry;
 
-use crate::cluster_caps::{SharedPoolPgTable, FENCE_UNINITIALIZED};
+use crate::cluster_caps::FENCE_UNINITIALIZED;
 use crate::SNODE_GAUGE_READY;
 
 const LEASE_TTL_MS: u64 = 10_000;
-const HEARTBEAT_INTERVAL_TICKS: u32 = 20;
-const SLEEP_STEP: Duration = Duration::from_millis(100);
+const HEARTBEAT_INTERVAL_MS: u64 = 2_000;
 const INITIAL_BACKOFF_MS: u64 = 100;
 const MAX_BACKOFF_MS: u64 = 5_000;
 
@@ -41,7 +39,7 @@ pub struct CnodeCtrlConfig {
     pub lanes: usize,
     pub real_caps: Option<(DeviceClass, u64, u16, u64)>,
     pub shared_epoch: Arc<AtomicU64>,
-    pub shared_pool_pgs: Option<Arc<SharedPoolPgTable>>,
+    pub rdma_caps: Option<morze_cnode_proto::RdmaCaps>,
     pub registry: Arc<MetricsRegistry>,
     pub stop: Arc<AtomicBool>,
 }
@@ -60,7 +58,7 @@ fn sleep_with_stop(stop: &AtomicBool, total_ms: u64) -> bool {
             return false;
         }
         let step_ms = (total_ms - waited).min(100);
-        std::thread::sleep(Duration::from_millis(step_ms));
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
         waited += step_ms;
     }
     !stop.load(Ordering::Relaxed)
@@ -82,43 +80,7 @@ fn install_shared_epoch(shared_epoch: &AtomicU64, next: u64) {
     }
 }
 
-fn sync_pool_pgs(
-    client: &mut CnodeClient,
-    shared_pool_pgs: &Option<Arc<SharedPoolPgTable>>,
-    ep: u64,
-    pgs_synced_epoch: &mut Option<u64>,
-) -> bool {
-    let Some(pool_pgs) = shared_pool_pgs else {
-        return true;
-    };
-    if *pgs_synced_epoch == Some(ep) {
-        return true;
-    }
-    match client.get_map(0) {
-        Ok(map) => {
-            let pairs: Vec<(u32, u64)> = map
-                .pools
-                .iter()
-                .map(|(&pool_id, pool)| (pool_id, pool.pg_count))
-                .collect();
-            pool_pgs.publish_pairs(&pairs);
-            *pgs_synced_epoch = Some(ep);
-            true
-        }
-        Err(e) => {
-            eprintln!("snode-cnode-ctrl: get_map(0) failed at epoch {ep}: {e}");
-            false
-        }
-    }
-}
-
-fn publish_epoch(
-    client: &mut CnodeClient,
-    cfg: &CnodeCtrlConfig,
-    ep: u64,
-    last_installed: &mut Option<u64>,
-    pgs_synced_epoch: &mut Option<u64>,
-) {
+fn publish_epoch(cfg: &CnodeCtrlConfig, ep: u64, last_installed: &mut Option<u64>) {
     if ep == FENCE_UNINITIALIZED {
         return;
     }
@@ -126,17 +88,14 @@ fn publish_epoch(
         Some(prev) if ep <= prev => prev,
         _ => ep,
     };
-    let pgs_ok = sync_pool_pgs(client, &cfg.shared_pool_pgs, target, pgs_synced_epoch);
-    if pgs_ok {
-        install_shared_epoch(&cfg.shared_epoch, target);
-        *last_installed = Some(target);
-        cfg.registry.store_gauge(0, SNODE_GAUGE_READY, 1);
-        cfg.registry.set_ready(true);
-    }
+    install_shared_epoch(&cfg.shared_epoch, target);
+    *last_installed = Some(target);
+    cfg.registry.store_gauge(0, SNODE_GAUGE_READY, 1);
+    cfg.registry.set_ready(true);
 }
 
-/// Drive node registration, lease heartbeats, pool PG sync, and epoch fencing
-/// against `cnode` until `cfg.stop` is set.
+/// Drive node registration, lease heartbeats, and epoch fencing against `cnode`
+/// until `cfg.stop` is set.
 pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
     let mut backoff_ms = INITIAL_BACKOFF_MS;
     let mut client = loop {
@@ -158,7 +117,7 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
     let (device_class, alloc_unit_bytes, shard_count, capacity_bytes) = cfg.real_caps.unwrap_or((
         DeviceClass::Nvme,
         16 * 1024 * 1024,
-        served_lanes as u16,
+        (served_lanes as u16).next_power_of_two(),
         1024 * 1024 * 1024,
     ));
     let device = DeviceRecord {
@@ -173,16 +132,12 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
         capacity_bytes,
         used_bytes: 0,
         state: DeviceState::In,
-        rdma: None,
+        rdma: cfg.rdma_caps.clone(),
     };
     let failure_domain = FailureDomain(vec![
         ("rack".to_string(), cfg.rack.clone()),
         ("host".to_string(), cfg.node_id.to_string()),
     ]);
-
-    if let Some(pool_pgs) = &cfg.shared_pool_pgs {
-        pool_pgs.register_ctrl_thread(std::thread::current());
-    }
 
     let current_epoch = cfg.shared_epoch.load(Ordering::Acquire);
     let mut last_installed: Option<u64> = if current_epoch == FENCE_UNINITIALIZED {
@@ -190,7 +145,6 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
     } else {
         Some(current_epoch)
     };
-    let mut pgs_synced_epoch: Option<u64> = None;
     let mut registered = false;
 
     if let Ok(ep) = client.register_node(
@@ -201,55 +155,10 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
         unix_now_ms().saturating_add(LEASE_TTL_MS),
     ) {
         registered = true;
-        publish_epoch(&mut client, &cfg, ep, &mut last_installed, &mut pgs_synced_epoch);
+        publish_epoch(&cfg, ep, &mut last_installed);
     }
 
-    while !cfg.stop.load(Ordering::Relaxed) {
-        let mut urgent_refresh = false;
-        for _ in 0..HEARTBEAT_INTERVAL_TICKS {
-            if cfg.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            if cfg
-                .shared_pool_pgs
-                .as_ref()
-                .is_some_and(|p| p.take_refresh_requested())
-            {
-                urgent_refresh = true;
-                break;
-            }
-            std::thread::park_timeout(SLEEP_STEP);
-            if cfg
-                .shared_pool_pgs
-                .as_ref()
-                .is_some_and(|p| p.take_refresh_requested())
-            {
-                urgent_refresh = true;
-                break;
-            }
-        }
-        if urgent_refresh {
-            pgs_synced_epoch = None;
-            if let Ok(map) = client.get_map(0) {
-                if let Some(pool_pgs) = &cfg.shared_pool_pgs {
-                    let pairs: Vec<(u32, u64)> = map
-                        .pools
-                        .iter()
-                        .map(|(&pool_id, pool)| (pool_id, pool.pg_count))
-                        .collect();
-                    pool_pgs.publish_pairs(&pairs);
-                    pgs_synced_epoch = Some(map.map_epoch);
-                }
-                if map.map_epoch != FENCE_UNINITIALIZED {
-                    install_shared_epoch(&cfg.shared_epoch, map.map_epoch);
-                    last_installed = Some(match last_installed {
-                        Some(prev) => prev.max(map.map_epoch),
-                        None => map.map_epoch,
-                    });
-                }
-            }
-            continue;
-        }
+    while sleep_with_stop(&cfg.stop, HEARTBEAT_INTERVAL_MS) {
         let lease_until_ms = unix_now_ms().saturating_add(LEASE_TTL_MS);
         if !registered {
             if let Ok(ep) = client.register_node(
@@ -260,13 +169,11 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
                 lease_until_ms,
             ) {
                 registered = true;
-                publish_epoch(&mut client, &cfg, ep, &mut last_installed, &mut pgs_synced_epoch);
+                publish_epoch(&cfg, ep, &mut last_installed);
             }
         } else {
             match client.heartbeat(cfg.node_id, lease_until_ms, Vec::new()) {
-                Ok(ep) => {
-                    publish_epoch(&mut client, &cfg, ep, &mut last_installed, &mut pgs_synced_epoch);
-                }
+                Ok(ep) => publish_epoch(&cfg, ep, &mut last_installed),
                 Err(_) => {
                     registered = false;
                     if let Ok(ep) = client.register_node(
@@ -277,13 +184,7 @@ pub fn run_cnode_control_loop(cfg: CnodeCtrlConfig) {
                         lease_until_ms,
                     ) {
                         registered = true;
-                        publish_epoch(
-                            &mut client,
-                            &cfg,
-                            ep,
-                            &mut last_installed,
-                            &mut pgs_synced_epoch,
-                        );
+                        publish_epoch(&cfg, ep, &mut last_installed);
                     }
                 }
             }

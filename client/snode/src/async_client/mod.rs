@@ -1,6 +1,11 @@
 //! Non-blocking, sans-sleep async client for pool-aware replicated `snode` RPCs.
 
+mod device;
 mod ops;
+mod rdma;
+mod rdma_connect;
+mod rdma_stripe;
+mod repair;
 #[cfg(not(test))]
 mod stripe;
 #[cfg(test)]
@@ -10,27 +15,34 @@ mod stripe_range;
 #[cfg(test)]
 pub(crate) mod stripe_range;
 
+use repair::RepairOpState;
 use stripe::StripeOpState;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+#[cfg(feature = "iouring")]
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cnode::map::{ChunkId, ClusterMap};
+use cnode::map::{ChunkId, ClusterMap, PoolId};
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
-use shinkansen::bearer::{BatchIoUring, Bearer, MuxBearer, QueueBearer};
+use shinkansen::bearer::{Bearer, MuxBearer, QueueBearer};
 use shinkansen::client::Session;
 use shinkansen::config::Limits;
 use shinkansen::rpc::dispatch::{CODE_NOT_FOUND, CODE_OVERLOADED};
 use shinkansen::transport::Budget;
 
+use self::rdma::RdmaOpState;
+use self::rdma_connect::RdmaConnectInflight;
+use crate::rdma::{RdmaClientConfig, RdmaClientState, StripedRdmaOutcome};
 use crate::{
-    anchor_auth_token, decode_u64_reply, decode_versioned_reply_bytes, initial_write_seq,
+    anchor_auth_token, decode_u64_reply, decode_versioned_reply_bytes, initial_write_epoch,
+    initial_write_seq,
     open_shared_session_on_ring, route_session_addr, select_highest_version_bytes,
-    PlacementCacheKey, SessionKey, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED,
-    CODE_STALE_EPOCH, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, DEFAULT_TIMEOUT_MS,
+    DefaultBlockingBearer, PlacementCacheKey, RingHandle, SessionKey, SnodeClientError,
+    CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU,
+    DEFAULT_TIMEOUT_MS,
 };
 
 pub(crate) const STREAM_THRESHOLD_BYTES: usize = 8192;
@@ -57,8 +69,10 @@ pub enum AsyncSnodeOutcome {
     AppendOk { new_len: u64, degraded: bool },
     PutOk { acked: usize, degraded: bool },
     GetOk { data: Vec<u8> },
+    GetMrOk { bytes: usize },
     SealOk { final_len: u64 },
     DeleteOk { acked: usize },
+    RepairOk { repaired: usize },
     Error(SnodeClientError),
 }
 
@@ -66,6 +80,8 @@ pub(crate) struct PeerState<B: Bearer<Peer = SocketAddr>> {
     pub(crate) session: Session<MuxBearer<B>>,
     pub(crate) pending: VecDeque<(AsyncSnodeOpId, usize)>,
     pub(crate) in_flight: HashMap<u64, (AsyncSnodeOpId, usize)>,
+    pub(crate) rdma_connect_inflight: Option<RdmaConnectInflight>,
+    pub(crate) rdma_pending: VecDeque<(AsyncSnodeOpId, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +96,9 @@ pub(crate) enum OpKind {
     DeleteStripe,
     GetStripe,
     GetRangeUlrc,
+    GetMr { max_len: usize },
+    Repair,
+    DirectRaw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +185,7 @@ impl OpState {
             return;
         }
         if matches!(code, CODE_SEALED | CODE_OFFSET_MISMATCH) {
-            crate::fanout::update_priority_rpc_error(
+            crate::update_priority_rpc_error(
                 &mut self.priority_rpc_error,
                 code,
                 &message,
@@ -228,7 +247,33 @@ impl OpState {
                     timeout_ms,
                 )));
             }
-            OpKind::GetStripe | OpKind::GetRangeUlrc => return None,
+            OpKind::GetStripe | OpKind::GetRangeUlrc | OpKind::GetMr { .. } | OpKind::Repair => {
+                return None;
+            }
+            OpKind::DirectRaw => {
+                if self.acked > 0 {
+                    return Some(self.build_success_outcome());
+                }
+                if self.remaining > 0 && now_ms < self.deadline_ms {
+                    return None;
+                }
+                let err = if self.saw_stale {
+                    SnodeClientError::Rpc {
+                        code: CODE_STALE_EPOCH,
+                        message: self.last_error.clone(),
+                    }
+                } else if let Some((code, msg)) = self.not_found_error.clone() {
+                    SnodeClientError::Rpc { code, message: msg }
+                } else if let Some(code) = self.last_status_code {
+                    SnodeClientError::Rpc {
+                        code,
+                        message: self.last_error.clone(),
+                    }
+                } else {
+                    self.quorum_error(timeout_ms)
+                };
+                return Some(AsyncSnodeOutcome::Error(err));
+            }
             _ => {}
         }
         if self.acked >= self.need {
@@ -244,7 +289,11 @@ impl OpState {
         if let Some((code, message)) = self.priority_rpc_error.clone() {
             return SnodeClientError::Rpc { code, message };
         }
-        if matches!(self.kind, OpKind::Get | OpKind::GetRange { .. }) && self.acked == 0 {
+        if matches!(
+            self.kind,
+            OpKind::Get | OpKind::GetRange { .. } | OpKind::GetMr { .. }
+        ) && self.acked == 0
+        {
             if let Some((code, message)) = self.not_found_error.clone() {
                 return SnodeClientError::Rpc { code, message };
             }
@@ -286,10 +335,13 @@ impl OpState {
             .iter()
             .any(|s| s.state == SlotState::Pending && s.overloaded_retries > 0);
         match self.kind {
-            OpKind::Append => AsyncSnodeOutcome::AppendOk {
-                new_len: self.max_len,
-                degraded: self.degraded || self.target_count < self.full_n || abandoned_overloaded,
-            },
+            OpKind::Append => {
+                let any_overloaded = self.slots.iter().any(|s| s.overloaded_retries > 0);
+                AsyncSnodeOutcome::AppendOk {
+                    new_len: self.max_len,
+                    degraded: self.degraded || self.target_count < self.full_n || any_overloaded,
+                }
+            }
             OpKind::Put => AsyncSnodeOutcome::PutOk {
                 acked: self.acked,
                 degraded: self.degraded || self.target_count < self.full_n || abandoned_overloaded,
@@ -332,6 +384,20 @@ impl OpState {
             OpKind::GetStripe | OpKind::GetRangeUlrc => {
                 unreachable!("stripe GET completion is built by stripe::advance_stripe_op")
             }
+            OpKind::GetMr { .. } => {
+                unreachable!("RDMA GET completion is built by rdma::advance_rdma_get_op")
+            }
+            OpKind::Repair => {
+                unreachable!("repair completion is built by repair::advance_repair_op")
+            }
+            OpKind::DirectRaw => match self.versioned_reads.pop() {
+                Some((_, data)) => AsyncSnodeOutcome::GetOk {
+                    data: data.to_vec(),
+                },
+                None => AsyncSnodeOutcome::Error(SnodeClientError::MalformedResponse(
+                    "missing direct raw reply body",
+                )),
+            },
         }
     }
 
@@ -365,6 +431,16 @@ impl OpState {
             OpKind::GetStripe | OpKind::GetRangeUlrc => {
                 unreachable!("stripe GET replies go through apply_stripe_ok_reply")
             }
+            OpKind::GetMr { .. } => {
+                unreachable!("RDMA GET replies go through rdma::apply_rdma_get_reply")
+            }
+            OpKind::Repair => {
+                unreachable!("repair replies go through repair::apply_repair_ok_reply")
+            }
+            OpKind::DirectRaw => {
+                self.versioned_reads.push(((0, 0), body));
+                self.acked += 1;
+            }
         }
     }
 }
@@ -374,24 +450,33 @@ pub(crate) type OpenPeerFn<B> = fn(
     SocketAddr,
     u8,
     bool,
-    Option<&Arc<laneio::Ring>>,
+    Option<&RingHandle>,
     Option<&[u8]>,
 ) -> Result<Session<MuxBearer<B>>, SnodeClientError>;
 
 /// Non-blocking, single-threaded async client over shared [`MuxBearer`] sockets.
 ///
 /// Zero `Mutex`, zero `RwLock`, zero sleeping inside [`poll_into`](Self::poll_into).
-pub struct AsyncSnodeClient<B: Bearer<Peer = SocketAddr> = BatchIoUring> {
+pub struct AsyncSnodeClient<B: Bearer<Peer = SocketAddr> = DefaultBlockingBearer> {
     pub(crate) map: ClusterMap,
+    pub(crate) rdma_capable_addrs: std::collections::HashSet<SocketAddr>,
     pub(crate) auth_token: Option<Vec<u8>>,
-    pub(crate) shared_ring: Option<Arc<laneio::Ring>>,
+    pub(crate) shared_ring: Option<RingHandle>,
     pub(crate) mux_bearers: HashMap<SocketAddr, MuxBearer<B>>,
     pub(crate) open_peer: OpenPeerFn<B>,
     pub(crate) peers: HashMap<SessionKey, PeerState<B>>,
     pub(crate) ops: HashMap<AsyncSnodeOpId, OpState>,
+    pub(crate) repair_ops: HashMap<AsyncSnodeOpId, RepairOpState>,
+    pub(crate) rdma_ops: HashMap<AsyncSnodeOpId, RdmaOpState>,
+    pub(crate) rdma_config: Option<RdmaClientConfig>,
+    pub(crate) rdma_state: Option<RdmaClientState>,
+    pub(crate) stripe_orig_len_cache: HashMap<(PoolId, ChunkId, u8, u8), u64>,
+    pub(crate) striped_rdma_outcomes: HashMap<AsyncSnodeOpId, StripedRdmaOutcome>,
+    pub(crate) rdma_vec_versions: HashMap<AsyncSnodeOpId, (u64, u32)>,
     pub(crate) immediate_completions: Vec<AsyncSnodeCompletion>,
     pub(crate) timeout_ms: u64,
     pub(crate) port_per_lane: bool,
+    pub(crate) write_epoch: u64,
     pub(crate) write_seq: u32,
     pub(crate) next_op_id: AsyncSnodeOpId,
     pub(crate) placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>, bool)>,
@@ -406,7 +491,7 @@ pub struct AsyncSnodeClient<B: Bearer<Peer = SocketAddr> = BatchIoUring> {
     pub(crate) fail_scratch: Vec<(AsyncSnodeOpId, usize)>,
 }
 
-impl AsyncSnodeClient<BatchIoUring> {
+impl AsyncSnodeClient<DefaultBlockingBearer> {
     /// Construct from an already-fetched [`ClusterMap`] without network I/O.
     pub fn from_map(map: ClusterMap) -> Self {
         Self::from_map_inner(map, None, open_shared_session_on_ring, None)
@@ -424,7 +509,10 @@ impl AsyncSnodeClient<BatchIoUring> {
             auth_token,
         ))
     }
+}
 
+#[cfg(feature = "iouring")]
+impl AsyncSnodeClient<shinkansen::bearer::BatchIoUring> {
     /// Construct from an already-fetched [`ClusterMap`], attaching every mux
     /// bearer created by this client to the caller-owned shared [`laneio::Ring`].
     pub fn from_map_on_ring(map: ClusterMap, ring: Arc<laneio::Ring>) -> Self {
@@ -437,7 +525,7 @@ fn open_sansio_peer(
     target: SocketAddr,
     lane_id: u8,
     port_per_lane: bool,
-    _shared_ring: Option<&Arc<laneio::Ring>>,
+    _shared_ring: Option<&RingHandle>,
     auth_token: Option<&[u8]>,
 ) -> Result<Session<MuxBearer<QueueBearer>>, SnodeClientError> {
     let dest = route_session_addr(target, lane_id, port_per_lane);
@@ -511,22 +599,32 @@ impl AsyncSnodeClient<QueueBearer> {
 impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
     fn from_map_inner(
         map: ClusterMap,
-        shared_ring: Option<Arc<laneio::Ring>>,
+        shared_ring: Option<RingHandle>,
         open_peer: OpenPeerFn<B>,
         auth_token: Option<Vec<u8>>,
     ) -> Self {
         let map_epoch = map.map_epoch;
+        let rdma_capable_addrs = crate::build_rdma_capable_addrs(&map);
         Self {
             map,
+            rdma_capable_addrs,
             auth_token,
             shared_ring,
             mux_bearers: HashMap::new(),
             open_peer,
             peers: HashMap::new(),
             ops: HashMap::new(),
+            repair_ops: HashMap::new(),
+            rdma_ops: HashMap::new(),
+            rdma_config: None,
+            rdma_state: None,
+            stripe_orig_len_cache: HashMap::new(),
+            striped_rdma_outcomes: HashMap::new(),
+            rdma_vec_versions: HashMap::new(),
             immediate_completions: Vec::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             port_per_lane: false,
+            write_epoch: initial_write_epoch(),
             write_seq: initial_write_seq(),
             next_op_id: 1,
             placement_cache: Vec::new(),
@@ -556,7 +654,6 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
     }
 
     /// Configure the raw auth token bytes directly (used by adapters).
-    #[cfg(feature = "tokio")]
     pub(crate) fn with_auth_token_bytes(mut self, tok: Option<Vec<u8>>) -> Self {
         self.auth_token = tok.filter(|t| !t.is_empty());
         for peer in self.peers.values_mut() {
@@ -590,11 +687,38 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
             self.placement_cache_next = 0;
             self.placement_cache_epoch = map.map_epoch;
         }
+        self.rdma_capable_addrs = crate::build_rdma_capable_addrs(&map);
         self.map = map;
+    }
+
+    /// Return `true` if `target` advertises `RdmaCaps` in the cached `ClusterMap`.
+    pub(crate) fn target_supports_rdma(&self, target: SessionKey) -> bool {
+        self.rdma_capable_addrs.contains(&target.0)
+    }
+
+    pub(crate) fn invalidate_stripe_orig_len(&mut self, pool_id: PoolId, chunk_id: ChunkId) {
+        self.stripe_orig_len_cache
+            .retain(|&(p, c, _, _), _| !(p == pool_id && c == chunk_id));
+    }
+
+    pub(crate) fn cache_stripe_orig_len(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        orig_len: u64,
+    ) {
+        if self.stripe_orig_len_cache.len() >= 4096 {
+            self.stripe_orig_len_cache.clear();
+        }
+        self.stripe_orig_len_cache
+            .insert((pool_id, chunk_id, k, m), orig_len);
     }
 
     /// Return the caller-owned shared [`laneio::Ring`], if constructed via
     /// [`AsyncSnodeClient::from_map_on_ring`].
+    #[cfg(feature = "iouring")]
     pub fn shared_ring(&self) -> Option<&Arc<laneio::Ring>> {
         self.shared_ring.as_ref()
     }
@@ -628,5 +752,12 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 earliest
             })
             .min()
+    }
+}
+
+impl<B: Bearer<Peer = SocketAddr>> Drop for AsyncSnodeClient<B> {
+    fn drop(&mut self) {
+        self.release_all_rdma_host_leases();
+        self.disconnect_rdma();
     }
 }

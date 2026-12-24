@@ -9,6 +9,7 @@ _SNODE_DEPS = [
     "//blocks/http:morze_http",
     "//blocks/logging",
     "//blocks/metrics",
+    "//blocks/rdma",
     "//client/cnode",
     "//client/core",
     "//diskio",
@@ -122,6 +123,13 @@ morze_integration_test(
     rustc_env = {
         "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
     },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "rdma_lane_tests",
+    srcs = ["tests/rdma_lane_tests.rs"],
+    edition = "2021",
     deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
 )
 

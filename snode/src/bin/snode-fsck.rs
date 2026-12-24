@@ -240,12 +240,7 @@ fn cmd_populate(path: &Path, chunks: u32, chunk_mib: usize) -> ExitCode {
             let cid = loop {
                 id[8..16].copy_from_slice(&nonce.to_le_bytes());
                 let cid = u128::from_le_bytes(id);
-                if snode::cluster_caps::chunk_shard(
-                    cid,
-                    snode::cluster_caps::DEFAULT_PG_COUNT,
-                    shard_count,
-                ) == target_shard
-                {
+                if snode::cluster_caps::chunk_shard(cid, shard_count) == target_shard {
                     break cid;
                 }
                 nonce += 1;

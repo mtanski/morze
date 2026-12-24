@@ -910,6 +910,13 @@ fn run_test_fiber(
                         Ok(()) => AsyncSnodeOutcome::DeleteOk { acked: 1 },
                         Err(e) => AsyncSnodeOutcome::Error(map_store_err(e)),
                     },
+                    SnodeFiberOp::Repair { .. } => AsyncSnodeOutcome::RepairOk { repaired: 0 },
+                    SnodeFiberOp::GetIntoMr { .. }
+                    | SnodeFiberOp::GetRangeIntoMr { .. } => {
+                        AsyncSnodeOutcome::Error(SnodeClientError::RdmaFallbackRequired(
+                            "in-memory test harness has no RDMA MR transport".into(),
+                        ))
+                    }
                 };
                 LfsFiberOutcome::Snode(so)
             }

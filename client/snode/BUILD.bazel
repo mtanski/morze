@@ -16,11 +16,16 @@ rust_library(
     aliases = {
         "//proto/cnode": "cnode",
     },
-    crate_features = ["tokio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
     crate_name = "morze_snode_client",
     edition = "2021",
     deps = [
         "//blocks/ec",
+        "//blocks/rdma",
         "//client/cnode",
         "//client/core",
         "//laneio",
@@ -36,7 +41,15 @@ rust_library(
 rust_test(
     name = "snode_unit_test",
     crate = ":snode",
-    deps = ["//diskio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
+    deps = [
+        "//blocks/rdma",
+        "//diskio",
+    ],
 )
 
 _SNODE_TEST_ALIASES = {
@@ -73,7 +86,11 @@ morze_integration_test(
     name = "e2e_async_ec",
     srcs = ["tests/e2e_async_ec.rs"],
     aliases = _SNODE_TEST_ALIASES,
-    crate_features = ["tokio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
     data = ["//snode:snode"],
     edition = "2021",
     env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
@@ -111,6 +128,25 @@ morze_integration_test(
 )
 
 morze_integration_test(
+    name = "e2e_rdma_rxe",
+    srcs = ["tests/e2e_rdma_rxe.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = ["rdma"],
+    deps = _SNODE_TEST_DEPS + ["//blocks/rdma"],
+)
+
+morze_integration_test(
     name = "e2e_replicated",
     srcs = ["tests/e2e_replicated.rs"],
     aliases = _SNODE_TEST_ALIASES,
@@ -140,7 +176,11 @@ morze_integration_test(
     name = "tokio_client",
     srcs = ["tests/tokio_client.rs"],
     aliases = _SNODE_TEST_ALIASES,
-    crate_features = ["tokio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
     data = ["//snode:snode"],
     edition = "2021",
     env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},

@@ -6,24 +6,34 @@ use crate::map::{
     ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec,
 };
 
+/// Deterministic splitmix64 hash for a 128-bit chunk ID.
+///
+/// Mirrors the formula in `snode/src/cluster_caps.rs`.
+#[inline]
+pub fn chunk_hash(chunk_id: u128) -> u64 {
+    let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Compute the placement group for a chunk ID using splitmix64.
 ///
 /// Mirrors the formula in `snode/src/cluster_caps.rs`.
 pub fn chunk_pg(chunk_id: u128, pg_count: u64) -> PgId {
     assert!(pg_count.is_power_of_two() && pg_count > 0);
-    let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (z ^ (z >> 31)) & (pg_count - 1)
+    chunk_hash(chunk_id) & (pg_count - 1)
 }
 
 /// Map `chunk_id` to its virtual shard `0..shard_count`.
 ///
+/// For power-of-two `shard_count <= pg_count`, this matches
+/// `chunk_pg(chunk_id, pg_count) % shard_count` without needing `pg_count`.
 /// Mirrors the formula in `snode/src/cluster_caps.rs`.
 #[inline]
-pub fn chunk_shard(chunk_id: u128, pg_count: u64, shard_count: usize) -> usize {
+pub fn chunk_shard(chunk_id: u128, shard_count: usize) -> usize {
     assert!(shard_count > 0, "shard_count must be > 0");
-    (chunk_pg(chunk_id, pg_count) as usize) % shard_count
+    (chunk_hash(chunk_id) as usize) % shard_count
 }
 
 /// A resolved target drive + shard/lane for a chunk replica or EC shard.
@@ -743,12 +753,14 @@ mod tests {
 
     #[test]
     fn chunk_shard_matches_chunk_pg_modulo_shard_count() {
-        let pg_count = 1024;
-        let shard_count = 8;
-        for chunk_id in 0u128..64 {
-            let expected = (chunk_pg(chunk_id, pg_count) as usize) % shard_count;
-            assert_eq!(chunk_shard(chunk_id, pg_count, shard_count), expected);
-            assert!(chunk_shard(chunk_id, pg_count, shard_count) < shard_count);
+        for shard_count in [1usize, 4, 8, 16] {
+            for pg_count in [16u64, 64, 1024, 65_536] {
+                for chunk_id in 0u128..64 {
+                    let expected = (chunk_pg(chunk_id, pg_count) as usize) % shard_count;
+                    assert_eq!(chunk_shard(chunk_id, shard_count), expected);
+                    assert!(chunk_shard(chunk_id, shard_count) < shard_count);
+                }
+            }
         }
     }
 

@@ -88,6 +88,7 @@ pub struct MockRdmaBackend {
     next_read_byte_len: Option<u32>,
     next_write_byte_len: Option<u32>,
     next_dereg_mr_errno: Option<i32>,
+    next_destroy_qp_errno: Option<i32>,
 }
 
 impl Default for MockRdmaBackend {
@@ -124,6 +125,7 @@ impl MockRdmaBackend {
             next_read_byte_len: None,
             next_write_byte_len: None,
             next_dereg_mr_errno: None,
+            next_destroy_qp_errno: None,
         }
     }
 
@@ -188,6 +190,11 @@ impl MockRdmaBackend {
     /// Inject a one-shot `errno` failure for the next `dereg_mr` call.
     pub fn inject_next_dereg_mr_error(&mut self, errno: i32) {
         self.next_dereg_mr_errno = Some(errno);
+    }
+
+    /// Inject a one-shot `errno` failure for the next `destroy_qp` call.
+    pub fn inject_next_destroy_qp_error(&mut self, errno: i32) {
+        self.next_destroy_qp_errno = Some(errno);
     }
 
     /// Check whether `req_notify_cq` was called on `cq` since the last completion.
@@ -740,6 +747,12 @@ impl RdmaBackend for MockRdmaBackend {
     }
 
     fn destroy_qp(&mut self, qp: QpHandle) -> Result<(), RdmaError> {
+        if let Some(errno) = self.next_destroy_qp_errno.take() {
+            return Err(RdmaError::Syscall {
+                op: "ibv_destroy_qp",
+                errno,
+            });
+        }
         let mut entry = self
             .qps
             .remove(&qp.id)

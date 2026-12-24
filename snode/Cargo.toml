@@ -18,6 +18,7 @@ morze-cnode-proto = { path = "../proto/cnode" }
 morze-http = { path = "../blocks/http" }
 morze-logging = { path = "../blocks/logging" }
 morze-metrics = { path = "../blocks/metrics" }
+morze-rdma = { path = "../blocks/rdma" }
 reactor = { path = "../reactor" }
 rustc-hash = "2"
 rustix = { version = "1", features = ["fs"] }

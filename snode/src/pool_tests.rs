@@ -1246,3 +1246,68 @@ fn pool_list_pg_and_retag_ram_handlers_and_validation() {
     assert_eq!(table.encoding_id(1, &target_cid.to_le_bytes()), new_enc);
     assert_eq!(table.get(1, &target_cid.to_le_bytes()).unwrap(), b"data");
 }
+
+#[test]
+fn pool_stat_metadata_only_and_epoch_fencing() {
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    fn make_req<'a>(op: u8, epoch: u64, payload: &'a [u8]) -> Request<'a> {
+        Request {
+            op,
+            flags: 0,
+            tenant: 0,
+            epoch,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload,
+            segments: None,
+        }
+    }
+    let fs = Arc::new(crate::MemFs::new());
+    let table = Arc::new(PoolChunkTable::new());
+    let fence = Arc::new(cluster_caps::LaneEpochFence::new(5));
+    let mut stat = crate::pool_pg_ops::PoolStat {
+        fs,
+        table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
+        lane_count: 1,
+    };
+    let cid = [0x42u8; 16];
+    let mut payload = [0u8; 20];
+    payload[0..4].copy_from_slice(&3u32.to_le_bytes());
+    payload[4..20].copy_from_slice(&cid);
+
+    // Stale epoch rejected.
+    match stat.handle(&make_req(OP_POOL_STAT, 4, &payload)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+        }
+        other => panic!("expected CODE_STALE_EPOCH, got {other:?}"),
+    }
+    // Missing chunk returns CODE_NOT_FOUND.
+    match stat.handle(&make_req(OP_POOL_STAT, 5, &payload)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+        }
+        other => panic!("expected CODE_NOT_FOUND, got {other:?}"),
+    }
+    // Versioned put -> OP_POOL_STAT returns exact [ver_epoch:8][ver_seq:4][len:8].
+    table
+        .put_versioned(3, cid, (7, 11), 1, &vec![0xCD; 513])
+        .unwrap();
+    match stat.handle(&make_req(OP_POOL_STAT, 5, &payload)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(body.len(), 20);
+            let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
+            let seq = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            let len = u64::from_le_bytes(body[12..20].try_into().unwrap());
+            assert_eq!((epoch, seq, len), (7, 11, 513));
+        }
+        other => panic!("expected Reply::Ok for OP_POOL_STAT, got {other:?}"),
+    }
+    // Bad payload length rejected.
+    match stat.handle(&make_req(OP_POOL_STAT, 5, &payload[..19])) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => assert_eq!(code, CODE_BAD_REQUEST),
+        other => panic!("expected CODE_BAD_REQUEST, got {other:?}"),
+    }
+}

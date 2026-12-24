@@ -19,25 +19,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::{
-    anchor_auth_token, AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome,
-    SnodeClientError, CODE_STALE_EPOCH,
+    anchor_auth_token, is_stale_epoch, AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId,
+    AsyncSnodeOutcome, SnodeClientError,
 };
-
-fn is_stale_epoch(err: &SnodeClientError) -> bool {
-    matches!(
-        err,
-        SnodeClientError::Rpc { code, .. }
-            | SnodeClientError::QuorumNotReached {
-                last_status_code: Some(code),
-                ..
-            }
-            | SnodeClientError::AllReplicasFailed {
-                last_status_code: Some(code),
-                ..
-            }
-            if *code == CODE_STALE_EPOCH
-    )
-}
 
 const CMD_CHANNEL_CAP: usize = 4096;
 const SANSIO_QUEUE_CAP: usize = 1024;
@@ -81,6 +65,12 @@ enum SnodeCmd {
         reply: oneshot::Sender<AsyncSnodeOutcome>,
     },
     Delete {
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+        reply: oneshot::Sender<AsyncSnodeOutcome>,
+    },
+    Repair {
         pool_id: PoolId,
         chunk_id: ChunkId,
         prot: ProtectionSpec,
@@ -461,6 +451,44 @@ impl TokioSnodeClient {
     ) -> Result<usize, SnodeClientError> {
         self.delete_protected(pool_id, chunk_id, prot).await
     }
+
+    /// Execute a protected repair (`Replicate`, `Ec`, or `UniformLrc`),
+    /// returning the number of repaired replicas/shards. Refreshes the cached
+    /// [`ClusterMap`] and retries once on `CODE_STALE_EPOCH` when constructed
+    /// from an anchor.
+    pub async fn repair_protected(
+        &self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        let mut refreshed = false;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            match self
+                .send_cmd(
+                    SnodeCmd::Repair {
+                        pool_id,
+                        chunk_id,
+                        prot,
+                        reply,
+                    },
+                    rx,
+                )
+                .await?
+            {
+                AsyncSnodeOutcome::RepairOk { repaired } => return Ok(repaired),
+                AsyncSnodeOutcome::Error(err)
+                    if !refreshed && self.cnode.is_some() && is_stale_epoch(&err) =>
+                {
+                    refreshed = true;
+                    let _ = self.refresh_map().await?;
+                }
+                AsyncSnodeOutcome::Error(err) => return Err(err),
+                _ => return Err(SnodeClientError::UnexpectedReply("expected RepairOk")),
+            }
+        }
+    }
 }
 
 async fn run_driver(
@@ -540,6 +568,10 @@ async fn run_driver(
                     }
                     SnodeCmd::Delete { pool_id, chunk_id, prot, reply } => {
                         let res = core.submit_delete_protected(pool_id, chunk_id, &prot, ts);
+                        register(&mut pending, res, reply);
+                    }
+                    SnodeCmd::Repair { pool_id, chunk_id, prot, reply } => {
+                        let res = core.submit_repair_protected(pool_id, chunk_id, &prot, ts);
                         register(&mut pending, res, reply);
                     }
                     SnodeCmd::UpdateMap { map } => {

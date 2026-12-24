@@ -401,12 +401,7 @@ fn owned_chunks_for_worker(args: &Args, w: usize) -> Vec<u32> {
         (0..args.chunks)
             .filter(|&i| {
                 let cid = u128::from_le_bytes(id_for(i));
-                snode::cluster_caps::chunk_shard(
-                    cid,
-                    snode::cluster_caps::DEFAULT_PG_COUNT,
-                    shards,
-                ) % lanes
-                    == my_lane
+                snode::cluster_caps::chunk_shard(cid, shards) % lanes == my_lane
                     && ((i as usize) / lanes) % workers_per_lane == my_slot
             })
             .collect()

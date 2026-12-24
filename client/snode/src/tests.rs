@@ -5,7 +5,7 @@ use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
 use cnode::wire::{Anchor, AnchorPeer};
 use morze_client_core::now_ms;
 
-use crate::async_client::{AsyncSnodeClient, AsyncSnodeOutcome, MAX_PEERS};
+use crate::async_client::{AsyncSnodeClient, AsyncSnodeOutcome, OpKind, OpState, MAX_PEERS};
 use crate::wire::{
     decode_list_pg_response, decode_list_response, decode_u64_reply, decode_versioned_reply,
     decode_versioned_reply_bytes, encode_append_payload, encode_get_range_payload,
@@ -13,7 +13,6 @@ use crate::wire::{
     select_highest_version, select_highest_version_bytes, write_append_payload,
     write_get_range_payload, write_versioned_put_ver_payload, VERSION_HEADER_WIRE_LEN,
 };
-use crate::fanout::FanoutResult;
 use crate::{
     anchor_auth_token, ensure_replicate, full_replica_count, initial_write_seq,
     next_pool_list_cursor, read_quorum, write_quorum, SnodeClient, SnodeClientError,
@@ -204,75 +203,82 @@ fn decode_u64_reply_and_list_response_validate_length() {
 }
 
 #[test]
-fn fanout_result_preserves_priority_rpc_errors() {
-    let mut r = FanoutResult::default();
-    assert!(!r.degraded);
-    r.record_rpc_error(CODE_STALE_EPOCH, "stale".to_string());
-    assert!(r.stale);
-    assert!(r.degraded);
-    assert!(r.priority_rpc_error.is_none());
-
-    r.record_rpc_error(CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string());
-    assert_eq!(
-        r.priority_rpc_error,
-        Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
-    );
-
-    r.record_rpc_error(0x0002, "not found".to_string());
-    assert_eq!(
-        r.priority_rpc_error,
-        Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
-    );
-
-    r.record_rpc_error(CODE_SEALED, "chunk sealed".to_string());
-    assert_eq!(
-        r.priority_rpc_error,
-        Some((CODE_SEALED, "chunk sealed".to_string()))
-    );
-
-    r.record_rpc_error(CODE_OFFSET_MISMATCH, "lagging replica".to_string());
-    assert_eq!(
-        r.priority_rpc_error,
-        Some((CODE_SEALED, "chunk sealed".to_string()))
-    );
-
-    let mut p = crate::fanout::PipelinedOpState {
+fn op_state_preserves_priority_rpc_errors() {
+    let mut op = OpState {
+        kind: OpKind::Append,
+        op_code: crate::OP_POOL_APPEND,
+        chunk_id: 1,
+        epoch: 1,
+        need: 2,
+        full_n: 3,
+        target_count: 3,
+        deadline_ms: 1000,
+        shared_payload: Vec::new(),
+        slots: Vec::new(),
         acked: 0,
-        remaining: 2,
+        remaining: 0,
         max_len: 0,
-        stale: false,
+        degraded: false,
         last_error: String::new(),
         last_status_code: None,
         priority_rpc_error: None,
-        payload: Vec::new(),
+        not_found_error: None,
+        saw_stale: false,
+        versioned_reads: Vec::new(),
+        stripe: None,
     };
-    p.record_rpc_error(CODE_SEALED, "chunk sealed".to_string());
-    p.record_rpc_error(CODE_OFFSET_MISMATCH, "lagging replica".to_string());
+    assert!(!op.degraded);
+    op.record_rpc_error(CODE_STALE_EPOCH, "stale".to_string());
+    assert!(op.saw_stale);
+    assert!(op.degraded);
+    assert!(op.priority_rpc_error.is_none());
+
+    op.record_rpc_error(CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string());
     assert_eq!(
-        p.priority_rpc_error,
+        op.priority_rpc_error,
+        Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
+    );
+
+    op.record_rpc_error(0x0002, "not found".to_string());
+    assert_eq!(
+        op.priority_rpc_error,
+        Some((CODE_OFFSET_MISMATCH, "expected 100 got 64".to_string()))
+    );
+
+    op.record_rpc_error(CODE_SEALED, "chunk sealed".to_string());
+    assert_eq!(
+        op.priority_rpc_error,
+        Some((CODE_SEALED, "chunk sealed".to_string()))
+    );
+
+    op.record_rpc_error(CODE_OFFSET_MISMATCH, "lagging replica".to_string());
+    assert_eq!(
+        op.priority_rpc_error,
         Some((CODE_SEALED, "chunk sealed".to_string()))
     );
 
     let mut slot = None;
-    crate::fanout::update_priority_rpc_error(&mut slot, CODE_OFFSET_MISMATCH, "offset");
+    crate::update_priority_rpc_error(&mut slot, CODE_OFFSET_MISMATCH, "offset");
     assert_eq!(slot, Some((CODE_OFFSET_MISMATCH, "offset".to_string())));
-    crate::fanout::update_priority_rpc_error(&mut slot, CODE_SEALED, "sealed");
+    crate::update_priority_rpc_error(&mut slot, CODE_SEALED, "sealed");
     assert_eq!(slot, Some((CODE_SEALED, "sealed".to_string())));
-    crate::fanout::update_priority_rpc_error(&mut slot, CODE_OFFSET_MISMATCH, "lagging");
+    crate::update_priority_rpc_error(&mut slot, CODE_OFFSET_MISMATCH, "lagging");
     assert_eq!(slot, Some((CODE_SEALED, "sealed".to_string())));
 }
 
 #[test]
-fn initial_write_seq_is_nonzero_and_time_seeded() {
-    let before = (now_ms() & 0xFFFF_FFFF) as u32;
-    let seq = initial_write_seq();
-    let after = (now_ms() & 0xFFFF_FFFF) as u32;
-    assert_ne!(seq, 0);
-    if before <= after {
-        assert!(seq >= before && seq <= after);
-    } else {
-        assert!(seq >= before || seq <= after);
-    }
+fn initial_write_seq_and_epoch_are_nonzero_and_distinct() {
+    let seq1 = initial_write_seq();
+    let seq2 = initial_write_seq();
+    assert_ne!(seq1, 0);
+    assert_ne!(seq2, 0);
+    assert_ne!(seq1, seq2);
+
+    let ep1 = crate::initial_write_epoch();
+    let ep2 = crate::initial_write_epoch();
+    assert_ne!(ep1, 0);
+    assert_ne!(ep2, 0);
+    assert_ne!(ep1, ep2);
 }
 
 #[test]
@@ -517,7 +523,7 @@ fn list_pool_chunks_merges_multiple_lanes_in_u128_order_across_256_carry() {
         .expect("client")
         .with_port_per_lane(true)
         .with_timeout_ms(2_000);
-    assert_eq!(client.lanes_for_addr(base_addr), 2);
+    assert_eq!(client.inner.lanes_for_addr(base_addr), 2);
 
     let mut all = Vec::new();
     let mut cursor = 0u128;
@@ -1927,4 +1933,204 @@ fn get_replicated_isolates_malformed_replica_reply() {
     for h in servers {
         let _ = h.join();
     }
+}
+
+#[test]
+fn call_fanout_per_target_sends_distinct_payloads_concurrently() {
+    use shinkansen::bearer::BatchIoUring;
+    use shinkansen::client::Session;
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    use shinkansen::transport::Budget;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    struct EchoBarrier {
+        tag: u8,
+        barrier: Arc<Barrier>,
+        prefix: u8,
+    }
+    impl RpcHandler for EchoBarrier {
+        fn name(&self) -> &'static str {
+            "echo_barrier"
+        }
+        fn tag(&self) -> u8 {
+            self.tag
+        }
+        fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+            // Synchronization proves requests arrived concurrently rather than sequentially.
+            self.barrier.wait();
+            let mut out = Vec::with_capacity(1 + req.payload.len());
+            out.push(self.prefix);
+            out.extend_from_slice(req.payload);
+            Reply::ok(out).into()
+        }
+    }
+
+    let op = 0x7Eu8;
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut servers = Vec::new();
+    let mut requests = Vec::new();
+
+    for i in 0..3u8 {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        drop(sock);
+        let stop_t = Arc::clone(&stop);
+        let barrier_t = Arc::clone(&barrier);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let bearer = BatchIoUring::bind(addr, 65_507).expect("bind bearer");
+            let mut srv = Session::server(bearer, Budget::new(32, 1500));
+            srv.add_handler(Box::new(EchoBarrier {
+                tag: op,
+                barrier: barrier_t,
+                prefix: i,
+            }));
+            let _ = tx.send(());
+            while !stop_t.load(Ordering::Relaxed) {
+                let _ = srv.poll(now_ms());
+                std::thread::yield_now();
+            }
+        });
+        rx.recv().expect("server started");
+        servers.push(h);
+        requests.push(((addr, 0u8), format!("target-{i}").into_bytes()));
+    }
+
+    let anchor = Anchor {
+        cluster_uuid: 1,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: "127.0.0.1:9".to_string(),
+            raft_secret: None,
+        }],
+        auth_token: None,
+        raft_token: None,
+    };
+    let mut client = SnodeClient::from_map(&anchor, ClusterMap::new(1))
+        .expect("client")
+        .with_timeout_ms(2_000);
+
+    let ts = now_ms();
+    let op_ids: Vec<_> = requests
+        .iter()
+        .map(|&(addr, ref payload)| {
+            client
+                .inner
+                .submit_direct_op_at(addr, op, 1, payload.clone(), ts)
+                .expect("submit direct op")
+        })
+        .collect();
+    let outcomes = client.run_many(&op_ids);
+    assert_eq!(outcomes.len(), 3);
+    for (i, outcome) in outcomes.into_iter().enumerate() {
+        let data = match outcome {
+            AsyncSnodeOutcome::GetOk { data } => data,
+            other => panic!("unexpected outcome for target {i}: {other:?}"),
+        };
+        let expected = [vec![i as u8], format!("target-{i}").into_bytes()].concat();
+        assert_eq!(data, expected);
+    }
+
+    // Ensure Drop/disconnect_rdma is a safe no-op when RDMA is not enabled.
+    client.disconnect_rdma();
+    drop(client);
+
+    stop.store(true, Ordering::Relaxed);
+    for h in servers {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn disconnect_rdma_sends_best_effort_disconnect_and_evicts_qps() {
+    use morze_rdma::wire::{RdmaEndpointInfo, RdmaTransport, OP_RDMA_DISCONNECT};
+    use shinkansen::bearer::BatchIoUring;
+    use shinkansen::client::Session;
+    use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+    use shinkansen::transport::Budget;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    struct DisconnectSpy {
+        seen_qp_id: Arc<AtomicU32>,
+    }
+    impl RpcHandler for DisconnectSpy {
+        fn name(&self) -> &'static str {
+            "disconnect_spy"
+        }
+        fn tag(&self) -> u8 {
+            OP_RDMA_DISCONNECT
+        }
+        fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+            if req.payload.len() == 4 {
+                let qp_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
+                self.seen_qp_id.store(qp_id, Ordering::Release);
+            }
+            Reply::ok(b"ok".to_vec()).into()
+        }
+    }
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    drop(sock);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_qp_id = Arc::new(AtomicU32::new(0));
+    let stop_t = Arc::clone(&stop);
+    let seen_t = Arc::clone(&seen_qp_id);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let bearer = BatchIoUring::bind(addr, 65_507).expect("bind bearer");
+        let mut srv = Session::server(bearer, Budget::new(16, 1500));
+        srv.add_handler(Box::new(DisconnectSpy { seen_qp_id: seen_t }));
+        let _ = tx.send(());
+        while !stop_t.load(Ordering::Relaxed) {
+            let _ = srv.poll(now_ms());
+            std::thread::yield_now();
+        }
+    });
+    rx.recv().expect("server started");
+
+    let anchor = Anchor {
+        cluster_uuid: 1,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: "127.0.0.1:9".to_string(),
+            raft_secret: None,
+        }],
+        auth_token: None,
+        raft_token: None,
+    };
+    let mut client = SnodeClient::from_map(&anchor, ClusterMap::new(1)).expect("client");
+    let connected_key = (addr, 0u8);
+    let unconnected_key = ("127.0.0.1:1".parse().unwrap(), 0u8);
+    client
+        .inner
+        .ensure_peer(connected_key)
+        .expect("ensure peer");
+    let mut state = crate::RdmaClientState::new_unopened(crate::RdmaClientConfig::new("mock0"));
+    let ep = RdmaEndpointInfo {
+        qpn: 77,
+        psn: 0,
+        gid: [0u8; 16],
+        lid: 0,
+        mtu: 4096,
+        gid_index: 0,
+        transport: RdmaTransport::RoceV2,
+    };
+    state.insert_qp(connected_key, 4242, ep);
+    state.insert_qp(unconnected_key, 9999, ep);
+    client.inner.rdma_state = Some(state);
+
+    client.disconnect_rdma();
+    assert_eq!(seen_qp_id.load(Ordering::Acquire), 4242);
+    assert_eq!(client.rdma_state().unwrap().qp_count(), 0);
+    // Unconnected target must not have had a session opened just for disconnect.
+    assert!(!client.inner.peers.contains_key(&unconnected_key));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = h.join();
 }

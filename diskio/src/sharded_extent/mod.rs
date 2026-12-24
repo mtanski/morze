@@ -450,10 +450,10 @@ impl ExtentSuperblock {
         unit_count: u32,
         shard_meta_len: u64,
     ) -> io::Result<Self> {
-        if shard_count == 0 {
+        if shard_count == 0 || !shard_count.is_power_of_two() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "shard_count must be > 0",
+                "shard_count must be a non-zero power of two",
             ));
         }
         if alloc_unit_bytes == 0 || !alloc_unit_bytes.is_multiple_of(ALIGN) {
@@ -576,7 +576,11 @@ impl ExtentSuperblock {
         let shard_meta_len = u64::from_le_bytes(payload[31..39].try_into().unwrap());
         let data_offset = u64::from_le_bytes(payload[39..47].try_into().unwrap());
 
-        if shard_count == 0 || alloc_unit_bytes == 0 || !alloc_unit_bytes.is_multiple_of(ALIGN) {
+        if shard_count == 0
+            || !shard_count.is_power_of_two()
+            || alloc_unit_bytes == 0
+            || !alloc_unit_bytes.is_multiple_of(ALIGN)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid superblock geometry",

@@ -83,6 +83,7 @@ pub const OP_POOL_GET_VER: u8 = 0x1D;
 pub const OP_POOL_GET_RANGE_VER: u8 = 0x1E;
 pub const OP_POOL_LIST_PG: u8 = 0x1F;
 pub const OP_POOL_RETAG: u8 = 0x20;
+pub const OP_POOL_STAT: u8 = 0x27;
 
 /// Sentinel `encoding_filter` matching any encoding in `OP_POOL_LIST_PG`.
 pub const ENCODING_ID_ANY: u8 = 0xFF;
@@ -114,7 +115,7 @@ type PoolEncodingMap = FxHashMap<(u32, [u8; 16]), u8>;
 
 /// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
 /// One instance is created per lane inside `build_server_with_limits`.
-pub(crate) struct PoolChunkTable {
+pub struct PoolChunkTable {
     map: UnsafeCell<PoolChunkMap>,
     versions: UnsafeCell<PoolVersionMap>,
     encodings: UnsafeCell<PoolEncodingMap>,
@@ -129,7 +130,7 @@ pub(crate) struct PoolChunkTable {
 unsafe impl Sync for PoolChunkTable {}
 
 impl PoolChunkTable {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_limits(RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES)
     }
 
@@ -151,7 +152,7 @@ impl PoolChunkTable {
         self.put_versioned(pool_id, chunk_id, (0, 0), 0, body)
     }
 
-    pub(crate) fn put_versioned(
+    pub fn put_versioned(
         &self,
         pool_id: u32,
         chunk_id: [u8; 16],
@@ -260,6 +261,16 @@ impl PoolChunkTable {
         }
     }
 
+    pub(crate) fn stat(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<((u64, u32), u64)> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let key = (pool_id, *chunk_id);
+            let len = (*self.map.get()).get(&key)?.len() as u64;
+            let ver = (*self.versions.get()).get(&key).copied().unwrap_or((0, 0));
+            Some((ver, len))
+        }
+    }
+
     pub(crate) fn encoding_id(&self, pool_id: u32, chunk_id: &[u8; 16]) -> u8 {
         // SAFETY: lane-local single-threaded access.
         unsafe {
@@ -358,7 +369,7 @@ impl PoolChunkTable {
         }
     }
 
-    pub(crate) fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
+    pub fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
         // SAFETY: lane-local single-threaded access.
         unsafe { (*self.map.get()).get(&(pool_id, *chunk_id)).cloned() }
     }
@@ -414,7 +425,7 @@ impl PoolChunkTable {
             .collect()
     }
 
-    pub(crate) fn list_pg(
+    pub fn list_pg(
         &self,
         pool_id: u32,
         pg_id: u64,

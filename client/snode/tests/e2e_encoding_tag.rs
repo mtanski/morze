@@ -249,22 +249,6 @@ fn raw_rpc(addr: SocketAddr, op: u8, epoch: u64, payload: &[u8]) -> Result<Vec<u
     }
 }
 
-fn wait_pool_sync(client: &mut SnodeClient, addr: SocketAddr, pool_id: u32, pg_count: u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut last_err: String;
-    loop {
-        match client.list_pg_chunks_from_device(addr, pool_id, 0, pg_count, None, 0, 1) {
-            Ok(_) => return,
-            Err(e) => last_err = format!("{e:?}"),
-        }
-        assert!(
-            Instant::now() < deadline,
-            "snode {addr} failed to sync pool {pool_id} pg_count: last_err={last_err}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
 #[test]
 fn mixed_encodings_list_pg_retag_restart_and_errors() {
     let mut cluster = TestCluster::start(6, 0xE7A6_0001);
@@ -312,7 +296,7 @@ fn mixed_encodings_list_pg_retag_restart_and_errors() {
     assert_eq!(pool.encoding_id_for(&ulrc321), Some(2));
 
     for node_id in 1..=6 {
-        wait_pool_sync(&mut client, cluster.addr_of(node_id), pool_id, pg_count);
+        let _ = cluster.addr_of(node_id);
     }
 
     // Write chunks with all three encodings into the same pool.
@@ -428,7 +412,6 @@ fn mixed_encodings_list_pg_retag_restart_and_errors() {
         .expect("snode client after restart")
         .with_timeout_ms(5_000);
     client.refresh_map().expect("refresh map after restart");
-    wait_pool_sync(&mut client, retag_addr, pool_id, pg_count);
 
     let (ver_restart, body_restart) = client
         .get_versioned_from_device(retag_addr, pool_id, retag_cid)

@@ -27,6 +27,9 @@ const ATTACH_PENDING: u8 = 0;
 const ATTACH_OK: u8 = 1;
 const ATTACH_ERR: u8 = 2;
 
+const RDMA_POLL_UD: u64 = 0x5244_4D41_0000_0001;
+const RDMA_POLL_CANCEL_UD: u64 = 0x5244_4D41_0000_0002;
+
 pub(crate) struct DeferredPut<B: FsBackend + ?Sized> {
     pub(crate) fs: Arc<B>,
     pub(crate) trace: Option<Arc<TraceRing>>,
@@ -142,39 +145,29 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for ListChunks
     ) -> shinkansen::rpc::dispatch::HandlerOutcome {
         use shinkansen::rpc::dispatch::{HandlerOutcome, Reply};
         const LIST_PAGE_IDS: usize = 1024;
-        let cursor = if req.payload.len() >= 4 {
-            u32::from_le_bytes(req.payload[..4].try_into().unwrap()) as usize
+        let (cursor, limit) = if req.payload.is_empty() {
+            (0u128, LIST_PAGE_IDS)
+        } else if req.payload.len() == 20 {
+            let cursor = u128::from_le_bytes(req.payload[..16].try_into().unwrap());
+            let limit = u32::from_le_bytes(req.payload[16..20].try_into().unwrap()) as usize;
+            (cursor, limit.min(LIST_PAGE_IDS))
         } else {
-            0
+            return HandlerOutcome::Reply(Reply::err(
+                CODE_BAD_REQUEST,
+                "list_chunks expects empty payload or [cursor:16][limit:4]",
+            ));
         };
-        match self.fs.list() {
+        match self.fs.list_page(cursor, limit) {
             Ok(ids) => {
                 if let Some(t) = &self.trace {
                     trace!(t, Ev::Op, req.request_id, OP_LIST, ids.len() as u64);
                 }
-                let page = |slice: &[[u8; 16]]| -> Vec<u8> {
-                    let mut out = Vec::with_capacity(4 + slice.len() * 16);
-                    out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-                    for id in slice {
-                        out.extend_from_slice(id);
-                    }
-                    out
-                };
-                if cursor == 0 && ids.len() <= LIST_PAGE_IDS {
-                    HandlerOutcome::Reply(Reply::ok(page(&ids)))
-                } else {
-                    let mut messages = Vec::new();
-                    let mut i = cursor.min(ids.len());
-                    while i < ids.len() {
-                        let end = (i + LIST_PAGE_IDS).min(ids.len());
-                        messages.push(Reply::ok(page(&ids[i..end])));
-                        i = end;
-                    }
-                    if messages.is_empty() {
-                        messages.push(Reply::ok(page(&ids[0..0])));
-                    }
-                    HandlerOutcome::Stream(messages)
+                let mut out = Vec::with_capacity(4 + ids.len() * 16);
+                out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+                for id in &ids {
+                    out.extend_from_slice(id);
                 }
+                HandlerOutcome::Reply(Reply::ok(out))
             }
             Err(e) => {
                 if let Some(t) = &self.trace {
@@ -307,7 +300,11 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
     limits: shinkansen::config::Limits,
     initial_map_epoch: u64,
     lane_count: usize,
-) -> (Session<T>, Arc<cluster_caps::LaneEpochFence>) {
+) -> (
+    Session<T>,
+    Arc<cluster_caps::LaneEpochFence>,
+    Arc<PoolChunkTable>,
+) {
     let frames = (limits.max_outstanding_smalls * 4).max(64);
     let mut limits = limits;
     if fs.pipelined() {
@@ -405,13 +402,19 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         lane_count,
     }));
     server.add_handler(Box::new(PoolRetag {
+        fs: fs.clone(),
+        table: Arc::clone(&pool_table),
+        fence: Arc::clone(&fence),
+        lane_count,
+    }));
+    server.add_handler(Box::new(crate::pool_pg_ops::PoolStat {
         fs,
-        table: pool_table,
+        table: Arc::clone(&pool_table),
         fence: Arc::clone(&fence),
         lane_count,
     }));
 
-    (server, fence)
+    (server, fence, pool_table)
 }
 
 pub fn fnv1a(id: &[u8; 16]) -> u64 {
@@ -536,6 +539,7 @@ pub struct LaneConfig {
     pub metrics: Option<morze_metrics::LaneMetricsWriter>,
     pub logger: Option<morze_logging::LaneLogger>,
     pub auth_token: Option<Vec<u8>>,
+    pub rdma_lane: Option<Arc<crate::rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
 }
 
 /// Spawn one server lane thread driving a single [`LaneTask`].
@@ -557,6 +561,7 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         metrics,
         mut logger,
         auth_token,
+        rdma_lane,
     } = cfg;
     let port = local.port();
     let fs_flush = Arc::clone(&fs);
@@ -576,7 +581,7 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     let rx_errors_in = Arc::clone(&rx_errors);
     let tx_failed_in = Arc::clone(&tx_failed);
 
-    let (mut server, fence) = build_server_with_fence(
+    let (mut server, fence, pool_table) = build_server_with_fence(
         bearer,
         fs,
         trace.clone(),
@@ -584,6 +589,16 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         initial_map_epoch,
         lane_count,
     );
+    if let Some(ref rdma) = rdma_lane {
+        crate::rdma_lane::register_rdma_handlers(
+            &mut server,
+            Arc::clone(rdma),
+            Arc::clone(&fs_flush),
+            pool_table,
+            Arc::clone(&fence),
+            lane_count,
+        );
+    }
     if lane_count > 1 {
         server.set_lane_steering(lane, lane_count);
     }
@@ -663,6 +678,18 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
 
         let finished = Arc::new(AtomicBool::new(false));
         let mut reactor = shinkansen::reactor::Reactor::new_with_stop(Arc::clone(&finished));
+        let rdma_poll_fd = match (
+            rdma_lane.as_ref().and_then(|r| r.comp_channel_fd()),
+            lane_ring.as_ref(),
+        ) {
+            (Some(fd), Some(ring)) if fd >= 0 => Some(laneio::ArmedFd::new(
+                fd,
+                Arc::clone(ring),
+                RDMA_POLL_UD,
+                RDMA_POLL_CANCEL_UD,
+            )),
+            _ => None,
+        };
         reactor.spawn(LaneTask {
             server,
             fs: fs_flush,
@@ -670,6 +697,10 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
             shared_epoch,
             metrics,
             logger,
+            rdma_poll_fd,
+            rdma_lane,
+            rdma_completions_buf: Vec::with_capacity(64),
+            disconnected_peers_buf: Vec::with_capacity(16),
             profile,
             lane,
             trace,
@@ -745,6 +776,11 @@ pub(crate) struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     pub(crate) shared_epoch: Option<Arc<AtomicU64>>,
     pub(crate) metrics: Option<morze_metrics::LaneMetricsWriter>,
     pub(crate) logger: Option<morze_logging::LaneLogger>,
+    // Declared before `rdma_lane` so any pending `PollAdd` is canceled before the CQ fd drops.
+    pub(crate) rdma_poll_fd: Option<laneio::ArmedFd>,
+    pub(crate) rdma_lane: Option<Arc<crate::rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
+    pub(crate) rdma_completions_buf: Vec<crate::rdma_lane::RdmaCompletion>,
+    pub(crate) disconnected_peers_buf: Vec<u64>,
     pub(crate) profile: bool,
     pub(crate) lane: usize,
     pub(crate) trace: Option<Arc<TraceRing>>,
@@ -898,6 +934,14 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                 self.server.end_batched_sends();
             }
         }
+        if let Some(ref rdma) = self.rdma_lane {
+            self.server
+                .drain_evicted_peers_into(&mut self.disconnected_peers_buf);
+            for &peer_key in &self.disconnected_peers_buf {
+                rdma.evict_peer_qps(peer_key);
+            }
+        }
+        disk_tickets_done += self.poll_and_complete_rdma(now);
 
         let productive = !self.events_buf.is_empty();
         if productive || disk_tickets_done > 0 {
@@ -1081,12 +1125,42 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                     Err(_) => true,
                 };
                 if should_park {
-                    let wait_us = if self.fs.tickets_in_flight() > 0 {
-                        200
-                    } else {
-                        1_000
-                    };
-                    let _ = self.server.bearer_ref_mut().wait_for_completion(wait_us);
+                    let rdma_inflight = self
+                        .rdma_lane
+                        .as_ref()
+                        .is_some_and(|r| r.inflight_count() > 0);
+                    let mut skip_wait = false;
+                    if rdma_inflight {
+                        if let Some(ref rdma) = self.rdma_lane {
+                            let _ = rdma.arm_cq_notify();
+                        }
+                        if let Some(pf) = self.rdma_poll_fd.as_mut() {
+                            pf.ensure_armed();
+                        }
+                        if let Some(r) = self.server.bearer_ref().shared_ring() {
+                            if r.queued() {
+                                let _ = r.submit_at(laneio::enters::LANE_ROUND_SUBMIT);
+                            }
+                        }
+                        if self.poll_and_complete_rdma(now) > 0 {
+                            skip_wait = true;
+                        }
+                    }
+                    if !skip_wait {
+                        let wait_us = if self.fs.tickets_in_flight() > 0 || rdma_inflight {
+                            200
+                        } else {
+                            1_000
+                        };
+                        let _ = self.server.bearer_ref_mut().wait_for_completion(wait_us);
+                        if let Some(pf) = self.rdma_poll_fd.as_mut() {
+                            if pf.drain_cqes() {
+                                if let Some(ref rdma) = self.rdma_lane {
+                                    let _ = rdma.drain_cq_events();
+                                }
+                            }
+                        }
+                    }
                     self.fs.finish_park();
                 }
             }
@@ -1098,6 +1172,55 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
 }
 
 impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
+    fn poll_and_complete_rdma(&mut self, now: u64) -> u64 {
+        let Some(ref rdma) = self.rdma_lane else {
+            return 0;
+        };
+        self.rdma_completions_buf.clear();
+        match rdma.poll_completions_into(&mut self.rdma_completions_buf, 64) {
+            Ok(n) if n > 0 => {
+                self.server.begin_batched_sends();
+                for c in self.rdma_completions_buf.drain(..) {
+                    let peer_key = c.peer_key;
+                    let request_id = c.request_id;
+                    let reply = rdma.complete_rdma_op(c, &*self.fs);
+                    if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                        self.server.complete_by_key(
+                            peer_key,
+                            request_id,
+                            reply,
+                            now,
+                            &mut self.events_buf,
+                        );
+                    }
+                }
+                self.server.end_batched_sends();
+                n as u64
+            }
+            Ok(_) => 0,
+            Err(err) => {
+                self.stalls.fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = self.metrics.as_mut() {
+                    m.inc_counter(SNODE_CTR_STALLS);
+                    m.inc_counter(SNODE_CTR_ERRORS);
+                }
+                if let Some(log) = self.logger.as_mut() {
+                    let msg = format!("lane rdma poll_completions_into failed: {err}");
+                    log.error(
+                        shinkansen::reactor::now_us(),
+                        morze_logging::TAG_SYSTEM,
+                        0,
+                        self.lane as u64,
+                        -1,
+                        0,
+                        &msg,
+                    );
+                }
+                0
+            }
+        }
+    }
+
     #[inline]
     fn update_lane_metrics(&mut self, did_work: bool) {
         let should_flush = if did_work {
@@ -1185,9 +1308,59 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
                     let _ = ring.submit_at(laneio::enters::LANE_ROUND_SUBMIT);
                 }
             }
+            if let Some(ref rdma) = self.rdma_lane {
+                self.rdma_completions_buf.clear();
+                match rdma.poll_completions_into(&mut self.rdma_completions_buf, 64) {
+                    Ok(n) if n > 0 => {
+                        self.server.begin_batched_sends();
+                        for c in self.rdma_completions_buf.drain(..) {
+                            let peer_key = c.peer_key;
+                            let request_id = c.request_id;
+                            let reply = rdma.complete_rdma_op(c, &*self.fs);
+                            if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
+                                self.server.complete_by_key(
+                                    peer_key,
+                                    request_id,
+                                    reply,
+                                    now,
+                                    &mut self.events_buf,
+                                );
+                            }
+                        }
+                        self.server.end_batched_sends();
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if let Some(m) = self.metrics.as_mut() {
+                            m.inc_counter(SNODE_CTR_ERRORS);
+                        }
+                        if let Some(log) = self.logger.as_mut() {
+                            let msg =
+                                format!("lane quiesce rdma poll_completions_into failed: {err}");
+                            log.error(
+                                shinkansen::reactor::now_us(),
+                                morze_logging::TAG_SYSTEM,
+                                0,
+                                self.lane as u64,
+                                -1,
+                                0,
+                                &msg,
+                            );
+                        }
+                        return Err(io::Error::other(format!(
+                            "rdma poll_completions_into failed during quiesce: {err}"
+                        )));
+                    }
+                }
+            }
             let tx_backlog = self.server.has_tx_backlog();
+            let rdma_inflight = self
+                .rdma_lane
+                .as_ref()
+                .is_some_and(|r| r.inflight_count() > 0);
             let quiesced = match self.fs.quiesce() {
-                Ok(()) if !tx_backlog => Ok(()),
+                Ok(()) if !tx_backlog && !rdma_inflight => Ok(()),
+                Ok(()) if rdma_inflight => Err("rdma ops not drained".to_string()),
                 Ok(()) => Err("tx backlog not drained".to_string()),
                 Err(what) => Err(what.to_string()),
             };
@@ -1269,6 +1442,7 @@ fn spawn_lanes_impl<B: FsBackend + ?Sized, T: Bearer + Send + 'static>(
                 metrics: None,
                 logger: None,
                 auth_token: None,
+                rdma_lane: None,
             },
         )?;
         println!("lane {} listening on port 0x{:x}", lane.id, lane.port);

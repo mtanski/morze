@@ -483,6 +483,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
         let encoding_id = encoding_id_for_pool(&self.map, pool_id, prot)?;
         let (scheme, shards) = encode_prot_stripe(prot, data)?;
+        self.invalidate_stripe_orig_len(pool_id, chunk_id);
         let (need, total) = (scheme.k(), scheme.total());
         let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, prot, need)?;
         let target_count = self.placement_cache[cache_idx]
@@ -582,6 +583,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
         let scheme = scheme_from_prot(prot)?;
+        self.invalidate_stripe_orig_len(pool_id, chunk_id);
         let payload = encode_key_payload(pool_id, chunk_id).to_vec();
         self.submit_uniform_op(
             pool_id,

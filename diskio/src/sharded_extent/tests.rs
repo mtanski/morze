@@ -1903,3 +1903,13 @@ fn delayed_flush_gates_wal_behind_data_sync_and_records_sync_errors() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn superblock_rejects_non_power_of_two_shard_count() {
+    for bad in [0u16, 3, 5, 6, 12] {
+        let err = ExtentSuperblock::new(DeviceClass::Nvme, bad, 64 * 1024, 16, 1024 * 1024)
+            .expect_err("non-power-of-two shard_count must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(ExtentSuperblock::new(DeviceClass::Nvme, 8, 64 * 1024, 16, 1024 * 1024).is_ok());
+}

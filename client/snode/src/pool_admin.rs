@@ -1,38 +1,61 @@
-//! Protection-dispatch operations, pool/device listing, and direct device
-//! RPC helpers for [`SnodeClient`].
+//! Thin synchronous wrappers on [`SnodeClient`] delegating to
+//! [`AsyncSnodeClient<BatchIoUring>`], covering replicated/EC/ULRC data-plane,
+//! repair, pool/device admin, and RDMA operations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
 use cnode::map::{ChunkId, PoolId, ProtectionSpec};
+use morze_client_core::now_ms;
 
 use crate::{
-    decode_list_pg_response, decode_list_response, decode_versioned_reply, encode_key_payload,
-    encode_list_pg_payload, encode_retag_payload, encoding_id_for_pool, full_replica_count,
-    next_pool_list_cursor, read_quorum, select_highest_version, write_get_range_payload,
-    write_key_payload, write_put_payload, write_versioned_put_ver_payload, SessionKey, SnodeClient,
-    SnodeClientError, CODE_NOT_FOUND, CODE_STALE_EPOCH, OP_POOL_DELETE, OP_POOL_GET,
-    OP_POOL_GET_RANGE, OP_POOL_GET_VER, OP_POOL_LIST, OP_POOL_LIST_PG, OP_POOL_PUT,
-    OP_POOL_PUT_VER, OP_POOL_RETAG,
+    is_stale_epoch, next_pool_list_cursor, AsyncSnodeOutcome, SnodeClient, SnodeClientError,
+    CODE_NOT_FOUND,
 };
 
-const OVERLOADED_RETRY_MAX: usize = 8;
+fn should_retry_read_non_not_found(err: &SnodeClientError) -> bool {
+    if is_stale_epoch(err) {
+        return true;
+    }
+    match err {
+        SnodeClientError::AllReplicasFailed {
+            last_status_code, ..
+        }
+        | SnodeClientError::QuorumNotReached {
+            last_status_code, ..
+        } => *last_status_code != Some(CODE_NOT_FOUND),
+        _ => false,
+    }
+}
 
-fn is_overloaded_err(err: &SnodeClientError) -> bool {
+fn should_retry_delete_non_not_found(err: &SnodeClientError) -> bool {
+    if is_stale_epoch(err) {
+        return true;
+    }
+    match err {
+        SnodeClientError::AllReplicasFailed {
+            last_status_code, ..
+        } => *last_status_code != Some(CODE_NOT_FOUND),
+        SnodeClientError::QuorumNotReached {
+            acked,
+            last_status_code,
+            ..
+        } => *acked == 0 && *last_status_code != Some(CODE_NOT_FOUND),
+        _ => false,
+    }
+}
+
+fn is_transient_device_error(err: &SnodeClientError) -> bool {
     matches!(
         err,
-        SnodeClientError::Rpc { code, .. }
-            if *code == shinkansen::rpc::dispatch::CODE_OVERLOADED
+        SnodeClientError::Timeout(_)
+            | SnodeClientError::Handshake(_)
+            | SnodeClientError::QuorumNotReached {
+                acked: 0,
+                last_status_code: None,
+                ..
+            }
     )
-}
-
-fn is_overloaded_err_code(code: Option<u16>) -> bool {
-    code == Some(shinkansen::rpc::dispatch::CODE_OVERLOADED)
-}
-
-fn sleep_overloaded_backoff(attempt: usize) {
-    let ms = (1u64 << attempt.min(4)).min(20);
-    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 impl SnodeClient {
@@ -40,16 +63,19 @@ impl SnodeClient {
         &mut self,
         pool_id: PoolId,
     ) -> Result<ProtectionSpec, SnodeClientError> {
-        if let Some(pool) = self.map.pools.get(&pool_id) {
+        if let Some(pool) = self.inner.map().pools.get(&pool_id) {
             return Ok(pool.policy.default_protection);
         }
         self.refresh_map()?;
-        self.map
+        self.inner
+            .map()
             .pools
             .get(&pool_id)
             .map(|p| p.policy.default_protection)
             .ok_or_else(|| cnode::placement::PlacementError::UnknownPool(pool_id).into())
     }
+
+    // ---- Auto & protection-dispatched operations ----
 
     /// Dispatch PUT using `pool_id`'s `default_protection` from the cluster map.
     pub fn put_auto(
@@ -92,22 +118,8 @@ impl SnodeClient {
         data: &[u8],
         protection: &ProtectionSpec,
     ) -> Result<bool, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Replicate { .. } => {
-                let full_n = full_replica_count(protection);
-                let acked = self.put_replicated(pool_id, chunk_id, data, protection)?;
-                Ok(acked < full_n)
-            }
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.put_ec_checked(pool_id, chunk_id, data, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.put_ulrc_checked(pool_id, chunk_id, data, k, l, g, stripe_unit),
-        }
+        let (_, degraded) = self.put_protected_inner(pool_id, chunk_id, data, protection)?;
+        Ok(degraded)
     }
 
     /// Dispatch PUT on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
@@ -119,19 +131,21 @@ impl SnodeClient {
         data: &[u8],
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Replicate { .. } => {
-                self.put_replicated(pool_id, chunk_id, data, protection)
-            }
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.put_ec(pool_id, chunk_id, data, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.put_ulrc(pool_id, chunk_id, data, k, l, g, stripe_unit),
+        let (acked, _) = self.put_protected_inner(pool_id, chunk_id, data, protection)?;
+        Ok(acked)
+    }
+
+    fn put_protected_inner(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<(usize, bool), SnodeClientError> {
+        match self.run_op(|c, ts| c.submit_put_protected(pool_id, chunk_id, data, protection, ts))? {
+            AsyncSnodeOutcome::PutOk { acked, degraded } => Ok((acked, degraded)),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected PutOk")),
         }
     }
 
@@ -143,19 +157,16 @@ impl SnodeClient {
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Replicate { .. } => {
-                self.get_replicated(pool_id, chunk_id, protection)
-            }
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.get_ec(pool_id, chunk_id, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.get_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
+        if let Some(res) = self.try_get_auto_rdma(pool_id, chunk_id, protection) {
+            return res;
+        }
+        match self.run_op_with_retry(
+            |c, ts| c.submit_get_protected(pool_id, chunk_id, protection, ts),
+            should_retry_read_non_not_found,
+        )? {
+            AsyncSnodeOutcome::GetOk { data } => Ok(data),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
         }
     }
 
@@ -169,19 +180,20 @@ impl SnodeClient {
         len: u32,
         protection: &ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Replicate { .. } => {
-                self.get_range_replicated(pool_id, chunk_id, offset, len, protection)
-            }
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.get_range_ec(pool_id, chunk_id, offset, len, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.get_range_ulrc(pool_id, chunk_id, offset, len, k, l, g, stripe_unit),
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(res) = self.try_get_range_auto_rdma(pool_id, chunk_id, offset, len, protection)
+        {
+            return res;
+        }
+        match self.run_op_with_retry(
+            |c, ts| c.submit_get_range_protected(pool_id, chunk_id, offset, len, protection, ts),
+            should_retry_read_non_not_found,
+        )? {
+            AsyncSnodeOutcome::GetOk { data } => Ok(data),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
         }
     }
 
@@ -193,242 +205,412 @@ impl SnodeClient {
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Replicate { .. } => {
-                self.delete_replicated(pool_id, chunk_id, protection)
-            }
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.delete_ec(pool_id, chunk_id, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.delete_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
+        match self.run_op_with_retry(
+            |c, ts| c.submit_delete_protected(pool_id, chunk_id, protection, ts),
+            should_retry_delete_non_not_found,
+        )? {
+            AsyncSnodeOutcome::DeleteOk { acked } => Ok(acked),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
         }
     }
 
     /// Dispatch repair on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
-    /// [`ProtectionSpec::UniformLrc`].
+    /// [`ProtectionSpec::UniformLrc`]. Refreshes `ClusterMap` on
+    /// `CODE_STALE_EPOCH` before retrying once.
     pub fn repair_protected(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        match *protection {
-            ProtectionSpec::Ec { k, m, stripe_unit } => {
-                self.repair_ec(pool_id, chunk_id, k, m, stripe_unit)
-            }
-            ProtectionSpec::UniformLrc {
-                k,
-                l,
-                g,
-                stripe_unit,
-            } => self.repair_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
-            ProtectionSpec::Replicate { .. } => {
-                let need = read_quorum(protection);
-                let mut refreshed = false;
-                loop {
-                    let cache_idx = self.resolve_cached_targets_with_refresh(
-                        pool_id,
-                        chunk_id,
-                        protection,
-                        need,
-                        &mut refreshed,
-                    )?;
-                    let addrs = self.placement_cache[cache_idx].1.clone();
-                    let req = encode_key_payload(pool_id, chunk_id);
-                    let mut present: Vec<((u64, u32), Vec<u8>)> = Vec::new();
-                    let mut missing_addrs: Vec<SessionKey> = Vec::new();
-                    let mut stale = false;
-                    for &key in &addrs {
-                        match self.call_addr(key, OP_POOL_GET_VER, self.map.map_epoch, &req) {
-                            Ok(wire) => {
-                                let (ver, raw) = decode_versioned_reply(&wire)?;
-                                present.push((ver, raw.to_vec()));
-                            }
-                            Err(SnodeClientError::Rpc { code, .. })
-                                if code == CODE_STALE_EPOCH =>
-                            {
-                                stale = true;
-                                break;
-                            }
-                            Err(_) => missing_addrs.push(key),
+        match self.run_op(|c, ts| c.submit_repair_protected(pool_id, chunk_id, protection, ts))? {
+            AsyncSnodeOutcome::RepairOk { repaired } => Ok(repaired),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected RepairOk")),
+        }
+    }
+
+    // ---- Replicated operations ----
+
+    pub fn put_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        self.put_protected(pool_id, chunk_id, data, protection)
+    }
+
+    pub fn append_replicated_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<(u64, bool), SnodeClientError> {
+        match self.run_op(|c, ts| {
+            c.submit_append_replicated(pool_id, chunk_id, offset, data, protection, ts)
+        })? {
+            AsyncSnodeOutcome::AppendOk { new_len, degraded } => Ok((new_len, degraded)),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected AppendOk")),
+        }
+    }
+
+    pub fn append_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+        protection: &ProtectionSpec,
+    ) -> Result<u64, SnodeClientError> {
+        self.append_replicated_checked(pool_id, chunk_id, offset, data, protection)
+            .map(|(len, _)| len)
+    }
+
+    /// Pipeline multiple independent replicated appends concurrently over the
+    /// shared `AsyncSnodeClient` sessions.
+    pub fn append_pipelined(
+        &mut self,
+        ops: &[(PoolId, ChunkId, u64, &[u8])],
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u64>, SnodeClientError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut refreshed = false;
+        loop {
+            let ts = now_ms();
+            let mut op_ids = Vec::with_capacity(ops.len());
+            for &(pool_id, chunk_id, offset, data) in ops {
+                match self
+                    .inner
+                    .submit_append_replicated(pool_id, chunk_id, offset, data, protection, ts)
+                {
+                    Ok(id) => op_ids.push(id),
+                    Err(e)
+                        if !refreshed
+                            && self.has_cnode()
+                            && matches!(e, SnodeClientError::Placement(_)) =>
+                    {
+                        for id in op_ids {
+                            self.inner.cancel_op_slots(id);
+                            self.inner.ops.remove(&id);
                         }
-                    }
-                    if stale && !refreshed {
                         refreshed = true;
                         self.refresh_map()?;
-                        continue;
+                        op_ids = Vec::new();
+                        break;
                     }
-                    if missing_addrs.is_empty() {
-                        return Ok(0);
+                    Err(e) => {
+                        for id in op_ids {
+                            self.inner.cancel_op_slots(id);
+                            self.inner.ops.remove(&id);
+                        }
+                        return Err(e);
                     }
-                    let Some(((best_epoch, best_seq), best_raw)) = select_highest_version(present)
-                    else {
-                        return Err(SnodeClientError::AllReplicasFailed {
-                            chunk_id,
-                            last_error: "no healthy replica found for repair".to_string(),
-                            last_status_code: None,
-                        });
-                    };
-                    let encoding_id = encoding_id_for_pool(&self.map, pool_id, protection)?;
-                    let mut repaired = 0usize;
-                    for key in missing_addrs {
-                        self.put_versioned_to_device(
-                            key.0,
-                            pool_id,
-                            chunk_id,
-                            best_epoch,
-                            best_seq,
-                            encoding_id,
-                            &best_raw,
-                        )?;
-                        repaired += 1;
-                    }
-                    return Ok(repaired);
                 }
             }
+            if op_ids.is_empty() {
+                continue;
+            }
+            let outcomes = self.run_many(&op_ids);
+            let mut lens = Vec::with_capacity(outcomes.len());
+            let mut retry_stale = false;
+            let mut first_err: Option<SnodeClientError> = None;
+            for outcome in outcomes {
+                match outcome {
+                    AsyncSnodeOutcome::AppendOk { new_len, .. } => lens.push(new_len),
+                    AsyncSnodeOutcome::Error(err) => {
+                        if !refreshed && self.has_cnode() && is_stale_epoch(&err) {
+                            retry_stale = true;
+                        } else if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    _ => {
+                        if first_err.is_none() {
+                            first_err =
+                                Some(SnodeClientError::UnexpectedReply("expected AppendOk"));
+                        }
+                    }
+                }
+            }
+            if retry_stale {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            return Ok(lens);
         }
     }
 
-    pub(crate) fn put_stripe_shards(
+    pub fn seal_replicated(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
-        shards: &[Vec<u8>],
-        need: usize,
-        total: usize,
-    ) -> Result<(usize, bool), SnodeClientError> {
-        let mut refreshed = false;
-        let mut overloaded_retries = 0usize;
-        let shard_count = total.min(shards.len());
-
-        'refresh: loop {
-            let cache_idx = self.resolve_cached_targets_with_refresh(
-                pool_id,
-                chunk_id,
-                protection,
-                need,
-                &mut refreshed,
-            )?;
-            let addrs = self.placement_cache[cache_idx].1.clone();
-            let epoch = self.map.map_epoch;
-            let encoding_id = encoding_id_for_pool(&self.map, pool_id, protection)?;
-            let count = shard_count.min(addrs.len());
-            let mut pending = std::mem::take(&mut self.stripe_indices_scratch);
-            pending.clear();
-            pending.extend(0..count);
-            let mut acked_total = 0usize;
-
-            loop {
-                let res = self.fanout_put_shards(
-                    &addrs,
-                    &pending,
-                    pool_id,
-                    chunk_id,
-                    encoding_id,
-                    epoch,
-                    &shards[..shard_count],
-                );
-                acked_total += res.acked;
-                if res.stale && !refreshed && acked_total < need {
-                    pending.clear();
-                    self.stripe_indices_scratch = pending;
-                    refreshed = true;
-                    self.refresh_map()?;
-                    continue 'refresh;
-                }
-                if !res.overloaded_indices.is_empty()
-                    && overloaded_retries + 1 < OVERLOADED_RETRY_MAX
-                {
-                    pending.clear();
-                    pending.extend_from_slice(&res.overloaded_indices);
-                    sleep_overloaded_backoff(overloaded_retries);
-                    overloaded_retries += 1;
-                    continue;
-                }
-                pending.clear();
-                self.stripe_indices_scratch = pending;
-                if acked_total >= need {
-                    return Ok((acked_total, acked_total < total));
-                }
-                return Err(SnodeClientError::QuorumNotReached {
-                    acked: acked_total,
-                    need,
-                    last_error: res.last_error,
-                    last_status_code: res.last_status_code,
-                });
-            }
+    ) -> Result<u64, SnodeClientError> {
+        match self.run_op(|c, ts| c.submit_seal_replicated(pool_id, chunk_id, protection, ts))? {
+            AsyncSnodeOutcome::SealOk { final_len } => Ok(final_len),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected SealOk")),
         }
     }
 
-    pub(crate) fn delete_stripe_targets(
+    pub fn get_replicated(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
         protection: &ProtectionSpec,
-        need: usize,
-        total: usize,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        self.get_protected(pool_id, chunk_id, protection)
+    }
+
+    pub fn get_range_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        crate::ensure_replicate(protection)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(res) =
+            self.try_get_range_auto_rdma(pool_id, chunk_id, offset, len, protection)
+        {
+            return res;
+        }
+        match self.run_op_with_retry(
+            |c, ts| c.submit_get_range_replicated(pool_id, chunk_id, offset, len, protection, ts),
+            should_retry_read_non_not_found,
+        )? {
+            AsyncSnodeOutcome::GetOk { data } => Ok(data),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+        }
+    }
+
+    pub fn delete_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        write_key_payload(&mut self.payload_scratch, pool_id, chunk_id);
-        let mut refreshed = false;
-        let mut overloaded_retries = 0usize;
-
-        loop {
-            let cache_idx = self.resolve_cached_targets_with_refresh(
-                pool_id,
-                chunk_id,
-                protection,
-                need,
-                &mut refreshed,
-            )?;
-            let epoch = self.map.map_epoch;
-            let result = self.fanout_call_cached(cache_idx, OP_POOL_DELETE, epoch, total);
-            let acked = result.replies.len();
-
-            if acked >= need {
-                return Ok(acked);
-            }
-            if result.stale && !refreshed {
-                refreshed = true;
-                self.refresh_map()?;
-                continue;
-            }
-            if is_overloaded_err_code(result.last_status_code)
-                && overloaded_retries + 1 < OVERLOADED_RETRY_MAX
-            {
-                sleep_overloaded_backoff(overloaded_retries);
-                overloaded_retries += 1;
-                continue;
-            }
-            if acked == 0 && !result.not_found && !refreshed {
-                refreshed = true;
-                self.refresh_map()?;
-                continue;
-            }
-            let last_status_code = if result.not_found && acked == 0 {
-                Some(CODE_NOT_FOUND)
-            } else {
-                result.last_status_code
-            };
-            return Err(SnodeClientError::QuorumNotReached {
-                acked,
-                need,
-                last_error: result.last_error,
-                last_status_code,
-            });
-        }
+        self.delete_protected(pool_id, chunk_id, protection)
     }
 
-    /// List chunk IDs stored on a single `snode` device for `pool_id`.
-    ///
-    /// On multi-lane devices each lane owns a disjoint subset of shards, so
-    /// every lane is queried and the results are merged in ascending `u128`
-    /// order, capped at `limit`.
+    // ---- Reed-Solomon EC operations ----
+
+    pub fn put_ec_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<bool, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.put_protected_checked(pool_id, chunk_id, data, &prot)
+    }
+
+    pub fn put_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.put_protected(pool_id, chunk_id, data, &prot)
+    }
+
+    pub fn get_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.get_protected(pool_id, chunk_id, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_range_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.get_range_protected(pool_id, chunk_id, offset, len, &prot)
+    }
+
+    pub fn delete_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.delete_protected(pool_id, chunk_id, &prot)
+    }
+
+    pub fn repair_ec(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::Ec { k, m, stripe_unit };
+        self.repair_protected(pool_id, chunk_id, &prot)
+    }
+
+    // ---- Uniform Cauchy LRC operations ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ulrc_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<bool, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.put_protected_checked(pool_id, chunk_id, data, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.put_protected(pool_id, chunk_id, data, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.get_protected(pool_id, chunk_id, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_range_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.get_range_protected(pool_id, chunk_id, offset, len, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.delete_protected(pool_id, chunk_id, &prot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        self.repair_protected(pool_id, chunk_id, &prot)
+    }
+
+    // ---- Single-device admin & scrub operations ----
+
     pub fn list_pool_chunks(
         &mut self,
         addr: SocketAddr,
@@ -436,46 +618,15 @@ impl SnodeClient {
         cursor: ChunkId,
         limit: u32,
     ) -> Result<Vec<ChunkId>, SnodeClientError> {
-        let mut payload = [0u8; 24];
-        payload[0..4].copy_from_slice(&pool_id.to_le_bytes());
-        payload[4..20].copy_from_slice(&cursor.to_le_bytes());
-        payload[20..24].copy_from_slice(&limit.to_le_bytes());
-        let lanes = self.lanes_for_addr(addr);
-        if lanes <= 1 {
-            return self.call_list_lane(addr, 0, &payload);
-        }
-        let mut merged: BTreeSet<ChunkId> = BTreeSet::new();
-        for lane in 0..lanes {
-            let page = self.call_list_lane(addr, lane, &payload)?;
-            merged.extend(page);
-        }
-        Ok(merged.into_iter().take(limit as usize).collect())
-    }
-
-    fn call_list_lane(
-        &mut self,
-        addr: SocketAddr,
-        lane: u8,
-        payload: &[u8; 24],
-    ) -> Result<Vec<ChunkId>, SnodeClientError> {
-        for attempt in 0..OVERLOADED_RETRY_MAX {
-            match self.call_addr((addr, lane), OP_POOL_LIST, self.map.map_epoch, payload) {
-                Ok(body) => return decode_list_response(&body),
-                Err(ref e) if is_overloaded_err(e) && attempt + 1 < OVERLOADED_RETRY_MAX => {
-                    sleep_overloaded_backoff(attempt);
-                }
-                Err(e) => return Err(e),
+        match self.inner.list_pool_chunks(addr, pool_id, cursor, limit) {
+            Ok(v) => Ok(v),
+            Err(ref e) if is_transient_device_error(e) => {
+                self.inner.list_pool_chunks(addr, pool_id, cursor, limit)
             }
+            Err(e) => Err(e),
         }
-        unreachable!()
     }
 
-    /// List `(chunk_id, encoding_id)` pairs stored on a single `snode` device
-    /// for `(pool_id, pg_id)` with optional `encoding_filter`, strictly ascending
-    /// by native `u128` `chunk_id > cursor`, capped at `limit`.
-    ///
-    /// Queries all lanes `0..K` on `addr` and merges their pages in ascending
-    /// native `u128` order.
     #[allow(clippy::too_many_arguments)]
     pub fn list_pg_chunks_from_device(
         &mut self,
@@ -487,64 +638,37 @@ impl SnodeClient {
         cursor: ChunkId,
         limit: usize,
     ) -> Result<Vec<(ChunkId, u8)>, SnodeClientError> {
-        let clamped_limit = limit.min(1024);
-        let payload = encode_list_pg_payload(
+        match self.inner.list_pg_chunks_from_device(
+            addr,
             pool_id,
             pg_id,
             pg_count,
             encoding_filter,
             cursor,
-            clamped_limit as u32,
-        );
-        let lanes = self.lanes_for_addr(addr);
-        if lanes <= 1 {
-            return self.call_list_pg_lane(addr, 0, &payload);
+            limit,
+        ) {
+            Ok(v) => Ok(v),
+            Err(ref e) if is_transient_device_error(e) => self.inner.list_pg_chunks_from_device(
+                addr,
+                pool_id,
+                pg_id,
+                pg_count,
+                encoding_filter,
+                cursor,
+                limit,
+            ),
+            Err(e) => Err(e),
         }
-        let mut merged: BTreeMap<ChunkId, u8> = BTreeMap::new();
-        for lane in 0..lanes {
-            let page = self.call_list_pg_lane(addr, lane, &payload)?;
-            for (cid, enc) in page {
-                merged.insert(cid, enc);
-            }
-        }
-        Ok(merged.into_iter().take(clamped_limit).collect())
     }
 
-    fn call_list_pg_lane(
-        &mut self,
-        addr: SocketAddr,
-        lane: u8,
-        payload: &[u8; 41],
-    ) -> Result<Vec<(ChunkId, u8)>, SnodeClientError> {
-        for attempt in 0..OVERLOADED_RETRY_MAX {
-            match self.call_addr((addr, lane), OP_POOL_LIST_PG, self.map.map_epoch, payload) {
-                Ok(body) => return decode_list_pg_response(&body),
-                Err(ref e) if is_overloaded_err(e) && attempt + 1 < OVERLOADED_RETRY_MAX => {
-                    sleep_overloaded_backoff(attempt);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
-    }
-
-    /// Zero-copy metadata-only update of a chunk's `encoding_id` on `addr`,
-    /// retrying on `CODE_STALE_EPOCH` after refreshing the cluster map.
-    pub fn retag_chunk_on_device(
-        &mut self,
-        addr: SocketAddr,
-        pool_id: PoolId,
-        chunk_id: ChunkId,
-        encoding_id: u8,
-    ) -> Result<(), SnodeClientError> {
-        let payload = encode_retag_payload(pool_id, chunk_id, encoding_id);
+    fn retry_device_stale<T, F>(&mut self, mut f: F) -> Result<T, SnodeClientError>
+    where
+        F: FnMut(&mut Self) -> Result<T, SnodeClientError>,
+    {
         for attempt in 0..4 {
-            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-            match self.call_addr((addr, lane), OP_POOL_RETAG, self.map.map_epoch, &payload) {
-                Ok(_) => return Ok(()),
-                Err(SnodeClientError::Rpc { code, .. })
-                    if code == CODE_STALE_EPOCH && attempt < 3 =>
-                {
+            match f(self) {
+                Ok(v) => return Ok(v),
+                Err(ref e) if is_stale_epoch(e) && self.has_cnode() && attempt < 3 => {
                     self.refresh_map()?;
                 }
                 Err(e) => return Err(e),
@@ -553,10 +677,22 @@ impl SnodeClient {
         unreachable!()
     }
 
+    pub fn retag_chunk_on_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        encoding_id: u8,
+    ) -> Result<(), SnodeClientError> {
+        self.retry_device_stale(|s| {
+            s.inner
+                .retag_chunk_on_device(addr, pool_id, chunk_id, encoding_id)
+        })
+    }
+
     /// Return the sorted, deduplicated union of all chunk IDs in `pool_id` across
-    /// every matching non-`Out` device in the cluster.
-    ///
-    /// Fails closed if any matching device belongs to a `Down` node or is unreachable.
+    /// every matching non-`Out` device in the cluster. Fails closed if any
+    /// matching device belongs to a `Down` node or is unreachable.
     pub fn list_all_pool_chunks(
         &mut self,
         pool_id: PoolId,
@@ -565,7 +701,8 @@ impl SnodeClient {
         self.refresh_map()?;
 
         let pool_policy = self
-            .map
+            .inner
+            .map()
             .pools
             .get(&pool_id)
             .ok_or(cnode::placement::PlacementError::UnknownPool(pool_id))?
@@ -573,7 +710,7 @@ impl SnodeClient {
             .clone();
 
         let mut addrs: Vec<SocketAddr> = Vec::new();
-        for node in self.map.nodes.values() {
+        for node in self.inner.map().nodes.values() {
             let matching_devs: Vec<_> = node
                 .devices
                 .values()
@@ -638,35 +775,25 @@ impl SnodeClient {
         Ok(all_ids.into_iter().collect())
     }
 
-    /// Fetch raw chunk bytes directly from a single `snode` device.
     pub fn get_from_device(
         &mut self,
         addr: SocketAddr,
         pool_id: PoolId,
         chunk_id: ChunkId,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        let payload = encode_key_payload(pool_id, chunk_id);
-        let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-        self.call_addr((addr, lane), OP_POOL_GET, self.map.map_epoch, &payload)
+        self.inner.get_from_device(addr, pool_id, chunk_id)
     }
 
-    /// Fetch versioned chunk metadata and raw body directly from a single
-    /// `snode` device via `OP_POOL_GET_VER` (`0x1D`).
     pub fn get_versioned_from_device(
         &mut self,
         addr: SocketAddr,
         pool_id: PoolId,
         chunk_id: ChunkId,
     ) -> Result<((u64, u32), Vec<u8>), SnodeClientError> {
-        let payload = encode_key_payload(pool_id, chunk_id);
-        let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-        let wire = self.call_addr((addr, lane), OP_POOL_GET_VER, self.map.map_epoch, &payload)?;
-        let (ver, raw) = decode_versioned_reply(&wire)?;
-        Ok((ver, raw.to_vec()))
+        self.inner
+            .get_versioned_from_device(addr, pool_id, chunk_id)
     }
 
-    /// Write versioned chunk bytes directly to a single `snode` device via
-    /// `OP_POOL_PUT_VER` (`0x1C`), retrying on `CODE_STALE_EPOCH`.
     #[allow(clippy::too_many_arguments)]
     pub fn put_versioned_to_device(
         &mut self,
@@ -678,43 +805,19 @@ impl SnodeClient {
         encoding_id: u8,
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
-        write_versioned_put_ver_payload(
-            &mut self.payload_scratch,
-            pool_id,
-            chunk_id,
-            ver_epoch,
-            ver_seq,
-            encoding_id,
-            data,
-        );
-        let payload = std::mem::take(&mut self.payload_scratch);
-        let mut out = Ok(());
-        for attempt in 0..4 {
-            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-            match self.call_addr((addr, lane), OP_POOL_PUT_VER, self.map.map_epoch, &payload) {
-                Ok(_) => {
-                    out = Ok(());
-                    break;
-                }
-                Err(SnodeClientError::Rpc { code, .. })
-                    if code == CODE_STALE_EPOCH && attempt < 3 =>
-                {
-                    if let Err(e) = self.refresh_map() {
-                        out = Err(e);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    out = Err(e);
-                    break;
-                }
-            }
-        }
-        self.payload_scratch = payload;
-        out
+        self.retry_device_stale(|s| {
+            s.inner.put_versioned_to_device(
+                addr,
+                pool_id,
+                chunk_id,
+                ver_epoch,
+                ver_seq,
+                encoding_id,
+                data,
+            )
+        })
     }
 
-    /// Fetch a byte range directly from a single `snode` device.
     pub fn get_range_from_device(
         &mut self,
         addr: SocketAddr,
@@ -723,15 +826,10 @@ impl SnodeClient {
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
-        let payload = std::mem::take(&mut self.payload_scratch);
-        let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-        let res = self.call_addr((addr, lane), OP_POOL_GET_RANGE, self.map.map_epoch, &payload);
-        self.payload_scratch = payload;
-        res
+        self.inner
+            .get_range_from_device(addr, pool_id, chunk_id, offset, len)
     }
 
-    /// Write raw chunk bytes directly to a single `snode` device.
     pub fn put_to_device(
         &mut self,
         addr: SocketAddr,
@@ -740,54 +838,18 @@ impl SnodeClient {
         encoding_id: u8,
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
-        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, encoding_id, data);
-        let payload = std::mem::take(&mut self.payload_scratch);
-        let mut out = Ok(());
-        for attempt in 0..4 {
-            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-            match self.call_addr((addr, lane), OP_POOL_PUT, self.map.map_epoch, &payload) {
-                Ok(_) => {
-                    out = Ok(());
-                    break;
-                }
-                Err(SnodeClientError::Rpc { code, .. })
-                    if code == CODE_STALE_EPOCH && attempt < 3 =>
-                {
-                    if let Err(e) = self.refresh_map() {
-                        out = Err(e);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    out = Err(e);
-                    break;
-                }
-            }
-        }
-        self.payload_scratch = payload;
-        out
+        self.retry_device_stale(|s| {
+            s.inner
+                .put_to_device(addr, pool_id, chunk_id, encoding_id, data)
+        })
     }
 
-    /// Delete a chunk directly from a single `snode` device.
     pub fn delete_from_device(
         &mut self,
         addr: SocketAddr,
         pool_id: PoolId,
         chunk_id: ChunkId,
     ) -> Result<(), SnodeClientError> {
-        let payload = encode_key_payload(pool_id, chunk_id);
-        for attempt in 0..4 {
-            let lane = self.lane_for_addr(addr, pool_id, chunk_id);
-            match self.call_addr((addr, lane), OP_POOL_DELETE, self.map.map_epoch, &payload) {
-                Ok(_) => return Ok(()),
-                Err(SnodeClientError::Rpc { code, .. })
-                    if code == CODE_STALE_EPOCH && attempt < 3 =>
-                {
-                    self.refresh_map()?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!()
+        self.retry_device_stale(|s| s.inner.delete_from_device(addr, pool_id, chunk_id))
     }
 }

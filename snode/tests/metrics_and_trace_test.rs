@@ -220,6 +220,7 @@ fn in_process_lane_updates_metrics_and_debug_trace() {
             metrics: Some(registry.lane_writer(0)),
             logger: Some(lane_logger),
             auth_token: None,
+            rdma_lane: None,
         },
     )
     .expect("spawn lane");

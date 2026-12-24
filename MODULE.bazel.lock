@@ -1723,7 +1723,7 @@
         "bzlTransitiveDigest": "uVGyTIzdixx+cqBryVWln6MG7fVkcbp1+7WKXhr927A=",
         "usagesDigest": "dX6zJP0TCrWkZr1xDcl6L5H1nrThepzjoWHulbJ+PHw=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "c08316e3becb028f551d8efd82f7e5434891b8a85e4565ea8e384567cf0d76bf",
+          "@@//Cargo.lock": "652a0603903ca31dbad36587ee20b18ccb2dcd0e5091e371c6a3d775fb5601da",
           "@@//Cargo.toml": "ea87139a748932132441d9f9e60574509e4e72fa5579e3db2f75ee2d4b3be3dd",
           "@@//blocks/cache/Cargo.toml": "0073d7bbfbea7b1409f7cf31d7448c5c9f22a00b1a1494ba5612bbf980c17f8a",
           "@@//blocks/ec/Cargo.toml": "c346190f299d9a9af8eb44e39c0407ef5afeb153b160d4bdfe2ddc52ffe4628f",
@@ -1740,7 +1740,7 @@
           "@@//client/core/Cargo.toml": "be6de1fcdb2f7e95848648e55b88292de23f9aad5864203f05111ce2eb81ed96",
           "@@//client/fs/Cargo.toml": "156115403708ac336a4f4c0017ca1a961e2954269f9ae14ea01b3e5148443a14",
           "@@//client/morze-ctl/Cargo.toml": "c1ad7cc5cfca6c18d73eca1475005a5c5f806e83db02856b398a5b693c7057fb",
-          "@@//client/snode/Cargo.toml": "5d26760def81329772501675735de952f3f752aaaeb2907dc8c73842baf0fd5e",
+          "@@//client/snode/Cargo.toml": "1c9e4f33e72bd8943a3f2b073b8bb41a17c1639deef5c01a9ad18b00c33e292d",
           "@@//cnode/Cargo.toml": "b8e8a262cbfbf10df2c34db16298494116648847c47a9b5d996a32f628e011ce",
           "@@//diskio/Cargo.toml": "dbb1147bd738a18445eac3eedee339ce4552dc2ee473463f9e926bf71c95e9c6",
           "@@//laneio/Cargo.toml": "d47b66217f96ed7edf98c74514b8bd8066abf0bab1c98d9baec6837bb548578b",
@@ -1750,7 +1750,7 @@
           "@@//reactor/Cargo.toml": "b841bc006bff96f7b9eba46448b8bb6021f46f051254b08f90503ed708c5182e",
           "@@//rnode/Cargo.toml": "1e21fb832d27023402edda825bee065f495f3b6d09999e1024b98dafc3dfb13f",
           "@@//shinkansen/Cargo.toml": "d7b90967bfdf8cdb750b322f111da120e64800256152690486641392e75ef2d0",
-          "@@//snode/Cargo.toml": "d66d73a9a05074ab5cd47bcfb6d10b288a15070745eb8a88eb3b9d34000b4fcd"
+          "@@//snode/Cargo.toml": "4fb2a1a6d6c9b2cb6d308658ee9683488b623e6d4dd0d4993c14d0ddb44e5de4"
         },
         "recordedDirentsInputs": {},
         "envVariables": {

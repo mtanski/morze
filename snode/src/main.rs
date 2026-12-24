@@ -153,6 +153,22 @@ struct Cli {
     #[arg(long, default_value = "rack-0")]
     rack: String,
 
+    /// Optional RDMA verbs device name (e.g. mlx5_0, rxe0) enabling the lane RDMA data plane
+    #[arg(long)]
+    rdma_dev: Option<String>,
+
+    /// Optional RoCEv2/IB GID index (defaults to sysfs auto-discovery for --bind-ip)
+    #[arg(long)]
+    rdma_gid_index: Option<u8>,
+
+    /// Optional RDMA port number (default 1, must be >= 1, requires --rdma-dev)
+    #[arg(long)]
+    rdma_port: Option<u8>,
+
+    /// Optional netdev name to filter RoCEv2 GID auto-discovery (requires --rdma-dev)
+    #[arg(long)]
+    rdma_netdev: Option<String>,
+
     /// Sync policy for device writes
     #[arg(long, value_enum, default_value_t = DeviceFlushArg::Delayed)]
     device_flush: DeviceFlushArg,
@@ -253,6 +269,10 @@ struct ResolvedConfig {
     cnode_anchor: Option<morze_cnode_proto::wire::Anchor>,
     node_id: u64,
     rack: String,
+    rdma_dev: Option<String>,
+    rdma_gid_index: Option<u8>,
+    rdma_port: u8,
+    rdma_netdev: Option<String>,
     flush_policy: FlushPolicy,
     flush_label: &'static str,
     trace: bool,
@@ -380,6 +400,7 @@ fn resolve_cli(cli: Cli) -> Result<ResolvedConfig, String> {
     if cli.http_tls_client_ca.is_some() && cli.http_tls_cert.is_none() {
         return Err("--http-tls-client-ca requires --http-tls-cert and --http-tls-key".to_string());
     }
+    let rdma_port = snode::rdma_lane::validate_rdma_args(cli.rdma_dev.as_deref(), cli.rdma_port, cli.rdma_gid_index, cli.rdma_netdev.as_deref())?;
 
     Ok(ResolvedConfig {
         bind_ip,
@@ -393,6 +414,10 @@ fn resolve_cli(cli: Cli) -> Result<ResolvedConfig, String> {
         cnode_anchor,
         node_id: cli.node_id,
         rack: cli.rack,
+        rdma_dev: cli.rdma_dev,
+        rdma_gid_index: cli.rdma_gid_index,
+        rdma_port,
+        rdma_netdev: cli.rdma_netdev,
         flush_policy,
         flush_label,
         trace: cli.trace,
@@ -731,7 +756,6 @@ struct BackendSetup {
     _dev_lock: Option<snode::device_guard::DeviceLock>,
     mgr: Option<diskio::UnitManagerHandle>,
     fses: Vec<Arc<dyn FsBackend>>,
-    shared_pool_pgs: Option<Arc<snode::cluster_caps::SharedPoolPgTable>>,
     real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
 }
 
@@ -746,7 +770,6 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: None,
                 mgr: None,
                 fses,
-                shared_pool_pgs: None,
                 real_caps: None,
             })
         }
@@ -758,7 +781,6 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: None,
                 mgr: None,
                 fses: vec![Arc::new(fs) as Arc<dyn FsBackend>],
-                shared_pool_pgs: None,
                 real_caps: None,
             })
         }
@@ -823,15 +845,10 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 cfg.flush_policy,
                 cfg.verify_on_read
             );
-            let shared_pool_pgs = Arc::new(snode::cluster_caps::SharedPoolPgTable::new());
             let fses = stores
                 .into_iter()
                 .map(|st| {
-                    let efs = snode::extent_fs::ExtentFs::with_shared_pool_pgs(
-                        st,
-                        shard_count,
-                        Some(Arc::clone(&shared_pool_pgs)),
-                    );
+                    let efs = snode::extent_fs::ExtentFs::new(st, shard_count);
                     efs.set_verify_read_crc(cfg.verify_on_read);
                     Arc::new(efs) as Arc<dyn FsBackend>
                 })
@@ -841,7 +858,6 @@ fn setup_backend(cfg: &ResolvedConfig) -> Result<BackendSetup, (i32, String)> {
                 _dev_lock: Some(dev_lock),
                 mgr: Some(mgr),
                 fses,
-                shared_pool_pgs: Some(shared_pool_pgs),
                 real_caps,
             })
         }
@@ -854,7 +870,7 @@ fn spawn_all_lanes(
     obs: &mut Observability,
     stop: &Arc<AtomicBool>,
     shared_epoch: &Arc<AtomicU64>,
-) -> Result<(SocketAddr, u32, Vec<Lane>), String> {
+) -> Result<(SocketAddr, u32, Vec<Lane>, Option<morze_cnode_proto::RdmaCaps>), String> {
     let k = cfg.lanes;
     let local = SocketAddr::new(cfg.bind_ip, cfg.port);
     let mtu = cfg.mtu.unwrap_or_else(|| match cfg.bearer {
@@ -880,6 +896,17 @@ fn spawn_all_lanes(
         BatchIoUring::rx_sizing_for_path(mtu, requested_floor, server_window_bytes);
     let rx_buffers = cfg.rx_buffers.unwrap_or(auto_rx_buffers).max(64);
     let tx_slots = 512usize;
+    let rdma_memlock = if cfg.rdma_dev.is_some() {
+        let rdma_cfg = snode::rdma_lane::RdmaLaneConfig::default();
+        snode::rdma_lane::rdma_lane_memlock_bytes(
+            snode::rdma_lane::attached_read_pool_mib(),
+            &rdma_cfg,
+        )
+        .saturating_mul(k as u64)
+    } else {
+        0
+    };
+    let mut rdma_caps: Option<morze_cnode_proto::RdmaCaps> = None;
 
     let (bound, mtu, lanes) = match cfg.bearer {
         BearerKind::Udp => {
@@ -912,8 +939,20 @@ fn spawn_all_lanes(
                 let _ = b.enable_pmtudisc();
                 bearers.push(b);
             }
+            if rdma_memlock > 0 {
+                raise_memlock(rdma_memlock)
+                    .map_err(|e| format!("--rdma-dev memlock setup failed: {e}"))?;
+            }
             let mut lanes = Vec::with_capacity(k);
             for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate() {
+                let rdma_lane = match cfg.rdma_dev.as_deref() {
+                    Some(dev) => {
+                        let (l, c) = snode::rdma_lane::build_verbs_lane_for_bearer(dev, cfg.rdma_port, cfg.bind_ip, cfg.rdma_gid_index, cfg.rdma_netdev.as_deref(), &bearer)?;
+                        rdma_caps.get_or_insert(c);
+                        Some(l)
+                    }
+                    None => None,
+                };
                 let lane_cfg = LaneConfig {
                     local: bound,
                     lane: lane_id,
@@ -927,6 +966,7 @@ fn spawn_all_lanes(
                     metrics: Some(obs.lane_writer(lane_id)),
                     logger: obs.take_lane_logger(lane_id),
                     auth_token: cfg.auth_token.as_ref().map(|t| t.as_bytes().to_vec()),
+                    rdma_lane,
                 };
                 let lane = snode::spawn_lane(ConfiguredMtu { inner: bearer, mtu }, fs, lane_cfg)
                     .map_err(|e| format!("failed to spawn lane {lane_id}: {e}"))?;
@@ -948,6 +988,7 @@ fn spawn_all_lanes(
             };
             let required_memlock = (umem_cfg.total_bytes().unwrap_or(0).saturating_mul(k) as u64)
                 .saturating_add(fixed_read_bytes)
+                .saturating_add(rdma_memlock)
                 .saturating_add(16 << 20);
             raise_memlock(required_memlock)
                 .map_err(|e| format!("AF_XDP memlock setup failed: {e}"))?;
@@ -957,6 +998,14 @@ fn spawn_all_lanes(
             let mut lanes = Vec::with_capacity(k);
             for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate() {
                 let bearer = ConfiguredMtu { inner: bearer, mtu };
+                let rdma_lane = match cfg.rdma_dev.as_deref() {
+                    Some(dev) => {
+                        let (l, c) = snode::rdma_lane::build_verbs_lane_for_bearer(dev, cfg.rdma_port, cfg.bind_ip, cfg.rdma_gid_index, cfg.rdma_netdev.as_deref(), &bearer)?;
+                        rdma_caps.get_or_insert(c);
+                        Some(l)
+                    }
+                    None => None,
+                };
                 let lane = snode::spawn_lane(
                     bearer,
                     fs,
@@ -973,6 +1022,7 @@ fn spawn_all_lanes(
                         metrics: Some(obs.lane_writer(lane_id)),
                         logger: obs.take_lane_logger(lane_id),
                         auth_token: cfg.auth_token.as_ref().map(|t| t.as_bytes().to_vec()),
+                        rdma_lane,
                     },
                 )
                 .map_err(|e| format!("failed to spawn AF_XDP lane {lane_id}: {e}"))?;
@@ -985,7 +1035,7 @@ fn spawn_all_lanes(
     if let Some(peer) = cfg.peer {
         eprintln!("snode: expected peer {peer}");
     }
-    Ok((bound, mtu, lanes))
+    Ok((bound, mtu, lanes, rdma_caps))
 }
 
 fn sum_io_counters(fses: &[Arc<dyn FsBackend>]) -> IoCounters {
@@ -1044,7 +1094,7 @@ fn main() {
     let started = std::time::Instant::now();
     let shared_epoch = Arc::new(AtomicU64::new(cfg.map_epoch));
 
-    let (bound, mtu, lanes) = match spawn_all_lanes(
+    let (bound, mtu, lanes, rdma_caps) = match spawn_all_lanes(
         &cfg,
         backend.fses,
         &mut obs,
@@ -1098,7 +1148,7 @@ fn main() {
             lanes: cfg.lanes,
             real_caps: backend.real_caps,
             shared_epoch: Arc::clone(&shared_epoch),
-            shared_pool_pgs: backend.shared_pool_pgs.clone(),
+            rdma_caps,
             registry: Arc::clone(&obs.registry),
             stop: Arc::clone(&stop),
         })
@@ -1311,8 +1361,19 @@ mod tests {
 
     #[test]
     fn removed_flags_are_rejected() {
-        for flag in ["--rdma-dev", "--shared-hdd", "--device-mode"] {
+        for flag in ["--shared-hdd", "--device-mode"] {
             assert!(parse(&["--mem", flag, "x"]).is_err(), "{flag} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rdma_flags_parse_and_validate() {
+        let cfg = parse(&["--mem", "--rdma-dev", "mlx5_0"]).unwrap();
+        assert_eq!((cfg.rdma_dev.as_deref(), cfg.rdma_gid_index, cfg.rdma_port, cfg.rdma_netdev.as_deref()), (Some("mlx5_0"), None, 1, None));
+        let cfg = parse(&["--mem", "--rdma-dev", "rxe0", "--rdma-gid-index", "3", "--rdma-port", "2", "--rdma-netdev", "eth0"]).unwrap();
+        assert_eq!((cfg.rdma_dev.as_deref(), cfg.rdma_gid_index, cfg.rdma_port, cfg.rdma_netdev.as_deref()), (Some("rxe0"), Some(3), 2, Some("eth0")));
+        for bad in [&["--mem", "--rdma-dev", ""][..], &["--mem", "--rdma-gid-index", "3"], &["--mem", "--rdma-dev", "rxe0", "--rdma-port", "0"], &["--mem", "--rdma-port", "2"], &["--mem", "--rdma-dev", "rxe0", "--rdma-netdev", ""]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -1386,5 +1447,42 @@ mod tests {
         assert_eq!(caps.multi_iovec_gso_seg_max, Some(9000));
         assert!(caps.zero_copy_recv);
         assert_eq!(caps.max_packet, 4096);
+    }
+
+    #[test]
+    fn standalone_extent_device_accepts_nonzero_pool_id() {
+        let path = std::env::temp_dir().join(format!(
+            "snode_standalone_pool_{}.img",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let fmt = diskio::ExtentFormatConfig {
+            device_class: diskio::DeviceClass::Nvme,
+            shard_count: Some(1),
+            alloc_unit_bytes: 64 * 1024,
+            unit_count: 16,
+            shard_meta_len: 1024 * 1024,
+        };
+        diskio::format_extent_store(&path, &fmt).expect("format");
+        let cfg = parse(&["--device", path.to_str().unwrap(), "--lanes", "1"]).expect("parse");
+        assert!(cfg.cnode_anchor.is_none());
+        let backend = setup_backend(&cfg).expect("setup_backend");
+        let fs = &backend.fses[0];
+        let id = 42u128.to_le_bytes();
+        let body = b"standalone-pool-payload";
+        match fs.submit_pool_put(7, id, 0, body).expect("submit_pool_put") {
+            snode::Submit::Done(Ok(())) => {}
+            snode::Submit::Refused(code) => panic!("unexpectedly refused with code {code:#x}"),
+            _other => panic!("unexpected submit outcome"),
+        }
+        match fs
+            .submit_pool_get_range(7, id, 0, 1024)
+            .expect("submit_pool_get_range")
+        {
+            snode::Submit::Done(Ok(Some(got))) => assert_eq!(&got[..], body),
+            _other => panic!("unexpected get outcome"),
+        }
+        drop(backend);
+        let _ = std::fs::remove_file(path);
     }
 }

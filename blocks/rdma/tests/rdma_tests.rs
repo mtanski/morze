@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use morze_rdma::mock::{MockFault, MockRdmaBackend};
 use morze_rdma::verbs::{IbvDeviceAttr, IbvPortAttr, VerbsBackend};
 use morze_rdma::wire::{
-    RdmaDesc, RdmaEndpointInfo, RdmaTransport, WireError, OP_POOL_APPEND_RDMA, OP_POOL_GET_RDMA,
-    OP_POOL_GET_RANGE_RDMA, OP_POOL_PUT_RDMA, OP_RDMA_CONNECT, OP_RDMA_DISCONNECT,
+    RdmaDesc, RdmaEndpointInfo, RdmaTransport, WireError, OP_POOL_GET_RANGE_RDMA,
+    OP_POOL_GET_RDMA, OP_RDMA_CONNECT, OP_RDMA_DISCONNECT,
 };
 use morze_rdma::{
     discover_gid_index, discover_gid_index_in, MrPool, QpInitConfig, QpState, RdmaBackend,
@@ -19,12 +19,10 @@ use morze_rdma::{
 
 #[test]
 fn wire_opcodes_and_roundtrips() {
-    assert_eq!(OP_RDMA_CONNECT, 0x1C);
-    assert_eq!(OP_RDMA_DISCONNECT, 0x1D);
-    assert_eq!(OP_POOL_PUT_RDMA, 0x1E);
-    assert_eq!(OP_POOL_GET_RDMA, 0x1F);
-    assert_eq!(OP_POOL_GET_RANGE_RDMA, 0x20);
-    assert_eq!(OP_POOL_APPEND_RDMA, 0x21);
+    assert_eq!(OP_RDMA_CONNECT, 0x21);
+    assert_eq!(OP_RDMA_DISCONNECT, 0x22);
+    assert_eq!(OP_POOL_GET_RDMA, 0x24);
+    assert_eq!(OP_POOL_GET_RANGE_RDMA, 0x25);
 
     let ep = RdmaEndpointInfo {
         qpn: 0x0012_3456,
@@ -636,11 +634,10 @@ fn mock_rdma_read_checks_local_write_access() {
 }
 
 #[test]
+#[ignore = "requires MORZE_RDMA_TEST_DEV (SoftRoCE/HCA)"]
 fn real_rdma_rxe_loopback_when_configured() {
-    let Ok(dev) = std::env::var("MORZE_RDMA_TEST_DEV") else {
-        eprintln!("skipping real rdma_rxe test: MORZE_RDMA_TEST_DEV not set");
-        return;
-    };
+    let dev = std::env::var("MORZE_RDMA_TEST_DEV")
+        .expect("MORZE_RDMA_TEST_DEV must be set to run real RDMA loopback test");
     let port: u8 = 1;
     let mut backend = VerbsBackend::open(&dev, port).expect("open VerbsBackend");
     let gid_index = std::env::var("MORZE_RDMA_TEST_IP")

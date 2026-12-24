@@ -131,16 +131,9 @@ impl FixedReadPool {
     }
 
     /// Allocate a contiguous 4 KiB-aligned pool of `slots * slot_size` bytes
-    /// and register every slot with `ring` via `register_buffers`.
-    ///
-    /// Returns `Err` (typically `ENOMEM` when locked/pinned memory limits are
-    /// exceeded, or an unsupported errno on older kernels) without leaking
-    /// memory; callers should gracefully fall back to `opcode::Read`.
-    pub fn register(
-        ring: &io_uring::IoUring,
-        slots: usize,
-        slot_size: usize,
-    ) -> io::Result<Arc<Self>> {
+    /// without registering it with an `io_uring` ring (useful for unit tests
+    /// and non-`io_uring` paths that only need the backing slab and bitmap).
+    pub fn new_unregistered(slots: usize, slot_size: usize) -> io::Result<Arc<Self>> {
         if slots == 0 || slots > u16::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -167,7 +160,7 @@ impl FixedReadPool {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
 
-        let pool = Arc::new(Self {
+        Ok(Arc::new(Self {
             ptr,
             layout,
             iov_size: slot_size,
@@ -178,8 +171,21 @@ impl FixedReadPool {
             large_slots: slots,
             small_bits: init_free_bits(0),
             large_bits: init_free_bits(slots),
-        });
+        }))
+    }
 
+    /// Allocate a contiguous 4 KiB-aligned pool of `slots * slot_size` bytes
+    /// and register every slot with `ring` via `register_buffers`.
+    ///
+    /// Returns `Err` (typically `ENOMEM` when locked/pinned memory limits are
+    /// exceeded, or an unsupported errno on older kernels) without leaking
+    /// memory; callers should gracefully fall back to `opcode::Read`.
+    pub fn register(
+        ring: &io_uring::IoUring,
+        slots: usize,
+        slot_size: usize,
+    ) -> io::Result<Arc<Self>> {
+        let pool = Self::new_unregistered(slots, slot_size)?;
         Self::alloc_and_register(ring, pool, slots, slot_size)
     }
 

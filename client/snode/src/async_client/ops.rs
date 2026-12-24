@@ -66,17 +66,21 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
             return self.submit_put_stripe(pool_id, chunk_id, data, prot, now_ms);
         }
         self.write_seq = self.write_seq.wrapping_add(1);
+        if self.write_seq == 0 {
+            self.write_epoch = self.write_epoch.wrapping_add(1).max(1);
+            self.write_seq = 1;
+        }
+        let ver_epoch = self.write_epoch;
         let seq = self.write_seq;
         let need = write_quorum(prot);
         let full_n = full_replica_count(prot);
-        let epoch = self.map.map_epoch;
         let encoding_id = encoding_id_for_pool(&self.map, pool_id, prot)?;
         let mut payload = Vec::with_capacity(33 + data.len());
         write_versioned_put_ver_payload(
             &mut payload,
             pool_id,
             chunk_id,
-            epoch,
+            ver_epoch,
             seq,
             encoding_id,
             data,
@@ -260,20 +264,61 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         }
         for i in 0..self.expired_scratch.len() {
             let op_id = self.expired_scratch[i];
-            let is_stripe_get = self
-                .ops
-                .get(&op_id)
-                .is_some_and(|op| matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc));
-            if is_stripe_get {
-                self.advance_stripe_op(op_id, now_ms, out);
-                continue;
+            let kind = self.ops.get(&op_id).map(|op| op.kind);
+            match kind {
+                Some(OpKind::GetStripe | OpKind::GetRangeUlrc) => {
+                    self.advance_stripe_op(op_id, now_ms, out);
+                    continue;
+                }
+                Some(OpKind::GetMr { .. }) => {
+                    self.advance_rdma_get_op(op_id, now_ms, out);
+                    continue;
+                }
+                Some(OpKind::Repair) => {
+                    self.advance_repair_op(op_id, now_ms, out);
+                    continue;
+                }
+                _ => {}
             }
             if let Some(mut op) = self.ops.remove(&op_id) {
-                self.cancel_op_slots(op_id);
+                self.evict_timed_out_op_peers(op_id);
+                self.finish_rdma_op(op_id);
                 let outcome = op
                     .take_terminal(now_ms, self.timeout_ms)
                     .unwrap_or_else(|| AsyncSnodeOutcome::Error(op.quorum_error(self.timeout_ms)));
                 out.push(AsyncSnodeCompletion { op_id, outcome });
+            }
+        }
+    }
+
+    /// Cancel `op_id` on all peers and evict any peer session that still had
+    /// `op_id` queued or in-flight when the op's deadline expired.
+    ///
+    /// Without evicting on deadline expiry, a restarted `snode` bound to the
+    /// same UDP port can leave a dead established session cached indefinitely
+    /// if the client-side deadline fires before the transport's `Event::TimedOut`.
+    fn evict_timed_out_op_peers(&mut self, op_id: AsyncSnodeOpId) {
+        self.evict_scratch.clear();
+        for (&addr, peer) in &mut self.peers {
+            let had_op = peer.pending.iter().any(|&(id, _)| id == op_id)
+                || peer.in_flight.values().any(|&(id, _)| id == op_id)
+                || peer.rdma_pending.iter().any(|&(id, _)| id == op_id);
+            if had_op {
+                self.evict_scratch.push(addr);
+            }
+        }
+        self.cancel_op_slots(op_id);
+        for i in 0..self.evict_scratch.len() {
+            let addr = self.evict_scratch[i];
+            if let Some(peer) = self.peers.remove(&addr) {
+                if let Some(inflight) = peer.rdma_connect_inflight {
+                    if let Some(state) = self.rdma_state.as_mut() {
+                        state.destroy_local_qp(inflight.local_qp);
+                    }
+                }
+            }
+            if let Some(state) = self.rdma_state.as_mut() {
+                state.evict_qp(&addr);
             }
         }
     }
@@ -380,7 +425,12 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 if let Some(&evict_key) = self
                     .peers
                     .iter()
-                    .find(|(_, p)| p.pending.is_empty() && p.in_flight.is_empty())
+                    .find(|(_, p)| {
+                        p.pending.is_empty()
+                            && p.in_flight.is_empty()
+                            && p.rdma_pending.is_empty()
+                            && p.rdma_connect_inflight.is_none()
+                    })
                     .map(|(k, _)| k)
                 {
                     self.peers.remove(&evict_key);
@@ -402,16 +452,131 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                     session,
                     pending: VecDeque::new(),
                     in_flight: HashMap::new(),
+                    rdma_connect_inflight: None,
+                    rdma_pending: VecDeque::new(),
                 },
             );
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn peer_session_mut(
+        &mut self,
+        addr: SessionKey,
+    ) -> Result<&mut shinkansen::client::Session<shinkansen::bearer::MuxBearer<B>>, SnodeClientError>
+    {
+        self.ensure_peer(addr)?;
+        let peer = self.peers.get_mut(&addr).expect("peer initialized");
+        peer.session.set_auth_token(self.auth_token.clone());
+        Ok(&mut peer.session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_peer_session(&mut self, addr: &SessionKey) {
+        self.peers.remove(addr);
+    }
+
+    /// Submit a single-device raw RPC directly to `addr` without cluster-map
+    /// placement lookup, multiplexed on the shared `peers` session map.
+    pub(crate) fn submit_direct_op_at(
+        &mut self,
+        addr: SessionKey,
+        op_code: u8,
+        epoch: u64,
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        self.ensure_peer(addr)?;
+        let op_id = self.alloc_op_id();
+        let deadline_ms = now_ms.saturating_add(self.timeout_ms);
+        self.ops.insert(
+            op_id,
+            OpState {
+                kind: OpKind::DirectRaw,
+                op_code,
+                chunk_id: 0,
+                epoch,
+                need: 1,
+                full_n: 1,
+                target_count: 1,
+                deadline_ms,
+                shared_payload: payload,
+                slots: vec![OpSlot {
+                    state: SlotState::Pending,
+                    stream_buf: Vec::new(),
+                    overloaded_retries: 0,
+                    retry_at_ms: 0,
+                    payload: None,
+                    shard_idx: 0,
+                }],
+                acked: 0,
+                remaining: 1,
+                max_len: 0,
+                degraded: false,
+                last_error: String::new(),
+                last_status_code: None,
+                priority_rpc_error: None,
+                not_found_error: None,
+                saw_stale: false,
+                versioned_reads: Vec::new(),
+                stripe: None,
+            },
+        );
+        self.peers
+            .get_mut(&addr)
+            .expect("peer initialized")
+            .pending
+            .push_back((op_id, 0));
+        self.flush_peer_pending(addr, now_ms, None);
+        let mut out = Vec::new();
+        self.maybe_finish_op(op_id, now_ms, &mut out);
+        if !out.is_empty() {
+            self.immediate_completions.append(&mut out);
+        }
+        Ok(op_id)
+    }
+
+    /// Drive `poll_into` until `op_id` completes, deferring any unrelated
+    /// completions back into `immediate_completions` on return.
+    pub(crate) fn poll_op_blocking(&mut self, op_id: AsyncSnodeOpId) -> AsyncSnodeOutcome {
+        let mut backoff = morze_client_core::PollBackoff::new();
+        let mut events = Vec::new();
+        let mut deferred = Vec::new();
+        let mut tick: usize = 0;
+        let mut now = morze_client_core::now_ms();
+        loop {
+            if tick == 0 {
+                now = morze_client_core::now_ms();
+            }
+            tick = (tick + 1) & (crate::POLL_CLOCK_STRIDE - 1);
+            events.clear();
+            self.poll_into(now, &mut events);
+            let mut found = None;
+            for comp in events.drain(..) {
+                if comp.op_id == op_id && found.is_none() {
+                    found = Some(comp.outcome);
+                } else {
+                    deferred.push(comp);
+                }
+            }
+            if let Some(outcome) = found {
+                if !deferred.is_empty() {
+                    self.immediate_completions.append(&mut deferred);
+                }
+                return outcome;
+            }
+            if backoff.wait() {
+                tick = 0;
+            }
+        }
+    }
+
     pub(crate) fn cancel_op_slots(&mut self, op_id: AsyncSnodeOpId) {
         for peer in self.peers.values_mut() {
             peer.pending.retain(|&(id, _)| id != op_id);
             peer.in_flight.retain(|_, &mut (id, _)| id != op_id);
+            peer.rdma_pending.retain(|&(id, _)| id != op_id);
         }
     }
 
@@ -518,6 +683,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         out: Option<&mut Vec<AsyncSnodeCompletion>>,
     ) {
         let mut failed_ops: Vec<AsyncSnodeOpId> = Vec::new();
+        self.flush_peer_rdma_connect(addr, now_ms, &mut failed_ops);
         let max_checks = match self.peers.get(&addr) {
             Some(peer) => peer.pending.len(),
             None => return,
@@ -613,6 +779,16 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 }
             }
             Event::Completed { request_id, reply } => {
+                let is_rdma_connect = self.peers.get(&addr).is_some_and(|p| {
+                    p.rdma_connect_inflight
+                        .as_ref()
+                        .and_then(|c| c.req_id)
+                        == Some(request_id)
+                });
+                if is_rdma_connect {
+                    self.handle_rdma_connect_reply(addr, reply, now_ms, out);
+                    return;
+                }
                 let entry = self
                     .peers
                     .get_mut(&addr)
@@ -684,6 +860,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                     return;
                 };
                 let mut stripe_body: Option<Bytes> = None;
+                let mut repair_body: Option<Bytes> = None;
                 if let Some(op) = self.ops.get_mut(&op_id) {
                     if op
                         .slots
@@ -695,6 +872,8 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                         let body = Bytes::from(std::mem::take(&mut op.slots[slot_idx].stream_buf));
                         if matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc) {
                             stripe_body = Some(body);
+                        } else if op.kind == OpKind::Repair {
+                            repair_body = Some(body);
                         } else {
                             op.apply_ok_reply(body);
                         }
@@ -702,29 +881,33 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 }
                 if let Some(body) = stripe_body {
                     self.apply_stripe_ok_reply(op_id, slot_idx, body, now_ms, out);
+                } else if let Some(body) = repair_body {
+                    self.apply_repair_ok_reply(op_id, slot_idx, body, now_ms, out);
                 } else {
                     self.maybe_finish_op(op_id, now_ms, out);
                 }
             }
             Event::TimedOut { request_id, .. } => {
-                let has = self
-                    .peers
-                    .get(&addr)
-                    .map(|p| p.in_flight.contains_key(&request_id))
-                    .unwrap_or(false);
+                let has = self.peers.get(&addr).is_some_and(|p| {
+                    p.in_flight.contains_key(&request_id)
+                        || p.rdma_connect_inflight
+                            .as_ref()
+                            .and_then(|c| c.req_id)
+                            == Some(request_id)
+                });
                 if has {
                     let msg = SnodeClientError::Timeout(self.timeout_ms).to_string();
                     self.fail_peer_slots(addr, &msg, now_ms, out);
-                    if !self.evict_scratch.contains(&addr) {
-                        self.evict_scratch.push(addr);
-                    }
+                }
+                if !self.evict_scratch.contains(&addr) {
+                    self.evict_scratch.push(addr);
                 }
             }
             _ => {}
         }
     }
 
-    fn complete_slot(
+    pub(crate) fn complete_slot(
         &mut self,
         addr: SessionKey,
         op_id: AsyncSnodeOpId,
@@ -735,6 +918,11 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
     ) {
         let mut retry_overloaded = false;
         let mut stripe_body: Option<Bytes> = None;
+        let mut rdma_get_body: Option<Bytes> = None;
+        let mut repair_body: Option<Bytes> = None;
+        let mut repair_err = false;
+        let mut rdma_evict_code: Option<u16> = None;
+        let mut rdma_get_err: Option<(u16, String)> = None;
         if let Some(op) = self.ops.get_mut(&op_id) {
             let Some(slot) = op.slots.get(slot_idx) else {
                 return;
@@ -748,6 +936,10 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                     op.remaining = op.remaining.saturating_sub(1);
                     if matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc) {
                         stripe_body = Some(body);
+                    } else if matches!(op.kind, OpKind::GetMr { .. }) {
+                        rdma_get_body = Some(body);
+                    } else if op.kind == OpKind::Repair {
+                        repair_body = Some(body);
                     } else {
                         op.apply_ok_reply(body);
                     }
@@ -760,6 +952,15 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                     } else {
                         op.slots[slot_idx].state = SlotState::Done;
                         op.remaining = op.remaining.saturating_sub(1);
+                        if self.rdma_ops.contains_key(&op_id) {
+                            rdma_evict_code = Some(code);
+                        }
+                        if matches!(op.kind, OpKind::GetMr { .. }) {
+                            rdma_get_err = Some((code, message.clone()));
+                        }
+                        if op.kind == OpKind::Repair {
+                            repair_err = true;
+                        }
                         op.record_rpc_error(code, message);
                     }
                 }
@@ -767,9 +968,21 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                     op.slots[slot_idx].state = SlotState::Done;
                     op.remaining = op.remaining.saturating_sub(1);
                     op.degraded = true;
+                    if op.kind == OpKind::Repair {
+                        repair_err = true;
+                    }
                     op.last_error = SnodeClientError::UnexpectedReply("chunk").to_string();
                 }
             }
+        }
+        if let Some(code) = rdma_evict_code {
+            self.evict_rdma_qp_if_needed(&addr, code);
+        }
+        if let Some((code, message)) = rdma_get_err {
+            self.apply_rdma_get_err(op_id, code, &message);
+        }
+        if repair_err {
+            self.apply_repair_slot_err(op_id, slot_idx);
         }
         if retry_overloaded {
             if let Some(peer) = self.peers.get_mut(&addr) {
@@ -779,6 +992,10 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         }
         if let Some(body) = stripe_body {
             self.apply_stripe_ok_reply(op_id, slot_idx, body, now_ms, out);
+        } else if let Some(body) = rdma_get_body {
+            self.apply_rdma_get_reply(addr, op_id, slot_idx, body, now_ms, out);
+        } else if let Some(body) = repair_body {
+            self.apply_repair_ok_reply(op_id, slot_idx, body, now_ms, out);
         } else {
             self.maybe_finish_op(op_id, now_ms, out);
         }
@@ -793,6 +1010,14 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
     ) {
         self.fail_scratch.clear();
         if let Some(peer) = self.peers.get_mut(&addr) {
+            if let Some(inflight) = peer.rdma_connect_inflight.take() {
+                if let Some(state) = self.rdma_state.as_mut() {
+                    state.destroy_local_qp(inflight.local_qp);
+                }
+            }
+            while let Some(pair) = peer.rdma_pending.pop_front() {
+                self.fail_scratch.push(pair);
+            }
             while let Some(pair) = peer.pending.pop_front() {
                 self.fail_scratch.push(pair);
             }
@@ -800,9 +1025,13 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 self.fail_scratch.push(pair);
             }
         }
+        if let Some(state) = self.rdma_state.as_mut() {
+            state.evict_qp(&addr);
+        }
         let mut affected_ops: Vec<AsyncSnodeOpId> = Vec::with_capacity(self.fail_scratch.len());
         for i in 0..self.fail_scratch.len() {
             let (op_id, slot_idx) = self.fail_scratch[i];
+            let mut is_repair = false;
             if let Some(op) = self.ops.get_mut(&op_id) {
                 if let Some(slot) = op.slots.get_mut(slot_idx) {
                     if slot.state != SlotState::Done {
@@ -810,11 +1039,15 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                         op.remaining = op.remaining.saturating_sub(1);
                         op.degraded = true;
                         op.last_error = msg.to_string();
+                        is_repair = op.kind == OpKind::Repair;
                         if !affected_ops.contains(&op_id) {
                             affected_ops.push(op_id);
                         }
                     }
                 }
+            }
+            if is_repair {
+                self.apply_repair_slot_err(op_id, slot_idx);
             }
         }
         for op_id in affected_ops {
@@ -828,13 +1061,21 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         now_ms: u64,
         out: &mut Vec<AsyncSnodeCompletion>,
     ) {
-        let is_stripe_get = match self.ops.get(&op_id) {
-            Some(op) => matches!(op.kind, OpKind::GetStripe | OpKind::GetRangeUlrc),
+        match self.ops.get(&op_id).map(|op| op.kind) {
+            Some(OpKind::GetStripe | OpKind::GetRangeUlrc) => {
+                self.advance_stripe_op(op_id, now_ms, out);
+                return;
+            }
+            Some(OpKind::GetMr { .. }) => {
+                self.advance_rdma_get_op(op_id, now_ms, out);
+                return;
+            }
+            Some(OpKind::Repair) => {
+                self.advance_repair_op(op_id, now_ms, out);
+                return;
+            }
             None => return,
-        };
-        if is_stripe_get {
-            self.advance_stripe_op(op_id, now_ms, out);
-            return;
+            _ => {}
         }
         let outcome = match self.ops.get_mut(&op_id) {
             Some(op) => op.take_terminal(now_ms, self.timeout_ms),
@@ -843,6 +1084,7 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         if let Some(outcome) = outcome {
             if self.ops.remove(&op_id).is_some() {
                 self.cancel_op_slots(op_id);
+                self.finish_rdma_op(op_id);
             }
             out.push(AsyncSnodeCompletion { op_id, outcome });
         }

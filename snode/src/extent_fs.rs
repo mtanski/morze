@@ -15,7 +15,6 @@ use std::sync::Arc;
 use diskio::{ChunkId, ExtentCompletion, ExtentSubmit, FxHashMap, LaneExtentStore};
 use shinkansen::rpc::dispatch::{HandlerOutcome, Reply};
 
-use crate::cluster_caps::{PoolPgTable, SharedPoolPgTable};
 use crate::{FsBackend, PendingReply, Submit, TicketOutcome, CODE_FS_ERR};
 
 /// Cap for the in-lane admission queue absorbing bursts while waiting for
@@ -70,8 +69,6 @@ struct ExtentState {
     next_admission: u64,
     ready: VecDeque<(u64, u64, HandlerOutcome)>,
     op_scratch: Vec<ExtentCompletion>,
-    pool_pgs: PoolPgTable,
-    pool_pg_version: u64,
     puts: u64,
     put_bytes: u64,
     gets: u64,
@@ -86,7 +83,6 @@ pub struct ExtentFs {
     state: UnsafeCell<ExtentState>,
     attached: AtomicBool,
     shard_count: usize,
-    shared_pool_pgs: Option<Arc<SharedPoolPgTable>>,
 }
 
 // SAFETY: one ExtentFs per lane, accessed only from that lane's thread
@@ -96,14 +92,6 @@ unsafe impl Sync for ExtentFs {}
 
 impl ExtentFs {
     pub fn new(store: LaneExtentStore, shard_count: usize) -> Self {
-        Self::with_shared_pool_pgs(store, shard_count, None)
-    }
-
-    pub fn with_shared_pool_pgs(
-        store: LaneExtentStore,
-        shard_count: usize,
-        shared_pool_pgs: Option<Arc<SharedPoolPgTable>>,
-    ) -> Self {
         Self {
             state: UnsafeCell::new(ExtentState {
                 store,
@@ -115,8 +103,6 @@ impl ExtentFs {
                 next_admission: 1,
                 ready: VecDeque::new(),
                 op_scratch: Vec::new(),
-                pool_pgs: PoolPgTable::new(),
-                pool_pg_version: 0,
                 puts: 0,
                 put_bytes: 0,
                 gets: 0,
@@ -124,31 +110,12 @@ impl ExtentFs {
             }),
             attached: AtomicBool::new(false),
             shard_count,
-            shared_pool_pgs,
         }
     }
 
     /// Enable or disable payload CRC verification on reads.
     pub fn set_verify_read_crc(&self, enable: bool) {
         self.state_mut().store.set_verify_read_crc(enable);
-    }
-
-    /// Override `pg_count` for a single pool on this lane.
-    pub fn set_pool_pg_count(&self, pool_id: u32, pg_count: u64) {
-        self.state_mut().pool_pgs.set_pool(pool_id, pg_count);
-    }
-
-    /// Return the active `pg_count` used to route chunks for `pool_id`.
-    pub fn pg_count_for_pool(&self, pool_id: u32) -> u64 {
-        self.state_mut().pool_pgs.pg_count(pool_id)
-    }
-
-    #[inline]
-    fn sync_pool_pgs(&self) {
-        if let Some(shared) = &self.shared_pool_pgs {
-            let st = self.state_mut();
-            shared.sync_into(&mut st.pool_pg_version, &mut st.pool_pgs);
-        }
     }
 
     #[inline]
@@ -164,29 +131,9 @@ impl ExtentFs {
     }
 
     #[inline]
-    fn ensure_pool_pg_known(&self, pool_id: u32) -> Result<(), u16> {
-        self.sync_pool_pgs();
-        if pool_id == 0 {
-            return Ok(());
-        }
-        let Some(shared) = &self.shared_pool_pgs else {
-            return Ok(());
-        };
-        if self.state_mut().pool_pgs.has_pool(pool_id) {
-            return Ok(());
-        }
-        shared.request_refresh();
-        Err(shinkansen::rpc::dispatch::CODE_OVERLOADED)
-    }
-
-    #[inline]
-    fn shard_for_pool(&self, pool_id: u32, id: &[u8; 16]) -> (u16, ChunkId) {
-        self.sync_pool_pgs();
+    fn shard_for_pool(&self, _pool_id: u32, id: &[u8; 16]) -> (u16, ChunkId) {
         let cid = u128::from_le_bytes(*id);
-        let shard = self
-            .state_mut()
-            .pool_pgs
-            .chunk_shard_for_pool(pool_id, cid, self.shard_count) as u16;
+        let shard = crate::cluster_caps::chunk_shard(cid, self.shard_count) as u16;
         (shard, cid)
     }
 
@@ -306,7 +253,7 @@ impl ExtentFs {
         }
     }
 
-    fn harvest_inner(st: &mut ExtentState) {
+    fn harvest_inner(&self, st: &mut ExtentState) {
         Self::drain_admission_queue(st);
         st.op_scratch.clear();
         st.store.poll_op_completions_into(&mut st.op_scratch);
@@ -333,7 +280,165 @@ impl ExtentFs {
             };
             let reg_tok = st.token_alias.remove(&token).unwrap_or(token);
             if let Some((pk, rid, reply)) = st.registry.remove(&reg_tok) {
-                st.ready.push_back((pk, rid, reply.into_outcome(outcome)));
+                match reply {
+                    PendingReply::RdmaShardHeaderCheck {
+                        lane,
+                        pool_id,
+                        chunk_id,
+                        payload_offset,
+                        expected_k,
+                        expected_m,
+                        expected_shard_idx,
+                        peer_key,
+                        request_id,
+                        desc,
+                        version,
+                    } => {
+                        let hdr = match outcome {
+                            TicketOutcome::Get(Ok(Some(bytes))) => bytes,
+                            TicketOutcome::Get(Ok(None)) => {
+                                st.ready.push_back((
+                                    pk,
+                                    rid,
+                                    HandlerOutcome::Reply(shinkansen::rpc::dispatch::Reply::err(
+                                        shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                                        "not found",
+                                    )),
+                                ));
+                                continue;
+                            }
+                            TicketOutcome::Get(Err(e)) => {
+                                st.ready.push_back((
+                                    pk,
+                                    rid,
+                                    HandlerOutcome::Reply(
+                                        shinkansen::rpc::dispatch::Reply::err_owned(
+                                            crate::rdma_lane::CODE_RDMA_FAILED,
+                                            format!("shard header read failed: {e}"),
+                                        ),
+                                    ),
+                                ));
+                                continue;
+                            }
+                            _ => {
+                                st.ready.push_back((
+                                    pk,
+                                    rid,
+                                    HandlerOutcome::Reply(
+                                        shinkansen::rpc::dispatch::Reply::err_owned(
+                                            crate::rdma_lane::CODE_RDMA_FAILED,
+                                            "shard header read failed: outcome kind mismatch"
+                                                .to_string(),
+                                        ),
+                                    ),
+                                ));
+                                continue;
+                            }
+                        };
+                        let orig_len = match crate::rdma_lane::verify_shard_header(
+                            &hdr,
+                            expected_k,
+                            expected_m,
+                            expected_shard_idx,
+                        ) {
+                            Ok(v) => v,
+                            Err(err_outcome) => {
+                                st.ready.push_back((pk, rid, err_outcome));
+                                continue;
+                            }
+                        };
+                        let (shard, cid) = self.shard_for_pool(pool_id, &chunk_id);
+                        let Some(abs_offset) = (crate::rdma_lane::MZEC_HEADER_LEN as u64)
+                            .checked_add(payload_offset)
+                        else {
+                            st.ready.push_back((
+                                pk,
+                                rid,
+                                HandlerOutcome::Reply(shinkansen::rpc::dispatch::Reply::err(
+                                    crate::rdma_lane::CODE_RDMA_BAD_REQUEST,
+                                    "shard offset overflow",
+                                )),
+                            ));
+                            continue;
+                        };
+                        let Some(total) = st.store.chunk_len_in_pool(shard, pool_id, cid) else {
+                            st.ready.push_back((
+                                pk,
+                                rid,
+                                HandlerOutcome::Reply(shinkansen::rpc::dispatch::Reply::err(
+                                    shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                                    "not found",
+                                )),
+                            ));
+                            continue;
+                        };
+                        if abs_offset >= total {
+                            let rep =
+                                crate::rdma_lane::encode_rdma_shard_get_reply(version, 0, orig_len);
+                            st.ready.push_back((
+                                pk,
+                                rid,
+                                HandlerOutcome::Reply(shinkansen::rpc::dispatch::Reply::ok(
+                                    rep.to_vec(),
+                                )),
+                            ));
+                            continue;
+                        }
+                        let read_len = (desc.len as usize).min((total - abs_offset) as usize);
+                        if read_len == 0 {
+                            let rep =
+                                crate::rdma_lane::encode_rdma_shard_get_reply(version, 0, orig_len);
+                            st.ready.push_back((
+                                pk,
+                                rid,
+                                HandlerOutcome::Reply(shinkansen::rpc::dispatch::Reply::ok(
+                                    rep.to_vec(),
+                                )),
+                            ));
+                            continue;
+                        }
+                        match st.store.submit_read_any_in_pool(
+                            shard, pool_id, cid, abs_offset, read_len,
+                        ) {
+                            Ok(next_tok) => {
+                                st.registry.insert(
+                                    next_tok,
+                                    (
+                                        pk,
+                                        rid,
+                                        PendingReply::RdmaGet {
+                                            lane,
+                                            op: morze_rdma::wire::OP_POOL_GET_SHARD_RDMA,
+                                            peer_key,
+                                            request_id,
+                                            desc,
+                                            version,
+                                            shard_mode:
+                                                crate::rdma_lane::ShardReadMode::VerifiedOrigLen(
+                                                    orig_len,
+                                                ),
+                                        },
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                st.ready.push_back((
+                                    pk,
+                                    rid,
+                                    HandlerOutcome::Reply(
+                                        shinkansen::rpc::dispatch::Reply::err_owned(
+                                            crate::rdma_lane::CODE_RDMA_FAILED,
+                                            format!("shard read submit failed: {e}"),
+                                        ),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        st.ready.push_back((pk, rid, other.into_outcome(outcome)));
+                    }
+                }
             }
         }
     }
@@ -407,7 +512,7 @@ impl FsBackend for ExtentFs {
         }
         st.store.submit_pending_now();
         st.store.flush_async()?;
-        Self::harvest_inner(st);
+        self.harvest_inner(st);
         if st.store.has_inflight_io()
             || !st.registry.is_empty()
             || !st.pending_puts.is_empty()
@@ -420,7 +525,7 @@ impl FsBackend for ExtentFs {
 
     fn has_completions(&self) -> bool {
         let st = self.state_mut();
-        Self::harvest_inner(st);
+        self.harvest_inner(st);
         !st.ready.is_empty()
     }
 
@@ -521,9 +626,6 @@ impl FsBackend for ExtentFs {
         encoding_id: u8,
         body: &[u8],
     ) -> io::Result<Submit<()>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(
                 self.pool_put_versioned(pool_id, &id, version, encoding_id, body),
@@ -588,9 +690,6 @@ impl FsBackend for ExtentFs {
         encoding_id: u8,
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             let mut body = Vec::with_capacity(segments.iter().map(|s| s.len()).sum());
             for s in segments {
@@ -648,9 +747,6 @@ impl FsBackend for ExtentFs {
         offset: u64,
         len: usize,
     ) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(
                 self.pool_get_range(pool_id, &id, offset, len)
@@ -698,9 +794,6 @@ impl FsBackend for ExtentFs {
         offset: u64,
         body: &[u8],
     ) -> io::Result<Submit<u64>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_append(pool_id, &id, offset, body)));
         }
@@ -711,20 +804,23 @@ impl FsBackend for ExtentFs {
         }
         st.store.drain_standby();
         if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
-            let create_res = st.store.submit_create_in_pool(shard, pool_id, cid)?;
-            if body.is_empty() {
-                return match create_res {
-                    ExtentSubmit::Pending(token) => Ok(Submit::Ticket(token)),
-                    ExtentSubmit::Done(Ok(_)) => {
-                        st.puts = st.puts.wrapping_add(1);
-                        Ok(Submit::Done(Ok(0)))
-                    }
-                    ExtentSubmit::Done(Err(e)) => Ok(Submit::Done(Err(e))),
-                };
-            }
-            if let ExtentSubmit::Done(Err(e)) = create_res {
-                return Ok(Submit::Done(Err(e)));
-            }
+            let body_len = body.len() as u64;
+            return match st
+                .store
+                .submit_create_and_append_in_pool(shard, pool_id, cid, body)
+            {
+                Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
+                Ok(ExtentSubmit::Done(Ok(res))) => {
+                    st.puts = st.puts.wrapping_add(1);
+                    st.put_bytes = st.put_bytes.wrapping_add(body_len);
+                    Ok(Submit::Done(Ok(res)))
+                }
+                Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
+                Err(e) if is_retryable_submit_err(&e) => {
+                    Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED))
+                }
+                Err(e) => Err(e),
+            };
         }
         let body_len = body.len() as u64;
         match st
@@ -746,9 +842,6 @@ impl FsBackend for ExtentFs {
     }
 
     fn submit_pool_seal(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<u64>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_seal(pool_id, &id)));
         }
@@ -768,9 +861,6 @@ impl FsBackend for ExtentFs {
     }
 
     fn submit_pool_delete(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<bool>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_delete(pool_id, &id)));
         }
@@ -801,7 +891,7 @@ impl FsBackend for ExtentFs {
 
     fn drain_completions_into(&self, out: &mut Vec<(u64, u64, HandlerOutcome)>) {
         let st = self.state_mut();
-        Self::harvest_inner(st);
+        self.harvest_inner(st);
         out.extend(st.ready.drain(..));
     }
 
@@ -810,6 +900,16 @@ impl FsBackend for ExtentFs {
             .state_mut()
             .store
             .list_all()
+            .into_iter()
+            .map(u128::to_le_bytes)
+            .collect())
+    }
+
+    fn list_page(&self, cursor: u128, limit: usize) -> io::Result<Vec<[u8; 16]>> {
+        Ok(self
+            .state_mut()
+            .store
+            .list_pool_chunks(0, cursor, limit)
             .into_iter()
             .map(u128::to_le_bytes)
             .collect())
@@ -856,6 +956,27 @@ impl FsBackend for ExtentFs {
         st.store
             .chunk_version_in_pool(shard, pool_id, cid)
             .unwrap_or((0, 0))
+    }
+
+    fn pool_chunk_len(&self, pool_id: u32, id: &[u8; 16]) -> Option<u64> {
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
+        let st = self.state_mut();
+        st.store.chunk_len_in_pool(shard, pool_id, cid)
+    }
+
+    fn pool_stat(&self, pool_id: u32, id: &[u8; 16]) -> Result<Option<((u64, u32), u64)>, u16> {
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
+        let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Err(shinkansen::rpc::dispatch::CODE_OVERLOADED);
+        }
+        Ok(st.store.chunk_len_in_pool(shard, pool_id, cid).map(|len| {
+            let ver = st
+                .store
+                .chunk_version_in_pool(shard, pool_id, cid)
+                .unwrap_or((0, 0));
+            (ver, len)
+        }))
     }
 
     fn pool_get(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
@@ -950,10 +1071,19 @@ impl FsBackend for ExtentFs {
         let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         st.store.drain_standby();
-        if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
+        let created = offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none();
+        if created {
             st.store.create_in_pool(shard, pool_id, cid)?;
         }
-        st.store.append_in_pool(shard, pool_id, cid, offset, body)
+        match st.store.append_in_pool(shard, pool_id, cid, offset, body) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if created {
+                    let _ = st.store.delete_in_pool(shard, pool_id, cid);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn pool_seal(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<u64> {
@@ -966,12 +1096,6 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_list(&self, pool_id: u32, cursor: u128, limit: usize) -> io::Result<Vec<u128>> {
-        if self.ensure_pool_pg_known(pool_id).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "pool pg_count syncing",
-            ));
-        }
         Ok(self
             .state_mut()
             .store
@@ -987,12 +1111,6 @@ impl FsBackend for ExtentFs {
         cursor: u128,
         limit: usize,
     ) -> io::Result<Vec<(u128, u8)>> {
-        if self.ensure_pool_pg_known(pool_id).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "pool pg_count syncing",
-            ));
-        }
         self.state_mut()
             .store
             .pool_list_pg(pool_id, pg_id, pg_count, encoding_filter, cursor, limit)
@@ -1026,9 +1144,6 @@ impl FsBackend for ExtentFs {
         id: [u8; 16],
         encoding_id: u8,
     ) -> io::Result<Submit<bool>> {
-        if let Err(code) = self.ensure_pool_pg_known(pool_id) {
-            return Ok(Submit::Refused(code));
-        }
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_retag(pool_id, &id, encoding_id)));
         }
@@ -1053,7 +1168,6 @@ impl FsBackend for ExtentFs {
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.sync_pool_pgs();
         if self.attached.load(Ordering::Acquire) {
             let st = self.state_mut();
             Self::drain_admission_queue(st);
@@ -1064,7 +1178,7 @@ impl FsBackend for ExtentFs {
             }
             st.store.submit_pending_now();
             st.store.flush_async()?;
-            Self::harvest_inner(st);
+            self.harvest_inner(st);
             return Ok(());
         }
         self.state_mut().store.sync()
@@ -1120,6 +1234,60 @@ mod tests {
             &out[0].2,
             HandlerOutcome::Reply(Reply::Err { code, .. }) if *code == CODE_FS_ERR
         ));
+        drop(fs);
+        mgr.shutdown();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn submit_pool_append_would_block_leaves_no_phantom_chunk() {
+        let path = temp_store_path("append_would_block_atomic");
+        let cfg = diskio::ExtentFormatConfig {
+            device_class: diskio::DeviceClass::Nvme,
+            shard_count: Some(1),
+            alloc_unit_bytes: 64 * 1024,
+            unit_count: 16,
+            shard_meta_len: 1024 * 1024,
+        };
+        diskio::format_extent_store(&path, &cfg).expect("format");
+        let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("open");
+        let mut store = lanes.pop().unwrap();
+        store.set_flush_policy(diskio::FlushPolicy::Fsync);
+        let fs = ExtentFs::new(store, 1);
+        let ring = Arc::new(laneio::Ring::new(4, 4).expect("ring"));
+        // Cap device SQ budget to 0 so every device write fails with WouldBlock.
+        let source = Arc::new(laneio::RingSource::with_cap(
+            Arc::clone(&ring),
+            laneio::DOMAIN_DEVICE,
+            0,
+        ));
+        fs.state_mut().store.attach_lane(source).expect("attach");
+        fs.attached.store(true, Ordering::Release);
+        fs.state_mut().store.drain_standby();
+
+        let id = 2u128.to_le_bytes();
+        let body = vec![0x11u8; 4096];
+        let res = fs
+            .submit_pool_append(0, id, 0, &body)
+            .expect("submit_pool_append");
+        assert!(
+            matches!(res, Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED)),
+            "expected CODE_OVERLOADED on WouldBlock append"
+        );
+        assert!(
+            fs.pool_chunk_len(0, &id).is_none(),
+            "refused append must not leave a phantom 0-byte chunk"
+        );
+        assert!(
+            !fs.list().expect("list").contains(&id),
+            "phantom chunk must not appear in list"
+        );
+        assert!(
+            !fs.state_mut().store.has_inflight_io(),
+            "refused append must not leak a pending create token"
+        );
+
+        fs.detach_lane().expect("detach");
         drop(fs);
         mgr.shutdown();
         let _ = std::fs::remove_file(path);

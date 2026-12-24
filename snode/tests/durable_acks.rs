@@ -202,9 +202,7 @@ fn run_sigkill_crash_test(tag: &str, lanes: usize, flush_flag: &str, extra_args:
         while next_idx < TOTAL_PUTS && in_flight.len() < MAX_IN_FLIGHT {
             let id = chunk_id(next_idx);
             let cid = u128::from_le_bytes(id);
-            let target_lane =
-                snode::cluster_caps::chunk_shard(cid, snode::cluster_caps::DEFAULT_PG_COUNT, shard_count)
-                    % lanes;
+            let target_lane = snode::cluster_caps::chunk_shard(cid, shard_count) % lanes;
             let payload = deterministic_payload(next_idx, PAYLOAD_LEN);
             let body = put_body(&id, &payload);
             match clients[target_lane].submit_small(0x10, 0, 0, &body, 30_000, now_ms(), false) {

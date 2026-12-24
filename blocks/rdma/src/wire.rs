@@ -3,17 +3,15 @@
 use thiserror::Error;
 
 /// Establish an RC queue pair connection by exchanging endpoint info.
-pub const OP_RDMA_CONNECT: u8 = 0x1C;
+pub const OP_RDMA_CONNECT: u8 = 0x21;
 /// Tear down an existing RC queue pair connection.
-pub const OP_RDMA_DISCONNECT: u8 = 0x1D;
-/// Pool PUT payload transferred via one-sided RDMA.
-pub const OP_POOL_PUT_RDMA: u8 = 0x1E;
-/// Pool GET payload transferred via one-sided RDMA.
-pub const OP_POOL_GET_RDMA: u8 = 0x1F;
-/// Pool range GET payload transferred via one-sided RDMA.
-pub const OP_POOL_GET_RANGE_RDMA: u8 = 0x20;
-/// Pool APPEND payload transferred via one-sided RDMA.
-pub const OP_POOL_APPEND_RDMA: u8 = 0x21;
+pub const OP_RDMA_DISCONNECT: u8 = 0x22;
+/// Pool GET payload transferred via one-sided RDMA write into client MR.
+pub const OP_POOL_GET_RDMA: u8 = 0x24;
+/// Pool range GET payload transferred via one-sided RDMA write into client MR.
+pub const OP_POOL_GET_RANGE_RDMA: u8 = 0x25;
+/// Server-verified EC/ULRC shard range GET transferred via one-sided RDMA write.
+pub const OP_POOL_GET_SHARD_RDMA: u8 = 0x28;
 
 /// Wire encoding/decoding errors for RDMA control messages.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]

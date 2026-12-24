@@ -15,7 +15,8 @@ use cnode::wire::Anchor;
 use reactor::fiber::{GenericFiber, GenericFiberApi, GenericFiberStatus};
 
 use crate::{
-    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
+    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, RdmaClientConfig,
+    RemoteMrSlice, SnodeClientError,
 };
 
 /// Yielded operation for a fiber driven by [`SnodeFiberReactor`].
@@ -54,6 +55,24 @@ pub enum SnodeFiberOp {
     Delete {
         pool_id: PoolId,
         chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    },
+    Repair {
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    },
+    GetIntoMr {
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        dst: RemoteMrSlice,
+        prot: ProtectionSpec,
+    },
+    GetRangeIntoMr {
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        dst: RemoteMrSlice,
         prot: ProtectionSpec,
     },
 }
@@ -174,6 +193,42 @@ pub fn snode_delete_protected(
     FiberSnodeHandle::direct(api).delete_protected(pool_id, chunk_id, prot)
 }
 
+/// Suspend the current fiber to execute a protected repair (`Replicate`, `Ec`,
+/// or `UniformLrc`). Returns `repaired` on success.
+pub fn snode_repair_protected(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    prot: ProtectionSpec,
+) -> Result<usize, SnodeClientError> {
+    FiberSnodeHandle::direct(api).repair_protected(pool_id, chunk_id, prot)
+}
+
+/// Suspend the current fiber to execute a replicated direct-MR GET.
+/// Returns the number of bytes written into `dst`.
+pub fn snode_get_into_mr(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    dst: RemoteMrSlice,
+    prot: ProtectionSpec,
+) -> Result<usize, SnodeClientError> {
+    FiberSnodeHandle::direct(api).get_into_mr(pool_id, chunk_id, dst, prot)
+}
+
+/// Suspend the current fiber to execute a replicated direct-MR byte-range GET.
+/// Returns the number of bytes written into `dst`.
+pub fn snode_get_range_into_mr(
+    api: &mut GenericFiberApi<'_, SnodeFiberOp, AsyncSnodeOutcome>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    offset: u64,
+    dst: RemoteMrSlice,
+    prot: ProtectionSpec,
+) -> Result<usize, SnodeClientError> {
+    FiberSnodeHandle::direct(api).get_range_into_mr(pool_id, chunk_id, offset, dst, prot)
+}
+
 impl SnodeFiberOp {
     /// Submit this operation onto an [`AsyncSnodeClient`], returning the
     /// opaque [`AsyncSnodeOpId`] to match against future completions.
@@ -218,6 +273,24 @@ impl SnodeFiberOp {
                 chunk_id,
                 prot,
             } => client.submit_delete_protected(pool_id, chunk_id, &prot, now_ms),
+            SnodeFiberOp::Repair {
+                pool_id,
+                chunk_id,
+                prot,
+            } => client.submit_repair_protected(pool_id, chunk_id, &prot, now_ms),
+            SnodeFiberOp::GetIntoMr {
+                pool_id,
+                chunk_id,
+                dst,
+                prot,
+            } => client.submit_get_into_mr_at(pool_id, chunk_id, dst, &prot, now_ms),
+            SnodeFiberOp::GetRangeIntoMr {
+                pool_id,
+                chunk_id,
+                offset,
+                dst,
+                prot,
+            } => client.submit_get_range_into_mr_at(pool_id, chunk_id, offset, dst, &prot, now_ms),
         }
     }
 }
@@ -412,6 +485,63 @@ impl<'a, 'b, Y: 'static, R: 'static> FiberSnodeHandle<'a, 'b, Y, R> {
     ) -> Result<usize, SnodeClientError> {
         self.delete(pool_id, chunk_id, prot)
     }
+
+    pub fn repair_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match self.call(SnodeFiberOp::Repair {
+            pool_id,
+            chunk_id,
+            prot,
+        })? {
+            AsyncSnodeOutcome::RepairOk { repaired } => Ok(repaired),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected RepairOk")),
+        }
+    }
+
+    pub fn get_into_mr(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        dst: RemoteMrSlice,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match self.call(SnodeFiberOp::GetIntoMr {
+            pool_id,
+            chunk_id,
+            dst,
+            prot,
+        })? {
+            AsyncSnodeOutcome::GetMrOk { bytes } => Ok(bytes),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetMrOk")),
+        }
+    }
+
+    pub fn get_range_into_mr(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        dst: RemoteMrSlice,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match self.call(SnodeFiberOp::GetRangeIntoMr {
+            pool_id,
+            chunk_id,
+            offset,
+            dst,
+            prot,
+        })? {
+            AsyncSnodeOutcome::GetMrOk { bytes } => Ok(bytes),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetMrOk")),
+        }
+    }
 }
 
 /// Single-threaded cooperative scheduler driving [`GenericFiber`] instances
@@ -450,6 +580,11 @@ impl<R: 'static> SnodeFiberReactor<R> {
     pub fn with_auth_token(mut self, tok: Option<String>) -> Self {
         self.client = self.client.with_auth_token(tok);
         self
+    }
+
+    /// Enable RDMA on the underlying [`AsyncSnodeClient`].
+    pub fn enable_rdma(&mut self, cfg: RdmaClientConfig) {
+        self.client.enable_rdma(cfg);
     }
 
     /// Borrow the underlying [`AsyncSnodeClient`].

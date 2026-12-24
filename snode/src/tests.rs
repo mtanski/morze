@@ -26,10 +26,14 @@ fn list_chunks_paginates_beyond_one_page() {
     use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, RpcHandler};
     use std::collections::HashSet;
 
-    fn id_for(i: u32) -> [u8; 16] {
-        let mut id = [0u8; 16];
-        id[..4].copy_from_slice(&i.to_le_bytes());
-        id
+    fn id_for(i: u128) -> [u8; 16] {
+        i.to_le_bytes()
+    }
+    fn list_req(cursor: u128, limit: u32) -> [u8; 20] {
+        let mut buf = [0u8; 20];
+        buf[..16].copy_from_slice(&cursor.to_le_bytes());
+        buf[16..20].copy_from_slice(&limit.to_le_bytes());
+        buf
     }
     fn page_ids(body: &[u8]) -> Vec<[u8; 16]> {
         let count = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
@@ -53,68 +57,68 @@ fn list_chunks_paginates_beyond_one_page() {
     }
 
     let fs = Arc::new(MemFs::new());
-    for i in 0..1025u32 {
+    for i in 0..1025u128 {
         fs.put(&id_for(i), b"x").unwrap();
     }
+    fs.put(&id_for(u128::MAX), b"max").unwrap();
     let mut h = ListChunks {
         fs: fs.clone(),
         trace: None,
     };
 
-    // Cursor 0 over 1025 ids: Stream of pages 1024 + 1,
-    // together covering every id exactly once.
-    let c0 = 0u32.to_le_bytes();
-    match h.handle(&mk_req(&c0)) {
-        HandlerOutcome::Stream(msgs) => {
-            assert_eq!(msgs.len(), 2);
-            let mut got = HashSet::new();
-            for m in &msgs {
-                match m {
-                    Reply::Ok { body } => {
-                        for id in page_ids(body) {
-                            assert!(got.insert(id), "duplicate id in pages");
-                        }
-                    }
-                    other => panic!("expected Ok page, got {other:?}"),
+    // Paginate with bounded [cursor: u128 LE][limit: u32 LE] requests.
+    let mut cursor = 0u128;
+    let mut got = HashSet::new();
+    let mut pages = 0usize;
+    loop {
+        let req = list_req(cursor, 1024);
+        match h.handle(&mk_req(&req)) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                pages += 1;
+                let ids = page_ids(&body);
+                assert!(ids.len() <= 1024);
+                for id in &ids {
+                    assert!(got.insert(*id), "duplicate id in pages");
+                }
+                if ids.len() < 1024 {
+                    break;
+                }
+                let last = u128::from_le_bytes(*ids.last().unwrap());
+                match last.checked_add(1) {
+                    Some(next) => cursor = next,
+                    None => break,
                 }
             }
-            assert_eq!(got.len(), 1025);
-            for i in 0..1025u32 {
-                assert!(got.contains(&id_for(i)));
-            }
+            other => panic!("expected Ok page, got {other:?}"),
         }
-        other => panic!("expected Stream, got {other:?}"),
+    }
+    assert_eq!(pages, 2);
+    assert_eq!(got.len(), 1026);
+    for i in 0..1025u128 {
+        assert!(got.contains(&id_for(i)));
+    }
+    assert!(got.contains(&id_for(u128::MAX)));
+
+    // Verify numeric ordering across 256-carry boundary.
+    let carry_req = list_req(255, 3);
+    match h.handle(&mk_req(&carry_req)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => {
+            assert_eq!(page_ids(&body), vec![id_for(255), id_for(256), id_for(257)]);
+        }
+        other => panic!("expected Ok carry page, got {other:?}"),
     }
 
-    // Cursor at the last id: one short page.
-    let c_last = 1024u32.to_le_bytes();
-    match h.handle(&mk_req(&c_last)) {
-        HandlerOutcome::Stream(msgs) => {
-            assert_eq!(msgs.len(), 1);
-            match &msgs[0] {
-                Reply::Ok { body } => assert_eq!(page_ids(body).len(), 1),
-                other => panic!("expected Ok page, got {other:?}"),
-            }
-        }
-        other => panic!("expected Stream, got {other:?}"),
+    // Malformed payload lengths rejected with CODE_BAD_REQUEST.
+    for bad in [&[0u8; 4][..], &[0u8; 19][..], &[0u8; 21][..]] {
+        assert!(matches!(
+            h.handle(&mk_req(bad)),
+            HandlerOutcome::Reply(Reply::Err { code, .. }) if code == CODE_BAD_REQUEST
+        ));
     }
 
-    // Cursor past the end: one empty page, still a Stream.
-    let c_end = 5000u32.to_le_bytes();
-    match h.handle(&mk_req(&c_end)) {
-        HandlerOutcome::Stream(msgs) => {
-            assert_eq!(msgs.len(), 1);
-            match &msgs[0] {
-                Reply::Ok { body } => assert!(page_ids(body).is_empty()),
-                other => panic!("expected Ok page, got {other:?}"),
-            }
-        }
-        other => panic!("expected Stream, got {other:?}"),
-    }
-
-    // Small store, empty-body request: legacy single Reply.
+    // Empty-body request returns up to first page (1024 entries).
     let small = Arc::new(MemFs::new());
-    for i in 0..3u32 {
+    for i in 0..3u128 {
         small.put(&id_for(i), b"x").unwrap();
     }
     let mut h_small = ListChunks {
@@ -125,7 +129,7 @@ fn list_chunks_paginates_beyond_one_page() {
         HandlerOutcome::Reply(Reply::Ok { body }) => {
             assert_eq!(page_ids(&body).len(), 3);
         }
-        other => panic!("expected legacy Reply, got {other:?}"),
+        other => panic!("expected Reply, got {other:?}"),
     }
 }
 
@@ -413,6 +417,10 @@ fn lane_task_for(
         rounds_idle_acc: 0,
         events_buf: Vec::new(),
         completions_buf: Vec::new(),
+        rdma_poll_fd: None,
+        rdma_lane: None,
+        rdma_completions_buf: Vec::new(),
+        disconnected_peers_buf: Vec::new(),
         spin_rounds: 0,
         lane_rounds: 0,
         prev_served: 0,
@@ -498,10 +506,7 @@ fn lane_idle_rule_waits_only_when_nothing_is_pending() {
     // Unsent SQEs: the round submits them and ARMS the spin --
     // prove the submit happened by the ring's emptiness, with
     // no wait in the round.
-    let entry = io_uring::opcode::Nop::new()
-        .build()
-        .user_data(laneio::tag(laneio::DOMAIN_DEVICE) | 9);
-    assert!(ring.push(entry), "SQ has room");
+    assert!(ring.push_nop(laneio::tag(laneio::DOMAIN_DEVICE) | 9), "SQ has room");
     assert!(ring.queued());
     task.poll(now_ms());
     assert!(!ring.queued(), "the round's one submit sent the SQE");
@@ -564,10 +569,7 @@ fn lane_spins_only_after_a_round_with_work() {
     // (2) A round with work (a SQE to submit) arms the spin:
     // the next round polls without waiting; the one after
     // blocks again.
-    let entry = io_uring::opcode::Nop::new()
-        .build()
-        .user_data(laneio::tag(laneio::DOMAIN_DEVICE) | 9);
-    assert!(ring.push(entry), "SQ has room");
+    assert!(ring.push_nop(laneio::tag(laneio::DOMAIN_DEVICE) | 9), "SQ has room");
     task.poll(now_ms()); // the work round: submits, arms
     assert!(!ring.queued(), "the work round submitted the SQE");
     assert_eq!(task.rounds_work_acc, 1, "the submit was work");
@@ -709,10 +711,7 @@ fn lane_busy_idle_accounting_splits_work_from_spin() {
     // Round 3: a SQE to submit -- a work round: busy grows, idle
     // does not (a work round runs no idle rule), and it arms
     // the spin.
-    let entry = io_uring::opcode::Nop::new()
-        .build()
-        .user_data(laneio::tag(laneio::DOMAIN_DEVICE) | 9);
-    assert!(ring.push(entry), "SQ has room");
+    assert!(ring.push_nop(laneio::tag(laneio::DOMAIN_DEVICE) | 9), "SQ has room");
     timed_round(&mut task, &mut inside_us);
     assert!(!ring.queued(), "the work round submitted the SQE");
     assert_eq!(task.rounds_work_acc, 1);
@@ -824,6 +823,10 @@ fn stall_task(
         rounds_idle_acc: 0,
         events_buf: Vec::new(),
         completions_buf: Vec::new(),
+        rdma_poll_fd: None,
+        rdma_lane: None,
+        rdma_completions_buf: Vec::new(),
+        disconnected_peers_buf: Vec::new(),
         spin_rounds: 0,
         lane_rounds: 0,
         prev_served: 0,

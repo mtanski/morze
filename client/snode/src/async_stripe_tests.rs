@@ -816,3 +816,89 @@ fn fail_peer_slots_handles_ulrc_range_transition_without_panic() {
         other => panic!("expected FullGet GetOk after peer failure, got {other:?}"),
     }
 }
+
+#[test]
+fn repair_protected_ulrc_local_fast_path_and_stale_epoch_propagation() {
+    let ulrc321 = ProtectionSpec::UniformLrc {
+        k: 3,
+        l: 2,
+        g: 1,
+        stripe_unit: 4096,
+    };
+    let mut cluster = SansioCluster::new(41_000, 6, ulrc321);
+    let payload: Vec<u8> = (0..12_288u32).map(|i| (i.wrapping_mul(29)) as u8).collect();
+    let put_id = cluster
+        .client
+        .submit_put_protected(1, 0xCAFE, &payload, &ulrc321, cluster.now)
+        .expect("submit put");
+    assert!(matches!(
+        cluster.drive_one(),
+        AsyncSnodeCompletion {
+            op_id,
+            outcome: AsyncSnodeOutcome::PutOk { acked: 6, degraded: false }
+        } if op_id == put_id
+    ));
+
+    // Delete shard 0 (single missing shard in its local group).
+    let targets = cnode::placement::place_chunk(cluster.client.map(), 1, 0xCAFE, &ulrc321)
+        .expect("place ulrc");
+    let target_addrs: Vec<SocketAddr> = targets
+        .iter()
+        .map(|t| format!("{}:{}", t.addr, t.udp_port).parse().unwrap())
+        .collect();
+    cluster.servers.get(&target_addrs[0]).unwrap().1.lock().unwrap().store.remove(&(1, 0xCAFE));
+    cluster.reset_counts();
+
+    let rep_id = cluster
+        .client
+        .submit_repair_protected(1, 0xCAFE, &ulrc321, cluster.now)
+        .expect("submit repair ulrc");
+    assert!(matches!(
+        cluster.drive_one(),
+        AsyncSnodeCompletion {
+            op_id,
+            outcome: AsyncSnodeOutcome::RepairOk { repaired: 1 }
+        } if op_id == rep_id
+    ));
+
+    // Local-group fast path must NOT issue full OP_POOL_GET on shards outside shard 0's helpers.
+    let codec = UniformCauchyLrcCodec::new(3, 2, 1).expect("ulrc codec");
+    let helpers = codec.local_helpers_for(0);
+    for (idx, addr) in target_addrs.iter().enumerate() {
+        let st = cluster.servers.get(addr).unwrap().1.lock().unwrap();
+        if idx != 0 && !helpers.contains(&idx) {
+            assert_eq!(
+                st.get_calls, 0,
+                "unrelated shard {idx} must not be fetched during ULRC local repair"
+            );
+        }
+    }
+
+    // CODE_STALE_EPOCH during repair must be surfaced, never swallowed.
+    cluster.servers.get(&target_addrs[0]).unwrap().1.lock().unwrap().stale_epoch = true;
+    let stale_id = cluster
+        .client
+        .submit_repair_protected(1, 0xCAFE, &ulrc321, cluster.now)
+        .expect("submit stale repair");
+    assert!(matches!(
+        cluster.drive_one(),
+        AsyncSnodeCompletion {
+            op_id,
+            outcome: AsyncSnodeOutcome::Error(SnodeClientError::Rpc { code, .. })
+        } if op_id == stale_id && code == CODE_STALE_EPOCH
+    ));
+
+    // All healthy -> RepairOk { repaired: 0 }.
+    cluster.servers.get(&target_addrs[0]).unwrap().1.lock().unwrap().stale_epoch = false;
+    let noop_id = cluster
+        .client
+        .submit_repair_protected(1, 0xCAFE, &ulrc321, cluster.now)
+        .expect("submit noop repair");
+    assert!(matches!(
+        cluster.drive_one(),
+        AsyncSnodeCompletion {
+            op_id,
+            outcome: AsyncSnodeOutcome::RepairOk { repaired: 0 }
+        } if op_id == noop_id
+    ));
+}

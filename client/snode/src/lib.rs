@@ -6,29 +6,35 @@ pub mod async_client;
 pub use async_client::{
     AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome,
 };
+#[cfg(feature = "fiber")]
 pub mod fiber_client;
+#[cfg(feature = "fiber")]
 pub use fiber_client::{
-    snode_append, snode_delete, snode_delete_protected, snode_get, snode_get_protected,
-    snode_get_range, snode_get_range_protected, snode_put, snode_put_protected, snode_seal,
-    FiberSnodeHandle, SnodeFiberOp, SnodeFiberReactor,
+    snode_append, snode_delete, snode_delete_protected, snode_get, snode_get_into_mr,
+    snode_get_protected, snode_get_range, snode_get_range_into_mr, snode_get_range_protected,
+    snode_put, snode_put_protected, snode_repair_protected, snode_seal, FiberSnodeHandle,
+    SnodeFiberOp, SnodeFiberReactor,
+};
+pub mod rdma;
+pub use rdma::{
+    RdmaClientConfig, RdmaClientState, RdmaExtentReadOutcome, RdmaExtentReadReq, RdmaHostMode,
+    RemoteMrSlice, StripedRdmaOutcome, DEFAULT_RDMA_MAX_OUTSTANDING_BYTES,
+    DEFAULT_RDMA_MAX_OUTSTANDING_OPS,
 };
 #[cfg(feature = "tokio")]
 pub mod tokio_client;
 #[cfg(feature = "tokio")]
 pub use tokio_client::TokioSnodeClient;
 
-mod ec;
-mod fanout;
-mod pool_admin;
-mod replicated;
 #[cfg(test)]
 mod async_stripe_tests;
+mod pool_admin;
+mod rdma_client;
 #[cfg(test)]
 mod tests;
-mod ulrc;
 mod wire;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 use cnode::map::{ChunkId, ClusterMap, PgId, PoolId, ProtectionSpec};
@@ -36,16 +42,22 @@ use cnode::placement::{
     chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget,
 };
 use cnode::wire::Anchor;
-use morze_client_core::{
-    bind_mux_bearer, bind_mux_bearer_on_ring, now_ms, open_mux_session,
-};
+#[cfg(feature = "iouring")]
+use morze_client_core::bind_mux_bearer_on_ring;
+use morze_client_core::{bind_mux_bearer, now_ms, open_mux_session, PollBackoff};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::EcError;
-use shinkansen::bearer::{BatchIoUring, MuxBearer};
+use shinkansen::bearer::MuxBearer;
 use shinkansen::client::Session;
 use thiserror::Error;
 
-pub(crate) use fanout::{FanoutSlot, PipelinedOpState, PipelinedSlot, SlotState};
+pub(crate) use morze_client_core::DefaultBlockingBearer;
+
+#[cfg(feature = "iouring")]
+pub(crate) type RingHandle = std::sync::Arc<laneio::Ring>;
+#[cfg(not(feature = "iouring"))]
+pub(crate) type RingHandle = ();
+
 pub(crate) use wire::*;
 
 /// Pool-aware PUT: `[pool_id: u32 LE][chunk_id: 16B LE][data...]` -> empty OK.
@@ -79,6 +91,9 @@ pub const OP_POOL_LIST_PG: u8 = 0x1F;
 /// Pool-aware zero-copy RETAG:
 /// `[pool_id: u32 LE][chunk_id: 16B LE][encoding_id: u8]` -> empty OK.
 pub const OP_POOL_RETAG: u8 = 0x20;
+/// Pool-aware metadata-only STAT:
+/// `[pool_id: u32 LE][chunk_id: 16B LE]` -> `[ver_epoch: u64 LE][ver_seq: u32 LE][len: u64 LE]`.
+pub const OP_POOL_STAT: u8 = 0x27;
 
 /// Re-exported encoding ID constants matching `cnode::map`.
 pub use cnode::map::{ENCODING_ID_ANY, ENCODING_ID_DEFAULT};
@@ -96,7 +111,6 @@ pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const DEFAULT_MAX_INFLIGHT: usize = 64;
 pub(crate) const DEFAULT_MTU: usize = 65_507;
 pub(crate) const PLACEMENT_CACHE_CAP: usize = 16_384;
-pub(crate) const MAX_CLIENT_SESSIONS: usize = 4096;
 pub(crate) const POLL_CLOCK_STRIDE: usize = 128;
 
 #[derive(Debug, Error)]
@@ -147,6 +161,24 @@ pub enum SnodeClientError {
     UnsupportedProtection(&'static str),
     #[error("peer session limit ({0}) reached with no idle peer to evict")]
     TooManyPeers(usize),
+    #[error("RDMA direct path requires host fallback: {0}")]
+    RdmaFallbackRequired(String),
+}
+
+pub(crate) fn is_stale_epoch(err: &SnodeClientError) -> bool {
+    matches!(
+        err,
+        SnodeClientError::Rpc { code, .. }
+            | SnodeClientError::QuorumNotReached {
+                last_status_code: Some(code),
+                ..
+            }
+            | SnodeClientError::AllReplicasFailed {
+                last_status_code: Some(code),
+                ..
+            }
+            if *code == CODE_STALE_EPOCH
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,7 +228,7 @@ pub(crate) struct PlacementCacheKey {
 }
 
 /// Session routing key: `(device socket address, target lane index)`.
-pub(crate) type SessionKey = (SocketAddr, u8);
+pub type SessionKey = (SocketAddr, u8);
 
 /// Extract a non-empty auth token from an [`Anchor`], if present.
 pub(crate) fn anchor_auth_token(anchor: &Anchor) -> Option<Vec<u8>> {
@@ -207,64 +239,44 @@ pub(crate) fn anchor_auth_token(anchor: &Anchor) -> Option<Vec<u8>> {
         .map(|t| t.as_bytes().to_vec())
 }
 
-/// Client for issuing pool-aware data-plane RPCs against `snode` servers.
+/// Build the set of device socket addresses that advertise `RdmaCaps` in `map`.
+pub(crate) fn build_rdma_capable_addrs(map: &ClusterMap) -> HashSet<SocketAddr> {
+    let mut out = HashSet::new();
+    for node in map.nodes.values() {
+        for dev in node.devices.values() {
+            if dev.rdma.is_some() {
+                if let Ok(addr) = format!("{}:{}", node.addr, dev.udp_port).parse::<SocketAddr>() {
+                    out.insert(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Blocking client for issuing pool-aware data-plane RPCs against `snode`
+/// servers. Thin synchronous wrapper over [`AsyncSnodeClient<DefaultBlockingBearer>`].
 pub struct SnodeClient {
-    cnode: CnodeClient,
-    map: ClusterMap,
-    auth_token: Option<Vec<u8>>,
-    mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
-    sessions: HashMap<SessionKey, Session<MuxBearer<BatchIoUring>>>,
-    session_ring: Vec<(SessionKey, bool)>,
-    session_ring_index: HashMap<SessionKey, usize>,
-    session_clock_hand: usize,
-    timeout_ms: u64,
-    port_per_lane: bool,
-    write_seq: u32,
-    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>, bool)>,
-    placement_cache_index: HashMap<PlacementCacheKey, usize>,
-    placement_cache_epoch: u64,
-    placement_cache_next: usize,
-    payload_scratch: Vec<u8>,
-    fanout_slots: Vec<FanoutSlot>,
-    fanout_addrs: Vec<SessionKey>,
-    fanout_payloads: Vec<Vec<u8>>,
-    stripe_shards_scratch: Vec<Option<Vec<u8>>>,
-    stripe_indices_scratch: Vec<usize>,
-    evict_scratch: Vec<SessionKey>,
-    drain_events_scratch: Vec<shinkansen::rpc::dispatch::Event>,
+    pub(crate) inner: AsyncSnodeClient<DefaultBlockingBearer>,
+    cnode: Option<CnodeClient>,
+    anchor: Option<Anchor>,
+    completions: Vec<AsyncSnodeCompletion>,
 }
 
 impl SnodeClient {
     /// Construct a client from a cluster [`Anchor`] and an already-fetched
-    /// [`ClusterMap`] without issuing any network requests.
+    /// [`ClusterMap`] without failing or issuing any network requests.
+    ///
+    /// Keeps `cnode` uninitialized (`None`) until a map refresh is actually
+    /// required (e.g., on `CODE_STALE_EPOCH`).
     pub fn from_map(anchor: &Anchor, map: ClusterMap) -> Result<Self, SnodeClientError> {
-        let map_epoch = map.map_epoch;
-        let cnode = CnodeClient::from_anchor(anchor)?;
         let auth_token = anchor_auth_token(anchor);
+        let inner = AsyncSnodeClient::from_map(map).with_auth_token_bytes(auth_token);
         Ok(Self {
-            cnode,
-            map,
-            auth_token,
-            mux_bearers: HashMap::new(),
-            sessions: HashMap::new(),
-            session_ring: Vec::new(),
-            session_ring_index: HashMap::new(),
-            session_clock_hand: 0,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            port_per_lane: false,
-            write_seq: initial_write_seq(),
-            placement_cache: Vec::new(),
-            placement_cache_index: HashMap::new(),
-            placement_cache_epoch: map_epoch,
-            placement_cache_next: 0,
-            payload_scratch: Vec::new(),
-            fanout_slots: Vec::new(),
-            fanout_addrs: Vec::new(),
-            fanout_payloads: Vec::new(),
-            stripe_shards_scratch: Vec::new(),
-            stripe_indices_scratch: Vec::new(),
-            evict_scratch: Vec::new(),
-            drain_events_scratch: Vec::new(),
+            inner,
+            cnode: None,
+            anchor: Some(anchor.clone()),
+            completions: Vec::new(),
         })
     }
 
@@ -272,230 +284,159 @@ impl SnodeClient {
     pub fn from_anchor(anchor: &Anchor) -> Result<Self, SnodeClientError> {
         let mut cnode = CnodeClient::from_anchor(anchor)?;
         let map = cnode.get_map(0)?;
-        let map_epoch = map.map_epoch;
         let auth_token = anchor_auth_token(anchor);
+        let inner = AsyncSnodeClient::from_map(map).with_auth_token_bytes(auth_token);
         Ok(Self {
-            cnode,
-            map,
-            auth_token,
-            mux_bearers: HashMap::new(),
-            sessions: HashMap::new(),
-            session_ring: Vec::new(),
-            session_ring_index: HashMap::new(),
-            session_clock_hand: 0,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            port_per_lane: false,
-            write_seq: initial_write_seq(),
-            placement_cache: Vec::new(),
-            placement_cache_index: HashMap::new(),
-            placement_cache_epoch: map_epoch,
-            placement_cache_next: 0,
-            payload_scratch: Vec::new(),
-            fanout_slots: Vec::new(),
-            fanout_addrs: Vec::new(),
-            fanout_payloads: Vec::new(),
-            stripe_shards_scratch: Vec::new(),
-            stripe_indices_scratch: Vec::new(),
-            evict_scratch: Vec::new(),
-            drain_events_scratch: Vec::new(),
+            inner,
+            cnode: Some(cnode),
+            anchor: Some(anchor.clone()),
+            completions: Vec::new(),
         })
     }
 
     /// Configure an optional handshake auth token forwarded into `cnode` and
     /// all `snode` `Session` handshakes.
     pub fn with_auth_token(mut self, tok: Option<String>) -> Self {
-        let bytes = tok
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .map(|t| t.as_bytes().to_vec());
-        self.auth_token = bytes.clone();
-        self.cnode = self.cnode.with_auth_token(tok);
-        for session in self.sessions.values_mut() {
-            session.set_auth_token(bytes.clone());
+        if let Some(cnode) = self.cnode.take() {
+            self.cnode = Some(cnode.with_auth_token(tok.clone()));
         }
+        if let Some(anchor) = self.anchor.as_mut() {
+            anchor.auth_token = tok.clone();
+        }
+        self.inner = self.inner.with_auth_token(tok);
         self
     }
 
     /// Set the per-RPC timeout in milliseconds.
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+        self.inner = self.inner.with_timeout_ms(timeout_ms);
         self
     }
 
     /// Enable port-per-lane routing (`base_port + lane_id`) for AF_XDP servers.
     pub fn with_port_per_lane(mut self, port_per_lane: bool) -> Self {
-        self.port_per_lane = port_per_lane;
+        self.inner = self.inner.with_port_per_lane(port_per_lane);
         self
     }
 
     /// Number of shared `BatchIoUring` bearers currently bound by this client.
     pub fn shared_bearer_count(&self) -> usize {
-        self.mux_bearers.len()
+        self.inner.shared_bearer_count()
     }
 
     /// Return the currently cached [`ClusterMap`].
     pub fn map(&self) -> &ClusterMap {
-        &self.map
+        self.inner.map()
+    }
+
+    pub(crate) fn has_cnode(&self) -> bool {
+        self.cnode.is_some() || self.anchor.is_some()
     }
 
     /// Refresh the cached [`ClusterMap`] from the `cnode` leader.
     pub fn refresh_map(&mut self) -> Result<&ClusterMap, SnodeClientError> {
-        let mut cached = Some(self.map.clone());
-        if self.cnode.sync_map(&mut cached)? {
-            if let Some(map) = cached {
-                self.map = map;
-                self.placement_cache.clear();
-                self.placement_cache_index.clear();
-                self.placement_cache_next = 0;
-                self.placement_cache_epoch = self.map.map_epoch;
+        if self.cnode.is_none() {
+            if let Some(anchor) = self.anchor.as_ref() {
+                let mut cnode = CnodeClient::from_anchor(anchor)?;
+                if let Some(tok) = self.inner.auth_token.clone() {
+                    if let Ok(s) = String::from_utf8(tok) {
+                        cnode = cnode.with_auth_token(Some(s));
+                    }
+                }
+                self.cnode = Some(cnode);
             }
         }
-        Ok(&self.map)
-    }
-
-    fn sync_placement_cache_epoch(&mut self) {
-        if self.map.map_epoch != self.placement_cache_epoch {
-            self.placement_cache.clear();
-            self.placement_cache_index.clear();
-            self.placement_cache_next = 0;
-            self.placement_cache_epoch = self.map.map_epoch;
+        if let Some(cnode) = self.cnode.as_mut() {
+            let mut cached = Some(self.inner.map().clone());
+            if cnode.sync_map(&mut cached)? {
+                if let Some(map) = cached {
+                    self.inner.update_map(map);
+                }
+            }
         }
+        Ok(self.inner.map())
     }
 
-    pub(crate) fn resolve_cached_targets_with_refresh(
-        &mut self,
-        pool_id: PoolId,
-        chunk_id: ChunkId,
-        protection: &ProtectionSpec,
-        required_quorum: usize,
-        refreshed: &mut bool,
-    ) -> Result<usize, SnodeClientError> {
+    pub(crate) fn wait_op(&mut self, op_id: AsyncSnodeOpId) -> AsyncSnodeOutcome {
+        let mut backoff = PollBackoff::new();
+        let mut deferred = Vec::new();
+        let mut tick: usize = 0;
+        let mut now = now_ms();
         loop {
-            self.sync_placement_cache_epoch();
-            let pg_id = self
-                .map
-                .pools
-                .get(&pool_id)
-                .map(|pool| chunk_pg(chunk_id, pool.pg_count));
-            if let Some(pg_id) = pg_id {
-                let key = PlacementCacheKey {
-                    pool_id,
-                    pg_id,
-                    protection: (*protection).into(),
-                };
-                if let Some(&idx) = self.placement_cache_index.get(&key) {
-                    if self.placement_cache[idx].1.len() >= required_quorum {
-                        self.placement_cache[idx].2 = true;
-                        return Ok(idx);
-                    }
-                }
+            if tick == 0 {
+                now = now_ms();
             }
-
-            let targets = match place_chunk_or_degraded(
-                &self.map,
-                pool_id,
-                chunk_id,
-                protection,
-                required_quorum,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    if !*refreshed {
-                        *refreshed = true;
-                        self.refresh_map()?;
-                        continue;
-                    }
-                    return Err(e);
-                }
-            };
-
-            let pg_id = pg_id.expect("pool exists after place_chunk_or_degraded succeeded");
-            let key = PlacementCacheKey {
-                pool_id,
-                pg_id,
-                protection: (*protection).into(),
-            };
-            let mut addrs = Vec::with_capacity(targets.len());
-            let mut last_err = None;
-            for target in &targets {
-                match resolve_target_addr(target) {
-                    Ok(addr) => {
-                        let lane = target_lane(&self.map, pool_id, chunk_id, target);
-                        addrs.push((addr, lane));
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            if addrs.is_empty() {
-                if let Some(e) = last_err {
-                    return Err(e);
-                }
-            }
-            if let Some(&idx) = self.placement_cache_index.get(&key) {
-                self.placement_cache[idx].1 = addrs;
-                self.placement_cache[idx].2 = true;
-                return Ok(idx);
-            }
-            if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
-                let idx = self.placement_cache.len();
-                self.placement_cache.push((key, addrs, false));
-                self.placement_cache_index.insert(key, idx);
-                return Ok(idx);
-            }
-            let cap = self.placement_cache.len();
-            let idx = loop {
-                let slot = self.placement_cache_next;
-                self.placement_cache_next = (slot + 1) % cap;
-                if self.placement_cache[slot].2 {
-                    self.placement_cache[slot].2 = false;
+            tick = (tick + 1) & (POLL_CLOCK_STRIDE - 1);
+            self.completions.clear();
+            self.inner.poll_into(now, &mut self.completions);
+            let mut found = None;
+            for comp in self.completions.drain(..) {
+                if comp.op_id == op_id && found.is_none() {
+                    found = Some(comp.outcome);
                 } else {
-                    break slot;
+                    deferred.push(comp);
                 }
+            }
+            if let Some(outcome) = found {
+                if !deferred.is_empty() {
+                    self.inner.immediate_completions.append(&mut deferred);
+                }
+                return outcome;
+            }
+            if backoff.wait() {
+                tick = 0;
+            }
+        }
+    }
+
+    /// Submit and wait for a single operation, refreshing the cluster map and
+    /// retrying once on `CODE_STALE_EPOCH` when a `cnode` anchor is available.
+    pub(crate) fn run_op<F>(&mut self, submit: F) -> Result<AsyncSnodeOutcome, SnodeClientError>
+    where
+        F: FnMut(&mut AsyncSnodeClient<DefaultBlockingBearer>, u64) -> Result<AsyncSnodeOpId, SnodeClientError>,
+    {
+        self.run_op_with_retry(submit, is_stale_epoch)
+    }
+
+    /// Submit and wait for a single operation, refreshing the cluster map and
+    /// retrying once when `should_retry` returns `true` for an error outcome.
+    pub(crate) fn run_op_with_retry<F, P>(
+        &mut self,
+        mut submit: F,
+        should_retry: P,
+    ) -> Result<AsyncSnodeOutcome, SnodeClientError>
+    where
+        F: FnMut(&mut AsyncSnodeClient<DefaultBlockingBearer>, u64) -> Result<AsyncSnodeOpId, SnodeClientError>,
+        P: Fn(&SnodeClientError) -> bool,
+    {
+        let mut refreshed = false;
+        loop {
+            let ts = now_ms();
+            let op_id = match submit(&mut self.inner, ts) {
+                Ok(id) => id,
+                Err(e) if !refreshed && self.has_cnode() && matches!(e, SnodeClientError::Placement(_)) => {
+                    refreshed = true;
+                    self.refresh_map()?;
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
-            let old_key = self.placement_cache[idx].0;
-            self.placement_cache_index.remove(&old_key);
-            self.placement_cache[idx] = (key, addrs, false);
-            self.placement_cache_index.insert(key, idx);
-            return Ok(idx);
+            let outcome = self.wait_op(op_id);
+            if let AsyncSnodeOutcome::Error(ref err) = outcome {
+                if !refreshed && self.has_cnode() && should_retry(err) {
+                    refreshed = true;
+                    self.refresh_map()?;
+                    continue;
+                }
+            }
+            return Ok(outcome);
         }
     }
 
-    pub(crate) fn lane_for_addr(&self, addr: SocketAddr, pool_id: PoolId, chunk_id: ChunkId) -> u8 {
-        let Some(pool) = self.map.pools.get(&pool_id) else {
-            return 0;
-        };
-        let ip = addr.ip().to_string();
-        let port = addr.port();
-        for node in self.map.nodes.values() {
-            if node.addr == ip {
-                for dev in node.devices.values() {
-                    if dev.udp_port == port {
-                        return chunk_lane_for(
-                            chunk_id,
-                            pool.pg_count,
-                            dev.shard_count as usize,
-                            dev.caps.lanes,
-                        );
-                    }
-                }
-            }
-        }
-        0
-    }
-
-    pub(crate) fn lanes_for_addr(&self, addr: SocketAddr) -> u8 {
-        let ip = addr.ip().to_string();
-        let port = addr.port();
-        for node in self.map.nodes.values() {
-            if node.addr == ip {
-                for dev in node.devices.values() {
-                    if dev.udp_port == port {
-                        return dev.caps.lanes.max(1);
-                    }
-                }
-            }
-        }
-        1
+    /// Drive `inner` until all `op_ids` complete, returning outcomes in matching
+    /// order while deferring unrelated completions.
+    pub(crate) fn run_many(&mut self, op_ids: &[AsyncSnodeOpId]) -> Vec<AsyncSnodeOutcome> {
+        self.inner.poll_many_blocking(op_ids)
     }
 }
 
@@ -577,26 +518,18 @@ pub(crate) fn resolve_target_addr(target: &PlacementTarget) -> Result<SocketAddr
 }
 
 #[inline]
-pub(crate) fn chunk_lane_for(
-    chunk_id: ChunkId,
-    pg_count: u64,
-    shard_count: usize,
-    lanes: u8,
-) -> u8 {
+pub(crate) fn chunk_lane_for(chunk_id: ChunkId, shard_count: usize, lanes: u8) -> u8 {
     let lanes = lanes.max(1) as usize;
-    let shard = chunk_shard(chunk_id, pg_count, shard_count.max(1));
+    let shard = chunk_shard(chunk_id, shard_count.max(1));
     (shard % lanes) as u8
 }
 
 pub(crate) fn target_lane(
     map: &ClusterMap,
-    pool_id: PoolId,
+    _pool_id: PoolId,
     chunk_id: ChunkId,
     target: &PlacementTarget,
 ) -> u8 {
-    let Some(pg_count) = map.pools.get(&pool_id).map(|p| p.pg_count) else {
-        return target.lane;
-    };
     let Some(dev) = map
         .nodes
         .get(&target.node_id)
@@ -604,7 +537,7 @@ pub(crate) fn target_lane(
     else {
         return target.lane;
     };
-    chunk_lane_for(chunk_id, pg_count, dev.shard_count as usize, dev.caps.lanes)
+    chunk_lane_for(chunk_id, dev.shard_count as usize, dev.caps.lanes)
 }
 
 #[inline]
@@ -617,23 +550,29 @@ pub(crate) fn route_session_addr(base: SocketAddr, lane_id: u8, port_per_lane: b
 }
 
 pub(crate) fn open_shared_session_on_ring(
-    mux_bearers: &mut HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
+    mux_bearers: &mut HashMap<SocketAddr, MuxBearer<DefaultBlockingBearer>>,
     target: SocketAddr,
     lane_id: u8,
     port_per_lane: bool,
-    shared_ring: Option<&std::sync::Arc<laneio::Ring>>,
+    shared_ring: Option<&RingHandle>,
     auth_token: Option<&[u8]>,
-) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
+) -> Result<Session<MuxBearer<DefaultBlockingBearer>>, SnodeClientError> {
     let dest = route_session_addr(target, lane_id, port_per_lane);
     let bind_addr = morze_client_core::bind_addr_for(dest);
     let mux = match mux_bearers.entry(bind_addr) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => {
+            #[cfg(feature = "iouring")]
             let bearer = match shared_ring {
                 Some(ring) => bind_mux_bearer_on_ring(dest, DEFAULT_MTU, std::sync::Arc::clone(ring)),
                 None => bind_mux_bearer(dest, DEFAULT_MTU),
-            }
-            .map_err(|source| SnodeClientError::Bind {
+            };
+            #[cfg(not(feature = "iouring"))]
+            let bearer = {
+                let _ = shared_ring;
+                bind_mux_bearer(dest, DEFAULT_MTU)
+            };
+            let bearer = bearer.map_err(|source| SnodeClientError::Bind {
                 addr: bind_addr,
                 source,
             })?;
@@ -650,9 +589,40 @@ pub(crate) fn open_shared_session_on_ring(
     Ok(session)
 }
 
+/// Seed a collision-resistant per-client `ver_epoch` combining millisecond
+/// timestamp (upper 42 bits) with per-instance entropy and a monotonic atomic
+/// counter (lower 22 bits) so concurrent client instances never mint identical
+/// `(ver_epoch, ver_seq)` pairs.
+pub(crate) fn initial_write_epoch() -> u64 {
+    static INSTANCE_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let ts_ms = now_ms();
+    let entropy = morze_client_core::mint_client_id();
+    let ctr = INSTANCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tag = ((entropy as u64)
+        ^ ((entropy >> 64) as u64).rotate_left(13)
+        ^ ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        & 0x003f_ffff;
+    let mixed = (ts_ms << 22) | tag;
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
+
 pub(crate) fn initial_write_seq() -> u32 {
-    let seed = (now_ms() & 0xFFFF_FFFF) as u32;
-    if seed == 0 { 1 } else { seed }
+    static SEQ_SEED_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let ts = now_ms() as u32;
+    let entropy = morze_client_core::mint_client_id() as u32;
+    let ctr = SEQ_SEED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u32;
+    let seed = ts ^ entropy ^ ctr.wrapping_mul(0x9e37_79b9);
+    if seed == 0 {
+        1
+    } else {
+        seed
+    }
 }
 
 pub(crate) fn encoding_id_for_pool(
