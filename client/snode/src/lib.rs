@@ -16,11 +16,13 @@ pub mod tokio_client;
 #[cfg(feature = "tokio")]
 pub use tokio_client::TokioSnodeClient;
 
+mod ec;
 mod fanout;
 mod pool_admin;
 mod replicated;
 #[cfg(test)]
 mod tests;
+mod ulrc;
 mod wire;
 
 use std::collections::HashMap;
@@ -35,6 +37,7 @@ use morze_client_core::{
     bind_mux_bearer, bind_mux_bearer_on_ring, now_ms, open_mux_session,
 };
 use morze_cnode_client::{CnodeClient, CnodeClientError};
+use morze_ec::EcError;
 use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::Session;
 use thiserror::Error;
@@ -89,6 +92,8 @@ pub enum SnodeClientError {
     Cnode(#[from] CnodeClientError),
     #[error("placement error: {0}")]
     Placement(#[from] PlacementError),
+    #[error("erasure coding error: {0}")]
+    Ec(#[from] EcError),
     #[error("failed to bind UDP socket {addr}: {source}")]
     Bind {
         addr: SocketAddr,
@@ -209,6 +214,9 @@ pub struct SnodeClient {
     payload_scratch: Vec<u8>,
     fanout_slots: Vec<FanoutSlot>,
     fanout_addrs: Vec<SessionKey>,
+    fanout_payloads: Vec<Vec<u8>>,
+    stripe_shards_scratch: Vec<Option<Vec<u8>>>,
+    stripe_indices_scratch: Vec<usize>,
     evict_scratch: Vec<SessionKey>,
     drain_events_scratch: Vec<shinkansen::rpc::dispatch::Event>,
 }
@@ -239,6 +247,9 @@ impl SnodeClient {
             payload_scratch: Vec::new(),
             fanout_slots: Vec::new(),
             fanout_addrs: Vec::new(),
+            fanout_payloads: Vec::new(),
+            stripe_shards_scratch: Vec::new(),
+            stripe_indices_scratch: Vec::new(),
             evict_scratch: Vec::new(),
             drain_events_scratch: Vec::new(),
         })
@@ -269,6 +280,9 @@ impl SnodeClient {
             payload_scratch: Vec::new(),
             fanout_slots: Vec::new(),
             fanout_addrs: Vec::new(),
+            fanout_payloads: Vec::new(),
+            stripe_shards_scratch: Vec::new(),
+            stripe_indices_scratch: Vec::new(),
             evict_scratch: Vec::new(),
             drain_events_scratch: Vec::new(),
         })
@@ -343,7 +357,6 @@ impl SnodeClient {
         required_quorum: usize,
         refreshed: &mut bool,
     ) -> Result<usize, SnodeClientError> {
-        ensure_replicate(protection)?;
         loop {
             self.sync_placement_cache_epoch();
             let pg_id = self

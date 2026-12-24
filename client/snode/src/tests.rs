@@ -284,10 +284,6 @@ fn unsupported_protection_rejected_in_sync_and_async() {
 
     let mut sync = SnodeClient::from_map(&anchor, ClusterMap::new(1)).expect("sync from_map");
     assert!(matches!(
-        sync.put_protected(1, 1, b"x", &ec),
-        Err(SnodeClientError::UnsupportedProtection(_))
-    ));
-    assert!(matches!(
         sync.get_range_replicated(1, 1, 0, 0, &ulrc),
         Err(SnodeClientError::UnsupportedProtection(_))
     ));

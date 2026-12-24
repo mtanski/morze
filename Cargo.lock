@@ -1036,6 +1036,7 @@ dependencies = [
  "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
+ "morze-ec",
  "reactor",
  "serde_json",
  "shinkansen",

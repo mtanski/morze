@@ -1723,7 +1723,7 @@
         "bzlTransitiveDigest": "uVGyTIzdixx+cqBryVWln6MG7fVkcbp1+7WKXhr927A=",
         "usagesDigest": "NKn3q+ThtOYVdwo1nj5YeVhhtIsCwITXrlxi7iUlMGo=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "a6847c30a7da5f337b50f9c40b51965b25efcfc6616b06f198df9f4549df1763",
+          "@@//Cargo.lock": "87ad53f183217d3d2a9796db7acf6a6193a8188d374d0b86f210341c3784c6ca",
           "@@//Cargo.toml": "93fc6322b65e111c1c6ec37e6c297366eda80ed90ec1b3a01c96988cc0024587",
           "@@//blocks/cache/Cargo.toml": "0073d7bbfbea7b1409f7cf31d7448c5c9f22a00b1a1494ba5612bbf980c17f8a",
           "@@//blocks/ec/Cargo.toml": "c346190f299d9a9af8eb44e39c0407ef5afeb153b160d4bdfe2ddc52ffe4628f",
@@ -1738,7 +1738,7 @@
           "@@//client/cnode/Cargo.toml": "106c57620bf8828e6be09cd6d196318783104fa8f8bbb6f8abbff40a63b58628",
           "@@//client/core/Cargo.toml": "be6de1fcdb2f7e95848648e55b88292de23f9aad5864203f05111ce2eb81ed96",
           "@@//client/morze-ctl/Cargo.toml": "6036d3f8fd954317a7d0fa7ec80877ac051a90b259a9b613a2e38e94ce9e5b51",
-          "@@//client/snode/Cargo.toml": "cd15b62cd758a5b0e2c38b608203cd99cbb32ba067f1948afa1fbc9a8c5df86f",
+          "@@//client/snode/Cargo.toml": "5d26760def81329772501675735de952f3f752aaaeb2907dc8c73842baf0fd5e",
           "@@//cnode/Cargo.toml": "b8e8a262cbfbf10df2c34db16298494116648847c47a9b5d996a32f628e011ce",
           "@@//diskio/Cargo.toml": "dbb1147bd738a18445eac3eedee339ce4552dc2ee473463f9e926bf71c95e9c6",
           "@@//laneio/Cargo.toml": "d47b66217f96ed7edf98c74514b8bd8066abf0bab1c98d9baec6837bb548578b",

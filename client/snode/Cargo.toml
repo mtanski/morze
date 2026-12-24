@@ -10,6 +10,7 @@ cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 laneio = { path = "../../laneio" }
 morze-client-core = { path = "../core" }
 morze-cnode-client = { path = "../cnode" }
+morze-ec = { path = "../../blocks/ec" }
 reactor = { path = "../../reactor" }
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
