@@ -11,9 +11,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 morze-fs-client = { path = "../../fs" }
 morze-snode-client = { path = "../../snode" }
 morze-cnode-client = { path = "../../cnode" }
+morze-rdma = { path = "../../../blocks/rdma", optional = true }
+morze-gpu-rdma = { path = "../../gpu-rdma", optional = true }
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
 lfsnode = { path = "../../../lfsnode" }
 serde_json = "1"
+
+[features]
+default = []
+rdma = ["morze-fs-client/rdma", "morze-snode-client/rdma", "dep:morze-rdma"]
+gpu-rdma = ["rdma", "dep:morze-gpu-rdma"]
 
 [profile.release]
 opt-level = 3

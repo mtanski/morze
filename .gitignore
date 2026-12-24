@@ -23,3 +23,7 @@ _apalache-out/
 /.pi/
 /bugs.md
 /CLEANUP.md
+
+# Python bytecode
+__pycache__/
+*.pyc

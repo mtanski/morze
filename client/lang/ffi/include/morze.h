@@ -53,11 +53,18 @@ enum {
     MORZE_KIND_FILE = 1
 };
 
+/* GPUDirect RDMA modes */
+enum {
+    MORZE_GPU_RDMA_STRICT = 0,
+    MORZE_GPU_RDMA_ALLOW_HOST_STAGING = 1
+};
+
 typedef struct MorzeFsClient MorzeFsClient;
 typedef struct MorzeFsPool MorzeFsPool;
 typedef struct MorzeAppendHandle MorzeAppendHandle;
 typedef struct MorzeReadHandle MorzeReadHandle;
 typedef struct MorzeSnodeClient MorzeSnodeClient;
+typedef struct MorzeGpuFsClient MorzeGpuFsClient;
 
 typedef struct MorzeBytes {
     uint8_t* ptr;
@@ -151,6 +158,19 @@ int32_t morze_snode_get(MorzeSnodeClient* sc, uint32_t pool_id, uint64_t chunk_l
 int32_t morze_snode_append(MorzeSnodeClient* sc, uint32_t pool_id, uint64_t chunk_lo, uint64_t chunk_hi, uint64_t offset, const uint8_t* data, size_t len, uint8_t rep_n, uint8_t rep_w, uint64_t* out_new_len);
 int32_t morze_snode_seal(MorzeSnodeClient* sc, uint32_t pool_id, uint64_t chunk_lo, uint64_t chunk_hi, uint8_t rep_n, uint8_t rep_w, uint64_t* out_len);
 int32_t morze_snode_delete(MorzeSnodeClient* sc, uint32_t pool_id, uint64_t chunk_lo, uint64_t chunk_hi, uint8_t rep_n, uint8_t rep_w);
+
+/* Opt-in RDMA and GPUDirect RDMA capability and controls */
+int32_t morze_rdma_available(void);
+int32_t morze_gpu_rdma_available(void);
+int32_t morze_fs_enable_rdma(MorzeFsClient* client, const char* dev_name, int32_t gid_index, size_t threshold_bytes);
+int32_t morze_snode_enable_rdma(MorzeSnodeClient* client, const char* dev_name, int32_t gid_index, size_t threshold_bytes);
+
+/* GPUDirect RDMA filesystem client */
+MorzeGpuFsClient* morze_gpu_fs_open(const char* anchor_json, const char* rdma_dev, uint8_t gpu_mode);
+void morze_gpu_fs_free(MorzeGpuFsClient* client);
+int32_t morze_gpu_fs_read_into_ptr(MorzeGpuFsClient* client, const char* path, uint64_t offset, size_t len, void* gpu_dev_ptr, void* cuda_stream, size_t* out_bytes_read);
+int32_t morze_gpu_fs_write_from_ptr(MorzeGpuFsClient* client, const char* path, const void* gpu_dev_ptr, size_t len, void* cuda_stream);
+int32_t morze_gpu_fs_append_from_ptr(MorzeGpuFsClient* client, const char* path, const void* gpu_dev_ptr, size_t len, void* cuda_stream, uint64_t* out_new_size);
 
 #ifdef __cplusplus
 }

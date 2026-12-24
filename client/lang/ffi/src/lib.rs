@@ -5,6 +5,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cnode::map::ProtectionSpec;
 use cnode::wire::{Anchor, AnchorPeer};
@@ -32,6 +33,9 @@ pub const MORZE_COMMIT_ON_SEAL_OR_ROLLOVER: u8 = 2;
 
 pub const MORZE_KIND_DIR: u8 = 0;
 pub const MORZE_KIND_FILE: u8 = 1;
+
+pub const MORZE_GPU_RDMA_STRICT: u8 = 0;
+pub const MORZE_GPU_RDMA_ALLOW_HOST_STAGING: u8 = 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").expect("empty cstring"));
@@ -101,10 +105,47 @@ fn run_ptr<T, F: FnOnce() -> Result<*mut T, String>>(f: F) -> *mut T {
 }
 
 pub struct MorzeFsClient(FsClient);
-pub struct MorzeFsPool(FsClientPool);
+pub struct MorzeFsPool {
+    inner: FsClientPool,
+    closed: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+struct PoolGuard<'a> {
+    pool: &'a MorzeFsPool,
+}
+
+impl<'a> PoolGuard<'a> {
+    unsafe fn acquire(raw: *mut MorzeFsPool) -> Result<Self, (i32, String)> {
+        if raw.is_null() {
+            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
+        }
+        let pool = unsafe { &*raw };
+        // Increment before checking `closed` with SeqCst so `morze_pool_close`
+        // cannot observe `in_flight == 0` while we proceed with `closed == false`.
+        pool.in_flight.fetch_add(1, Ordering::SeqCst);
+        if pool.closed.load(Ordering::SeqCst) {
+            pool.in_flight.fetch_sub(1, Ordering::Release);
+            return Err((MORZE_ERR_INVALID_ARG, "pool is closed".to_string()));
+        }
+        Ok(Self { pool })
+    }
+}
+
+impl Drop for PoolGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
 pub struct MorzeAppendHandle(AppendHandle);
 pub struct MorzeReadHandle(ReadHandle);
 pub struct MorzeSnodeClient(SnodeClient);
+
+#[cfg(feature = "gpu-rdma")]
+pub struct MorzeGpuFsClient(morze_gpu_rdma::GpuFsClient);
+
+#[cfg(not(feature = "gpu-rdma"))]
+pub struct MorzeGpuFsClient(());
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,7 +977,11 @@ pub unsafe extern "C" fn morze_pool_open(
         let anchor = Anchor::load(path)
             .map_err(|e| (MORZE_ERR_IO, format!("failed to load anchor: {e}")))?;
         let pool = FsClientPool::from_anchor(anchor, max_clients);
-        *out = Box::into_raw(Box::new(MorzeFsPool(pool)));
+        *out = Box::into_raw(Box::new(MorzeFsPool {
+            inner: pool,
+            closed: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+        }));
         Ok(())
     })
 }
@@ -946,10 +991,22 @@ pub unsafe extern "C" fn morze_pool_open(
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_close(pool: *mut MorzeFsPool) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !pool.is_null() {
-            unsafe {
-                drop(Box::from_raw(pool));
-            }
+        if pool.is_null() {
+            return;
+        }
+        let pool_ref = unsafe { &*pool };
+        // Flip `closed` once so concurrent or duplicate closes cannot double-free.
+        if pool_ref.closed.swap(true, Ordering::SeqCst) {
+            set_error("pool already closed");
+            return;
+        }
+        // Never free a pool while operations are still in flight.
+        if pool_ref.in_flight.load(Ordering::SeqCst) > 0 {
+            set_error("pool close rejected: operations still in flight");
+            return;
+        }
+        unsafe {
+            drop(Box::from_raw(pool));
         }
     }));
 }
@@ -968,10 +1025,7 @@ pub unsafe extern "C" fn morze_pool_read_range(
     out_read: *mut usize,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
         if len > 0 && dst.is_null() {
             return Err((
@@ -979,7 +1033,7 @@ pub unsafe extern "C" fn morze_pool_read_range(
                 format!("dst is null with non-zero len={len}"),
             ));
         }
-        let data = pool.0.read_range_cached(path, offset, len).map_err(fs_err)?;
+        let data = guard.pool.inner.read_range_cached(path, offset, len).map_err(fs_err)?;
         let copy_len = data.len().min(len);
         if !out_read.is_null() {
             unsafe { *out_read = copy_len };
@@ -1005,13 +1059,10 @@ pub unsafe extern "C" fn morze_pool_put_file(
     len: usize,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
         let slice = slice_arg(data, len, "data")?;
-        let _ = pool.0.put_file(path, slice, None).map_err(fs_err)?;
+        let _ = guard.pool.inner.put_file(path, slice, None).map_err(fs_err)?;
         Ok(())
     })
 }
@@ -1031,20 +1082,17 @@ pub unsafe extern "C" fn morze_pool_put_file_ec(
     stripe_unit: u32,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         if k == 0 || m == 0 || stripe_unit == 0 {
             return Err((
                 MORZE_ERR_INVALID_ARG,
                 format!("invalid EC spec k={k}, m={m}, stripe_unit={stripe_unit}"),
             ));
         }
-        let pool = unsafe { &*pool };
         let path = cstr_arg(path, "path")?;
         let slice = slice_arg(data, len, "data")?;
         let prot = ProtectionSpec::Ec { k, m, stripe_unit };
-        let _ = pool.0.put_file(path, slice, Some(prot)).map_err(fs_err)?;
+        let _ = guard.pool.inner.put_file(path, slice, Some(prot)).map_err(fs_err)?;
         Ok(())
     })
 }
@@ -1055,12 +1103,9 @@ pub unsafe extern "C" fn morze_pool_put_file_ec(
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_mkdir_p(pool: *mut MorzeFsPool, path: *const c_char) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
-        pool.0.mkdir_p(path).map_err(fs_err)
+        guard.pool.inner.mkdir_p(path).map_err(fs_err)
     })
 }
 
@@ -1070,12 +1115,9 @@ pub unsafe extern "C" fn morze_pool_mkdir_p(pool: *mut MorzeFsPool, path: *const
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_unlink(pool: *mut MorzeFsPool, path: *const c_char) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
-        pool.0.unlink(path).map_err(fs_err)
+        guard.pool.inner.unlink(path).map_err(fs_err)
     })
 }
 
@@ -1089,13 +1131,10 @@ pub unsafe extern "C" fn morze_pool_rename(
     dst: *const c_char,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let src = cstr_arg(src, "src")?;
         let dst = cstr_arg(dst, "dst")?;
-        pool.0.rename(src, dst).map_err(fs_err)
+        guard.pool.inner.rename(src, dst).map_err(fs_err)
     })
 }
 
@@ -1110,13 +1149,10 @@ pub unsafe extern "C" fn morze_pool_stat(
     out_stat: *mut MorzeStat,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
         let out = mut_ref(out_stat, "out_stat")?;
-        let ino = pool.0.stat(path).map_err(fs_err)?;
+        let ino = guard.pool.inner.stat(path).map_err(fs_err)?;
         *out = MorzeStat {
             inode: ino.id,
             kind: match ino.kind {
@@ -1146,13 +1182,10 @@ pub unsafe extern "C" fn morze_pool_readdir(
     out_json: *mut MorzeBytes,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
         let out = mut_ref(out_json, "out_json")?;
-        let entries = pool.0.readdir(path).map_err(fs_err)?;
+        let entries = guard.pool.inner.readdir(path).map_err(fs_err)?;
         let bytes = serde_json::to_vec(&entries)
             .map_err(|e| (MORZE_ERR_INTERNAL, format!("json encode failed: {e}")))?;
         *out = MorzeBytes::from_vec(bytes);
@@ -1172,13 +1205,10 @@ pub unsafe extern "C" fn morze_pool_reencode_file(
     stripe_unit: u32,
 ) -> i32 {
     run_i32(|| {
-        if pool.is_null() {
-            return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
-        }
-        let pool = unsafe { &*pool };
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
         let path = cstr_arg(path, "path")?;
         let target = ProtectionSpec::Ec { k, m, stripe_unit };
-        pool.0.reencode_file(path, target).map_err(fs_err)
+        guard.pool.inner.reencode_file(path, target).map_err(fs_err)
     })
 }
 
@@ -1339,6 +1369,303 @@ pub unsafe extern "C" fn morze_snode_delete(
             .delete_replicated(pool_id, chunk_id, &prot)
             .map_err(snode_err)?;
         Ok(())
+    })
+}
+
+/// Return `1` if this library was built with `feature = "rdma"`, else `0`.
+#[no_mangle]
+pub extern "C" fn morze_rdma_available() -> i32 {
+    if cfg!(feature = "rdma") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Return `1` if built with `feature = "gpu-rdma"` and `libcuda.so.1` loads, else `0`.
+#[no_mangle]
+pub extern "C" fn morze_gpu_rdma_available() -> i32 {
+    #[cfg(feature = "gpu-rdma")]
+    {
+        if morze_gpu_rdma::gpu_rdma_available() {
+            1
+        } else {
+            0
+        }
+    }
+    #[cfg(not(feature = "gpu-rdma"))]
+    {
+        0
+    }
+}
+
+#[cfg(feature = "rdma")]
+fn parse_rdma_client_config(
+    dev_name: *const c_char,
+    gid_index: i32,
+    threshold_bytes: usize,
+) -> Result<morze_snode_client::RdmaClientConfig, (i32, String)> {
+    let dev = cstr_arg(dev_name, "dev_name")?;
+    if gid_index > u8::MAX as i32 {
+        return Err((
+            MORZE_ERR_INVALID_ARG,
+            format!("invalid gid_index={gid_index}: expected < 0 or 0..=255"),
+        ));
+    }
+    let mut cfg = morze_snode_client::RdmaClientConfig::new(dev);
+    cfg.gid_index = if gid_index < 0 {
+        None
+    } else {
+        Some(gid_index as u8)
+    };
+    if threshold_bytes > 0 {
+        cfg.threshold_bytes = threshold_bytes;
+    }
+    Ok(cfg)
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid and exclusively accessed for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn morze_fs_enable_rdma(
+    client: *mut MorzeFsClient,
+    dev_name: *const c_char,
+    gid_index: i32,
+    threshold_bytes: usize,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        #[cfg(feature = "rdma")]
+        {
+            let cfg = parse_rdma_client_config(dev_name, gid_index, threshold_bytes)?;
+            _client.0.enable_rdma(cfg);
+            Ok(())
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = cstr_arg(dev_name, "dev_name")?;
+            let _ = (gid_index, threshold_bytes);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"rdma\"".to_string(),
+            ))
+        }
+    })
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid and exclusively accessed for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn morze_snode_enable_rdma(
+    client: *mut MorzeSnodeClient,
+    dev_name: *const c_char,
+    gid_index: i32,
+    threshold_bytes: usize,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        #[cfg(feature = "rdma")]
+        {
+            let cfg = parse_rdma_client_config(dev_name, gid_index, threshold_bytes)?;
+            _client.0.enable_rdma(cfg);
+            Ok(())
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = cstr_arg(dev_name, "dev_name")?;
+            let _ = (gid_index, threshold_bytes);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"rdma\"".to_string(),
+            ))
+        }
+    })
+}
+
+/// # Safety
+/// `anchor_json` must be null or a valid, null-terminated C string.
+/// `rdma_dev` may be null or a valid, null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_open(
+    anchor_json: *const c_char,
+    rdma_dev: *const c_char,
+    gpu_mode: u8,
+) -> *mut MorzeGpuFsClient {
+    run_ptr(|| {
+        let _anchor_str = cstr_arg(anchor_json, "anchor_json").map_err(|(_, m)| m)?;
+        let _dev_opt = if rdma_dev.is_null() {
+            None
+        } else {
+            let s = cstr_arg(rdma_dev, "rdma_dev").map_err(|(_, m)| m)?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        };
+        #[cfg(feature = "gpu-rdma")]
+        {
+            let mode = match gpu_mode {
+                MORZE_GPU_RDMA_STRICT => morze_gpu_rdma::GpuRdmaMode::Strict,
+                MORZE_GPU_RDMA_ALLOW_HOST_STAGING => morze_gpu_rdma::GpuRdmaMode::AllowHostStaging,
+                other => return Err(format!("invalid gpu_mode={other}")),
+            };
+            let anchor: Anchor = serde_json::from_str(_anchor_str)
+                .map_err(|e| format!("failed to parse anchor_json: {e}"))?;
+            let mut fs = FsClient::from_anchor(&anchor).map_err(|e| e.to_string())?;
+            if let Some(ref dev) = _dev_opt {
+                fs.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev.clone()));
+            }
+            let cfg = morze_gpu_rdma::GpuRdmaConfig {
+                mode,
+                rdma_device: _dev_opt,
+                gid_index: None,
+            };
+            let gpu_fs = morze_gpu_rdma::GpuFsClient::new(fs, cfg).map_err(|e| e.to_string())?;
+            Ok(Box::into_raw(Box::new(MorzeGpuFsClient(gpu_fs))))
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
+            let _ = gpu_mode;
+            Err("morze-ffi was built without feature \"gpu-rdma\"".to_string())
+        }
+    })
+}
+
+/// # Safety
+/// `client` must be null or a live pointer returned by `morze_gpu_fs_open` not freed elsewhere.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_free(client: *mut MorzeGpuFsClient) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !client.is_null() {
+            unsafe {
+                drop(Box::from_raw(client));
+            }
+        }
+    }));
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid; `gpu_dev_ptr` must reference at least `len`
+/// writable CUDA device bytes.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_read_into_ptr(
+    client: *mut MorzeGpuFsClient,
+    path: *const c_char,
+    offset: u64,
+    len: usize,
+    gpu_dev_ptr: *mut std::ffi::c_void,
+    cuda_stream: *mut std::ffi::c_void,
+    out_bytes_read: *mut usize,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        let _path = cstr_arg(path, "path")?;
+        #[cfg(feature = "gpu-rdma")]
+        {
+            let (read_len, _kind) = unsafe {
+                _client.0.read_at_into_gpu(
+                    _path,
+                    offset,
+                    gpu_dev_ptr as u64,
+                    len,
+                    cuda_stream as u64,
+                )
+            }
+            .map_err(|e| (MORZE_ERR_IO, e.to_string()))?;
+            if !out_bytes_read.is_null() {
+                unsafe { *out_bytes_read = read_len };
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
+            let _ = (offset, len, gpu_dev_ptr, cuda_stream, out_bytes_read);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"gpu-rdma\"".to_string(),
+            ))
+        }
+    })
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid; `gpu_dev_ptr` must reference at least `len`
+/// readable CUDA device bytes.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_write_from_ptr(
+    client: *mut MorzeGpuFsClient,
+    path: *const c_char,
+    gpu_dev_ptr: *const std::ffi::c_void,
+    len: usize,
+    cuda_stream: *mut std::ffi::c_void,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        let _path = cstr_arg(path, "path")?;
+        #[cfg(feature = "gpu-rdma")]
+        {
+            let (_written, _kind) = unsafe {
+                _client.0.write_from_gpu(
+                    _path,
+                    gpu_dev_ptr as u64,
+                    len,
+                    cuda_stream as u64,
+                )
+            }
+            .map_err(|e| (MORZE_ERR_IO, e.to_string()))?;
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
+            let _ = (gpu_dev_ptr, len, cuda_stream);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"gpu-rdma\"".to_string(),
+            ))
+        }
+    })
+}
+
+/// # Safety
+/// Pointer arguments must be null or valid; `gpu_dev_ptr` must reference at least `len`
+/// readable CUDA device bytes.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_append_from_ptr(
+    client: *mut MorzeGpuFsClient,
+    path: *const c_char,
+    gpu_dev_ptr: *const std::ffi::c_void,
+    len: usize,
+    cuda_stream: *mut std::ffi::c_void,
+    out_new_size: *mut u64,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        let _path = cstr_arg(path, "path")?;
+        #[cfg(feature = "gpu-rdma")]
+        {
+            let (new_size, _kind) = unsafe {
+                _client.0.append_from_gpu(
+                    _path,
+                    gpu_dev_ptr as u64,
+                    len,
+                    cuda_stream as u64,
+                )
+            }
+            .map_err(|e| (MORZE_ERR_IO, e.to_string()))?;
+            if !out_new_size.is_null() {
+                unsafe { *out_new_size = new_size };
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
+            let _ = (gpu_dev_ptr, len, cuda_stream, out_new_size);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"gpu-rdma\"".to_string(),
+            ))
+        }
     })
 }
 

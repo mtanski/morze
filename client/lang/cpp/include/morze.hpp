@@ -130,6 +130,19 @@ using Stat = MorzeStat;
 using AppendOpts = MorzeAppendOpts;
 using FsckReport = MorzeFsckReport;
 
+enum class GpuRdmaMode : uint8_t {
+    Strict = MORZE_GPU_RDMA_STRICT,
+    AllowHostStaging = MORZE_GPU_RDMA_ALLOW_HOST_STAGING,
+};
+
+inline bool rdma_available() noexcept {
+    return morze_rdma_available() != 0;
+}
+
+inline bool gpu_rdma_available() noexcept {
+    return morze_gpu_rdma_available() != 0;
+}
+
 class AppendHandle;
 class ReadHandle;
 
@@ -302,6 +315,17 @@ public:
         int32_t rc = morze_fs_fsck(ptr_, &report);
         if (rc != MORZE_OK) return detail::last_error(rc);
         return report;
+    }
+
+    Result<void> enable_rdma(
+        const std::string& dev_name,
+        int gid_index = -1,
+        size_t threshold_bytes = 16384
+    ) {
+        int32_t rc = morze_fs_enable_rdma(
+            ptr_, dev_name.c_str(), static_cast<int32_t>(gid_index), threshold_bytes);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
     }
 
     inline Result<AppendHandle> open_append(const std::string& path, AppendOpts opts);
@@ -663,8 +687,109 @@ public:
         return Result<void>::ok_result();
     }
 
+    Result<void> enable_rdma(
+        const std::string& dev_name,
+        int gid_index = -1,
+        size_t threshold_bytes = 16384
+    ) {
+        int32_t rc = morze_snode_enable_rdma(
+            ptr_, dev_name.c_str(), static_cast<int32_t>(gid_index), threshold_bytes);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
 private:
     MorzeSnodeClient* ptr_;
+};
+
+class GpuFsClient {
+public:
+    GpuFsClient() noexcept : ptr_(nullptr) {}
+    explicit GpuFsClient(MorzeGpuFsClient* ptr) noexcept : ptr_(ptr) {}
+
+    GpuFsClient(const GpuFsClient&) = delete;
+    GpuFsClient& operator=(const GpuFsClient&) = delete;
+
+    GpuFsClient(GpuFsClient&& other) noexcept : ptr_(other.ptr_) {
+        other.ptr_ = nullptr;
+    }
+
+    GpuFsClient& operator=(GpuFsClient&& other) noexcept {
+        if (this != &other) {
+            close();
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
+
+    ~GpuFsClient() noexcept { close(); }
+
+    void close() noexcept {
+        if (ptr_ != nullptr) {
+            morze_gpu_fs_free(ptr_);
+            ptr_ = nullptr;
+        }
+    }
+
+    MorzeGpuFsClient* raw() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    static Result<GpuFsClient> open(
+        const std::string& anchor_json,
+        const std::string& rdma_dev = "",
+        GpuRdmaMode mode = GpuRdmaMode::Strict
+    ) {
+        const char* dev = rdma_dev.empty() ? nullptr : rdma_dev.c_str();
+        MorzeGpuFsClient* ptr = morze_gpu_fs_open(
+            anchor_json.c_str(), dev, static_cast<uint8_t>(mode));
+        if (!ptr) {
+            return detail::last_error(MORZE_ERR_IO);
+        }
+        return GpuFsClient(ptr);
+    }
+
+    Result<size_t> read_into_gpu(
+        const std::string& path,
+        uint64_t offset,
+        size_t len,
+        void* dev_ptr,
+        void* cuda_stream = nullptr
+    ) {
+        size_t out_bytes_read = 0;
+        int32_t rc = morze_gpu_fs_read_into_ptr(
+            ptr_, path.c_str(), offset, len, dev_ptr, cuda_stream, &out_bytes_read);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return out_bytes_read;
+    }
+
+    Result<void> write_from_gpu(
+        const std::string& path,
+        const void* dev_ptr,
+        size_t len,
+        void* cuda_stream = nullptr
+    ) {
+        int32_t rc = morze_gpu_fs_write_from_ptr(
+            ptr_, path.c_str(), dev_ptr, len, cuda_stream);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return Result<void>::ok_result();
+    }
+
+    Result<uint64_t> append_from_gpu(
+        const std::string& path,
+        const void* dev_ptr,
+        size_t len,
+        void* cuda_stream = nullptr
+    ) {
+        uint64_t out_new_size = 0;
+        int32_t rc = morze_gpu_fs_append_from_ptr(
+            ptr_, path.c_str(), dev_ptr, len, cuda_stream, &out_new_size);
+        if (rc != MORZE_OK) return detail::last_error(rc);
+        return out_new_size;
+    }
+
+private:
+    MorzeGpuFsClient* ptr_;
 };
 
 } // namespace morze
