@@ -1,0 +1,14 @@
+[package]
+name = "morze-gpu-rdma"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Opt-in GPUDirect RDMA client library (runtime dlopen libcuda.so.1, zero compile-time CUDA Toolkit dependency)"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
+libloading = "0.8"
+morze-fs-client = { path = "../fs", features = ["rdma"] }
+morze-rdma = { path = "../../blocks/rdma" }
+morze-snode-client = { path = "../snode", features = ["rdma"] }
+thiserror = "2"
