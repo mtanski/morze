@@ -344,9 +344,8 @@ dependencies = [
  "io-uring",
  "laneio",
  "libc",
- "redb",
+ "morze-mdb",
  "rtrb",
- "zerocopy",
 ]
 
 [[package]]
@@ -628,6 +627,7 @@ dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-log",
+ "morze-lsm",
  "morze-snode-client",
  "serde",
  "serde_json",
@@ -735,7 +735,6 @@ dependencies = [
 name = "morze-ec"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
  "erasure-isa-l-sys",
  "morze-cnode-proto",
  "serde",
@@ -751,7 +750,6 @@ dependencies = [
  "morze-cnode-proto",
  "morze-log",
  "morze-snode-client",
- "serde",
  "serde_json",
  "shinkansen",
  "thiserror 2.0.21",
@@ -768,6 +766,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "morze-lsm"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
+name = "morze-mdb"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
 ]
 
 [[package]]

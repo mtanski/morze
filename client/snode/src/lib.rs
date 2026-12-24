@@ -1,5 +1,10 @@
 //! Client library for communicating with `snode` storage nodes using `cnode` placement.
 
+#[cfg(feature = "rdma")]
+pub mod rdma;
+#[cfg(feature = "rdma")]
+pub use rdma::{RdmaClientConfig, RdmaClientState, RemoteMrSlice};
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -121,6 +126,10 @@ pub struct SnodeClient {
     payload_scratch: Vec<u8>,
     fanout_slots: Vec<FanoutSlot>,
     fanout_addrs: Vec<SessionKey>,
+    #[cfg(feature = "rdma")]
+    rdma_config: Option<RdmaClientConfig>,
+    #[cfg(feature = "rdma")]
+    rdma_state: Option<rdma::RdmaClientState>,
 }
 
 impl SnodeClient {
@@ -142,6 +151,10 @@ impl SnodeClient {
             payload_scratch: Vec::new(),
             fanout_slots: Vec::new(),
             fanout_addrs: Vec::new(),
+            #[cfg(feature = "rdma")]
+            rdma_config: None,
+            #[cfg(feature = "rdma")]
+            rdma_state: None,
         })
     }
 

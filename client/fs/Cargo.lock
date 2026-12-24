@@ -634,6 +634,7 @@ dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-log",
+ "morze-rdma",
  "morze-snode-client",
  "serde_json",
  "shinkansen",
@@ -677,12 +678,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-rdma"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
+ "morze-rdma",
  "shinkansen",
  "thiserror 2.0.21",
 ]

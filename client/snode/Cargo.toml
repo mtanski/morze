@@ -8,8 +8,13 @@ license = "MIT"
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 morze-cnode-client = { path = "../cnode" }
 morze-ec = { path = "../../blocks/ec" }
+morze-rdma = { path = "../../blocks/rdma", optional = true }
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
+
+[features]
+default = []
+rdma = ["dep:morze-rdma"]
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../cnode" }

@@ -40,6 +40,8 @@ pub struct LfsConfig {
     pub anchor: Anchor,
     pub bind: SocketAddr,
     pub lease_ttl_ms: u64,
+    #[cfg(feature = "rdma")]
+    pub rdma_dev: Option<String>,
 }
 
 impl LfsConfig {
@@ -49,6 +51,8 @@ impl LfsConfig {
             anchor,
             bind,
             lease_ttl_ms: 10_000,
+            #[cfg(feature = "rdma")]
+            rdma_dev: None,
         }
     }
 }
@@ -174,6 +178,10 @@ impl LfsServer {
             .map_err(|e| io::Error::other(e.to_string()))?;
         let store = SnodeShardStore::from_anchor(&config.anchor)
             .map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(feature = "rdma")]
+        if let Some(dev) = config.rdma_dev {
+            store.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev));
+        }
 
         let registered = Self::try_register(&coord, config.id, local_addr);
 

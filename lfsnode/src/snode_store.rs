@@ -31,6 +31,12 @@ impl SnodeShardStore {
         }
     }
 
+    /// Enable opt-in RDMA data-plane transfers on the underlying `SnodeClient`.
+    #[cfg(feature = "rdma")]
+    pub fn enable_rdma(&self, cfg: morze_snode_client::RdmaClientConfig) {
+        self.inner.borrow_mut().enable_rdma(cfg);
+    }
+
     fn protection_for(&self, pool_id: PoolId) -> ProtectionSpec {
         let mut client = self.inner.borrow_mut();
         if !client.map().pools.contains_key(&pool_id) {

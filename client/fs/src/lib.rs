@@ -107,6 +107,50 @@ impl AppendHandle {
         Ok(self.file_offset + self.chunk_offset)
     }
 
+    /// Append bytes directly from a remote-accessible MR slice via `OP_POOL_APPEND_RDMA`.
+    #[cfg(feature = "rdma")]
+    pub fn append_from_mr(
+        &mut self,
+        fs: &mut FsClient,
+        src: morze_snode_client::RemoteMrSlice,
+    ) -> Result<u64, FsClientError> {
+        if self.sealed {
+            return Err(FsClientError::Fs("append handle is sealed".to_string()));
+        }
+        if src.len == 0 {
+            return Ok(self.file_offset + self.chunk_offset);
+        }
+        if self.chunk_offset > 0 && self.chunk_offset + src.len as u64 > self.max_chunk_bytes {
+            self.rollover(fs)?;
+        }
+        let new_len = match fs.snode.append_from_mr(
+            self.pool_id,
+            self.chunk_id,
+            self.chunk_offset,
+            src,
+            &self.protection,
+        ) {
+            Ok(len) => len,
+            Err(err) if is_rollover_on_degraded_err(&err) => {
+                let _ = fs.snode.refresh_map();
+                self.rollover_on_degraded(fs)?;
+                fs.snode.append_from_mr(
+                    self.pool_id,
+                    self.chunk_id,
+                    self.chunk_offset,
+                    src,
+                    &self.protection,
+                )?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.chunk_offset = new_len;
+        if self.commit_mode == AppendCommitMode::PerFlush {
+            self.flush_meta(fs)?;
+        }
+        Ok(self.file_offset + self.chunk_offset)
+    }
+
     /// Commit any unpersisted tail length growth to `lfsnode`.
     pub fn flush_meta(&mut self, fs: &mut FsClient) -> Result<u64, FsClientError> {
         if self.chunk_offset > self.committed_len {
@@ -289,6 +333,64 @@ impl ReadHandle {
         }
         Ok(out)
     }
+
+    /// Read up to `dst.len` bytes starting at `offset` directly into `dst` via RDMA.
+    ///
+    /// Performs zero `lfsnode` RPCs per call. Returns `0` if `offset >= self.size()`
+    /// or `dst.len == 0`.
+    #[cfg(feature = "rdma")]
+    pub fn read_at_into_mr(
+        &self,
+        fs: &mut FsClient,
+        offset: u64,
+        dst: morze_snode_client::RemoteMrSlice,
+    ) -> Result<usize, FsClientError> {
+        if offset >= self.inode.meta.size || dst.len == 0 {
+            return Ok(0);
+        }
+        let end = offset
+            .saturating_add(dst.len as u64)
+            .min(self.inode.meta.size);
+        let mut total_read = 0usize;
+
+        for ext in &self.inode.extents {
+            if ext.len == 0 {
+                continue;
+            }
+            let ext_start = ext.file_offset;
+            let ext_end = ext.file_offset.saturating_add(ext.len);
+            if ext_end <= offset || ext_start >= end {
+                continue;
+            }
+            let req_start = offset.max(ext_start);
+            let req_end = end.min(ext_end);
+            let rel_off = req_start - ext_start;
+            let chunk_off = ext.chunk_offset.saturating_add(rel_off);
+            let req_len = (req_end - req_start) as usize;
+            let dst_off = req_start - offset;
+            let slice_dst = morze_snode_client::RemoteMrSlice {
+                addr: dst.addr.saturating_add(dst_off),
+                len: req_len,
+                rkey: dst.rkey,
+            };
+            let prot = fs_prot_to_snode(&ext.protection);
+            let got = fs.snode.get_range_into_mr(
+                ext.pool_id,
+                ext.chunk_id,
+                chunk_off,
+                slice_dst,
+                &prot,
+            )?;
+            if got < req_len {
+                return Err(FsClientError::Fs(format!(
+                    "chunk {} too short at offset {chunk_off}: need {req_len}, got {got}",
+                    ext.chunk_id,
+                )));
+            }
+            total_read += req_len;
+        }
+        Ok(total_read)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -393,6 +495,12 @@ impl FsClient {
     /// Mutable access to the underlying `SnodeClient`.
     pub fn snode_mut(&mut self) -> &mut SnodeClient {
         &mut self.snode
+    }
+
+    /// Enable opt-in RDMA data-plane transfers on the underlying `SnodeClient`.
+    #[cfg(feature = "rdma")]
+    pub fn enable_rdma(&mut self, cfg: morze_snode_client::RdmaClientConfig) {
+        self.snode.enable_rdma(cfg);
     }
 
     fn next_chunk_id(&mut self) -> ChunkId {

@@ -32,6 +32,10 @@ struct Cli {
     /// Shard lease TTL in milliseconds.
     #[arg(long, default_value_t = 10_000)]
     lease_ttl_ms: u64,
+
+    /// Optional RDMA device name for snode data-plane operations (requires `--features rdma`).
+    #[arg(long)]
+    rdma_dev: Option<String>,
 }
 
 fn load_anchor(cli: &Cli) -> Result<Anchor, String> {
@@ -74,11 +78,19 @@ fn main() {
         }
     };
 
+    #[cfg(not(feature = "rdma"))]
+    if cli.rdma_dev.is_some() {
+        eprintln!("error: --rdma-dev requires building lfsnode with --features rdma");
+        std::process::exit(2);
+    }
+
     let config = LfsConfig {
         id: cli.id,
         anchor,
         bind: cli.bind,
         lease_ttl_ms: cli.lease_ttl_ms,
+        #[cfg(feature = "rdma")]
+        rdma_dev: cli.rdma_dev,
     };
 
     let mut handle = match LfsServer::spawn(config) {
