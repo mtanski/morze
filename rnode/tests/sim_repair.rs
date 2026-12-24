@@ -37,6 +37,7 @@ impl SimCoord {
                     capacity_bytes: 1_000_000,
                     used_bytes: 0,
                     state: DeviceState::In,
+                    rdma: None,
                 });
                 dev_id += 1;
             }

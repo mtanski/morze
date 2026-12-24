@@ -214,6 +214,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
             capacity_bytes: 1_000_000_000,
             used_bytes: 0,
             state: DeviceState::In,
+            rdma: None,
         }],
         lease_until_ms: now_ms + 60_000,
     };
@@ -302,6 +303,7 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
             capacity_bytes: 1_000_000_000,
             used_bytes: 0,
             state: DeviceState::In,
+            rdma: None,
         })
         .collect();
     let reg_node = CnodeCommand::RegisterNode {

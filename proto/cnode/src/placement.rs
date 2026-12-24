@@ -216,6 +216,7 @@ mod tests {
                         capacity_bytes: 1_000_000_000_000,
                         used_bytes: 0,
                         state: DeviceState::In,
+                        rdma: None,
                     },
                 );
                 map.nodes.insert(
@@ -353,6 +354,7 @@ mod tests {
                 capacity_bytes: 1_000_000_000_000,
                 used_bytes: 0,
                 state: DeviceState::In,
+                rdma: None,
             },
         );
         map_after.nodes.insert(
@@ -399,6 +401,7 @@ mod tests {
                     capacity_bytes: 1_000_000_000_000,
                     used_bytes: 0,
                     state: DeviceState::In,
+                    rdma: None,
                 },
             );
             let pdu = format!("pdu-{}", (i - 1) % 4);

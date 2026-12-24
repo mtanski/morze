@@ -12,7 +12,7 @@ pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 pub use map::{
     ChunkId, ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, DriveCaps,
     FailureDomain, MapEpoch, MapError, NodeId, NodeRecord, NodeState, PgId, Pool, PoolId,
-    PoolPolicy, ProtectionSpec,
+    PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
 };
 pub use morze_placement::DomainConstraint;
 pub use placement::{chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget};

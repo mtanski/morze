@@ -91,6 +91,24 @@ pub struct DriveCaps {
     pub lanes: u8,
 }
 
+/// RDMA transport type advertised by a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RdmaTransport {
+    RoceV2,
+    InfiniBand,
+}
+
+/// Optional RDMA capability descriptor advertised by a device in `ClusterMap`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaCaps {
+    pub transport: RdmaTransport,
+    pub gid: [u8; 16],
+    pub lid: u16,
+    pub mtu: u32,
+    pub max_mr_bytes: u64,
+    pub device_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device_id: DeviceId,
@@ -100,6 +118,8 @@ pub struct DeviceRecord {
     pub capacity_bytes: u64,
     pub used_bytes: u64,
     pub state: DeviceState,
+    #[serde(default)]
+    pub rdma: Option<RdmaCaps>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +540,7 @@ mod tests {
             capacity_bytes: 1024 * 1024 * 1024,
             used_bytes: 0,
             state: DeviceState::In,
+            rdma: None,
         }
     }
 
@@ -693,5 +714,28 @@ mod tests {
         let bytes = map.to_json().unwrap();
         let decoded = ClusterMap::from_json(&bytes).unwrap();
         assert_eq!(decoded, map);
+    }
+
+    #[test]
+    fn device_record_rdma_serde_roundtrip_and_compat() {
+        let mut dev = sample_device(42);
+        dev.rdma = Some(RdmaCaps {
+            transport: RdmaTransport::RoceV2,
+            gid: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            lid: 0x1234,
+            mtu: 4096,
+            max_mr_bytes: 16 * 1024 * 1024 * 1024,
+            device_name: "mlx5_0".to_string(),
+        });
+        let encoded = serde_json::to_vec(&dev).unwrap();
+        let decoded: DeviceRecord = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, dev);
+
+        // Omit `rdma` field to verify backward compatibility with older JSON.
+        let mut val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        val.as_object_mut().unwrap().remove("rdma");
+        let legacy: DeviceRecord = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.rdma, None);
+        assert_eq!(legacy.device_id, 42);
     }
 }

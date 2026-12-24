@@ -1738,6 +1738,7 @@ fn run_cnode_control_loop(
         capacity_bytes,
         used_bytes: 0,
         state: DeviceState::In,
+        rdma: None,
     };
     let failure_domain = FailureDomain(vec![
         ("rack".to_string(), rack),

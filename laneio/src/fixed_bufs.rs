@@ -268,6 +268,15 @@ impl FixedReadPool {
         self.iov_size
     }
 
+    /// Read-only `(base_ptr, byte_len)` span of the contiguous backing slab.
+    ///
+    /// Useful for registering the same arena once with RDMA (`ibv_reg_mr`) at
+    /// lane startup without duplicating buffers.
+    #[inline]
+    pub fn backing_region(&self) -> (*const u8, usize) {
+        (self.ptr as *const u8, self.layout.size())
+    }
+
     /// Number of currently free small-class sub-slots.
     pub fn small_free_slots(&self) -> usize {
         count_free_bits(&self.small_bits)
@@ -698,5 +707,39 @@ mod tests {
         assert!(FixedReadPool::register_tiered(&ring, 0, 0).is_err());
         assert!(FixedReadPool::register_tiered(&ring, 1, 0).is_err());
         assert!(FixedReadPool::register_tiered(&ring, 256, 769).is_err());
+    }
+
+    #[test]
+    fn backing_region_covers_all_leases() {
+        // Single-class pool
+        let pool = alloc_unregistered(8, PAGE_ALIGN);
+        let (base, len) = pool.backing_region();
+        let base_addr = base as usize;
+        let end_addr = base_addr.checked_add(len).unwrap();
+        assert_eq!(len, 8 * PAGE_ALIGN);
+        let mut leases = Vec::new();
+        while let Some(lease) = pool.try_acquire(PAGE_ALIGN) {
+            let start = lease.as_ptr() as usize;
+            let stop = start.checked_add(lease.len()).unwrap();
+            assert!(start >= base_addr && stop <= end_addr);
+            leases.push(lease);
+        }
+        assert_eq!(leases.len(), 8);
+        drop(leases);
+
+        // Tiered pool (small + large classes)
+        let tiered = alloc_unregistered_tiered(2, 3);
+        let (t_base, t_len) = tiered.backing_region();
+        let t_base_addr = t_base as usize;
+        let t_end_addr = t_base_addr.checked_add(t_len).unwrap();
+        assert_eq!(t_len, 5 * TIERED_LARGE_SIZE);
+        let mut t_leases = Vec::new();
+        while let Some(lease) = tiered.try_acquire(4096) {
+            let start = lease.as_ptr() as usize;
+            let stop = start.checked_add(lease.len()).unwrap();
+            assert!(start >= t_base_addr && stop <= t_end_addr);
+            t_leases.push(lease);
+        }
+        assert_eq!(t_leases.len(), tiered.slots());
     }
 }
