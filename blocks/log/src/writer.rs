@@ -151,6 +151,12 @@ impl LogWriter {
         self.epoch
     }
 
+    /// Update the writer's active fencing epoch after a lease renewal.
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.manifest.epoch = epoch;
+    }
+
     pub fn next_lsn(&self) -> u64 {
         self.next_lsn
     }

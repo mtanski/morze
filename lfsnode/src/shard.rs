@@ -115,8 +115,9 @@ impl ShardEngine {
     /// Update the shard's active lease epoch after a lease renewal.
     pub fn set_lease_epoch(&mut self, lease_epoch: u64) {
         self.lease_epoch = lease_epoch;
-        // Note: morze_log::LogWriter::epoch is currently private with no setter
-        // in blocks/log/src/writer.rs (outside owned files).
+        if let Some(writer) = self.log_writer.as_mut() {
+            writer.set_epoch(lease_epoch);
+        }
     }
 
     /// Acquire a lease for `shard_id` via `cnode`, open the shard's `morze-log`

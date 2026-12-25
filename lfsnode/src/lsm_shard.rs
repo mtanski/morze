@@ -866,6 +866,7 @@ pub struct LsmShard {
     pub pending_batch: Option<InFlightBatch>,
     pub next_batch: Vec<PendingMutation>,
     lsm: Option<LsmMetadataStore>,
+    max_cached_inodes: Option<usize>,
     overlay_inodes: HashMap<InodeId, Option<Inode>>,
     overlay_dirents: HashMap<(InodeId, String), Option<DirEntry>>,
     virtual_next_inode: Option<InodeId>,
@@ -883,6 +884,7 @@ impl LsmShard {
             pending_batch: None,
             next_batch: Vec::new(),
             lsm: None,
+            max_cached_inodes: None,
             overlay_inodes: HashMap::new(),
             overlay_dirents: HashMap::new(),
             virtual_next_inode: None,
@@ -895,6 +897,57 @@ impl LsmShard {
     pub fn with_lsm(mut self, lsm: LsmMetadataStore) -> Self {
         self.lsm = Some(lsm);
         self
+    }
+
+    /// Configure an upper bound on clean inodes retained in `engine.inodes`
+    /// after LSM flushes. `None` (default) preserves full in-RAM residency.
+    pub fn with_max_cached_inodes(mut self, cap: Option<usize>) -> Self {
+        self.max_cached_inodes = cap;
+        self
+    }
+
+    /// Update the clean inode cache cap for cold eviction after LSM flushes.
+    pub fn set_max_cached_inodes(&mut self, cap: Option<usize>) {
+        self.max_cached_inodes = cap;
+    }
+
+    pub fn max_cached_inodes(&self) -> Option<usize> {
+        self.max_cached_inodes
+    }
+
+    /// Reopen a shard backed by `LsmMetadataStore` without loading a monolithic
+    /// `ShardCheckpoint`. Only the root inode is eagerly seeded in RAM; all
+    /// other metadata is faulted on demand from `lsm` via `*_with_store`.
+    pub fn open_from_lsm(
+        shard_id: FsShardId,
+        root_inode: InodeId,
+        meta_pool_id: cnode::PoolId,
+        next_inode_lo: InodeId,
+        next_inode_hi: InodeId,
+        mut lsm: LsmMetadataStore,
+        store: &dyn ShardStore,
+    ) -> Result<Self, FsError> {
+        let mut inodes = BTreeMap::new();
+        let root = match lsm.get_inode(store, root_inode)? {
+            Some(node) => node,
+            None => Inode::new_dir(root_inode, None, InodeMeta::new(0, 0, 0o755, 0), None),
+        };
+        inodes.insert(root_inode, root);
+        let applied_lsn = lsm.manifest().wal_checkpoint_lsn;
+        let engine = ShardEngine {
+            shard_id,
+            root_inode,
+            meta_pool_id,
+            leader_lfsnode: 0,
+            lease_epoch: 0,
+            log_writer: None,
+            applied_lsn,
+            next_inode: next_inode_lo,
+            inode_hi: next_inode_hi,
+            inodes,
+            dir_entries: BTreeMap::new(),
+        };
+        Ok(Self::new(engine).with_lsm(lsm))
     }
 
     pub fn lsm_mut(&mut self) -> Option<&mut LsmMetadataStore> {
@@ -914,7 +967,59 @@ impl LsmShard {
             return Ok(false);
         };
         let flushed = lsm.flush_if_needed(store, coord, self.engine.lease_epoch)?;
+        if flushed.is_some() {
+            self.evict_cold_entries();
+        }
         Ok(flushed.is_some())
+    }
+
+    /// Evict clean (non-overlay, non-root) inodes and clean directory entries
+    /// from `engine` down to `max_cached_inodes` once flushed to `LsmMetadataStore`.
+    /// Returns the number of evicted inodes.
+    pub fn evict_cold_entries(&mut self) -> usize {
+        if self.lsm.is_none() {
+            return 0;
+        }
+        let Some(cap) = self.max_cached_inodes else {
+            return 0;
+        };
+        let root_id = self.engine.root_inode;
+        let mut evicted_inodes = 0usize;
+        if self.engine.inodes.len() > cap {
+            let excess = self.engine.inodes.len() - cap;
+            let to_evict: Vec<InodeId> = self
+                .engine
+                .inodes
+                .keys()
+                .copied()
+                .filter(|id| *id != root_id && !self.overlay_inodes.contains_key(id))
+                .take(excess)
+                .collect();
+            for id in to_evict {
+                self.engine.inodes.remove(&id);
+                self.hot_cache.remove_inode(id);
+                evicted_inodes += 1;
+            }
+        }
+        // Trim clean directory entries whose target inode is no longer cached
+        // (and not referenced by the pending overlay), keeping RAM bounded.
+        let dirent_cap = cap.saturating_mul(2).max(1);
+        if self.engine.dir_entries.len() > dirent_cap {
+            let excess = self.engine.dir_entries.len() - dirent_cap;
+            let to_evict: Vec<(InodeId, String)> = self
+                .engine
+                .dir_entries
+                .keys()
+                .filter(|k| !self.overlay_dirents.contains_key(*k))
+                .take(excess)
+                .cloned()
+                .collect();
+            for (parent, name) in to_evict {
+                self.engine.dir_entries.remove(&(parent, name.clone()));
+                self.hot_cache.remove_dirent(parent, &name);
+            }
+        }
+        evicted_inodes
     }
 
     /// Return a drained replies buffer for reuse across WAL batch completions.
@@ -1002,6 +1107,162 @@ impl LsmShard {
     ) -> Result<Vec<(String, DirEntry)>, FsError> {
         self.heat.record_op(dir, now_ms);
         self.engine.readdir(dir)
+    }
+
+    /// Lookup checking `overlay`, `hot_cache`, `engine.dir_entries`, and
+    /// falling back to `LsmMetadataStore` on cache miss.
+    /// Returns `(entry, cache_hit)`.
+    pub fn lookup_with_store(
+        &mut self,
+        parent: InodeId,
+        name: &str,
+        store: &dyn ShardStore,
+        now_ms: u64,
+    ) -> Result<(Option<DirEntry>, bool), FsError> {
+        self.heat.record_op(parent, now_ms);
+        let key = (parent, name.to_string());
+        if let Some(ov) = self.overlay_dirents.get(&key) {
+            return Ok((ov.clone(), true));
+        }
+        if let Some(entry) = self.hot_cache.get_dirent(parent, name) {
+            return Ok((Some(entry.clone()), true));
+        }
+        if let Some(entry) = self.engine.dir_entries.get(&key).cloned() {
+            self.hot_cache
+                .put_dirent(parent, name.to_string(), entry.clone());
+            return Ok((Some(entry), false));
+        }
+        if let Some(ref mut lsm) = self.lsm {
+            if let Some(entry) = lsm.get_dirent(store, parent, name)? {
+                self.hot_cache
+                    .put_dirent(parent, name.to_string(), entry.clone());
+                return Ok((Some(entry), false));
+            }
+        }
+        Ok((None, false))
+    }
+
+    /// Stat checking `overlay`, `hot_cache`, `engine.inodes`, and falling back
+    /// to `LsmMetadataStore` on cache miss. Returns `(inode, cache_hit)`.
+    pub fn stat_with_store(
+        &mut self,
+        inode: InodeId,
+        store: &dyn ShardStore,
+        now_ms: u64,
+    ) -> Result<(Inode, bool), FsError> {
+        self.heat.record_op(inode, now_ms);
+        if let Some(ov) = self.overlay_inodes.get(&inode) {
+            return ov
+                .clone()
+                .map(|n| (n, true))
+                .ok_or(FsError::InodeNotFound(inode));
+        }
+        if let Some(node) = self.hot_cache.get_inode(inode) {
+            return Ok((node.clone(), true));
+        }
+        if let Ok(node) = self.engine.stat(inode) {
+            let cloned = node.clone();
+            self.hot_cache.put_inode(cloned.clone());
+            return Ok((cloned, false));
+        }
+        if let Some(ref mut lsm) = self.lsm {
+            if let Some(node) = lsm.get_inode(store, inode)? {
+                self.hot_cache.put_inode(node.clone());
+                return Ok((node, false));
+            }
+        }
+        Err(FsError::InodeNotFound(inode))
+    }
+
+    /// Paginated readdir merging `LsmMetadataStore` (when attached), in-RAM
+    /// `engine.dir_entries`, and uncommitted `overlay_dirents` (honoring tombstones).
+    pub fn readdir_page_with_store(
+        &mut self,
+        dir: InodeId,
+        cursor: &str,
+        limit: u32,
+        store: &dyn ShardStore,
+        now_ms: u64,
+    ) -> Result<(Vec<(String, DirEntry)>, bool, String), FsError> {
+        let (node, _) = self.stat_with_store(dir, store, now_ms)?;
+        if node.kind != InodeKind::Dir {
+            return Err(FsError::NotADir(dir));
+        }
+        let page_cap = if limit == 0 {
+            crate::wire::READDIR_DEFAULT_LIMIT
+        } else {
+            limit.clamp(1, crate::wire::READDIR_MAX_LIMIT)
+        } as usize;
+
+        if self.lsm.is_none() {
+            return self.engine.readdir_page(dir, cursor, limit);
+        }
+
+        // Fast path: if no overlay deletions affect this dir and we want a single
+        // page from LSM, over-fetch slightly to tolerate tombstones overlaid in RAM.
+        let overlay_tombstones = self
+            .overlay_dirents
+            .iter()
+            .filter(|((p, _), v)| *p == dir && v.is_none())
+            .count();
+        let fetch_limit = page_cap.saturating_add(overlay_tombstones).saturating_add(1);
+
+        let mut merged: BTreeMap<String, DirEntry> = BTreeMap::new();
+        if let Some(ref mut lsm) = self.lsm {
+            let lsm_entries = lsm.readdir(
+                store,
+                dir,
+                if cursor.is_empty() { None } else { Some(cursor) },
+                fetch_limit,
+            )?;
+            for (name, entry) in lsm_entries {
+                merged.insert(name, entry);
+            }
+        }
+        let start = if cursor.is_empty() {
+            std::ops::Bound::Included((dir, String::new()))
+        } else {
+            std::ops::Bound::Excluded((dir, cursor.to_string()))
+        };
+        for ((_, name), entry) in self
+            .engine
+            .dir_entries
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|((p, _), _)| *p == dir)
+        {
+            merged.insert(name.clone(), entry.clone());
+        }
+        for ((p, name), ov) in &self.overlay_dirents {
+            if *p != dir {
+                continue;
+            }
+            if !cursor.is_empty() && name.as_str() <= cursor {
+                continue;
+            }
+            match ov {
+                Some(entry) => {
+                    merged.insert(name.clone(), entry.clone());
+                }
+                None => {
+                    merged.remove(name.as_str());
+                }
+            }
+        }
+
+        let mut entries: Vec<(String, DirEntry)> = merged.into_iter().take(page_cap + 1).collect();
+        let has_more = entries.len() > page_cap;
+        if has_more {
+            entries.truncate(page_cap);
+        }
+        let next_cursor = if has_more {
+            entries
+                .last()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok((entries, has_more, next_cursor))
     }
 
     /// Paginated readdir with heat tracking.

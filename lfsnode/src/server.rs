@@ -50,7 +50,6 @@ use crate::wire::{
 const SERVER_FRAME_SIZE: usize = 65_507;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 4096;
-const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(2);
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
 const FWD_RING_CAP: usize = 1024;
 const CTRL_RING_CAP: usize = 256;
@@ -58,7 +57,22 @@ const LOAD_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_PENDING_FWD_OUT: usize = 4096;
 const MAX_NEXT_BATCH: usize = 1024;
 const MAX_SNODE_INFLIGHT: usize = 512;
-const DEDUPE_CACHE_CAP: usize = 4096;
+const DEDUPE_CACHE_CAP: usize = 65_536;
+const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
+
+/// Compute lease renewal cadence from `lease_ttl_ms` (~TTL/3 with small
+/// deterministic per-node jitter so nodes do not renew in lockstep).
+fn lease_renew_interval_ms(lease_ttl_ms: u64, node_id: u64) -> u64 {
+    let base = (lease_ttl_ms / 3).clamp(500, 15_000);
+    let max_jitter = (base / 10).min(1_000);
+    let jitter = if max_jitter > 0 {
+        node_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) % max_jitter
+    } else {
+        0
+    };
+    base.saturating_add(jitter)
+        .min(lease_ttl_ms.saturating_div(2).max(500))
+}
 
 /// Bounded per-lane FIFO idempotency cache for mutating metadata RPCs.
 /// Keyed by `(shard_id, request_id)` (`request_id == 0` is never cached).
@@ -164,7 +178,7 @@ impl LfsConfig {
             id,
             anchor,
             bind,
-            lease_ttl_ms: 10_000,
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             lanes: 1,
             follow_shards: false,
             use_lsm: true,
@@ -1577,6 +1591,8 @@ impl LfsServer {
 
         let node_id = config.id;
         let lease_ttl_ms = config.lease_ttl_ms;
+        let lease_renew_interval =
+            Duration::from_millis(lease_renew_interval_ms(lease_ttl_ms, node_id));
         let follow_shards = config.follow_shards;
         let ctrl_store = if follow_shards {
             Some(
@@ -1775,7 +1791,7 @@ impl LfsServer {
                         }
                         last_follow = Instant::now();
                     }
-                    if last_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+                    if last_renew.elapsed() >= lease_renew_interval {
                         if let Ok(map) = ctrl_coord.get_map() {
                             if map.map_epoch != last_epoch {
                                 last_epoch = map.map_epoch;
