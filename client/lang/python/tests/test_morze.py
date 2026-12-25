@@ -1,5 +1,6 @@
 """Unit tests for the Morze Python client (PyO3-only native backend)."""
 
+import gc
 import os
 import pathlib
 import py_compile
@@ -343,6 +344,136 @@ class TestMorzePythonClient(unittest.TestCase):
         self.assertEqual(res, 20)
         m.assert_called_once_with("/ckpt/weights.bin", 0x4000, 20, stream=7)
         gpu._native_client = None
+
+    def test_gpu_evict_ptr_and_evict_tensor(self) -> None:
+        class _FakeNativeGpuClient:
+            def __init__(self) -> None:
+                self.evicted: list[tuple[int, int]] = []
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+            def evict_ptr(self, dev_ptr: int, length: int) -> bool:
+                self.evicted.append((dev_ptr, length))
+                return dev_ptr == 0x5000
+
+        nc = _FakeNativeGpuClient()
+        gpu = morze.GpuFsClient(_native_client=nc)
+        self.assertTrue(gpu.evict_ptr(0x5000, 64))
+        self.assertFalse(gpu.evict_ptr(0x6000, 64))
+        self.assertEqual(nc.evicted, [(0x5000, 64), (0x6000, 64)])
+
+        # Empty buffers return False without calling native.
+        self.assertFalse(gpu.evict_ptr(0, 0))
+        self.assertEqual(len(nc.evicted), 2)
+
+        t = _FakeTensor(ptr=0x5000, numel=8, element_size=4, is_cuda=True)
+        self.assertTrue(gpu.evict_tensor(t))
+        self.assertEqual(nc.evicted[-1], (0x5000, 32))
+
+        gpu.close()
+        self.assertFalse(gpu.evict_ptr(0x5000, 64))
+
+    def test_gpu_tensor_gc_auto_evicts_deduplicated(self) -> None:
+        class _FakeNativeGpuClient:
+            def __init__(self) -> None:
+                self.evicted: list[tuple[int, int]] = []
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+            def read_into_ptr(
+                self,
+                path: str,
+                offset: int,
+                length: int,
+                dev_ptr: int,
+                stream: int | None = None,
+            ) -> int:
+                return length
+
+            def write_from_ptr(
+                self,
+                path: str,
+                dev_ptr: int,
+                length: int,
+                stream: int | None = None,
+            ) -> int:
+                return length
+
+            def append_from_ptr(
+                self,
+                path: str,
+                dev_ptr: int,
+                length: int,
+                stream: int | None = None,
+            ) -> int:
+                return length
+
+            def evict_ptr(self, dev_ptr: int, length: int) -> bool:
+                self.evicted.append((dev_ptr, length))
+                return True
+
+        nc = _FakeNativeGpuClient()
+        gpu = morze.GpuFsClient(_native_client=nc)
+
+        t = _FakeTensor(ptr=0x7000, numel=16, element_size=4, is_cuda=True)
+        gpu.read_into_tensor("/a.bin", t)
+        gpu.write_from_tensor("/b.bin", t)
+        gpu.append_from_tensor("/c.bin", t)
+        self.assertEqual(nc.evicted, [])
+
+        del t
+        gc.collect()
+        self.assertEqual(nc.evicted, [(0x7000, 64)])
+
+        # Distinct tensors on read/write/append each auto-evict once.
+        t_r = _FakeTensor(ptr=0x8000, numel=4, element_size=4, is_cuda=True)
+        t_w = _FakeTensor(ptr=0x9000, numel=8, element_size=4, is_cuda=True)
+        t_a = _FakeTensor(ptr=0xA000, numel=12, element_size=4, is_cuda=True)
+        gpu.read_into_tensor("/r.bin", t_r)
+        gpu.write_from_tensor("/w.bin", t_w)
+        gpu.append_from_tensor("/a.bin", t_a)
+        del t_r, t_w, t_a
+        gc.collect()
+        self.assertEqual(
+            set(nc.evicted),
+            {(0x7000, 64), (0x8000, 16), (0x9000, 32), (0xA000, 48)},
+        )
+
+        # Duck-typed tensor without weakref support is silently skipped.
+        class _NoWeakrefTensor:
+            __slots__ = ("is_cuda", "_ptr", "_numel", "_element_size")
+
+            def __init__(self) -> None:
+                self.is_cuda = True
+                self._ptr = 0xB000
+                self._numel = 4
+                self._element_size = 4
+
+            def data_ptr(self) -> int:
+                return self._ptr
+
+            def numel(self) -> int:
+                return self._numel
+
+            def element_size(self) -> int:
+                return self._element_size
+
+        nw = _NoWeakrefTensor()
+        self.assertEqual(gpu.write_from_tensor("/nw.bin", nw), 16)
+        del nw
+        gc.collect()
+        self.assertNotIn((0xB000, 16), nc.evicted)
+
+        # Closing client before GC does not raise.
+        t_late = _FakeTensor(ptr=0xC000, numel=4, element_size=4, is_cuda=True)
+        gpu.read_into_tensor("/late.bin", t_late)
+        gpu.close()
+        del t_late
+        gc.collect()
 
     def test_pytorch_save_and_load_state_dict(self) -> None:
         import json

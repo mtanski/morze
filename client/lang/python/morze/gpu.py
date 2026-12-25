@@ -2,6 +2,7 @@
 
 from enum import IntEnum
 from typing import Any, Self
+import weakref
 
 from .client import (
     MorzeError,
@@ -74,6 +75,20 @@ def _resolve_stream(stream: Any | None) -> int | None:
     return int(stream)
 
 
+def _evict_cb(
+    client_ref: weakref.ReferenceType["GpuFsClient"],
+    dev_ptr: int,
+    length: int,
+) -> None:
+    client = client_ref()
+    if client is None:
+        return
+    try:
+        client.evict_ptr(dev_ptr, length)
+    except Exception:
+        pass
+
+
 class GpuFsClient:
     """Context-managed GPU RDMA client backed by morze._native (PyO3).
 
@@ -91,6 +106,30 @@ class GpuFsClient:
             raise ValueError("GpuFsClient native handle must be non-null")
         self._native_client: Any | None = _native_client
         self._mode = GpuRdmaMode(mode)
+        self._tensor_finalizers: weakref.WeakKeyDictionary[
+            Any, dict[tuple[int, int], weakref.finalize]
+        ] = weakref.WeakKeyDictionary()
+
+    def _register_tensor_finalizer(
+        self, tensor: Any, dev_ptr: int, nbytes: int
+    ) -> None:
+        if nbytes == 0 or dev_ptr == 0:
+            return
+        try:
+            entries = self._tensor_finalizers.get(tensor)
+            if entries is None:
+                entries = {}
+                self._tensor_finalizers[tensor] = entries
+            key = (dev_ptr, nbytes)
+            existing = entries.get(key)
+            if existing is not None and existing.alive:
+                return
+            entries[key] = weakref.finalize(
+                tensor, _evict_cb, weakref.ref(self), dev_ptr, nbytes
+            )
+        except TypeError:
+            # Duck-typed tensor does not support weak references.
+            pass
 
     @classmethod
     def open_anchor(
@@ -198,6 +237,24 @@ class GpuFsClient:
         except _native_exc_type() as exc:
             raise _native_error_to_morze(exc) from exc
 
+    def evict_ptr(self, dev_ptr: int, length: int) -> bool:
+        """Evict and deregister any cached GPU MR for [dev_ptr, dev_ptr + length)."""
+        ptr, nbytes = _validate_ptr(dev_ptr, length)
+        if nbytes == 0 or ptr == 0:
+            return False
+        nc = self._native_client
+        if nc is None:
+            return False
+        try:
+            return bool(nc.evict_ptr(ptr, nbytes))
+        except _native_exc_type() as exc:
+            raise _native_error_to_morze(exc) from exc
+
+    def evict_tensor(self, tensor: Any) -> bool:
+        """Evict and deregister any cached GPU MR backing a duck-typed CUDA tensor."""
+        ptr, nbytes = _validate_tensor(tensor)
+        return self.evict_ptr(ptr, nbytes)
+
     def read_into_tensor(
         self,
         path: PathLikeStr,
@@ -207,7 +264,9 @@ class GpuFsClient:
     ) -> int:
         """Read from path at offset into a contiguous duck-typed CUDA tensor."""
         ptr, nbytes = _validate_tensor(tensor)
-        return self.read_into_ptr(path, ptr, nbytes, offset=offset, stream=stream)
+        res = self.read_into_ptr(path, ptr, nbytes, offset=offset, stream=stream)
+        self._register_tensor_finalizer(tensor, ptr, nbytes)
+        return res
 
     def write_from_tensor(
         self,
@@ -217,7 +276,9 @@ class GpuFsClient:
     ) -> int:
         """Write a contiguous duck-typed CUDA tensor to path."""
         ptr, nbytes = _validate_tensor(tensor)
-        return self.write_from_ptr(path, ptr, nbytes, stream=stream)
+        res = self.write_from_ptr(path, ptr, nbytes, stream=stream)
+        self._register_tensor_finalizer(tensor, ptr, nbytes)
+        return res
 
     def append_from_tensor(
         self,
@@ -227,4 +288,6 @@ class GpuFsClient:
     ) -> int:
         """Append a contiguous duck-typed CUDA tensor to path and return new size."""
         ptr, nbytes = _validate_tensor(tensor)
-        return self.append_from_ptr(path, ptr, nbytes, stream=stream)
+        res = self.append_from_ptr(path, ptr, nbytes, stream=stream)
+        self._register_tensor_finalizer(tensor, ptr, nbytes)
+        return res
