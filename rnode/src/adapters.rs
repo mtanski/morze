@@ -19,7 +19,7 @@ const DEFAULT_LIST_LIMIT: u32 = 1024;
 /// `RepairCoord` adapter backed by a live `CnodeClient`.
 pub struct CnodeRepairCoord {
     client: RefCell<CnodeClient>,
-    map: ClusterMap,
+    map: Option<ClusterMap>,
 }
 
 impl CnodeRepairCoord {
@@ -29,7 +29,7 @@ impl CnodeRepairCoord {
             .map_err(|e| RepairError::Execution(format!("cnode get_map failed: {e}")))?;
         Ok(Self {
             client: RefCell::new(client),
-            map,
+            map: Some(map),
         })
     }
 
@@ -39,13 +39,17 @@ impl CnodeRepairCoord {
         Self::new(client)
     }
 
-    pub fn refresh(&mut self) -> Result<&ClusterMap, RepairError> {
-        self.map = self
-            .client
+    fn sync_cached_map(&mut self, context: &str) -> Result<(), RepairError> {
+        self.client
             .borrow_mut()
-            .get_map(0)
-            .map_err(|e| RepairError::Execution(format!("cnode get_map failed: {e}")))?;
-        Ok(&self.map)
+            .sync_map(&mut self.map)
+            .map_err(|e| RepairError::Execution(format!("cnode sync_map {context} failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn refresh(&mut self) -> Result<&ClusterMap, RepairError> {
+        self.sync_cached_map("refresh")?;
+        Ok(self.map.as_ref().expect("cached map present"))
     }
 
     pub fn client(&self) -> &RefCell<CnodeClient> {
@@ -55,7 +59,7 @@ impl CnodeRepairCoord {
 
 impl RepairCoord for CnodeRepairCoord {
     fn get_map(&self) -> &ClusterMap {
-        &self.map
+        self.map.as_ref().expect("cached map present")
     }
 
     fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
@@ -78,12 +82,8 @@ impl RepairCoord for CnodeRepairCoord {
                 } => RepairError::Map(MapError::TxnFailed(message)),
                 other => RepairError::Execution(format!("cnode propose failed: {other}")),
             })?;
-        // Refresh cached ClusterMap so subsequent topology reads see committed state.
-        self.map = self
-            .client
-            .borrow_mut()
-            .get_map(0)
-            .map_err(|e| RepairError::Execution(format!("cnode get_map after propose failed: {e}")))?;
+        // Incrementally sync cached ClusterMap so subsequent topology reads see committed state.
+        self.sync_cached_map("after propose")?;
         Ok(epoch)
     }
 

@@ -245,12 +245,29 @@ pub fn xor_parity(inputs: &[&[u8]], out: &mut [u8]) {
         return;
     }
 
-    let aligned = (out.as_ptr() as usize).is_multiple_of(32)
-        && inputs.iter().all(|s| (s.as_ptr() as usize).is_multiple_of(32));
-    if aligned {
+    let misalign = (out.as_ptr() as usize) % 32;
+    let common_align = inputs.iter().all(|s| (s.as_ptr() as usize) % 32 == misalign);
+    if common_align {
+        let prefix = if misalign == 0 {
+            0
+        } else {
+            (32 - misalign).min(len)
+        };
+        if prefix > 0 {
+            out[..prefix].copy_from_slice(&inputs[0][..prefix]);
+            for src in &inputs[1..] {
+                for (d, s) in out[..prefix].iter_mut().zip(src[..prefix].iter()) {
+                    *d ^= *s;
+                }
+            }
+        }
+        let body_len = len - prefix;
+        if body_len == 0 {
+            return;
+        }
         let vects = inputs.len() + 1;
         let mut ptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(vects);
-        let mut offset = 0usize;
+        let mut offset = prefix;
         let mut ok = true;
         while offset < len {
             let chunk = (len - offset).min(ISAL_STRIP_LEN);
@@ -259,10 +276,10 @@ pub fn xor_parity(inputs: &[&[u8]], out: &mut [u8]) {
                 ptrs.push(src.as_ptr().wrapping_add(offset) as *mut std::ffi::c_void);
             }
             ptrs.push(out.as_mut_ptr().wrapping_add(offset) as *mut std::ffi::c_void);
-            // SAFETY: All pointers are 32-byte aligned (since base pointers are
-            // 32-byte aligned and `ISAL_STRIP_LEN` is a multiple of 32), each
-            // buffer has at least `chunk` valid bytes, `vects >= 3`, and `out`
-            // does not alias any slice in `inputs`.
+            // SAFETY: All pointers are 32-byte aligned (since `offset` starts at
+            // `prefix` to align the common misalignment and `ISAL_STRIP_LEN` is
+            // a multiple of 32), each buffer has at least `chunk` valid bytes,
+            // `vects >= 3`, and `out` does not alias any slice in `inputs`.
             let rc = unsafe {
                 xor_gen(
                     vects as std::ffi::c_int,

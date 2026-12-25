@@ -296,6 +296,10 @@ impl RedbRaftStorage {
             return Err(store_err_msg("corrupt peers in raft_meta"));
         }
         let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        // Each entry is at least 12 bytes (8-byte node_id + 4-byte addr length).
+        if count > (bytes.len() - 4) / 12 {
+            return Err(store_err_msg("peers count exceeds buffer size in raft_meta"));
+        }
         let mut pos = 4;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
