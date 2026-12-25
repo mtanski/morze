@@ -10,15 +10,18 @@ default = ["clients"]
 clients = ["dep:morze-cnode-client", "dep:morze-snode-client"]
 
 [dependencies]
+capnp = "0.28"
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 crc32fast = "1"
 morze-cnode-client = { path = "../../client/cnode", optional = true }
 morze-snode-client = { path = "../../client/snode", optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 snode = { path = "../../snode" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }

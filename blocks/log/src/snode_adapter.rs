@@ -185,8 +185,8 @@ impl LogManifestStore for CnodeManifestStore {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let manifest = serde_json::from_slice::<LogManifest>(&entry.value)
-            .map_err(|e| LogError::Corrupt(format!("invalid manifest json for {log_name}: {e}")))?;
+        let manifest = crate::codec::decode_manifest(&entry.value)
+            .map_err(|e| LogError::Corrupt(format!("invalid manifest capnp for {log_name}: {e}")))?;
         Ok(Some(manifest))
     }
 
@@ -197,7 +197,7 @@ impl LogManifestStore for CnodeManifestStore {
     ) -> Result<(), LogError> {
         let lease_key = Self::lease_key(&manifest.log_name);
         let manifest_key = Self::manifest_key(&manifest.log_name);
-        let value = serde_json::to_vec(manifest)
+        let value = crate::codec::encode_manifest(manifest)
             .map_err(|e| LogError::Corrupt(format!("serialize manifest failed: {e}")))?;
 
         let cmd = CnodeCommand::KvTxn {

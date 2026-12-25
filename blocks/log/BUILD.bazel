@@ -1,25 +1,36 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:capnp.bzl", "capnp_rust_library")
 load("//bazel:defs.bzl", "morze_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+capnp_rust_library(
+    name = "log_manifest_capnp",
+    src = "schema/log_manifest.capnp",
+)
+
 rust_library(
     name = "log",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/gen/**"],
+    ),
     aliases = {
         "//proto/cnode": "cnode",
     },
     crate_features = ["clients"],
     crate_name = "morze_log",
+    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
     deps = [
+        ":log_manifest_capnp",
         "//client/cnode",
         "//client/snode",
         "//proto/cnode",
+        "@crates//:capnp",
         "@crates//:crc32fast",
         "@crates//:serde",
-        "@crates//:serde_json",
         "@crates//:thiserror",
     ],
 )
@@ -27,6 +38,7 @@ rust_library(
 rust_test(
     name = "morze_log_unit_test",
     crate = ":log",
+    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
 )
 
 rust_test(

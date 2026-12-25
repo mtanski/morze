@@ -4,6 +4,14 @@
 //! data-plane interactions happen through [`LogManifestStore`] and
 //! [`LogChunkStore`].
 
+#[cfg(bazel)]
+pub use log_manifest_capnp;
+#[cfg(not(bazel))]
+#[allow(dead_code, unused_parens, clippy::all)]
+pub mod log_manifest_capnp {
+    include!("gen/log_manifest_capnp.rs");
+}
+
 pub mod codec;
 pub mod model;
 pub mod reader;
@@ -12,7 +20,10 @@ pub mod snode_adapter;
 pub mod traits;
 pub mod writer;
 
-pub use codec::{crc32_ieee, decode_stream, encode_into, LogRecord, HEADER_LEN, MAGIC};
+pub use codec::{
+    crc32_ieee, decode_manifest, decode_stream, encode_into, encode_manifest, LogRecord,
+    HEADER_LEN, MAGIC,
+};
 pub use model::{
     AppendOutcome, LogConfig, LogError, LogManifest, RepairHint, SegmentMeta,
     DEFAULT_MAX_RPC_BYTES, DEFAULT_MAX_SEGMENT_BYTES,

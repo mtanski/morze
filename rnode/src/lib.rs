@@ -1,12 +1,22 @@
 //! Sans-IO repair and rebalance engine (`rnode`) for morze.
 
+#[cfg(bazel)]
+pub use repair_capnp;
+#[cfg(not(bazel))]
+#[allow(dead_code, unused_parens, clippy::all)]
+pub mod repair_capnp {
+    include!("gen/repair_capnp.rs");
+}
+
 pub mod adapters;
+pub mod codec;
 pub mod model;
 pub mod priority;
 pub mod queue;
 pub mod worker;
 
 pub use adapters::{CnodeRepairCoord, SnodeRepairStore};
+pub use codec::{decode_repair_job, encode_repair_job};
 
 pub use model::{RepairJob, RepairJobId, RepairStatus, RepairTarget};
 pub use priority::{

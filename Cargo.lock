@@ -870,7 +870,6 @@ dependencies = [
  "morze-log",
  "morze-lsm",
  "morze-snode-client",
- "prost",
  "reactor",
  "rtrb",
  "serde",
@@ -1017,9 +1016,10 @@ dependencies = [
 name = "morze-cnode-proto"
 version = "0.1.0"
 dependencies = [
+ "capnp",
+ "capnpc",
  "diskio",
  "morze-placement",
- "prost",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -1107,7 +1107,6 @@ dependencies = [
  "capnp",
  "capnpc",
  "morze-cnode-proto",
- "prost",
  "serde",
  "thiserror 2.0.24",
 ]
@@ -1116,6 +1115,7 @@ dependencies = [
 name = "morze-log"
 version = "0.1.0"
 dependencies = [
+ "capnp",
  "cnode",
  "crc32fast",
  "diskio",
@@ -1123,7 +1123,6 @@ dependencies = [
  "morze-cnode-proto",
  "morze-snode-client",
  "serde",
- "serde_json",
  "snode",
  "thiserror 2.0.24",
 ]
@@ -1748,6 +1747,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "rnode"
 version = "0.1.0"
 dependencies = [
+ "capnp",
  "clap",
  "cnode",
  "diskio",

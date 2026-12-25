@@ -5,8 +5,102 @@
 //!
 //! The IEEE CRC32 covers `[epoch][lsn][payload]`.
 
+use capnp::message::{Builder, ReaderOptions};
+use capnp::serialize_packed;
+use cnode::ChunkId;
+
+use crate::log_manifest_capnp as cp;
+use crate::model::{LogManifest, SegmentMeta};
+
 pub const MAGIC: [u8; 4] = *b"MZLG";
 pub const HEADER_LEN: usize = 4 + 4 + 4 + 8 + 8;
+
+pub const DEFAULT_MANIFEST_READER_OPTIONS: ReaderOptions = ReaderOptions {
+    traversal_limit_in_words: Some(64 * 1024 * 1024),
+    nesting_limit: 64,
+};
+
+fn read_chunk_id(bytes: &[u8]) -> Result<ChunkId, String> {
+    if bytes.len() != 16 {
+        return Err(format!("expected 16-byte ChunkId, got {}", bytes.len()));
+    }
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(bytes);
+    Ok(u128::from_le_bytes(arr))
+}
+
+/// Encode a [`LogManifest`] using packed Cap'n Proto framing.
+pub fn encode_manifest(manifest: &LogManifest) -> Result<Vec<u8>, String> {
+    let mut msg = Builder::new_default();
+    {
+        let mut b = msg.init_root::<cp::log_manifest::Builder<'_>>();
+        b.set_log_name(&manifest.log_name);
+        b.set_epoch(manifest.epoch);
+        b.set_next_seg_id(manifest.next_seg_id);
+        b.set_trimmed_lsn(manifest.trimmed_lsn);
+        let mut segs = b.init_segments(manifest.segments.len() as u32);
+        for (i, seg) in manifest.segments.iter().enumerate() {
+            let mut sb = segs.reborrow().get(i as u32);
+            sb.set_seg_id(seg.seg_id);
+            sb.set_pool_id(seg.pool_id);
+            sb.set_chunk_id(&seg.chunk_id.to_le_bytes());
+            sb.set_start_lsn(seg.start_lsn);
+            if let Some(end_lsn) = seg.end_lsn {
+                sb.set_has_end_lsn(true);
+                sb.set_end_lsn(end_lsn);
+            } else {
+                sb.set_has_end_lsn(false);
+            }
+            sb.set_byte_len(seg.byte_len);
+            sb.set_sealed(seg.sealed);
+        }
+    }
+    let mut out = Vec::new();
+    serialize_packed::write_message(&mut out, &msg).map_err(|e| format!("capnp pack: {e}"))?;
+    Ok(out)
+}
+
+/// Decode a [`LogManifest`] from packed Cap'n Proto bytes.
+pub fn decode_manifest(mut bytes: &[u8]) -> Result<LogManifest, String> {
+    let reader = serialize_packed::read_message(&mut bytes, DEFAULT_MANIFEST_READER_OPTIONS)
+        .map_err(|e| format!("capnp unpack: {e}"))?;
+    let r = reader
+        .get_root::<cp::log_manifest::Reader<'_>>()
+        .map_err(|e| format!("log_manifest root: {e}"))?;
+    let log_name = r
+        .get_log_name()
+        .map_err(|e| format!("log_name: {e}"))?
+        .to_str()
+        .map_err(|e| format!("log_name utf8: {e}"))?
+        .to_owned();
+    let seg_list = r.get_segments().map_err(|e| format!("segments: {e}"))?;
+    let mut segments = Vec::with_capacity(seg_list.len() as usize);
+    for i in 0..seg_list.len() {
+        let sr = seg_list.get(i);
+        let chunk_id = read_chunk_id(sr.get_chunk_id().map_err(|e| format!("chunk_id: {e}"))?)?;
+        let end_lsn = if sr.get_has_end_lsn() {
+            Some(sr.get_end_lsn())
+        } else {
+            None
+        };
+        segments.push(SegmentMeta {
+            seg_id: sr.get_seg_id(),
+            pool_id: sr.get_pool_id(),
+            chunk_id,
+            start_lsn: sr.get_start_lsn(),
+            end_lsn,
+            byte_len: sr.get_byte_len(),
+            sealed: sr.get_sealed(),
+        });
+    }
+    Ok(LogManifest {
+        log_name,
+        epoch: r.get_epoch(),
+        next_seg_id: r.get_next_seg_id(),
+        trimmed_lsn: r.get_trimmed_lsn(),
+        segments,
+    })
+}
 
 /// Decoded log record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,5 +239,44 @@ mod tests {
         let (recs, valid) = decode_stream(&corrupt);
         assert_eq!(valid, after_first);
         assert_eq!(recs.len(), 1);
+    }
+
+    #[test]
+    fn manifest_capnp_roundtrip() {
+        let manifest = LogManifest {
+            log_name: "wal-main".to_string(),
+            epoch: 7,
+            next_seg_id: 3,
+            trimmed_lsn: 100,
+            segments: vec![
+                SegmentMeta {
+                    seg_id: 1,
+                    pool_id: 2,
+                    chunk_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+                    start_lsn: 100,
+                    end_lsn: Some(150),
+                    byte_len: 8192,
+                    sealed: true,
+                },
+                SegmentMeta {
+                    seg_id: 2,
+                    pool_id: 2,
+                    chunk_id: 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef,
+                    start_lsn: 151,
+                    end_lsn: None,
+                    byte_len: 4096,
+                    sealed: false,
+                },
+            ],
+        };
+        let bytes = encode_manifest(&manifest).unwrap();
+        let decoded = decode_manifest(&bytes).unwrap();
+        assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn manifest_capnp_rejects_corrupt_bytes() {
+        assert!(decode_manifest(&[]).is_err());
+        assert!(decode_manifest(b"bad-manifest").is_err());
     }
 }
