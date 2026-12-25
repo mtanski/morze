@@ -2,7 +2,7 @@
 //! stackful fiber (`FiberTask`) drives sequential RPCs (call,
 //! streamed call, timeout) while the `SessionBridge` task owns the
 //! session underneath. Deterministic: one thread pumps both sides
-//! on a virtual clock (docs/design/coroutines.md).
+//! on a virtual clock (docs/reactor/coroutines.md).
 
 mod support;
 

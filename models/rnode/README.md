@@ -1,7 +1,7 @@
 # rnode Quint Model
 
 Formal model for the stateless `rnode` repair queue and lease fencing
-protocol described in [docs/design/rnode.md](../../docs/design/rnode.md).
+protocol described in [docs/architecture/rnode.md](../../docs/architecture/rnode.md).
 
 ## Spec
 

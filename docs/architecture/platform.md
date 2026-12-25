@@ -352,7 +352,7 @@ Random in-place writes fragment media and require complex allocators
 and separate metadata journals. Devices therefore use append-only
 4 KiB-aligned `O_DIRECT` data extents paired with per-shard `morze-mdb`
 metadata regions (`blocks/mdb`; zero `redb` in `diskio`). See
-[blocks-mdb.md](blocks-mdb.md) for the layout:
+[../blocks/mdb.md](../blocks/mdb.md) for the layout:
 
 ```text
 +-------------+-------------+------------------------+---------------+-----+

@@ -2,7 +2,7 @@
 //!
 //! A session is driven through the reactor: one task, one session,
 //! re-polled every round. `SessionTask` is the stackless tier's
-//! exemplar (docs/design/coroutines.md): an explicit state machine
+//! exemplar (docs/reactor/coroutines.md): an explicit state machine
 //! implementing `PollTask` directly -- zero allocation (the events
 //! buffer is reused across rounds), no stacks, deterministic
 //! polling. Business logic that wants straight-line code runs as

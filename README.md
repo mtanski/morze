@@ -3,7 +3,7 @@
 A scale-out distributed storage system written in Rust for databases, AI/ML
 workloads, and general object/file storage.
 
-`morze` combines a thread-per-core `io_uring` storage engine (`snode` + `morze-mdb`), a custom UDP/`AF_XDP` transport (`shinkansen`), optional **RDMA & GPUDirect RDMA** (host-staged fallback unless `dmabuf`/`nvidia-peermem` is active; RDMA throughput is not yet benchmarked in [docs/perf.md](docs/perf.md)), a Raft-coordinated control plane (`cnode`), an LSM-backed distributed filesystem (`lfsnode`), and autonomous erasure-coding repair (`rnode`) -- all in one Rust codebase (ISA-L links into `blocks/ec` builds; `rdma-core` and `libcuda` are opt-in via `dlopen`).
+`morze` combines a thread-per-core `io_uring` storage engine (`snode` + `morze-mdb`), a custom UDP/`AF_XDP` transport (`shinkansen`), optional **RDMA & GPUDirect RDMA** (host-staged fallback unless `dmabuf`/`nvidia-peermem` is active; RDMA throughput is not yet benchmarked in [docs/guides/perf.md](docs/guides/perf.md)), a Raft-coordinated control plane (`cnode`), an LSM-backed distributed filesystem (`lfsnode`), and autonomous erasure-coding repair (`rnode`) -- all in one Rust codebase (ISA-L links into `blocks/ec` builds; `rdma-core` and `libcuda` are opt-in via `dlopen`).
 
 ## What It Supports
 
@@ -17,7 +17,7 @@ workloads, and general object/file storage.
   - Configurable `FlushPolicy`: `durable` (group-commit timer, default 2 ms), `fsync` (per-op), `delayed` (bounded window, default 50 ms), and `none` (ephemeral/benchmarking only).
 - **High-speed networking (control + data plane)**:
   - `shinkansen`: custom UDP (`BatchIoUring` + GSO fair pump) and `AF_XDP` (1:1 queue-per-lane steering, `XDP_USE_SG` multi-buffer) with flow/stream control, credit pacing, and duplicate idempotent request suppression.
-  - **Opt-in RDMA (`--features rdma`)**: single `libibverbs` (`rdma-core`) API supporting hardware **InfiniBand**, hardware **RoCEv2**, and software **SoftRoCE (`rdma_rxe`)** with server-initiated `RDMA_WRITE`/`RDMA_READ`. On `snode`, `GET` reads from registered `laneio` `FixedReadPool` MRs without an extra server copy; `PUT`/`APPEND` pull into pre-registered per-lane `staging_pool` MRs. RDMA throughput is not yet benchmarked in [docs/perf.md](docs/perf.md).
+  - **Opt-in RDMA (`--features rdma`)**: single `libibverbs` (`rdma-core`) API supporting hardware **InfiniBand**, hardware **RoCEv2**, and software **SoftRoCE (`rdma_rxe`)** with server-initiated `RDMA_WRITE`/`RDMA_READ`. On `snode`, `GET` reads from registered `laneio` `FixedReadPool` MRs without an extra server copy; `PUT`/`APPEND` pull into pre-registered per-lane `staging_pool` MRs. RDMA throughput is not yet benchmarked in [docs/guides/perf.md](docs/guides/perf.md).
   - **Opt-in GPUDirect RDMA (`client/gpu-rdma`)**: runtime `dlopen("libcuda.so.1")` (zero compile-time CUDA Toolkit requirement), `dmabuf` (`ibv_reg_dmabuf_mr`) primary path, `nvidia-peermem` fallback, and explicit `Strict` (fail without GPU MR registration) vs `AllowHostStaging` (host-staged fallback) modes.
 - **Client ecosystem**:
   - Rust: `morze-snode-client`, `morze-fs-client`, `morze-gpu-rdma`, `morze-cnode-client`.
@@ -27,7 +27,7 @@ workloads, and general object/file storage.
 
 ## Performance
 
-Measured on a single dev box (Ryzen 9800X3D, Samsung 9100 PRO PCIe 5.0 NVMe `/dev/nvme0n1p4`, native Linux 7.0, MTU 9000). See [docs/perf.md](docs/perf.md) for full baselines and harness caveats.
+Measured on a single dev box (Ryzen 9800X3D, Samsung 9100 PRO PCIe 5.0 NVMe `/dev/nvme0n1p4`, native Linux 7.0, MTU 9000). See [docs/guides/perf.md](docs/guides/perf.md) for full baselines and harness caveats.
 
 ### Single PCIe 5.0 NVMe Drive (4 Lanes)
 
@@ -73,9 +73,9 @@ One storage engine (`ExtentFs` + `morze-mdb` + `UnitManager`) adapts to every me
 
 ## Documentation
 
-- **Development & Build Guide**: [docs/development.md](docs/development.md) (architecture diagrams, repository layout, Bazel/Gazelle and Cargo build/test commands, RDMA/Python/C++ builds)
+- **Development & Build Guide**: [docs/guides/development.md](docs/guides/development.md) (architecture diagrams, repository layout, Bazel/Gazelle and Cargo build/test commands, RDMA/Python/C++ builds)
 - **Full Design Index**: [docs/README.md](docs/README.md)
-- **RDMA & GPUDirect RDMA Design**: [docs/design/rdma.md](docs/design/rdma.md)
-- **Multi-Lane Storage Design**: [docs/design/multi-lane-storage.md](docs/design/multi-lane-storage.md)
-- **Performance Baselines**: [docs/perf.md](docs/perf.md)
+- **RDMA & GPUDirect RDMA Design**: [docs/network/rdma.md](docs/network/rdma.md)
+- **Multi-Lane Storage Design**: [docs/architecture/multi-lane-storage.md](docs/architecture/multi-lane-storage.md)
+- **Performance Baselines**: [docs/guides/perf.md](docs/guides/perf.md)
 - **Wire Protocol**: [docs/network/protocol.md](docs/network/protocol.md)

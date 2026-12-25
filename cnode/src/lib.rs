@@ -1,6 +1,6 @@
 //! Cluster control plane (`cnode`) core library.
 //!
-//! See `docs/design/cnode.md` for architecture, hierarchies, and phased rollout.
+//! See `docs/architecture/cnode.md` for architecture, hierarchies, and phased rollout.
 
 pub mod node;
 pub mod raft_store;

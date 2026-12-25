@@ -651,7 +651,7 @@ A drift test (`config_reference_lists_every_knob`) verifies that every
 5. `peer_max_streams` / `peer_rpc_per_s`: sized to core capacity.
 
 Precedence: built-in default -> profile -> config file -> per-node
-override (`docs/design/platform.md`, section 4.10). Config loaders must
+override (`docs/architecture/platform.md`, section 4.10). Config loaders must
 reject unknown keys.
 
 ## N20. Gates and measurements

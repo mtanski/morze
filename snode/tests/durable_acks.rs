@@ -1,5 +1,5 @@
 //! End-to-end crash durability test (REVIEW.md R11,
-//! docs/design/durable-acks.md section 6):
+//! docs/reactor/durable-acks.md section 6):
 //!
 //! Spawns the real `snode` binary against a small MZEX extent-store
 //! image with `--device` and `--device-flush fsync` / `durable`,

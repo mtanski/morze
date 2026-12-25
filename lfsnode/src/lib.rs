@@ -1,6 +1,6 @@
 //! Sans-IO low-level filesystem metadata engine (`lfsnode`).
 //!
-//! See `docs/design/lfsnode.md` for architecture, non-POSIX semantics,
+//! See `docs/architecture/lfsnode.md` for architecture, non-POSIX semantics,
 //! per-`lease_epoch` WAL rotation, split/merge sharding, and the 5-tier
 //! validation harness.
 

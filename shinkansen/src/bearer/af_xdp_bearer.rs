@@ -1,7 +1,7 @@
 //! `AfXdpBearer`: implements `shinkansen::bearer::Bearer` and
 //! `laneio::Source` on top of the AF_XDP UMEM/ring primitives in
 //! [`super::af_xdp`] and the L2/L3/L4 packet codec in [`super::xdp_pkt`]
-//! (`docs/design/af-xdp.md`, PR 4).
+//! (`docs/network/af-xdp.md`, PR 4).
 //!
 //! Zero-copy RX: `Umem` is backed by `reactor_core::buf::BufArena`, so
 //! `poll_recv_owned` wraps received UMEM frames directly in

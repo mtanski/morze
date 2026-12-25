@@ -11,7 +11,7 @@ These specs model the crash state space explicitly and verify invariants before 
 
 | File | What it models |
 | --- | --- |
-| `extent_store.qnt` | Multi-lane fixed-unit extent store (`docs/design/multi-lane-storage.md`): `M` shards, `K` lanes (`lane = shard % K`) with dynamic `K` restart resharding, `UnitManager` free pool, per-lane SPSC `standby` caches, off-lane `in_discard`, strict `data_fsync -> mdb commit`, strict `durable DELETE -> push -> discard -> free`, and `EpochFence` stale-write rejection. |
+| `extent_store.qnt` | Multi-lane fixed-unit extent store (`docs/architecture/multi-lane-storage.md`): `M` shards, `K` lanes (`lane = shard % K`) with dynamic `K` restart resharding, `UnitManager` free pool, per-lane SPSC `standby` caches, off-lane `in_discard`, strict `data_fsync -> mdb commit`, strict `durable DELETE -> push -> discard -> free`, and `EpochFence` stale-write rejection. |
 
 ## Running
 

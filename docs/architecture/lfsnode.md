@@ -4,7 +4,7 @@ Design for `lfsnode/`, the stateless distributed filesystem metadata layer that
 sits above `cnode` (coordination and Raft) and `snode` (chunk storage).
 
 For application usage and builder recipes, see
-[lfs-client-guide.md](lfs-client-guide.md).
+[../guides/lfs-client.md](../guides/lfs-client.md).
 
 ## 1. Role and architecture
 

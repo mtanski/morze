@@ -10,7 +10,7 @@
 //! reproducer and an intermittent field run shows up in seconds
 //! in-process.
 //!
-//! What it models and what it has found: `docs/design/simulator.md`.
+//! What it models and what it has found: `docs/network/simulator.md`.
 //! The properties it checks on EVERY run (P1 exactly-once, P2 bounded
 //! completion, P3 at-most-once execution, P4 no ID_EXPIRED before the
 //! deadline, P5 repair bounds, P6 drain + admission) are collected
