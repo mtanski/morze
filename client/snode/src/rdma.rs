@@ -1,7 +1,6 @@
 //! Opt-in RDMA data-plane helpers for [`SnodeClient`].
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use cnode::map::{ChunkId, PoolId, ProtectionSpec};
 use morze_rdma::verbs::VerbsBackend;
@@ -17,12 +16,11 @@ use morze_rdma::{
 /// server-initiated RDMA_WRITE (GET) and RDMA_READ (PUT/APPEND), without
 /// granting remote atomics.
 const CLIENT_BIDIR_MR_ACCESS: u32 = MR_ACCESS_REMOTE_WRITE | MR_ACCESS_REMOTE_READ;
-use shinkansen::rpc::dispatch::{Event, Reply};
+use morze_client_core::{poll_call, RpcCallError};
 
 use crate::{
-    decode_u64_reply, now_ms, open_session, read_quorum, write_quorum, SessionKey, SnodeClient,
-    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, POLL_SLEEP_US,
-    POLL_SPIN_ITERS, POLL_YIELD_ITERS,
+    decode_u64_reply, open_session, read_quorum, write_quorum, SessionKey, SnodeClient,
+    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
 };
 
 /// Default threshold in bytes at which callers may prefer RDMA over UDP.
@@ -446,75 +444,24 @@ impl SnodeClient {
             let session = open_session(target.0, target.1, self.port_per_lane)?;
             e.insert(session);
         }
-        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
-        let mut req_id: Option<u64> = None;
-        let mut spin_iters = 0usize;
-        let mut yield_iters = 0usize;
-
-        loop {
-            let now = now_ms();
-            let Some(session) = self.sessions.get_mut(&target) else {
-                return Err(SnodeClientError::Submit(
-                    "session missing during single-target RPC".to_string(),
-                ));
-            };
-            if req_id.is_none() {
-                match session.submit_small(
-                    op,
-                    0,
-                    epoch,
-                    payload,
-                    self.timeout_ms,
-                    now,
-                    idempotent,
-                ) {
-                    Ok(id) => req_id = Some(id),
-                    Err(shinkansen::client::session::SubmitError::Handshake)
-                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {}
-                    Err(e) => {
-                        return Err(SnodeClientError::Submit(format!(
-                            "RPC op {op:#x} submit failed: {e:?}"
-                        )));
-                    }
-                }
-            }
-            for event in session.poll(now) {
-                match event {
-                    Event::HandshakeFailed { reason } => {
-                        self.sessions.remove(&target);
-                        return Err(SnodeClientError::Handshake(format!("{reason:?}")));
-                    }
-                    Event::Completed { request_id, reply } if req_id == Some(request_id) => {
-                        return match reply {
-                            Reply::Ok { body } => Ok(body.to_vec()),
-                            Reply::Err { code, message } => {
-                                Err(SnodeClientError::Rpc { code, message })
-                            }
-                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
-                                Err(SnodeClientError::UnexpectedReply("chunk"))
-                            }
-                        };
-                    }
-                    Event::TimedOut { request_id, .. } if req_id == Some(request_id) => {
-                        self.sessions.remove(&target);
-                        return Err(SnodeClientError::Timeout(self.timeout_ms));
-                    }
-                    _ => {}
-                }
-            }
-            if now >= deadline_ms {
+        let session = self.sessions.get_mut(&target).ok_or_else(|| {
+            SnodeClientError::Submit("session missing during single-target RPC".to_string())
+        })?;
+        match poll_call(session, op, 0, epoch, payload, self.timeout_ms, idempotent) {
+            Ok(body) => Ok(body),
+            Err(RpcCallError::Submit(msg)) => Err(SnodeClientError::Submit(format!(
+                "RPC op {op:#x} submit failed: {msg}"
+            ))),
+            Err(RpcCallError::Rpc { code, message }) => Err(SnodeClientError::Rpc { code, message }),
+            Err(RpcCallError::Timeout(ms)) => {
                 self.sessions.remove(&target);
-                return Err(SnodeClientError::Timeout(self.timeout_ms));
+                Err(SnodeClientError::Timeout(ms))
             }
-            if spin_iters < POLL_SPIN_ITERS {
-                spin_iters += 1;
-                std::hint::spin_loop();
-            } else if yield_iters < POLL_YIELD_ITERS {
-                yield_iters += 1;
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+            Err(RpcCallError::Handshake(msg)) => {
+                self.sessions.remove(&target);
+                Err(SnodeClientError::Handshake(msg))
             }
+            Err(RpcCallError::UnexpectedReply(kind)) => Err(SnodeClientError::UnexpectedReply(kind)),
         }
     }
 
@@ -663,6 +610,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error,
+                last_status_code: None,
             });
         }
     }

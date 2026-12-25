@@ -8,6 +8,8 @@ use cnode::map::ProtectionSpec;
 use cnode::wire::Anchor;
 use lfsnode::model::{DirEntry, DirSettings, FileExtent, Inode, InodeKind};
 
+use morze_snode_client::SnodeClientError;
+
 use crate::{
     fs_prot_to_snode, snode_prot_to_fs, split_path, AppendHandle, AppendOpts, FsClient,
     FsClientError,
@@ -180,7 +182,6 @@ impl FsClientPool {
             Some(c) => c,
             None => {
                 let ino = client.stat(path)?;
-                let _ = client.snode_mut().refresh_map();
                 let entry = CachedFile {
                     size: ino.meta.size,
                     extents: ino.extents,
@@ -193,7 +194,24 @@ impl FsClientPool {
             }
         };
 
-        read_cached_range(&mut client, &file, offset, len)
+        let missing_pool = {
+            let map = client.snode_mut().map();
+            file.extents
+                .iter()
+                .any(|e| e.len > 0 && !map.pools.contains_key(&e.pool_id))
+        };
+        if missing_pool {
+            let _ = client.snode_mut().refresh_map();
+        }
+
+        match read_cached_range(&mut client, &file, offset, len) {
+            Ok(bytes) => Ok(bytes),
+            Err(FsClientError::Snode(ref err)) if should_refresh_map_on_read_err(err) => {
+                let _ = client.snode_mut().refresh_map();
+                read_cached_range(&mut client, &file, offset, len)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Create or replace `path` with `data` (optionally overriding its
@@ -307,6 +325,16 @@ impl FsClientPool {
         let res = self.with_client(|client| client.reencode_file(path, target_protection));
         self.invalidate(path);
         res
+    }
+}
+
+fn should_refresh_map_on_read_err(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::Placement(_)
+        | SnodeClientError::AllReplicasFailed { .. }
+        | SnodeClientError::QuorumNotReached { .. } => true,
+        SnodeClientError::Rpc { code, .. } => *code == morze_snode_client::CODE_STALE_EPOCH,
+        _ => false,
     }
 }
 

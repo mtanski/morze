@@ -91,10 +91,8 @@ fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
 
 fn is_already_exists_err(e: &FsClientError) -> bool {
     match e {
-        FsClientError::Rpc { message, .. } | FsClientError::Fs(message) => {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("already exists") || lower.contains("exists")
-        }
+        FsClientError::Rpc { code, .. } => *code == lfsnode::wire::CODE_ALREADY_EXISTS,
+        FsClientError::Fs(message) => message.to_ascii_lowercase().contains("already exists"),
         _ => false,
     }
 }

@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 lfsnode = { path = "../../lfsnode" }
+morze-client-core = { path = "../core" }
 morze-cnode-client = { path = "../cnode" }
 morze-log = { path = "../../blocks/log" }
 morze-rdma = { path = "../../blocks/rdma", optional = true }

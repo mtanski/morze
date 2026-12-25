@@ -824,6 +824,7 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -969,9 +970,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-client-core"
+version = "0.1.0"
+dependencies = [
+ "shinkansen",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "morze-cnode-client"
 version = "0.1.0"
 dependencies = [
+ "morze-client-core",
  "morze-cnode-proto",
  "serde",
  "serde_json",
@@ -1040,6 +1050,7 @@ dependencies = [
  "cnode",
  "diskio",
  "lfsnode",
+ "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-log",

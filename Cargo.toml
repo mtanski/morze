@@ -8,6 +8,7 @@ members = [
     "blocks/placement",
     "blocks/rdma",
     "client/cnode",
+    "client/core",
     "client/fs",
     "client/gpu-rdma",
     "client/lang/ffi",

@@ -129,8 +129,9 @@ impl LogManifestStore for LfsManifestStore {
 fn is_fs_not_found(err: &FsClientError) -> bool {
     match err {
         FsClientError::NotFound(_) => true,
-        FsClientError::Rpc { code, message } => {
-            *code == 0x10 || message.to_ascii_lowercase().contains("not found")
+        FsClientError::Rpc { code, .. } => {
+            *code == lfsnode::wire::CODE_NOT_FOUND
+                || *code == shinkansen::rpc::dispatch::CODE_NOT_FOUND
         }
         _ => false,
     }

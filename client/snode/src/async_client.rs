@@ -94,6 +94,7 @@ struct OpState {
     max_len: u64,
     degraded: bool,
     last_error: String,
+    last_status_code: Option<u16>,
     priority_rpc_error: Option<(u16, String)>,
     not_found_error: Option<(u16, String)>,
     versioned_reads: Vec<((u64, u32), Vec<u8>)>,
@@ -104,6 +105,7 @@ struct OpState {
 impl OpState {
     fn record_rpc_error(&mut self, code: u16, message: String) {
         self.degraded = true;
+        self.last_status_code = Some(code);
         if code == CODE_STALE_EPOCH {
             self.last_error = format!("stale epoch (code={code:#x})");
             return;
@@ -154,12 +156,14 @@ impl OpState {
             SnodeClientError::AllReplicasFailed {
                 chunk_id: self.chunk_id,
                 last_error,
+                last_status_code: self.last_status_code,
             }
         } else {
             SnodeClientError::QuorumNotReached {
                 acked: self.acked,
                 need: self.need,
                 last_error,
+                last_status_code: self.last_status_code,
             }
         }
     }
@@ -181,6 +185,7 @@ impl OpState {
                     None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                         chunk_id: self.chunk_id,
                         last_error: self.last_error.clone(),
+                        last_status_code: self.last_status_code,
                     }),
                 }
             }
@@ -189,6 +194,7 @@ impl OpState {
                 None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                     chunk_id: self.chunk_id,
                     last_error: self.last_error.clone(),
+                    last_status_code: self.last_status_code,
                 }),
             },
             OpKind::GetEc { k, m } => match RsCodec::new(k, m) {
@@ -470,6 +476,7 @@ impl AsyncSnodeClient {
                         acked: 0,
                         need,
                         last_error,
+                        last_status_code: None,
                     });
                 }
 
@@ -491,6 +498,7 @@ impl AsyncSnodeClient {
                         max_len: 0,
                         degraded: target_count < full_n || remaining < target_count,
                         last_error,
+                        last_status_code: None,
                         priority_rpc_error: None,
                         not_found_error: None,
                         versioned_reads: Vec::new(),
@@ -834,6 +842,7 @@ impl AsyncSnodeClient {
                 acked: 0,
                 need,
                 last_error,
+                last_status_code: None,
             });
         }
 
@@ -860,6 +869,7 @@ impl AsyncSnodeClient {
                 max_len: 0,
                 degraded: target_count < full_n || remaining < target_count,
                 last_error,
+                last_status_code: None,
                 priority_rpc_error: None,
                 not_found_error: None,
                 versioned_reads: Vec::new(),

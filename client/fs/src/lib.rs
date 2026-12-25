@@ -21,12 +21,11 @@ use lfsnode::wire::{
     FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_STATUS,
 };
 use lfsnode::{check_cluster, CnodeCoordClient, FsckIssue, FsckReport, SnodeShardStore};
+use morze_client_core::{open_udp_session, poll_call, RpcCallError};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_snode_client::{SnodeClient, SnodeClientError};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
-use shinkansen::rpc::dispatch::{Event, Reply};
-use shinkansen::transport::Budget;
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -1649,86 +1648,25 @@ impl FsClient {
         payload: &[u8],
     ) -> Result<Vec<u8>, FsClientError> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.sessions.entry(addr) {
-            let session = open_session(addr)?;
+            let session =
+                open_udp_session(addr, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None)?;
             e.insert(session);
         }
         let session = self.sessions.get_mut(&addr).expect("session inserted");
 
-        let start_ms = now_ms();
-        let deadline_ms = start_ms.saturating_add(self.timeout_ms);
-        let mut req_id: Option<u64> = None;
-        let mut stream_buf: Vec<u8> = Vec::new();
-        let mut spins: u32 = 0;
-        loop {
-            let now = now_ms();
-            if req_id.is_none() {
-                let res = if payload.len() > 8192 {
-                    session.submit_stream_idempotent(
-                        op,
-                        0,
-                        0,
-                        payload,
-                        self.timeout_ms,
-                        now,
-                        false,
-                    )
-                } else {
-                    session.submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
-                };
-                match res {
-                    Ok(id) => req_id = Some(id),
-                    Err(shinkansen::client::session::SubmitError::Handshake)
-                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {}
-                    Err(e) => return Err(FsClientError::Submit(format!("{e:?}"))),
-                }
-            }
-            for event in session.poll(now) {
-                match event {
-                    Event::Completed { request_id, reply } if Some(request_id) == req_id => {
-                        match reply {
-                            Reply::Ok { body } => return Ok(body.to_vec()),
-                            Reply::Err { code, message } => {
-                                return Err(FsClientError::Rpc { code, message });
-                            }
-                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
-                                return Err(FsClientError::UnexpectedReply("chunk"));
-                            }
-                        }
-                    }
-                    Event::StreamChunk {
-                        request_id, reply, ..
-                    } if Some(request_id) == req_id => match reply {
-                        Reply::Ok { body } | Reply::Chunk { body } => {
-                            stream_buf.extend_from_slice(&body);
-                        }
-                        Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
-                            return Err(FsClientError::Rpc { code, message });
-                        }
-                    },
-                    Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
-                        return Ok(stream_buf);
-                    }
-                    Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
-                        self.sessions.remove(&addr);
-                        return Err(FsClientError::Timeout(self.timeout_ms));
-                    }
-                    Event::HandshakeFailed { reason } => {
-                        self.sessions.remove(&addr);
-                        return Err(FsClientError::Handshake(format!("{reason:?}")));
-                    }
-                    _ => {}
-                }
-            }
-            if now >= deadline_ms {
+        match poll_call(session, op, 0, 0, payload, self.timeout_ms, false) {
+            Ok(body) => Ok(body),
+            Err(RpcCallError::Timeout(ms)) => {
                 self.sessions.remove(&addr);
-                return Err(FsClientError::Timeout(self.timeout_ms));
+                Err(FsClientError::Timeout(ms))
             }
-            if spins < 64 {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::sleep(Duration::from_micros(50));
+            Err(RpcCallError::Handshake(msg)) => {
+                self.sessions.remove(&addr);
+                Err(FsClientError::Handshake(msg))
             }
+            Err(RpcCallError::Submit(msg)) => Err(FsClientError::Submit(msg)),
+            Err(RpcCallError::Rpc { code, message }) => Err(FsClientError::Rpc { code, message }),
+            Err(RpcCallError::UnexpectedReply(kind)) => Err(FsClientError::UnexpectedReply(kind)),
         }
     }
 }
@@ -1769,40 +1707,19 @@ fn is_rollover_on_degraded_err(err: &SnodeClientError) -> bool {
 
 fn is_not_found_snode_err(err: &SnodeClientError) -> bool {
     match err {
-        SnodeClientError::AllReplicasFailed { last_error, .. }
+        SnodeClientError::AllReplicasFailed {
+            last_status_code, ..
+        }
         | SnodeClientError::QuorumNotReached {
             acked: 0,
-            last_error,
+            last_status_code,
             ..
-        } => {
-            last_error.contains("not found") || last_error.contains("NotFound")
-        }
+        } => *last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND),
         SnodeClientError::Rpc { code, .. } => {
             *code == shinkansen::rpc::dispatch::CODE_NOT_FOUND
         }
         _ => false,
     }
-}
-
-fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, FsClientError> {
-    let bind_addr: SocketAddr = if target.ip().is_loopback() {
-        if target.is_ipv6() {
-            "[::1]:0".parse().expect("valid ipv6 loopback")
-        } else {
-            "127.0.0.1:0".parse().expect("valid ipv4 loopback")
-        }
-    } else if target.is_ipv6() {
-        "[::]:0".parse().expect("valid ipv6 unspecified")
-    } else {
-        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
-    };
-
-    let bearer = BatchIoUring::bind(bind_addr, FRAME_SIZE)?;
-    Ok(Session::client(
-        bearer,
-        Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
-        target,
-    ))
 }
 
 fn split_path(path: &str) -> Result<Vec<&str>, FsClientError> {

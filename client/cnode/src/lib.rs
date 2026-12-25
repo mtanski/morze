@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cnode::kv::{KvEntry, LeaseRecord};
 use cnode::map::{
@@ -18,15 +17,15 @@ use cnode::wire::{
     MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
     OP_LEASE_LIST, OP_PROPOSE, OP_STATUS,
 };
+use morze_client_core::{bind_addr_for, open_udp_session, poll_call, RpcCallError};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
-use shinkansen::rpc::dispatch::{Event, Reply};
-use shinkansen::transport::Budget;
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 8;
 const DEFAULT_MTU: usize = 4096;
+const FRAME_SIZE: usize = 65_507;
 
 #[derive(Debug, Error)]
 pub enum CnodeClientError {
@@ -113,13 +112,19 @@ impl CnodeClient {
     /// Query status from the current leader (or next responsive peer).
     pub fn status(&mut self) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_leader(OP_STATUS, &[])?;
-        CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+        let status =
+            CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        check_protocol_version(status.protocol_version)?;
+        Ok(status)
     }
 
     /// Query status directly from a specific `cnode` address.
     pub fn status_at(&mut self, addr: SocketAddr) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_addr(addr, OP_STATUS, &[])?;
-        CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+        let status =
+            CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        check_protocol_version(status.protocol_version)?;
+        Ok(status)
     }
 
     /// Fetch the cluster topology map from the leader.
@@ -209,7 +214,10 @@ impl CnodeClient {
         } else if body.is_empty() {
             Ok(0)
         } else {
-            Ok(serde_json::from_slice(&body)?)
+            Err(CnodeClientError::Proto(format!(
+                "unexpected propose reply length: {} bytes (expected 0 or 8)",
+                body.len()
+            )))
         }
     }
 
@@ -345,104 +353,25 @@ impl CnodeClient {
             self.target_addr = addr;
         }
 
-        let start_ms = now_ms();
-        let deadline_ms = start_ms.saturating_add(self.timeout_ms);
-        let mut req_id: Option<u64> = None;
-        let mut stream_buf: Vec<u8> = Vec::new();
-        loop {
-            let now = now_ms();
-            if req_id.is_none() {
-                let res = if payload.len() > 8192 {
-                    self.session.submit_stream_idempotent(
-                        op,
-                        0,
-                        0,
-                        payload,
-                        self.timeout_ms,
-                        now,
-                        false,
-                    )
-                } else {
-                    self.session
-                        .submit_small(op, 0, 0, payload, self.timeout_ms, now, false)
-                };
-                match res {
-                    Ok(id) => req_id = Some(id),
-                    Err(shinkansen::client::session::SubmitError::Handshake)
-                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {
-                        // Handshake or flow credit may still be settling; poll and retry.
-                    }
-                    Err(e) => {
-                        return Err(CnodeClientError::Submit(format!("{e:?}")));
-                    }
-                }
+        poll_call(&mut self.session, op, 0, 0, payload, self.timeout_ms, false).map_err(|err| {
+            match err {
+                RpcCallError::Submit(msg) => CnodeClientError::Submit(msg),
+                RpcCallError::Rpc { code, message } => CnodeClientError::Rpc { code, message },
+                RpcCallError::Timeout(ms) => CnodeClientError::Timeout(ms),
+                RpcCallError::Handshake(msg) => CnodeClientError::Handshake(msg),
+                RpcCallError::UnexpectedReply(kind) => CnodeClientError::UnexpectedReply(kind),
             }
-            for event in self.session.poll(now) {
-                match event {
-                    Event::Completed { request_id, reply } if Some(request_id) == req_id => {
-                        match reply {
-                            Reply::Ok { body } => return Ok(body.to_vec()),
-                            Reply::Err { code, message } => {
-                                return Err(CnodeClientError::Rpc { code, message });
-                            }
-                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
-                                return Err(CnodeClientError::UnexpectedReply("chunk"));
-                            }
-                        }
-                    }
-                    Event::StreamChunk {
-                        request_id, reply, ..
-                    } if Some(request_id) == req_id => match reply {
-                        Reply::Ok { body } | Reply::Chunk { body } => {
-                            stream_buf.extend_from_slice(&body);
-                        }
-                        Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
-                            return Err(CnodeClientError::Rpc { code, message });
-                        }
-                    },
-                    Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
-                        return Ok(stream_buf);
-                    }
-                    Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
-                        return Err(CnodeClientError::Timeout(self.timeout_ms));
-                    }
-                    Event::HandshakeFailed { reason } => {
-                        return Err(CnodeClientError::Handshake(format!("{reason:?}")));
-                    }
-                    _ => {}
-                }
-            }
-            if now >= deadline_ms {
-                return Err(CnodeClientError::Timeout(self.timeout_ms));
-            }
-            std::thread::sleep(Duration::from_micros(500));
-        }
+        })
     }
 }
 
 fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, CnodeClientError> {
-    let bind_addr: SocketAddr = if target.ip().is_loopback() {
-        if target.is_ipv6() {
-            "[::1]:0".parse().expect("valid ipv6 loopback")
-        } else {
-            "127.0.0.1:0".parse().expect("valid ipv4 loopback")
-        }
-    } else if target.is_ipv6() {
-        "[::]:0".parse().expect("valid ipv6 unspecified")
-    } else {
-        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
-    };
-
-    let bearer = BatchIoUring::bind(bind_addr, 65_507)
+    let bind_addr = bind_addr_for(target);
+    open_udp_session(target, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None)
         .map_err(|source| CnodeClientError::Bind {
             addr: bind_addr,
             source,
-        })?;
-    Ok(Session::client(
-        bearer,
-        Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
-        target,
-    ))
+        })
 }
 
 /// Extract an optional `SocketAddr` leader hint from a `CODE_NOT_LEADER` error message.
@@ -453,13 +382,6 @@ fn parse_leader_hint(msg: &str) -> Option<SocketAddr> {
         }
     }
     None
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// Verify that a peer's reported `protocol_version` matches [`MORZE_PROTOCOL_VERSION`].

@@ -12,13 +12,14 @@ pub use rdma::{RdmaClientConfig, RdmaClientState, RemoteMrSlice};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
 use cnode::placement::{
     chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget,
 };
 use cnode::wire::Anchor;
+use morze_client_core::{open_udp_session, poll_call, PollBackoff, RpcCallError};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::{
     decode_stripe, encode_stripe, parse_shard_header, reconstruct_missing_shards, EcCodec, EcError,
@@ -27,7 +28,6 @@ use morze_ec::{
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply};
-use shinkansen::transport::Budget;
 use thiserror::Error;
 
 /// Pool-aware PUT: `[pool_id: u32 LE][chunk_id: 16B LE][data...]` -> empty OK.
@@ -55,10 +55,7 @@ pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 65_507;
 pub(crate) const PLACEMENT_CACHE_CAP: usize = 16;
-const POLL_SPIN_ITERS: usize = 2048;
 const POLL_CLOCK_STRIDE: usize = 128;
-const POLL_YIELD_ITERS: usize = 64;
-const POLL_SLEEP_US: u64 = 50;
 
 #[derive(Debug, Error)]
 pub enum SnodeClientError {
@@ -94,11 +91,13 @@ pub enum SnodeClientError {
         acked: usize,
         need: usize,
         last_error: String,
+        last_status_code: Option<u16>,
     },
     #[error("all replicas failed for chunk {chunk_id:#x}: {last_error}")]
     AllReplicasFailed {
         chunk_id: ChunkId,
         last_error: String,
+        last_status_code: Option<u16>,
     },
     #[error("erasure coding error: {0}")]
     Ec(#[from] EcError),
@@ -313,6 +312,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -360,6 +360,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -445,6 +446,7 @@ impl SnodeClient {
                         acked: 0,
                         need,
                         last_error,
+                        last_status_code: None,
                     });
                 }
                 op_states.push(PipelinedOpState {
@@ -453,6 +455,7 @@ impl SnodeClient {
                     max_len: 0,
                     stale: false,
                     last_error,
+                    last_status_code: None,
                     priority_rpc_error: None,
                     payload,
                 });
@@ -464,8 +467,7 @@ impl SnodeClient {
 
             let deadline_ms = now_ms().saturating_add(self.timeout_ms);
             let mut now = now_ms();
-            let mut spin_iters: usize = 0;
-            let mut yield_iters: usize = 0;
+            let mut backoff = PollBackoff::new();
             let mut clock_tick: usize = 0;
 
             'poll: loop {
@@ -659,6 +661,7 @@ impl SnodeClient {
                             acked: op.acked,
                             need,
                             last_error: op.last_error.clone(),
+                            last_status_code: op.last_status_code,
                         });
                     }
                 }
@@ -685,20 +688,13 @@ impl SnodeClient {
                                 acked: op.acked,
                                 need,
                                 last_error,
+                                last_status_code: op.last_status_code,
                             });
                         }
                     }
                 }
 
-                if spin_iters < POLL_SPIN_ITERS {
-                    spin_iters += 1;
-                    std::hint::spin_loop();
-                } else if yield_iters < POLL_YIELD_ITERS {
-                    yield_iters += 1;
-                    std::thread::yield_now();
-                    clock_tick = 0;
-                } else {
-                    std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+                if backoff.wait() {
                     clock_tick = 0;
                 }
             }
@@ -748,6 +744,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -789,6 +786,7 @@ impl SnodeClient {
             return Err(SnodeClientError::AllReplicasFailed {
                 chunk_id,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -829,6 +827,7 @@ impl SnodeClient {
             return Err(SnodeClientError::AllReplicasFailed {
                 chunk_id,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -862,6 +861,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error: result.last_error,
+                last_status_code: result.last_status_code,
             });
         }
     }
@@ -948,6 +948,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error,
+                last_status_code: None,
             });
         }
     }
@@ -1029,6 +1030,7 @@ impl SnodeClient {
                 acked: have,
                 need,
                 last_error,
+                last_status_code: None,
             });
         }
     }
@@ -1099,6 +1101,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error,
+                last_status_code: None,
             });
         }
     }
@@ -1289,6 +1292,7 @@ impl SnodeClient {
                     return Err(SnodeClientError::AllReplicasFailed {
                         chunk_id,
                         last_error: "no healthy replica found for repair".to_string(),
+                        last_status_code: None,
                     });
                 };
                 let mut repaired = 0usize;
@@ -1461,98 +1465,19 @@ impl SnodeClient {
             e.insert(session);
         }
         let session = self.sessions.get_mut(&addr).expect("session initialized");
-
-        let is_stream = payload.len() > 8192;
-        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
-        let mut req_id: Option<u64> = None;
-        let mut stream_buf: Vec<u8> = Vec::new();
-        let mut now = now_ms();
-        let mut spin_iters: usize = 0;
-        let mut yield_iters: usize = 0;
-        let mut clock_tick: usize = 0;
-
-        loop {
-            if clock_tick == 0 {
-                now = now_ms();
-            }
-            clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
-            if req_id.is_none() {
-                let res = if is_stream {
-                    session.submit_stream_idempotent(
-                        op,
-                        0,
-                        epoch,
-                        payload,
-                        self.timeout_ms,
-                        now,
-                        true,
-                    )
-                } else {
-                    session.submit_small(op, 0, epoch, payload, self.timeout_ms, now, true)
-                };
-                match res {
-                    Ok(id) => req_id = Some(id),
-                    Err(shinkansen::client::session::SubmitError::Handshake)
-                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {
-                        // Handshake or flow credit may still be settling; poll and retry.
-                    }
-                    Err(e) => {
-                        return Err(SnodeClientError::Submit(format!("{e:?}")));
-                    }
-                }
-            }
-            for event in session.poll(now) {
-                match event {
-                    Event::Completed { request_id, reply } if Some(request_id) == req_id => {
-                        match reply {
-                            Reply::Ok { body } => return Ok(body.to_vec()),
-                            Reply::Err { code, message } => {
-                                return Err(SnodeClientError::Rpc { code, message });
-                            }
-                            Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
-                                return Err(SnodeClientError::UnexpectedReply("chunk"));
-                            }
-                        }
-                    }
-                    Event::StreamChunk {
-                        request_id, reply, ..
-                    } if Some(request_id) == req_id => match reply {
-                        Reply::Ok { body } | Reply::Chunk { body } => {
-                            stream_buf.extend_from_slice(&body);
-                        }
-                        Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
-                            return Err(SnodeClientError::Rpc { code, message });
-                        }
-                    },
-                    Event::StreamCompleted { request_id, .. } if Some(request_id) == req_id => {
-                        return Ok(stream_buf);
-                    }
-                    Event::TimedOut { request_id, .. } if Some(request_id) == req_id => {
-                        self.sessions.remove(&addr);
-                        return Err(SnodeClientError::Timeout(self.timeout_ms));
-                    }
-                    Event::HandshakeFailed { reason } => {
-                        self.sessions.remove(&addr);
-                        return Err(SnodeClientError::Handshake(format!("{reason:?}")));
-                    }
-                    _ => {}
-                }
-            }
-            if now >= deadline_ms {
+        match poll_call(session, op, 0, epoch, payload, self.timeout_ms, true) {
+            Ok(body) => Ok(body),
+            Err(RpcCallError::Submit(msg)) => Err(SnodeClientError::Submit(msg)),
+            Err(RpcCallError::Rpc { code, message }) => Err(SnodeClientError::Rpc { code, message }),
+            Err(RpcCallError::Timeout(ms)) => {
                 self.sessions.remove(&addr);
-                return Err(SnodeClientError::Timeout(self.timeout_ms));
+                Err(SnodeClientError::Timeout(ms))
             }
-            if spin_iters < POLL_SPIN_ITERS {
-                spin_iters += 1;
-                std::hint::spin_loop();
-            } else if yield_iters < POLL_YIELD_ITERS {
-                yield_iters += 1;
-                std::thread::yield_now();
-                clock_tick = 0;
-            } else {
-                std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
-                clock_tick = 0;
+            Err(RpcCallError::Handshake(msg)) => {
+                self.sessions.remove(&addr);
+                Err(SnodeClientError::Handshake(msg))
             }
+            Err(RpcCallError::UnexpectedReply(kind)) => Err(SnodeClientError::UnexpectedReply(kind)),
         }
     }
 
@@ -1618,8 +1543,7 @@ impl SnodeClient {
         let is_stream = payload.len() > 8192;
         let deadline_ms = now_ms().saturating_add(self.timeout_ms);
         let mut now = now_ms();
-        let mut spin_iters: usize = 0;
-        let mut yield_iters: usize = 0;
+        let mut backoff = PollBackoff::new();
         let mut clock_tick: usize = 0;
 
         loop {
@@ -1794,15 +1718,7 @@ impl SnodeClient {
                 return result;
             }
 
-            if spin_iters < POLL_SPIN_ITERS {
-                spin_iters += 1;
-                std::hint::spin_loop();
-            } else if yield_iters < POLL_YIELD_ITERS {
-                yield_iters += 1;
-                std::thread::yield_now();
-                clock_tick = 0;
-            } else {
-                std::thread::sleep(Duration::from_micros(POLL_SLEEP_US));
+            if backoff.wait() {
                 clock_tick = 0;
             }
         }
@@ -1815,12 +1731,14 @@ struct FanoutResult {
     stale: bool,
     degraded: bool,
     last_error: String,
+    last_status_code: Option<u16>,
     priority_rpc_error: Option<(u16, String)>,
 }
 
 impl FanoutResult {
     fn record_rpc_error(&mut self, code: u16, message: String) {
         self.degraded = true;
+        self.last_status_code = Some(code);
         if code == CODE_STALE_EPOCH {
             self.stale = true;
             self.last_error = format!("stale epoch (code={code:#x})");
@@ -1839,12 +1757,14 @@ struct PipelinedOpState {
     max_len: u64,
     stale: bool,
     last_error: String,
+    last_status_code: Option<u16>,
     priority_rpc_error: Option<(u16, String)>,
     payload: Vec<u8>,
 }
 
 impl PipelinedOpState {
     fn record_rpc_error(&mut self, code: u16, message: String) {
+        self.last_status_code = Some(code);
         if code == CODE_STALE_EPOCH {
             self.stale = true;
             self.last_error = format!("stale epoch (code={code:#x})");
@@ -2145,31 +2065,18 @@ pub(crate) fn open_session(
     port_per_lane: bool,
 ) -> Result<Session<BatchIoUring>, SnodeClientError> {
     let dest = route_session_addr(target, lane_id, port_per_lane);
-    let bind_addr: SocketAddr = if dest.ip().is_loopback() {
-        if dest.is_ipv6() {
-            "[::1]:0".parse().expect("valid ipv6 loopback")
-        } else {
-            "127.0.0.1:0".parse().expect("valid ipv4 loopback")
-        }
-    } else if dest.is_ipv6() {
-        "[::]:0".parse().expect("valid ipv6 unspecified")
+    let bind_addr = morze_client_core::bind_addr_for(dest);
+    let lane = if port_per_lane {
+        None
     } else {
-        "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+        Some(lane_id as usize)
     };
-
-    let bearer = BatchIoUring::bind(bind_addr, 65_507).map_err(|source| SnodeClientError::Bind {
-        addr: bind_addr,
-        source,
-    })?;
-    let mut session = Session::client(
-        bearer,
-        Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU),
-        dest,
-    );
-    if !port_per_lane {
-        session.set_target_lane(lane_id as usize);
-    }
-    Ok(session)
+    open_udp_session(dest, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, 65_507, lane).map_err(|source| {
+        SnodeClientError::Bind {
+            addr: bind_addr,
+            source,
+        }
+    })
 }
 
 pub(crate) fn initial_write_seq() -> u32 {
