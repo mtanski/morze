@@ -5,7 +5,7 @@ low-level filesystem (`lfsnode`, `client/fs`) and durable log (`blocks/log` /
 `morze-log`).
 
 For internal server architecture see [lfsnode.md](lfsnode.md).
-For durable log wire framing and fencing see [blocks-log.md](blocks-log.md).
+For durable log wire framing and fencing see [../blocks/log.md](../blocks/log.md).
 
 ## 1. Non-POSIX Contract and Layering
 

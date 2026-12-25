@@ -1,6 +1,6 @@
 //! Protocol, map, placement, and KV definitions for `cnode`.
 //!
-//! See `docs/design/cnode.md` for architecture, hierarchies, and phased rollout.
+//! See `docs/architecture/cnode.md` for architecture, hierarchies, and phased rollout.
 
 #[cfg(bazel)]
 pub use cnode_capnp;

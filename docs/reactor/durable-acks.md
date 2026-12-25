@@ -33,7 +33,7 @@ Under `Delayed`:
 
 All modes enforce strict `data_fsync -> meta_sync` ordering so metadata
 never points to unpersisted data extents. See
-[blocks-mdb.md](blocks-mdb.md) section 3 and `models/snode/flush.qnt`.
+[../blocks/mdb.md](../blocks/mdb.md) section 3 and `models/snode/flush.qnt`.
 
 ## 2. The Acked = Durable Contract
 

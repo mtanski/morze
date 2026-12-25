@@ -200,4 +200,4 @@ hand-writing complex wire protocols and driver loops.
 
 - Protocol underneath: [design.md](design.md) (sections N9 and N10).
 - Shared fan-out code: `px-groups`.
-- SPDK environment: [../design/dev-environment.md](../design/dev-environment.md), section 1.
+- SPDK environment: [../guides/dev-environment.md](../guides/dev-environment.md), section 1.

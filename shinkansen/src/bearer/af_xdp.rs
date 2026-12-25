@@ -1,5 +1,5 @@
 //! Linux AF_XDP UMEM allocator, lockless Fill/Completion/RX/TX ring
-//! wrappers, and bind-time capability probe (`docs/design/af-xdp.md`).
+//! wrappers, and bind-time capability probe (`docs/network/af-xdp.md`).
 //!
 //! This module provides the low-level AF_XDP primitives (PR 3). PR 4
 //! layers `AfXdpBearer` (`impl Bearer` + `impl laneio::Source`) and

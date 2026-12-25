@@ -11,7 +11,7 @@
 ///   - `EpochFence` (`map_epoch` monotonic advance + stale write rejection)
 ///
 /// Mirrors:
-///   - `docs/design/multi-lane-storage.md`
+///   - `docs/architecture/multi-lane-storage.md`
 module extent_store {
   // ---- Bounded model parameters ----
   pure val NUM_SHARDS: int = 4

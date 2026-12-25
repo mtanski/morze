@@ -1,7 +1,7 @@
 # `blocks/log` Quint Models
 
 Formal model for the `blocks/log` replicated append-only log design
-([../../docs/design/blocks-log.md](../../docs/design/blocks-log.md)).
+([../../docs/blocks/log.md](../../docs/blocks/log.md)).
 
 ## Specs
 

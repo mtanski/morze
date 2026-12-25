@@ -165,7 +165,7 @@ memory of `laneio::FixedReadPool` (`laneio/src/fixed_bufs.rs`) with
   by NVMe. On `PUT` and `APPEND`, payloads are pulled via `IBV_WR_RDMA_READ`
   into pre-registered per-lane `staging_pool` slots (32 slots x 256 KiB per
   lane by default) before writing extents. RDMA throughput is not yet
-  benchmarked in `docs/perf.md`.
+  benchmarked in `docs/guides/perf.md`.
 - Each staging slot is checked out per op and returned to `staging_pool` on
   completion or error/QP eviction.
 

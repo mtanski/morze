@@ -1,6 +1,6 @@
 //! Drive capability advertisement and `map_epoch` fencing types.
 //!
-//! See `docs/design/multi-lane-storage.md` Section 2.
+//! See `docs/architecture/multi-lane-storage.md` Section 2.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

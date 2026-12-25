@@ -119,7 +119,7 @@ Callers that need raw `request_id` control or custom polling use
 
 Business logic that must suspend (client workflows, handlers calling
 upstream, stream producers) runs as stackful fibers over the session
-(docs/design/coroutines.md).
+(docs/reactor/coroutines.md).
 
 - **`SessionBridge`** is one task per session. It drains submit chains,
   demuxes completions into per-fiber result slots, retries credits,

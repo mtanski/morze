@@ -99,6 +99,26 @@ Measured on a 160-rack, 61.44 TB enterprise NVMe cluster (`drive_afr = 2%`, `reb
 
 Takeaway: **You cannot widen a stripe to `N = 91..136` and keep >9 nines of permanent durability unless you simultaneously diversify permanent `fw` / batch cohorts (`D_fw >= ceil(N / floor(t_min / 3))`)** or enforce multi-week staged canary firmware rollouts that cut correlated cohort AFR by >=10x.
 
+### Overlapping Failure-Domain Matrix
+
+Orthogonal layers cut across the same physical drives independently:
+
+```text
+                       rack-0       rack-1       rack-2       rack-3
+                     +------------+------------+------------+------------+
+  pdu-A (power)      | d0  [fw-0] | d2  [fw-1] |            |            |
+                     | d1  [fw-2] | d3  [fw-0] |            |            |
+                     +------------+------------+------------+------------+
+  pdu-B (power)      |            |            | d4  [fw-3] | d6  [fw-1] |
+                     |            |            | d5  [fw-2] | d7  [fw-3] |
+                     +------------+------------+------------+------------+
+                       <-- crah-0 (cooling) --> <-- crah-1 (cooling) -->
+
+  Stripe width N = 136 (ulrc:120:8:8, t_min = 9):
+    16 fw cohorts -> ceil(136/16) = 9 shards/cohort -> eff_tol = 1 -> DUR_9S =  4.78
+    48 fw cohorts -> ceil(136/48) = 3 shards/cohort -> eff_tol = 3 -> DUR_9S = 10.82
+```
+
 ## 4. Standardized Choice-Code Ladder & Quantitative Tradeoffs
 
 Morze standardizes on **three production protection families** over `GF(2^8)` (`N <= 255`), all backed by Intel ISA-L (`ec_encode_data` for Cauchy Reed-Solomon global parities and `xor_gen` / `xor_parity` for pure-XOR local parities):
@@ -112,6 +132,34 @@ Morze standardizes on **three production protection families** over `GF(2^8)` (`
   |   3.00x, 1x repair    |     |   1.33-1.50x, K<=12  |    |   1.23-1.31x, ~9x XOR    |    |   1.13-1.14x, ~16-18x XOR  |
   +-----------------------+     +----------------------+    +--------------------------+    +----------------------------+
                                      Crossover: K > 12           Crossover: K >= 64 (ONLY for streaming / full-stripe)
+```
+
+### Code-Selection Decision Tree
+
+```text
+  Workload / Pool
+     |
+     +-- Hot / WAL / Meta / payload < 1 MiB (or < 9 domains)?
+     |      +--> YES --> rep:3:2  (3.00x, 1x repair, lowest tail latency)
+     |
+     +-- NO (payload >= 1-4 MiB, bulk or cold data)
+            |
+            +-- Fewer than 24 failure domains?
+            |      +--> YES --> RS (rs:6:3 .. rs:12:4, MDS-optimal, NEVER K > 12)
+            |
+            +-- NO (>= 24 failure domains)
+                   |
+                   +-- Random point-reads required (2.5% spike AVG_RD <= 1.45x)?
+                   |      +--> YES --> Warm ULRC (ulrc:16:2:3 .. ulrc:48:6:5)
+                   |                   (1.20-1.31x, 9-12x pure-XOR repair)
+                   |
+                   +-- NO (cold sequential / full-stripe streaming, HDD/SMR/QLC)
+                          +--> Cold Wide ULRC (ulrc:48:3:4 .. ulrc:120:6:5)
+                               (1.09-1.15x, 16-22x pure-XOR repair, >= 48 fw)
+                                 |
+                                 +-- N > racks or oversubscribed spine?
+                                        +--> Enable UniLRC rack:c (c <= t_min)
+                                             + pod/rack-local rnode workers
 ```
 
 ### Exact Transition Crossover Points
@@ -154,6 +202,25 @@ Measured on a 160-rack, 61.44 TB enterprise NVMe cluster (`drive_afr = 2%`, `reb
 
 ### How Uniform Cauchy LRC & UniLRC Work (`blocks/ec/src/ulrc.rs`)
 
+Concrete layout for `ulrc:6:2:2` (`N = 10` total shards, `t_min = g + 1 = 3`, max erasures `l + g = 4`):
+
+```text
+  Group 0 (pure XOR: L0 = D0^D1^D2^G0)     Group 1 (pure XOR: L1 = D3^D4^D5^G1)
+  +----+----+----+----+----+               +----+----+----+----+----+
+  | D0 | D1 | D2 | G0 | L0 |               | D3 | D4 | D5 | G1 | L1 |
+  +----+----+----+----+----+               +----+----+----+----+----+
+                   ^                                        ^
+                   +-- Global Cauchy parity G0 (folded!)    +-- G1 (folded!)
+
+  Case A: 1 shard lost (D1 OR G0 OR L0)
+    Read ONLY 4 siblings in Group 0 --> pure XOR (xor_gen) --> repaired!
+    (Group 1 is NEVER touched; works identically for data AND global shards.)
+
+  Case B: 2 shards lost in Group 0 (e.g. D0 + D1)
+    Local XOR cannot solve 2 unknowns --> fall back to global Cauchy RS
+    using G0, G1 + surviving data/local shards (survives up to t_min = 3).
+```
+
 1. **Global parities (`G` shards):** Computed over the `K` data shards with an explicit Cauchy matrix using Intel ISA-L `ec_encode_data` (SIMD AVX2/AVX-512/NEON accelerated).
 2. **Uniform local parities (`L` shards):** All `K + G` symbols (both data **and** global parities) are partitioned uniformly into `L` disjoint local groups of size `ceil((K + G) / L)` or `floor((K + G) / L)`. Each local group gets 1 pure-XOR local parity computed via Intel ISA-L `xor_gen` / `xor_parity`.
 3. **Two-pass reconstruction (`UniformCauchyLrcCodec::reconstruct`):**
@@ -180,6 +247,21 @@ Live `morze-ctl ec compare` search results filtered by `DUR_9S >= 9.0`, `AVAIL_9
 | 160 racks / 48 `fw` | CMR / SMR / QLC | Cold Stream | `ulrc:120:6:5` | 131 | `1.092x` | `21x` XOR | `1.16x` strp | `9.1-10.3n` |
 
 ### UniLRC Topology-Aware Layout Tradeoffs
+
+```text
+  Warm NVMe (rack:1, racks >= N)           Dense Cold HDD/SMR/QLC (UniLRC rack:c)
+  ------------------------------           --------------------------------------
+  rack-0  rack-1  rack-2  rack-3 ...       rack-0 (Group 0)     rack-1 (Group 1)
+   [D0]    [D1]    [D2]    [G0]            [D0][D1][D2]         [D3][D4][D5]
+                                           [rnode-local]        [rnode-local]
+
+  1-shard loss: cross-rack XOR             1-shard loss: INTRA-rack XOR (2-3x
+                                                         less spine traffic!)
+  ToR reboot:   1 shard down               ToR reboot:   c <= t_min shards down
+                -> stays in local XOR                    -> survives permanently,
+                -> zero latency cliff                    -> triggers global RS
+                                                            fallback transiently
+```
 
 - **When UniLRC rack packing (`c <= t_min` local siblings per rack) IS beneficial:**
   - Dense cold HDD, HM-SMR, and QLC pods where stripe width exceeds rack count (`N > racks`).

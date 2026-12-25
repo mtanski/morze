@@ -27,7 +27,7 @@ schemes without changing stripe framing or re-encoding logic:
   parities uniformly folding all `k + g` symbols.
 - `TamoBargCodec` (`blocks/ec/src/tamo_barg.rs`): Intel ISA-L Tamo-Barg LRC
   supporting multiplicative and additive GF(2^8) cosets (kept for modeling and
-  comparison; see [placement-replication-codes.md](placement-replication-codes.md)).
+  comparison; see [../architecture/placement-replication-codes.md](../architecture/placement-replication-codes.md)).
 
 ## 2. `MZEC` 16-Byte Shard Framing
 
@@ -82,7 +82,7 @@ reconstruction when two or more shards in the same group are lost.
 inputs, with a scalar byte-XOR fallback otherwise), plus the ULRC helpers
 `reconstruct_ulrc_local_shard`, `reconstruct_ulrc_local_strip`, and
 `stripe_range_shard_spans`. See
-[placement-replication-codes.md](placement-replication-codes.md) for tradeoffs
+[../architecture/placement-replication-codes.md](../architecture/placement-replication-codes.md) for tradeoffs
 and recommended production code ladders.
 
 ## 4. In-Place Re-Encoding Workflows

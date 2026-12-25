@@ -6,7 +6,7 @@ quorum seal takeover, degraded-quorum segment rollover, manifest-first trimming,
 and direct tail range reads.
 
 For client-side usage and deciding between Layer 1, Layer 2, and `AppendHandle`,
-see [lfs-client-guide.md](lfs-client-guide.md).
+see [../guides/lfs-client.md](../guides/lfs-client.md).
 
 ## 1. Layered Architecture
 

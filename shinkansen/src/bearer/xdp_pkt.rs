@@ -1,6 +1,6 @@
 //! L2 (Ethernet) / L3 (IPv4 + IPv6) / L4 (UDP) packet header encoder,
 //! decoder, and software checksum implementation for the AF_XDP bearer
-//! (`docs/design/af-xdp.md`), backed by `etherparse`.
+//! (`docs/network/af-xdp.md`), backed by `etherparse`.
 //!
 //! AF_XDP bypasses the kernel network stack and checksum offloads by
 //! default, so frames placed in the UMEM TX ring must carry valid
