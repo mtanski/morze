@@ -762,7 +762,7 @@ impl FsBackend for MemFs {
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
         let mut ids: Vec<[u8; 16]> = self.cells.get().keys().copied().collect();
-        ids.sort();
+        ids.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
         Ok(ids)
     }
 }
@@ -1116,10 +1116,12 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredGe
 /// Runtime `map_epoch` fencing handler (tag `0x13`).
 /// Payload: `[epoch: u64 LE]`.
 /// Returns installed epoch `[u64 LE]` or `CODE_STALE_EPOCH`.
+#[cfg(test)]
 struct InstallEpoch {
     fence: Arc<cluster_caps::LaneEpochFence>,
 }
 
+#[cfg(test)]
 impl shinkansen::rpc::dispatch::RpcHandler for InstallEpoch {
     fn name(&self) -> &'static str {
         "install_epoch"
@@ -1221,6 +1223,7 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
     }));
 
     server.add_handler(Box::new(ListChunks { fs: fs.clone(), trace }));
+    #[cfg(test)]
     server.add_handler(Box::new(InstallEpoch { fence: Arc::clone(&fence) }));
 
     let pool_table = Arc::new(PoolChunkTable::new());

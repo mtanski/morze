@@ -107,6 +107,10 @@ struct InflightRdmaOp {
     opcode: u8,
     peer_key: u64,
     request_id: u64,
+    /// Requested transfer length for `RDMA_WRITE` (`OP_POOL_GET_RDMA` /
+    /// `OP_POOL_GET_RANGE_RDMA`), since `ibv_wc.byte_len` is undefined for
+    /// initiator-side RDMA writes per the IB spec.
+    requested_len: u32,
     staging_slot: Option<MrSlot>,
     /// Keeps zero-copy `FixedReadPool` `Bytes` pinned until the HCA finishes
     /// reading the buffer (dropped on CQE or QP eviction).
@@ -118,6 +122,7 @@ struct PendingRdmaPut {
     chunk_id: [u8; 16],
     offset: u64,
     is_append: bool,
+    epoch: u64,
 }
 
 struct PeerQp {
@@ -147,6 +152,7 @@ struct RdmaLaneState<B: RdmaBackend> {
     activity_seq: u64,
     inflight: FxHashMap<u64, InflightRdmaOp>,
     pending_puts: FxHashMap<u64, PendingRdmaPut>,
+    fence: Option<Arc<LaneEpochFence>>,
     wc_scratch: Vec<WorkCompletion>,
     evict_scratch: Vec<u32>,
     evicted_ops_scratch: Vec<u64>,
@@ -291,6 +297,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 activity_seq: 0,
                 inflight: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
                 pending_puts: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+                fence: None,
                 wc_scratch: Vec::with_capacity(cap),
                 evict_scratch: Vec::with_capacity(8),
                 evicted_ops_scratch: Vec::with_capacity(16),
@@ -489,6 +496,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                         opcode,
                         peer_key,
                         request_id,
+                        requested_len: len as u32,
                         staging_slot: None,
                         _held_bytes: None,
                     },
@@ -571,6 +579,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                             opcode,
                             peer_key,
                             request_id,
+                            requested_len: len as u32,
                             staging_slot: None,
                             _held_bytes: Some(data),
                         },
@@ -658,6 +667,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                         opcode,
                         peer_key,
                         request_id,
+                        requested_len: len as u32,
                         staging_slot: Some(slot),
                         _held_bytes: None,
                     },
@@ -730,6 +740,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                         opcode,
                         peer_key,
                         request_id,
+                        requested_len: len as u32,
                         staging_slot: Some(slot),
                         _held_bytes: None,
                     },
@@ -797,7 +808,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 peer_key: op.peer_key,
                 request_id: op.request_id,
                 status: wc.status,
-                byte_len: wc.byte_len,
+                byte_len: if op.opcode == OP_POOL_GET_RDMA || op.opcode == OP_POOL_GET_RANGE_RDMA {
+                    op.requested_len
+                } else {
+                    wc.byte_len
+                },
                 staging_slot,
             });
         }
@@ -900,6 +915,18 @@ impl<B: RdmaBackend> RdmaLane<B> {
         offset: u64,
         is_append: bool,
     ) {
+        self.record_pending_put_with_epoch(wr_id, pool_id, chunk_id, offset, is_append, 0);
+    }
+
+    pub fn record_pending_put_with_epoch(
+        &self,
+        wr_id: u64,
+        pool_id: u32,
+        chunk_id: [u8; 16],
+        offset: u64,
+        is_append: bool,
+        epoch: u64,
+    ) {
         self.state_mut().pending_puts.insert(
             wr_id,
             PendingRdmaPut {
@@ -907,6 +934,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 chunk_id,
                 offset,
                 is_append,
+                epoch,
             },
         );
     }
@@ -940,6 +968,16 @@ impl<B: RdmaBackend> RdmaLane<B> {
             ));
         };
         let byte_len = c.byte_len as usize;
+        if byte_len > slot.len {
+            let _ = self.release_staging(slot);
+            return HandlerOutcome::Reply(Reply::err_owned(
+                CODE_RDMA_FAILED,
+                format!(
+                    "RDMA read byte_len {byte_len} exceeds staging slot len {}",
+                    slot.len
+                ),
+            ));
+        }
         let Some(meta) = pending else {
             let _ = self.release_staging(slot);
             return HandlerOutcome::Reply(Reply::err_owned(
@@ -947,6 +985,15 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 "missing pending metadata for RDMA put/append".to_string(),
             ));
         };
+        if let Some(fence) = &self.state_ref().fence {
+            if let Err(err) = fence.check_write(meta.epoch) {
+                let _ = self.release_staging(slot);
+                return HandlerOutcome::Reply(Reply::err_owned(
+                    cluster_caps::CODE_STALE_EPOCH,
+                    err.to_string(),
+                ));
+            }
+        }
         if fs.lane_attached() && fs.supports_durable_pools() {
             let data = &self.staging_slice(&slot)[..byte_len];
             let submit_res = if meta.is_append {
@@ -1203,13 +1250,23 @@ impl<B: RdmaBackend + Send + 'static, F: FsBackend + ?Sized> RpcHandler for Rdma
         }) else {
             return Reply::err(CODE_NOT_FOUND, "not found").into();
         };
-        let copy_len = data.len().min(desc.len as usize);
+        if data.len() > desc.len as usize {
+            return Reply::err_owned(
+                CODE_RDMA_FAILED,
+                format!(
+                    "chunk len {} exceeds remote descriptor len {}",
+                    data.len(),
+                    desc.len
+                ),
+            )
+            .into();
+        }
         match self.lane.submit_get_rdma_staged(
             OP_POOL_GET_RDMA,
             desc.qp_id,
             req.peer_key,
             req.request_id,
-            &data[..copy_len],
+            &data,
             &desc,
         ) {
             Ok(_) => HandlerOutcome::Pending,
@@ -1344,7 +1401,7 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaPutHandler<B> {
         {
             Ok(wr_id) => {
                 self.lane
-                    .record_pending_put(wr_id, pool_id, chunk_id, 0, false);
+                    .record_pending_put_with_epoch(wr_id, pool_id, chunk_id, 0, false, req.epoch);
                 HandlerOutcome::Pending
             }
             Err(e) => Reply::err_owned(CODE_RDMA_FAILED, format!("submit put rdma failed: {e}"))
@@ -1382,7 +1439,7 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaAppendHandler<B> {
         ) {
             Ok(wr_id) => {
                 self.lane
-                    .record_pending_put(wr_id, pool_id, chunk_id, offset, true);
+                    .record_pending_put_with_epoch(wr_id, pool_id, chunk_id, offset, true, req.epoch);
                 HandlerOutcome::Pending
             }
             Err(e) => {
@@ -1405,6 +1462,7 @@ pub fn register_rdma_handlers<B, F, T>(
     F: FsBackend + ?Sized,
     T: Bearer,
 {
+    lane.state_mut().fence = Some(Arc::clone(&fence));
     server.add_handler(Box::new(RdmaConnectHandler {
         lane: Arc::clone(&lane),
     }));
@@ -1582,6 +1640,7 @@ mod tests {
                     opcode: OP_POOL_GET_RDMA,
                     peer_key: i as u64,
                     request_id: (i + 1) as u64,
+                    requested_len: 0,
                     staging_slot: None,
                     _held_bytes: None,
                 },
