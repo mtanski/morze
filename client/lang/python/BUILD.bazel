@@ -49,10 +49,17 @@ rust_shared_library(
     }),
 )
 
+genrule(
+    name = "native_so",
+    srcs = [":_native"],
+    outs = ["morze/_native.so"],
+    cmd = "cp $< $@",
+)
+
 py_library(
     name = "morze",
     srcs = glob(["morze/*.py"]),
-    data = [":_native"],
+    data = [":native_so"],
     imports = ["."],
 )
 

@@ -1,11 +1,13 @@
 //! Pure C ABI bindings for `morze-fs-client` and `morze-snode-client`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use cnode::map::ProtectionSpec;
 use cnode::wire::{Anchor, AnchorPeer};
@@ -108,33 +110,69 @@ pub struct MorzeFsClient(FsClient);
 pub struct MorzeFsPool {
     inner: FsClientPool,
     closed: AtomicBool,
-    in_flight: AtomicUsize,
+    in_flight: Mutex<usize>,
+    zero_in_flight: Condvar,
 }
 
-struct PoolGuard<'a> {
-    pool: &'a MorzeFsPool,
+fn pool_table() -> &'static Mutex<HashMap<usize, Arc<MorzeFsPool>>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, Arc<MorzeFsPool>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-impl<'a> PoolGuard<'a> {
+fn next_pool_handle() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn register_pool(pool: MorzeFsPool) -> *mut MorzeFsPool {
+    let key = next_pool_handle();
+    let mut table = pool_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.insert(key, Arc::new(pool));
+    key as *mut MorzeFsPool
+}
+
+struct PoolGuard {
+    pool: Arc<MorzeFsPool>,
+}
+
+impl PoolGuard {
     unsafe fn acquire(raw: *mut MorzeFsPool) -> Result<Self, (i32, String)> {
         if raw.is_null() {
             return Err((MORZE_ERR_INVALID_ARG, "pool is null".to_string()));
         }
-        let pool = unsafe { &*raw };
-        // Increment before checking `closed` with SeqCst so `morze_pool_close`
+        let pool = {
+            let table = pool_table().lock().unwrap_or_else(|e| e.into_inner());
+            table.get(&(raw as usize)).cloned()
+        }
+        .ok_or_else(|| (MORZE_ERR_INVALID_ARG, "pool is closed".to_string()))?;
+        // Lock before checking `closed` and incrementing so `morze_pool_close`
         // cannot observe `in_flight == 0` while we proceed with `closed == false`.
-        pool.in_flight.fetch_add(1, Ordering::SeqCst);
-        if pool.closed.load(Ordering::SeqCst) {
-            pool.in_flight.fetch_sub(1, Ordering::Release);
+        let mut count = pool.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.closed.load(Ordering::Acquire) {
             return Err((MORZE_ERR_INVALID_ARG, "pool is closed".to_string()));
         }
+        *count += 1;
+        drop(count);
         Ok(Self { pool })
     }
 }
 
-impl Drop for PoolGuard<'_> {
+impl Drop for PoolGuard {
     fn drop(&mut self) {
-        self.pool.in_flight.fetch_sub(1, Ordering::Release);
+        let mut count = self
+            .pool
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.pool.zero_in_flight.notify_all();
+        }
     }
 }
 pub struct MorzeAppendHandle(AppendHandle);
@@ -1013,37 +1051,44 @@ pub unsafe extern "C" fn morze_pool_open(
         let anchor = Anchor::load(path)
             .map_err(|e| (MORZE_ERR_IO, format!("failed to load anchor: {e}")))?;
         let pool = FsClientPool::from_anchor(anchor, max_clients);
-        *out = Box::into_raw(Box::new(MorzeFsPool {
+        *out = register_pool(MorzeFsPool {
             inner: pool,
             closed: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-        }));
+            in_flight: Mutex::new(0),
+            zero_in_flight: Condvar::new(),
+        });
         Ok(())
     })
 }
 
 /// # Safety
-/// `pool` must be null or a live pointer returned by `morze_pool_open` not freed elsewhere.
+/// `pool` must be null or a handle returned by `morze_pool_open`.
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_close(pool: *mut MorzeFsPool) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if pool.is_null() {
             return;
         }
-        let pool_ref = unsafe { &*pool };
-        // Flip `closed` once so concurrent or duplicate closes cannot double-free.
-        if pool_ref.closed.swap(true, Ordering::SeqCst) {
+        let pool_arc = {
+            let mut table = pool_table().lock().unwrap_or_else(|e| e.into_inner());
+            table.remove(&(pool as usize))
+        };
+        let Some(pool_arc) = pool_arc else {
             set_error("pool already closed");
             return;
+        };
+        // Hold `in_flight` while flipping `closed` and waiting for active ops
+        // to drain so we do not drop the pool out from under a guard.
+        let mut count = pool_arc.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        pool_arc.closed.store(true, Ordering::SeqCst);
+        while *count > 0 {
+            count = pool_arc
+                .zero_in_flight
+                .wait(count)
+                .unwrap_or_else(|e| e.into_inner());
         }
-        // Never free a pool while operations are still in flight.
-        if pool_ref.in_flight.load(Ordering::SeqCst) > 0 {
-            set_error("pool close rejected: operations still in flight");
-            return;
-        }
-        unsafe {
-            drop(Box::from_raw(pool));
-        }
+        drop(count);
+        drop(pool_arc);
     }));
 }
 
@@ -1927,5 +1972,55 @@ mod tests {
             message: "other error".to_string(),
         };
         assert_eq!(map_snode_err(&old_dead_code), MORZE_ERR_IO);
+    }
+
+    #[test]
+    fn test_pool_handle_concurrent_close() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let anchor = Anchor {
+            peers: vec![AnchorPeer {
+                id: 1,
+                addr: "127.0.0.1:1".to_string(),
+            }],
+            cluster_uuid: 0,
+            auth_token: None,
+        };
+        for _ in 0..32 {
+            let handle = register_pool(MorzeFsPool {
+                inner: FsClientPool::from_anchor(anchor.clone(), 1),
+                closed: AtomicBool::new(false),
+                in_flight: Mutex::new(0),
+                zero_in_flight: Condvar::new(),
+            }) as usize;
+            let barrier = Arc::new(Barrier::new(5));
+            let mut threads = Vec::new();
+            for _ in 0..4 {
+                let b = Arc::clone(&barrier);
+                threads.push(thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..64 {
+                        let ptr = handle as *mut MorzeFsPool;
+                        if let Ok(guard) = unsafe { PoolGuard::acquire(ptr) } {
+                            thread::yield_now();
+                            drop(guard);
+                        }
+                    }
+                }));
+            }
+            let b = Arc::clone(&barrier);
+            let closer = thread::spawn(move || {
+                b.wait();
+                unsafe { morze_pool_close(handle as *mut MorzeFsPool) };
+                // Second close on the same handle must be a safe no-op.
+                unsafe { morze_pool_close(handle as *mut MorzeFsPool) };
+            });
+            for t in threads {
+                t.join().unwrap();
+            }
+            closer.join().unwrap();
+            assert!(unsafe { PoolGuard::acquire(handle as *mut MorzeFsPool) }.is_err());
+        }
     }
 }

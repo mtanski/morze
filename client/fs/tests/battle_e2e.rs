@@ -59,6 +59,11 @@ fn repo_root() -> PathBuf {
 }
 
 fn snode_release_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("MORZE_SNODE_BIN") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     let path = repo_root().join("target").join("release").join("snode");
     assert!(
         path.exists(),
@@ -69,6 +74,16 @@ fn snode_release_bin() -> PathBuf {
 }
 
 fn morze_ctl_debug_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("MORZE_CTL_BIN") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = std::env::var("MORZE_MORZE_CTL_BIN") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     let path = repo_root().join("target").join("debug").join("morze-ctl");
     if !path.exists() {
         let status = Command::new("cargo")

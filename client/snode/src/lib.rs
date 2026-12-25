@@ -775,7 +775,12 @@ impl SnodeClient {
                 })
                 .collect();
 
-            if reads.len() < r_quorum && !refreshed && (result.stale || reads.is_empty()) {
+            let is_not_found =
+                result.last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if reads.len() < r_quorum
+                && !refreshed
+                && (result.stale || (reads.is_empty() && !is_not_found))
+            {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
@@ -816,7 +821,9 @@ impl SnodeClient {
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET_RANGE, epoch, r_quorum);
             let replies = result.replies;
 
-            if replies.len() < r_quorum && !refreshed {
+            let is_not_found =
+                result.last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if replies.len() < r_quorum && !refreshed && (result.stale || !is_not_found) {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
@@ -852,7 +859,9 @@ impl SnodeClient {
             if acked >= need {
                 return Ok(acked);
             }
-            if (result.stale || acked == 0) && !refreshed {
+            let is_not_found =
+                result.last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if (result.stale || (acked == 0 && !is_not_found)) && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
@@ -1078,13 +1087,19 @@ impl SnodeClient {
             let mut acked = 0usize;
             let mut stale = false;
             let mut last_error = String::new();
+            let mut last_status_code: Option<u16> = None;
 
             for &addr in addrs.iter().take(total) {
                 match self.call_addr(addr, OP_POOL_DELETE, epoch, &key_payload) {
                     Ok(_) => acked += 1,
                     Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
                         stale = true;
+                        last_status_code = Some(code);
                         last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(SnodeClientError::Rpc { code, message }) => {
+                        last_status_code = Some(code);
+                        last_error = SnodeClientError::Rpc { code, message }.to_string();
                     }
                     Err(e) => {
                         last_error = e.to_string();
@@ -1095,7 +1110,8 @@ impl SnodeClient {
             if acked >= need {
                 return Ok(acked);
             }
-            if (stale || acked == 0) && !refreshed {
+            let is_not_found = last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if (stale || (acked == 0 && !is_not_found)) && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
