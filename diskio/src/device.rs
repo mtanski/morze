@@ -1571,8 +1571,10 @@ impl DirectDev {
             };
             match result {
                 Ok(_) => state.pending_submit = false,
-                Err(e) => {
-                    eprintln!("device: deferred submit failed, retrying next round: {e}")
+                Err(_) => {
+                    // Entries remain queued in the ring and `pending_submit` stays
+                    // true so the next poll boundary retries without logging on the
+                    // lane thread.
                 }
             }
         }
@@ -1673,10 +1675,16 @@ impl DirectDev {
         debug_assert_eq!(offset % ALIGN, 0, "submit_write offset must be aligned");
         debug_assert_eq!(len as u64 % ALIGN, 0, "submit_write length must be aligned");
         assert!(len <= data.len(), "submit_write len exceeds buffer");
+        let len_u32 = u32::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "submit_write len exceeds u32::MAX",
+            )
+        })?;
         let entry = opcode::Write::new(
             types::Fd(self.file.as_raw_fd()),
             data.as_ptr(),
-            len as u32,
+            len_u32,
         )
         .offset(offset)
         .rw_flags(rw_flags)
@@ -1707,10 +1715,22 @@ impl DirectDev {
             0,
             "submit_read buffer length must be aligned"
         );
+        let len_u32 = match u32::try_from(buf.len()) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err((
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "submit_read buffer length exceeds u32::MAX",
+                    ),
+                    Some(buf),
+                ));
+            }
+        };
         let entry = opcode::Read::new(
             types::Fd(self.file.as_raw_fd()),
             buf.as_mut_slice().as_mut_ptr(),
-            buf.len() as u32,
+            len_u32,
         )
         .offset(offset)
         .build();
@@ -1744,10 +1764,22 @@ impl DirectDev {
             .as_ref()
             .and_then(|pool| pool.try_acquire(want));
         if let Some(mut lease) = maybe_lease {
+            let want_u32 = match u32::try_from(want) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err((
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "submit_read_auto length exceeds u32::MAX",
+                        ),
+                        fallback_buf,
+                    ));
+                }
+            };
             let entry = opcode::ReadFixed::new(
                 types::Fd(self.file.as_raw_fd()),
                 lease.as_mut_ptr(),
-                want as u32,
+                want_u32,
                 lease.slot(),
             )
             .offset(offset)
@@ -1816,11 +1848,16 @@ impl DirectDev {
             }
         }
         if blocking && state.done.is_empty() && state.live != 0 {
-            let waited = state.ring.submit_and_wait(1);
-            if waited.is_ok() {
-                state.pending_submit = false;
+            loop {
+                match state.ring.submit_and_wait(1) {
+                    Ok(_) => {
+                        state.pending_submit = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            waited?;
         }
         Self::harvest_locked(state);
         out.extend(state.done.drain(..));

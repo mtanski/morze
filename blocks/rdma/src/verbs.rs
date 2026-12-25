@@ -988,7 +988,7 @@ impl RdmaBackend for VerbsBackend {
                 grh: IbvGlobalRoute {
                     dgid: remote.gid,
                     sgid_index: local_gid_index,
-                    hop_limit: 1,
+                    hop_limit: 64,
                     ..Default::default()
                 },
                 dlid: remote.lid,

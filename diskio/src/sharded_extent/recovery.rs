@@ -634,11 +634,6 @@ impl LaneExtentStore {
     }
 
     pub(super) fn abort_cow_inflight(&mut self, err: io::Error) {
-        let shard = self.cow_inflight.as_ref().map(|c| c.shard);
-        eprintln!(
-            "sharded_extent: lane {} CoW flush aborted (shard={shard:?}): {err}",
-            self.lane
-        );
         self.last_cow_err = Some(err);
         if let Some(cow) = self.cow_inflight.take() {
             if let Some(sh) = self

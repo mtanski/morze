@@ -1136,6 +1136,24 @@ fn main() {
                     }
                 }
 
+                #[cfg(feature = "rdma")]
+                if cli.rdma_dev.is_some() {
+                    let rdma_cfg = snode::rdma_lane::RdmaLaneConfig::default();
+                    let read_pool_bytes =
+                        64usize.saturating_mul(snode::rdma_lane::DEFAULT_STAGING_SLOT_SIZE);
+                    let staging_bytes = rdma_cfg
+                        .staging_slot_size
+                        .saturating_mul(rdma_cfg.staging_slot_count);
+                    let required_memlock =
+                        read_pool_bytes.saturating_add(staging_bytes).saturating_mul(k) as u64;
+                    if let Err(e) = raise_memlock(required_memlock) {
+                        eprintln!(
+                            "snode: --rdma-dev requires RLIMIT_MEMLOCK >= {required_memlock} bytes for {k} lane MRs: {e}"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+
                 let mut lanes = Vec::with_capacity(k);
                 for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate()
                 {
@@ -1205,6 +1223,24 @@ fn main() {
                     }
                 };
                 let bound = bearers[0].local_addr();
+                #[cfg(feature = "rdma")]
+                if cli.rdma_dev.is_some() {
+                    let rdma_cfg = snode::rdma_lane::RdmaLaneConfig::default();
+                    let read_pool_bytes =
+                        64usize.saturating_mul(snode::rdma_lane::DEFAULT_STAGING_SLOT_SIZE);
+                    let staging_bytes = rdma_cfg
+                        .staging_slot_size
+                        .saturating_mul(rdma_cfg.staging_slot_count);
+                    let required_memlock =
+                        read_pool_bytes.saturating_add(staging_bytes).saturating_mul(k) as u64;
+                    if let Err(e) = raise_memlock(required_memlock) {
+                        eprintln!(
+                            "snode: --rdma-dev requires RLIMIT_MEMLOCK >= {required_memlock} bytes for {k} lane MRs: {e}"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+
                 let mut lanes = Vec::with_capacity(k);
                 for (lane_id, (bearer, fs)) in bearers.into_iter().zip(fses).enumerate()
                 {
