@@ -20,6 +20,13 @@ const ISAL_STRIP_LEN: usize = 64 * 1024;
 pub enum EcError {
     #[error("invalid RS parameters k={k}, m={m} (require k>=1, m>=1, k+m<=255)")]
     InvalidParams { k: u8, m: u8 },
+    #[error("invalid Tamo-Barg parameters n={n}, k={k}, r_loc={r_loc}: {reason}")]
+    InvalidTamoBargParams {
+        n: u8,
+        k: u8,
+        r_loc: u8,
+        reason: &'static str,
+    },
     #[error("shard count mismatch: expected {expected}, got {got}")]
     ShardCountMismatch { expected: usize, got: usize },
     #[error("shard length mismatch: expected {expected}, got {got}")]
@@ -47,6 +54,7 @@ pub enum EcError {
 #[non_exhaustive]
 pub enum EcScheme {
     Rs { k: u8, m: u8 },
+    TamoBarg { n: u8, k: u8, r_loc: u8 },
 }
 
 /// Plan describing which helper shards are needed to repair one target shard.
@@ -84,9 +92,9 @@ pub trait EcCodec: Send + Sync {
 }
 
 /// Precomputed GF(2^8) log/antilog tables for polynomial `0x11d`.
-struct GfTables {
-    exp: [u8; 512],
-    log: [u8; 256],
+pub(crate) struct GfTables {
+    pub(crate) exp: [u8; 512],
+    pub(crate) log: [u8; 256],
 }
 
 const fn build_gf_tables() -> GfTables {
@@ -109,10 +117,10 @@ const fn build_gf_tables() -> GfTables {
     GfTables { exp, log }
 }
 
-const GF: GfTables = build_gf_tables();
+pub(crate) const GF: GfTables = build_gf_tables();
 
 #[inline]
-fn gf_mul(a: u8, b: u8) -> u8 {
+pub(crate) fn gf_mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         0
     } else {
@@ -121,7 +129,7 @@ fn gf_mul(a: u8, b: u8) -> u8 {
 }
 
 #[inline]
-fn gf_inv(a: u8) -> Result<u8, EcError> {
+pub(crate) fn gf_inv(a: u8) -> Result<u8, EcError> {
     if a == 0 {
         return Err(EcError::SingularMatrix);
     }
@@ -149,7 +157,7 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
 }
 
 /// Calls Intel ISA-L `ec_encode_data` strip-blocked in `ISAL_STRIP_LEN` chunks.
-fn isal_encode_striped(
+pub(crate) fn isal_encode_striped(
     k: usize,
     rows: usize,
     tbls: &[u8],

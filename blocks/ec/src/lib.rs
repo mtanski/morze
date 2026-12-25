@@ -5,6 +5,7 @@ pub mod calc;
 pub mod codec;
 pub mod reencode;
 pub mod stripe;
+pub mod tamo_barg;
 
 pub use calc::{
     calculate, format_nines, CalcReport, CalcScheme, FaultKind, FaultLayer, LayerDurabilityReport,
@@ -18,3 +19,4 @@ pub use stripe::{
     decode_stripe, encode_stripe, pack_stripe, parse_shard_header, reconstruct_missing_shards,
     unpack_stripe, ShardHeader, MZEC_HEADER_LEN, MZEC_MAGIC, MZEC_VERSION,
 };
+pub use tamo_barg::TamoBargCodec;
