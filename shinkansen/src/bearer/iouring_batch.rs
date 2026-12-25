@@ -1393,11 +1393,9 @@ impl BatchIoUring {
                             }
                         }
                         None if bid >= self.rx_buffers => {
-                            // Outside the ring (counted above): give
-                            // the buffer back immediately, WITHOUT the
-                            // table -- it has no such slot.
-                            publish(&self.arena, self.buf_len, bid as u16, self.tail, self.rx_buffers);
-                            self.tail = self.tail.wrapping_add(1);
+                            // Outside the ring (counted above): never
+                            // publish an out-of-range buffer id into the
+                            // buf ring.
                         }
                         None => {
                             // Rejected by the table, or the free list
@@ -2150,7 +2148,7 @@ impl Drop for BatchIoUring {
                 if rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected {
                     break;
                 }
-                let _ = self.ring.submit_at(enters::SHUTDOWN_SUBMIT);
+                let _ = self.ring.with(|io| io.submit_and_wait(1));
                 self.ring.with(|io| {
                     let mut cq = io.completion();
                     for cqe in &mut cq {
@@ -2158,7 +2156,7 @@ impl Drop for BatchIoUring {
                     }
                 });
                 if cqes.is_empty() {
-                    break;
+                    continue;
                 }
             }
             for &(ud, result, flags) in &cqes {

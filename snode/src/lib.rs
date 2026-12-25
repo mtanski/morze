@@ -710,19 +710,22 @@ impl FsBackend for TestFs {
 /// `LaneCell` must never be touched from a second thread: handing one
 /// to another lane's session is a data race by construction, the same
 /// contract the bearers' `unsafe impl Send` carries.
-pub struct LaneCell<T>(UnsafeCell<T>);
+pub(crate) struct LaneCell<T>(UnsafeCell<T>);
 
-unsafe impl<T> Sync for LaneCell<T> {}
+unsafe impl<T: Send> Sync for LaneCell<T> {}
 
 impl<T> LaneCell<T> {
-    pub fn new(value: T) -> Self {
+    pub(crate) fn new(value: T) -> Self {
         Self(UnsafeCell::new(value))
     }
 
-    /// Exclusive access to the value: safe because the single-owner
-    /// contract above makes this the only accessor on any thread.
+    /// Exclusive access to the value.
+    ///
+    /// # Safety
+    /// Caller must uphold the single-owner contract: no other thread or
+    /// aliasing reference may access this `LaneCell` concurrently.
     #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> &mut T {
+    pub(crate) unsafe fn get(&self) -> &mut T {
         unsafe { &mut *self.0.get() }
     }
 }
@@ -750,18 +753,19 @@ impl Default for MemFs {
 
 impl FsBackend for MemFs {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
-        self.cells
-            .get()
-            .insert(*id, bytes::Bytes::copy_from_slice(body));
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        unsafe { self.cells.get() }.insert(*id, bytes::Bytes::copy_from_slice(body));
         Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.cells.get().get(id).map(|b| b.to_vec()))
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        Ok(unsafe { self.cells.get() }.get(id).map(|b| b.to_vec()))
     }
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
-        let mut ids: Vec<[u8; 16]> = self.cells.get().keys().copied().collect();
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        let mut ids: Vec<[u8; 16]> = unsafe { self.cells.get() }.keys().copied().collect();
         ids.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
         Ok(ids)
     }

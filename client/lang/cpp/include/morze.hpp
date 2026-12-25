@@ -38,12 +38,12 @@ public:
     bool ok() const noexcept { return std::holds_alternative<T>(storage_); }
     explicit operator bool() const noexcept { return ok(); }
 
-    T& value() & noexcept { return std::get<T>(storage_); }
-    const T& value() const& noexcept { return std::get<T>(storage_); }
-    T&& value() && noexcept { return std::get<T>(std::move(storage_)); }
+    T& value() & { return std::get<T>(storage_); }
+    const T& value() const& { return std::get<T>(storage_); }
+    T&& value() && { return std::get<T>(std::move(storage_)); }
 
-    const Error& error() const& noexcept { return std::get<Error>(storage_); }
-    Error& error() & noexcept { return std::get<Error>(storage_); }
+    const Error& error() const& { return std::get<Error>(storage_); }
+    Error& error() & { return std::get<Error>(storage_); }
 
     template <typename U>
     T value_or(U&& default_value) const& {

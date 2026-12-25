@@ -1529,6 +1529,7 @@ fn main() {
         .saturating_mul(shinkansen::config::UNIT_BYTES))
     .min(limits.assembly_bytes_per_peer);
     let profile = std::env::var_os("SNODE_PROFILE").is_some();
+    let shared_epoch = Arc::new(std::sync::atomic::AtomicU64::new(cnode_initial_epoch));
     #[cfg(feature = "rdma")]
     let mut single_rdma_caps: Option<cnode::RdmaCaps> = None;
     #[cfg(not(feature = "rdma"))]
@@ -1610,7 +1611,7 @@ fn main() {
                     profile,
                     Arc::clone(&stop),
                     cnode_initial_epoch,
-                    None,
+                    Some(Arc::clone(&shared_epoch)),
                     #[cfg(feature = "rdma")]
                     rdma_lane,
                 )
@@ -1630,7 +1631,7 @@ fn main() {
                     profile,
                     Arc::clone(&stop),
                     cnode_initial_epoch,
-                    None,
+                    Some(Arc::clone(&shared_epoch)),
                     #[cfg(feature = "rdma")]
                     rdma_lane,
                 )
@@ -1693,7 +1694,7 @@ fn main() {
                 profile,
                 Arc::clone(&stop),
                 cnode_initial_epoch,
-                None,
+                Some(Arc::clone(&shared_epoch)),
                 #[cfg(feature = "rdma")]
                 rdma_lane,
             );
@@ -1742,7 +1743,7 @@ fn main() {
                     cnode_initial_epoch,
                     None,
                     single_rdma_caps,
-                    None,
+                    Some(shared_epoch),
                     None,
                     ctrl_stop,
                 );
@@ -1864,33 +1865,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn send_local_install_epoch(local_addr: SocketAddr, epoch: u64) {
-    let bind_addr: SocketAddr = if local_addr.is_ipv6() {
-        "[::1]:0".parse().unwrap()
-    } else {
-        "127.0.0.1:0".parse().unwrap()
-    };
-    let Ok(bearer) = BatchIoUring::bind(bind_addr, 65_507) else {
-        return;
-    };
-    let mut client = shinkansen::client::Session::client(
-        bearer,
-        shinkansen::transport::Budget::new(16, 4096),
-        local_addr,
-    );
-    let payload = epoch.to_le_bytes();
-    let start = now_ms();
-    if client.submit_small(0x13, 0, 0, &payload, 2_000, start, false).is_ok() {
-        for _ in 0..200 {
-            let events = client.poll(now_ms());
-            if !events.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_cnode_control_loop(
     anchor_path: PathBuf,
@@ -1898,7 +1872,7 @@ fn run_cnode_control_loop(
     rack: String,
     bind_ip: String,
     udp_port: u16,
-    local_addr: SocketAddr,
+    _local_addr: SocketAddr,
     lanes: u32,
     initial_epoch: u64,
     real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
@@ -1990,8 +1964,6 @@ fn run_cnode_control_loop(
                 sync_pool_pgs(client, ep, synced);
                 if let Some(shared) = &shared_epoch {
                     shared.fetch_max(ep, Ordering::Release);
-                } else {
-                    send_local_install_epoch(local_addr, ep);
                 }
                 *last = ep;
             } else {
