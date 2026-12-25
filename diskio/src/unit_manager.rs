@@ -503,14 +503,20 @@ impl UnitManagerHandle {
                         for unit in pending_releases.drain(..batch) {
                             let offset = data_offset + unit as u64 * alloc_unit_bytes;
                             if let Err(err) = discarder.discard_range(unit, offset, alloc_unit_bytes) {
-                                eprintln!(
-                                    "unit-manager: discard failed for unit {unit} (off={offset} len={alloc_unit_bytes}): {err}; retaining for retry"
-                                );
-                                retry_discards.push_back((
-                                    unit,
-                                    1,
-                                    Instant::now() + Duration::from_millis(500),
-                                ));
+                                if err.kind() == io::ErrorKind::Unsupported
+                                    || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+                                {
+                                    pool.mark_free(unit);
+                                } else {
+                                    eprintln!(
+                                        "unit-manager: discard failed for unit {unit} (off={offset} len={alloc_unit_bytes}): {err}; retaining for retry"
+                                    );
+                                    retry_discards.push_back((
+                                        unit,
+                                        1,
+                                        Instant::now() + Duration::from_millis(500),
+                                    ));
+                                }
                             } else {
                                 pool.mark_free(unit);
                             }

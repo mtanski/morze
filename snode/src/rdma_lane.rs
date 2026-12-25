@@ -571,6 +571,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                     if let Some(peer) = s.qps.get_mut(&qp_id) {
                         peer.in_flight = peer.in_flight.saturating_add(1);
                         peer.last_activity_seq = s.activity_seq;
+                        peer.referenced = true;
                     }
                     s.inflight.insert(
                         wr_id,

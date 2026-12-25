@@ -1414,7 +1414,6 @@ fn a_lost_tail_fragment_is_repaired_from_the_bitmap() {
 #[test]
 fn a_report_for_a_released_unit_ends_the_stream_with_an_error() {
     use shinkansen::bearer::Bearer;
-    use shinkansen::rpc::dispatch::{CODE_REPAIR_UNAVAILABLE, STATUS_ERROR};
 
     let bearer = BatchIoUring::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
     let addr = bearer.local_addr();
@@ -1475,11 +1474,10 @@ fn a_report_for_a_released_unit_ends_the_stream_with_an_error() {
     raw.send(&datagram, &addr).unwrap();
 
     let _ = server.poll(0);
-    assert_eq!(server.repair_errors(), 1, "one stream ended with the repair error");
+    // R16: stale REPORTs naming units at or below the released frontier
+    // are treated as a benign no-op instead of aborting the stream.
+    assert_eq!(server.repair_errors(), 0, "stale report must not error the stream");
 
-    // Exactly one DATA datagram left in response: decode it. (The
-    // N24 adjust on this poll may add a LIMIT control datagram;
-    // this test pins the stream's DATA replies only.)
     let mut replies = Vec::new();
     while let Ok(Some((n, _))) = Bearer::poll_recv(&mut raw, &mut buf) {
         replies.push(buf[..n].to_vec());
@@ -1489,36 +1487,7 @@ fn a_report_for_a_released_unit_ends_the_stream_with_an_error() {
             .map(|(h, _)| h.type_ == shinkansen::rpc::FRAME_TYPE_DATA)
             .unwrap_or(false)
     });
-    assert_eq!(replies.len(), 1, "exactly one DATA datagram in response");
-    let (header, body) = shinkansen::rpc::wire::decode_datagram(&replies[0]).expect("a datagram");
-    assert_eq!(header.type_, shinkansen::rpc::FRAME_TYPE_DATA);
-    let (frame, payload) =
-        shinkansen::rpc::codec::decode_body(shinkansen::rpc::FRAME_TYPE_DATA, body)
-            .expect("a DATA frame");
-    let Frame::Data { message_seq, flags, .. } = frame else {
-        panic!("expected a Data frame");
-    };
-    assert_eq!(message_seq, 2, "the error is the reported unit's fragment");
-    assert_eq!(flags, 0x07, "FIRST | UNIT_END | LAST: a single-fragment unit");
-    assert!(payload.len() >= 19, "the reply header is present");
-    assert_eq!(payload[0], STATUS_ERROR);
-    assert_eq!(
-        u16::from_le_bytes([payload[1], payload[2]]),
-        CODE_REPAIR_UNAVAILABLE
-    );
-    assert_eq!(
-        u64::from_le_bytes(payload[3..11].try_into().unwrap()),
-        request_id
-    );
-    assert_eq!(&payload[11..], b"unit no longer retained");
-
-    // The outbox is gone and its pooled frames are back.
-    assert_eq!(
-        server.outbox_grant(&raw_addr, request_id),
-        None,
-        "the outbox is gone"
-    );
-    assert_eq!(server.pool_in_use_bytes(), 0, "the pool holds nothing");
+    assert!(replies.is_empty(), "no DATA datagram in response to stale report");
 }
 
 /// The bulk byte window (protocol.md, section 8.6): the server's streaming

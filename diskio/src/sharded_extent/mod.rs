@@ -1303,7 +1303,7 @@ impl LaneExtentStore {
 
 impl Drop for LaneExtentStore {
     fn drop(&mut self) {
-        if self.has_inflight_io() {
+        if !self.dev.attached() && self.has_inflight_io() {
             let _ = self.quiesce();
         }
     }

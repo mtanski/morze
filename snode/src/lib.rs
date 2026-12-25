@@ -1799,8 +1799,8 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         }
         // Group-commit flush point: one sync per lane round
         // batches every put the round produced.
-        if let Err(e) = self.fs.flush() {
-            eprintln!("lane flush failed: {e}");
+        if self.fs.flush().is_err() {
+            self.stalls.fetch_add(1, Ordering::Relaxed);
         }
         // The flush point is a harvest too: a device read that
         // landed during this round's flush sits finished in the
@@ -2206,9 +2206,11 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
                 .map_or(0, |r| r.inflight_count());
             #[cfg(not(feature = "rdma"))]
             let rdma_inflight = 0usize;
+            let tx_backlog = self.server.has_tx_backlog();
             let quiesced = match self.fs.quiesce() {
-                Ok(()) if rdma_inflight == 0 => Ok(()),
-                Ok(()) => Err(format!("{rdma_inflight} rdma op(s) in flight")),
+                Ok(()) if rdma_inflight == 0 && !tx_backlog => Ok(()),
+                Ok(()) if rdma_inflight > 0 => Err(format!("{rdma_inflight} rdma op(s) in flight")),
+                Ok(()) => Err("tx backlog not drained".into()),
                 Err(what) => Err(what.to_string()),
             };
             match quiesced {

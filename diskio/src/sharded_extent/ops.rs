@@ -1667,7 +1667,6 @@ impl LaneExtentStore {
             }
         }
         let mut scratch = std::mem::take(&mut self.dev_scratch);
-        scratch.clear();
         self.dev.poll_completions_into(&mut scratch);
         let policy = self.flush_policy;
         let defer_writes = matches!(policy, FlushPolicy::Fsync | FlushPolicy::Durable { .. });
@@ -2086,6 +2085,12 @@ impl LaneExtentStore {
     /// Drain all pending `staging`, WAL, CoW, in-flight writes,
     /// `awaiting_sync`, and `sync_inflight` operations to completion.
     pub fn quiesce(&mut self) -> io::Result<Vec<ExtentCompletion>> {
+        if self.dev.attached() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "quiesce called while device is attached",
+            ));
+        }
         let mut out = Vec::new();
         loop {
             if self.staging.is_some() {
@@ -2163,6 +2168,12 @@ impl LaneExtentStore {
     /// Flush the underlying block device, all pending WAL frames, and any
     /// shards needing a CoW B+tree checkpoint.
     pub fn sync(&mut self) -> io::Result<()> {
+        if self.dev.attached() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "sync called while device is attached",
+            ));
+        }
         if self.staging.is_some() {
             let _ = self.flush_staging();
         }
@@ -2222,42 +2233,52 @@ impl LaneExtentStore {
                 out.push((token, Ok(data)));
             }
         }
-        self.dev_scratch.clear();
         self.dev.poll_completions_into(&mut self.dev_scratch);
-        for c in self.dev_scratch.drain(..) {
-            match c {
-                crate::device::DevCompletion::Read { token, result } => {
-                    let res = result.map(|mut buf| {
-                        buf.detach_pool();
-                        let len = buf.len();
-                        bytes::Bytes::from_owner(crate::device::AlignedOwner::new(
-                            Arc::new(buf),
-                            0..len,
-                        ))
-                    });
-                    out.push((token, res));
-                }
-                crate::device::DevCompletion::ReadFixed { token, result } => {
-                    let res = result.map(|lease| {
-                        let watermark = (lease.pool_class_slots() / 4)
-                            .min(if lease.is_small() { 128 } else { 64 });
-                        if lease.pool_free_slots_for_class() < watermark {
-                            let copied = bytes::Bytes::copy_from_slice(lease.as_slice());
-                            drop(lease);
-                            self.read_fixed_copyout_ops += 1;
-                            copied
-                        } else {
-                            let len = lease.as_slice().len();
-                            bytes::Bytes::from_owner(crate::device::FixedBufOwner::new(
-                                lease,
-                                0..len,
-                            ))
+        let mut i = 0;
+        while i < self.dev_scratch.len() {
+            match self.dev_scratch[i] {
+                crate::device::DevCompletion::Read { .. }
+                | crate::device::DevCompletion::ReadFixed { .. } => {
+                    let c = self.dev_scratch.swap_remove(i);
+                    match c {
+                        crate::device::DevCompletion::Read { token, result } => {
+                            let res = result.map(|mut buf| {
+                                buf.detach_pool();
+                                let len = buf.len();
+                                bytes::Bytes::from_owner(crate::device::AlignedOwner::new(
+                                    Arc::new(buf),
+                                    0..len,
+                                ))
+                            });
+                            out.push((token, res));
                         }
-                    });
-                    out.push((token, res));
+                        crate::device::DevCompletion::ReadFixed { token, result } => {
+                            let res = result.map(|lease| {
+                                let watermark = (lease.pool_class_slots() / 4)
+                                    .min(if lease.is_small() { 128 } else { 64 });
+                                if lease.pool_free_slots_for_class() < watermark {
+                                    let copied = bytes::Bytes::copy_from_slice(lease.as_slice());
+                                    drop(lease);
+                                    self.read_fixed_copyout_ops += 1;
+                                    copied
+                                } else {
+                                    let len = lease.as_slice().len();
+                                    bytes::Bytes::from_owner(crate::device::FixedBufOwner::new(
+                                        lease,
+                                        0..len,
+                                    ))
+                                }
+                            });
+                            out.push((token, res));
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 crate::device::DevCompletion::Write { .. }
-                | crate::device::DevCompletion::Sync { .. } => {}
+                | crate::device::DevCompletion::Sync { .. } => {
+                    // Preserve non-read CQEs for the next poll_op_completions_into call.
+                    i += 1;
+                }
             }
         }
     }
