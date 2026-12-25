@@ -362,4 +362,26 @@ mod tests {
         assert_eq!(used, n1 + n2);
         assert_eq!(replayed.len(), 3);
     }
+
+    #[test]
+    fn rejects_mdb_wal_magic_frame() {
+        let mdb_frame = morze_mdb::wal::encode_batch(
+            1,
+            &[morze_mdb::wal::WalOp::Put(b"k".to_vec(), b"v".to_vec())],
+        );
+        assert_eq!(&mdb_frame[0..4], b"MDBW");
+        assert!(decode_wal_batch(&mdb_frame).is_none());
+
+        let mut diskio_buf = Vec::new();
+        encode_wal_batch(
+            1,
+            &[WalRecord::Delete {
+                pool_id: 1,
+                chunk_id: 1,
+            }],
+            &mut diskio_buf,
+        );
+        assert_eq!(&diskio_buf[0..4], b"MZWL");
+        assert!(morze_mdb::wal::decode_frame(&diskio_buf).is_none());
+    }
 }

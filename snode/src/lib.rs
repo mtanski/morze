@@ -1127,7 +1127,7 @@ pub const CODE_SEALED: u16 = 0x0013;
 pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
 
 /// Error code returned when the per-lane RAM fallback pool exceeds its byte cap.
-pub const CODE_RESOURCE_EXHAUSTED: u16 = 0x0FF2;
+pub const CODE_RESOURCE_EXHAUSTED: u16 = shinkansen::rpc::dispatch::CODE_RESOURCE_EXHAUSTED;
 
 /// Per-lane byte cap for the RAM fallback `PoolChunkTable` (256 MiB).
 pub const RAM_POOL_CAP_BYTES: usize = 256 * 1024 * 1024;

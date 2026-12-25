@@ -1,9 +1,9 @@
-//! 4 KiB-aligned `MZWL` delta WAL framing and recovery decoding.
+//! 4 KiB-aligned `MDBW` delta WAL framing and recovery decoding.
 
 use crate::{FORMAT_VERSION, PAGE_SIZE};
 
 /// Magic header for WAL frames.
-pub const WAL_MAGIC: &[u8; 4] = b"MZWL";
+pub const WAL_MAGIC: &[u8; 4] = b"MDBW";
 
 /// Fixed WAL frame header size in bytes.
 pub const WAL_HEADER_LEN: usize = 24;
@@ -24,10 +24,10 @@ pub const fn align_up_page(n: usize) -> usize {
     (n + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
-/// Encodes a batch of delta operations into a 4 KiB-aligned `MZWL` frame.
+/// Encodes a batch of delta operations into a 4 KiB-aligned `MDBW` frame.
 ///
 /// Header (24 bytes, little-endian):
-/// - `[0..4]`   magic `b"MZWL"`
+/// - `[0..4]`   magic `b"MDBW"`
 /// - `[4..8]`   version (`u32`, = 1)
 /// - `[8..16]`  `seq` (`u64`)
 /// - `[16..20]` `payload_len` (`u32`)
@@ -94,7 +94,7 @@ pub fn encode_batch(seq: u64, ops: &[WalOp]) -> Vec<u8> {
     buf
 }
 
-/// Decodes a single `MZWL` frame from the start of `buf`.
+/// Decodes a single `MDBW` frame from the start of `buf`.
 ///
 /// Returns `Some((seq, ops, aligned_frame_len))` if valid, or `None` if
 /// truncated, corrupted, or not a valid frame.
