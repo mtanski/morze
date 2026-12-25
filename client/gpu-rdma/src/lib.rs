@@ -98,7 +98,9 @@ fn try_register_direct_mr(
             GpuRdmaMode::AllowHostStaging => Ok(None),
         };
     };
-    let slice = pool.register(backend, Some(cuda), dev_ptr, len)?;
+    // SAFETY: callers of `GpuSnodeClient`/`GpuFsClient` unsafe GPU methods
+    // guarantee `dev_ptr` references at least `len` valid device bytes.
+    let slice = unsafe { pool.register(backend, Some(cuda), dev_ptr, len) }?;
     match slice.kind {
         GpuRegistrationKind::Dmabuf | GpuRegistrationKind::Peermem => Ok(Some(slice)),
         GpuRegistrationKind::HostStaged => Ok(None),

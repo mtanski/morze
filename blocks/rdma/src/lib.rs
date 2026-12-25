@@ -527,12 +527,26 @@ impl MrPool {
 
     /// Borrow a slot's backing memory as a shared slice.
     pub fn slot_slice(&self, slot: &MrSlot) -> &[u8] {
+        assert_eq!(slot.pool_id, self.pool_id, "MrSlot pool_id mismatch");
+        assert!(
+            slot.offset
+                .checked_add(slot.len)
+                .is_some_and(|end| end <= self.layout.size()),
+            "MrSlot range out of bounds"
+        );
         // SAFETY: slot offset and len are bounded by the allocated slab.
         unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(slot.offset), slot.len) }
     }
 
     /// Borrow a slot's backing memory as a mutable slice.
     pub fn slot_slice_mut(&mut self, slot: &MrSlot) -> &mut [u8] {
+        assert_eq!(slot.pool_id, self.pool_id, "MrSlot pool_id mismatch");
+        assert!(
+            slot.offset
+                .checked_add(slot.len)
+                .is_some_and(|end| end <= self.layout.size()),
+            "MrSlot range out of bounds"
+        );
         // SAFETY: slot offset and len are bounded by the allocated slab and `&mut self`
         // guarantees unique access.
         unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(slot.offset), slot.len) }
@@ -550,7 +564,15 @@ impl MrPool {
 
 impl Drop for MrPool {
     fn drop(&mut self) {
-        // SAFETY: allocated with `alloc_zeroed(self.layout)`.
+        if !self.deregistered {
+            debug_assert!(
+                self.deregistered,
+                "MrPool dropped without calling deregister()"
+            );
+            // Leak the pinned backing pages rather than freeing memory the HCA may still DMA into.
+            return;
+        }
+        // SAFETY: allocated with `alloc_zeroed(self.layout)` and MR has been deregistered.
         unsafe { dealloc(self.base.as_ptr(), self.layout) };
     }
 }

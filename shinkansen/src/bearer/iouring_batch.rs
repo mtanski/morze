@@ -2108,20 +2108,78 @@ impl BatchIoUring {
 
 impl Drop for BatchIoUring {
     fn drop(&mut self) {
-        // Stop the multishot before the arena goes away: an armed
-        // RecvMulti may still hold a provided buffer. Cancel and
-        // unregister are best effort; the ring drop is the backstop.
-        let cancel = io_uring::opcode::AsyncCancel2::new(
+        // Stop the multishot receive and any in-flight TX SQEs before the
+        // arena, recv_msghdr, or TX slots go away.
+        let mut cancel_expected = 0usize;
+        let rx_cancel = io_uring::opcode::AsyncCancel2::new(
             io_uring::types::CancelBuilder::user_data(RECV_USER_DATA),
         )
         .build()
         .user_data(0xD1FF);
-        // Ring-level teardown operations, each in its own short lock
-        // scope (the queue push through `Ring::push`, the submit and
-        // the buf-ring unregister through `with`).
-        if self.ring.push(cancel) {
+        if self.ring.push(rx_cancel) {
+            cancel_expected += 1;
+        }
+        if self.tx_pending > 0 {
+            let tx_cancel = io_uring::opcode::AsyncCancel2::new(
+                io_uring::types::CancelBuilder::fd(self.fd).all(),
+            )
+            .build()
+            .user_data(0xD1FE);
+            if self.ring.push(tx_cancel) {
+                cancel_expected += 1;
+            }
+        }
+        if cancel_expected > 0 {
             let _ = self.ring.submit_at(enters::SHUTDOWN_SUBMIT);
         }
+
+        // Reap CQEs in a bounded loop until all network CQEs return or the
+        // ring is empty after cancel.
+        let mut rx_done = self.needs_rearm;
+        let mut cancels_seen = 0usize;
+        let mut cqes = std::mem::take(&mut self.cqe_scratch);
+        for _ in 0..64 {
+            cqes.clear();
+            self.ring.with(|io| {
+                let mut cq = io.completion();
+                for cqe in &mut cq {
+                    cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
+                }
+            });
+            if cqes.is_empty() {
+                if rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected {
+                    break;
+                }
+                let _ = self.ring.submit_at(enters::SHUTDOWN_SUBMIT);
+                self.ring.with(|io| {
+                    let mut cq = io.completion();
+                    for cqe in &mut cq {
+                        cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
+                    }
+                });
+                if cqes.is_empty() {
+                    break;
+                }
+            }
+            for &(ud, result, flags) in &cqes {
+                if ud == 0xD1FF || ud == 0xD1FE {
+                    cancels_seen += 1;
+                } else if ud & !0xFFFF == SEND_USER_DATA {
+                    self.tx_pending = self.tx_pending.saturating_sub(1);
+                } else if ud == RECV_USER_DATA {
+                    if !io_uring::cqueue::more(flags) {
+                        rx_done = true;
+                    }
+                } else {
+                    self.ring.park(ud, result);
+                }
+            }
+            if rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected {
+                break;
+            }
+        }
+        self.cqe_scratch = cqes;
+
         let _ = self.ring.with(|io| io.submitter().unregister_buf_ring(BGID));
         // The ring is gone (its SQEs referenced the fd), so the dup
         // behind `fd` can close now; io_uring's Fd has no Drop of its
