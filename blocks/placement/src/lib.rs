@@ -123,19 +123,23 @@ fn hash_unit_open_01(seed_a: u64, seed_b: u64, id: u64) -> f64 {
     (mantissa + 0.5) / ((1u64 << 53) as f64)
 }
 
-/// Collect unique domain values for `dimension` on `candidate`, falling back
-/// to `candidate.fallback_domain` when the candidate has no tag for `dimension`.
-fn domain_values<'a>(candidate: &'a PlacementCandidate, dimension: &str) -> Vec<&'a str> {
-    let mut values: Vec<&'a str> = Vec::new();
+/// Collect unique domain values for `dimension` on `candidate` into `out`,
+/// falling back to `candidate.fallback_domain` when the candidate has no tag
+/// for `dimension`.
+fn fill_domain_values<'a>(
+    candidate: &'a PlacementCandidate,
+    dimension: &str,
+    out: &mut Vec<&'a str>,
+) {
+    out.clear();
     for (k, v) in &candidate.domains {
-        if k == dimension && !values.contains(&v.as_str()) {
-            values.push(v.as_str());
+        if k == dimension && !out.contains(&v.as_str()) {
+            out.push(v.as_str());
         }
     }
-    if values.is_empty() {
-        values.push(candidate.fallback_domain.as_str());
+    if out.is_empty() {
+        out.push(candidate.fallback_domain.as_str());
     }
-    values
 }
 
 /// Rank and select candidate indices using capacity-weighted HRW while
@@ -187,6 +191,7 @@ pub fn rank_candidates(
     // Pre-cache per-candidate used flags so we do not re-pick an already chosen
     // candidate when scanning across rounds for local-group anti-affinity.
     let mut chosen = vec![false; candidates.len()];
+    let mut vals_buf: Vec<&str> = Vec::new();
 
     while selected.len() < target {
         let group = aa.map(|a| selected.len() % a.group_count);
@@ -201,9 +206,9 @@ pub fn rank_candidates(
             // Check all domain constraints simultaneously.
             let mut ok = true;
             for (c_idx, constraint) in constraints.iter().enumerate() {
-                let vals = domain_values(cand, &constraint.dimension);
+                fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
                 let counts = &dim_counts[c_idx];
-                if vals
+                if vals_buf
                     .iter()
                     .any(|v| counts.get(v).copied().unwrap_or(0) >= constraint.max_per_domain)
                 {
@@ -218,9 +223,9 @@ pub fn rank_candidates(
             // Check optional LRC local-group anti-affinity.
             if let (Some(a), Some(g)) = (aa, group) {
                 for (d_idx, dim) in a.dimensions.iter().enumerate() {
-                    let vals = domain_values(cand, dim);
+                    fill_domain_values(cand, dim, &mut vals_buf);
                     let used = &group_used[g][d_idx];
-                    if vals.iter().any(|v| used.contains(v)) {
+                    if vals_buf.iter().any(|v| used.contains(v)) {
                         ok = false;
                         break;
                     }
@@ -233,17 +238,17 @@ pub fn rank_candidates(
             // Accept candidate and update counters.
             chosen[idx] = true;
             for (c_idx, constraint) in constraints.iter().enumerate() {
-                let vals = domain_values(cand, &constraint.dimension);
+                fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
                 let counts = &mut dim_counts[c_idx];
-                for v in vals {
+                for &v in &vals_buf {
                     *counts.entry(v).or_insert(0) += 1;
                 }
             }
             if let (Some(a), Some(g)) = (aa, group) {
                 for (d_idx, dim) in a.dimensions.iter().enumerate() {
-                    let vals = domain_values(cand, dim);
+                    fill_domain_values(cand, dim, &mut vals_buf);
                     let used = &mut group_used[g][d_idx];
-                    for v in vals {
+                    for &v in &vals_buf {
                         used.insert(v);
                     }
                 }
@@ -273,12 +278,14 @@ pub fn audit_placement(
 ) -> PlacementAudit {
     let mut dimensions = Vec::with_capacity(constraints.len());
     let mut feasible = true;
+    let mut vals_buf: Vec<&str> = Vec::new();
 
     for constraint in constraints {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for &idx in selected_indices {
             if let Some(cand) = candidates.get(idx) {
-                for v in domain_values(cand, &constraint.dimension) {
+                fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
+                for &v in &vals_buf {
                     *counts.entry(v).or_insert(0) += 1;
                 }
             }

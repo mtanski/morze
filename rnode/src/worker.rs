@@ -585,6 +585,9 @@ fn read_replicate_quorum<S: RepairStore + ?Sized>(
             existing_holders.push(d);
             if samples.len() < read_quorum {
                 samples.push(bytes);
+                if samples.len() >= read_quorum {
+                    break;
+                }
             }
         }
     }

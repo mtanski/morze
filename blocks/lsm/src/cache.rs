@@ -11,7 +11,7 @@ const NONE: usize = usize::MAX;
 
 struct CacheNode {
     key: BlockKey,
-    block: SstBlock,
+    block: Option<SstBlock>,
     prev: usize,
     next: usize,
     alive: bool,
@@ -84,13 +84,13 @@ impl BlockCache {
         };
         self.hits += 1;
         self.move_to_front(idx);
-        Some(&self.nodes[idx].block)
+        self.nodes[idx].block.as_ref()
     }
 
     /// Look up a cached block without updating LRU order or counters.
     pub fn peek(&self, key: BlockKey) -> Option<&SstBlock> {
         let &idx = self.map.get(&key)?;
-        Some(&self.nodes[idx].block)
+        self.nodes[idx].block.as_ref()
     }
 
     /// Insert a decoded block into the cache, evicting the LRU entry if full.
@@ -99,7 +99,7 @@ impl BlockCache {
             return;
         }
         if let Some(&idx) = self.map.get(&key) {
-            self.nodes[idx].block = block;
+            self.nodes[idx].block = Some(block);
             self.move_to_front(idx);
             return;
         }
@@ -109,7 +109,7 @@ impl BlockCache {
         let idx = if let Some(slot) = self.free.pop() {
             self.nodes[slot] = CacheNode {
                 key,
-                block,
+                block: Some(block),
                 prev: NONE,
                 next: NONE,
                 alive: true,
@@ -119,7 +119,7 @@ impl BlockCache {
             let slot = self.nodes.len();
             self.nodes.push(CacheNode {
                 key,
-                block,
+                block: Some(block),
                 prev: NONE,
                 next: NONE,
                 alive: true,
@@ -141,6 +141,7 @@ impl BlockCache {
         for key in keys {
             if let Some(idx) = self.map.remove(&key) {
                 self.unlink(idx);
+                self.nodes[idx].block = None;
                 self.nodes[idx].alive = false;
                 self.free.push(idx);
             }
@@ -164,6 +165,7 @@ impl BlockCache {
         let key = self.nodes[idx].key;
         self.unlink(idx);
         self.map.remove(&key);
+        self.nodes[idx].block = None;
         self.nodes[idx].alive = false;
         self.free.push(idx);
         self.evictions += 1;

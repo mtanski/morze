@@ -205,6 +205,73 @@ fn strip_and_validate_shards(
 /// Decodes a stripe of framed `MZEC` shards back into the original byte slice.
 pub fn decode_stripe(codec: &dyn EcCodec, shards: &[Option<Vec<u8>>]) -> Result<Vec<u8>, EcError> {
     let k = codec.data_shards();
+    let m = codec.parity_shards();
+    let total = k + m;
+    if shards.len() != total {
+        return Err(EcError::ShardCountMismatch {
+            expected: total,
+            got: shards.len(),
+        });
+    }
+
+    // Fast path: when all k data shards are present, validate headers and copy
+    // directly into the output buffer without per-shard payload Vec clones or
+    // codec reconstruction.
+    if shards[..k].iter().all(|s| s.is_some()) {
+        let mut orig_len: Option<u64> = None;
+        for (idx, slot) in shards[..k].iter().enumerate() {
+            let raw = slot.as_ref().unwrap();
+            let hdr = parse_shard_header(raw)?;
+            if hdr.k as usize != k || hdr.m as usize != m {
+                return Err(EcError::HeaderMismatch {
+                    expected: format!("RS({k},{m})"),
+                    got: format!("RS({},{})", hdr.k, hdr.m),
+                });
+            }
+            if hdr.shard_idx as usize != idx {
+                return Err(EcError::HeaderMismatch {
+                    expected: format!("shard_idx={idx}"),
+                    got: format!("shard_idx={}", hdr.shard_idx),
+                });
+            }
+            match orig_len {
+                None => orig_len = Some(hdr.orig_len),
+                Some(prev) if prev != hdr.orig_len => {
+                    return Err(EcError::HeaderMismatch {
+                        expected: format!("orig_len={prev}"),
+                        got: format!("orig_len={}", hdr.orig_len),
+                    });
+                }
+                Some(_) => {}
+            }
+            let expected_payload = hdr.payload_len()?;
+            let payload = &raw[MZEC_HEADER_LEN..];
+            if payload.len() != expected_payload {
+                return Err(EcError::ShardLenMismatch {
+                    expected: expected_payload,
+                    got: payload.len(),
+                });
+            }
+        }
+        let orig_len = orig_len.ok_or(EcError::TooFewShards {
+            required: k,
+            available: 0,
+        })?;
+        let out_len =
+            usize::try_from(orig_len).map_err(|_| EcError::BadHeader("orig_len overflow"))?;
+        let mut out = Vec::with_capacity(out_len);
+        for slot in &shards[..k] {
+            let payload = &slot.as_ref().unwrap()[MZEC_HEADER_LEN..];
+            let remaining = out_len.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = payload.len().min(remaining);
+            out.extend_from_slice(&payload[..take]);
+        }
+        return Ok(out);
+    }
+
     let (orig_len, mut payloads) = strip_and_validate_shards(codec, shards)?;
     codec.reconstruct(&mut payloads)?;
 
