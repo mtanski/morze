@@ -2,7 +2,7 @@
 
 Multi-dimensional failure-domain placement library for deterministic,
 capacity-weighted HRW (rendezvous) selection across hierarchical and overlapping
-failure domains, with LRC group anti-affinity and feasibility auditing.
+failure domains, with ULRC group anti-affinity and feasibility auditing.
 
 ## 1. Hierarchical vs Overlapping Failure Domains
 
@@ -72,12 +72,12 @@ Properties:
   `domain_constraints` is empty, placement falls back to the legacy
   `failure_domain_level` rule unchanged.
 
-## 4. LRC `GroupAntiAffinity` Hook
+## 4. ULRC `GroupAntiAffinity` Hook
 
-Erasure coding with Local Reconstruction Codes (LRC) groups shards into local
-parity groups so a single-shard failure can be repaired from a small subset of
-shards. If two shards from the same local group land in the same rack or PDU, a
-single rack/PDU outage forces a global reconstruction.
+Erasure coding with Uniform Cauchy Locally Recoverable Codes (ULRC) groups
+shards into local parity groups so a single-shard failure can be repaired from a
+small subset of shards. If two shards from the same local group land in the same
+rack or PDU, a single rack/PDU outage forces a global reconstruction.
 
 `blocks/placement` provides a `GroupAntiAffinity` hook that associates each
 output slot index with a local group ID and an extra anti-affinity dimension
@@ -110,4 +110,4 @@ achievable and which dimension is the bottleneck.
 - **`morze-ctl ec --layer`**: The CLI accepts `--layer` to inspect and audit
   placement feasibility across failure-domain layers (for example, `rack`,
   `power`, `net`, `upgrade`) using `PlacementAudit`, surfacing constrained or
-  under-provisioned domains before enabling an EC or LRC policy.
+  under-provisioned domains before enabling an EC or ULRC policy.

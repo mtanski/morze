@@ -40,7 +40,7 @@ and docs cannot silently drift apart.
 | [blocks/lsm.md](blocks/lsm.md) | `blocks/lsm`: sans-IO `MZST` SSTables, `MZMF` manifest CAS, pure compaction, `MLWL` memtable WAL, bounded SST/WAL ID windows, and `fsck` checks | 1-5 |
 | [blocks/log.md](blocks/log.md) | `blocks/log`: 3-layer sans-IO/direct/manifest log, `MZLG` framing, `OP_POOL_SEAL` fencing, degraded rollover, manifest-first GC, and `OP_POOL_GET_RANGE` | 1-7 |
 | [blocks/ec.md](blocks/ec.md) | `blocks/ec`: `EcCodec` (`RsCodec`, `UniformCauchyLrcCodec`, `TamoBargCodec`), `MZEC` 16-byte shard framing, `plan_repair`, and in-place re-encoding | 1-6 |
-| [blocks/placement.md](blocks/placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, LRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
+| [blocks/placement.md](blocks/placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, ULRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
 
 ### Network
 
