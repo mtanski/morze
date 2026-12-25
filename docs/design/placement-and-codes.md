@@ -81,34 +81,37 @@ effective_tolerance(L)   = floor(t_min / max_shards_per_domain(L))
 - For **Permanent** layers (`drive`, `fw`, non-PLP `power`), we require `max_shards_per_domain(L) <= t_min` (`effective_tolerance >= 1`), i.e., `N <= D_L * t_min`. Violating this means a single firmware-cohort bug or permanent domain loss destroys data.
 - For **Transient** layers (`UPS power`, `cooling`, `ToR`, `spine`), violating `N <= D_L * t_min` causes **temporary read unavailability** (reflected in `availability_nines`), not permanent data loss.
 
-## 4. Erasure Code Families & Tamo-Barg Distance-Optimal LRC
+## 4. Standardized Code Families: `rep` -> `RS` -> `ULRC` / `UniLRC`
 
-Morze's offline calculator (`morze-ctl ec calc` / `morze-ctl ec compare`) models four protection families over `GF(2^8)` (`N <= 255`):
+Morze standardizes on **three production protection families** over `GF(2^8)` (`N <= 255`), all accelerated by Intel ISA-L (`ec_encode_data` and `xor_gen`):
 
-1. **Replication (`rep:N:W`):** Lowest latency, `1x` repair read amplification. Used for WALs, metadata, and small/hot ingest pools (`rep:3:2`).
-2. **Reed-Solomon (`rs:K:M`):** MDS-optimal storage overhead (`(K+M)/K`), `t_min = M`, repair read amp `K`. Ideal up to `K <= 12` (`rs:6:3`, `rs:8:3`, `rs:10:4`, `rs:12:4`). Beyond `K = 12`, `K`-way repair read amplification saturates cluster NICs during 2.5% outage spikes.
-3. **Azure / Xorbas LRC (`lrc:K:L:R`):** Splits `K` data shards into `L` local groups (+1 local parity each) and `R` global parities. Cuts single-data-shard repair read amp to `ceil(K / L)` (e.g., `8x` for `lrc:32:4:4`, `lrc:64:8:6`), with `t_min = R + 1` and max erasures `L + R`. However, global parities do not have local repair, and pushing below 15% overhead sacrifices `t_min`.
-4. **Tamo-Barg Distance-Optimal LRC (`tb:N:K:R_loc`):** Achieves the information-theoretic Singleton-like upper bound on minimum distance:
-   ```text
-   d_min = N - K - ceil(K / R_loc) + 2
-   t_min = d_min - 1 = N - K - ceil(K / R_loc) + 1
-   ```
-   Using exact subgroup cosets of `GF(2^8)`:
-   - **Multiplicative cosets of `GF(2^8)*`** (`255 = 3 * 5 * 17`): group size `g = R_loc + 1` divides `255` (`R_loc = 4, 14, 16`, good polynomial `g(x) = x^g`).
-   - **Additive cosets of `(GF(2^8), +)`**: group size `g = R_loc + 1` is a power of two (`R_loc = 7, 15`, linearized subspace polynomial).
+1. **Replication (`rep:3:2`):** Lowest latency, `1x` repair read amp, `1.00x` spike `AVG_RD`. Used for WALs, metadata, and hot ingest `< 1 MiB` (or 3-6 domain clusters).
+2. **Reed-Solomon (`rs:K:M`, `K <= 12`):** MDS-optimal storage overhead (`(K+M)/K`), `t_min = M`, repair amp `K`. Used for small/medium clusters (`rs:6:3`, `rs:8:3`, `rs:10:4`, `rs:12:4`). Beyond `K = 12`, `K`-way repair read amp saturates cluster NICs during 2.5% outage spikes.
+3. **Uniform Cauchy LRC (`ulrc:K:L:G`) & UniLRC (Kadekodi et al., FAST '23; Xu et al., 2025):**
+   - Computes `G` global Cauchy parities via Intel ISA-L `ec_encode_data`, then **uniformly folds all `K + G` data + global parity symbols** across `L` local groups, each protected by **1 pure-XOR local parity** (`xor_gen`).
+   - Every single shard (data, global parity, **and** local parity) repairs in **pure XOR** with locality `ceil((K + G) / L)` (~`9x` for `ulrc:32:4:4`, `ulrc:48:6:5`; ~`16x-17x` for `ulrc:80:5:6`, `ulrc:120:8:8`), with `t_min = G + 1` and max erasures `L + G`.
+   - With **UniLRC topology-aware placement** (`UniformCauchyLrcCodec::unilrc_rack_cap()`), placing controlled siblings per rack (`<= t_min`) cuts cross-rack spine repair traffic by 2-3x while preserving single-rack fault tolerance.
 
-   Every shard (both data and parity) sits inside a local group of size `R_loc + 1`, giving uniform `R_loc`-shard single-failure repair across all `N` shards while doubling `t_min` compared to naive LRC at **sub-15% overhead** (e.g., `tb:144:128:15` at `12.5%` overhead with `t_min = 8`; `tb:165:145:14` at `13.8%` overhead with `t_min = 10`; `tb:192:170:15` at `12.9%` overhead with `t_min = 11`).
+### Why Plain Azure LRC and Tamo-Barg Are Not Production Defaults
+
+Both remain available in `blocks/ec` (`calc.rs` and `TamoBargCodec`) for modeling and comparison, **but Morze does not recommend either as the default LRC tier**:
+
+1. **Why not plain Azure / Xorbas LRC (`lrc:K:L:R`)?** It leaves global parities outside local repair groups, so losing a global parity triggers an expensive `K`-way repair and causes ~33% more unavailability events than Uniform Cauchy LRC at the exact same storage overhead and `t_min` (FAST '23).
+2. **Why not Tamo-Barg (`tb:N:K:R_loc`)?** When `L = ceil(K / R_loc)` and `N - K = L + G`, Tamo-Barg's Singleton-optimal bound reduces to `t_min = (L + G) - L + 1 = G + 1` -- the **exact same `t_min`** as Uniform Cauchy LRC! Yet Tamo-Barg requires slower `GF(2^8)` Lagrange multiply for local repair instead of pure XOR (`xor_gen`), and imposes rigid coset divisibility constraints (`(R_loc + 1) | 255` or power of 2).
+3. **Why no sub-15% wide code for random point reads?** During a 2.5% outage spike, if a local group has `r_loc = 14`, the probability that a second shard in the same group is also unavailable is `1 - 0.975^14 ~= 30%`, forcing fallback to `K`-way global reconstruction and pushing random point-read `AVG_RD` above `2.0x`. Sub-15% wide codes (`ulrc:80:5:6`, `ulrc:120:8:8`) belong **strictly in cold sequential / full-stripe tiers** (`STRP_RD ~= 1.10x`).
 
 ## 5. Visualizing Topology & Placement Simulation (`morze-ctl`)
 
 Operators can inspect both live and synthetic topologies before creating or graduating pools:
-- `morze-ctl ec compare ... --layer "fw:8:0.01:6.0:auto:perm" --layer "power:8:0.005:2.0:auto:trans"`: compares permanent `durability_nines`, transient `availability_nines`, 2.5%-spike `FAIL_P`, and repair read amplification across RS, LRC, and Tamo-Barg codes.
+- `morze-ctl ec compare ... --layer "fw:8:0.01:6.0:auto:perm" --layer "power:8:0.005:2.0:auto:trans"`: compares permanent `durability_nines`, transient `availability_nines`, 2.5%-spike `FAIL_P`, and repair read amplification across RS, LRC, ULRC, and Tamo-Barg codes.
 - `morze-ctl topo`: visualizes the live cluster's overlapping failure-domain hierarchy (racks, power, cooling, fw, hosts, drives, capacities, health) or a synthetic heterogeneous topology.
 - `morze-ctl place-sim`: simulates thousands of PGs/chunks across a live or synthetic overlapping topology, printing per-drive and per-domain balance histograms, constraint violation audits, and a sample stripe placement map.
 - `morze-ctl pool check` / `morze-ctl pool create`: enforces hard placement errors and non-rebuildable warnings with graduation hints.
 
 ## 6. References & Papers
 
+- S. Kadekodi et al., "Practical Design Considerations for Wide Locally Recoverable Codes (LRCs)" (Uniform Cauchy LRC), *USENIX FAST 2023*. [fast23-kadekodi.pdf](https://www.usenix.org/system/files/fast23-kadekodi.pdf)
+- Xu et al., "New Wide Locally Recoverable Codes with Unified Locality (UniLRC)," 2025.
 - I. Tamo and A. Barg, "A Family of Optimal Locally Recoverable Codes," *IEEE Trans. Information Theory*, 2014. [arXiv:1311.3284](https://arxiv.org/abs/1311.3284)
 - C. Huang et al., "Erasure Coding in Windows Azure Storage," *USENIX ATC 2012*. [USENIX ATC 2012](https://www.usenix.org/conference/atc12/technical-sessions/presentation/huang)
 - M. Sathiamoorthy et al., "XORing Elephants: Novel Erasure Codes for Big Data" (Xorbas LRC), *VLDB 2013*. [arXiv:1301.3791](https://arxiv.org/abs/1301.3791)
