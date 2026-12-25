@@ -19,7 +19,7 @@ and docs cannot silently drift apart.
 | [guides/dev-environment.md](guides/dev-environment.md) | Dev box, emulation tiers, RDMA lab, and workspace layout | 1, 1a, 1b, 1c |
 | [guides/lfs-client.md](guides/lfs-client.md) | LFS client & builder guide: non-POSIX contract, single-shard rename, append modes, sharding/failover, policies, thread-safety, and recipes | 1-7 |
 | [guides/perf.md](guides/perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
-| [guides/limits.md](guides/limits.md) | Platform scaling limits, sizing formulas, media endurance/durability modes, 1-10 EB tiers, and burn-down roadmap | 1-10 |
+| [guides/limits.md](guides/limits.md) | System design limits, cluster topology & sizing formulas, media classes, and configuration reference | 1-6 |
 
 ### Architecture
 
