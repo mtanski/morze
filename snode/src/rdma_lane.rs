@@ -32,6 +32,7 @@ use shinkansen::bearer::Bearer;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler, CODE_NOT_FOUND};
 
+use crate::cluster_caps::{self, LaneEpochFence};
 use crate::{FsBackend, PendingReply, Submit, TicketOutcome, CODE_BAD_REQUEST};
 
 /// Serialized length of `OP_POOL_GET_RDMA` / `OP_POOL_PUT_RDMA` request payloads.
@@ -49,6 +50,8 @@ pub const DEFAULT_CQ_DEPTH: u32 = 256;
 pub const DEFAULT_STAGING_SLOT_SIZE: usize = 256 * 1024;
 /// Default number of staging MR slots per lane.
 pub const DEFAULT_STAGING_SLOT_COUNT: usize = 32;
+/// Maximum number of active RC QPs allowed per lane.
+pub const MAX_QPS_PER_LANE: usize = 512;
 
 /// Configuration for initializing one lane's `RdmaLane`.
 #[derive(Debug, Clone, Copy)]
@@ -299,6 +302,23 @@ impl<B: RdmaBackend> RdmaLane<B> {
         peer_info: &RdmaEndpointInfo,
     ) -> Result<(u32, RdmaEndpointInfo), RdmaError> {
         let s = self.state_mut();
+        if s.qps.len() >= MAX_QPS_PER_LANE {
+            // Evict the oldest idle QP (lowest qp_id with no inflight ops).
+            let evict_id = s
+                .qps
+                .keys()
+                .copied()
+                .filter(|qp_id| !s.inflight.values().any(|op| op.qp_id == *qp_id))
+                .min();
+            match evict_id {
+                Some(qp_id) => s.evict_qp(qp_id),
+                None => {
+                    return Err(RdmaError::InvalidArgument(format!(
+                        "qp table full (max {MAX_QPS_PER_LANE}) with all QPs active"
+                    )));
+                }
+            }
+        }
         let clamped_cfg = s.backend.capabilities().clamp_qp_config(&s.cfg.qp_cfg);
         let qp = s.backend.create_qp(s.cq, s.cq, &clamped_cfg)?;
 
@@ -1217,6 +1237,7 @@ impl<B: RdmaBackend + Send + 'static, F: FsBackend + ?Sized> RpcHandler
 
 struct RdmaPutHandler<B: RdmaBackend + Send + 'static> {
     lane: Arc<RdmaLane<B>>,
+    fence: Arc<LaneEpochFence>,
 }
 
 impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaPutHandler<B> {
@@ -1227,6 +1248,9 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaPutHandler<B> {
         OP_POOL_PUT_RDMA
     }
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
         let (pool_id, chunk_id, desc) = match decode_key_desc(req.payload) {
             Ok(v) => v,
             Err(msg) => return Reply::err(CODE_RDMA_BAD_REQUEST, msg).into(),
@@ -1248,6 +1272,7 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaPutHandler<B> {
 
 struct RdmaAppendHandler<B: RdmaBackend + Send + 'static> {
     lane: Arc<RdmaLane<B>>,
+    fence: Arc<LaneEpochFence>,
 }
 
 impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaAppendHandler<B> {
@@ -1258,6 +1283,9 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaAppendHandler<B> {
         OP_POOL_APPEND_RDMA
     }
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
         let (pool_id, chunk_id, offset, desc) = match decode_offset_desc(req.payload) {
             Ok(v) => v,
             Err(msg) => return Reply::err(CODE_RDMA_BAD_REQUEST, msg).into(),
@@ -1288,6 +1316,7 @@ pub fn register_rdma_handlers<B, F, T>(
     server: &mut Session<T>,
     lane: Arc<RdmaLane<B>>,
     fs: Arc<F>,
+    fence: Arc<LaneEpochFence>,
 ) where
     B: RdmaBackend + Send + 'static,
     F: FsBackend + ?Sized,
@@ -1301,6 +1330,7 @@ pub fn register_rdma_handlers<B, F, T>(
     }));
     server.add_handler(Box::new(RdmaPutHandler {
         lane: Arc::clone(&lane),
+        fence: Arc::clone(&fence),
     }));
     server.add_handler(Box::new(RdmaGetHandler {
         lane: Arc::clone(&lane),
@@ -1310,7 +1340,7 @@ pub fn register_rdma_handlers<B, F, T>(
         lane: Arc::clone(&lane),
         fs,
     }));
-    server.add_handler(Box::new(RdmaAppendHandler { lane }));
+    server.add_handler(Box::new(RdmaAppendHandler { lane, fence }));
 }
 
 /// Type-erased sink for async `OP_POOL_GET_RDMA` / `OP_POOL_GET_RANGE_RDMA`
@@ -1392,4 +1422,89 @@ fn is_fatal_wc_status(status: WcStatus) -> bool {
             | WcStatus::BadRespErr
             | WcStatus::WrFlushErr
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morze_rdma::mock::MockRdmaBackend;
+
+    fn test_lane() -> RdmaLane<MockRdmaBackend> {
+        let ring = io_uring::IoUring::new(8).expect("create io_uring for FixedReadPool");
+        let pool = FixedReadPool::register(&ring, 4, 4096).expect("register FixedReadPool");
+        let cfg = RdmaLaneConfig {
+            port: 1,
+            gid_index: 1,
+            cq_depth: 32,
+            use_comp_channel: true,
+            staging_slot_size: 4096,
+            staging_slot_count: 8,
+            transport: RdmaTransport::RoceV2,
+            ..RdmaLaneConfig::default()
+        };
+        RdmaLane::new(MockRdmaBackend::new(), pool, cfg).expect("RdmaLane::new")
+    }
+
+    fn test_peer(qpn: u32) -> RdmaEndpointInfo {
+        RdmaEndpointInfo {
+            qpn,
+            psn: 7,
+            gid: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1],
+            lid: 0,
+            mtu: 4096,
+            gid_index: 1,
+            transport: RdmaTransport::RoceV2,
+        }
+    }
+
+    #[test]
+    fn qp_cap_evicts_oldest_idle_qp() {
+        let lane = test_lane();
+        let mut first_qp_id = 0u32;
+        for i in 0..MAX_QPS_PER_LANE {
+            let (qp_id, _) = lane
+                .handle_connect(i as u64, &test_peer(0x1000 + i as u32))
+                .expect("connect within cap");
+            if i == 0 {
+                first_qp_id = qp_id;
+            }
+        }
+        assert_eq!(lane.active_qp_count(), MAX_QPS_PER_LANE);
+
+        // Connecting beyond the cap must evict the oldest idle QP.
+        let (new_qp_id, _) = lane
+            .handle_connect(9999, &test_peer(0x9999))
+            .expect("connect should evict oldest idle qp");
+        assert_eq!(lane.active_qp_count(), MAX_QPS_PER_LANE);
+        assert!(new_qp_id > first_qp_id);
+        assert!(!lane.state_ref().qps.contains_key(&first_qp_id));
+        assert!(lane.state_ref().qps.contains_key(&new_qp_id));
+    }
+
+    #[test]
+    fn qp_cap_rejects_when_all_qps_active() {
+        let lane = test_lane();
+        for i in 0..MAX_QPS_PER_LANE {
+            let (qp_id, _) = lane
+                .handle_connect(i as u64, &test_peer(0x2000 + i as u32))
+                .expect("connect within cap");
+            let s = lane.state_mut();
+            s.inflight.insert(
+                (i + 1) as u64,
+                InflightRdmaOp {
+                    qp_id,
+                    opcode: OP_POOL_GET_RDMA,
+                    peer_key: i as u64,
+                    request_id: (i + 1) as u64,
+                    staging_slot: None,
+                    _held_bytes: None,
+                },
+            );
+        }
+        assert_eq!(lane.active_qp_count(), MAX_QPS_PER_LANE);
+        assert!(lane
+            .handle_connect(12345, &test_peer(0x5555))
+            .is_err());
+        assert_eq!(lane.active_qp_count(), MAX_QPS_PER_LANE);
+    }
 }

@@ -1080,10 +1080,7 @@ impl<B: Bearer> Session<B> {
                         // stopped trying, not that one repair round
                         // exceeded the grace.
                         None => {
-                            now_ms <= a.first_seen_ms.saturating_add(ASSEMBLY_EXPIRY_GRACE_MS)
-                                && now_ms
-                                    <= a.last_seen_ms
-                                        .saturating_add(ASSEMBLY_EXPIRY_GRACE_MS)
+                            now_ms <= a.last_seen_ms.saturating_add(ASSEMBLY_EXPIRY_GRACE_MS)
                         }
                     };
                     if !alive {
