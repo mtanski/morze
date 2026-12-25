@@ -43,6 +43,10 @@ morze_integration_test(
         "//proto/cnode": "cnode",
     },
     edition = "2021",
+    target_compatible_with = select({
+        "//bazel:rdma_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     deps = [
         ":gpu-rdma",
         "//blocks/rdma",
@@ -63,6 +67,10 @@ morze_integration_test(
         "gpu",
         "rdma",
     ],
+    target_compatible_with = select({
+        "//bazel:rdma_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     deps = [
         ":gpu-rdma",
         "//blocks/rdma",

@@ -1,5 +1,6 @@
 """Hermetic Cap'n Proto Rust codegen macro for Bazel."""
 
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 def capnp_rust_codegen(name, src, out, src_prefix = None):
@@ -28,7 +29,7 @@ def capnp_rust_codegen(name, src, out, src_prefix = None):
         ),
     )
 
-def capnp_rust_library(name, src, crate_name = None, src_prefix = None):
+def capnp_rust_library(name, src, crate_name = None, src_prefix = None, checked_in = None):
     """Compile a .capnp schema on demand into a Bazel rust_library target."""
     gen_name = name + "_gen"
     mod_name = crate_name or name
@@ -39,6 +40,17 @@ def capnp_rust_library(name, src, crate_name = None, src_prefix = None):
         out = out_file,
         src_prefix = src_prefix,
     )
+    drift_target = checked_in
+    if drift_target == None:
+        matched = native.glob(["src/gen/" + out_file], allow_empty = True)
+        if matched:
+            drift_target = matched[0]
+    if drift_target != None:
+        diff_test(
+            name = name + "_drift_test",
+            file1 = ":" + gen_name,
+            file2 = drift_target,
+        )
     shim_name = name + "_shim"
     native.genrule(
         name = shim_name,
