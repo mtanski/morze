@@ -287,6 +287,22 @@ pub trait FsBackend: Send + Sync + 'static {
         Ok(Submit::Done(self.pool_put(pool_id, &id, body)))
     }
 
+    /// Stage a pool-scoped put from gather segments (streamed reassembly):
+    /// backends copy segment bytes into staging exactly once (no join copy
+    /// first). Default: join then `submit_pool_put`.
+    fn submit_pool_put_segments(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        segments: &[bytes::Bytes],
+    ) -> io::Result<Submit<()>> {
+        let mut body = Vec::with_capacity(segments.iter().map(|s| s.len()).sum());
+        for s in segments {
+            body.extend_from_slice(s);
+        }
+        self.submit_pool_put(pool_id, id, &body)
+    }
+
     /// Stage a pool-scoped range read `[offset .. offset + len)`.
     fn submit_pool_get_range(
         &self,
@@ -1213,6 +1229,7 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         table: Arc::clone(&pool_table),
         fence: Arc::clone(&fence),
         lane_count,
+        seg_scratch: Vec::new(),
     }));
     server.add_handler(Box::new(PoolGet {
         fs: fs.clone(),
@@ -1235,6 +1252,7 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         table: Arc::clone(&pool_table),
         fence: Arc::clone(&fence),
         lane_count,
+        scratch: Vec::new(),
     }));
     server.add_handler(Box::new(PoolSeal {
         fs: fs.clone(),

@@ -993,6 +993,7 @@ fn pool_scoped_handlers_and_epoch_fencing() {
         table: Arc::clone(&table),
         fence: Arc::clone(&fence),
         lane_count: 1,
+        seg_scratch: Vec::new(),
     };
     let mut get = PoolGet {
         fs: Arc::clone(&fs),
@@ -1149,6 +1150,7 @@ fn pool_append_and_seal_ram_handlers() {
         table: Arc::clone(&table),
         fence: Arc::clone(&fence),
         lane_count: 1,
+        seg_scratch: Vec::new(),
     };
     let mut get = PoolGet {
         fs: Arc::clone(&fs),
@@ -1166,6 +1168,7 @@ fn pool_append_and_seal_ram_handlers() {
         table: Arc::clone(&table),
         fence: Arc::clone(&fence),
         lane_count: 1,
+        scratch: Vec::new(),
     };
     let mut seal = PoolSeal {
         fs: Arc::clone(&fs),
@@ -1392,6 +1395,7 @@ fn pool_append_and_seal_extent_fs_durable_reopen() {
             table: Arc::clone(&table),
             fence: Arc::clone(&fence),
             lane_count: 1,
+            scratch: Vec::new(),
         };
         let mut seal = PoolSeal {
             fs: Arc::clone(&fs),
@@ -1464,6 +1468,7 @@ fn pool_append_and_seal_extent_fs_durable_reopen() {
             table: Arc::clone(&table),
             fence: Arc::clone(&fence),
             lane_count: 1,
+            scratch: Vec::new(),
         };
         let key = key_body(pool_id, &id);
         match get.handle(&make_req(OP_POOL_GET, 0, &key)) {
@@ -1583,6 +1588,7 @@ fn pool_get_range_ram_and_durable() {
             table: Arc::clone(&table),
             fence,
             lane_count: 1,
+            seg_scratch: Vec::new(),
         };
         let mut get_range = PoolGetRange {
             fs,
@@ -1617,6 +1623,7 @@ fn pool_get_range_ram_and_durable() {
             table: Arc::clone(&table),
             fence,
             lane_count: 1,
+            seg_scratch: Vec::new(),
         };
         let mut get_range = PoolGetRange {
             fs,

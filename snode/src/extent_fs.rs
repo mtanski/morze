@@ -358,41 +358,7 @@ impl FsBackend for ExtentFs {
         id: [u8; 16],
         segments: &[bytes::Bytes],
     ) -> io::Result<Submit<()>> {
-        if !self.attached.load(Ordering::Acquire) {
-            let mut body = Vec::with_capacity(segments.iter().map(|s| s.len()).sum());
-            for s in segments {
-                body.extend_from_slice(s);
-            }
-            return Ok(Submit::Done(self.put(&id, &body)));
-        }
-        let (shard, cid) = self.shard_for(&id);
-        let st = self.state_mut();
-        if !st.pending_puts.is_empty() {
-            Self::drain_admission_queue(st);
-        }
-        if !st.pending_puts.is_empty() {
-            return Ok(Self::enqueue_put(
-                st,
-                shard,
-                0,
-                cid,
-                QueuedPutBody::Segments(segments.to_vec()),
-            ));
-        }
-        st.store.drain_standby();
-        match st.store.submit_put_gather_in_pool(shard, 0, cid, segments) {
-            Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
-            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(()))),
-            Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
-            Err(e) if is_retryable_submit_err(&e) => Ok(Self::enqueue_put(
-                st,
-                shard,
-                0,
-                cid,
-                QueuedPutBody::Segments(segments.to_vec()),
-            )),
-            Err(e) => Err(e),
-        }
+        self.submit_pool_put_segments(0, id, segments)
     }
 
     fn submit_get_range(
@@ -438,6 +404,52 @@ impl FsBackend for ExtentFs {
                 pool_id,
                 cid,
                 QueuedPutBody::Flat(body.to_vec()),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn submit_pool_put_segments(
+        &self,
+        pool_id: u32,
+        id: [u8; 16],
+        segments: &[bytes::Bytes],
+    ) -> io::Result<Submit<()>> {
+        if !self.attached.load(Ordering::Acquire) {
+            let mut body = Vec::with_capacity(segments.iter().map(|s| s.len()).sum());
+            for s in segments {
+                body.extend_from_slice(s);
+            }
+            return Ok(Submit::Done(self.pool_put(pool_id, &id, &body)));
+        }
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
+        let st = self.state_mut();
+        if !st.pending_puts.is_empty() {
+            Self::drain_admission_queue(st);
+        }
+        if !st.pending_puts.is_empty() {
+            return Ok(Self::enqueue_put(
+                st,
+                shard,
+                pool_id,
+                cid,
+                QueuedPutBody::Segments(segments.to_vec()),
+            ));
+        }
+        st.store.drain_standby();
+        match st
+            .store
+            .submit_put_gather_in_pool(shard, pool_id, cid, segments)
+        {
+            Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
+            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(()))),
+            Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
+            Err(e) if is_retryable_submit_err(&e) => Ok(Self::enqueue_put(
+                st,
+                shard,
+                pool_id,
+                cid,
+                QueuedPutBody::Segments(segments.to_vec()),
             )),
             Err(e) => Err(e),
         }
