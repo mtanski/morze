@@ -19,6 +19,9 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MR_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 use thiserror::Error;
 use wire::{RdmaDesc, RdmaEndpointInfo, WireError};
@@ -357,8 +360,9 @@ pub trait RdmaBackend {
 }
 
 /// A leased fixed-size slot from `MrPool`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MrSlot {
+    pub pool_id: u64,
     pub index: usize,
     pub offset: usize,
     pub len: usize,
@@ -389,6 +393,7 @@ impl MrSlot {
 /// as a single `MrHandle`. Callers must deregister `pool.mr()` via `pool.deregister(backend)`
 /// before dropping the pool when using a real verbs backend.
 pub struct MrPool {
+    pool_id: u64,
     base: NonNull<u8>,
     layout: Layout,
     slot_size: usize,
@@ -441,6 +446,7 @@ impl MrPool {
         }
 
         Ok(Self {
+            pool_id: NEXT_MR_POOL_ID.fetch_add(1, Ordering::Relaxed),
             base,
             layout,
             slot_size,
@@ -484,6 +490,7 @@ impl MrPool {
             rkey: self.mr.info.rkey,
         };
         Ok(MrSlot {
+            pool_id: self.pool_id,
             index,
             offset,
             len: self.slot_size,
@@ -493,6 +500,12 @@ impl MrPool {
 
     /// Return a previously leased slot to the free list without allocating.
     pub fn release(&mut self, slot: MrSlot) -> Result<(), RdmaError> {
+        if slot.pool_id != self.pool_id {
+            return Err(RdmaError::InvalidArgument(format!(
+                "MrSlot pool_id {} does not match MrPool pool_id {}",
+                slot.pool_id, self.pool_id
+            )));
+        }
         if slot.index >= self.slot_count {
             return Err(RdmaError::InvalidArgument(format!(
                 "slot index {} out of range {}",

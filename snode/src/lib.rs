@@ -1802,11 +1802,13 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                     disk_tickets_done += n as u64;
                     self.server.begin_batched_sends();
                     for c in self.rdma_completions_buf.drain(..) {
+                        let peer_key = c.peer_key;
+                        let request_id = c.request_id;
                         let reply = rdma.complete_rdma_op(c, &*self.fs);
                         if !matches!(reply, shinkansen::rpc::dispatch::HandlerOutcome::Pending) {
                             self.server.complete_by_key(
-                                c.peer_key,
-                                c.request_id,
+                                peer_key,
+                                request_id,
                                 reply,
                                 now,
                                 &mut self.events_buf,

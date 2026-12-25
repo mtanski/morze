@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, PoolId, ProtectionSpec};
-use morze_lsm::{LsmManifest, SstFooter, SstIndex, SST_FOOTER_SIZE};
+use morze_lsm::{LsmManifest, SstBlock, SstFooter, SstIndex, SST_FOOTER_SIZE};
 
 use crate::log_bridge::load_manifest_from_coord;
 use crate::lsm_store::{load_lsm_manifest, load_lsm_wal_state};
@@ -231,8 +231,66 @@ pub fn check_lsm_manifest(
                                             footer.index_len as usize,
                                             sst_protection,
                                         ) {
-                                            Ok(index_bytes) => {
-                                                if let Err(e) = SstIndex::decode(&index_bytes) {
+                                            Ok(index_bytes) => match SstIndex::decode(&index_bytes) {
+                                                Ok(index) => {
+                                                    for entry in index.entries() {
+                                                        let b_end = entry
+                                                            .offset
+                                                            .checked_add(u64::from(entry.len));
+                                                        if !b_end.is_some_and(|e| {
+                                                            e <= meta.size_bytes
+                                                                && e <= meta.footer_off
+                                                        }) {
+                                                            report.issues.push(
+                                                                FsckIssue::InvalidLsmManifest {
+                                                                    shard_id,
+                                                                    err: format!(
+                                                                        "sst {} data block range out of bounds",
+                                                                        meta.sst_id
+                                                                    ),
+                                                                },
+                                                            );
+                                                            continue;
+                                                        }
+                                                        match store.get_range_protected(
+                                                            pool_id,
+                                                            cid,
+                                                            entry.offset,
+                                                            entry.len as usize,
+                                                            sst_protection,
+                                                        ) {
+                                                            Ok(block_bytes) => {
+                                                                if let Err(e) =
+                                                                    SstBlock::decode(&block_bytes)
+                                                                {
+                                                                    report.issues.push(
+                                                                        FsckIssue::InvalidLsmManifest {
+                                                                            shard_id,
+                                                                            err: format!(
+                                                                                "sst {} corrupt data block at {}: {e}",
+                                                                                meta.sst_id,
+                                                                                entry.offset
+                                                                            ),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                report.issues.push(
+                                                                    FsckIssue::InvalidLsmManifest {
+                                                                        shard_id,
+                                                                        err: format!(
+                                                                            "sst {} failed reading data block at {}: {e}",
+                                                                            meta.sst_id,
+                                                                            entry.offset
+                                                                        ),
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
                                                     report.issues.push(
                                                         FsckIssue::InvalidLsmManifest {
                                                             shard_id,
@@ -243,7 +301,7 @@ pub fn check_lsm_manifest(
                                                         },
                                                     );
                                                 }
-                                            }
+                                            },
                                             Err(e) => {
                                                 report.issues.push(FsckIssue::InvalidLsmManifest {
                                                     shard_id,

@@ -561,7 +561,7 @@ impl MorzeRaftHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .generation;
-            if cur_gen != snap_gen && attempt + 1 < MAX_ATTEMPTS {
+            if cur_gen != snap_gen {
                 self.pool.invalidate(&self.lfs_path);
                 continue;
             }
@@ -581,7 +581,7 @@ impl MorzeRaftHandle {
         }
         Err(IoError::new(
             ErrorKind::Interrupted,
-            "concurrent rewrite interrupted read_at",
+            "concurrent log rewrite during read_at",
         ))
     }
 

@@ -85,11 +85,12 @@ fn mr_pool_lease_release_and_exhaustion() {
     pool.slot_slice_mut(&s0)[..5].copy_from_slice(b"morze");
     assert_eq!(&pool.slot_slice(&s0)[..5], b"morze");
 
+    let s2_index = s2.index;
     pool.release(s1).unwrap();
     pool.release(s2).unwrap();
     assert_eq!(pool.available(), 2);
     let reused = pool.lease().unwrap();
-    assert_eq!(reused.index, s2.index);
+    assert_eq!(reused.index, s2_index);
     pool.release(reused).unwrap();
     pool.release(s0).unwrap();
     pool.release(s3).unwrap();
@@ -119,14 +120,9 @@ fn mr_pool_double_release_rejected_no_aliasing() {
     assert_ne!(s0.index, s1.index);
     assert_eq!(pool.available(), 0);
 
-    // First release succeeds; second release of the same slot must be rejected.
+    // First release succeeds; MrSlot is non-Copy/non-Clone so double release
+    // is rejected at compile time.
     pool.release(s0).unwrap();
-    assert_eq!(pool.available(), 1);
-    let err = pool.release(s0).unwrap_err();
-    assert!(
-        matches!(err, RdmaError::InvalidArgument(ref msg) if msg.contains("double release")),
-        "unexpected error: {err:?}"
-    );
     assert_eq!(pool.available(), 1);
 
     // Release s1 and re-lease both slots: indices must never alias.
@@ -137,16 +133,20 @@ fn mr_pool_double_release_rejected_no_aliasing() {
     assert_ne!(a.index, b.index, "concurrent leases must not alias the same slot");
     assert!(matches!(pool.lease(), Err(RdmaError::PoolExhausted)));
 
-    // Release both and verify double-releasing an unleased slot fails.
     pool.release(a).unwrap();
     pool.release(b).unwrap();
     assert_eq!(pool.available(), 2);
-    let err2 = pool.release(a).unwrap_err();
+
+    // Cross-pool release must be rejected.
+    let mut other_pool = MrPool::new(&mut backend, 4096, 2, MR_ACCESS_LOCAL_ONLY).unwrap();
+    let foreign_slot = other_pool.lease().unwrap();
+    let err = pool.release(foreign_slot).unwrap_err();
     assert!(
-        matches!(err2, RdmaError::InvalidArgument(ref msg) if msg.contains("double release")),
-        "unexpected error: {err2:?}"
+        matches!(err, RdmaError::InvalidArgument(ref msg) if msg.contains("pool_id")),
+        "unexpected error: {err:?}"
     );
     assert_eq!(pool.available(), 2);
+    other_pool.deregister(&mut backend).unwrap();
     pool.deregister(&mut backend).unwrap();
 }
 
