@@ -1954,21 +1954,36 @@ fn run_cnode_control_loop(
         ("host".to_string(), node_id.to_string()),
     ]);
     let mut last_installed_epoch = initial_epoch;
-    let publish_epoch = |client: &mut CnodeClient, ep: u64, last: &mut u64| {
-        if ep > *last {
-            if let Some(pool_pgs) = &shared_pool_pgs {
-                if let Ok(map) = client.get_map(0) {
-                    pool_pgs.publish_cluster_map(&map);
+    let mut pgs_synced_epoch: Option<u64> = None;
+    let sync_pool_pgs = |client: &mut CnodeClient, ep: u64, synced: &mut Option<u64>| {
+        if let Some(pool_pgs) = &shared_pool_pgs {
+            if *synced != Some(ep) {
+                match client.get_map(0) {
+                    Ok(map) => {
+                        pool_pgs.publish_cluster_map(&map);
+                        *synced = Some(ep);
+                    }
+                    Err(e) => {
+                        eprintln!("snode: cnode get_map(0) failed at epoch {ep}: {e}");
+                    }
                 }
             }
-            if let Some(shared) = &shared_epoch {
-                shared.fetch_max(ep, Ordering::Release);
-            } else {
-                send_local_install_epoch(local_addr, ep);
-            }
-            *last = ep;
         }
     };
+    let publish_epoch =
+        |client: &mut CnodeClient, ep: u64, last: &mut u64, synced: &mut Option<u64>| {
+            if ep > *last {
+                sync_pool_pgs(client, ep, synced);
+                if let Some(shared) = &shared_epoch {
+                    shared.fetch_max(ep, Ordering::Release);
+                } else {
+                    send_local_install_epoch(local_addr, ep);
+                }
+                *last = ep;
+            } else {
+                sync_pool_pgs(client, *last, synced);
+            }
+        };
     let mut registered = false;
     if let Ok(ep) = client.register_node(
         node_id,
@@ -1978,7 +1993,7 @@ fn run_cnode_control_loop(
         now_ms().saturating_add(10_000),
     ) {
         registered = true;
-        publish_epoch(&mut client, ep, &mut last_installed_epoch);
+        publish_epoch(&mut client, ep, &mut last_installed_epoch, &mut pgs_synced_epoch);
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -1998,11 +2013,13 @@ fn run_cnode_control_loop(
                 lease_until_ms,
             ) {
                 registered = true;
-                publish_epoch(&mut client, ep, &mut last_installed_epoch);
+                publish_epoch(&mut client, ep, &mut last_installed_epoch, &mut pgs_synced_epoch);
             }
         } else {
             match client.heartbeat(node_id, lease_until_ms, Vec::new()) {
-                Ok(ep) => publish_epoch(&mut client, ep, &mut last_installed_epoch),
+                Ok(ep) => {
+                    publish_epoch(&mut client, ep, &mut last_installed_epoch, &mut pgs_synced_epoch);
+                }
                 Err(_) => {
                     registered = false;
                     if let Ok(ep) = client.register_node(
@@ -2013,7 +2030,7 @@ fn run_cnode_control_loop(
                         lease_until_ms,
                     ) {
                         registered = true;
-                        publish_epoch(&mut client, ep, &mut last_installed_epoch);
+                        publish_epoch(&mut client, ep, &mut last_installed_epoch, &mut pgs_synced_epoch);
                     }
                 }
             }

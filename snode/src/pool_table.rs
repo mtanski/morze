@@ -1,7 +1,7 @@
 //! Per-lane pool-scoped chunk fallback table and RPC handlers (`0x15..=0x1B`).
 
 use std::cell::UnsafeCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::BuildHasherDefault;
 use std::io;
 use std::sync::Arc;
@@ -55,6 +55,7 @@ type PoolChunkSet = HashSet<(u32, [u8; 16]), BuildHasherDefault<FxHasher>>;
 /// One instance is created per lane inside `build_server_with_limits`.
 pub(crate) struct PoolChunkTable {
     map: UnsafeCell<PoolChunkMap>,
+    ordered_keys: UnsafeCell<BTreeSet<(u32, u128)>>,
     sealed: UnsafeCell<PoolChunkSet>,
     total_bytes: UnsafeCell<usize>,
     cap_bytes: usize,
@@ -77,6 +78,7 @@ impl PoolChunkTable {
     pub(crate) fn with_limits(cap_bytes: usize, max_entries: usize) -> Self {
         Self {
             map: UnsafeCell::new(PoolChunkMap::default()),
+            ordered_keys: UnsafeCell::new(BTreeSet::new()),
             sealed: UnsafeCell::new(PoolChunkSet::default()),
             total_bytes: UnsafeCell::new(0),
             cap_bytes,
@@ -100,6 +102,7 @@ impl PoolChunkTable {
                 return Err(());
             }
             map.insert(key, body.to_vec());
+            (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(chunk_id)));
             sealed.remove(&key);
             *total = new_total;
         }
@@ -135,6 +138,7 @@ impl PoolChunkTable {
                         return Err(PoolAppendErr::ResourceExhausted);
                     }
                     map.insert(key, body.to_vec());
+                    (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(chunk_id)));
                     *total = new_total;
                     Ok(body.len() as u64)
                 }
@@ -209,6 +213,7 @@ impl PoolChunkTable {
             let key = (pool_id, *chunk_id);
             sealed.remove(&key);
             if let Some(removed) = map.remove(&key) {
+                (*self.ordered_keys.get()).remove(&(pool_id, u128::from_le_bytes(*chunk_id)));
                 *total = total.saturating_sub(removed.len());
                 true
             } else {
@@ -219,14 +224,13 @@ impl PoolChunkTable {
 
     pub(crate) fn list(&self, pool_id: u32, cursor: &[u8; 16], limit: usize) -> Vec<[u8; 16]> {
         // SAFETY: lane-local single-threaded access.
-        let map = unsafe { &*self.map.get() };
-        let mut ids: Vec<[u8; 16]> = map
-            .keys()
-            .filter_map(|(p, id)| if *p == pool_id && id >= cursor { Some(*id) } else { None })
-            .collect();
-        ids.sort();
-        ids.truncate(limit);
-        ids
+        let ordered = unsafe { &*self.ordered_keys.get() };
+        let start = u128::from_le_bytes(*cursor);
+        ordered
+            .range((pool_id, start)..=(pool_id, u128::MAX))
+            .take(limit)
+            .map(|&(_, id)| id.to_le_bytes())
+            .collect()
     }
 }
 
@@ -720,5 +724,25 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolSeal<B
                 None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_numeric_le_order_and_cursor_pagination() {
+        let table = PoolChunkTable::new();
+        let id1 = 1u128.to_le_bytes();
+        let id256 = 256u128.to_le_bytes();
+        table.put(1, id256, b"b").unwrap();
+        table.put(1, id1, b"a").unwrap();
+
+        let page1 = table.list(1, &0u128.to_le_bytes(), 1);
+        assert_eq!(page1, vec![id1]);
+
+        let page2 = table.list(1, &2u128.to_le_bytes(), 1);
+        assert_eq!(page2, vec![id256]);
     }
 }
