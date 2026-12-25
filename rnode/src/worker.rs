@@ -572,11 +572,26 @@ fn pg_candidate_devices(
     source_devices: &[DeviceId],
 ) -> Vec<DeviceId> {
     let total = protection.total_shards();
+    let required_class = map.pools.get(&pool_id).and_then(|p| p.policy.device_class);
+    let pool_eligible: Vec<DeviceId> = match required_class {
+        None => source_devices.to_vec(),
+        Some(cls) => source_devices
+            .iter()
+            .copied()
+            .filter(|dev_id| {
+                map.nodes
+                    .values()
+                    .find_map(|n| n.devices.get(dev_id))
+                    .map(|d| d.caps.device_class == cls)
+                    .unwrap_or(false)
+            })
+            .collect(),
+    };
     let (Some(mut ideal_ranked), Ok(mut live_ranked)) = (
         rank_ideal_drives(map, pool_id, pg_id),
         rank_drives(map, pool_id, pg_id),
     ) else {
-        return source_devices.to_vec();
+        return pool_eligible;
     };
     ideal_ranked.truncate(total);
     live_ranked.truncate(total);
@@ -585,10 +600,13 @@ fn pg_candidate_devices(
         .into_iter()
         .map(|(_, dev_id)| dev_id)
         .chain(live_ranked.into_iter().map(|t| t.device_id))
-        .filter(|d| source_devices.contains(d))
+        .filter(|d| pool_eligible.contains(d))
         .collect();
     candidates.sort_unstable();
     candidates.dedup();
+    if candidates.len() < total {
+        return pool_eligible;
+    }
     candidates
 }
 
