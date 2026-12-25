@@ -1,7 +1,9 @@
 //! Lane-local `LsmShard` wrapper with bounded hot cache, EWMA heat tracker,
 //! and double-buffered `AsyncSnodeClient` WAL group commit.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use cnode::ProtectionSpec;
 use morze_log::{
@@ -38,17 +40,34 @@ pub const SPLIT_COOLDOWN_MS: u64 = 60_000;
 /// Maximum number of tracked directories per shard heat tracker.
 pub const HEAT_TRACKER_CAP: usize = 1_024;
 
+struct InodeCacheEntry {
+    inode: Inode,
+    slot: usize,
+    freq: Cell<u8>,
+}
+
+struct DirentCacheEntry {
+    entry: DirEntry,
+    slot: usize,
+    freq: Cell<u8>,
+}
+
 /// Bounded, lane-local hot cache for a shard's inodes and directory entries.
-/// Zero locks; strictly owned by a single lane thread.
+/// Uses a 2-bit CLOCK slab for scan-resistant eviction with zero locks,
+/// zero `unsafe`, and zero key cloning on cache hits.
+/// Strictly owned by a single lane thread.
 pub struct HotCache {
     inode_cap: usize,
     dirent_cap: usize,
-    next_gen: u64,
-    inodes: BTreeMap<InodeId, (u64, Inode)>,
-    inode_order: VecDeque<(InodeId, u64)>,
-    dirents: HashMap<InodeId, HashMap<String, (u64, DirEntry)>>,
+    inodes: HashMap<InodeId, InodeCacheEntry>,
+    inode_slots: Vec<Option<InodeId>>,
+    inode_free: Vec<usize>,
+    inode_hand: usize,
+    dirents: HashMap<InodeId, HashMap<Arc<str>, DirentCacheEntry>>,
+    dirent_slots: Vec<Option<(InodeId, Arc<str>)>>,
+    dirent_free: Vec<usize>,
+    dirent_hand: usize,
     dirent_len: usize,
-    dirent_order: VecDeque<(InodeId, String, u64)>,
 }
 
 impl Default for HotCache {
@@ -62,116 +81,171 @@ impl HotCache {
         Self {
             inode_cap: inode_cap.max(1),
             dirent_cap: dirent_cap.max(1),
-            next_gen: 1,
-            inodes: BTreeMap::new(),
-            inode_order: VecDeque::new(),
+            inodes: HashMap::new(),
+            inode_slots: Vec::new(),
+            inode_free: Vec::new(),
+            inode_hand: 0,
             dirents: HashMap::new(),
+            dirent_slots: Vec::new(),
+            dirent_free: Vec::new(),
+            dirent_hand: 0,
             dirent_len: 0,
-            dirent_order: VecDeque::new(),
         }
-    }
-
-    #[inline]
-    fn alloc_gen(&mut self) -> u64 {
-        let g = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1);
-        g
     }
 
     #[inline]
     pub fn get_inode(&self, id: InodeId) -> Option<&Inode> {
-        self.inodes.get(&id).map(|(_, node)| node)
+        let entry = self.inodes.get(&id)?;
+        let f = entry.freq.get();
+        if f < 3 {
+            entry.freq.set(f + 1);
+        }
+        Some(&entry.inode)
     }
 
     pub fn put_inode(&mut self, inode: Inode) {
         let id = inode.id;
-        if let Some((_, existing)) = self.inodes.get_mut(&id) {
-            // Update in place; keep existing generation so FIFO position stays valid.
-            *existing = inode;
+        if let Some(existing) = self.inodes.get_mut(&id) {
+            existing.inode = inode;
+            let f = existing.freq.get();
+            if f < 3 {
+                existing.freq.set(f + 1);
+            }
             return;
         }
-        while self.inodes.len() >= self.inode_cap {
-            let Some((evicted_id, evicted_gen)) = self.inode_order.pop_front() else {
-                break;
-            };
-            if let Some(&(cur_gen, _)) = self.inodes.get(&evicted_id) {
-                if cur_gen == evicted_gen {
-                    self.inodes.remove(&evicted_id);
+        let slot = if let Some(idx) = self.inode_free.pop() {
+            self.inode_slots[idx] = Some(id);
+            idx
+        } else if self.inode_slots.len() < self.inode_cap {
+            let idx = self.inode_slots.len();
+            self.inode_slots.push(Some(id));
+            idx
+        } else {
+            let cap = self.inode_slots.len();
+            loop {
+                let idx = self.inode_hand;
+                self.inode_hand = if idx + 1 >= cap { 0 } else { idx + 1 };
+                match self.inode_slots[idx] {
+                    None => {
+                        self.inode_slots[idx] = Some(id);
+                        break idx;
+                    }
+                    Some(old_id) => {
+                        if let Some(old) = self.inodes.get(&old_id) {
+                            let f = old.freq.get();
+                            if f > 0 {
+                                old.freq.set(f - 1);
+                                continue;
+                            }
+                        }
+                        self.inodes.remove(&old_id);
+                        self.inode_slots[idx] = Some(id);
+                        break idx;
+                    }
                 }
             }
-        }
-        let gen = self.alloc_gen();
-        self.inodes.insert(id, (gen, inode));
-        self.inode_order.push_back((id, gen));
-        if self.inode_order.len() > 2 * self.inode_cap {
-            let inodes = &self.inodes;
-            self.inode_order
-                .retain(|(oid, ogen)| inodes.get(oid).is_some_and(|(cur, _)| cur == ogen));
-        }
+        };
+        self.inodes.insert(
+            id,
+            InodeCacheEntry {
+                inode,
+                slot,
+                freq: Cell::new(0),
+            },
+        );
     }
 
     pub fn remove_inode(&mut self, id: InodeId) {
-        self.inodes.remove(&id);
+        if let Some(removed) = self.inodes.remove(&id) {
+            if let Some(slot) = self.inode_slots.get_mut(removed.slot) {
+                *slot = None;
+                self.inode_free.push(removed.slot);
+            }
+        }
     }
 
     #[inline]
     pub fn get_dirent(&self, parent: InodeId, name: &str) -> Option<&DirEntry> {
-        self.dirents
-            .get(&parent)
-            .and_then(|children| children.get(name))
-            .map(|(_, entry)| entry)
+        let entry = self.dirents.get(&parent)?.get(name)?;
+        let f = entry.freq.get();
+        if f < 3 {
+            entry.freq.set(f + 1);
+        }
+        Some(&entry.entry)
     }
 
     pub fn put_dirent(&mut self, parent: InodeId, name: String, entry: DirEntry) {
         if let Some(children) = self.dirents.get_mut(&parent) {
-            if let Some((_, existing)) = children.get_mut(name.as_str()) {
-                // Update in place; keep existing generation so FIFO position stays valid.
-                *existing = entry;
+            if let Some(existing) = children.get_mut(name.as_str()) {
+                existing.entry = entry;
+                let f = existing.freq.get();
+                if f < 3 {
+                    existing.freq.set(f + 1);
+                }
                 return;
             }
         }
-        while self.dirent_len >= self.dirent_cap {
-            let Some((evicted_parent, evicted_name, evicted_gen)) = self.dirent_order.pop_front()
-            else {
-                break;
-            };
-            let mut remove_parent = false;
-            if let Some(children) = self.dirents.get_mut(&evicted_parent) {
-                if children
-                    .get(evicted_name.as_str())
-                    .is_some_and(|(cur_gen, _)| *cur_gen == evicted_gen)
-                {
-                    children.remove(evicted_name.as_str());
-                    self.dirent_len -= 1;
-                    remove_parent = children.is_empty();
+        let name_rc: Arc<str> = Arc::from(name);
+        let slot = if let Some(idx) = self.dirent_free.pop() {
+            self.dirent_slots[idx] = Some((parent, Arc::clone(&name_rc)));
+            idx
+        } else if self.dirent_slots.len() < self.dirent_cap {
+            let idx = self.dirent_slots.len();
+            self.dirent_slots.push(Some((parent, Arc::clone(&name_rc))));
+            idx
+        } else {
+            let cap = self.dirent_slots.len();
+            loop {
+                let idx = self.dirent_hand;
+                self.dirent_hand = if idx + 1 >= cap { 0 } else { idx + 1 };
+                let Some((old_parent, old_name)) = self.dirent_slots[idx].clone() else {
+                    self.dirent_slots[idx] = Some((parent, Arc::clone(&name_rc)));
+                    break idx;
+                };
+                let mut skip = false;
+                let mut remove_parent = false;
+                if let Some(children) = self.dirents.get_mut(&old_parent) {
+                    if let Some(old) = children.get(old_name.as_ref()) {
+                        let f = old.freq.get();
+                        if f > 0 {
+                            old.freq.set(f - 1);
+                            skip = true;
+                        }
+                    }
+                    if !skip && children.remove(old_name.as_ref()).is_some() {
+                        self.dirent_len -= 1;
+                        remove_parent = children.is_empty();
+                    }
                 }
+                if skip {
+                    continue;
+                }
+                if remove_parent {
+                    self.dirents.remove(&old_parent);
+                }
+                self.dirent_slots[idx] = Some((parent, Arc::clone(&name_rc)));
+                break idx;
             }
-            if remove_parent {
-                self.dirents.remove(&evicted_parent);
-            }
-        }
-        let gen = self.alloc_gen();
-        self.dirents
-            .entry(parent)
-            .or_default()
-            .insert(name.clone(), (gen, entry));
+        };
+        self.dirents.entry(parent).or_default().insert(
+            name_rc,
+            DirentCacheEntry {
+                entry,
+                slot,
+                freq: Cell::new(0),
+            },
+        );
         self.dirent_len += 1;
-        self.dirent_order.push_back((parent, name, gen));
-        if self.dirent_order.len() > 2 * self.dirent_cap {
-            let dirents = &self.dirents;
-            self.dirent_order.retain(|(op, oname, ogen)| {
-                dirents
-                    .get(op)
-                    .and_then(|c| c.get(oname.as_str()))
-                    .is_some_and(|(cur, _)| cur == ogen)
-            });
-        }
     }
 
     pub fn remove_dirent(&mut self, parent: InodeId, name: &str) {
         let mut remove_parent = false;
         if let Some(children) = self.dirents.get_mut(&parent) {
-            if children.remove(name).is_some() {
+            if let Some(removed) = children.remove(name) {
+                if let Some(slot) = self.dirent_slots.get_mut(removed.slot) {
+                    *slot = None;
+                    self.dirent_free.push(removed.slot);
+                }
                 self.dirent_len -= 1;
                 remove_parent = children.is_empty();
             }
@@ -183,7 +257,13 @@ impl HotCache {
 
     pub fn remove_dir_children(&mut self, parent: InodeId) {
         if let Some(removed) = self.dirents.remove(&parent) {
-            self.dirent_len = self.dirent_len.saturating_sub(removed.len());
+            for (_, entry) in removed {
+                if let Some(slot) = self.dirent_slots.get_mut(entry.slot) {
+                    *slot = None;
+                    self.dirent_free.push(entry.slot);
+                }
+                self.dirent_len = self.dirent_len.saturating_sub(1);
+            }
         }
     }
 
@@ -197,10 +277,14 @@ impl HotCache {
 
     pub fn clear(&mut self) {
         self.inodes.clear();
-        self.inode_order.clear();
+        self.inode_slots.clear();
+        self.inode_free.clear();
+        self.inode_hand = 0;
         self.dirents.clear();
+        self.dirent_slots.clear();
+        self.dirent_free.clear();
+        self.dirent_hand = 0;
         self.dirent_len = 0;
-        self.dirent_order.clear();
     }
 }
 
@@ -873,6 +957,12 @@ pub struct LsmShard {
     wal_prot: ProtectionSpec,
     frame_buf: Vec<u8>,
     replies_buf: Vec<(ReplyTarget, Reply)>,
+    inode_clock: Vec<InodeId>,
+    inode_clock_hand: usize,
+    inode_refs: HashMap<InodeId, bool>,
+    dirent_clock: Vec<(InodeId, String)>,
+    dirent_clock_hand: usize,
+    dirent_refs: HashMap<(InodeId, String), bool>,
 }
 
 impl LsmShard {
@@ -891,7 +981,43 @@ impl LsmShard {
             wal_prot: ProtectionSpec::Replicate { n: 3, w: 2 },
             frame_buf: Vec::new(),
             replies_buf: Vec::new(),
+            inode_clock: Vec::new(),
+            inode_clock_hand: 0,
+            inode_refs: HashMap::new(),
+            dirent_clock: Vec::new(),
+            dirent_clock_hand: 0,
+            dirent_refs: HashMap::new(),
         }
+    }
+
+    #[inline]
+    fn touch_inode_clock(&mut self, id: InodeId) {
+        if let Some(r) = self.inode_refs.get_mut(&id) {
+            *r = true;
+        } else {
+            self.inode_refs.insert(id, true);
+            self.inode_clock.push(id);
+        }
+    }
+
+    #[inline]
+    fn touch_dirent_clock(&mut self, key: (InodeId, String)) {
+        if let Some(r) = self.dirent_refs.get_mut(&key) {
+            *r = true;
+        } else {
+            self.dirent_refs.insert(key.clone(), true);
+            self.dirent_clock.push(key);
+        }
+    }
+
+    #[inline]
+    fn clear_clock_state(&mut self) {
+        self.inode_clock.clear();
+        self.inode_clock_hand = 0;
+        self.inode_refs.clear();
+        self.dirent_clock.clear();
+        self.dirent_clock_hand = 0;
+        self.dirent_refs.clear();
     }
 
     pub fn with_lsm(mut self, lsm: LsmMetadataStore) -> Self {
@@ -974,7 +1100,8 @@ impl LsmShard {
     }
 
     /// Evict clean (non-overlay, non-root) inodes and clean directory entries
-    /// from `engine` down to `max_cached_inodes` once flushed to `LsmMetadataStore`.
+    /// from `engine` down to `max_cached_inodes` once flushed to `LsmMetadataStore`
+    /// using CLOCK second-chance eviction with zero per-call `Vec` allocation.
     /// Returns the number of evicted inodes.
     pub fn evict_cold_entries(&mut self) -> usize {
         if self.lsm.is_none() {
@@ -986,37 +1113,103 @@ impl LsmShard {
         let root_id = self.engine.root_inode;
         let mut evicted_inodes = 0usize;
         if self.engine.inodes.len() > cap {
-            let excess = self.engine.inodes.len() - cap;
-            let to_evict: Vec<InodeId> = self
-                .engine
-                .inodes
-                .keys()
-                .copied()
-                .filter(|id| *id != root_id && !self.overlay_inodes.contains_key(id))
-                .take(excess)
-                .collect();
-            for id in to_evict {
+            if self.inode_clock.len() != self.engine.inodes.len()
+                || self.inode_refs.len() != self.engine.inodes.len()
+            {
+                for &id in self.engine.inodes.keys() {
+                    if !self.inode_refs.contains_key(&id) {
+                        self.inode_refs.insert(id, false);
+                        self.inode_clock.push(id);
+                    }
+                }
+            }
+            let mut budget = self.inode_clock.len().saturating_mul(2).saturating_add(1);
+            while self.engine.inodes.len() > cap && !self.inode_clock.is_empty() && budget > 0 {
+                budget -= 1;
+                if self.inode_clock_hand >= self.inode_clock.len() {
+                    self.inode_clock_hand = 0;
+                }
+                let id = self.inode_clock[self.inode_clock_hand];
+                if !self.engine.inodes.contains_key(&id) {
+                    self.inode_refs.remove(&id);
+                    self.inode_clock.swap_remove(self.inode_clock_hand);
+                    if self.inode_clock_hand >= self.inode_clock.len() {
+                        self.inode_clock_hand = 0;
+                    }
+                    continue;
+                }
+                if id == root_id || self.overlay_inodes.contains_key(&id) {
+                    self.inode_clock_hand += 1;
+                    continue;
+                }
+                if let Some(referenced) = self.inode_refs.get_mut(&id) {
+                    if *referenced {
+                        *referenced = false;
+                        self.inode_clock_hand += 1;
+                        continue;
+                    }
+                }
                 self.engine.inodes.remove(&id);
                 self.hot_cache.remove_inode(id);
+                self.inode_refs.remove(&id);
+                self.inode_clock.swap_remove(self.inode_clock_hand);
+                if self.inode_clock_hand >= self.inode_clock.len() {
+                    self.inode_clock_hand = 0;
+                }
                 evicted_inodes += 1;
             }
         }
-        // Trim clean directory entries whose target inode is no longer cached
-        // (and not referenced by the pending overlay), keeping RAM bounded.
+        // Trim clean directory entries using CLOCK eviction, keeping RAM bounded.
         let dirent_cap = cap.saturating_mul(2).max(1);
         if self.engine.dir_entries.len() > dirent_cap {
-            let excess = self.engine.dir_entries.len() - dirent_cap;
-            let to_evict: Vec<(InodeId, String)> = self
-                .engine
-                .dir_entries
-                .keys()
-                .filter(|k| !self.overlay_dirents.contains_key(*k))
-                .take(excess)
-                .cloned()
-                .collect();
-            for (parent, name) in to_evict {
-                self.engine.dir_entries.remove(&(parent, name.clone()));
-                self.hot_cache.remove_dirent(parent, &name);
+            if self.dirent_clock.len() != self.engine.dir_entries.len()
+                || self.dirent_refs.len() != self.engine.dir_entries.len()
+            {
+                for key in self.engine.dir_entries.keys() {
+                    if !self.dirent_refs.contains_key(key) {
+                        self.dirent_refs.insert(key.clone(), false);
+                        self.dirent_clock.push(key.clone());
+                    }
+                }
+            }
+            let mut budget = self.dirent_clock.len().saturating_mul(2).saturating_add(1);
+            while self.engine.dir_entries.len() > dirent_cap
+                && !self.dirent_clock.is_empty()
+                && budget > 0
+            {
+                budget -= 1;
+                if self.dirent_clock_hand >= self.dirent_clock.len() {
+                    self.dirent_clock_hand = 0;
+                }
+                let remove_entry = {
+                    let key = &self.dirent_clock[self.dirent_clock_hand];
+                    if !self.engine.dir_entries.contains_key(key) {
+                        true
+                    } else if self.overlay_dirents.contains_key(key) {
+                        false
+                    } else if let Some(referenced) = self.dirent_refs.get_mut(key) {
+                        if *referenced {
+                            *referenced = false;
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !remove_entry {
+                    self.dirent_clock_hand += 1;
+                    continue;
+                }
+                let key = self.dirent_clock.swap_remove(self.dirent_clock_hand);
+                if self.dirent_clock_hand >= self.dirent_clock.len() {
+                    self.dirent_clock_hand = 0;
+                }
+                self.dirent_refs.remove(&key);
+                if self.engine.dir_entries.remove(&key).is_some() {
+                    self.hot_cache.remove_dirent(key.0, &key.1);
+                }
             }
         }
         evicted_inodes
@@ -1058,17 +1251,15 @@ impl LsmShard {
         now_ms: u64,
     ) -> (Option<DirEntry>, bool) {
         self.heat.record_op(parent, now_ms);
-        if let Some(entry) = self.hot_cache.get_dirent(parent, name) {
-            return (Some(entry.clone()), true);
+        if let Some(entry) = self.hot_cache.get_dirent(parent, name).cloned() {
+            self.touch_dirent_clock((parent, name.to_string()));
+            return (Some(entry), true);
         }
-        let Some(entry) = self
-            .engine
-            .dir_entries
-            .get(&(parent, name.to_string()))
-            .cloned()
-        else {
+        let key = (parent, name.to_string());
+        let Some(entry) = self.engine.dir_entries.get(&key).cloned() else {
             return (None, false);
         };
+        self.touch_dirent_clock(key);
         self.hot_cache
             .put_dirent(parent, name.to_string(), entry.clone());
         (Some(entry), false)
@@ -1086,12 +1277,14 @@ impl LsmShard {
         now_ms: u64,
     ) -> (Result<Inode, FsError>, bool) {
         self.heat.record_op(inode, now_ms);
-        if let Some(node) = self.hot_cache.get_inode(inode) {
-            return (Ok(node.clone()), true);
+        if let Some(node) = self.hot_cache.get_inode(inode).cloned() {
+            self.touch_inode_clock(inode);
+            return (Ok(node), true);
         }
         match self.engine.stat(inode) {
             Ok(node) => {
                 let cloned = node.clone();
+                self.touch_inode_clock(inode);
                 self.hot_cache.put_inode(cloned.clone());
                 (Ok(cloned), false)
             }
@@ -1106,6 +1299,7 @@ impl LsmShard {
         now_ms: u64,
     ) -> Result<Vec<(String, DirEntry)>, FsError> {
         self.heat.record_op(dir, now_ms);
+        self.touch_inode_clock(dir);
         self.engine.readdir(dir)
     }
 
@@ -1124,16 +1318,19 @@ impl LsmShard {
         if let Some(ov) = self.overlay_dirents.get(&key) {
             return Ok((ov.clone(), true));
         }
-        if let Some(entry) = self.hot_cache.get_dirent(parent, name) {
-            return Ok((Some(entry.clone()), true));
+        if let Some(entry) = self.hot_cache.get_dirent(parent, name).cloned() {
+            self.touch_dirent_clock(key);
+            return Ok((Some(entry), true));
         }
         if let Some(entry) = self.engine.dir_entries.get(&key).cloned() {
+            self.touch_dirent_clock(key);
             self.hot_cache
                 .put_dirent(parent, name.to_string(), entry.clone());
             return Ok((Some(entry), false));
         }
         if let Some(ref mut lsm) = self.lsm {
             if let Some(entry) = lsm.get_dirent(store, parent, name)? {
+                self.touch_dirent_clock(key);
                 self.hot_cache
                     .put_dirent(parent, name.to_string(), entry.clone());
                 return Ok((Some(entry), false));
@@ -1157,16 +1354,19 @@ impl LsmShard {
                 .map(|n| (n, true))
                 .ok_or(FsError::InodeNotFound(inode));
         }
-        if let Some(node) = self.hot_cache.get_inode(inode) {
-            return Ok((node.clone(), true));
+        if let Some(node) = self.hot_cache.get_inode(inode).cloned() {
+            self.touch_inode_clock(inode);
+            return Ok((node, true));
         }
         if let Ok(node) = self.engine.stat(inode) {
             let cloned = node.clone();
+            self.touch_inode_clock(inode);
             self.hot_cache.put_inode(cloned.clone());
             return Ok((cloned, false));
         }
         if let Some(ref mut lsm) = self.lsm {
             if let Some(node) = lsm.get_inode(store, inode)? {
+                self.touch_inode_clock(inode);
                 self.hot_cache.put_inode(node.clone());
                 return Ok((node, false));
             }
@@ -1959,6 +2159,7 @@ impl LsmShard {
         self.overlay_inodes.clear();
         self.overlay_dirents.clear();
         self.hot_cache.clear();
+        self.clear_clock_state();
         BatchOutcome {
             replies,
             evict_shard: true,
@@ -1982,6 +2183,7 @@ impl LsmShard {
         self.overlay_inodes.clear();
         self.overlay_dirents.clear();
         self.hot_cache.clear();
+        self.clear_clock_state();
         replies
     }
 }
