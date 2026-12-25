@@ -161,6 +161,7 @@ impl AppendHandle {
                     inode: self.inode,
                     new_size,
                     mtime_ms: now_ms(),
+                    request_id: 0,
                 },
             )? {
                 FsResponse::CommitTailAppend => {
@@ -190,6 +191,7 @@ impl AppendHandle {
                     shard_id: self.shard_id,
                     inode: self.inode,
                     mtime_ms: now_ms(),
+                    request_id: 0,
                 },
             )? {
                 FsResponse::SealFile => {
@@ -226,6 +228,7 @@ impl AppendHandle {
                 shard_id: self.shard_id,
                 inode: self.inode,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::SealFile => {}
@@ -250,6 +253,7 @@ impl AppendHandle {
                 inode: self.inode,
                 extent,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::CommitRollingAppend => {
@@ -441,6 +445,17 @@ pub struct FsClient {
     timeout_ms: u64,
     chunk_seq: u64,
     chunk_prefix: u128,
+    next_req_id: u64,
+}
+
+fn seed_next_req_id() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let pid = std::process::id() as u64;
+    let id = (nanos << 16) ^ pid;
+    if id == 0 { 1 } else { id }
 }
 
 fn random_chunk_prefix() -> u128 {
@@ -478,6 +493,7 @@ impl FsClient {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             chunk_seq: 1,
             chunk_prefix: random_chunk_prefix(),
+            next_req_id: seed_next_req_id(),
         };
         let _ = client.discover_nodes();
         Ok(client)
@@ -508,6 +524,15 @@ impl FsClient {
         let seq = self.chunk_seq;
         self.chunk_seq = self.chunk_seq.wrapping_add(1);
         self.chunk_prefix | ((seq as u128) & 0xFFFF_FFFF_FFFF)
+    }
+
+    fn next_req_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1);
+        if self.next_req_id == 0 {
+            self.next_req_id = 1;
+        }
+        id
     }
 
     /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
@@ -733,6 +758,7 @@ impl FsClient {
                 name,
                 meta,
                 settings,
+                request_id: 0,
             },
         )? {
             FsResponse::Mkdir(id) => Ok(id),
@@ -755,6 +781,7 @@ impl FsClient {
                 name,
                 meta,
                 now_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::Create(id) => id,
@@ -797,6 +824,7 @@ impl FsClient {
                 shard_id,
                 parent,
                 name,
+                request_id: 0,
             },
         )? {
             FsResponse::Unlink(chunks) => Ok(chunks),
@@ -830,6 +858,7 @@ impl FsClient {
                 shard_id,
                 parent,
                 name,
+                request_id: 0,
             },
         )? {
             FsResponse::Rmdir => Ok(()),
@@ -851,6 +880,7 @@ impl FsClient {
                 old_name,
                 new_parent,
                 new_name,
+                request_id: 0,
             },
         )? {
             FsResponse::Rename(replaced_extents) => {
@@ -975,6 +1005,7 @@ impl FsClient {
                 inode,
                 extent,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::CommitRollingAppend => Ok(cur.meta.size + data.len() as u64),
@@ -1075,6 +1106,7 @@ impl FsClient {
                 inode,
                 extent,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::CommitRollingAppend => Ok(AppendHandle {
@@ -1131,6 +1163,7 @@ impl FsClient {
                     inode,
                     new_size: final_size,
                     mtime_ms: now_ms(),
+                    request_id: 0,
                 },
             )? {
                 FsResponse::CommitTailAppend => {}
@@ -1151,6 +1184,7 @@ impl FsClient {
                 shard_id,
                 inode,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::SealFile => Ok(final_size),
@@ -1196,6 +1230,7 @@ impl FsClient {
                     inode: inode.id,
                     new_size: recovered_size,
                     mtime_ms: now_ms(),
+                    request_id: 0,
                 },
             )? {
                 FsResponse::CommitTailAppend => {}
@@ -1211,6 +1246,7 @@ impl FsClient {
                     shard_id,
                     inode: inode.id,
                     mtime_ms: now_ms(),
+                    request_id: 0,
                 },
             )? {
                 FsResponse::SealFile => {}
@@ -1329,6 +1365,7 @@ impl FsClient {
                 shard_id,
                 inode,
                 mtime_ms: now_ms(),
+                request_id: 0,
             },
         )? {
             FsResponse::SealFile => Ok(()),
@@ -1428,6 +1465,7 @@ impl FsClient {
                 expected_extents_len: cur.extents.len(),
                 new_extents,
                 now_ms: now_ms(),
+                request_id: 0,
             },
         ) {
             Ok(FsResponse::ReplaceExtents(old)) => old,
@@ -1521,13 +1559,19 @@ impl FsClient {
     fn call_shard(
         &mut self,
         shard_id: FsShardId,
-        req: FsRequest,
+        mut req: FsRequest,
     ) -> Result<FsResponse, FsClientError> {
         if self.nodes.is_empty() {
             self.discover_nodes()?;
         }
         if self.nodes.is_empty() {
             return Err(FsClientError::NoNodes);
+        }
+
+        // Stamp a non-zero idempotency request_id once before any retries/failover.
+        if req.request_id() == 0 {
+            let rid = self.next_req_id();
+            req.set_request_id(rid);
         }
 
         let op = req.op();

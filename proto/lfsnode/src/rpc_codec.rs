@@ -599,6 +599,39 @@ impl FsRequest {
         }
     }
 
+    /// Client-assigned idempotency request ID (`0` means none/legacy).
+    pub fn request_id(&self) -> u64 {
+        match self {
+            FsRequest::Mkdir { request_id, .. }
+            | FsRequest::Create { request_id, .. }
+            | FsRequest::Unlink { request_id, .. }
+            | FsRequest::Rmdir { request_id, .. }
+            | FsRequest::Rename { request_id, .. }
+            | FsRequest::CommitRollingAppend { request_id, .. }
+            | FsRequest::CommitTailAppend { request_id, .. }
+            | FsRequest::SealFile { request_id, .. }
+            | FsRequest::ReplaceExtents { request_id, .. } => *request_id,
+            _ => 0,
+        }
+    }
+
+    /// Set the client-assigned idempotency request ID on mutating ops.
+    /// No-op on read-only or admin/lifecycle variants.
+    pub fn set_request_id(&mut self, id: u64) {
+        match self {
+            FsRequest::Mkdir { request_id, .. }
+            | FsRequest::Create { request_id, .. }
+            | FsRequest::Unlink { request_id, .. }
+            | FsRequest::Rmdir { request_id, .. }
+            | FsRequest::Rename { request_id, .. }
+            | FsRequest::CommitRollingAppend { request_id, .. }
+            | FsRequest::CommitTailAppend { request_id, .. }
+            | FsRequest::SealFile { request_id, .. }
+            | FsRequest::ReplaceExtents { request_id, .. } => *request_id = id,
+            _ => {}
+        }
+    }
+
     pub fn to_capnp(&self) -> Vec<u8> {
         let mut msg = Builder::new_default();
         match self {
@@ -628,6 +661,7 @@ impl FsRequest {
                 name,
                 meta,
                 settings,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::mkdir_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
@@ -637,6 +671,7 @@ impl FsRequest {
                 if let Some(ref s) = settings {
                     write_dir_settings(s, b.reborrow().init_settings());
                 }
+                b.set_request_id(*request_id);
             }
             FsRequest::Create {
                 shard_id,
@@ -644,6 +679,7 @@ impl FsRequest {
                 name,
                 meta,
                 now_ms,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::create_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
@@ -651,21 +687,25 @@ impl FsRequest {
                 b.set_name(name.as_str());
                 write_inode_meta(meta, b.reborrow().init_meta());
                 b.set_now_ms(*now_ms);
+                b.set_request_id(*request_id);
             }
             FsRequest::Unlink {
                 shard_id,
                 parent,
                 name,
+                request_id,
             }
             | FsRequest::Rmdir {
                 shard_id,
                 parent,
                 name,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::name_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
                 b.set_parent(*parent);
                 b.set_name(name.as_str());
+                b.set_request_id(*request_id);
             }
             FsRequest::Rename {
                 shard_id,
@@ -673,6 +713,7 @@ impl FsRequest {
                 old_name,
                 new_parent,
                 new_name,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::rename_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
@@ -680,6 +721,7 @@ impl FsRequest {
                 b.set_old_name(old_name.as_str());
                 b.set_new_parent(*new_parent);
                 b.set_new_name(new_name.as_str());
+                b.set_request_id(*request_id);
             }
             FsRequest::SetPerms {
                 shard_id,
@@ -717,34 +759,40 @@ impl FsRequest {
                 inode,
                 extent,
                 mtime_ms,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::commit_rolling_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
                 b.set_inode(*inode);
                 write_file_extent(extent, b.reborrow().init_extent());
                 b.set_mtime_ms(*mtime_ms);
+                b.set_request_id(*request_id);
             }
             FsRequest::CommitTailAppend {
                 shard_id,
                 inode,
                 new_size,
                 mtime_ms,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::commit_tail_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
                 b.set_inode(*inode);
                 b.set_new_size(*new_size);
                 b.set_mtime_ms(*mtime_ms);
+                b.set_request_id(*request_id);
             }
             FsRequest::SealFile {
                 shard_id,
                 inode,
                 mtime_ms,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::seal_file_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
                 b.set_inode(*inode);
                 b.set_mtime_ms(*mtime_ms);
+                b.set_request_id(*request_id);
             }
             FsRequest::ReplaceExtents {
                 shard_id,
@@ -752,6 +800,7 @@ impl FsRequest {
                 expected_extents_len,
                 new_extents,
                 now_ms,
+                request_id,
             } => {
                 let mut b = msg.init_root::<cp::replace_extents_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
@@ -764,6 +813,7 @@ impl FsRequest {
                     }
                 }
                 b.set_now_ms(*now_ms);
+                b.set_request_id(*request_id);
             }
             FsRequest::Checkpoint { shard_id } => {
                 let mut b = msg.init_root::<cp::checkpoint_req::Builder<'_>>();
@@ -856,6 +906,7 @@ impl FsRequest {
                     name: read_text(r.get_name())?,
                     meta: read_inode_meta(r.get_meta().map_err(|e| e.to_string())?)?,
                     settings,
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_CREATE => {
@@ -871,6 +922,7 @@ impl FsRequest {
                     name: read_text(r.get_name())?,
                     meta: read_inode_meta(r.get_meta().map_err(|e| e.to_string())?)?,
                     now_ms: r.get_now_ms(),
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_UNLINK => {
@@ -881,6 +933,7 @@ impl FsRequest {
                     shard_id: r.get_shard_id(),
                     parent: r.get_parent(),
                     name: read_text(r.get_name())?,
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_RMDIR => {
@@ -891,6 +944,7 @@ impl FsRequest {
                     shard_id: r.get_shard_id(),
                     parent: r.get_parent(),
                     name: read_text(r.get_name())?,
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_RENAME => {
@@ -903,6 +957,7 @@ impl FsRequest {
                     old_name: read_text(r.get_old_name())?,
                     new_parent: r.get_new_parent(),
                     new_name: read_text(r.get_new_name())?,
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_SET_PERMS => {
@@ -952,6 +1007,7 @@ impl FsRequest {
                     inode: r.get_inode(),
                     extent: read_file_extent(r.get_extent().map_err(|e| e.to_string())?)?,
                     mtime_ms: r.get_mtime_ms(),
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_COMMIT_TAIL_APPEND => {
@@ -963,6 +1019,7 @@ impl FsRequest {
                     inode: r.get_inode(),
                     new_size: r.get_new_size(),
                     mtime_ms: r.get_mtime_ms(),
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_SEAL_FILE => {
@@ -973,6 +1030,7 @@ impl FsRequest {
                     shard_id: r.get_shard_id(),
                     inode: r.get_inode(),
                     mtime_ms: r.get_mtime_ms(),
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_REPLACE_EXTENTS => {
@@ -993,6 +1051,7 @@ impl FsRequest {
                     expected_extents_len: r.get_expected_extents_len() as usize,
                     new_extents,
                     now_ms: r.get_now_ms(),
+                    request_id: r.get_request_id(),
                 })
             }
             OP_LFS_CHECKPOINT => {
@@ -1339,6 +1398,7 @@ mod tests {
                 name: "d".into(),
                 meta: meta.clone(),
                 settings: Some(settings.clone()),
+                request_id: 101,
             },
             FsRequest::Create {
                 shard_id: 1,
@@ -1346,16 +1406,19 @@ mod tests {
                 name: "f".into(),
                 meta: meta.clone(),
                 now_ms: 99,
+                request_id: 102,
             },
             FsRequest::Unlink {
                 shard_id: 1,
                 parent: 2,
                 name: "f".into(),
+                request_id: 103,
             },
             FsRequest::Rmdir {
                 shard_id: 1,
                 parent: 2,
                 name: "d".into(),
+                request_id: 104,
             },
             FsRequest::Rename {
                 shard_id: 1,
@@ -1363,6 +1426,7 @@ mod tests {
                 old_name: "a".into(),
                 new_parent: 3,
                 new_name: "b".into(),
+                request_id: 105,
             },
             FsRequest::SetPerms {
                 shard_id: 1,
@@ -1386,17 +1450,20 @@ mod tests {
                 inode: 5,
                 extent: ext.clone(),
                 mtime_ms: 88,
+                request_id: 106,
             },
             FsRequest::CommitTailAppend {
                 shard_id: 1,
                 inode: 5,
                 new_size: 8192,
                 mtime_ms: 88,
+                request_id: 107,
             },
             FsRequest::SealFile {
                 shard_id: 1,
                 inode: 5,
                 mtime_ms: 88,
+                request_id: 108,
             },
             FsRequest::ReplaceExtents {
                 shard_id: 1,
@@ -1404,6 +1471,7 @@ mod tests {
                 expected_extents_len: 1,
                 new_extents: vec![ext.clone()],
                 now_ms: 88,
+                request_id: 109,
             },
             FsRequest::Checkpoint { shard_id: 1 },
             FsRequest::SplitSubtree {

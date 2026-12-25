@@ -294,12 +294,19 @@ impl CnodeServer {
             if let Ok(first) = storage.first_index() {
                 initial_applied = first.saturating_sub(1);
             }
-            if let Ok(snap) = storage.snapshot(0, 0) {
-                if !snap.data.is_empty() {
-                    if let Ok(restored) = CnodeState::from_capnp_packed(&snap.data) {
-                        state = restored;
-                    }
-                }
+            let snap = storage.snapshot(0, 0).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to load snapshot: {e}"),
+                )
+            })?;
+            if !snap.data.is_empty() {
+                state = CnodeState::from_capnp_packed(&snap.data).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt snapshot data: {e}"),
+                    )
+                })?;
             }
         }
 
@@ -1078,5 +1085,66 @@ mod tests {
 
         let all_count = prefix_range(&map, "").count();
         assert_eq!(all_count, map.len());
+    }
+
+    #[test]
+    fn corrupt_snapshot_fails_startup_with_invalid_data() {
+        use super::{CnodeConfig, CnodeServer};
+        use crate::raft_store::RedbRaftStorage;
+        use crate::wire::{Anchor, AnchorPeer};
+        use raft::eraftpb::{ConfState, Snapshot};
+        use std::io;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_path = std::env::temp_dir().join(format!(
+            "cnode_corrupt_snap_{}_{}.redb",
+            std::process::id(),
+            uniq
+        ));
+
+        {
+            let mut storage = RedbRaftStorage::open(&data_path).expect("open raft store");
+            let mut snap = Snapshot::default();
+            let meta = snap.mut_metadata();
+            meta.index = 5;
+            meta.term = 1;
+            meta.conf_state = Some(ConfState {
+                voters: vec![1],
+                ..Default::default()
+            });
+            snap.data = b"not-a-valid-capnp-snapshot".to_vec().into();
+            storage
+                .persist_ready(None, &[], Some(&snap))
+                .expect("persist corrupt snapshot");
+        }
+
+        let cfg = CnodeConfig::new(
+            1,
+            Anchor {
+                cluster_uuid: 42,
+                peers: vec![AnchorPeer {
+                    id: 1,
+                    addr: "127.0.0.1:0".to_string(),
+                }],
+                auth_token: None,
+            },
+            data_path.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+
+        let res = CnodeServer::new(cfg);
+        let _ = std::fs::remove_file(&data_path);
+        match res {
+            Ok(_) => panic!("expected Err(InvalidData) on corrupt snapshot"),
+            Err(err) => assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData, got {err:?}"
+            ),
+        }
     }
 }

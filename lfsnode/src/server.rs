@@ -58,6 +58,60 @@ const LOAD_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_PENDING_FWD_OUT: usize = 4096;
 const MAX_NEXT_BATCH: usize = 1024;
 const MAX_SNODE_INFLIGHT: usize = 512;
+const DEDUPE_CACHE_CAP: usize = 4096;
+
+/// Bounded per-lane FIFO idempotency cache for mutating metadata RPCs.
+/// Keyed by client-assigned `request_id` (`0` is never cached).
+/// `CODE_NOT_OWNER` and `CODE_OVERLOADED` replies are never cached so
+/// clients always retry/redirect properly.
+struct DedupeCache {
+    map: HashMap<u64, Reply>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl DedupeCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    fn get(&self, request_id: u64) -> Option<Reply> {
+        if request_id == 0 {
+            return None;
+        }
+        self.map.get(&request_id).cloned()
+    }
+
+    fn insert(&mut self, request_id: u64, reply: Reply) {
+        if request_id == 0 {
+            return;
+        }
+        if matches!(
+            reply,
+            Reply::Err {
+                code: CODE_NOT_OWNER | CODE_OVERLOADED,
+                ..
+            }
+        ) {
+            return;
+        }
+        if self.map.contains_key(&request_id) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(request_id);
+        self.map.insert(request_id, reply);
+    }
+}
 
 /// Default active WAL segment size threshold that triggers an automatic checkpoint.
 pub const DEFAULT_WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
@@ -334,6 +388,7 @@ struct LaneState {
     shards: BTreeMap<FsShardId, LsmShard>,
     standby_shards: BTreeMap<FsShardId, ShardEngine>,
     inflight_ops: HashMap<AsyncSnodeOpId, FsShardId>,
+    dedupe: DedupeCache,
     fwd_tx: Vec<Option<Producer<ForwardedMsg>>>,
     fwd_rx: Vec<Option<Consumer<ForwardedMsg>>>,
     pending_fwd_out: Vec<VecDeque<ForwardedMsg>>,
@@ -471,6 +526,9 @@ impl LaneState {
     }
 
     fn send_reply(&mut self, target: ReplyTarget, reply: Reply, now: u64) {
+        if target.client_req_id != 0 {
+            self.dedupe.insert(target.client_req_id, reply.clone());
+        }
         if let Some(from_lane) = target.from_lane {
             if self.fwd_tx.get(from_lane).is_some_and(Option::is_some) {
                 if self.pending_fwd_out[from_lane].len() >= MAX_PENDING_FWD_OUT {
@@ -561,6 +619,7 @@ impl LaneState {
                                 from_lane: Some(from_lane),
                                 peer_key,
                                 request_id,
+                                client_req_id: req.request_id(),
                             };
                             self.dispatch_local_fs(req, target, now);
                         }
@@ -823,6 +882,7 @@ impl LaneState {
                         from_lane: None,
                         peer_key,
                         request_id,
+                        client_req_id: 0,
                     },
                     Reply::ok(status.to_capnp()),
                     now,
@@ -844,6 +904,7 @@ impl LaneState {
                                     from_lane: None,
                                     peer_key,
                                     request_id,
+                                    client_req_id: 0,
                                 },
                                 Reply::err(CODE_OVERLOADED, "overloaded"),
                                 now,
@@ -866,6 +927,7 @@ impl LaneState {
                             from_lane: None,
                             peer_key,
                             request_id,
+                            client_req_id: 0,
                         },
                         Reply::err_owned(
                             CODE_FS_ERR,
@@ -879,6 +941,7 @@ impl LaneState {
                     from_lane: None,
                     peer_key,
                     request_id,
+                    client_req_id: parsed.request_id(),
                 };
                 self.dispatch_local_fs(parsed, target, now);
             }
@@ -1031,6 +1094,17 @@ impl LaneState {
         if let Err(err) = self.ensure_shard(shard_id, now) {
             self.send_reply(target, Self::err_to_reply(err), now);
             return;
+        }
+        let client_req_id = req.request_id();
+        if client_req_id != 0 {
+            if let Some(cached) = self.dedupe.get(client_req_id) {
+                let hit_target = ReplyTarget {
+                    client_req_id: 0,
+                    ..target
+                };
+                self.send_reply(hit_target, cached, now);
+                return;
+            }
         }
         let heat_dir = if self.auto_split {
             match &req {
@@ -1694,6 +1768,7 @@ impl LfsServer {
                 shards: BTreeMap::new(),
                 standby_shards: BTreeMap::new(),
                 inflight_ops: HashMap::new(),
+                dedupe: DedupeCache::new(DEDUPE_CACHE_CAP),
                 fwd_tx,
                 fwd_rx,
                 pending_fwd_out: (0..num_lanes).map(|_| VecDeque::new()).collect(),
@@ -1741,4 +1816,141 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Inode, InodeMeta};
+    use crate::shard::ShardEngine;
+    use crate::wire::OP_LFS_CREATE;
+
+    #[test]
+    fn dedupe_cache_eviction_and_skip_rules() {
+        let mut cache = DedupeCache::new(2);
+        // Zero request_id is never cached.
+        cache.insert(0, Reply::ok(vec![1]));
+        assert!(cache.get(0).is_none());
+
+        // CODE_NOT_OWNER and CODE_OVERLOADED are never cached.
+        cache.insert(10, Reply::err(CODE_NOT_OWNER, "not owner"));
+        cache.insert(11, Reply::err(CODE_OVERLOADED, "overloaded"));
+        assert!(cache.get(10).is_none());
+        assert!(cache.get(11).is_none());
+
+        // FIFO eviction at cap=2.
+        cache.insert(1, Reply::ok(vec![1]));
+        cache.insert(2, Reply::ok(vec![2]));
+        assert_eq!(cache.get(1), Some(Reply::ok(vec![1])));
+        assert_eq!(cache.get(2), Some(Reply::ok(vec![2])));
+
+        cache.insert(3, Reply::ok(vec![3]));
+        assert!(cache.get(1).is_none());
+        assert_eq!(cache.get(2), Some(Reply::ok(vec![2])));
+        assert_eq!(cache.get(3), Some(Reply::ok(vec![3])));
+    }
+
+    #[test]
+    fn dedupe_create_unlink_rename_returns_cached_reply_without_double_exec() {
+        let mut inodes = BTreeMap::new();
+        inodes.insert(
+            1,
+            Inode::new_dir(1, None, InodeMeta::new(0, 0, 0o755, 1), None),
+        );
+        let engine = ShardEngine {
+            shard_id: 1,
+            root_inode: 1,
+            meta_pool_id: 1,
+            leader_lfsnode: 1,
+            lease_epoch: 1,
+            log_writer: None,
+            applied_lsn: 0,
+            next_inode: 2,
+            inode_hi: 1000,
+            inodes,
+            dir_entries: BTreeMap::new(),
+        };
+        let mut shard = LsmShard::new(engine);
+        let mut dedupe = DedupeCache::new(DEDUPE_CACHE_CAP);
+
+        fn dispatch(shard: &mut LsmShard, dedupe: &mut DedupeCache, req: FsRequest) -> Reply {
+            let rid = req.request_id();
+            if rid != 0 {
+                if let Some(cached) = dedupe.get(rid) {
+                    return cached;
+                }
+            }
+            let target = ReplyTarget {
+                from_lane: None,
+                peer_key: 1,
+                request_id: 1,
+                client_req_id: rid,
+            };
+            let reply = match shard.enqueue_mutation(req, target, 10) {
+                Ok(()) => {
+                    let m = shard.next_batch.last().expect("mutation enqueued");
+                    Reply::ok(m.response.to_capnp())
+                }
+                Err(e) => LaneState::err_to_reply(e),
+            };
+            if rid != 0 {
+                dedupe.insert(rid, reply.clone());
+            }
+            reply
+        }
+
+        // Create twice with request_id = 100.
+        let mk_create = || FsRequest::Create {
+            shard_id: 1,
+            parent: 1,
+            name: "a.txt".into(),
+            meta: InodeMeta::new(0, 0, 0o644, 10),
+            now_ms: 10,
+            request_id: 100,
+        };
+        let r1 = dispatch(&mut shard, &mut dedupe, mk_create());
+        let next_ino_after_first = shard.engine.next_inode;
+        let batch_len_after_first = shard.next_batch.len();
+        let r2 = dispatch(&mut shard, &mut dedupe, mk_create());
+        assert_eq!(r1, r2);
+        assert_eq!(shard.engine.next_inode, next_ino_after_first);
+        assert_eq!(shard.next_batch.len(), batch_len_after_first);
+        match r1 {
+            Reply::Ok { body } => {
+                let resp = FsResponse::from_capnp(OP_LFS_CREATE, &body).unwrap();
+                assert!(matches!(resp, FsResponse::Create(2)));
+            }
+            other => panic!("expected Ok reply for Create, got {other:?}"),
+        }
+
+        // Rename twice with request_id = 101.
+        let mk_rename = || FsRequest::Rename {
+            shard_id: 1,
+            old_parent: 1,
+            old_name: "a.txt".into(),
+            new_parent: 1,
+            new_name: "b.txt".into(),
+            request_id: 101,
+        };
+        let rn1 = dispatch(&mut shard, &mut dedupe, mk_rename());
+        let batch_len_after_rn = shard.next_batch.len();
+        let rn2 = dispatch(&mut shard, &mut dedupe, mk_rename());
+        assert_eq!(rn1, rn2);
+        assert!(matches!(rn1, Reply::Ok { .. }));
+        assert_eq!(shard.next_batch.len(), batch_len_after_rn);
+
+        // Unlink twice with request_id = 102.
+        let mk_unlink = || FsRequest::Unlink {
+            shard_id: 1,
+            parent: 1,
+            name: "b.txt".into(),
+            request_id: 102,
+        };
+        let u1 = dispatch(&mut shard, &mut dedupe, mk_unlink());
+        let batch_len_after_u = shard.next_batch.len();
+        let u2 = dispatch(&mut shard, &mut dedupe, mk_unlink());
+        assert_eq!(u1, u2);
+        assert!(matches!(u1, Reply::Ok { .. }));
+        assert_eq!(shard.next_batch.len(), batch_len_after_u);
+    }
 }
