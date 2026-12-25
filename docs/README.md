@@ -36,6 +36,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/rdma.md](design/rdma.md) | RDMA and GPUDirect RDMA design: Shinkansen control + one-sided data plane, SW/HW `libibverbs`, `dmabuf`/`peermem`, `Strict` vs `AllowHostStaging` | 1-8 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
+| [limits.md](limits.md) | Platform scaling limits, sizing formulas, media endurance/durability modes, 1-10 EB tiers, and burn-down roadmap (WIP) | 1-5 |
 
 Section numbers are stable within each document:
 - `design/platform.md`: system story (`1-9`), node engine (`4.x`), durability (`D1-D7`), node protocol (`P1-P11`), cluster contracts (`5.x`).
