@@ -26,7 +26,7 @@ rust_library(
         "//proto/cnode": "cnode",
     },
     edition = "2021",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
     deps = [
         ":lfs_disk_capnp",
         ":lfs_rpc_capnp",
@@ -40,5 +40,5 @@ rust_library(
 rust_test(
     name = "morze_lfs_proto_unit_test",
     crate = ":lfsnode",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
 )

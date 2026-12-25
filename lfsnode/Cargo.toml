@@ -6,7 +6,7 @@ license-file = "../LICENSE"
 description = "Sans-IO low-level distributed filesystem metadata shard engine for morze"
 
 [dependencies]
-capnp = "0.28"
+capnp = { version = "0.28", features = ["unaligned"] }
 clap = { version = "4", features = ["derive"] }
 cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 crc32fast = "1"

@@ -14,7 +14,7 @@ default = []
 dpdk = ["dep:dpdk-stdlib", "dep:dep-dpdk-sys"]
 [dependencies]
 bytes = "1"
-capnp = "0.28"
+capnp = { version = "0.28", features = ["unaligned"] }
 slotmap = "1"
 rustc-hash = "2"
 io-uring = "0.7"
