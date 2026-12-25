@@ -262,7 +262,7 @@ int main() {
         std::string p1 = "hello ";
         std::string p2 = "morze ";
         auto a1 = ah.append(fs, as_bytes(p1));
-        check_ok(a1.ok() && a1.value() == p1.size(), "append 1");
+        check_ok(a1.ok() && a1.value() == p1.size(), "append 1", a1.ok() ? nullptr : &a1.error());
         auto a2 = ah.append(fs, as_bytes(p2));
         check_ok(a2.ok() && a2.value() == p1.size() + p2.size(), "append 2");
         auto cl = ah.close(fs);
