@@ -149,6 +149,12 @@ pub fn acquire_shard_lease(
     let lease = coord
         .lease_get(&lkey)?
         .ok_or_else(|| FsError::InvalidState(format!("lease {lkey} missing after acquire")))?;
+    if lease.owner != Some(lfsnode_id) {
+        return Err(FsError::InvalidState(format!(
+            "lease {lkey} held by {:?}, expected {lfsnode_id}",
+            lease.owner
+        )));
+    }
     let mut rec = get_shard_record(coord, shard_id)?;
     let skey = shard_key(shard_id);
 

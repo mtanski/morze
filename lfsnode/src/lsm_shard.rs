@@ -2217,20 +2217,18 @@ impl LsmShard {
         let mut mirror_errors = 0u64;
         for (idx, m) in batch.mutations.into_iter().enumerate() {
             let lsn = base_lsn + idx as u64;
-            if let Err(err) = apply_and_mirror_wal_op(
+            if apply_and_mirror_wal_op(
                 &mut self.engine,
                 &mut self.hot_cache,
                 self.lsm.as_mut(),
                 lsn,
                 &m.op,
-            ) {
+            )
+            .is_err()
+            {
                 self.lsm_mirror_errors = self.lsm_mirror_errors.saturating_add(1);
                 self.lsm_degraded = true;
                 mirror_errors = mirror_errors.saturating_add(1);
-                eprintln!(
-                    "lfsnode: mirror_wal_op_to_lsm failed for shard {} lsn {}: {err}",
-                    self.engine.shard_id, lsn
-                );
             }
             replies.push((m.target, Reply::ok(m.response.to_capnp())));
         }

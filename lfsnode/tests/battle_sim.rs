@@ -1248,7 +1248,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
         settings: None,
     })
     .unwrap();
-    morze_log::encode_into(&mut zombie_buf, 1, lsn_before, &zombie_op1);
+    morze_log::encode_into(&mut zombie_buf, 1, lsn_before, &zombie_op1).unwrap();
     let zombie_op2 = lfsnode::disk_codec::encode_wal_op_packed(&lfsnode::WalOp::Create {
         parent: 1,
         name: "zombie_higher_lsn".into(),
@@ -1257,7 +1257,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
         settings: None,
     })
     .unwrap();
-    morze_log::encode_into(&mut zombie_buf, 1, lsn_before + 1, &zombie_op2);
+    morze_log::encode_into(&mut zombie_buf, 1, lsn_before + 1, &zombie_op2).unwrap();
     store.corrupt_tail(META_POOL, leader1_wal, &zombie_buf);
 
     coord
@@ -1474,7 +1474,7 @@ fn merge_crash_after_import_self_heals_on_reopen() {
         },
     )
     .unwrap();
-    morze_log::encode_into(&mut encoded, root.lease_epoch, root.applied_lsn, &op_bytes);
+    morze_log::encode_into(&mut encoded, root.lease_epoch, root.applied_lsn, &op_bytes).unwrap();
     store
         .append_chunk(
             META_POOL,
