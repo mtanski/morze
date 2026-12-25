@@ -213,6 +213,10 @@ struct PendingWrite {
     owned_units: Vec<UnitId>,
     /// Deferred metadata WAL update applied only after all SQEs succeed.
     meta_update: Option<PendingMetaUpdate>,
+    /// Whether this write originated from `flush_staging()`, in which case
+    /// `meta_update.meta.block_extents` on `first` and `extra_ops` are owned
+    /// exclusively by this write and must be freed on CQE error rollback.
+    is_staging: bool,
     /// Additional ops coalesced into the same sequential staging SQE.
     extra_ops: Vec<StagingOp>,
 }
@@ -224,6 +228,7 @@ struct AwaitingSyncOp {
 
 enum MetaIoKind {
     WalWrite {
+        batch_id: u64,
         retry: Option<PendingWalWrite>,
     },
     PreWalDataSync {
@@ -254,6 +259,7 @@ enum MetaIoKind {
 }
 
 struct WalBatchInflight {
+    batch_id: u64,
     remaining_writes: usize,
     covered_ops: Vec<AwaitingSyncOp>,
     covered_bytes: u64,
@@ -946,6 +952,7 @@ pub struct LaneExtentStore {
     sync_inflight: bool,
     meta_ops: FxHashMap<u64, MetaIoKind>,
     wal_batch: Option<WalBatchInflight>,
+    next_wal_batch_id: u64,
     pending_wal_writes: VecDeque<PendingWalWrite>,
     retired_pending: RetiredExtents,
     cow_inflight: Option<CowInflight>,
@@ -953,6 +960,7 @@ pub struct LaneExtentStore {
     unsynced_bytes: u64,
     next_synth_token: u64,
     staging: Option<StagingBatch>,
+    staging_reads: Vec<(u64, bytes::Bytes)>,
     staging_buf_bytes: usize,
     buf_pool_4k: Arc<crate::device::AlignedBufPool>,
     buf_pool_64k: Arc<crate::device::AlignedBufPool>,
@@ -1148,6 +1156,7 @@ impl LaneExtentStore {
     pub fn has_inflight_io(&self) -> bool {
         self.dev.has_inflight()
             || self.staging.is_some()
+            || !self.staging_reads.is_empty()
             || !self.inflight_writes.is_empty()
             || !self.awaiting_sync.is_empty()
             || self.sync_inflight

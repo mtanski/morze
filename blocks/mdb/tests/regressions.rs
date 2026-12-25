@@ -454,3 +454,43 @@ fn p1_01_aborted_wal_flush_retries_without_sequence_gap() {
     assert_eq!(fetch_get(&mut recovered, &disk, b"k4"), Some(b"v4".to_vec()));
     assert_eq!(fetch_get(&mut recovered, &disk, b"k5"), Some(b"v5".to_vec()));
 }
+
+#[test]
+fn w1_1_cow_flush_guards_inflight_wal_and_restores_wal_state_on_abort() {
+    let mut disk = MemDisk::new(256 * 1024, (8 * PAGE_SIZE) as u64);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // Commit seq=1 via WAL.
+    mdb.put(b"k1", b"v1").unwrap();
+    let wf1 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf1.seq, 1);
+
+    // prepare_cow_flush must refuse while a WAL flush is in flight.
+    let err = mdb.prepare_cow_flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+    disk.write_at(wf1.dev_off, &wf1.data);
+    mdb.commit_wal_flush(wf1.seq);
+
+    // Apply k2=v2, prepare CoW flush (captures pending WAL ops with candidate seq=2).
+    mdb.put(b"k2", b"v2").unwrap();
+    let cf = mdb.prepare_cow_flush().unwrap().unwrap();
+    assert_eq!(cf.new_checkpoint_seq, 2);
+
+    // While CoW with captured pending WAL ops is in flight, a post-prepare op must
+    // not race on seq=2 via prepare_wal_flush.
+    mdb.put(b"k3", b"v3").unwrap();
+    assert!(mdb.prepare_wal_flush().is_none());
+
+    // Abort the CoW flush: k2=v2 and seq=2 must be restored ahead of k3=v3.
+    mdb.abort_cow_flush();
+    let wf2 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf2.seq, 2);
+    disk.write_at(wf2.dev_off, &wf2.data);
+    mdb.commit_wal_flush(wf2.seq);
+
+    let mut recovered = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k3"), Some(b"v3".to_vec()));
+}

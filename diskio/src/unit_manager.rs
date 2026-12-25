@@ -259,6 +259,12 @@ impl LaneUnitCache {
         ok
     }
 
+    /// Number of refill units currently requested from `UnitManager` and not yet granted.
+    #[inline]
+    pub fn in_flight_refill(&self) -> usize {
+        self.in_flight_refill
+    }
+
     /// Pop one free `UnitId` from the local standby cache without blocking.
     /// Returns `None` immediately when no standby units are available.
     pub fn try_alloc(&mut self) -> Option<UnitId> {

@@ -126,6 +126,8 @@ struct InflightCow {
     new_checkpoint_seq: u64,
     new_checkpoint_wal_off: u32,
     new_slot: ManifestSlot,
+    has_pending_wal: bool,
+    captured_wal_ops: Vec<WalOp>,
     /// `(page_id, snapshot_mut_seq)` captured at `prepare_cow_flush` time.
     written_pages: Vec<(u32, u64)>,
     pending_pages: Vec<u32>,
@@ -540,25 +542,35 @@ impl Mdb {
         };
 
         if is_leaf {
-            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
-            let NodeKind::Leaf { entries } = &mut page.kind else {
-                unreachable!()
+            let needs_split = {
+                let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+                let NodeKind::Leaf { entries } = &mut page.kind else {
+                    unreachable!()
+                };
+                match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                    Ok(idx) => entries[idx].1 = val.to_vec(),
+                    Err(idx) => entries.insert(idx, (key.to_vec(), val.to_vec())),
+                }
+                Page::leaf_body_bytes(entries) > PAGE_BODY_CAPACITY && entries.len() >= 2
             };
-            match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                Ok(idx) => entries[idx].1 = val.to_vec(),
-                Err(idx) => entries.insert(idx, (key.to_vec(), val.to_vec())),
-            }
 
-            if Page::leaf_body_bytes(entries) <= PAGE_BODY_CAPACITY || entries.len() < 2 {
+            if !needs_split {
                 return Ok(None);
             }
 
-            // Split leaf near half by serialized byte size.
-            let mid = find_leaf_split_index(entries);
-            let right_entries = entries.split_off(mid);
-            let sep_key = right_entries[0].0.clone();
-
+            // Allocate the right sibling page before splitting the live leaf so
+            // StorageFull never leaves a half-split page in cache.
             let right_id = self.alloc_uncommitted_page()?;
+            let (sep_key, right_entries) = {
+                let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+                let NodeKind::Leaf { entries } = &mut page.kind else {
+                    unreachable!()
+                };
+                let mid = find_leaf_split_index(entries);
+                let right_entries = entries.split_off(mid);
+                let sep_key = right_entries[0].0.clone();
+                (sep_key, right_entries)
+            };
             let right_page = Page {
                 page_id: right_id,
                 page_gen: self.manifest_gen + 1,
@@ -575,28 +587,39 @@ impl Mdb {
         let split = self.insert_into(child_id, key, val, wal_seq)?;
 
         // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
-        let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
-        let NodeKind::Internal { children, keys } = &mut page.kind else {
-            unreachable!()
+        let needs_split = {
+            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            let NodeKind::Internal { children, keys } = &mut page.kind else {
+                unreachable!()
+            };
+
+            let Some((sep, right_child_id)) = split else {
+                return Ok(None);
+            };
+
+            keys.insert(child_idx, sep);
+            children.insert(child_idx + 1, right_child_id);
+
+            Page::internal_body_bytes(keys) > PAGE_BODY_CAPACITY && keys.len() >= 2
         };
 
-        let Some((sep, right_child_id)) = split else {
-            return Ok(None);
-        };
-
-        keys.insert(child_idx, sep);
-        children.insert(child_idx + 1, right_child_id);
-
-        if Page::internal_body_bytes(keys) <= PAGE_BODY_CAPACITY || keys.len() < 2 {
+        if !needs_split {
             return Ok(None);
         }
 
-        let mid = find_internal_split_index(keys);
-        let promoted = keys.remove(mid);
-        let right_keys = keys.split_off(mid);
-        let right_children = children.split_off(mid + 1);
-
+        // Allocate the right sibling page before splitting the live internal node.
         let right_id = self.alloc_uncommitted_page()?;
+        let (promoted, right_keys, right_children) = {
+            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            let NodeKind::Internal { children, keys } = &mut page.kind else {
+                unreachable!()
+            };
+            let mid = find_internal_split_index(keys);
+            let promoted = keys.remove(mid);
+            let right_keys = keys.split_off(mid);
+            let right_children = children.split_off(mid + 1);
+            (promoted, right_keys, right_children)
+        };
         let right_page = Page {
             page_id: right_id,
             page_gen: self.manifest_gen + 1,
@@ -671,7 +694,10 @@ impl Mdb {
     /// once the frame is durable on disk, or [`Self::abort_wal_flush`] on
     /// write/sync failure.
     pub fn prepare_wal_flush(&mut self) -> Option<WalFlush> {
-        if self.inflight_wal.is_some() || self.pending_wal_ops.is_empty() {
+        if self.inflight_wal.is_some()
+            || self.inflight_cow.as_ref().is_some_and(|c| c.has_pending_wal)
+            || self.pending_wal_ops.is_empty()
+        {
             return None;
         }
         let seq = self.next_wal_seq;
@@ -768,6 +794,12 @@ impl Mdb {
                 "a CoW flush is already in flight",
             ));
         }
+        if self.inflight_wal.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a WAL flush is already in flight",
+            ));
+        }
 
         let dirty_ids = self.cache.dirty_page_ids();
         if dirty_ids.is_empty() && self.root_page == self.committed_root_page {
@@ -846,11 +878,11 @@ impl Mdb {
         let manifest_write = (new_slot.offset(), manifest.encode());
 
         // Phase 3 (infallible): commit state changes to `self`.
-        if has_pending_wal {
-            self.next_wal_seq = new_checkpoint_seq.saturating_add(1);
-            self.last_flushed_wal_seq = new_checkpoint_seq;
-            self.pending_wal_ops.clear();
-        }
+        let captured_wal_ops = if has_pending_wal {
+            std::mem::take(&mut self.pending_wal_ops)
+        } else {
+            Vec::new()
+        };
         self.alloc_cursor = alloc_cursor_next;
 
         let mut written_pages = Vec::with_capacity(order.len());
@@ -890,6 +922,8 @@ impl Mdb {
             new_checkpoint_seq,
             new_checkpoint_wal_off,
             new_slot,
+            has_pending_wal,
+            captured_wal_ops,
             written_pages,
             pending_pages,
             superseded_pages,
@@ -943,6 +977,10 @@ impl Mdb {
                 .mark_clean_if_unmodified(pid, cow.new_manifest_gen, snapshot_mut_seq);
         }
 
+        if cow.has_pending_wal {
+            self.next_wal_seq = cow.new_checkpoint_seq.saturating_add(1);
+            self.last_flushed_wal_seq = cow.new_checkpoint_seq;
+        }
         self.active_slot = cow.new_slot;
         self.manifest_gen = cow.new_manifest_gen;
         self.committed_root_page = cow.new_root_page;
@@ -955,9 +993,14 @@ impl Mdb {
     /// Restores non-inflight state while keeping all live in-memory pages dirty and
     /// deferring reclamation of committed pages still referenced by the on-disk manifest.
     pub fn abort_cow_flush(&mut self) {
-        let Some(cow) = self.inflight_cow.take() else {
+        let Some(mut cow) = self.inflight_cow.take() else {
             return;
         };
+
+        if !cow.captured_wal_ops.is_empty() {
+            cow.captured_wal_ops.append(&mut self.pending_wal_ops);
+            self.pending_wal_ops = cow.captured_wal_ops;
+        }
 
         for pid in cow.pending_pages {
             self.pending_pages.remove(&pid);
@@ -1029,9 +1072,15 @@ fn find_leaf_split_index(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
     let half = total / 2;
     let mut acc = 0usize;
     for (i, (k, v)) in entries.iter().enumerate() {
+        let left_before_i = acc;
         acc += 6 + k.len() + v.len();
         if acc >= half {
-            return i.clamp(1, entries.len() - 1);
+            let split = if total - left_before_i > PAGE_BODY_CAPACITY {
+                i + 1
+            } else {
+                i
+            };
+            return split.clamp(1, entries.len() - 1);
         }
     }
     entries.len() / 2

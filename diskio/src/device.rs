@@ -2897,10 +2897,10 @@ mod tests {
         assert_eq!(lease.as_slice(), &blk64[..]);
         // Slot stays leased while wrapped in Bytes::from_owner.
         let b = bytes::Bytes::from_owner(FixedBufOwner::new(lease, 0..blk64.len()));
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS - 1);
+        assert_eq!(pool.free_slots(), pool.slots() - 1);
         assert_eq!(&b[..], &blk64[..]);
         drop(b);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS);
+        assert_eq!(pool.free_slots(), pool.slots());
     }
 
     #[test]

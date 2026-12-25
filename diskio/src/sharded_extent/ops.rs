@@ -110,10 +110,20 @@ impl LaneExtentStore {
                 let ext_idx = (cur_off / unit_sz) as usize;
                 let in_unit = cur_off % unit_sz;
                 if ext_idx >= meta.extents.len() {
-                    let unit = self
-                        .unit_cache
-                        .try_alloc()
-                        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
+                    let mut unit = self.unit_cache.try_alloc();
+                    if unit.is_none() {
+                        for _ in 0..1000 {
+                            if self.unit_cache.in_flight_refill() == 0 {
+                                break;
+                            }
+                            std::thread::yield_now();
+                            unit = self.unit_cache.try_alloc();
+                            if unit.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    let unit = unit.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
                     meta.extents.push(unit);
                     new_units.push(unit);
                 }
@@ -665,6 +675,7 @@ impl LaneExtentStore {
                                 owned_blocks,
                                 owned_units,
                                 meta_update: None,
+                                is_staging: false,
                                 extra_ops: Vec::new(),
                             },
                         );
@@ -693,6 +704,7 @@ impl LaneExtentStore {
                 owned_blocks,
                 owned_units,
                 meta_update,
+                is_staging: false,
                 extra_ops: Vec::new(),
             },
         );
@@ -727,6 +739,7 @@ impl LaneExtentStore {
                         owned_blocks: ExtentList::Empty,
                         owned_units: Vec::new(),
                         meta_update: first.meta_update,
+                        is_staging: true,
                         extra_ops,
                     },
                 );
@@ -827,6 +840,13 @@ impl LaneExtentStore {
             let st_end = st.dev_off + st.len as u64;
             let req_end = dev_off + len as u64;
             if dev_off < st_end && req_end > st.dev_off {
+                if dev_off >= st.dev_off && req_end <= st_end {
+                    let start = (dev_off - st.dev_off) as usize;
+                    let data = bytes::Bytes::copy_from_slice(&st.buf.as_slice()[start..start + len]);
+                    let tok = self.alloc_synth_token();
+                    self.staging_reads.push((tok, data));
+                    return Ok(Some(tok));
+                }
                 self.flush_staging()?;
                 if let Some(st) = &self.staging {
                     let st_end = st.dev_off + st.len as u64;
@@ -1314,10 +1334,13 @@ impl LaneExtentStore {
         match self.flush_policy {
             FlushPolicy::None => {
                 if self.has_dirty_wal_shards() {
-                    let submitted = self.submit_pending_wal_writes(false)?;
+                    let batch_id = self.next_wal_batch_id;
+                    self.next_wal_batch_id = self.next_wal_batch_id.wrapping_add(1).max(1);
+                    let (submitted, err) = self.submit_pending_wal_writes(false, batch_id);
                     if !submitted.is_empty() {
                         let covered_retired = std::mem::take(&mut self.retired_pending);
                         self.wal_batch = Some(WalBatchInflight {
+                            batch_id,
                             remaining_writes: submitted.len(),
                             covered_ops: Vec::new(),
                             covered_bytes: 0,
@@ -1326,8 +1349,10 @@ impl LaneExtentStore {
                             need_post_sync: false,
                             used_dsync: false,
                             failed_dsync_writes: Vec::new(),
-                            first_err: None,
+                            first_err: err,
                         });
+                    } else if let Some(e) = err {
+                        return Err(e);
                     } else if !self.retired_pending.is_empty() && !self.has_dirty_wal_shards() {
                         let retired = std::mem::take(&mut self.retired_pending);
                         self.release_retired(retired);
@@ -1352,10 +1377,13 @@ impl LaneExtentStore {
             }
             FlushPolicy::Delayed { max_ms } => {
                 if self.has_dirty_wal_shards() {
-                    let submitted = self.submit_pending_wal_writes(false)?;
+                    let batch_id = self.next_wal_batch_id;
+                    self.next_wal_batch_id = self.next_wal_batch_id.wrapping_add(1).max(1);
+                    let (submitted, err) = self.submit_pending_wal_writes(false, batch_id);
                     if !submitted.is_empty() {
                         let covered_retired = std::mem::take(&mut self.retired_pending);
                         self.wal_batch = Some(WalBatchInflight {
+                            batch_id,
                             remaining_writes: submitted.len(),
                             covered_ops: Vec::new(),
                             covered_bytes: 0,
@@ -1364,8 +1392,10 @@ impl LaneExtentStore {
                             need_post_sync: false,
                             used_dsync: false,
                             failed_dsync_writes: Vec::new(),
-                            first_err: None,
+                            first_err: err,
                         });
+                    } else if let Some(e) = err {
+                        return Err(e);
                     } else if !self.retired_pending.is_empty() && !self.has_dirty_wal_shards() {
                         let retired = std::mem::take(&mut self.retired_pending);
                         self.release_retired(retired);
@@ -1518,29 +1548,44 @@ impl LaneExtentStore {
         if !wb.failed_dsync_writes.is_empty() {
             let retries = std::mem::take(&mut wb.failed_dsync_writes);
             let mut resubmitted = 0usize;
+            let mut retry_err = None;
             for pw in retries {
                 match self
                     .dev
                     .submit_write(pw.dev_off, Arc::clone(&pw.buf), pw.len)
                 {
                     Ok(tok) => {
-                        self.meta_ops
-                            .insert(tok, MetaIoKind::WalWrite { retry: None });
+                        self.meta_ops.insert(
+                            tok,
+                            MetaIoKind::WalWrite {
+                                batch_id: wb.batch_id,
+                                retry: None,
+                            },
+                        );
                         resubmitted += 1;
                     }
                     Err(e) => {
-                        self.abort_wal_seqs(wb.shard_seqs);
-                        self.retired_pending.extend(wb.covered_retired);
-                        Self::emit_err_for_ops(out, wb.covered_ops, &e);
-                        return;
+                        retry_err = Some(e);
+                        break;
                     }
                 }
             }
-            wb.remaining_writes = resubmitted;
-            wb.used_dsync = false;
-            wb.need_post_sync = true;
-            self.wal_batch = Some(wb);
-            return;
+            if resubmitted > 0 {
+                wb.remaining_writes = resubmitted;
+                wb.used_dsync = false;
+                wb.need_post_sync = retry_err.is_none();
+                if let Some(e) = retry_err {
+                    wb.first_err = Some(e);
+                }
+                self.wal_batch = Some(wb);
+                return;
+            }
+            if let Some(e) = retry_err {
+                self.abort_wal_seqs(wb.shard_seqs);
+                self.retired_pending.extend(wb.covered_retired);
+                Self::emit_err_for_ops(out, wb.covered_ops, &e);
+                return;
+            }
         }
         if !wb.need_post_sync {
             self.commit_wal_seqs(wb.shard_seqs);
@@ -1609,6 +1654,14 @@ impl LaneExtentStore {
     /// - `Durable` / `Fsync` write completions are released ONLY after
     ///   `data_write -> FSYNC -> WAL_write -> FSYNC`.
     pub fn poll_op_completions_into(&mut self, out: &mut Vec<ExtentCompletion>) {
+        if !self.staging_reads.is_empty() {
+            for (token, data) in self.staging_reads.drain(..) {
+                out.push(ExtentCompletion::Read {
+                    token,
+                    result: Ok(data),
+                });
+            }
+        }
         let mut scratch = std::mem::take(&mut self.dev_scratch);
         scratch.clear();
         self.dev.poll_completions_into(&mut scratch);
@@ -1650,8 +1703,11 @@ impl LaneExtentStore {
                 DevCompletion::Write { token, result } => {
                     if let Some(meta_kind) = self.meta_ops.remove(&token) {
                         match meta_kind {
-                            MetaIoKind::WalWrite { retry } => {
+                            MetaIoKind::WalWrite { batch_id, retry } => {
                                 if let Some(ref mut wb) = self.wal_batch {
+                                    if wb.batch_id != batch_id {
+                                        continue;
+                                    }
                                     if let Err(e) = result {
                                         let unsupported_dsync = wb.used_dsync
                                             && matches!(
@@ -1746,10 +1802,22 @@ impl LaneExtentStore {
                             // when multiple staging ops touched the same key).
                             for extra in pw.extra_ops.iter_mut().rev() {
                                 if let Some(mu) = extra.meta_update.take() {
+                                    if pw.is_staging && !mu.meta.block_extents.is_empty() {
+                                        self.zone_alloc.free_extents(
+                                            &mu.meta.block_extents,
+                                            &mut self.unit_cache,
+                                        );
+                                    }
                                     self.rollback_index_update(mu);
                                 }
                             }
                             if let Some(mu) = pw.meta_update {
+                                if pw.is_staging && !mu.meta.block_extents.is_empty() {
+                                    self.zone_alloc.free_extents(
+                                        &mu.meta.block_extents,
+                                        &mut self.unit_cache,
+                                    );
+                                }
                                 self.rollback_index_update(mu);
                             }
                             // All SQEs for this write have drained; safe to free
@@ -1839,37 +1907,39 @@ impl LaneExtentStore {
                             Ok(()) => {
                                 let use_dsync = self.wal_write_dsync
                                     && matches!(self.flush_policy, FlushPolicy::Durable { .. });
-                                match self.submit_pending_wal_writes(use_dsync) {
-                                    Ok(submitted) if submitted.is_empty() => {
-                                        // No pending WAL delta writes to issue.
-                                        self.release_retired(covered_retired);
-                                        Self::emit_ok_for_ops(out, covered_ops);
-                                        self.unsynced_bytes =
-                                            self.unsynced_bytes.saturating_sub(covered_bytes);
-                                        self.last_sync = std::time::Instant::now();
-                                        if self.awaiting_sync.is_empty()
-                                            && !self.has_dirty_wal_shards()
-                                            && self.inflight_writes.is_empty()
-                                        {
-                                            self.dirty = false;
-                                        }
-                                    }
-                                    Ok(submitted) => {
-                                        self.wal_batch = Some(WalBatchInflight {
-                                            remaining_writes: submitted.len(),
-                                            covered_ops,
-                                            covered_bytes,
-                                            covered_retired,
-                                            shard_seqs: submitted,
-                                            need_post_sync: !use_dsync,
-                                            used_dsync: use_dsync,
-                                            failed_dsync_writes: Vec::new(),
-                                            first_err: None,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        self.retired_pending.extend(covered_retired);
-                                        Self::emit_err_for_ops(out, covered_ops, &e);
+                                let batch_id = self.next_wal_batch_id;
+                                self.next_wal_batch_id =
+                                    self.next_wal_batch_id.wrapping_add(1).max(1);
+                                let (submitted, err) =
+                                    self.submit_pending_wal_writes(use_dsync, batch_id);
+                                if !submitted.is_empty() {
+                                    self.wal_batch = Some(WalBatchInflight {
+                                        batch_id,
+                                        remaining_writes: submitted.len(),
+                                        covered_ops,
+                                        covered_bytes,
+                                        covered_retired,
+                                        shard_seqs: submitted,
+                                        need_post_sync: !use_dsync,
+                                        used_dsync: use_dsync,
+                                        failed_dsync_writes: Vec::new(),
+                                        first_err: err,
+                                    });
+                                } else if let Some(e) = err {
+                                    self.retired_pending.extend(covered_retired);
+                                    Self::emit_err_for_ops(out, covered_ops, &e);
+                                } else {
+                                    // No pending WAL delta writes to issue.
+                                    self.release_retired(covered_retired);
+                                    Self::emit_ok_for_ops(out, covered_ops);
+                                    self.unsynced_bytes =
+                                        self.unsynced_bytes.saturating_sub(covered_bytes);
+                                    self.last_sync = std::time::Instant::now();
+                                    if self.awaiting_sync.is_empty()
+                                        && !self.has_dirty_wal_shards()
+                                        && self.inflight_writes.is_empty()
+                                    {
+                                        self.dirty = false;
                                     }
                                 }
                             }
@@ -2018,6 +2088,7 @@ impl LaneExtentStore {
             }
             self.dev.submit_pending_now();
             if self.staging.is_none()
+                && self.staging_reads.is_empty()
                 && self.inflight_writes.is_empty()
                 && self.awaiting_sync.is_empty()
                 && !self.sync_inflight
@@ -2111,6 +2182,11 @@ impl LaneExtentStore {
     /// Poll completed async reads from this store's `BlockDevice` into `out`,
     /// reusing the store's internal completion scratch buffer.
     pub fn poll_read_completions_into(&mut self, out: &mut Vec<(u64, io::Result<bytes::Bytes>)>) {
+        if !self.staging_reads.is_empty() {
+            for (token, data) in self.staging_reads.drain(..) {
+                out.push((token, Ok(data)));
+            }
+        }
         self.dev_scratch.clear();
         self.dev.poll_completions_into(&mut self.dev_scratch);
         for c in self.dev_scratch.drain(..) {
