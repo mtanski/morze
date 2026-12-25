@@ -436,7 +436,7 @@ mod tests {
                 "acting_overrides": []
             }
         }"#;
-        let decoded = CnodeState::from_json(legacy_json).unwrap();
+        let decoded: CnodeState = serde_json::from_slice(legacy_json).unwrap();
         assert_eq!(decoded.map.cluster_uuid, 123);
         assert_eq!(decoded.map.map_epoch, 5);
         assert!(decoded.kv.is_empty());

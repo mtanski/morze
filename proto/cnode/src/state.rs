@@ -253,12 +253,4 @@ impl CnodeState {
         }
         Ok(self.map.map_epoch)
     }
-
-    pub fn to_json(&self) -> Result<Vec<u8>, MapError> {
-        Ok(serde_json::to_vec(self)?)
-    }
-
-    pub fn from_json(bytes: &[u8]) -> Result<Self, MapError> {
-        Ok(serde_json::from_slice(bytes)?)
-    }
 }

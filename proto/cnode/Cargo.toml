@@ -6,9 +6,15 @@ license = "MIT"
 description = "Wire types, ClusterMap, placement, and KV definitions for morze cnode"
 
 [dependencies]
+capnp = "0.28"
 diskio = { path = "../../diskio" }
 morze-placement = { path = "../../blocks/placement" }
-prost = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+[dev-dependencies]
+capnpc = "0.28"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }
