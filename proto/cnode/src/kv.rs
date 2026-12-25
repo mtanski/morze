@@ -63,11 +63,16 @@ pub fn acquire_lease(
     lease_until_ms: u64,
     now_ms: u64,
 ) -> Result<bool, MapError> {
+    if lease_until_ms <= now_ms {
+        return Err(MapError::TxnFailed(format!(
+            "lease_until_ms ({lease_until_ms}) must be > now_ms ({now_ms})"
+        )));
+    }
     if let Some(rec) = leases.get_mut(&key) {
         if let Some(holder) = rec.owner {
             if rec.lease_until_ms > now_ms {
                 if holder == owner {
-                    rec.lease_until_ms = lease_until_ms;
+                    rec.lease_until_ms = rec.lease_until_ms.max(lease_until_ms);
                     return Ok(false);
                 }
                 return Err(MapError::LeaseHeld {

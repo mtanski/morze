@@ -77,7 +77,11 @@ impl<'a> LeaseRenewer<'a> {
 
 /// Storage abstraction used by `RepairWorker` (real `snode` RPC or simulator store).
 pub trait RepairStore {
-    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId>;
+    fn list_device_chunks(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+    ) -> Result<Vec<ChunkId>, RepairError>;
     fn get_from_device(
         &self,
         pool_id: PoolId,
@@ -281,7 +285,7 @@ impl RepairWorker {
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
                 for &d in &candidate_devices {
-                    for cid in store.list_device_chunks(*pool_id, d) {
+                    for cid in store.list_device_chunks(*pool_id, d)? {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
                         }
@@ -379,7 +383,7 @@ impl RepairWorker {
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
                 for &d in &candidate_devices {
-                    for cid in store.list_device_chunks(*pool_id, d) {
+                    for cid in store.list_device_chunks(*pool_id, d)? {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
                         }
@@ -489,7 +493,7 @@ impl RepairWorker {
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
                 for &d in &candidate_devices {
-                    for cid in store.list_device_chunks(*pool_id, d) {
+                    for cid in store.list_device_chunks(*pool_id, d)? {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
                         }
@@ -697,18 +701,18 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
         }
     }
 
-    // Second pass: place remaining missing shards on the next unused live device.
+    // Second pass: place remaining missing shards on the next unused device from rank_drives.
     let mut placements: Vec<(usize, DeviceId)> = Vec::with_capacity(assigned.len());
     for (shard_idx, slot) in assigned {
         let dst = match slot {
             Some(d) => d,
-            None => live_devices
+            None => ideal
                 .iter()
-                .copied()
-                .find(|d| !used.contains(d))
+                .map(|t| t.device_id)
+                .find(|d| live_devices.contains(d) && !used.contains(d))
                 .ok_or_else(|| {
                     RepairError::Execution(format!(
-                        "EC({k},{m}) insufficient live targets for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
+                        "EC({k},{m}) insufficient ranked live targets for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
                     ))
                 })?,
         };
@@ -841,6 +845,7 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
         let mut framed = Vec::with_capacity(MZEC_HEADER_LEN + payload_len);
         framed.extend_from_slice(&header.to_bytes());
 
+        let mut local_ok = true;
         for strip_off in (0..payload_len).step_by(ULRC_REPAIR_STRIP_BYTES) {
             let strip_len = (payload_len - strip_off).min(ULRC_REPAIR_STRIP_BYTES);
             helper_strips.clear();
@@ -855,12 +860,14 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
                         ))
                     })?;
                 if buf.len() != strip_len {
-                    return Err(RepairError::Execution(format!(
-                        "ULRC({k},{l},{g}) truncated strip on device {h_dev} for pool {pool_id} chunk {chunk_id} shard {h_idx}: expected {strip_len}, got {}",
-                        buf.len()
-                    )));
+                    present_device[h_idx] = None;
+                    local_ok = false;
+                    break;
                 }
                 helper_strips.push(buf);
+            }
+            if !local_ok {
+                break;
             }
 
             out_strip.resize(strip_len, 0);
@@ -873,7 +880,11 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
             framed.extend_from_slice(&out_strip);
         }
 
-        shards[target_idx] = Some(framed);
+        if local_ok {
+            shards[target_idx] = Some(framed);
+        } else {
+            remaining_missing.push(target_idx);
+        }
     }
 
     // 3. Pass 2: global Cauchy RS fallback only if >= 2 shards were lost in a local group.
@@ -945,18 +956,18 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
         }
     }
 
-    // Second pass: place remaining missing shards on the next unused live device.
+    // Second pass: place remaining missing shards on the next unused device from rank_drives.
     let mut placements: Vec<(usize, DeviceId)> = Vec::with_capacity(assigned.len());
     for (shard_idx, slot) in assigned {
         let dst = match slot {
             Some(d) => d,
-            None => live_devices
+            None => ideal
                 .iter()
-                .copied()
-                .find(|d| !used.contains(d))
+                .map(|t| t.device_id)
+                .find(|d| live_devices.contains(d) && !used.contains(d))
                 .ok_or_else(|| {
                     RepairError::Execution(format!(
-                        "ULRC({k},{l},{g}) insufficient live targets for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
+                        "ULRC({k},{l},{g}) insufficient ranked live targets for pool {pool_id} chunk {chunk_id} shard {shard_idx}"
                     ))
                 })?,
         };
@@ -1196,11 +1207,16 @@ mod tests {
     }
 
     impl RepairStore for TestStore {
-        fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
-            self.devices
+        fn list_device_chunks(
+            &self,
+            pool_id: PoolId,
+            device_id: DeviceId,
+        ) -> Result<Vec<ChunkId>, RepairError> {
+            Ok(self
+                .devices
                 .get(&(pool_id, device_id))
                 .map(|m| m.keys().copied().collect())
-                .unwrap_or_default()
+                .unwrap_or_default())
         }
 
         fn get_from_device(
