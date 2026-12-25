@@ -932,6 +932,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-ffi"
+version = "0.1.0"
+dependencies = [
+ "lfsnode",
+ "morze-client-core",
+ "morze-cnode-client",
+ "morze-cnode-proto",
+ "morze-fs-client",
+ "morze-gpu-rdma",
+ "morze-lfs-proto",
+ "morze-snode-client",
+ "serde_json",
+ "shinkansen",
+]
+
+[[package]]
 name = "morze-fs-client"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,20 @@
+[package]
+name = "morze-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
+lfsnode = { package = "morze-lfs-proto", path = "../../../proto/lfsnode" }
+lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
+morze-client-core = { path = "../../core" }
+morze-cnode-client = { path = "../../cnode" }
+morze-fs-client = { path = "../../fs" }
+morze-gpu-rdma = { path = "../../gpu-rdma" }
+morze-snode-client = { path = "../../snode" }
+serde_json = "1"
+shinkansen = { path = "../../../shinkansen" }
