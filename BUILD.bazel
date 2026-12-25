@@ -37,6 +37,14 @@ exports_files([
     "docs/network/config.md",
 ])
 
+filegroup(
+    name = "docs_files",
+    srcs = glob([
+        "docs/**/*.md",
+        "README.md",
+    ]),
+)
+
 alias(
     name = "snode",
     actual = "//snode:snode",

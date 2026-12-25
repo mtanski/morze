@@ -29,21 +29,23 @@ Every shard produced by `encode_stripe` / `pack_stripe` is prefixed with a
 fixed 16-byte little-endian `MZEC` header (`ShardHeader`):
 
 ```text
-+---------------+---------------+---------------+---------------+
-| magic: MZEC   | version: u8   | k: u8         | m: u8         |
-| (4 bytes)     | (1 byte)      | (1 byte)      | (1 byte)      |
-+---------------+---------------+---------------+---------------+
-| shard_idx: u8 | payload_len: u32 LE           | crc32: u32 LE |
-| (1 byte)      | (4 bytes)                     | (4 bytes)     |
-+---------------+---------------+---------------+---------------+
++-----------------------+-------+-------+-------+-------+
+| magic: MZEC (4B)      | ver   | idx   | k     | m     |
+| bytes 0..4            | u8    | u8    | u8    | u8    |
++-----------------------+-------+-------+-------+-------+
+| orig_len: u64 LE (8B)                                 |
+| bytes 8..16                                           |
++-------------------------------------------------------+
 ```
 
 - `magic`: ASCII bytes `MZEC` (`MZEC_MAGIC`).
-- `version`: framing format version (`MZEC_VERSION`).
-- `k`, `m`: data and parity shard counts for the stripe.
+- `version`: framing format version (`MZEC_VERSION`, currently `1`).
 - `shard_idx`: zero-based index in `0..(k + m)`.
-- `payload_len`: original unpadded payload byte length (so decode strips padding).
-- `crc32`: CRC32C checksum over the shard payload bytes for integrity checking.
+- `k`, `m`: data and parity shard counts for the stripe.
+- `orig_len`: original unpadded payload byte length (`u64` LE); there is no
+  `crc32` field in the header. Each shard's payload length is derived as
+  `ShardHeader::payload_len()` (`0` if `orig_len == 0`, otherwise
+  `orig_len.div_ceil(k as u64)`).
 
 Helpers in `blocks/ec/src/stripe.rs`: `encode_stripe`, `decode_stripe`,
 `pack_stripe`, `unpack_stripe`, `parse_shard_header`, and

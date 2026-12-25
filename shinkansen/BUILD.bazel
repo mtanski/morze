@@ -78,6 +78,8 @@ morze_integration_test(
     name = "docs",
     srcs = ["tests/docs.rs"],
     crate_root = "tests/docs.rs",
+    data = ["//:docs_files"],
+    rustc_env = {"CARGO_MANIFEST_DIR": "shinkansen"},
     deps = [":shinkansen"],
 )
 
