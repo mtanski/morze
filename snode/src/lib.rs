@@ -1421,7 +1421,12 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
     );
     #[cfg(feature = "rdma")]
     if let Some(ref rdma) = rdma_lane {
-        rdma_lane::register_rdma_handlers(&mut server, Arc::clone(rdma), Arc::clone(&fs_flush));
+        rdma_lane::register_rdma_handlers(
+            &mut server,
+            Arc::clone(rdma),
+            Arc::clone(&fs_flush),
+            Arc::clone(&fence),
+        );
     }
     if lane_count > 1 {
         server.set_lane_steering(lane, lane_count);
@@ -1983,12 +1988,20 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         // windows end in `submit_tx`), and the store's harvests
         // submit their own tail, so this is usually a no-op -- it
         // exists so no SQE can sit unsent into the idle wait.
+        #[cfg(feature = "rdma")]
+        let rdma_inflight = self
+            .rdma_lane
+            .as_ref()
+            .map_or(0, |r| r.inflight_count());
+        #[cfg(not(feature = "rdma"))]
+        let rdma_inflight = 0usize;
         let mut did_submit = false;
         let mut coalesce_wait = false;
         if let Some(ring) = self.server.bearer_ref().shared_ring() {
             if ring.queued() {
                 if (pumped > 0 || disk_tickets_done > 0)
                     && self.fs.tickets_in_flight() == 0
+                    && rdma_inflight == 0
                     && ring.queued_of(laneio::DOMAIN_DEVICE) == 0
                     && !ring.parked()
                     && !self.server.has_tx_backlog()
@@ -2061,13 +2074,7 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
             self.spin_rounds -= 1;
         } else {
             let ring = self.server.bearer_ref().shared_ring();
-            #[cfg(feature = "rdma")]
-            let rdma_owed = self
-                .rdma_lane
-                .as_ref()
-                .is_some_and(|r| r.inflight_count() > 0);
-            #[cfg(not(feature = "rdma"))]
-            let rdma_owed = false;
+            let rdma_owed = rdma_inflight > 0;
             let owed = self.server.has_tx_backlog()
                 || rdma_owed
                 || match &ring {
@@ -2129,6 +2136,32 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
                 }
                 self.server.end_batched_sends();
             }
+            #[cfg(feature = "rdma")]
+            if let Some(ref rdma) = self.rdma_lane {
+                if let Ok(n) = rdma.poll_completions_into(&mut self.rdma_completions_buf, 64) {
+                    if n > 0 {
+                        self.server.begin_batched_sends();
+                        for c in self.rdma_completions_buf.drain(..) {
+                            let peer_key = c.peer_key;
+                            let request_id = c.request_id;
+                            let reply = rdma.complete_rdma_op(c, &*self.fs);
+                            if !matches!(
+                                reply,
+                                shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                            ) {
+                                self.server.complete_by_key(
+                                    peer_key,
+                                    request_id,
+                                    reply,
+                                    now,
+                                    &mut self.events_buf,
+                                );
+                            }
+                        }
+                        self.server.end_batched_sends();
+                    }
+                }
+            }
             // 2. Flush: attached = the non-blocking path (admit
             //    queued puts, close + submit the staged batch,
             //    harvest, push deferred SQEs).
@@ -2143,7 +2176,19 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
                 }
             }
             // 5. Quiesced?
-            match self.fs.quiesce() {
+            #[cfg(feature = "rdma")]
+            let rdma_inflight = self
+                .rdma_lane
+                .as_ref()
+                .map_or(0, |r| r.inflight_count());
+            #[cfg(not(feature = "rdma"))]
+            let rdma_inflight = 0usize;
+            let quiesced = match self.fs.quiesce() {
+                Ok(()) if rdma_inflight == 0 => Ok(()),
+                Ok(()) => Err(format!("{rdma_inflight} rdma op(s) in flight")),
+                Err(what) => Err(what.to_string()),
+            };
+            match quiesced {
                 Ok(()) => {
                     // Enter census at shutdown, next to the device's
                     // counters: what the lane ring paid, per site
