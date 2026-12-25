@@ -64,6 +64,12 @@ pub const KEY_PREFIX_DIRENT: u8 = 0x02;
 /// Default MemTable entry count threshold that triggers an L0 SSTable flush.
 pub const DEFAULT_MEMTABLE_FLUSH_THRESHOLD: usize = 256;
 
+/// Default L0 SSTable count that triggers automatic L0 -> L1 compaction.
+pub const DEFAULT_L0_COMPACTION_TRIGGER: usize = 8;
+
+/// Default target maximum byte size for compacted output SSTables (4 MiB).
+pub const DEFAULT_TARGET_SST_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Guardrail against runaway sans-IO fetch loops on corrupted metadata.
 const DEFAULT_MAX_FETCH_STEPS: usize = 100_000;
 
@@ -445,12 +451,15 @@ impl LsmStoreConfig {
     /// Create a default configuration for `(shard_id, meta_pool_id)` with `rep:3:2` protection.
     pub fn new(shard_id: FsShardId, meta_pool_id: PoolId) -> Self {
         let sst_chunk_id_base = (shard_id << 40) | SST_ID_BASE_OFFSET;
+        let mut lsm = LsmConfig::default();
+        lsm.l0_compaction_trigger = DEFAULT_L0_COMPACTION_TRIGGER;
+        lsm.target_sst_bytes = DEFAULT_TARGET_SST_BYTES;
         Self {
             shard_id,
             meta_pool_id,
             wal_protection: DEFAULT_PROTECTION,
             sst_protection: DEFAULT_PROTECTION,
-            lsm: LsmConfig::default(),
+            lsm,
             memtable_flush_threshold: DEFAULT_MEMTABLE_FLUSH_THRESHOLD,
             sst_chunk_id_base,
         }
@@ -1037,13 +1046,115 @@ impl LsmMetadataStore {
         Ok(out)
     }
 
+    /// Paginated directory scan returning `(entries, has_more, next_cursor)` strictly after `cursor`.
+    pub fn scan_dir_page(
+        &mut self,
+        store: &dyn ShardStore,
+        parent: InodeId,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<(String, DirEntry)>, bool, String), FsError> {
+        let after = if cursor.is_empty() {
+            None
+        } else {
+            Some(cursor)
+        };
+        let page_cap = limit.max(1);
+        let mut entries = self.readdir(store, parent, after, page_cap + 1)?;
+        let has_more = entries.len() > page_cap;
+        if has_more {
+            entries.truncate(page_cap);
+        }
+        let next_cursor = if has_more {
+            entries
+                .last()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok((entries, has_more, next_cursor))
+    }
+
+    /// Populate a [`ShardEngine`] from all live inodes and directory entries
+    /// stored in this LSM metadata store without needing a monolithic `ShardCheckpoint`.
+    /// Returns `(inodes_loaded, dirents_loaded)`.
+    pub fn load_snapshot_into(
+        &mut self,
+        store: &dyn ShardStore,
+        engine: &mut crate::shard::ShardEngine,
+    ) -> Result<(usize, usize), FsError> {
+        let mut inodes_loaded = 0usize;
+        let mut dirents_loaded = 0usize;
+
+        let inode_prefix = [KEY_PREFIX_INODE];
+        let mut inode_cursor: Option<Vec<u8>> = None;
+        const PAGE: usize = 4096;
+        loop {
+            let batch =
+                self.scan_prefix_raw(store, &inode_prefix, inode_cursor.as_deref(), PAGE)?;
+            if batch.is_empty() {
+                break;
+            }
+            let fetched = batch.len();
+            inode_cursor = batch.last().map(|(k, _)| k.clone());
+            for (k, v) in batch {
+                let id = decode_inode_key(&k)
+                    .ok_or_else(|| FsError::Corrupt("invalid inode key in snapshot scan".into()))?;
+                let inode = morze_lfs_proto::disk_codec::decode_inode_packed(&v)
+                    .map_err(|e| FsError::Corrupt(format!("decode inode {id}: {e}")))?;
+                if id >= engine.next_inode && id < engine.inode_hi {
+                    engine.next_inode = id + 1;
+                }
+                engine.inodes.insert(id, inode);
+                inodes_loaded += 1;
+            }
+            if fetched < PAGE {
+                break;
+            }
+        }
+
+        let dirent_prefix = [KEY_PREFIX_DIRENT];
+        let mut dirent_cursor: Option<Vec<u8>> = None;
+        loop {
+            let batch =
+                self.scan_prefix_raw(store, &dirent_prefix, dirent_cursor.as_deref(), PAGE)?;
+            if batch.is_empty() {
+                break;
+            }
+            let fetched = batch.len();
+            dirent_cursor = batch.last().map(|(k, _)| k.clone());
+            for (k, v) in batch {
+                let (parent, name) = decode_dirent_key(&k).ok_or_else(|| {
+                    FsError::Corrupt("invalid dirent key in snapshot scan".into())
+                })?;
+                let entry = morze_lfs_proto::disk_codec::decode_dir_entry_packed(&v)
+                    .map_err(|e| FsError::Corrupt(format!("decode dirent {parent}/{name}: {e}")))?;
+                engine
+                    .dir_entries
+                    .insert((parent, name.to_string()), entry);
+                dirents_loaded += 1;
+            }
+            if fetched < PAGE {
+                break;
+            }
+        }
+
+        let ckpt_lsn = self.engine.manifest().wal_checkpoint_lsn;
+        if ckpt_lsn > engine.applied_lsn {
+            engine.applied_lsn = ckpt_lsn;
+        }
+        Ok((inodes_loaded, dirents_loaded))
+    }
+
     /// Return `true` when the active MemTable has reached `memtable_flush_threshold`.
     pub fn should_flush(&self) -> bool {
         self.config.memtable_flush_threshold > 0
             && self.engine.active_memtable_len() >= self.config.memtable_flush_threshold
     }
 
-    /// Flush the active MemTable if it has reached `memtable_flush_threshold`.
+    /// Flush the active MemTable if it has reached `memtable_flush_threshold`,
+    /// and automatically run compaction when L0 reaches `l0_compaction_trigger`.
     pub fn flush_if_needed(
         &mut self,
         store: &dyn ShardStore,
@@ -1053,7 +1164,11 @@ impl LsmMetadataStore {
         if !self.should_flush() {
             return Ok(None);
         }
-        self.flush(store, coord, lease_epoch)
+        let flushed = self.flush(store, coord, lease_epoch)?;
+        if flushed.is_some() {
+            self.compact_if_needed(store, coord, lease_epoch)?;
+        }
+        Ok(flushed)
     }
 
     /// Freeze and flush pending MemTables to immutable `MZST` SSTable chunks,
@@ -1117,6 +1232,75 @@ impl LsmMetadataStore {
     ) -> Result<Option<CompactionOutcome>, FsError> {
         let Some(job) = self.engine.pick_compaction() else {
             return Ok(None);
+        };
+        let outcome = self.run_compaction_job(&job, store, coord, lease_epoch)?;
+        Ok(Some(outcome))
+    }
+
+    /// Run compaction automatically when L0 SST count reaches `l0_compaction_trigger`
+    /// or any deeper level exceeds its byte budget.
+    pub fn compact_if_needed(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+    ) -> Result<Vec<CompactionOutcome>, FsError> {
+        self.compact_all(store, coord, lease_epoch)
+    }
+
+    /// Force an L0 -> L1 compaction when L0 is non-empty, even if below
+    /// `l0_compaction_trigger`. Merges all L0 SSTs and overlapping L1 SSTs into
+    /// sorted non-overlapping L1 SST(s), drops tombstones at the bottom level,
+    /// commits the new manifest via CAS, and best-effort deletes obsolete SST chunks.
+    pub fn compact(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+    ) -> Result<Option<CompactionOutcome>, FsError> {
+        if let Some(outcome) = self.compact_once(store, coord, lease_epoch)? {
+            return Ok(Some(outcome));
+        }
+        let manifest = self.engine.manifest();
+        if manifest.levels.len() < 2 || manifest.levels[0].is_empty() {
+            return Ok(None);
+        }
+        let mut inputs: Vec<SstMeta> = manifest.levels[0].clone();
+        let mut min_k = inputs[0].min_key.clone();
+        let mut max_k = inputs[0].max_key.clone();
+        for m in inputs.iter().skip(1) {
+            if m.min_key < min_k {
+                min_k = m.min_key.clone();
+            }
+            if m.max_key > max_k {
+                max_k = m.max_key.clone();
+            }
+        }
+        for m in &manifest.levels[1] {
+            if m.overlaps_range(&min_k, &max_k) {
+                inputs.push(m.clone());
+            }
+        }
+        let mut full_min = min_k;
+        let mut full_max = max_k;
+        for m in &inputs {
+            if m.min_key < full_min {
+                full_min = m.min_key.clone();
+            }
+            if m.max_key > full_max {
+                full_max = m.max_key.clone();
+            }
+        }
+        let has_deeper_overlap = manifest
+            .levels
+            .iter()
+            .skip(2)
+            .any(|lvl| lvl.iter().any(|m| m.overlaps_range(&full_min, &full_max)));
+        let job = CompactionJob {
+            source_level: 0,
+            target_level: 1,
+            input_ssts: inputs,
+            is_bottom_level: !has_deeper_overlap,
         };
         let outcome = self.run_compaction_job(&job, store, coord, lease_epoch)?;
         Ok(Some(outcome))
@@ -1207,7 +1391,8 @@ impl LsmMetadataStore {
         self.engine
             .commit_compaction(final_manifest.clone(), &result.obsolete_ssts);
 
-        // Delete obsolete SST chunks only after the new manifest is durably committed.
+        // Best-effort deletion of obsolete SST chunks strictly after the new manifest
+        // is durably committed via CAS.
         let live_chunks: BTreeSet<u64> = final_manifest.all_live_chunk_ids();
         let mut deleted_chunk_ids: Vec<ChunkId> = Vec::new();
         for old in &result.obsolete_ssts {
@@ -1220,7 +1405,10 @@ impl LsmMetadataStore {
                     deleted_chunk_ids.push(cid);
                 }
                 Err(e) => {
-                    return Err(FsError::Store(e));
+                    eprintln!(
+                        "lfsnode: best-effort obsolete SST delete failed for shard {} chunk {cid}: {e}",
+                        self.config.shard_id
+                    );
                 }
             }
         }

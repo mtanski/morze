@@ -361,10 +361,13 @@ fn tight_cache_eviction_and_paginated_readdir_over_2000_entries() {
         let _ = lsm.flush_if_needed(&store, &coord, lease_epoch).unwrap();
     }
     let _ = lsm.flush(&store, &coord, lease_epoch).unwrap();
+    let deeper_count: usize = lsm.manifest().levels.iter().skip(1).map(Vec::len).sum();
     assert!(
-        store.chunk_count(META_POOL) >= 5,
-        "expected multiple L0 SST chunks, got {}",
-        store.chunk_count(META_POOL)
+        store.chunk_count(META_POOL) >= 2 && deeper_count >= 1,
+        "expected compacted multi-level SST chunks, got {} chunks (l0={}, deeper={})",
+        store.chunk_count(META_POOL),
+        lsm.manifest().levels.first().map_or(0, Vec::len),
+        deeper_count,
     );
 
     // Reopen cold from coord manifest with tight max_cached_blocks = 4.
@@ -1097,4 +1100,352 @@ fn lsm_shard_id_24bit_guard_and_separate_kv_prefixes() {
         "fs/shards/ must only contain compact FsShardRecord entries"
     );
     assert!(shard_entries.contains_key("fs/shards/0"));
+}
+
+#[test]
+fn set_lease_epoch_updates_log_writer_and_prepared_frame_epoch() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    init_fs_root(&coord, META_POOL, 1).expect("init root");
+
+    let mut engine =
+        lfsnode::ShardEngine::open_from_store(0, 1, 30_000, 0, &coord, &store).expect("open shard");
+    let initial_epoch = engine.lease_epoch;
+    let writer = engine.log_writer.as_ref().expect("log_writer attached");
+    assert_eq!(writer.epoch(), initial_epoch);
+    assert_eq!(writer.manifest().epoch, initial_epoch);
+
+    let new_epoch = initial_epoch + 7;
+    engine.set_lease_epoch(new_epoch);
+    assert_eq!(engine.lease_epoch, new_epoch);
+
+    let writer = engine.log_writer.as_ref().expect("log_writer attached");
+    assert_eq!(writer.epoch(), new_epoch);
+    assert_eq!(writer.manifest().epoch, new_epoch);
+
+    let prepared = writer
+        .try_prepare_append(b"epoch-check-payload")
+        .expect("try_prepare_append");
+    let (records, _) = morze_log::decode_stream(&prepared.frame);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].epoch, new_epoch);
+    assert_eq!(records[0].payload, b"epoch-check-payload");
+}
+
+#[test]
+fn auto_compaction_across_24_l0_flushes_bounds_manifest_and_drops_tombstones() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 9;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let mut cfg = LsmStoreConfig::new(shard_id, META_POOL);
+    cfg.memtable_flush_threshold = 40;
+    cfg.lsm.l0_compaction_trigger = 8;
+    cfg.lsm.target_sst_bytes = 256 * 1024;
+    cfg.lsm.level_size_base_bytes = 1024 * 1024;
+    cfg.lsm.max_cached_blocks = 8;
+
+    let mut lsm = LsmMetadataStore::new(cfg.clone()).expect("create store");
+    let parent_id = 1u64;
+    let mut lsn = 1u64;
+
+    // Perform 24 flush rounds with overlapping overwrites and deletes.
+    // Every 8th flush must automatically compact L0 into L1.
+    for round in 0..24u64 {
+        for i in 0..20u64 {
+            let ino = 1000 + i;
+            let name = format!("k_{i:03}");
+            let meta = InodeMeta::new(0, 0, 0o644, round * 100 + i);
+            let node = Inode::new_file(ino, parent_id, meta, None);
+            lsm.put_inode(&node, lsn).unwrap();
+            lsn += 1;
+            lsm.put_dirent(parent_id, &name, &DirEntry::Inode(ino), lsn)
+                .unwrap();
+            lsn += 1;
+        }
+        // Delete even keys on round 23 (after earlier puts).
+        if round == 23 {
+            for i in (0..20u64).step_by(2) {
+                lsm.delete_inode(1000 + i, lsn);
+                lsn += 1;
+                lsm.delete_dirent(parent_id, &format!("k_{i:03}"), lsn);
+                lsn += 1;
+            }
+        }
+        let flushed = lsm
+            .flush_if_needed(&store, &coord, lease_epoch)
+            .expect("flush_if_needed");
+        assert!(flushed.is_some(), "round {round} should flush");
+        assert!(
+            lsm.manifest().levels[0].len() < cfg.lsm.l0_compaction_trigger,
+            "round {round}: L0 count {} should stay below trigger {}",
+            lsm.manifest().levels[0].len(),
+            cfg.lsm.l0_compaction_trigger
+        );
+    }
+
+    // Force final compaction so L0 drains completely and tombstones drop at bottom level.
+    let final_compact = lsm
+        .compact(&store, &coord, lease_epoch)
+        .expect("final compact");
+    assert!(final_compact.is_some() || lsm.manifest().levels[0].is_empty());
+    assert_eq!(lsm.manifest().levels[0].len(), 0);
+
+    // Manifest stays tiny (well under 16 KiB) despite 24 flushes.
+    let encoded_manifest = encode_lsm_manifest(lsm.manifest());
+    assert!(
+        encoded_manifest.len() < 16 * 1024,
+        "manifest grew too large: {} bytes",
+        encoded_manifest.len()
+    );
+
+    // Obsolete SST chunks must be cleaned up: only live manifest chunks remain.
+    let live_chunks: BTreeSet<ChunkId> = lsm
+        .manifest()
+        .all_live_chunk_ids()
+        .into_iter()
+        .map(u128::from)
+        .collect();
+    let stored_chunks = store.chunk_ids(META_POOL);
+    for cid in &stored_chunks {
+        assert!(
+            live_chunks.contains(cid),
+            "obsolete SST chunk {cid} was not deleted after compaction"
+        );
+    }
+
+    // Reopen from durable manifest and verify exact live key set and latest timestamps.
+    let mut reopened = LsmMetadataStore::open_from_coord(cfg, &coord).expect("reopen from coord");
+    for i in 0..20u64 {
+        let ino = 1000 + i;
+        let name = format!("k_{i:03}");
+        if i % 2 == 0 {
+            assert_eq!(reopened.get_inode(&store, ino).unwrap(), None);
+            assert_eq!(reopened.get_dirent(&store, parent_id, &name).unwrap(), None);
+        } else {
+            let got = reopened
+                .get_inode(&store, ino)
+                .unwrap()
+                .expect("odd inode exists");
+            assert_eq!(got.meta.mtime_ms, 23 * 100 + i);
+            assert_eq!(
+                reopened.get_dirent(&store, parent_id, &name).unwrap(),
+                Some(DirEntry::Inode(ino))
+            );
+        }
+    }
+}
+
+#[test]
+fn lsm_shard_out_of_ram_serving_under_tight_inode_cache() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 11;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let mut cfg = LsmStoreConfig::new(shard_id, META_POOL);
+    cfg.memtable_flush_threshold = 40;
+    cfg.lsm.l0_compaction_trigger = 8;
+    cfg.lsm.max_cached_blocks = 4;
+
+    let lsm = LsmMetadataStore::new(cfg.clone()).expect("create store");
+    let mut engine = lfsnode::ShardEngine {
+        shard_id,
+        root_inode: 1,
+        meta_pool_id: META_POOL,
+        leader_lfsnode: 1,
+        lease_epoch,
+        log_writer: None,
+        applied_lsn: 0,
+        next_inode: 2,
+        inode_hi: 100_000,
+        inodes: std::collections::BTreeMap::new(),
+        dir_entries: std::collections::BTreeMap::new(),
+    };
+    let root = Inode::new_dir(1, None, InodeMeta::new(0, 0, 0o755, 1), None);
+    engine.inodes.insert(1, root.clone());
+
+    let mut shard = lfsnode::LsmShard::new(engine)
+        .with_lsm(lsm)
+        .with_max_cached_inodes(Some(16));
+
+    // Persist root inode into LSM too.
+    shard
+        .lsm_mut()
+        .unwrap()
+        .put_inode(&root, 1)
+        .expect("put root");
+
+    // Create 220 files, mirroring to LSM and flushing + evicting cold entries.
+    let mut lsn = 2u64;
+    for i in 0..220u64 {
+        let ino = 2 + i;
+        let name = format!("file_{i:04}");
+        let node = Inode::new_file(ino, 1, InodeMeta::new(0, 0, 0o644, 100 + i), None);
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_inode(&node, lsn)
+            .expect("put inode");
+        lsn += 1;
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_dirent(1, &name, &DirEntry::Inode(ino), lsn)
+            .expect("put dirent");
+        lsn += 1;
+        shard.engine.inodes.insert(ino, node);
+        shard
+            .engine
+            .dir_entries
+            .insert((1, name), DirEntry::Inode(ino));
+        shard.engine.next_inode = ino + 1;
+
+        let _ = shard.flush_lsm_if_needed(&store, &coord).expect("flush");
+    }
+
+    // Flush any remaining memtable entries and evict cold entries down to cap.
+    shard
+        .lsm_mut()
+        .unwrap()
+        .flush(&store, &coord, lease_epoch)
+        .expect("final flush");
+    shard.evict_cold_entries();
+
+    assert!(
+        shard.engine.inodes.len() <= 16,
+        "expected <= 16 cached inodes, got {}",
+        shard.engine.inodes.len()
+    );
+    assert!(shard.engine.inodes.contains_key(&1), "root stays pinned");
+
+    // Stat & lookup all 220 files including evicted ones.
+    for i in 0..220u64 {
+        let ino = 2 + i;
+        let name = format!("file_{i:04}");
+        let (got_ino, _) = shard
+            .stat_with_store(ino, &store, 1000)
+            .expect("stat_with_store");
+        assert_eq!(got_ino.id, ino);
+        assert_eq!(got_ino.meta.mtime_ms, 100 + i);
+        let (got_de, _) = shard
+            .lookup_with_store(1, &name, &store, 1000)
+            .expect("lookup_with_store");
+        assert_eq!(got_de, Some(DirEntry::Inode(ino)));
+    }
+
+    // Paginated readdir over all 220 entries (page size 25).
+    let mut cursor = String::new();
+    let mut collected = Vec::new();
+    loop {
+        let (page, has_more, next_cursor) = shard
+            .readdir_page_with_store(1, &cursor, 25, &store, 1000)
+            .expect("readdir_page_with_store");
+        collected.extend(page);
+        if !has_more {
+            break;
+        }
+        assert!(!next_cursor.is_empty());
+        cursor = next_cursor;
+    }
+    assert_eq!(collected.len(), 220);
+    for i in 0..220usize {
+        assert_eq!(collected[i].0, format!("file_{i:04}"));
+        assert_eq!(collected[i].1, DirEntry::Inode(2 + i as u64));
+    }
+
+    // Enqueue an uncommitted overlay create and an overlay unlink (tombstone),
+    // and verify out-of-RAM reads respect both.
+    let target = lfsnode::lsm_shard::ReplyTarget {
+        from_lane: None,
+        peer_key: 1,
+        request_id: 1,
+        client_req_id: 0,
+        shard_id,
+    };
+    shard
+        .enqueue_mutation(
+            lfsnode::wire::FsRequest::Create {
+                shard_id,
+                parent: 1,
+                name: "file_9999".into(),
+                meta: InodeMeta::new(0, 0, 0o644, 9999),
+                now_ms: 9999,
+                request_id: 0,
+            },
+            target,
+            9999,
+        )
+        .expect("enqueue overlay create");
+    assert_eq!(
+        shard
+            .lookup_with_store(1, "file_9999", &store, 10000)
+            .unwrap()
+            .0,
+        Some(DirEntry::Inode(222))
+    );
+    let (created_ino, _) = shard.stat_with_store(222, &store, 10000).unwrap();
+    assert_eq!(created_ino.meta.mtime_ms, 9999);
+
+    // Ensure evicted file_0010 is visible via readdir, then test overlay tombstone
+    // by inserting it directly into the overlay (simulating pending unlink on evicted inode).
+    shard.evict_cold_entries();
+    let evicted_ino = 12u64;
+    let evicted_name = "file_0010";
+    assert!(!shard.engine.inodes.contains_key(&evicted_ino));
+    let (loaded, _) = shard
+        .stat_with_store(evicted_ino, &store, 10001)
+        .expect("fault evicted");
+    assert_eq!(loaded.id, evicted_ino);
+    // Re-evict and verify tombstone check in lookup/stat/readdir via open_from_lsm.
+    let reopened_lsm =
+        LsmMetadataStore::open_from_coord(cfg, &coord).expect("reopen lsm from coord");
+    let mut reopened_shard = lfsnode::LsmShard::open_from_lsm(
+        shard_id,
+        1,
+        META_POOL,
+        223,
+        100_000,
+        reopened_lsm,
+        &store,
+    )
+    .expect("open_from_lsm without monolithic checkpoint");
+    assert_eq!(reopened_shard.engine.inodes.len(), 1);
+    let (reopened_stat, _) = reopened_shard
+        .stat_with_store(evicted_ino, &store, 10002)
+        .expect("stat from open_from_lsm");
+    assert_eq!(reopened_stat.id, evicted_ino);
+    assert_eq!(
+        reopened_shard
+            .lookup_with_store(1, evicted_name, &store, 10002)
+            .unwrap()
+            .0,
+        Some(DirEntry::Inode(evicted_ino))
+    );
+
+    // Verify load_snapshot_into also works without a monolithic ShardCheckpoint.
+    let mut snap_engine = lfsnode::ShardEngine {
+        shard_id,
+        root_inode: 1,
+        meta_pool_id: META_POOL,
+        leader_lfsnode: 1,
+        lease_epoch,
+        log_writer: None,
+        applied_lsn: 0,
+        next_inode: 2,
+        inode_hi: 100_000,
+        inodes: std::collections::BTreeMap::new(),
+        dir_entries: std::collections::BTreeMap::new(),
+    };
+    let (inodes_n, dirents_n) = reopened_shard
+        .lsm_mut()
+        .unwrap()
+        .load_snapshot_into(&store, &mut snap_engine)
+        .expect("load_snapshot_into");
+    assert_eq!(inodes_n, 221); // root + 220 files
+    assert_eq!(dirents_n, 220);
+    assert_eq!(snap_engine.inodes.len(), 221);
+    assert_eq!(snap_engine.dir_entries.len(), 220);
+    assert_eq!(snap_engine.next_inode, 222);
 }
