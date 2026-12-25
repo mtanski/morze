@@ -39,7 +39,7 @@ followed by the raw payload bytes:
 
 - `magic`: ASCII bytes `0x4D, 0x5A, 0x4C, 0x47` (`MZLG`).
 - `len`: byte length of `payload` only (excludes the 28-byte header).
-- `crc32`: CRC32C over `[epoch][lsn][payload]` (and optionally verified against
+- `crc32`: IEEE CRC32 over `[epoch][lsn][payload]` (and optionally verified against
   `len` bounds before decoding).
 - `epoch`: strictly monotonic writer epoch assigned during takeover.
 - `lsn`: strictly monotonic log sequence number within the log stream.

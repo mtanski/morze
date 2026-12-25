@@ -3,7 +3,7 @@
 A scale-out distributed storage system written in Rust for databases, AI/ML
 workloads, and general object/file storage.
 
-`morze` combines a thread-per-core `io_uring` storage engine (`snode` + `morze-mdb`), a custom UDP/`AF_XDP` transport (`shinkansen`), optional **RDMA & GPUDirect RDMA** (host-staged fallback unless `dmabuf`/`nvidia-peermem` is active; RDMA throughput is not yet benchmarked in [docs/perf.md](docs/perf.md)), a Raft-coordinated control plane (`cnode`), an LSM-backed distributed filesystem (`lfsnode`), and autonomous erasure-coding repair (`rnode`) -- all in one Rust codebase with zero external runtime dependencies.
+`morze` combines a thread-per-core `io_uring` storage engine (`snode` + `morze-mdb`), a custom UDP/`AF_XDP` transport (`shinkansen`), optional **RDMA & GPUDirect RDMA** (host-staged fallback unless `dmabuf`/`nvidia-peermem` is active; RDMA throughput is not yet benchmarked in [docs/perf.md](docs/perf.md)), a Raft-coordinated control plane (`cnode`), an LSM-backed distributed filesystem (`lfsnode`), and autonomous erasure-coding repair (`rnode`) -- all in one Rust codebase (ISA-L links into `blocks/ec` builds; `rdma-core` and `libcuda` are opt-in via `dlopen`).
 
 ## What It Supports
 
