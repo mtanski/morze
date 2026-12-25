@@ -13,6 +13,7 @@ rust_binary(
     edition = "2021",
     deps = [
         "//blocks/ec",
+        "//blocks/placement",
         "//client/cnode",
         "//client/fs",
         "//client/snode",

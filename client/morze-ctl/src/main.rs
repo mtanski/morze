@@ -1,4 +1,5 @@
 mod tui;
+mod viz;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -105,8 +106,61 @@ enum Command {
         #[command(subcommand)]
         action: EcAction,
     },
+    /// Visualize a live or synthetic overlapping failure-domain topology
+    Topo(SyntheticTopoArgs),
+    /// Simulate chunk placement across a live or synthetic overlapping topology
+    PlaceSim(PlaceSimArgs),
     /// Interactive cluster status TUI
     Top,
+}
+
+#[derive(Args, Clone, Debug)]
+struct SyntheticTopoArgs {
+    /// Number of racks in a synthetic topology
+    #[arg(long, default_value_t = 12)]
+    racks: u32,
+    /// Nodes per rack in a synthetic topology
+    #[arg(long, default_value_t = 2)]
+    nodes_per_rack: u32,
+    /// Drives per node in a synthetic topology
+    #[arg(long, default_value_t = 2)]
+    drives_per_node: u32,
+    /// Overlapping power domains (PDU/UPS buses)
+    #[arg(long, default_value_t = 4)]
+    power_domains: u32,
+    /// Overlapping cooling domains (CRAH/liquid loops)
+    #[arg(long, default_value_t = 4)]
+    cooling_domains: u32,
+    /// Overlapping firmware/batch cohorts
+    #[arg(long, default_value_t = 4)]
+    fw_cohorts: u32,
+    /// Comma-separated drive sizes in TB for heterogeneous neo-cloud modeling
+    #[arg(long, value_delimiter = ',', default_value = "15.36,30.72,61.44")]
+    drive_sizes_tb: Vec<f64>,
+    /// Maximum racks to expand in the ASCII tree (0 = all)
+    #[arg(long, default_value_t = 8)]
+    max_racks_shown: usize,
+}
+
+#[derive(Args, Clone, Debug)]
+struct PlaceSimArgs {
+    #[command(flatten)]
+    topo: SyntheticTopoArgs,
+    /// Erasure/replication scheme (e.g. rep:3:2, rs:8:3, lrc:32:4:4, tb:165:145:14)
+    #[arg(long, default_value = "rs:8:3")]
+    scheme: String,
+    /// Number of chunks to allocate and simulate via ChunkIdAllocator::alloc_range
+    #[arg(long, default_value_t = 4096)]
+    samples: u64,
+    /// Placement group count (power of two)
+    #[arg(long, default_value_t = 1024)]
+    pg_count: u64,
+    /// Repeatable overlapping domain constraint (e.g. rack:1, power:2, fw:2)
+    #[arg(long = "domain-constraint")]
+    domain_constraints: Vec<String>,
+    /// Optional local-group anti-affinity dimensions (comma-separated, e.g. rack,power)
+    #[arg(long, value_delimiter = ',')]
+    anti_affinity_dims: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -166,7 +220,7 @@ struct TopoArgs {
     /// Placement group count for cluster-level annual loss probability
     #[arg(long, default_value_t = 1024)]
     pg_count: u64,
-    /// Repeatable fault layer spec: name:domains:afr:mttr_h[:max_per_domain]
+    /// Repeatable fault layer spec: name:domains:afr:mttr_h[:max_per_domain|perm|trans][:perm|trans]
     #[arg(long = "layer")]
     layers: Vec<String>,
 }
@@ -550,6 +604,24 @@ fn connect(cli: &Cli) -> Result<CnodeClient, String> {
 fn run(cli: Cli) -> Result<(), String> {
     if let Command::Ec { ref action } = cli.command {
         return run_ec(action, cli.json);
+    }
+    if let Command::Topo(ref args) = cli.command {
+        let map = if cli.anchor.is_some() || !cli.peers.is_empty() {
+            let mut client = connect(&cli)?;
+            Some(client.get_map(0).map_err(|e| format!("get_map failed: {e}"))?)
+        } else {
+            None
+        };
+        return viz::run_topo_viz(map.as_ref(), args, cli.json);
+    }
+    if let Command::PlaceSim(ref args) = cli.command {
+        let map = if cli.anchor.is_some() || !cli.peers.is_empty() {
+            let mut client = connect(&cli)?;
+            Some(client.get_map(0).map_err(|e| format!("get_map failed: {e}"))?)
+        } else {
+            None
+        };
+        return viz::run_place_sim(map.as_ref(), args, cli.json);
     }
 
     let mut client = connect(&cli)?;
@@ -1067,7 +1139,9 @@ fn run(cli: Cli) -> Result<(), String> {
             run_repair(action, &mut coord, cli.json)?;
             return Ok(());
         }
-        Command::Ec { .. } => unreachable!("handled offline before connect"),
+        Command::Ec { .. } | Command::Topo(_) | Command::PlaceSim(_) => {
+            unreachable!("handled before unconditional connect")
+        }
         Command::Top => {
             tui::run(&mut client)?;
         }
@@ -1864,7 +1938,7 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
     let show_bottleneck = reports.iter().any(|r| !r.layer_reports.is_empty());
     if show_bottleneck {
         println!(
-            "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8} {:<12}",
+            "{:<13} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:<12}",
             "SCHEME",
             "N",
             "MIN/MAX",
@@ -1873,14 +1947,14 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
             "EXP_RD",
             "REPAIR",
             "DOM_TOL",
-            "DRV_9S",
-            "DOM_9S",
+            "DUR_9S",
+            "AVAIL_9S",
             "FAIL_P",
             "BOTTLENECK"
         );
     } else {
         println!(
-            "{:<12} {:>6} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9} {:>8}",
+            "{:<13} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8}",
             "SCHEME",
             "N",
             "MIN/MAX",
@@ -1889,8 +1963,8 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
             "EXP_RD",
             "REPAIR",
             "DOM_TOL",
-            "DRV_9S",
-            "DOM_9S",
+            "DUR_9S",
+            "AVAIL_9S",
             "FAIL_P"
         );
     }
@@ -1902,7 +1976,7 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
         };
         if show_bottleneck {
             println!(
-                "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e} {:<12}",
+                "{:<13} {:>5} {:>7} {:>7.3} {:>8.1} {:>7.3} {:>7.1} {:>8} {:>8} {:>8} {:>8.2e} {:<12}",
                 r.scheme_label,
                 r.total_shards,
                 tol,
@@ -1911,14 +1985,14 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
                 r.expected_point_read_amp,
                 r.single_shard_repair_amp,
                 r.effective_domain_tolerance,
-                format_nines(r.drive_durability_nines),
-                format_nines(r.domain_durability_nines),
+                format_nines(r.permanent_durability_nines),
+                format_nines(r.availability_nines),
                 r.read_failure_prob,
                 r.bottleneck_layer
             );
         } else {
             println!(
-                "{:<12} {:>6} {:>7} {:>7.3} {:>8.1} {:>8.3} {:>8.1} {:>8} {:>9} {:>9} {:>8.2e}",
+                "{:<13} {:>5} {:>7} {:>7.3} {:>8.1} {:>7.3} {:>7.1} {:>8} {:>8} {:>8} {:>8.2e}",
                 r.scheme_label,
                 r.total_shards,
                 tol,
@@ -1927,8 +2001,8 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
                 r.expected_point_read_amp,
                 r.single_shard_repair_amp,
                 r.effective_domain_tolerance,
-                format_nines(r.drive_durability_nines),
-                format_nines(r.domain_durability_nines),
+                format_nines(r.permanent_durability_nines),
+                format_nines(r.availability_nines),
                 r.read_failure_prob
             );
         }
