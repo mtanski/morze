@@ -255,6 +255,15 @@ impl MorzeRaftFs {
         }
     }
 
+    fn fsync_parent_dir(path: &Path) -> IoResult<()> {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file = std::fs::File::open(dir)?;
+        file.sync_all()
+    }
+
     fn create_local_stub(path: &Path) -> IoResult<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -266,7 +275,48 @@ impl MorzeRaftFs {
             .write(true)
             .truncate(true)
             .open(path)?;
+        Self::fsync_parent_dir(path)?;
         Ok(())
+    }
+
+    /// Reconcile local stub files in `local_dir` against the LFS directory
+    /// mapped by `self.map_path(local_dir)`: removes orphaned local stubs that
+    /// no longer exist in LFS and fsyncs the directory.
+    ///
+    /// Returns the number of orphaned local stubs removed.
+    pub fn reconcile_stubs<P: AsRef<Path>>(&self, local_dir: P) -> IoResult<usize> {
+        let local_dir = local_dir.as_ref();
+        let entries = match std::fs::read_dir(local_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut client = self.pool.acquire().map_err(to_io_err)?;
+        let mut removed = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let lfs_path = self.map_path(&path);
+            match client.stat(&lfs_path) {
+                Ok(_) => {}
+                Err(FsClientError::NotFound(_)) => {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => removed += 1,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(to_io_err(e)),
+            }
+        }
+        if removed > 0 {
+            let dir = std::fs::File::open(local_dir)?;
+            dir.sync_all()?;
+        }
+        Ok(removed)
     }
 
     fn create_empty_lfs_file(&self, client: &mut FsClient, lfs_path: &str) -> IoResult<()> {
@@ -883,9 +933,17 @@ impl FileSystem for MorzeRaftFs {
         let local_path = path.as_ref().to_path_buf();
         let lfs_path = self.map_path(&local_path);
         let mut client = self.pool.acquire().map_err(to_io_err)?;
-        let recovered_size = client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?;
+        let recovered_size = if perm == Permission::ReadOnly {
+            0
+        } else {
+            client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?
+        };
         let inode = client.stat(&lfs_path).map_err(to_io_err)?;
-        let clamped_size = clamp_recovered_size(recovered_size, &inode);
+        let clamped_size = if perm == Permission::ReadOnly {
+            inode.meta.size
+        } else {
+            clamp_recovered_size(recovered_size, &inode)
+        };
         self.pool.invalidate(&lfs_path);
         let size = usize::try_from(clamped_size)
             .map_err(|_| IoError::new(ErrorKind::InvalidData, "file size exceeds usize"))?;
@@ -917,7 +975,9 @@ impl FileSystem for MorzeRaftFs {
         let lfs_path = self.map_path(local_path);
         self.pool.unlink(&lfs_path).map_err(to_io_err)?;
         match std::fs::remove_file(local_path) {
-            Ok(()) => {}
+            Ok(()) => {
+                Self::fsync_parent_dir(local_path)?;
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -940,6 +1000,10 @@ impl FileSystem for MorzeRaftFs {
             }
         }
         std::fs::rename(src_local, dst_local)?;
+        Self::fsync_parent_dir(dst_local)?;
+        if src_local.parent() != dst_local.parent() {
+            Self::fsync_parent_dir(src_local)?;
+        }
         Ok(())
     }
 
@@ -961,7 +1025,9 @@ impl FileSystem for MorzeRaftFs {
         self.create_empty_lfs_file(&mut client, &dst_lfs)?;
 
         match std::fs::remove_file(src_local) {
-            Ok(()) => {}
+            Ok(()) => {
+                Self::fsync_parent_dir(src_local)?;
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }

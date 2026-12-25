@@ -19,7 +19,7 @@ const CLIENT_BIDIR_MR_ACCESS: u32 = MR_ACCESS_REMOTE_WRITE | MR_ACCESS_REMOTE_RE
 use morze_client_core::{poll_call, RpcCallError};
 
 use crate::{
-    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient,
+    decode_u64_reply, open_session, read_quorum, write_quorum, SessionKey, SnodeClient,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
 };
 
@@ -526,6 +526,7 @@ impl SnodeClient {
         protection: &ProtectionSpec,
         need: usize,
         decode_len: bool,
+        stop_at_quorum: bool,
     ) -> Result<(usize, u64), SnodeClientError> {
         self.ensure_rdma_state()?;
         let mut refreshed = false;
@@ -572,9 +573,17 @@ impl SnodeClient {
                     Ok(body) => {
                         acked += 1;
                         if decode_len {
-                            max_len = max_len.max(decode_u64_reply(&body)?);
+                            let len = decode_u64_reply(&body)?;
+                            if matches!(op, OP_POOL_GET_RDMA | OP_POOL_GET_RANGE_RDMA)
+                                && len > mr.len as u64
+                            {
+                                return Err(SnodeClientError::MalformedResponse(
+                                    "RDMA read reply length exceeds destination MR slice",
+                                ));
+                            }
+                            max_len = max_len.max(len);
                         }
-                        if acked >= need {
+                        if stop_at_quorum && acked >= need {
                             return Ok((acked, max_len));
                         }
                     }
@@ -598,6 +607,9 @@ impl SnodeClient {
                 }
             }
 
+            if acked >= need {
+                return Ok((acked, max_len));
+            }
             if stale && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
@@ -626,7 +638,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = 1;
+        let need = read_quorum(protection);
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RDMA,
             pool_id,
@@ -636,14 +648,15 @@ impl SnodeClient {
             protection,
             need,
             true,
+            true,
         )?;
         Ok(max_len as usize)
     }
 
     /// Issue `OP_POOL_GET_RANGE_RDMA` so `snode` RDMA-writes `[offset..offset+dst.len]` into `dst`.
     ///
-    /// Stops at a single verified replica (`need = 1`) so a second replica
-    /// cannot blindly overwrite `dst` without version comparison.
+    /// Reads from a read quorum `R = n - w + 1` and verifies each reply length
+    /// fits within `dst.len`.
     pub fn get_range_into_mr(
         &mut self,
         pool_id: PoolId,
@@ -652,7 +665,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = 1;
+        let need = read_quorum(protection);
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RANGE_RDMA,
             pool_id,
@@ -662,13 +675,14 @@ impl SnodeClient {
             protection,
             need,
             true,
+            true,
         )?;
         Ok(max_len as usize)
     }
 
     /// Issue `OP_POOL_PUT_RDMA` so `snode` RDMA-reads chunk bytes directly from `src`.
     ///
-    /// Returns the number of replicas that acknowledged the write quorum.
+    /// Fans out to all `n` replicas and returns the number that acknowledged.
     pub fn put_from_mr(
         &mut self,
         pool_id: PoolId,
@@ -686,13 +700,14 @@ impl SnodeClient {
             protection,
             need,
             false,
+            false,
         )?;
         Ok(acked)
     }
 
     /// Issue `OP_POOL_APPEND_RDMA` so `snode` RDMA-reads append bytes directly from `src`.
     ///
-    /// Returns the maximum confirmed chunk length across the write quorum.
+    /// Fans out to all `n` replicas and returns the maximum confirmed chunk length.
     pub fn append_from_mr(
         &mut self,
         pool_id: PoolId,
@@ -711,6 +726,7 @@ impl SnodeClient {
             protection,
             need,
             true,
+            false,
         )?;
         Ok(max_len)
     }
