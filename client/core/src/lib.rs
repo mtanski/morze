@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::session::SubmitError;
 use shinkansen::client::Session;
+use shinkansen::config::Limits;
 use shinkansen::rpc::dispatch::{Event, Reply};
 pub use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 use shinkansen::transport::Budget;
@@ -117,6 +118,12 @@ pub fn open_udp_session(
     let bind_addr = bind_addr_for(target);
     let bearer = BatchIoUring::bind(bind_addr, frame_size)?;
     let mut session = Session::client(bearer, Budget::new(max_inflight, mtu), target);
+    let mut limits = Limits::default();
+    limits.max_outstanding_smalls = 256;
+    limits
+        .validate()
+        .expect("default limits with max_outstanding_smalls=256 are valid");
+    session.set_limits(limits);
     if let Some(lane) = lane_id {
         session.set_target_lane(lane);
     }

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
+use cnode::map::{ChunkId, ClusterMap, PgId, PoolId, ProtectionSpec};
 use cnode::placement::{
     chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget,
 };
@@ -54,7 +54,8 @@ pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 65_507;
-pub(crate) const PLACEMENT_CACHE_CAP: usize = 16;
+pub(crate) const PLACEMENT_CACHE_CAP: usize = 16_384;
+const MAX_CLIENT_SESSIONS: usize = 256;
 const POLL_CLOCK_STRIDE: usize = 128;
 
 #[derive(Debug, Error)]
@@ -106,11 +107,26 @@ pub enum SnodeClientError {
 const VERSION_MAGIC: &[u8; 4] = b"MZVR";
 const VERSION_HEADER_LEN: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ProtectionKey {
+    Replicate { n: u8, w: u8 },
+    Ec { k: u8, m: u8, stripe_unit: u32 },
+}
+
+impl From<ProtectionSpec> for ProtectionKey {
+    fn from(spec: ProtectionSpec) -> Self {
+        match spec {
+            ProtectionSpec::Replicate { n, w } => Self::Replicate { n, w },
+            ProtectionSpec::Ec { k, m, stripe_unit } => Self::Ec { k, m, stripe_unit },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlacementCacheKey {
     pub(crate) pool_id: PoolId,
-    pub(crate) chunk_id: ChunkId,
-    pub(crate) protection: ProtectionSpec,
+    pub(crate) pg_id: PgId,
+    pub(crate) protection: ProtectionKey,
 }
 
 /// Session routing key: `(device socket address, target lane index)`.
@@ -125,6 +141,7 @@ pub struct SnodeClient {
     port_per_lane: bool,
     write_seq: u32,
     placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    placement_cache_index: HashMap<PlacementCacheKey, usize>,
     placement_cache_epoch: u64,
     placement_cache_next: usize,
     payload_scratch: Vec<u8>,
@@ -149,7 +166,8 @@ impl SnodeClient {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             port_per_lane: false,
             write_seq: initial_write_seq(),
-            placement_cache: Vec::with_capacity(PLACEMENT_CACHE_CAP),
+            placement_cache: Vec::new(),
+            placement_cache_index: HashMap::new(),
             placement_cache_epoch: map_epoch,
             placement_cache_next: 0,
             payload_scratch: Vec::new(),
@@ -187,6 +205,7 @@ impl SnodeClient {
         self.map = self.cnode.get_map(self.map.map_epoch)?;
         if self.map.map_epoch != self.placement_cache_epoch {
             self.placement_cache.clear();
+            self.placement_cache_index.clear();
             self.placement_cache_next = 0;
             self.placement_cache_epoch = self.map.map_epoch;
         }
@@ -196,6 +215,7 @@ impl SnodeClient {
     fn sync_placement_cache_epoch(&mut self) {
         if self.map.map_epoch != self.placement_cache_epoch {
             self.placement_cache.clear();
+            self.placement_cache_index.clear();
             self.placement_cache_next = 0;
             self.placement_cache_epoch = self.map.map_epoch;
         }
@@ -221,7 +241,7 @@ impl SnodeClient {
     }
 
     /// Resolve target `SocketAddr`s for `(pool_id, chunk_id, protection)` using the
-    /// 16-entry placement cache, returning the entry index inside `self.placement_cache`.
+    /// PG-keyed placement cache, returning the entry index inside `self.placement_cache`.
     fn resolve_cached_targets(
         &mut self,
         pool_id: PoolId,
@@ -230,18 +250,32 @@ impl SnodeClient {
         required_quorum: usize,
     ) -> Result<usize, SnodeClientError> {
         self.sync_placement_cache_epoch();
-        let key = PlacementCacheKey {
-            pool_id,
-            chunk_id,
-            protection: *protection,
-        };
-        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
-            if self.placement_cache[idx].1.len() >= required_quorum {
-                return Ok(idx);
+        let pg_id = self
+            .map
+            .pools
+            .get(&pool_id)
+            .map(|pool| chunk_pg(chunk_id, pool.pg_count));
+        if let Some(pg_id) = pg_id {
+            let key = PlacementCacheKey {
+                pool_id,
+                pg_id,
+                protection: (*protection).into(),
+            };
+            if let Some(&idx) = self.placement_cache_index.get(&key) {
+                if self.placement_cache[idx].1.len() >= required_quorum {
+                    return Ok(idx);
+                }
             }
         }
 
-        let targets = place_chunk_or_degraded(&self.map, pool_id, chunk_id, protection, required_quorum)?;
+        let targets =
+            place_chunk_or_degraded(&self.map, pool_id, chunk_id, protection, required_quorum)?;
+        let pg_id = pg_id.expect("pool exists after place_chunk_or_degraded succeeded");
+        let key = PlacementCacheKey {
+            pool_id,
+            pg_id,
+            protection: (*protection).into(),
+        };
         let mut addrs = Vec::with_capacity(targets.len());
         let mut last_err = None;
         for target in &targets {
@@ -259,17 +293,21 @@ impl SnodeClient {
             }
         }
 
-        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+        if let Some(&idx) = self.placement_cache_index.get(&key) {
             self.placement_cache[idx].1 = addrs;
             return Ok(idx);
         }
         if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
             let idx = self.placement_cache.len();
             self.placement_cache.push((key, addrs));
+            self.placement_cache_index.insert(key, idx);
             Ok(idx)
         } else {
             let idx = self.placement_cache_next;
+            let old_key = self.placement_cache[idx].0;
+            self.placement_cache_index.remove(&old_key);
             self.placement_cache[idx] = (key, addrs);
+            self.placement_cache_index.insert(key, idx);
             self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
             Ok(idx)
         }
@@ -435,17 +473,9 @@ impl SnodeClient {
                 // Copy addrs out of placement cache for session setup.
                 let cached_addrs = self.placement_cache[cache_idx].1.clone();
                 for addr in cached_addrs {
-                    if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr)
-                    {
-                        match open_session(addr.0, addr.1, self.port_per_lane) {
-                            Ok(session) => {
-                                e.insert(session);
-                            }
-                            Err(e) => {
-                                last_error = e.to_string();
-                                continue;
-                            }
-                        }
+                    if let Err(e) = self.ensure_session(addr, &unique_addrs) {
+                        last_error = e.to_string();
+                        continue;
                     }
                     if !unique_addrs.contains(&addr) {
                         unique_addrs.push(addr);
@@ -1542,6 +1572,30 @@ impl SnodeClient {
         chunk_lane_for(chunk_id, pg_count, shard_count, lanes)
     }
 
+    fn ensure_session(
+        &mut self,
+        addr: SessionKey,
+        protected: &[SessionKey],
+    ) -> Result<(), SnodeClientError> {
+        if self.sessions.contains_key(&addr) {
+            return Ok(());
+        }
+        while self.sessions.len() >= MAX_CLIENT_SESSIONS {
+            let evict = self
+                .sessions
+                .keys()
+                .copied()
+                .find(|k| !protected.contains(k));
+            let Some(evict) = evict else {
+                break;
+            };
+            self.sessions.remove(&evict);
+        }
+        let session = open_session(addr.0, addr.1, self.port_per_lane)?;
+        self.sessions.insert(addr, session);
+        Ok(())
+    }
+
     fn call_addr(
         &mut self,
         addr: SessionKey,
@@ -1549,10 +1603,7 @@ impl SnodeClient {
         epoch: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, SnodeClientError> {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr) {
-            let session = open_session(addr.0, addr.1, self.port_per_lane)?;
-            e.insert(session);
-        }
+        self.ensure_session(addr, &[])?;
         let session = self.sessions.get_mut(&addr).expect("session initialized");
         match poll_call(session, op, 0, epoch, payload, self.timeout_ms, true) {
             Ok(body) => Ok(body),
@@ -1591,17 +1642,10 @@ impl SnodeClient {
         let cached_len = self.placement_cache[cache_idx].1.len();
         for i in 0..cached_len {
             let addr = self.placement_cache[cache_idx].1[i];
-            if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(addr) {
-                match open_session(addr.0, addr.1, self.port_per_lane) {
-                    Ok(session) => {
-                        e.insert(session);
-                    }
-                    Err(e) => {
-                        result.last_error = e.to_string();
-                        result.degraded = true;
-                        continue;
-                    }
-                }
+            if let Err(e) = self.ensure_session(addr, &unique_addrs) {
+                result.last_error = e.to_string();
+                result.degraded = true;
+                continue;
             }
             if !unique_addrs.contains(&addr) {
                 unique_addrs.push(addr);
@@ -2430,5 +2474,80 @@ mod tests {
         let mut chunks = vec![9, 3, 5, 3, 1, 7, 5, 2, 8];
         merge_list_chunks(&mut chunks, 4);
         assert_eq!(chunks, vec![1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn pg_keyed_placement_cache_reuses_entries_across_1000_chunks() {
+        use cnode::map::{
+            DeviceRecord, DeviceState, DriveCaps, FailureDomain, NodeRecord, NodeState, Pool,
+            PoolPolicy,
+        };
+        use diskio::{DeviceClass, FlushPolicy};
+        use std::collections::BTreeMap;
+
+        let pg_count = 64u64;
+        let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let mut map = ClusterMap::new(1);
+        for i in 1u64..=4 {
+            let mut devices = BTreeMap::new();
+            devices.insert(
+                i,
+                DeviceRecord {
+                    device_id: i,
+                    udp_port: 9000 + i as u16,
+                    caps: DriveCaps {
+                        device_class: DeviceClass::Nvme,
+                        alloc_unit_bytes: 4 * 1024 * 1024,
+                        lanes: 4,
+                    },
+                    shard_count: 64,
+                    capacity_bytes: 1_000_000_000,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                    rdma: None,
+                },
+            );
+            map.nodes.insert(
+                i,
+                NodeRecord {
+                    node_id: i,
+                    addr: format!("127.0.0.{i}"),
+                    failure_domain: FailureDomain(vec![("host".to_string(), format!("host-{i}"))]),
+                    state: NodeState::Up,
+                    lease_until_ms: 60_000,
+                    devices,
+                },
+            );
+        }
+        map.pools.insert(
+            1,
+            Pool {
+                pool_id: 1,
+                name: "default".to_string(),
+                pg_count,
+                policy: PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: "host".to_string(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: prot,
+                    allowed_protections: vec![prot],
+                    max_bytes: None,
+                    domain_constraints: Vec::new(),
+                    is_meta: false,
+                },
+            },
+        );
+
+        let mut client = AsyncSnodeClient::from_map(map);
+        let mut first_idx_by_pg: HashMap<PgId, usize> = HashMap::new();
+        for chunk_id in 0u128..1_000 {
+            let pg_id = chunk_pg(chunk_id, pg_count);
+            let idx = client.resolve_cached_targets(1, chunk_id, &prot, 2).unwrap();
+            let first = *first_idx_by_pg.entry(pg_id).or_insert(idx);
+            assert_eq!(idx, first, "chunk {chunk_id} (pg {pg_id}) missed cache");
+        }
+        assert_eq!(first_idx_by_pg.len(), pg_count as usize);
+        assert_eq!(client.placement_cache.len(), pg_count as usize);
+        assert_eq!(client.placement_cache_index.len(), pg_count as usize);
     }
 }

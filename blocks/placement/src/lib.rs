@@ -179,27 +179,88 @@ pub fn rank_candidates(
         constraints.iter().map(|_| HashMap::new()).collect();
 
     let aa = anti_affinity.filter(|a| a.group_count > 0 && !a.dimensions.is_empty());
-    let mut group_used: Vec<Vec<HashSet<&str>>> = match aa {
-        Some(a) => (0..a.group_count)
-            .map(|_| a.dimensions.iter().map(|_| HashSet::new()).collect())
-            .collect(),
-        None => Vec::new(),
-    };
-
     let mut selected: Vec<usize> = Vec::with_capacity(target.min(candidates.len()));
-
-    // Pre-cache per-candidate used flags so we do not re-pick an already chosen
-    // candidate when scanning across rounds for local-group anti-affinity.
-    let mut chosen = vec![false; candidates.len()];
     let mut vals_buf: Vec<&str> = Vec::new();
 
-    while selected.len() < target {
-        let group = aa.map(|a| selected.len() % a.group_count);
-        let mut picked = false;
+    if let Some(a) = aa {
+        let mut group_used: Vec<Vec<HashSet<&str>>> = (0..a.group_count)
+            .map(|_| a.dimensions.iter().map(|_| HashSet::new()).collect())
+            .collect();
+        // Pre-cache per-candidate used flags so we do not re-pick an already chosen
+        // candidate when scanning across rounds for local-group anti-affinity.
+        let mut chosen = vec![false; candidates.len()];
 
+        while selected.len() < target {
+            let group = selected.len() % a.group_count;
+            let mut picked = false;
+
+            for &(_score, _id, idx) in &scored {
+                if chosen[idx] {
+                    continue;
+                }
+                let cand = &candidates[idx];
+
+                // Check all domain constraints simultaneously.
+                let mut ok = true;
+                for (c_idx, constraint) in constraints.iter().enumerate() {
+                    fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
+                    let counts = &dim_counts[c_idx];
+                    if vals_buf
+                        .iter()
+                        .any(|v| counts.get(v).copied().unwrap_or(0) >= constraint.max_per_domain)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Check LRC local-group anti-affinity.
+                for (d_idx, dim) in a.dimensions.iter().enumerate() {
+                    fill_domain_values(cand, dim, &mut vals_buf);
+                    let used = &group_used[group][d_idx];
+                    if vals_buf.iter().any(|v| used.contains(v)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Accept candidate and update counters.
+                chosen[idx] = true;
+                for (c_idx, constraint) in constraints.iter().enumerate() {
+                    fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
+                    let counts = &mut dim_counts[c_idx];
+                    for &v in &vals_buf {
+                        *counts.entry(v).or_insert(0) += 1;
+                    }
+                }
+                for (d_idx, dim) in a.dimensions.iter().enumerate() {
+                    fill_domain_values(cand, dim, &mut vals_buf);
+                    let used = &mut group_used[group][d_idx];
+                    for &v in &vals_buf {
+                        used.insert(v);
+                    }
+                }
+                selected.push(idx);
+                picked = true;
+                break;
+            }
+
+            if !picked {
+                break;
+            }
+        }
+    } else {
+        // Without group anti-affinity, domain counts only grow monotonically,
+        // so a skipped candidate can never become eligible later.
         for &(_score, _id, idx) in &scored {
-            if chosen[idx] {
-                continue;
+            if selected.len() == target {
+                break;
             }
             let cand = &candidates[idx];
 
@@ -220,23 +281,7 @@ pub fn rank_candidates(
                 continue;
             }
 
-            // Check optional LRC local-group anti-affinity.
-            if let (Some(a), Some(g)) = (aa, group) {
-                for (d_idx, dim) in a.dimensions.iter().enumerate() {
-                    fill_domain_values(cand, dim, &mut vals_buf);
-                    let used = &group_used[g][d_idx];
-                    if vals_buf.iter().any(|v| used.contains(v)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-            }
-
             // Accept candidate and update counters.
-            chosen[idx] = true;
             for (c_idx, constraint) in constraints.iter().enumerate() {
                 fill_domain_values(cand, &constraint.dimension, &mut vals_buf);
                 let counts = &mut dim_counts[c_idx];
@@ -244,22 +289,7 @@ pub fn rank_candidates(
                     *counts.entry(v).or_insert(0) += 1;
                 }
             }
-            if let (Some(a), Some(g)) = (aa, group) {
-                for (d_idx, dim) in a.dimensions.iter().enumerate() {
-                    fill_domain_values(cand, dim, &mut vals_buf);
-                    let used = &mut group_used[g][d_idx];
-                    for &v in &vals_buf {
-                        used.insert(v);
-                    }
-                }
-            }
             selected.push(idx);
-            picked = true;
-            break;
-        }
-
-        if !picked {
-            break;
         }
     }
 
@@ -439,5 +469,27 @@ mod tests {
         ];
         let selected = rank_candidates(1, 0, &candidates, &[], None, Some(3));
         assert_eq!(selected.len(), 3);
+    }
+
+    #[test]
+    fn rank_2000_candidates_single_pass_host_constraint() {
+        let candidates: Vec<PlacementCandidate> = (0..2_000u64)
+            .map(|i| PlacementCandidate {
+                id: i + 1,
+                weight: 1.0,
+                domains: vec![("host".to_string(), format!("host-{}", i % 250))],
+                fallback_domain: format!("fb-{i}"),
+            })
+            .collect();
+        let constraints = [DomainConstraint::parse("host:1").unwrap()];
+        let selected = rank_candidates(7, 42, &candidates, &constraints, None, None);
+        assert_eq!(selected.len(), 250);
+        let audit = audit_placement(&candidates, &selected, &constraints);
+        assert!(audit.feasible);
+        assert_eq!(audit.dimensions[0].max_observed, 1);
+
+        // Verify limit truncation matches prefix of full ranking.
+        let top10 = rank_candidates(7, 42, &candidates, &constraints, None, Some(10));
+        assert_eq!(top10, &selected[..10]);
     }
 }

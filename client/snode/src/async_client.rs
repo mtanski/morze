@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
+use cnode::placement::chunk_pg;
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
 use morze_ec::{decode_stripe, encode_stripe, parse_shard_header, RsCodec};
@@ -308,7 +309,8 @@ pub struct AsyncSnodeClient {
     port_per_lane: bool,
     write_seq: u32,
     next_op_id: AsyncSnodeOpId,
-    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    pub(crate) placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    pub(crate) placement_cache_index: HashMap<PlacementCacheKey, usize>,
     placement_cache_epoch: u64,
     placement_cache_next: usize,
     peer_keys_scratch: Vec<SessionKey>,
@@ -338,7 +340,8 @@ impl AsyncSnodeClient {
             port_per_lane: false,
             write_seq: initial_write_seq(),
             next_op_id: 1,
-            placement_cache: Vec::with_capacity(PLACEMENT_CACHE_CAP),
+            placement_cache: Vec::new(),
+            placement_cache_index: HashMap::new(),
             placement_cache_epoch: map_epoch,
             placement_cache_next: 0,
             peer_keys_scratch: Vec::new(),
@@ -371,6 +374,7 @@ impl AsyncSnodeClient {
     pub fn update_map(&mut self, map: ClusterMap) {
         if map.map_epoch != self.placement_cache_epoch {
             self.placement_cache.clear();
+            self.placement_cache_index.clear();
             self.placement_cache_next = 0;
             self.placement_cache_epoch = map.map_epoch;
         }
@@ -717,12 +721,13 @@ impl AsyncSnodeClient {
     fn sync_placement_cache_epoch(&mut self) {
         if self.map.map_epoch != self.placement_cache_epoch {
             self.placement_cache.clear();
+            self.placement_cache_index.clear();
             self.placement_cache_next = 0;
             self.placement_cache_epoch = self.map.map_epoch;
         }
     }
 
-    fn resolve_cached_targets(
+    pub(crate) fn resolve_cached_targets(
         &mut self,
         pool_id: PoolId,
         chunk_id: ChunkId,
@@ -730,19 +735,32 @@ impl AsyncSnodeClient {
         required_quorum: usize,
     ) -> Result<usize, SnodeClientError> {
         self.sync_placement_cache_epoch();
-        let key = PlacementCacheKey {
-            pool_id,
-            chunk_id,
-            protection: *protection,
-        };
-        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
-            if self.placement_cache[idx].1.len() >= required_quorum {
-                return Ok(idx);
+        let pg_id = self
+            .map
+            .pools
+            .get(&pool_id)
+            .map(|pool| chunk_pg(chunk_id, pool.pg_count));
+        if let Some(pg_id) = pg_id {
+            let key = PlacementCacheKey {
+                pool_id,
+                pg_id,
+                protection: (*protection).into(),
+            };
+            if let Some(&idx) = self.placement_cache_index.get(&key) {
+                if self.placement_cache[idx].1.len() >= required_quorum {
+                    return Ok(idx);
+                }
             }
         }
 
         let targets =
             place_chunk_or_degraded(&self.map, pool_id, chunk_id, protection, required_quorum)?;
+        let pg_id = pg_id.expect("pool exists after place_chunk_or_degraded succeeded");
+        let key = PlacementCacheKey {
+            pool_id,
+            pg_id,
+            protection: (*protection).into(),
+        };
         let mut addrs = Vec::with_capacity(targets.len());
         let mut last_err = None;
         for target in &targets {
@@ -760,17 +778,21 @@ impl AsyncSnodeClient {
             }
         }
 
-        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+        if let Some(&idx) = self.placement_cache_index.get(&key) {
             self.placement_cache[idx].1 = addrs;
             return Ok(idx);
         }
         if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
             let idx = self.placement_cache.len();
             self.placement_cache.push((key, addrs));
+            self.placement_cache_index.insert(key, idx);
             Ok(idx)
         } else {
             let idx = self.placement_cache_next;
+            let old_key = self.placement_cache[idx].0;
+            self.placement_cache_index.remove(&old_key);
             self.placement_cache[idx] = (key, addrs);
+            self.placement_cache_index.insert(key, idx);
             self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
             Ok(idx)
         }
