@@ -216,7 +216,7 @@ Because `lfsnode` combines lease fencing, replicated WAL/checkpoints, and live
 split/merge transitions, its core state machine is built sans-IO behind two
 thin traits: `ShardStore` (chunk I/O) and `CoordClient` (`cnode` leases and
 `FsShardTable`). `lfsnode` uses `blocks/log` Layer 1 (`morze-log`) as its
-shard WAL, storing the WAL manifest at `fs/shards/{shard_id}/wal_manifest` in
+shard WAL, storing the WAL manifest at `fs/wal_manifests/{shard_id}` in
 `cnode`. The exact same production code runs inside simulation and inside the
 real `lfsnode` binary.
 

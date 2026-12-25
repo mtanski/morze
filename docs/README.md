@@ -23,7 +23,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [network/sequential-ids.md](network/sequential-ids.md) | Sequential request ids and the dedup window | |
 | [reactor/reactor.md](reactor/reactor.md) | Thread-per-core reactor | R1 |
 | [design/blocks-mdb.md](design/blocks-mdb.md) | `blocks/mdb`: sans-IO CoW B+Tree + `MZWL` delta WAL, dual A/B `MZMD` manifests, `MZPG` pages, and crash recovery | 1-4 |
-| [design/metadata-store-v2.md](design/metadata-store-v2.md) | (Superseded by the MDB design above) Historical split-metadata layout design | 1-6 |
+| [design/durable-acks.md](design/durable-acks.md) | Durable acknowledgment contract (`--device-flush durable`), `data_fsync -> meta_sync` ordering, and crash tests | 1-7 |
 | [design/multi-lane-storage.md](design/multi-lane-storage.md) | Multi-lane fixed-unit storage: `M` shard regions, async `UnitManager`, `DriveCaps`, single-port steering, and chunk RPC | 1-7 |
 | [design/cnode.md](design/cnode.md) | Control plane (`cnode`): hierarchies, `Pool`, ranked HRW with per-stripe `ProtectionSpec`, `raft-rs` + `redb`, and `(pool_id, chunk_id)` | 1-6 |
 | [design/lfsnode.md](design/lfsnode.md) | Low-level filesystem node (`lfsnode`): non-POSIX namespace, append manifests, `snode` WAL/checkpoints, split/merge sharding, and harness | 1-7 |
@@ -35,9 +35,11 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/blocks-placement.md](design/blocks-placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, LRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
 | [design/placement-replication-codes.md](design/placement-replication-codes.md) | Structured 128-bit `ChunkId`, overlapping failure domains, `rep`/`RS`/`ULRC` choice-code tradeoffs, stateless `rnode` repair, and `morze-ctl` visualizers | 1-9 |
 | [design/rdma.md](design/rdma.md) | RDMA and GPUDirect RDMA design: Shinkansen control + one-sided data plane, SW/HW `libibverbs`, `dmabuf`/`peermem`, `Strict` vs `AllowHostStaging` | 1-8 |
+| [design/af-xdp.md](design/af-xdp.md) | AF_XDP zero-copy bearer design, UMEM rings, and `tc flower` steering | |
+| [design/simulator.md](design/simulator.md) | Deterministic network simulator (`SimNet`) and fault-injection harness | |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |
-| [limits.md](limits.md) | Platform scaling limits, sizing formulas, media endurance/durability modes, 1-10 EB tiers, and burn-down roadmap (WIP) | 1-5 |
+| [limits.md](limits.md) | Platform scaling limits, sizing formulas, media endurance/durability modes, 1-10 EB tiers, and burn-down roadmap | 1-10 |
 
 Section numbers are stable within each document:
 - `design/platform.md`: system story (`1-9`), node engine (`4.x`), durability (`D1-D7`), node protocol (`P1-P11`), cluster contracts (`5.x`).

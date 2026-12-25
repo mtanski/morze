@@ -58,14 +58,14 @@ Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
 | `laneio/` | Single-ring-per-lane `io_uring` multiplexer, fixed read buffers, and budgeting |
 | `diskio/` | `ShardedExtentStore`, `morze-mdb` metadata, dynamic zones, TRIM, GC, scrub |
 | `blocks/mdb/` | Sans-IO CoW B+tree + delta WAL (`morze-mdb`) backing `diskio` |
-| `blocks/lsm/` | Sans-IO LSM (`morze-lsm`): `MZST` SSTables, Bloom filters, bounded LRU, `LsmManifest` CAS |
-| `blocks/ec/` | GF(2^8) Cauchy RS(k, m) erasure coding (`morze-ec`, ISA-L accelerated) |
+| `blocks/lsm/` | Sans-IO LSM (`morze-lsm`): `MZST` SSTables, Bloom filters, bounded S3-FIFO, `LsmManifest` CAS |
+| `blocks/ec/` | GF(2^8) RS, ULRC, and Tamo-Barg erasure coding (`morze-ec`, ISA-L accelerated) |
 | `blocks/log/` | 3-layer sans-IO/direct/manifest append log (`morze-log`) |
 | `blocks/placement/` | Weighted HRW, hierarchical/overlapping failure domains (`morze-placement`) |
 | `blocks/rdma/` | Opt-in `libibverbs` (`rdma-core`) wrapper (`morze-rdma`): IB, RoCEv2, `rdma_rxe`, `MockRdmaBackend` |
 | `shinkansen/` | Network engine crate (bearers, transport, RPC, client library) |
 | `proto/cnode/` | ClusterMap, pool policies, `RdmaCaps`, placement, and wire types |
-| `proto/lfsnode/` | `lfsnode` wire types, shared model enums (`InodeKind`, `AppendCommitMode`), and Protobuf codecs |
+| `proto/lfsnode/` | `lfsnode` wire types, shared model enums (`InodeKind`, `AppendCommitMode`), and Cap'n Proto codecs |
 | `cnode/` | Raft-backed control plane daemon (`raft-rs` + `redb`) |
 | `snode/` | `snode` daemon, `snode-bench`, and `snode-fsck` |
 | `lfsnode/` | LSM-backed distributed filesystem metadata server |

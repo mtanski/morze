@@ -1,6 +1,6 @@
 # Repair Node (`rnode`) Design
 
-Status: design
+Status: implemented (Section 5 rate limiting planned)
 Scope: stateless background repair daemon using `cnode` generic KV
 
 ## 1. Role and Stateless Autoscaling
@@ -92,14 +92,13 @@ Each worker runs the same claim/reconstruct/verify/complete loop:
    sets `rnode/jobs/{job_id}` to `InProgress` with the same `lease_epoch`.
 3. **Reconstruct**: Read surviving shards from `snode` members and write
    reconstructed shards to replacement targets selected from the current
-   cluster map. *(Planned: the current implementation writes back to the
-   failed devices rather than selecting replacement targets.)*
+   cluster map via `select_repair_targets`.
 4. **Verify**: Check content checksums on reconstructed shards and confirm
    the target meets its `ProtectionSpec`.
 5. **Complete**: Issue a `cnode` KV CAS transaction guarded by
    `LeaseEpochEq(expected_epoch)` to transition `rnode/jobs/{job_id}` to
-   `Completed` and release `rnode/leases/job/{job_id}`. *(Note: the current
-   implementation leaves the lease to expire naturally after its TTL.)*
+   `Completed` and release `rnode/leases/job/{job_id}` via
+   `CnodeCommand::ReleaseLease`.
 
 ## 5. Per-Device Rate Limiting (planned)
 

@@ -1,8 +1,6 @@
 # `blocks/lsm` Design
 
-`morze-lsm` is a sans-IO LSM-tree storage engine (`#![forbid(unsafe_code)]`) layered over immutable `snode` chunks and `cnode` manifest CAS commits. `lfsnode::lsm_store::LsmMetadataStore` integrates `LsmEngine` with `ShardStore`, `CoordClient`, and a framed `MLWL` memtable WAL.
-
-> Note: `LsmMetadataStore` is currently an opt-in store component validated by integration tests and `fsck`. It does not yet replace `ShardEngine`'s live in-memory `BTreeMap` serving path.
+`morze-lsm` is a sans-IO LSM-tree storage engine (`#![forbid(unsafe_code)]`) layered over immutable `snode` chunks and `cnode` manifest CAS commits. `lfsnode::lsm_store::LsmMetadataStore` integrates `LsmEngine` with `ShardStore`, `CoordClient`, and a framed `MLWL` memtable WAL, wired into `LfsServer` with `open_with_wal`, `*_with_store` fault-in, and `rtrb` background compaction.
 
 ## 1. On-disk `MZST` SSTable format
 
@@ -31,8 +29,8 @@ Each SSTable is an immutable byte image stored in a single `snode` chunk:
 
 ## 2. Manifest (`MZMF`) and compaction
 
-- `LsmManifest` is encoded as a compact binary `MZMF` frame (version `1`) with a CRC32 trailer and persisted in `cnode` KV at `fs/shards/{shard_id}/lsm_manifest`.
-- Reads (`LsmEngine::get` and `LsmEngine::scan_prefix`) are sans-IO state machines returning `NeedMeta` or `NeedBlock` for cold SST regions; `LsmMetadataStore` drives them via `ShardStore::get_range_protected` into a bounded LRU `BlockCache`.
+- `LsmManifest` is encoded as a compact binary `MZMF` frame (version `1`) with a CRC32 trailer and persisted in `cnode` KV at `fs/lsm_manifests/{shard_id}` (with read fallback from legacy `fs/shards/{shard_id}/lsm_manifest`).
+- Reads (`LsmEngine::get` and `LsmEngine::scan_prefix`) are sans-IO state machines returning `NeedMeta` or `NeedBlock` for cold SST regions; `LsmMetadataStore` drives them via `ShardStore::get_range_protected` into a bounded S3-FIFO `BlockCache`.
 - Compaction is split into a pure build phase (`pick_compaction` + `build_compaction`) and a post-CAS commit phase (`commit_compaction`).
   - `build_compaction` never mutates `manifest`, caches, or the active memtable.
   - Each output SST gets its own unique `chunk_id`.
@@ -43,10 +41,10 @@ Each SSTable is an immutable byte image stored in a single `snode` chunk:
 
 `LsmMetadataStore` provides durable mutation methods (`put_raw_durable`, `delete_raw_durable`, `put_inode_durable`, `delete_inode_durable`, `put_dirent_durable`, `delete_dirent_durable`) backed by a framed binary WAL in `config.meta_pool_id` using `config.wal_protection`.
 
-- **Control-plane pointer:** `fs/shards/{shard_id}/lsm_wal` in `cnode` KV stores JSON `LsmWalState { chunk_id, seq }`, updated via `KvTxn` fenced on `LeaseEpochEq`.
+- **Control-plane pointer:** `fs/lsm_wal/{shard_id}` (with legacy fallback from `fs/shards/{shard_id}/lsm_wal`) in `cnode` KV stores packed Cap'n Proto `LsmWalState { chunk_id, seq }`, updated via `KvTxn` fenced on `LeaseEpochEq`.
 - **Record format:** `[magic: 4B b"MLWL"][kind: 1B (1=Put, 2=Delete)][key_len: u32 LE][val_len: u32 LE][key][val][crc32: u32 LE]`.
 - **Recovery (`open_with_wal` / `replay_active_wal`):** reads the active WAL chunk and replays valid CRC-checked records into the active memtable. A partial trailing frame (torn tail at EOF) is ignored; a corrupt magic, unknown kind, non-zero delete value length, or CRC mismatch in a middle record fails with `FsError::Corrupt`.
-- **Rotation on flush:** after a flush's manifest CAS commits, `flush` CAS-updates `fs/shards/{shard_id}/lsm_wal` to `seq + 1` (clearing the in-memory WAL buffer) and best-effort deletes the superseded WAL chunk.
+- **Rotation on flush:** after a flush's manifest CAS commits, `flush` CAS-updates `fs/lsm_wal/{shard_id}` to `seq + 1` (clearing the in-memory WAL buffer) and best-effort deletes the superseded WAL chunk.
 - **Note on chunk writes:** because `ShardStore` does not yet expose `append_chunk_protected`, `LsmMetadataStore` currently writes the bounded active WAL buffer via `put_chunk_protected` so `wal_protection` is strictly enforced on every durable mutation.
 - **Bounded per-shard chunk ID windows (40-bit shard slice):**
   - Log chunks: `0x0000_0000_0000 .. 0x003F_FFFF_FFFF`
@@ -64,8 +62,8 @@ Each SSTable is an immutable byte image stored in a single `snode` chunk:
 - index block CRC and encoding via `SstIndex::decode`.
 
 `check_cluster` additionally protects:
-- Layer-2 log segment chunks referenced by `fs/logs/{log_name}` manifests (`morze_log::model::LogManifest`), reporting `FsckIssue::ReplayFailed` on malformed JSON,
-- active LSM WAL chunks referenced by `fs/shards/{shard_id}/lsm_wal`,
+- Layer-2 log segment chunks referenced by `fs/wal_manifests/{shard_id}` / `fs/logs/{log_name}` manifests (`morze_log::model::LogManifest`, Cap'n Proto encoded), reporting `FsckIssue::ReplayFailed` on malformed manifests,
+- active LSM WAL chunks referenced by `fs/lsm_wal/{shard_id}` (with legacy fallback from `fs/shards/{shard_id}/lsm_wal`),
 - and flags any unreferenced chunk in `meta_pool_id` (including orphan SST chunks inside a shard's reserved SST ID window) as `FsckIssue::LeakedMetaChunk`.
 
 ## 5. Formal model

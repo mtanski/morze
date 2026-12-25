@@ -36,7 +36,7 @@ pub struct LsmConfig {
     pub level_size_multiplier: u64,
     /// Target maximum byte size for each output SSTable produced by compaction.
     pub target_sst_bytes: u64,
-    /// Maximum number of decoded data blocks kept in the LRU [`BlockCache`].
+    /// Maximum number of decoded data blocks kept in the S3-FIFO [`BlockCache`].
     pub max_cached_blocks: usize,
     /// Bloom filter bits per key for newly built SSTables.
     pub bits_per_key: usize,

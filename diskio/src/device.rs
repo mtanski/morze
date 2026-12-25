@@ -465,14 +465,6 @@ pub struct BlockDevice {
     size: u64,
 }
 
-/// Extract the 0-based slab slot index from a generation-tagged device token.
-/// Returns `None` for token 0 / slot 0 (the harvest skip sentinel).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn token_slot(token: u64) -> Option<usize> {
-    DirectDev::token_slot(token)
-}
-
 struct DirectDev {
     file: File,
     /// Ring + inflight bookkeeping. Lane-owned: every entry point

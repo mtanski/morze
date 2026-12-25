@@ -44,8 +44,6 @@ represents an empty tree or empty free list.
 
 ## 4. Integration
 
-- Replaces the earlier `redb`-based shard metadata store inside `diskio`
-  (see the superseded [metadata-store-v2.md](metadata-store-v2.md) for
-  historical layout context).
+- Replaces the earlier `redb`-based shard metadata store inside `diskio`.
 - Owned per lane via `snode::ExtentFs` with zero cross-thread locks on
   hot paths.

@@ -7,21 +7,27 @@ re-encoding workflows for cold disk and LSM tiers.
 backend for `ec_init_tables`, `ec_encode_data`, and `xor_gen` kernels
 (strip-blocked in 64 KiB chunks so wide stripes stay L2-resident).
 
-## 1. `EcCodec` Trait and `RsCodec`
+## 1. `EcCodec` Trait and Codecs
 
 `blocks/ec` defines a minimal `EcCodec` trait so callers can swap erasure coding
 schemes without changing stripe framing or re-encoding logic:
 
-- `EcScheme`: describes the scheme parameters (`k` data shards, `m` parity shards).
+- `EcScheme`: describes the scheme parameters (`Rs`, `UniformLrc`, `TamoBarg`).
 - `EcCodec`:
   - `scheme() -> EcScheme`, `data_shards() -> usize`, `parity_shards() -> usize`.
   - `encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<(), EcError>`.
   - `reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<(), EcError>`.
-  - `plan_repair(&self, missing: &[usize], available: &[usize]) -> Result<RepairPlan, EcError>`.
+  - `plan_repair(&self, target_shard: usize, available: &[bool]) -> Option<RepairPlan>`.
 - `RsCodec`: systematic Cauchy Reed-Solomon over GF(2^8) for any `(k, m)` where
   `k + m <= 255`. Data shards are stored verbatim; parity shards are computed via
   Cauchy matrix multiplication. Any `k` surviving shards suffice to reconstruct
   all `k + m` shards.
+- `UniformCauchyLrcCodec` (`blocks/ec/src/ulrc.rs`): Intel ISA-L Uniform Cauchy
+  LRC (`ulrc:k:l:g`) with `g` global Cauchy parities and `l` pure-XOR local
+  parities uniformly folding all `k + g` symbols.
+- `TamoBargCodec` (`blocks/ec/src/tamo_barg.rs`): Intel ISA-L Tamo-Barg LRC
+  supporting multiplicative and additive GF(2^8) cosets (kept for modeling and
+  comparison; see [placement-replication-codes.md](placement-replication-codes.md)).
 
 ## 2. `MZEC` 16-Byte Shard Framing
 
@@ -62,19 +68,22 @@ shards of `div_ceil(len, k)` bytes. Sub-chunk packing using `stripe_unit`
 can be encoded and read in bounded sub-stripes without buffering the entire
 chunk) is planned as the next step.
 
-## 3. Extensibility for LRC via `plan_repair` and `xor_parity`
+## 3. Local-XOR Repair (`UniformCauchyLrcCodec`, `plan_repair`, and `xor_parity`)
 
-`EcCodec::plan_repair(missing, available)` decouples repair scheduling from
+`EcCodec::plan_repair(target_shard, available)` decouples repair scheduling from
 GF(2^8) math. For `RsCodec`, repairing any missing shard requires reading `k`
-surviving shards. A future Local Reconstruction Code (LRC) implementation can
-return a `RepairPlan` that reads only a smaller local parity group for a single
-missing shard, falling back to global reconstruction when multiple shards in the
-same group are lost, without modifying `rnode` or client repair drivers.
+surviving shards. `UniformCauchyLrcCodec` returns a `RepairPlan` that reads only
+its local-group siblings (`r_loc` shards, pure XOR) for any single missing shard
+(data, global parity, or local parity), falling back to global Cauchy RS
+reconstruction when two or more shards in the same group are lost.
 
 `blocks/ec` also exposes `xor_parity(inputs, out)`, backed by Intel ISA-L's
 `xor_gen` kernel (when buffers are 32-byte aligned and there are at least two
-inputs, with a simple scalar byte-XOR fallback otherwise), ready for future LRC
-local parity groups.
+inputs, with a scalar byte-XOR fallback otherwise), plus the ULRC helpers
+`reconstruct_ulrc_local_shard`, `reconstruct_ulrc_local_strip`, and
+`stripe_range_shard_spans`. See
+[placement-replication-codes.md](placement-replication-codes.md) for tradeoffs
+and recommended production code ladders.
 
 ## 4. In-Place Re-Encoding Workflows
 

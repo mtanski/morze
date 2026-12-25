@@ -17,7 +17,7 @@ convenient manifest-backed API.
 | Layer | Responsibility | Runtime / Dependencies | Primary Consumers |
 | --- | --- | --- | --- |
 | Layer 0 (sans-IO core) | Record framing, CRC32 validation, epoch/LSN state machine, segment rollover policy, manifest transition rules, trim eligibility, recovery merge logic | Zero threads, zero locks, zero Tokio, zero I/O | Shared by Layers 1 and 2, unit tests, deterministic simulation |
-| Layer 1 (direct adapter) | Direct `cnode` + `snode` RPC driver using `OP_POOL_SEAL`, append, `OP_POOL_GET_RANGE`, and delete ops | Stackful fibers or reactor-driven callbacks; no Tokio | `lfsnode` shard WAL (`fs/shards/{shard_id}/wal_manifest`), NVMe-DPU offload paths, low-latency engines |
+| Layer 1 (direct adapter) | Direct `cnode` + `snode` RPC driver using `OP_POOL_SEAL`, append, `OP_POOL_GET_RANGE`, and delete ops | Stackful fibers or reactor-driven callbacks; no Tokio | `lfsnode` shard WAL (`fs/wal_manifests/{shard_id}`), NVMe-DPU offload paths, low-latency engines |
 | Layer 2 (LFS manifest adapter) | `client/fs::LfsManifestStore` (`client/fs/src/log_adapter.rs`): persists JSON log manifests as files on `lfsnode` (temp + `rename`) with `lock_file` fencing, while data segments still flow directly to `snode` | `client/fs` handle; no `lfsnode` RPCs per append/read | S3 ingress bundling, embedded DBs, KV/LSM WALs |
 
 Layer 0 consumes explicit completion events and emits explicit intent structs

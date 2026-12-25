@@ -1,5 +1,6 @@
-//! Pure-Rust GF(2^8) Reed-Solomon erasure coding, `MZEC` shard framing,
-//! and sans-IO in-place re-encoding helpers.
+//! Intel ISA-L-accelerated GF(2^8) Reed-Solomon, Uniform Cauchy LRC (ULRC), and
+//! Tamo-Barg erasure coding, `MZEC` shard framing, and sans-IO in-place
+//! re-encoding helpers.
 
 pub mod calc;
 pub mod codec;
