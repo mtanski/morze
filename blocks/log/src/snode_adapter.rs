@@ -169,10 +169,15 @@ impl LogManifestStore for CnodeManifestStore {
         client.propose(&cmd).map_err(map_cnode_lease_err)?;
         let lease = client
             .lease_get(&lease_key)
-            .map_err(|e| LogError::Io(e.to_string()))?;
-        lease
-            .map(|rec| rec.lease_epoch)
-            .ok_or_else(|| LogError::Corrupt(format!("missing lease record for {lease_key}")))
+            .map_err(|e| LogError::Io(e.to_string()))?
+            .ok_or_else(|| LogError::Corrupt(format!("missing lease record for {lease_key}")))?;
+        if lease.owner != Some(owner_id) {
+            return Err(LogError::LeaseHeld {
+                owner: lease.owner.unwrap_or(0),
+                expires_at_ms: lease.lease_until_ms,
+            });
+        }
+        Ok(lease.lease_epoch)
     }
 
     fn load_manifest(&self, log_name: &str) -> Result<Option<LogManifest>, LogError> {

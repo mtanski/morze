@@ -448,10 +448,7 @@ impl LsmEngine {
 
         // 3. L0 SSTables (newest sst_id to oldest sst_id; may overlap).
         if let Some(l0) = self.manifest.levels.first() {
-            let mut l0_candidates: Vec<&SstMeta> =
-                l0.iter().filter(|m| m.overlaps_key(key)).collect();
-            l0_candidates.sort_by_key(|a| std::cmp::Reverse(a.sst_id));
-            for meta in l0_candidates {
+            for meta in l0.iter().rev().filter(|m| m.overlaps_key(key)) {
                 match lookup_in_sst(&self.meta_cache, &mut self.block_cache, meta, key) {
                     SstLookup::Miss => continue,
                     SstLookup::Hit(val) => return LsmGet::Hit(val),
