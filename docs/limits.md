@@ -14,11 +14,11 @@ All constants cited below match the current source tree. Measured throughput fig
 | Drive / MZEX | `snode-fsck` `shard_meta_len` | Auto-sized `(total_bytes / 200) / shard_count`, clamped `[8 MiB, 1 GiB]` | `snode/src/bin/snode-fsck.rs` (`--meta-mib 0` auto; **Tier A Done**) |
 | Drive / MZEX | `PACKED_THRESHOLD_BYTES` | `128 KiB` (64 KiB + 16 B `MZEC` shards stay in `ZoneKind::Packed`) | `diskio/src/sharded_extent/mod.rs` (**Tier A Done**) |
 | Drive / MZEX | `ZoneKind::Packed` reopen | Preserved on reopen (`bitmap: None`, live `cursor_blocks`/`live_blocks`, GC intact) | `diskio/src/sharded_extent/recovery.rs` (**Tier B Done**) |
-| Drive / MZEX | Per-lane tail cache | `4,096` entries (~16 MiB @ 4 KiB) | `diskio/src/sharded_extent/mod.rs` (`TAIL_CACHE_CAP`) |
-| `snode` RAM | Per-chunk RAM (live & post-reopen) | ~166 B `index` + bounded `Mdb::PageCache` (`set_mdb_max_cached_pages`) | `recovered_entries` dropped (Tier A); `PageCache` LRU eviction (**Tier B Done**) |
+| Drive / MZEX | Per-lane tail cache | `4,096` entries (~16 MiB @ 4 KiB), fixed-slot CLOCK second-chance | `diskio/src/sharded_extent/mod.rs` (`TAIL_CACHE_CAP`) |
+| `snode` RAM | Per-chunk RAM (live & post-reopen) | ~166 B `index` + bounded S3-FIFO `Mdb::PageCache` (`set_mdb_max_cached_pages`) | `recovered_entries` dropped (Tier A); scan-resistant S3-FIFO (**Tier B Done**) |
 | `blocks/mdb` | Page size / max key / max leaf entry | `PAGE_SIZE = 4096 B`, `MAX_KEY_LEN = 512 B`, `MAX_LEAF_ENTRY_BYTES = 2036 B` | `blocks/mdb/src/lib.rs`, `blocks/mdb/src/page.rs` (`PAGE_BODY_CAPACITY / 2`) |
 | `blocks/mdb` | Empty-leaf reclamation & root collapse | Active (CoW-safe `retire_page` / `deferred_reclaim`) | `blocks/mdb/src/lib.rs` (**Tier A Done**) |
-| `blocks/mdb` | Bounded clean page cache | O(1) LRU clean-page eviction (dirty + root pinned), fault-in on `NeedPage` | `blocks/mdb/src/{cache,lib}.rs`, `diskio` (**Tier B Done**) |
+| `blocks/mdb` | Bounded clean page cache | Scan-resistant S3-FIFO (`FxHashMap`, 2-bit freq, `GhostQueue`, dirty + root pinned) | `blocks/mdb/src/{cache,lib}.rs`, `diskio` (**Tier B Done**) |
 | `blocks/mdb` | Max extents per chunk | 166 v2 extents or 498 v1 units per chunk | Bounded by `MAX_LEAF_ENTRY_BYTES` |
 | `blocks/mdb` | Metadata headroom floor | 90% (`META_HEADROOM_NUM / DEN = 9 / 10`) | `diskio/src/sharded_extent/mod.rs` |
 | `blocks/mdb` | WAL ring length (`wal_len`) | Clamped `[16 KiB, 4 MiB]` (`(shard_meta_len / 4)` aligned to 4 KiB) | `diskio/src/sharded_extent/mod.rs` (`shard_wal_len`) |
@@ -36,15 +36,15 @@ All constants cited below match the current source tree. Measured throughput fig
 | `lfsnode` | `InodeId` range per shard | 32-bit (`4.29B` inodes/shard) | `lfsnode` |
 | `lfsnode` | `FsShardId` in `LsmMetadataStore` | 24-bit guarded (`16.78M` shards); separate KV prefixes (`fs/lsm_manifests/`, `fs/lsm_wal/`, `fs/wal_manifests/`) | `lfsnode/src/lsm_store.rs`, `log_bridge.rs` (**Tier A Done**) |
 | `lfsnode` | `Readdir` reply size | Paginated (`cursor`, `limit`, default `4,096`, `hasMore`, `nextCursor`) | `proto/lfsnode`, `lfsnode`, `client/fs` (**Tier A Done**) |
-| `lfsnode` | `LsmMetadataStore` compaction & out-of-RAM | Auto multi-level compaction (L0 trigger `8`, `4 MiB` target SST, tombstone GC) + bounded `max_cached_inodes` eviction + `open_from_lsm` | `lfsnode/src/{lsm_store,lsm_shard}.rs` (**Tier B Done**) |
+| `lfsnode` | `LsmMetadataStore` compaction & out-of-RAM | Auto multi-level compaction + S3-FIFO `BlockCache` + 2-bit CLOCK `HotCache` + CLOCK `evict_cold_entries` + `open_from_lsm` | `blocks/lsm/src/cache.rs`, `lfsnode/src/{lsm_store,lsm_shard}.rs` (**Tier B Done**) |
 | `lfsnode` | `DedupeCache` & lease renewals | `DEDUPE_CACHE_CAP = 65,536`/lane; `DEFAULT_LEASE_TTL_MS = 30 s` renewed at TTL/3 with jitter | `lfsnode/src/server.rs` (**Tier B Done**) |
 | `snode` | Max lanes per `snode` | 16 lanes (`SO_REUSEPORT` cBPF & AF_XDP) | Single-host RSS / steering limit |
-| `shinkansen` | `UNIT_BYTES` / `max_tracked_peers` | `1 MiB` (`1 << 20`); `max_tracked_peers = 16,384` peers/lane (idle LRU eviction) | `shinkansen/src/config.rs` (**Tier B Done**) |
+| `shinkansen` | `UNIT_BYTES` / `max_tracked_peers` | `1 MiB` (`1 << 20`); `max_tracked_peers = 16,384` peers/lane (amortized O(1) CLOCK eviction) | `shinkansen/src/config.rs`, `dispatch.rs` (**Tier B Done**) |
 | `shinkansen` | Server restart session isolation | Per-boot randomized `next_session_id` preserving `SO_REUSEPORT` lane modulo | `shinkansen/src/client/session/{mod,handshake}.rs` (**Tier B Done**) |
-| `RDMA` | QPs per lane & staging pool | Configurable `max_qps` (default `512`) with O(Q) idle QP LRU eviction; configurable `staging_slot_size` | `snode/src/rdma_lane.rs` (**Tier B Done**) |
+| `RDMA` | QPs per lane & staging pool | Configurable `max_qps` (default `512`) with amortized O(1) idle QP CLOCK eviction; configurable `staging_slot_size` | `snode/src/rdma_lane.rs` (**Tier B Done**) |
 | `snode` I/O | `FixedReadPool` / `RLIMIT_MEMLOCK` | `32 MiB`/lane (`16 MiB`/lane w/ RDMA); ~32 MiB/lane UDP, ~48 MiB/lane AF_XDP | `diskio/src/device.rs` requests up to 64 MiB |
-| Clients | `placement_cache` & sessions | `16,384`-entry PG-keyed `HashMap`; `MAX_CLIENT_SESSIONS = 4,096` over 1 shared `MuxBearer<BatchIoUring>` per bind scope | `client/snode`, `client/core`, `shinkansen/src/bearer/mux.rs` (**Tier A/B Done**) |
-| Clients | `GpuMrPool` default cap | `DEFAULT_POOL_CAP = 256` | `client/gpu-rdma/src/pool.rs` |
+| Clients | `placement_cache` & sessions | `16,384`-entry PG-keyed CLOCK cache; `MAX_CLIENT_SESSIONS = 4,096` CLOCK sessions over 1 shared `MuxBearer<BatchIoUring>` | `client/snode`, `client/core`, `shinkansen/src/bearer/mux.rs` (**Tier A/B Done**) |
+| Clients | `GpuMrPool` default cap | `DEFAULT_POOL_CAP = 256`, CLOCK second-chance eviction | `client/gpu-rdma/src/pool.rs` |
 
 ## 2. Closed-Form Resource Sizing Formulas
 

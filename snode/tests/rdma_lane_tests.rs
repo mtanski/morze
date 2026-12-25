@@ -742,3 +742,52 @@ fn larger_configurable_staging_slot_size_roundtrip() {
     lane.with_backend_mut(|b| client_mr.deregister(b))
         .expect("dereg client mr");
 }
+
+#[test]
+fn clock_eviction_protects_hot_referenced_idle_qp_over_cold_idle_qp() {
+    let pool = make_test_pool(2, 4096);
+    let cfg = RdmaLaneConfig {
+        max_qps: 3,
+        ..test_cfg()
+    };
+    let lane = RdmaLane::new(MockRdmaBackend::new(), pool, cfg).expect("RdmaLane::new");
+
+    let (qp1, _) = lane.handle_connect(1, &dummy_peer()).expect("connect qp1");
+    let (qp2, _) = lane.handle_connect(2, &dummy_peer()).expect("connect qp2");
+    let (qp3, _) = lane.handle_connect(3, &dummy_peer()).expect("connect qp3");
+
+    let mut client_mr = lane
+        .with_backend_mut(|b| MrPool::new(b, 4096, 1, DEFAULT_MR_ACCESS))
+        .expect("client MrPool");
+    let src = client_mr.lease().expect("lease src");
+    let mut completions = Vec::with_capacity(4);
+
+    // Touch qp1 and qp3 so qp2 is the cold unreferenced idle QP.
+    for (qp_id, peer_key, req_id) in [(qp1, 1u64, 1u64), (qp3, 3u64, 2u64)] {
+        let desc = RdmaDesc {
+            remote_addr: src.info.addr,
+            rkey: src.info.rkey,
+            len: 64,
+            qp_id,
+        };
+        lane.submit_put_rdma(OP_POOL_PUT_RDMA, qp_id, peer_key, req_id, &desc)
+            .expect("submit put");
+        completions.clear();
+        assert_eq!(lane.poll_completions_into(&mut completions, 4).unwrap(), 1);
+        if let Some(slot) = completions[0].staging_slot.take() {
+            lane.release_staging(slot).unwrap();
+        }
+    }
+
+    // Admitting qp4 must give qp1 a second chance and evict cold idle qp2.
+    let (qp4, _) = lane.handle_connect(4, &dummy_peer()).expect("connect qp4");
+    assert_eq!(lane.active_qp_count(), 3);
+    assert!(lane.has_qp(qp1), "hot referenced idle qp1 must survive");
+    assert!(!lane.has_qp(qp2), "cold unreferenced idle qp2 must be evicted");
+    assert!(lane.has_qp(qp3), "hot referenced idle qp3 must survive");
+    assert!(lane.has_qp(qp4), "new qp4 must be admitted");
+
+    client_mr.release(src).unwrap();
+    lane.with_backend_mut(|b| client_mr.deregister(b))
+        .expect("dereg client mr");
+}

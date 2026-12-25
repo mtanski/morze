@@ -5,6 +5,7 @@ mod frame_size;
 mod gather_routing;
 mod handshake;
 mod karn;
+mod peer_clock;
 mod pool_bytes;
 mod push_budget;
 mod stream;
