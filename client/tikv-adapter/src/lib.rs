@@ -168,24 +168,24 @@ impl MorzeRaftFs {
 
     /// Map a local `raft-engine` path into its deterministic LFS path under `root_prefix`.
     pub fn map_path(&self, path: &Path) -> String {
+        let mut rel = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(os) => rel.push(os.to_string_lossy()),
+                Component::ParentDir => {
+                    rel.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
         let mut out = if self.root_prefix == "/" {
             String::new()
         } else {
             self.root_prefix.clone()
         };
-        for comp in path.components() {
-            match comp {
-                Component::Normal(os) => {
-                    out.push('/');
-                    out.push_str(&os.to_string_lossy());
-                }
-                Component::ParentDir => {
-                    if let Some(pos) = out.rfind('/') {
-                        out.truncate(pos);
-                    }
-                }
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            }
+        for seg in rel {
+            out.push('/');
+            out.push_str(&seg);
         }
         if out.is_empty() {
             "/".to_string()
@@ -281,38 +281,71 @@ impl MorzeRaftFs {
 
     /// Reconcile local stub files in `local_dir` against the LFS directory
     /// mapped by `self.map_path(local_dir)`: removes orphaned local stubs that
-    /// no longer exist in LFS and fsyncs the directory.
+    /// no longer exist in LFS, creates missing local stubs for existing LFS
+    /// files, and fsyncs the directory.
     ///
     /// Returns the number of orphaned local stubs removed.
     pub fn reconcile_stubs<P: AsRef<Path>>(&self, local_dir: P) -> IoResult<usize> {
         let local_dir = local_dir.as_ref();
-        let entries = match std::fs::read_dir(local_dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
         let mut client = self.pool.acquire().map_err(to_io_err)?;
         let mut removed = 0usize;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let lfs_path = self.map_path(&path);
-            match client.stat(&lfs_path) {
-                Ok(_) => {}
-                Err(FsClientError::NotFound(_)) => {
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => removed += 1,
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
+        match std::fs::read_dir(local_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let lfs_path = self.map_path(&path);
+                    match client.stat(&lfs_path) {
+                        Ok(_) => {}
+                        Err(FsClientError::NotFound(_)) => {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => removed += 1,
+                                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(to_io_err(e)),
                     }
                 }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let lfs_dir = self.map_path(local_dir);
+        let lfs_entries = match client.readdir(&lfs_dir) {
+            Ok(list) => list,
+            Err(FsClientError::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(to_io_err(e)),
+        };
+        let mut created = 0usize;
+        let lfs_dir_trimmed = lfs_dir.trim_end_matches('/');
+        for (name, _entry) in lfs_entries {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            let local_path = local_dir.join(&name);
+            if local_path.exists() {
+                continue;
+            }
+            let child_lfs_path = if lfs_dir_trimmed.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("{lfs_dir_trimmed}/{name}")
+            };
+            match client.stat(&child_lfs_path) {
+                Ok(ino) if ino.meta.kind == lfsnode::InodeKind::File => {
+                    Self::create_local_stub(&local_path)?;
+                    created += 1;
+                }
+                Ok(_) | Err(FsClientError::NotFound(_)) => {}
                 Err(e) => return Err(to_io_err(e)),
             }
         }
-        if removed > 0 {
+        if removed > 0 || created > 0 {
             let dir = std::fs::File::open(local_dir)?;
             dir.sync_all()?;
         }
@@ -791,8 +824,13 @@ impl Handle for MorzeRaftHandle {
         // 1-RTT fast path: append directly to snode quorum with zero
         // lfsnode flush_meta RPCs. Unsealed tail length is recovered via
         // seal_replicated on cold reopen.
-        h.append(client, &pending).map_err(to_io_err)?;
+        let res = h.append(client, &pending).map_err(to_io_err);
         let tail = Some(TailSnapshot::from_handle(h));
+        if let Err(err) = res {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tail = tail;
+            return Err(err);
+        }
 
         let new_flushed = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

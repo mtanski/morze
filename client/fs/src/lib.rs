@@ -1315,18 +1315,18 @@ impl FsClient {
                     ));
                 }
             }
-            match self.call_shard(
+        }
+        match self.call_shard(
+            shard_id,
+            FsRequest::SealFile {
                 shard_id,
-                FsRequest::SealFile {
-                    shard_id,
-                    inode: inode.id,
-                    mtime_ms: now_ms(),
-                    request_id: 0,
-                },
-            )? {
-                FsResponse::SealFile => {}
-                _ => return Err(FsClientError::UnexpectedReply("expected SealFile")),
-            }
+                inode: inode.id,
+                mtime_ms: now_ms(),
+                request_id: 0,
+            },
+        )? {
+            FsResponse::SealFile => {}
+            _ => return Err(FsClientError::UnexpectedReply("expected SealFile")),
         }
         Ok(recovered_size.max(inode.meta.size))
     }
