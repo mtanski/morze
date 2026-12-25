@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+bytes = "1"
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 morze-client-core = { path = "../core" }
 morze-cnode-client = { path = "../cnode" }

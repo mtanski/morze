@@ -1,4 +1,4 @@
-use super::{Session, TxDatagram};
+use super::{GatherItem, Session, TxDatagram};
 use crate::bearer::{is_udp_payload_limit_error, Bearer};
 use crate::rpc::codec::encode_frame;
 use crate::rpc::frame::{Frame, FRAME_TYPE_DATA};
@@ -174,15 +174,12 @@ impl<B: Bearer> Session<B> {
                         _ => break,
                     }
                 }
-                struct GatherItem {
-                    arr: [u8; 64],
-                    len: usize,
-                    body: bytes::Bytes,
-                    handle: FrameHandle,
-                    retains: bool,
+                let mut items = std::mem::take(&mut self.gather_items_scratch);
+                items.clear();
+                let need_items = run_end - handled;
+                if items.capacity() < need_items {
+                    items.reserve(need_items - items.capacity());
                 }
-                let mut items: Vec<GatherItem> =
-                    Vec::with_capacity(run_end - handled);
                 for (_, entry) in &self.tx_outbox[handled..run_end] {
                     match entry {
                         TxDatagram::Gather {
@@ -312,8 +309,11 @@ impl<B: Bearer> Session<B> {
                         self.retained_gather_bytes += retained;
                     }
                 }
+                let items_len = items.len();
+                items.clear();
+                self.gather_items_scratch = items;
                 handled += sent;
-                if sent < items.len() {
+                if sent < items_len {
                     break;
                 }
                 continue;

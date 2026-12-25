@@ -923,8 +923,11 @@ impl SnodeClient {
             let mut last_error = String::new();
 
             for (i, addr) in addrs.iter().take(total).enumerate() {
-                let payload = encode_put_payload(pool_id, chunk_id, &shards[i]);
-                match self.call_addr(*addr, OP_POOL_PUT, epoch, &payload) {
+                write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, &shards[i]);
+                let payload = std::mem::take(&mut self.payload_scratch);
+                let call_res = self.call_addr(*addr, OP_POOL_PUT, epoch, &payload);
+                self.payload_scratch = payload;
+                match call_res {
                     Ok(_) => acked += 1,
                     Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
                         stale = true;
@@ -1317,10 +1320,10 @@ impl SnodeClient {
         cursor: ChunkId,
         limit: u32,
     ) -> Result<Vec<ChunkId>, SnodeClientError> {
-        let mut payload = Vec::with_capacity(4 + 16 + 4);
-        payload.extend_from_slice(&pool_id.to_le_bytes());
-        payload.extend_from_slice(&cursor.to_le_bytes());
-        payload.extend_from_slice(&limit.to_le_bytes());
+        let mut payload = [0u8; 24];
+        payload[0..4].copy_from_slice(&pool_id.to_le_bytes());
+        payload[4..20].copy_from_slice(&cursor.to_le_bytes());
+        payload[20..24].copy_from_slice(&limit.to_le_bytes());
 
         let lanes = self.device_lanes_for_addr(addr);
         if lanes <= 1 {
@@ -1371,20 +1374,32 @@ impl SnodeClient {
         chunk_id: ChunkId,
         data: &[u8],
     ) -> Result<(), SnodeClientError> {
-        let payload = encode_put_payload(pool_id, chunk_id, data);
+        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, data);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let mut out = Ok(());
         for attempt in 0..4 {
             let lane = self.lane_for_addr(addr, pool_id, chunk_id);
             match self.call_addr((addr, lane), OP_POOL_PUT, self.map.map_epoch, &payload) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    out = Ok(());
+                    break;
+                }
                 Err(SnodeClientError::Rpc { code, .. })
                     if code == CODE_STALE_EPOCH && attempt < 3 =>
                 {
-                    self.refresh_map()?;
+                    if let Err(e) = self.refresh_map() {
+                        out = Err(e);
+                        break;
+                    }
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    out = Err(e);
+                    break;
+                }
             }
         }
-        unreachable!()
+        self.payload_scratch = payload;
+        out
     }
 
     /// Delete a chunk directly from a single `snode` device.
@@ -1853,14 +1868,19 @@ fn encode_versioned_data(epoch: u64, seq: u32, data: &[u8]) -> Vec<u8> {
     buf
 }
 
-pub(crate) fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
+pub(crate) fn decode_versioned_offset(raw: &[u8]) -> ((u64, u32), usize) {
     if raw.len() >= VERSION_HEADER_LEN && &raw[..4] == VERSION_MAGIC {
         let epoch = u64::from_le_bytes(raw[4..12].try_into().expect("8 bytes"));
         let seq = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
-        ((epoch, seq), &raw[VERSION_HEADER_LEN..])
+        ((epoch, seq), VERSION_HEADER_LEN)
     } else {
-        ((0, 0), raw)
+        ((0, 0), 0)
     }
+}
+
+pub(crate) fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
+    let (ver, offset) = decode_versioned_offset(raw);
+    (ver, &raw[offset..])
 }
 
 pub(crate) fn select_highest_version(
@@ -1931,6 +1951,19 @@ pub(crate) fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20]
     buf[..4].copy_from_slice(&pool_id.to_le_bytes());
     buf[4..20].copy_from_slice(&chunk_id.to_le_bytes());
     buf
+}
+
+pub(crate) fn write_put_payload(
+    buf: &mut Vec<u8>,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    data: &[u8],
+) {
+    buf.clear();
+    buf.reserve(20 + data.len());
+    buf.extend_from_slice(&pool_id.to_le_bytes());
+    buf.extend_from_slice(&chunk_id.to_le_bytes());
+    buf.extend_from_slice(data);
 }
 
 pub(crate) fn encode_put_payload(pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Vec<u8> {

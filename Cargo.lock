@@ -1180,6 +1180,7 @@ dependencies = [
 name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "cnode",
  "diskio",
  "morze-client-core",

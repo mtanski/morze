@@ -231,10 +231,9 @@ enum ForwardedMsg {
 
 enum IncomingReq {
     Fs {
-        op: u8,
         peer_key: u64,
         request_id: u64,
-        payload: Vec<u8>,
+        req: FsRequest,
     },
     Status {
         peer_key: u64,
@@ -298,13 +297,20 @@ impl RpcHandler for QueueHandler {
             });
             HandlerOutcome::Pending
         } else {
-            self.queue.push(IncomingReq::Fs {
-                op: self.op,
-                peer_key: req.peer_key,
-                request_id: req.request_id,
-                payload: req.payload.to_vec(),
-            });
-            HandlerOutcome::Pending
+            match FsRequest::from_proto(self.op, req.payload) {
+                Ok(parsed) => {
+                    self.queue.push(IncomingReq::Fs {
+                        peer_key: req.peer_key,
+                        request_id: req.request_id,
+                        req: parsed,
+                    });
+                    HandlerOutcome::Pending
+                }
+                Err(e) => HandlerOutcome::Reply(Reply::err_owned(
+                    CODE_FS_ERR,
+                    format!("bad request proto: {e}"),
+                )),
+            }
         }
     }
 }
@@ -823,26 +829,10 @@ impl LaneState {
                 );
             }
             IncomingReq::Fs {
-                op,
                 peer_key,
                 request_id,
-                payload,
+                req: parsed,
             } => {
-                let parsed: FsRequest = match FsRequest::from_proto(op, &payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.send_reply(
-                            ReplyTarget {
-                                from_lane: None,
-                                peer_key,
-                                request_id,
-                            },
-                            Reply::err_owned(CODE_FS_ERR, format!("bad request proto: {e}")),
-                            now,
-                        );
-                        return;
-                    }
-                };
                 let shard_id = request_shard_id(&parsed);
                 let target_lane = self.owner_lane(shard_id);
                 if target_lane != self.lane_id {
