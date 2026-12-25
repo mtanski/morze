@@ -533,6 +533,13 @@ impl NativeGpuFsClient {
         self.inner = Some(client);
         res
     }
+
+    fn evict_ptr(&mut self, dev_ptr: u64, length: usize) -> bool {
+        match self.inner.as_mut() {
+            Some(client) => client.evict_ptr(dev_ptr, length),
+            None => false,
+        }
+    }
 }
 
 /// Stub `NativeGpuFsClient` returned when built without `feature = "gpu-rdma"`.
@@ -615,6 +622,11 @@ impl NativeGpuFsClient {
         Err(MorzeIoError::new_err(
             "morze._native was built without feature \"gpu-rdma\"",
         ))
+    }
+
+    fn evict_ptr(&mut self, dev_ptr: u64, length: usize) -> bool {
+        let _ = (dev_ptr, length);
+        false
     }
 }
 

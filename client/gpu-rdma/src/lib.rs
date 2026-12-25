@@ -453,6 +453,21 @@ impl GpuFsClient {
         &mut self.pool
     }
 
+    /// Evict and deregister the cached GPU MR for `[dev_ptr, dev_ptr + length)`,
+    /// if present. Returns `true` if an entry was removed.
+    pub fn evict_ptr(&mut self, dev_ptr: u64, length: usize) -> bool {
+        if let Some(backend) = self
+            .inner
+            .snode_mut()
+            .rdma_state_mut()
+            .and_then(|s| s.backend_mut())
+        {
+            self.pool.evict(backend, dev_ptr, length).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
     /// Read an entire file into GPU VRAM `[dev_ptr, dev_ptr + len)`.
     ///
     /// # Safety
