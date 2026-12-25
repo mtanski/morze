@@ -93,6 +93,17 @@ fn fs_prot_to_cnode(p: &FsProtectionSpec) -> ProtectionSpec {
             m: *m,
             stripe_unit: *stripe_unit,
         },
+        FsProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => ProtectionSpec::UniformLrc {
+            k: *k,
+            l: *l,
+            g: *g,
+            stripe_unit: *stripe_unit,
+        },
         FsProtectionSpec::Compose { tail, .. } => fs_prot_to_cnode(tail),
     }
 }

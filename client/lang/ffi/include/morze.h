@@ -143,12 +143,14 @@ void morze_pool_close(MorzeFsPool* pool);
 int32_t morze_pool_read_range(MorzeFsPool* pool, const char* path, uint64_t offset, uint8_t* dst, size_t len, size_t* out_read);
 int32_t morze_pool_put_file(MorzeFsPool* pool, const char* path, const uint8_t* data, size_t len);
 int32_t morze_pool_put_file_ec(MorzeFsPool* pool, const char* path, const uint8_t* data, size_t len, uint8_t k, uint8_t m, uint32_t stripe_unit);
+int32_t morze_pool_put_file_ulrc(MorzeFsPool* pool, const char* path, const uint8_t* data, size_t len, uint8_t k, uint8_t l, uint8_t g, uint32_t stripe_unit);
 int32_t morze_pool_mkdir_p(MorzeFsPool* pool, const char* path);
 int32_t morze_pool_unlink(MorzeFsPool* pool, const char* path);
 int32_t morze_pool_rename(MorzeFsPool* pool, const char* src, const char* dst);
 int32_t morze_pool_stat(MorzeFsPool* pool, const char* path, MorzeStat* out_stat);
 int32_t morze_pool_readdir(MorzeFsPool* pool, const char* path, MorzeBytes* out_json);
 int32_t morze_pool_reencode_file(MorzeFsPool* pool, const char* path, uint8_t k, uint8_t m, uint32_t stripe_unit);
+int32_t morze_pool_reencode_file_ulrc(MorzeFsPool* pool, const char* path, uint8_t k, uint8_t l, uint8_t g, uint32_t stripe_unit);
 
 /* Raw snode client */
 MorzeSnodeClient* morze_snode_open_anchor(const char* anchor_path);

@@ -8,7 +8,9 @@ use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
 use cnode::placement::chunk_pg;
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
-use morze_ec::{decode_stripe, encode_stripe, parse_shard_header, RsCodec};
+use morze_ec::{
+    decode_stripe, encode_stripe, parse_shard_header, EcCodec, RsCodec, UniformCauchyLrcCodec,
+};
 use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::session::SubmitError;
 use shinkansen::client::Session;
@@ -58,12 +60,15 @@ enum OpKind {
     AppendReplicated,
     PutReplicated,
     PutEc { k: u8, m: u8 },
+    PutUlrc { k: u8, l: u8, g: u8 },
     GetReplicated,
     GetRangeReplicated,
     GetEc { k: u8, m: u8 },
+    GetUlrc { k: u8, l: u8, g: u8 },
     SealReplicated,
     DeleteReplicated,
     DeleteEc { k: u8, m: u8 },
+    DeleteUlrc { k: u8, l: u8, g: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +136,10 @@ impl OpState {
     fn is_read(&self) -> bool {
         matches!(
             self.kind,
-            OpKind::GetReplicated | OpKind::GetRangeReplicated | OpKind::GetEc { .. }
+            OpKind::GetReplicated
+                | OpKind::GetRangeReplicated
+                | OpKind::GetEc { .. }
+                | OpKind::GetUlrc { .. }
         )
     }
 
@@ -177,10 +185,12 @@ impl OpState {
                 new_len: self.max_len,
                 degraded: self.degraded || self.target_count < self.full_n,
             },
-            OpKind::PutReplicated | OpKind::PutEc { .. } => AsyncSnodeOutcome::PutOk {
-                acked: self.acked,
-                degraded: self.degraded || self.target_count < self.full_n,
-            },
+            OpKind::PutReplicated | OpKind::PutEc { .. } | OpKind::PutUlrc { .. } => {
+                AsyncSnodeOutcome::PutOk {
+                    acked: self.acked,
+                    degraded: self.degraded || self.target_count < self.full_n,
+                }
+            }
             OpKind::GetReplicated => {
                 let reads = std::mem::take(&mut self.versioned_reads);
                 match reads
@@ -214,10 +224,17 @@ impl OpState {
                 },
                 Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
             },
+            OpKind::GetUlrc { k, l, g } => match UniformCauchyLrcCodec::new(k, l, g) {
+                Ok(codec) => match decode_stripe(&codec, &self.ec_shards) {
+                    Ok(data) => AsyncSnodeOutcome::GetOk { data },
+                    Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
+                },
+                Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
+            },
             OpKind::SealReplicated => AsyncSnodeOutcome::SealOk {
                 final_len: self.max_len,
             },
-            OpKind::DeleteReplicated | OpKind::DeleteEc { .. } => {
+            OpKind::DeleteReplicated | OpKind::DeleteEc { .. } | OpKind::DeleteUlrc { .. } => {
                 AsyncSnodeOutcome::DeleteOk { acked: self.acked }
             }
         }
@@ -237,8 +254,10 @@ impl OpState {
             },
             OpKind::PutReplicated
             | OpKind::PutEc { .. }
+            | OpKind::PutUlrc { .. }
             | OpKind::DeleteReplicated
-            | OpKind::DeleteEc { .. } => {
+            | OpKind::DeleteEc { .. }
+            | OpKind::DeleteUlrc { .. } => {
                 self.acked += 1;
             }
             OpKind::GetReplicated => {
@@ -280,11 +299,57 @@ impl OpState {
                     }
                 }
             }
+            OpKind::GetUlrc { k, l, g } => {
+                let m = g.saturating_add(l);
+                let total = k as usize + l as usize + g as usize;
+                match parse_shard_header(&body) {
+                    Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
+                        let idx = hdr.shard_idx as usize;
+                        if self.ec_shards[idx].is_none() {
+                            self.ec_shards[idx] = Some(Vec::from(body));
+                            self.acked += 1;
+                        }
+                    }
+                    Ok(hdr) => {
+                        self.degraded = true;
+                        self.last_error = format!(
+                            "unexpected shard geometry ULRC({},{},{}) got MZEC({},{}) idx={}",
+                            k, l, g, hdr.k, hdr.m, hdr.shard_idx
+                        );
+                    }
+                    Err(e) => {
+                        self.degraded = true;
+                        self.last_error = e.to_string();
+                    }
+                }
+            }
         }
+    }
+
+    fn ulrc_decodable(&self, k: u8, l: u8, g: u8) -> bool {
+        let k_usize = k as usize;
+        if self.ec_shards.len() >= k_usize
+            && self.ec_shards[..k_usize].iter().all(Option::is_some)
+        {
+            return true;
+        }
+        let Ok(codec) = UniformCauchyLrcCodec::new(k, l, g) else {
+            return true;
+        };
+        let avail: Vec<bool> = self.ec_shards.iter().map(Option::is_some).collect();
+        (0..k_usize).all(|i| avail[i] || codec.plan_repair(i, &avail).is_some())
     }
 
     fn take_terminal(&mut self, now_ms: u64, timeout_ms: u64) -> Option<AsyncSnodeOutcome> {
         if self.acked >= self.need {
+            if let OpKind::GetUlrc { k, l, g } = self.kind {
+                if !self.ulrc_decodable(k, l, g)
+                    && self.remaining > 0
+                    && now_ms < self.deadline_ms
+                {
+                    return None;
+                }
+            }
             return Some(self.finalize_success());
         }
         if self.acked + self.remaining < self.need {
@@ -461,81 +526,117 @@ impl AsyncSnodeClient {
             ProtectionSpec::Ec { k, m, .. } => {
                 let codec = RsCodec::new(k, m)?;
                 let shards = encode_stripe(&codec, data)?;
-                let need = k as usize;
-                let full_n = k as usize + m as usize;
-                let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, prot, need)?;
-                let target_count = self.placement_cache[cache_idx].1.len().min(full_n);
-                self.target_addrs_scratch.clear();
-                self.target_addrs_scratch
-                    .extend_from_slice(&self.placement_cache[cache_idx].1[..target_count]);
-                let op_id = self.alloc_op_id();
-                let epoch = self.map.map_epoch;
-                let deadline_ms = now_ms.saturating_add(self.timeout_ms);
-
-                let mut slots = Vec::with_capacity(target_count);
-                let mut last_error = String::new();
-                for i in 0..target_count {
-                    let addr = self.target_addrs_scratch[i];
-                    if let Err(e) = self.ensure_peer(addr) {
-                        last_error = e.to_string();
-                        continue;
-                    }
-                    let slot_idx = slots.len();
-                    let payload = encode_put_payload(pool_id, chunk_id, &shards[i]);
-                    slots.push(OpSlot {
-                        addr,
-                        state: SlotState::Pending,
-                        payload: Some(payload),
-                        stream_buf: Vec::new(),
-                    });
-                    self.peers
-                        .get_mut(&addr)
-                        .expect("peer initialized")
-                        .pending
-                        .push_back((op_id, slot_idx));
-                }
-
-                let remaining = slots.len();
-                if remaining < need {
-                    self.discard_pending_for(op_id);
-                    return Err(SnodeClientError::QuorumNotReached {
-                        acked: 0,
-                        need,
-                        last_error,
-                        last_status_code: None,
-                    });
-                }
-
-                self.ops.insert(
-                    op_id,
-                    OpState {
-                        kind: OpKind::PutEc { k, m },
-                        op_code: OP_POOL_PUT,
-                        chunk_id,
-                        epoch,
-                        need,
-                        full_n,
-                        target_count,
-                        deadline_ms,
-                        shared_payload: Vec::new(),
-                        slots,
-                        acked: 0,
-                        remaining,
-                        max_len: 0,
-                        degraded: target_count < full_n || remaining < target_count,
-                        last_error,
-                        last_status_code: None,
-                        priority_rpc_error: None,
-                        not_found_error: None,
-                        versioned_reads: Vec::new(),
-                        range_best: None,
-                        ec_shards: Vec::new(),
-                    },
-                );
-                self.flush_op_peers(op_id, now_ms);
-                Ok(op_id)
+                self.submit_striped_put(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::PutEc { k, m },
+                    k as usize,
+                    k as usize + m as usize,
+                    &shards,
+                    now_ms,
+                )
+            }
+            ProtectionSpec::UniformLrc { k, l, g, .. } => {
+                let codec = UniformCauchyLrcCodec::new(k, l, g)?;
+                let shards = encode_stripe(&codec, data)?;
+                self.submit_striped_put(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::PutUlrc { k, l, g },
+                    k as usize,
+                    codec.total_shards(),
+                    &shards,
+                    now_ms,
+                )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_striped_put(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: &ProtectionSpec,
+        kind: OpKind,
+        need: usize,
+        full_n: usize,
+        shards: &[Vec<u8>],
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, prot, need)?;
+        let target_count = self.placement_cache[cache_idx].1.len().min(full_n);
+        self.target_addrs_scratch.clear();
+        self.target_addrs_scratch
+            .extend_from_slice(&self.placement_cache[cache_idx].1[..target_count]);
+        let op_id = self.alloc_op_id();
+        let epoch = self.map.map_epoch;
+        let deadline_ms = now_ms.saturating_add(self.timeout_ms);
+
+        let mut slots = Vec::with_capacity(target_count);
+        let mut last_error = String::new();
+        for i in 0..target_count {
+            let addr = self.target_addrs_scratch[i];
+            if let Err(e) = self.ensure_peer(addr) {
+                last_error = e.to_string();
+                continue;
+            }
+            let slot_idx = slots.len();
+            let payload = encode_put_payload(pool_id, chunk_id, &shards[i]);
+            slots.push(OpSlot {
+                addr,
+                state: SlotState::Pending,
+                payload: Some(payload),
+                stream_buf: Vec::new(),
+            });
+            self.peers
+                .get_mut(&addr)
+                .expect("peer initialized")
+                .pending
+                .push_back((op_id, slot_idx));
+        }
+
+        let remaining = slots.len();
+        if remaining < need {
+            self.discard_pending_for(op_id);
+            return Err(SnodeClientError::QuorumNotReached {
+                acked: 0,
+                need,
+                last_error,
+                last_status_code: None,
+            });
+        }
+
+        self.ops.insert(
+            op_id,
+            OpState {
+                kind,
+                op_code: OP_POOL_PUT,
+                chunk_id,
+                epoch,
+                need,
+                full_n,
+                target_count,
+                deadline_ms,
+                shared_payload: Vec::new(),
+                slots,
+                acked: 0,
+                remaining,
+                max_len: 0,
+                degraded: target_count < full_n || remaining < target_count,
+                last_error,
+                last_status_code: None,
+                priority_rpc_error: None,
+                not_found_error: None,
+                versioned_reads: Vec::new(),
+                range_best: None,
+                ec_shards: Vec::new(),
+            },
+        );
+        self.flush_op_peers(op_id, now_ms);
+        Ok(op_id)
     }
 
     /// Submit a replicated byte-range GET (`OP_POOL_GET_RANGE`).
@@ -607,6 +708,21 @@ impl AsyncSnodeClient {
                     now_ms,
                 )
             }
+            ProtectionSpec::UniformLrc { k, l, g, .. } => {
+                let need = k as usize;
+                let full_n = k as usize + l as usize + g as usize;
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::GetUlrc { k, l, g },
+                    OP_POOL_GET,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
         }
     }
 
@@ -667,6 +783,21 @@ impl AsyncSnodeClient {
                     chunk_id,
                     prot,
                     OpKind::DeleteEc { k, m },
+                    OP_POOL_DELETE,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+            ProtectionSpec::UniformLrc { k, l, g, .. } => {
+                let need = k as usize;
+                let full_n = k as usize + l as usize + g as usize;
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::DeleteUlrc { k, l, g },
                     OP_POOL_DELETE,
                     need,
                     full_n,
@@ -865,6 +996,12 @@ impl AsyncSnodeClient {
             OpKind::GetEc { k, m } | OpKind::DeleteEc { k, m } => {
                 self.placement_cache[cache_idx].1.len().min(k as usize + m as usize)
             }
+            OpKind::GetUlrc { k, l, g } | OpKind::DeleteUlrc { k, l, g } => {
+                self.placement_cache[cache_idx]
+                    .1
+                    .len()
+                    .min(k as usize + l as usize + g as usize)
+            }
             _ => self.placement_cache[cache_idx].1.len(),
         };
         self.target_addrs_scratch.clear();
@@ -909,6 +1046,7 @@ impl AsyncSnodeClient {
 
         let ec_shards = match kind {
             OpKind::GetEc { k, m } => vec![None; k as usize + m as usize],
+            OpKind::GetUlrc { k, l, g } => vec![None; k as usize + l as usize + g as usize],
             _ => Vec::new(),
         };
 
@@ -1201,6 +1339,62 @@ impl AsyncSnodeClient {
         if let Some(outcome) = term {
             self.ops.remove(&op_id);
             out.push(AsyncSnodeCompletion { op_id, outcome });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_ulrc_waits_past_linearly_dependent_k_shards_then_decodes() {
+        let (k, l, g) = (4u8, 2u8, 1u8);
+        let codec = UniformCauchyLrcCodec::new(k, l, g).expect("codec");
+        let payload = b"async-client-ulrc-linear-independence-test-payload";
+        let encoded = encode_stripe(&codec, payload).expect("encode");
+
+        let mut op = OpState {
+            kind: OpKind::GetUlrc { k, l, g },
+            op_code: OP_POOL_GET,
+            chunk_id: 77,
+            epoch: 1,
+            need: k as usize,
+            full_n: codec.total_shards(),
+            target_count: codec.total_shards(),
+            deadline_ms: 10_000,
+            shared_payload: Vec::new(),
+            slots: Vec::new(),
+            acked: 0,
+            remaining: codec.total_shards(),
+            max_len: 0,
+            degraded: false,
+            last_error: String::new(),
+            last_status_code: None,
+            priority_rpc_error: None,
+            not_found_error: None,
+            versioned_reads: Vec::new(),
+            range_best: None,
+            ec_shards: vec![None; codec.total_shards()],
+        };
+
+        // Group 0 for ULRC(4,2,1) is [0, 1, 4, 5]: 4 shards that XOR to 0 (rank 3 < 4).
+        for idx in [0usize, 1, 4, 5] {
+            op.remaining -= 1;
+            op.apply_ok_reply(Bytes::from(encoded[idx].clone()));
+        }
+        assert_eq!(op.acked, 4);
+        assert!(
+            op.take_terminal(100, 5_000).is_none(),
+            "must wait while remaining shards are in flight when k received shards are dependent"
+        );
+
+        // Once shard 2 arrives (group 1), rank becomes 4 and GetUlrc finishes cleanly.
+        op.remaining -= 1;
+        op.apply_ok_reply(Bytes::from(encoded[2].clone()));
+        match op.take_terminal(100, 5_000) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, payload),
+            other => panic!("expected GetOk, got {other:?}"),
         }
     }
 }

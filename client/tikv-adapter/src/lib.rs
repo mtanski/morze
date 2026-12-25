@@ -86,6 +86,17 @@ fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
             m: *m,
             stripe_unit: *stripe_unit,
         },
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => FsProtectionSpec::UniformLrc {
+            k: *k,
+            l: *l,
+            g: *g,
+            stripe_unit: *stripe_unit,
+        },
     }
 }
 

@@ -314,7 +314,8 @@ pub fn decode_dirent_key(key: &[u8]) -> Option<(InodeId, &str)> {
     Some((parent, name))
 }
 
-/// Parse a protection specification string such as `rep:3:2`, `ec:5:2:4096`, or `ec:8:3:4096`.
+/// Parse a protection specification string such as `rep:3:2`, `ec:5:2:4096`,
+/// `ulrc:24:3:3`, or `ulrc:24:3:3:4096`.
 pub fn parse_protection_spec(spec: &str) -> Result<ProtectionSpec, FsError> {
     let parts: Vec<&str> = spec.split(':').collect();
     let parsed = match parts.as_slice() {
@@ -339,9 +340,46 @@ pub fn parse_protection_spec(spec: &str) -> Result<ProtectionSpec, FsError> {
             })?;
             ProtectionSpec::Ec { k, m, stripe_unit }
         }
+        ["ulrc", k, l, g] => {
+            let k = k
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc k in {spec:?}")))?;
+            let l = l
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc l in {spec:?}")))?;
+            let g = g
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc g in {spec:?}")))?;
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit: 4096,
+            }
+        }
+        ["ulrc", k, l, g, stripe_unit] => {
+            let k = k
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc k in {spec:?}")))?;
+            let l = l
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc l in {spec:?}")))?;
+            let g = g
+                .parse::<u8>()
+                .map_err(|_| FsError::InvalidState(format!("invalid ulrc g in {spec:?}")))?;
+            let stripe_unit = stripe_unit.parse::<u32>().map_err(|_| {
+                FsError::InvalidState(format!("invalid ulrc stripe_unit in {spec:?}"))
+            })?;
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            }
+        }
         _ => {
             return Err(FsError::InvalidState(format!(
-                "invalid protection spec {spec:?}: expected rep:<n>:<w> or ec:<k>:<m>:<stripe_unit>"
+                "invalid protection spec {spec:?}: expected rep:<n>:<w>, ec:<k>:<m>:<stripe_unit>, or ulrc:<k>:<l>:<g>[:<stripe_unit>]"
             )));
         }
     };
@@ -349,11 +387,18 @@ pub fn parse_protection_spec(spec: &str) -> Result<ProtectionSpec, FsError> {
     Ok(parsed)
 }
 
-/// Format a [`ProtectionSpec`] into canonical `rep:<n>:<w>` or `ec:<k>:<m>:<stripe_unit>` form.
+/// Format a [`ProtectionSpec`] into canonical `rep:<n>:<w>`, `ec:<k>:<m>:<stripe_unit>`,
+/// or `ulrc:<k>:<l>:<g>:<stripe_unit>` form.
 pub fn format_protection_spec(spec: &ProtectionSpec) -> String {
     match *spec {
         ProtectionSpec::Replicate { n, w } => format!("rep:{n}:{w}"),
         ProtectionSpec::Ec { k, m, stripe_unit } => format!("ec:{k}:{m}:{stripe_unit}"),
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => format!("ulrc:{k}:{l}:{g}:{stripe_unit}"),
     }
 }
 
@@ -1420,5 +1465,38 @@ impl LsmMetadataStore {
             obsolete_ssts: result.obsolete_ssts,
             deleted_chunk_ids,
         })
+    }
+}
+
+#[cfg(test)]
+mod ulrc_spec_tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_ulrc_protection_spec() {
+        let p1 = parse_protection_spec("ulrc:24:3:3").expect("parse ulrc default stripe_unit");
+        assert_eq!(
+            p1,
+            ProtectionSpec::UniformLrc {
+                k: 24,
+                l: 3,
+                g: 3,
+                stripe_unit: 4096,
+            }
+        );
+        assert_eq!(format_protection_spec(&p1), "ulrc:24:3:3:4096");
+
+        let p2 = parse_protection_spec("ulrc:16:2:3:65536").expect("parse ulrc custom stripe_unit");
+        assert_eq!(
+            p2,
+            ProtectionSpec::UniformLrc {
+                k: 16,
+                l: 2,
+                g: 3,
+                stripe_unit: 65536,
+            }
+        );
+        assert_eq!(format_protection_spec(&p2), "ulrc:16:2:3:65536");
+        assert!(parse_protection_spec("ulrc:16:1:3").is_err());
     }
 }
