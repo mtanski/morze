@@ -23,17 +23,18 @@ use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandle
 use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
-use crate::map::{CnodeCommand, NodeState};
 use crate::capnp_codec::{
-    KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp, LeaseListReq,
-    LeaseListResp,
+    GetMapBody, GetMapReq, GetMapResp, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq,
+    LeaseGetResp, LeaseListReq, LeaseListResp,
 };
+use crate::kv::{KvEntry, LeaseRecord};
+use crate::map::{CnodeCommand, MapDelta, NodeState};
 use crate::raft_store::RedbRaftStorage;
 use crate::state::CnodeState;
 use crate::wire::{
     Anchor, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER, CODE_RAFT_ERR,
     MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
-    OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
+    OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_SNAP_CHUNK, OP_RAFT_STEP, OP_STATUS,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -45,6 +46,20 @@ const SNAPSHOT_INTERVAL: u64 = 2048;
 const MAX_LEASE_MS: u64 = 60_000;
 const MAX_OUTBOUND_QUEUE_PER_PEER: usize = 256;
 const PROPOSAL_CTX_LEN: usize = 24;
+
+const MAX_MAP_DELTAS: usize = 256;
+const MAX_DELTA_RESP_BYTES: usize = 768 * 1024;
+const DEFAULT_MAP_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_MAP_CHUNK_BYTES: usize = 512 * 1024;
+
+const DEFAULT_LIST_LIMIT: usize = 1024;
+const MAX_LIST_PAGE_BYTES: usize = 512 * 1024;
+
+const RAFT_SNAP_CHUNK_BYTES: usize = 512 * 1024;
+const RAFT_SNAP_CHUNK_HEADER_LEN: usize = 32;
+const RAFT_SNAP_STALE_MS: u64 = 30_000;
+const RAFT_SNAP_MAX_INFLIGHT: usize = 8;
+const RAFT_STEP_DIRECT_MAX_BYTES: usize = 768 * 1024;
 
 type ProposalKey = (u64, u64, u64);
 
@@ -113,6 +128,9 @@ enum IncomingReq {
     RaftStep {
         payload: Vec<u8>,
     },
+    RaftSnapChunk {
+        payload: Vec<u8>,
+    },
     Propose {
         peer_key: u64,
         request_id: u64,
@@ -121,6 +139,7 @@ enum IncomingReq {
     GetMap {
         peer_key: u64,
         request_id: u64,
+        payload: Vec<u8>,
     },
     Status {
         peer_key: u64,
@@ -176,6 +195,12 @@ impl RpcHandler for QueueHandler {
                 });
                 HandlerOutcome::Reply(Reply::ok(Vec::new()))
             }
+            OP_RAFT_SNAP_CHUNK => {
+                let _ = self.tx.send(IncomingReq::RaftSnapChunk {
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Reply(Reply::ok(Vec::new()))
+            }
             OP_PROPOSE => {
                 let _ = self.tx.send(IncomingReq::Propose {
                     peer_key: req.peer_key,
@@ -188,6 +213,7 @@ impl RpcHandler for QueueHandler {
                 let _ = self.tx.send(IncomingReq::GetMap {
                     peer_key: req.peer_key,
                     request_id: req.request_id,
+                    payload: req.payload.to_vec(),
                 });
                 HandlerOutcome::Pending
             }
@@ -248,12 +274,18 @@ pub struct CnodeServer {
     id: u64,
     raw_node: RawNode<RedbRaftStorage>,
     state: CnodeState,
+    cached_map_epoch: u64,
+    cached_map_bytes: Vec<u8>,
+    cached_map_valid: bool,
+    map_deltas: VecDeque<MapDelta>,
     server: Session<BatchIoUring>,
     local_addr: SocketAddr,
     incoming_rx: mpsc::Receiver<IncomingReq>,
     peers: HashMap<u64, SocketAddr>,
     peer_clients: HashMap<u64, Session<BatchIoUring>>,
-    outbound_queues: HashMap<u64, VecDeque<Vec<u8>>>,
+    outbound_queues: HashMap<u64, VecDeque<(u8, Vec<u8>)>>,
+    next_snap_transfer_id: u64,
+    snap_reassembler: RaftSnapReassembler,
     pending_proposals: HashMap<ProposalKey, (u64, u64)>,
     next_proposal_id: u64,
     applied_index: u64,
@@ -340,6 +372,7 @@ impl CnodeServer {
         let (incoming_tx, incoming_rx) = mpsc::channel();
         for (op, name) in [
             (OP_RAFT_STEP, "raft_step"),
+            (OP_RAFT_SNAP_CHUNK, "raft_snap_chunk"),
             (OP_PROPOSE, "propose"),
             (OP_GET_MAP, "get_map"),
             (OP_STATUS, "status"),
@@ -387,12 +420,18 @@ impl CnodeServer {
             id: config.id,
             raw_node,
             state,
+            cached_map_epoch: 0,
+            cached_map_bytes: Vec::new(),
+            cached_map_valid: false,
+            map_deltas: VecDeque::new(),
             server,
             local_addr,
             incoming_rx,
             peers,
             peer_clients: HashMap::new(),
             outbound_queues: HashMap::new(),
+            next_snap_transfer_id: 1,
+            snap_reassembler: RaftSnapReassembler::new(),
             pending_proposals: HashMap::new(),
             next_proposal_id: 1,
             applied_index: initial_applied,
@@ -534,11 +573,36 @@ impl CnodeServer {
                         }
                     }
                 }
+                IncomingReq::RaftSnapChunk { payload } => {
+                    if let Some((from_id, assembled)) =
+                        self.snap_reassembler.ingest(&payload, now_ms)
+                    {
+                        if !self.peers.contains_key(&from_id) {
+                            eprintln!(
+                                "cnode-{}: rejecting OP_RAFT_SNAP_CHUNK from unknown peer id {}",
+                                self.id, from_id
+                            );
+                        } else if let Ok(msg) = RaftMessage::decode(assembled.as_slice()) {
+                            if msg.from == from_id {
+                                let _ = self.raw_node.step(msg);
+                            }
+                        }
+                    }
+                }
                 IncomingReq::GetMap {
                     peer_key,
                     request_id,
+                    payload,
                 } => {
-                    let reply = Reply::ok(self.state.map.to_capnp());
+                    let reply = if payload.is_empty() {
+                        // Legacy raw ClusterMap reply for callers sending empty payload.
+                        Reply::ok(self.cached_map_bytes().to_vec())
+                    } else {
+                        match GetMapReq::from_capnp(&payload) {
+                            Ok(req) => Reply::ok(self.build_get_map_resp_bytes(&req)),
+                            Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                        }
+                    };
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
                 IncomingReq::Status {
@@ -574,10 +638,8 @@ impl CnodeServer {
                 } => {
                     let reply = match KvListReq::from_capnp(&payload) {
                         Ok(req) => {
-                            let entries = prefix_range(&self.state.kv, &req.prefix)
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect();
-                            Reply::ok(KvListResp { entries }.to_capnp())
+                            let resp = paginate_kv(&self.state.kv, &req);
+                            Reply::ok(resp.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -604,10 +666,8 @@ impl CnodeServer {
                 } => {
                     let reply = match LeaseListReq::from_capnp(&payload) {
                         Ok(req) => {
-                            let records = prefix_range(&self.state.leases, &req.prefix)
-                                .map(|(_, v)| v.clone())
-                                .collect();
-                            Reply::ok(LeaseListResp { records }.to_capnp())
+                            let resp = paginate_leases(&self.state.leases, &req);
+                            Reply::ok(resp.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -774,6 +834,8 @@ impl CnodeServer {
                 match CnodeState::from_capnp_packed(&s.data) {
                     Ok(restored) => {
                         self.state = restored;
+                        self.cached_map_valid = false;
+                        self.map_deltas.clear();
                         let snap_idx = s.get_metadata().index;
                         self.applied_index = self.applied_index.max(snap_idx);
                         self.last_snapshot_index = self.last_snapshot_index.max(snap_idx);
@@ -855,8 +917,14 @@ impl CnodeServer {
                         None
                     } else {
                         match CnodeCommand::from_capnp_packed(&entry.data) {
-                            Ok(cmd) => match self.state.apply(cmd) {
-                                Ok(epoch) => Some(Reply::ok(epoch.to_le_bytes().to_vec())),
+                            Ok(cmd) => match self.state.apply_with_delta(cmd) {
+                                Ok((epoch, delta_opt)) => {
+                                    if let Some(delta) = delta_opt {
+                                        self.cached_map_valid = false;
+                                        self.record_map_delta(delta);
+                                    }
+                                    Some(Reply::ok(epoch.to_le_bytes().to_vec()))
+                                }
                                 Err(e) => Some(Reply::err_owned(e.wire_code(), e.to_string())),
                             },
                             Err(e) => Some(Reply::err_owned(CODE_INVALID_REQ, e.to_string())),
@@ -960,10 +1028,22 @@ impl CnodeServer {
                 Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr)
             });
             let q = self.outbound_queues.entry(to).or_default();
-            if q.len() >= MAX_OUTBOUND_QUEUE_PER_PEER {
-                q.pop_front();
+            if payload.len() > RAFT_STEP_DIRECT_MAX_BYTES {
+                let transfer_id = self.next_snap_transfer_id;
+                self.next_snap_transfer_id += 1;
+                let chunks = encode_raft_snap_chunks(self.id, transfer_id, &payload);
+                for chunk in chunks {
+                    if q.len() >= MAX_OUTBOUND_QUEUE_PER_PEER {
+                        q.pop_front();
+                    }
+                    q.push_back((OP_RAFT_SNAP_CHUNK, chunk));
+                }
+            } else {
+                if q.len() >= MAX_OUTBOUND_QUEUE_PER_PEER {
+                    q.pop_front();
+                }
+                q.push_back((OP_RAFT_STEP, payload));
             }
-            q.push_back(payload);
         }
         self.flush_outbound(now_ms);
     }
@@ -976,10 +1056,10 @@ impl CnodeServer {
             }
             if let Some(queue) = self.outbound_queues.get_mut(&to) {
                 let mut sent = 0;
-                for payload in queue.iter() {
+                for (op, payload) in queue.iter() {
                     let res = if payload.len() > 8192 {
                         client.submit_stream_idempotent(
-                            OP_RAFT_STEP,
+                            *op,
                             0,
                             0,
                             payload,
@@ -989,7 +1069,7 @@ impl CnodeServer {
                         )
                     } else {
                         client.submit_small(
-                            OP_RAFT_STEP,
+                            *op,
                             0,
                             0,
                             payload,
@@ -1003,7 +1083,7 @@ impl CnodeServer {
                         Err(SubmitError::Handshake | SubmitError::NoCredit) => break,
                         Err(e) => {
                             eprintln!(
-                                "cnode-{}: dropping outbound Raft message to peer {} ({} bytes): {e}",
+                                "cnode-{}: dropping outbound Raft message to peer {} (op={op:#x}, {} bytes): {e}",
                                 self.id,
                                 to,
                                 payload.len()
@@ -1019,6 +1099,81 @@ impl CnodeServer {
             }
         }
         progressed
+    }
+
+    fn cached_map_bytes(&mut self) -> &[u8] {
+        if !self.cached_map_valid || self.cached_map_epoch != self.state.map.map_epoch {
+            self.cached_map_bytes = self.state.map.to_capnp();
+            self.cached_map_epoch = self.state.map.map_epoch;
+            self.cached_map_valid = true;
+        }
+        &self.cached_map_bytes
+    }
+
+    fn record_map_delta(&mut self, delta: MapDelta) {
+        if self
+            .map_deltas
+            .back()
+            .is_some_and(|last| last.to_epoch != delta.from_epoch)
+        {
+            self.map_deltas.clear();
+        }
+        self.map_deltas.push_back(delta);
+        while self.map_deltas.len() > MAX_MAP_DELTAS {
+            self.map_deltas.pop_front();
+        }
+    }
+
+    fn build_get_map_resp_bytes(&mut self, req: &GetMapReq) -> Vec<u8> {
+        let current_epoch = self.state.map.map_epoch;
+        if req.chunk_offset == 0 && req.since_epoch > 0 {
+            if req.since_epoch == current_epoch {
+                return GetMapResp {
+                    map_epoch: current_epoch,
+                    body: GetMapBody::Unchanged,
+                }
+                .to_capnp();
+            }
+            if req.since_epoch < current_epoch {
+                if let Some(deltas) = collect_deltas(&self.map_deltas, req.since_epoch, current_epoch)
+                {
+                    let encoded = GetMapResp {
+                        map_epoch: current_epoch,
+                        body: GetMapBody::Deltas(deltas),
+                    }
+                    .to_capnp();
+                    if encoded.len() <= MAX_DELTA_RESP_BYTES {
+                        return encoded;
+                    }
+                }
+            }
+        }
+
+        let max_chunk = if req.max_chunk_bytes == 0 {
+            DEFAULT_MAP_CHUNK_BYTES
+        } else {
+            (req.max_chunk_bytes as usize).min(MAX_MAP_CHUNK_BYTES)
+        };
+        let requested_offset = if req.expected_epoch != 0 && req.expected_epoch != current_epoch {
+            0
+        } else {
+            req.chunk_offset as usize
+        };
+        let bytes = self.cached_map_bytes();
+        let total_bytes = bytes.len();
+        let offset = requested_offset.min(total_bytes);
+        let end = (offset + max_chunk).min(total_bytes);
+        let has_more = end < total_bytes;
+        GetMapResp {
+            map_epoch: current_epoch,
+            body: GetMapBody::Chunk {
+                offset: offset as u32,
+                total_bytes: total_bytes as u32,
+                has_more,
+                data: bytes[offset..end].to_vec(),
+            },
+        }
+        .to_capnp()
     }
 
     fn complete(&mut self, peer_key: u64, request_id: u64, reply: Reply, now_ms: u64) {
@@ -1090,14 +1245,266 @@ fn parse_proposal_key(ctx: &[u8]) -> Option<ProposalKey> {
     Some((node_id, term, pid))
 }
 
+/// Collect the contiguous delta chain covering `since_epoch ..= target_epoch`.
+/// Returns `None` if any epoch is missing from the ring buffer.
+fn collect_deltas(
+    ring: &VecDeque<MapDelta>,
+    since_epoch: u64,
+    target_epoch: u64,
+) -> Option<Vec<MapDelta>> {
+    if since_epoch >= target_epoch {
+        return None;
+    }
+    let first = ring.front()?;
+    let last = ring.back()?;
+    if first.from_epoch > since_epoch || last.to_epoch != target_epoch {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut expected = since_epoch;
+    for d in ring.iter() {
+        if d.to_epoch <= since_epoch {
+            continue;
+        }
+        if d.from_epoch != expected {
+            return None;
+        }
+        expected = d.to_epoch;
+        out.push(d.clone());
+        if expected == target_epoch {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn pad8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn approx_kv_entry_bytes(key: &str, entry: &KvEntry) -> usize {
+    // Conservative estimate for unpacked Cap'n Proto framing overhead.
+    64 + pad8(key.len() + 1)
+        + pad8(entry.value.len())
+        + entry.lease_key.as_ref().map_or(0, |s| pad8(s.len() + 1))
+}
+
+fn approx_lease_record_bytes(rec: &LeaseRecord) -> usize {
+    64 + pad8(rec.key.len() + 1)
+}
+
+fn paginate_kv(map: &BTreeMap<String, KvEntry>, req: &KvListReq) -> KvListResp {
+    let limit = if req.limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        req.limit as usize
+    };
+    let mut entries = Vec::new();
+    let mut approx_bytes = 64usize;
+    let mut has_more = false;
+    let iter = prefix_range_after(map, &req.prefix, &req.cursor);
+    for (k, v) in iter {
+        let entry_bytes = approx_kv_entry_bytes(k, v);
+        if entries.len() >= limit
+            || (!entries.is_empty() && approx_bytes + entry_bytes > MAX_LIST_PAGE_BYTES)
+        {
+            has_more = true;
+            break;
+        }
+        approx_bytes += entry_bytes;
+        entries.push((k.clone(), v.clone()));
+    }
+    let next_cursor = if has_more {
+        entries
+            .last()
+            .map(|(k, _)| k.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    KvListResp {
+        entries,
+        has_more,
+        next_cursor,
+    }
+}
+
+fn paginate_leases(map: &BTreeMap<String, LeaseRecord>, req: &LeaseListReq) -> LeaseListResp {
+    let limit = if req.limit == 0 {
+        DEFAULT_LIST_LIMIT
+    } else {
+        req.limit as usize
+    };
+    let mut records = Vec::new();
+    let mut approx_bytes = 64usize;
+    let mut has_more = false;
+    let iter = prefix_range_after(map, &req.prefix, &req.cursor);
+    for (_, v) in iter {
+        let rec_bytes = approx_lease_record_bytes(v);
+        if records.len() >= limit
+            || (!records.is_empty() && approx_bytes + rec_bytes > MAX_LIST_PAGE_BYTES)
+        {
+            has_more = true;
+            break;
+        }
+        approx_bytes += rec_bytes;
+        records.push(v.clone());
+    }
+    let next_cursor = if has_more {
+        records.last().map(|r| r.key.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    LeaseListResp {
+        records,
+        has_more,
+        next_cursor,
+    }
+}
+
+/// Split a serialized `RaftMessage` into `OP_RAFT_SNAP_CHUNK` frames.
+fn encode_raft_snap_chunks(from_id: u64, transfer_id: u64, payload: &[u8]) -> Vec<Vec<u8>> {
+    let total_bytes = payload.len();
+    let total_chunks = total_bytes.div_ceil(RAFT_SNAP_CHUNK_BYTES).max(1);
+    let mut out = Vec::with_capacity(total_chunks);
+    for chunk_idx in 0..total_chunks {
+        let start = chunk_idx * RAFT_SNAP_CHUNK_BYTES;
+        let end = (start + RAFT_SNAP_CHUNK_BYTES).min(total_bytes);
+        let slice = &payload[start..end];
+        let mut frame = Vec::with_capacity(RAFT_SNAP_CHUNK_HEADER_LEN + slice.len());
+        frame.extend_from_slice(&from_id.to_le_bytes());
+        frame.extend_from_slice(&transfer_id.to_le_bytes());
+        frame.extend_from_slice(&(chunk_idx as u32).to_le_bytes());
+        frame.extend_from_slice(&(total_chunks as u32).to_le_bytes());
+        frame.extend_from_slice(&(total_bytes as u32).to_le_bytes());
+        frame.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        frame.extend_from_slice(slice);
+        out.push(frame);
+    }
+    out
+}
+
+struct InflightSnapTransfer {
+    total_chunks: u32,
+    total_bytes: usize,
+    received: Vec<bool>,
+    received_count: u32,
+    buf: Vec<u8>,
+    last_updated_ms: u64,
+}
+
+/// Bounded reassembler for chunked `OP_RAFT_SNAP_CHUNK` messages.
+struct RaftSnapReassembler {
+    inflight: HashMap<(u64, u64), InflightSnapTransfer>,
+}
+
+impl RaftSnapReassembler {
+    fn new() -> Self {
+        Self {
+            inflight: HashMap::new(),
+        }
+    }
+
+    fn evict_stale(&mut self, now_ms: u64) {
+        self.inflight
+            .retain(|_, t| now_ms.saturating_sub(t.last_updated_ms) <= RAFT_SNAP_STALE_MS);
+    }
+
+    fn ingest(&mut self, frame: &[u8], now_ms: u64) -> Option<(u64, Vec<u8>)> {
+        self.evict_stale(now_ms);
+        if frame.len() < RAFT_SNAP_CHUNK_HEADER_LEN {
+            return None;
+        }
+        let from_id = u64::from_le_bytes(frame[0..8].try_into().ok()?);
+        let transfer_id = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+        let chunk_idx = u32::from_le_bytes(frame[16..20].try_into().ok()?);
+        let total_chunks = u32::from_le_bytes(frame[20..24].try_into().ok()?);
+        let total_bytes = u32::from_le_bytes(frame[24..28].try_into().ok()?) as usize;
+        let chunk_len = u32::from_le_bytes(frame[28..32].try_into().ok()?) as usize;
+        let data = &frame[RAFT_SNAP_CHUNK_HEADER_LEN..];
+
+        if total_chunks == 0
+            || chunk_idx >= total_chunks
+            || data.len() != chunk_len
+            || data.len() > RAFT_SNAP_CHUNK_BYTES
+        {
+            return None;
+        }
+        let offset = (chunk_idx as usize).checked_mul(RAFT_SNAP_CHUNK_BYTES)?;
+        let end = offset.checked_add(chunk_len)?;
+        if end > total_bytes {
+            return None;
+        }
+
+        let key = (from_id, transfer_id);
+        if !self.inflight.contains_key(&key) {
+            if self.inflight.len() >= RAFT_SNAP_MAX_INFLIGHT {
+                if let Some(oldest_key) = self
+                    .inflight
+                    .iter()
+                    .min_by_key(|(_, t)| t.last_updated_ms)
+                    .map(|(k, _)| *k)
+                {
+                    self.inflight.remove(&oldest_key);
+                }
+            }
+            self.inflight.insert(
+                key,
+                InflightSnapTransfer {
+                    total_chunks,
+                    total_bytes,
+                    received: vec![false; total_chunks as usize],
+                    received_count: 0,
+                    buf: vec![0u8; total_bytes],
+                    last_updated_ms: now_ms,
+                },
+            );
+        }
+
+        let entry = self.inflight.get_mut(&key)?;
+        if entry.total_chunks != total_chunks || entry.total_bytes != total_bytes {
+            self.inflight.remove(&key);
+            return None;
+        }
+        entry.last_updated_ms = now_ms;
+        if !entry.received[chunk_idx as usize] {
+            entry.buf[offset..end].copy_from_slice(data);
+            entry.received[chunk_idx as usize] = true;
+            entry.received_count += 1;
+        }
+        if entry.received_count == entry.total_chunks {
+            let done = self.inflight.remove(&key)?;
+            Some((from_id, done.buf))
+        } else {
+            None
+        }
+    }
+}
+
+/// Iterate over entries in `map` whose keys start with `prefix` and (when
+/// `cursor` is non-empty) are strictly greater than `cursor`.
+fn prefix_range_after<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+    cursor: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> {
+    let start_bound = if !cursor.is_empty() && cursor >= prefix {
+        std::ops::Bound::Excluded(cursor)
+    } else {
+        std::ops::Bound::Included(prefix)
+    };
+    map.range::<str, _>((start_bound, std::ops::Bound::Unbounded))
+        .take_while(move |(k, _)| k.starts_with(prefix))
+}
+
 /// Iterate over entries in `map` whose keys start with `prefix` using
 /// `BTreeMap::range`, avoiding a full linear scan.
+#[cfg(test)]
 fn prefix_range<'a, V>(
     map: &'a BTreeMap<String, V>,
     prefix: &'a str,
 ) -> impl Iterator<Item = (&'a String, &'a V)> {
-    map.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        .take_while(move |(k, _)| k.starts_with(prefix))
+    prefix_range_after(map, prefix, "")
 }
 
 fn unix_now_ms() -> u64 {
@@ -1212,5 +1619,387 @@ mod tests {
                 "expected InvalidData, got {err:?}"
             ),
         }
+    }
+
+    #[test]
+    fn get_map_epoch_cache_delta_and_large_chunked_sync() {
+        use super::{CnodeConfig, CnodeServer, MAX_MAP_CHUNK_BYTES};
+        use crate::capnp_codec::{GetMapBody, GetMapReq, GetMapResp};
+        use crate::map::{
+            ClusterMap, CnodeCommand, DeviceRecord, DeviceState, DriveCaps, FailureDomain,
+        };
+        use crate::wire::{Anchor, AnchorPeer};
+        use diskio::DeviceClass;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_path = std::env::temp_dir().join(format!(
+            "cnode_get_map_scaling_{}_{}.redb",
+            std::process::id(),
+            uniq
+        ));
+        let cfg = CnodeConfig::new(
+            1,
+            Anchor {
+                cluster_uuid: 777,
+                peers: vec![AnchorPeer {
+                    id: 1,
+                    addr: "127.0.0.1:0".to_string(),
+                }],
+                auth_token: None,
+            },
+            data_path.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut srv = CnodeServer::new(cfg).expect("create CnodeServer");
+
+        // Apply 3 topology-changing commands and record their deltas.
+        let apply_cmd = |srv: &mut CnodeServer, cmd: CnodeCommand| {
+            let (_, d) = srv.state.apply_with_delta(cmd).expect("apply cmd");
+            if let Some(delta) = d {
+                srv.cached_map_valid = false;
+                srv.record_map_delta(delta);
+            }
+        };
+
+        let mk_dev = |id: u64| DeviceRecord {
+            device_id: id,
+            udp_port: 9000 + (id as u16 % 1000),
+            caps: DriveCaps {
+                device_class: DeviceClass::Nvme,
+                alloc_unit_bytes: 4 * 1024 * 1024,
+                lanes: 4,
+            },
+            shard_count: 8,
+            capacity_bytes: 1024 * 1024 * 1024,
+            used_bytes: 0,
+            state: DeviceState::In,
+            rdma: None,
+        };
+
+        apply_cmd(
+            &mut srv,
+            CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "10.0.0.1:8000".to_string(),
+                failure_domain: FailureDomain(vec![("rack".to_string(), "r1".to_string())]),
+                devices: vec![mk_dev(10)],
+                lease_until_ms: 5000,
+            },
+        );
+        let epoch1_map = srv.state.map.clone();
+
+        apply_cmd(
+            &mut srv,
+            CnodeCommand::RegisterNode {
+                node_id: 2,
+                addr: "10.0.0.2:8000".to_string(),
+                failure_domain: FailureDomain(vec![("rack".to_string(), "r2".to_string())]),
+                devices: vec![mk_dev(20)],
+                lease_until_ms: 5000,
+            },
+        );
+        apply_cmd(
+            &mut srv,
+            CnodeCommand::SetDeviceState {
+                node_id: 2,
+                device_id: 20,
+                state: DeviceState::Out,
+            },
+        );
+        assert_eq!(srv.state.map.map_epoch, 3);
+
+        // 1. since_epoch == current returns Unchanged.
+        let resp = GetMapResp::from_capnp(&srv.build_get_map_resp_bytes(&GetMapReq {
+            since_epoch: 3,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(resp.map_epoch, 3);
+        assert_eq!(resp.body, GetMapBody::Unchanged);
+
+        // 2. since_epoch == 1 returns multi-epoch delta chain (1 -> 2 -> 3).
+        let resp = GetMapResp::from_capnp(&srv.build_get_map_resp_bytes(&GetMapReq {
+            since_epoch: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(resp.map_epoch, 3);
+        let mut patched = epoch1_map;
+        match resp.body {
+            GetMapBody::Deltas(deltas) => {
+                assert_eq!(deltas.len(), 2);
+                for d in &deltas {
+                    patched.apply_delta(d).unwrap();
+                }
+            }
+            other => panic!("expected Deltas, got {other:?}"),
+        }
+        assert_eq!(patched, srv.state.map);
+
+        // 3. Populate 20,000 simulated drives (>1 MiB serialized ClusterMap)
+        // and verify chunked full-map sync + epoch caching.
+        let mut big_nodes = 0u64;
+        let mut dev_id = 1000u64;
+        for rack in 0..200u64 {
+            let mut devs = Vec::with_capacity(100);
+            for _ in 0..100 {
+                devs.push(mk_dev(dev_id));
+                dev_id += 1;
+            }
+            big_nodes += 1;
+            let _ = srv.state.apply(CnodeCommand::RegisterNode {
+                node_id: 100 + big_nodes,
+                addr: format!("10.1.{rack}.1:8000"),
+                failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{rack}"))]),
+                devices: devs,
+                lease_until_ms: 99_999,
+            });
+        }
+        srv.cached_map_valid = false;
+        let expected_epoch = srv.state.map.map_epoch;
+        let raw_len = srv.cached_map_bytes().len();
+        assert!(
+            raw_len > 1024 * 1024,
+            "expected >1 MiB ClusterMap for 10k drives, got {raw_len} bytes"
+        );
+
+        let mut assembled = Vec::with_capacity(raw_len);
+        let mut offset = 0u32;
+        let mut chunks_seen = 0usize;
+        loop {
+            let resp_bytes = srv.build_get_map_resp_bytes(&GetMapReq {
+                since_epoch: 0,
+                chunk_offset: offset,
+                max_chunk_bytes: 0,
+                expected_epoch: if offset == 0 { 0 } else { expected_epoch },
+            });
+            let resp = GetMapResp::from_capnp(&resp_bytes).unwrap();
+            assert_eq!(resp.map_epoch, expected_epoch);
+            match resp.body {
+                GetMapBody::Chunk {
+                    offset: got_off,
+                    total_bytes,
+                    has_more,
+                    data,
+                } => {
+                    assert_eq!(got_off, offset);
+                    assert_eq!(total_bytes as usize, raw_len);
+                    assert!(data.len() <= MAX_MAP_CHUNK_BYTES);
+                    offset += data.len() as u32;
+                    assembled.extend_from_slice(&data);
+                    chunks_seen += 1;
+                    if !has_more {
+                        break;
+                    }
+                }
+                other => panic!("expected Chunk, got {other:?}"),
+            }
+        }
+        assert!(chunks_seen >= 2, "expected multiple chunks, got {chunks_seen}");
+        assert_eq!(assembled.len(), raw_len);
+        let decoded = ClusterMap::from_capnp(&assembled).expect("decode reassembled ClusterMap");
+        assert_eq!(decoded.map_epoch, expected_epoch);
+        assert_eq!(decoded.nodes.len(), srv.state.map.nodes.len());
+
+        // Mismatched expected_epoch resets cleanly to offset 0.
+        let reset_resp = GetMapResp::from_capnp(&srv.build_get_map_resp_bytes(&GetMapReq {
+            since_epoch: 0,
+            chunk_offset: 512 * 1024,
+            max_chunk_bytes: 0,
+            expected_epoch: expected_epoch - 1,
+        }))
+        .unwrap();
+        match reset_resp.body {
+            GetMapBody::Chunk { offset, .. } => assert_eq!(offset, 0),
+            other => panic!("expected reset Chunk at offset 0, got {other:?}"),
+        }
+
+        drop(srv);
+        let _ = std::fs::remove_file(&data_path);
+    }
+
+    #[test]
+    fn paginate_kv_and_leases_respect_limit_and_byte_budget() {
+        use super::{paginate_kv, paginate_leases, MAX_LIST_PAGE_BYTES};
+        use crate::capnp_codec::{KvListReq, LeaseListReq};
+        use crate::kv::{KvEntry, LeaseRecord};
+        use std::collections::BTreeMap;
+
+        // 1. Count-limited KV pagination.
+        let mut kv = BTreeMap::new();
+        for i in 0..10 {
+            kv.insert(
+                format!("job/{i:02}"),
+                KvEntry {
+                    value: vec![i as u8; 8],
+                    version: i + 1,
+                    lease_key: None,
+                },
+            );
+        }
+        kv.insert(
+            "other/1".to_string(),
+            KvEntry {
+                value: vec![99],
+                version: 1,
+                lease_key: None,
+            },
+        );
+
+        let mut collected = Vec::new();
+        let mut cursor = String::new();
+        let mut pages = 0;
+        loop {
+            let resp = paginate_kv(
+                &kv,
+                &KvListReq {
+                    prefix: "job/".to_string(),
+                    cursor: cursor.clone(),
+                    limit: 3,
+                },
+            );
+            pages += 1;
+            collected.extend(resp.entries);
+            if !resp.has_more {
+                assert!(resp.next_cursor.is_empty());
+                break;
+            }
+            cursor = resp.next_cursor;
+        }
+        assert_eq!(pages, 4);
+        assert_eq!(collected.len(), 10);
+        assert_eq!(collected[0].0, "job/00");
+        assert_eq!(collected[9].0, "job/09");
+
+        // 2. Byte-budgeted KV pagination (20 x 100 KiB = 2 MiB with limit = 0).
+        let mut big_kv = BTreeMap::new();
+        for i in 0..20 {
+            big_kv.insert(
+                format!("blob/{i:02}"),
+                KvEntry {
+                    value: vec![i as u8; 100 * 1024],
+                    version: 1,
+                    lease_key: None,
+                },
+            );
+        }
+        let mut blob_count = 0;
+        let mut cursor = String::new();
+        let mut big_pages = 0;
+        loop {
+            let resp = paginate_kv(
+                &big_kv,
+                &KvListReq {
+                    prefix: "blob/".to_string(),
+                    cursor: cursor.clone(),
+                    limit: 0,
+                },
+            );
+            let encoded_len = resp.to_capnp().len();
+            assert!(
+                encoded_len <= MAX_LIST_PAGE_BYTES,
+                "page exceeded budget: {encoded_len} > {MAX_LIST_PAGE_BYTES}"
+            );
+            big_pages += 1;
+            blob_count += resp.entries.len();
+            if !resp.has_more {
+                break;
+            }
+            cursor = resp.next_cursor;
+        }
+        assert_eq!(blob_count, 20);
+        assert!(big_pages >= 4, "expected >=4 pages for 2 MiB, got {big_pages}");
+
+        // 3. Lease pagination.
+        let mut leases = BTreeMap::new();
+        for i in 0..7 {
+            let key = format!("lease/{i:02}");
+            leases.insert(
+                key.clone(),
+                LeaseRecord {
+                    key,
+                    owner: Some(i),
+                    lease_epoch: 1,
+                    lease_until_ms: 99_999,
+                },
+            );
+        }
+        let mut got_leases = Vec::new();
+        let mut cursor = String::new();
+        let mut lease_pages = 0;
+        loop {
+            let resp = paginate_leases(
+                &leases,
+                &LeaseListReq {
+                    prefix: "lease/".to_string(),
+                    cursor: cursor.clone(),
+                    limit: 3,
+                },
+            );
+            lease_pages += 1;
+            got_leases.extend(resp.records);
+            if !resp.has_more {
+                break;
+            }
+            cursor = resp.next_cursor;
+        }
+        assert_eq!(lease_pages, 3);
+        assert_eq!(got_leases.len(), 7);
+    }
+
+    #[test]
+    fn raft_snapshot_chunking_and_reassembly_roundtrip() {
+        use super::{encode_raft_snap_chunks, RaftSnapReassembler, RAFT_SNAP_STALE_MS};
+        use prost::Message as ProstMessage;
+        use raft::eraftpb::{Message as RaftMessage, MessageType, Snapshot};
+
+        let mut msg = RaftMessage::default();
+        msg.set_msg_type(MessageType::MsgSnapshot);
+        msg.from = 1;
+        msg.to = 2;
+        msg.term = 5;
+        let mut snap = Snapshot::default();
+        snap.mut_metadata().index = 1234;
+        snap.mut_metadata().term = 5;
+        // >1.5 MiB payload exceeding shinkansen::UNIT_BYTES = 1 MiB.
+        snap.data = vec![0xABu8; 1600 * 1024].into();
+        msg.set_snapshot(snap);
+
+        let encoded = msg.encode_to_vec();
+        assert!(encoded.len() > 1500 * 1024);
+
+        let chunks = encode_raft_snap_chunks(1, 42, &encoded);
+        assert!(chunks.len() >= 4, "expected >=4 chunks, got {}", chunks.len());
+
+        let mut reassembler = RaftSnapReassembler::new();
+        let mut result = None;
+        // Deliver out of order and duplicate one chunk.
+        for &idx in &[2usize, 0, 2, 3, 1] {
+            if idx < chunks.len() {
+                if let Some(done) = reassembler.ingest(&chunks[idx], 1000) {
+                    result = Some(done);
+                }
+            }
+        }
+        let (from_id, assembled) = result.expect("reassembly completes");
+        assert_eq!(from_id, 1);
+        assert_eq!(assembled, encoded);
+        let decoded = RaftMessage::decode(assembled.as_slice()).expect("decode RaftMessage");
+        assert_eq!(decoded.get_msg_type(), MessageType::MsgSnapshot);
+        assert_eq!(decoded.get_snapshot().data.len(), 1600 * 1024);
+
+        // Stale transfer eviction after > 30 s.
+        assert!(reassembler.ingest(&chunks[0], 10_000).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+        assert!(reassembler
+            .ingest(&chunks[1], 10_000 + RAFT_SNAP_STALE_MS + 1)
+            .is_none());
+        // Old transfer evicted, new transfer only has chunk 1.
+        assert_eq!(reassembler.inflight.len(), 1);
+        assert!(reassembler.ingest(&chunks[0], 10_000 + RAFT_SNAP_STALE_MS + 2).is_none());
     }
 }

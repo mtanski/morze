@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::kv::{KvEntry, LeaseRecord};
 use crate::map::{
-    ClusterMap, CnodeCommand, DeviceState, MapEpoch, MapError, NodeRecord, NodeState, Pool,
+    ClusterMap, CnodeCommand, DeviceState, MapDelta, MapEpoch, MapError, NodeRecord, NodeState,
+    Pool,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +41,17 @@ impl CnodeState {
     }
 
     pub fn apply(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, MapError> {
+        self.apply_with_delta(cmd).map(|(epoch, _)| epoch)
+    }
+
+    /// Apply a command to the state machine, returning the new `map_epoch` and
+    /// an optional `MapDelta` whenever cluster topology changed.
+    pub fn apply_with_delta(
+        &mut self,
+        cmd: CnodeCommand,
+    ) -> Result<(MapEpoch, Option<MapDelta>), MapError> {
         let mut topology_changed = false;
+        let mut delta = MapDelta::default();
 
         match cmd {
             CnodeCommand::RegisterNode {
@@ -51,17 +62,18 @@ impl CnodeState {
                 lease_until_ms,
             } => {
                 if let Some(existing) = self.map.nodes.get_mut(&node_id) {
+                    let mut node_changed = false;
                     if existing.addr != addr {
                         existing.addr = addr;
-                        topology_changed = true;
+                        node_changed = true;
                     }
                     if existing.failure_domain != failure_domain {
                         existing.failure_domain = failure_domain;
-                        topology_changed = true;
+                        node_changed = true;
                     }
                     if existing.state == NodeState::Down {
                         existing.state = NodeState::Up;
-                        topology_changed = true;
+                        node_changed = true;
                     }
                     existing.lease_until_ms = lease_until_ms;
 
@@ -73,17 +85,21 @@ impl CnodeState {
                             }
                             dev.used_bytes = prev.used_bytes;
                             if *prev != dev {
-                                topology_changed = true;
+                                node_changed = true;
                             }
                         } else {
-                            topology_changed = true;
+                            node_changed = true;
                         }
                         merged_devices.insert(dev.device_id, dev);
                     }
                     if merged_devices.len() != existing.devices.len() {
-                        topology_changed = true;
+                        node_changed = true;
                     }
                     existing.devices = merged_devices;
+                    if node_changed {
+                        topology_changed = true;
+                        delta.upsert_nodes.push(existing.clone());
+                    }
                 } else {
                     let device_map = devices
                         .into_iter()
@@ -97,6 +113,7 @@ impl CnodeState {
                         lease_until_ms,
                         devices: device_map,
                     };
+                    delta.upsert_nodes.push(record.clone());
                     self.map.nodes.insert(node_id, record);
                     topology_changed = true;
                 }
@@ -111,15 +128,20 @@ impl CnodeState {
                     .nodes
                     .get_mut(&node_id)
                     .ok_or(MapError::NodeNotFound(node_id))?;
+                let mut node_changed = false;
                 if node.state == NodeState::Down {
                     node.state = NodeState::Up;
-                    topology_changed = true;
+                    node_changed = true;
                 }
                 node.lease_until_ms = lease_until_ms;
                 for (device_id, used_bytes) in device_used {
                     if let Some(dev) = node.devices.get_mut(&device_id) {
                         dev.used_bytes = used_bytes;
                     }
+                }
+                if node_changed {
+                    topology_changed = true;
+                    delta.upsert_nodes.push(node.clone());
                 }
                 // Routine heartbeats do NOT bump map_epoch unless state flipped Down -> Up.
             }
@@ -128,6 +150,7 @@ impl CnodeState {
                     if node.state == NodeState::Up && node.lease_until_ms <= now_ms {
                         node.state = NodeState::Down;
                         topology_changed = true;
+                        delta.upsert_nodes.push(node.clone());
                     }
                 }
                 // KV lease expiry does NOT alter cluster topology or placement,
@@ -143,6 +166,7 @@ impl CnodeState {
                 if node.state != state {
                     node.state = state;
                     topology_changed = true;
+                    delta.upsert_nodes.push(node.clone());
                 }
             }
             CnodeCommand::SetDeviceState {
@@ -162,6 +186,7 @@ impl CnodeState {
                 if dev.state != state {
                     dev.state = state;
                     topology_changed = true;
+                    delta.upsert_nodes.push(node.clone());
                 }
             }
             CnodeCommand::CreatePool {
@@ -192,15 +217,14 @@ impl CnodeState {
                 {
                     return Err(MapError::DefaultProtectionNotAllowed);
                 }
-                self.map.pools.insert(
+                let pool = Pool {
                     pool_id,
-                    Pool {
-                        pool_id,
-                        name,
-                        policy,
-                        pg_count,
-                    },
-                );
+                    name,
+                    policy,
+                    pg_count,
+                };
+                delta.upsert_pools.push(pool.clone());
+                self.map.pools.insert(pool_id, pool);
                 topology_changed = true;
             }
             CnodeCommand::SetActingOverride {
@@ -211,11 +235,15 @@ impl CnodeState {
                 if !self.map.pools.contains_key(&pool_id) {
                     return Err(MapError::PoolNotFound(pool_id));
                 }
+                delta
+                    .upsert_acting_overrides
+                    .push((pool_id, pg_id, devices.clone()));
                 self.map.acting_overrides.insert((pool_id, pg_id), devices);
                 topology_changed = true;
             }
             CnodeCommand::ClearActingOverride { pool_id, pg_id } => {
                 if self.map.acting_overrides.remove(&(pool_id, pg_id)).is_some() {
+                    delta.remove_acting_overrides.push((pool_id, pg_id));
                     topology_changed = true;
                 }
             }
@@ -249,8 +277,12 @@ impl CnodeState {
         }
 
         if topology_changed {
+            delta.from_epoch = self.map.map_epoch;
             self.map.map_epoch += 1;
+            delta.to_epoch = self.map.map_epoch;
+            Ok((self.map.map_epoch, Some(delta)))
+        } else {
+            Ok((self.map.map_epoch, None))
         }
-        Ok(self.map.map_epoch)
     }
 }
