@@ -80,7 +80,7 @@ full window returns `SubmitError::NoCredit`.
 | `peer_max_streams` | count | 64 | `>= 1` | Concurrent streaming RPCs per peer. Excess streams return `RESOURCE_EXHAUSTED` (0x0FF3). |
 | `peer_max_pending` | count | 64 | `>= 1` | Deferred requests one peer may pin. Excess requests return `RESOURCE_EXHAUSTED`. |
 | `max_outstanding_smalls` | count | 32 | `>= 1` | Hard ceiling on un-replied small requests per session. Sizes the dedup ring. |
-| `max_tracked_peers` | peers | 4096 | `>= 1` | Per-peer state table bound. Evicts the least-active idle peer; drops new peers if all hold state. |
+| `max_tracked_peers` | peers | 16384 | `>= 1` | Per-peer state table bound. Evicts the least-active idle peer; drops new peers if all hold state. |
 | `pool_bytes` | bytes | 1 GiB | `>= SLOT_BYTES_BLK + SLOT_BYTES_LAT` | Total frame-pool RAM. Slots commit on first use and account real datagram length. |
 | `grant_bytes_max` | bytes | 16 MiB | `>= UNIT_BYTES * GRANT_MIN_UNITS` | Client memory for one stream's outstanding units. Re-granted once half is delivered. |
 | `window_bytes_blk` | bytes | 16 MiB | `>= FRAME_BYTES_MAX + 72` | Server bulk window: sent-but-unreleased streaming fragment bytes across all streams. Separate from the latency window. |

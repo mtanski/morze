@@ -633,6 +633,7 @@ impl<B: Bearer> Session<B> {
         let mut session = Self::base(bearer, budget);
         session.handshake = HandshakeState::Established;
         session.direction = Direction::Server;
+        session.next_session_id = handshake::fresh_server_session_seed(0, 1);
         session
     }
 
@@ -642,7 +643,7 @@ impl<B: Bearer> Session<B> {
     pub fn set_lane_steering(&mut self, lane_id: usize, lane_count: usize) {
         let stride = lane_count.max(1) as u32;
         self.lane_stride = stride;
-        self.next_session_id = stride.wrapping_add(lane_id as u32);
+        self.next_session_id = handshake::fresh_server_session_seed(lane_id, stride);
     }
 
     /// Client side: set the target lane encoded in the initial `HELLO`

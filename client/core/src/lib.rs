@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use shinkansen::bearer::BatchIoUring;
+use shinkansen::bearer::{BatchIoUring, Bearer, MuxBearer};
 use shinkansen::client::session::SubmitError;
 use shinkansen::client::Session;
 use shinkansen::config::Limits;
@@ -130,10 +130,43 @@ pub fn open_udp_session(
     Ok(session)
 }
 
+/// Bind a shared [`BatchIoUring`] UDP bearer wrapped in a [`MuxBearer`]
+/// matching the family and loopback scope of `target`.
+pub fn bind_mux_bearer(
+    target: SocketAddr,
+    frame_size: usize,
+) -> io::Result<MuxBearer<BatchIoUring>> {
+    let bind_addr = bind_addr_for(target);
+    let bearer = BatchIoUring::bind(bind_addr, frame_size)?;
+    Ok(MuxBearer::new(bearer))
+}
+
+/// Open a Shinkansen client [`Session`] over a fresh slot of an existing
+/// [`MuxBearer`], optionally pinning its target lane.
+pub fn open_mux_session(
+    mux: &MuxBearer<BatchIoUring>,
+    target: SocketAddr,
+    max_inflight: usize,
+    mtu: usize,
+    lane_id: Option<usize>,
+) -> Session<MuxBearer<BatchIoUring>> {
+    let mut session = Session::client(mux.slot(), Budget::new(max_inflight, mtu), target);
+    let mut limits = Limits::default();
+    limits.max_outstanding_smalls = 256;
+    limits
+        .validate()
+        .expect("default limits with max_outstanding_smalls=256 are valid");
+    session.set_limits(limits);
+    if let Some(lane) = lane_id {
+        session.set_target_lane(lane);
+    }
+    session
+}
+
 /// Submit a single Shinkansen RPC on `session` and poll until completion,
 /// error, or timeout using a spin/yield/sleep backoff loop.
-pub fn poll_call(
-    session: &mut Session<BatchIoUring>,
+pub fn poll_call<B: Bearer>(
+    session: &mut Session<B>,
     op: u8,
     tenant: u64,
     epoch: u64,

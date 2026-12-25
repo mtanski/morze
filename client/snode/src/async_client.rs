@@ -1,6 +1,7 @@
 //! Non-blocking, sans-sleep async client for pool-aware `snode` RPCs.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 
 use bytes::Bytes;
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
@@ -8,15 +9,15 @@ use cnode::placement::chunk_pg;
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
 use morze_ec::{decode_stripe, encode_stripe, parse_shard_header, RsCodec};
-use shinkansen::bearer::BatchIoUring;
+use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::session::SubmitError;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply, CODE_NOT_FOUND};
 
 use crate::{
     decode_u64_reply, decode_versioned_offset, encode_key_payload, encode_put_payload,
-    full_replica_count, initial_write_seq, open_session, place_chunk_or_degraded, read_quorum,
-    resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
+    full_replica_count, initial_write_seq, open_shared_session, place_chunk_or_degraded,
+    read_quorum, resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
     write_key_payload, write_quorum, write_versioned_put_payload, PlacementCacheKey, SessionKey,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS,
     OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL,
@@ -47,7 +48,7 @@ pub enum AsyncSnodeOutcome {
 }
 
 struct PeerState {
-    session: Session<BatchIoUring>,
+    session: Session<MuxBearer<BatchIoUring>>,
     pending: VecDeque<(AsyncSnodeOpId, usize)>,
     in_flight: HashMap<u64, (AsyncSnodeOpId, usize)>,
 }
@@ -298,11 +299,13 @@ impl OpState {
 
 /// Non-blocking, single-threaded, sans-sleep client for pool-aware `snode` RPCs.
 ///
-/// Owns one lazily opened `shinkansen::Session<BatchIoUring>` per `(addr, lane)`
-/// peer, queues sends across `SubmitError::Handshake` / `SubmitError::NoCredit`,
-/// and completes operations via [`AsyncSnodeClient::poll`].
+/// Owns one lazily opened `shinkansen::Session<MuxBearer<BatchIoUring>>` per
+/// `(addr, lane)` peer sharing a single `BatchIoUring` socket per bind scope,
+/// queues sends across `SubmitError::Handshake` / `SubmitError::NoCredit`, and
+/// completes operations via [`AsyncSnodeClient::poll`].
 pub struct AsyncSnodeClient {
     map: ClusterMap,
+    mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
     peers: HashMap<SessionKey, PeerState>,
     ops: HashMap<AsyncSnodeOpId, OpState>,
     timeout_ms: u64,
@@ -334,6 +337,7 @@ impl AsyncSnodeClient {
         let map_epoch = map.map_epoch;
         Self {
             map,
+            mux_bearers: HashMap::new(),
             peers: HashMap::new(),
             ops: HashMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -384,6 +388,16 @@ impl AsyncSnodeClient {
     /// Number of currently in-flight operations.
     pub fn in_flight(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Number of shared `BatchIoUring` bearers currently bound by this client.
+    pub fn shared_bearer_count(&self) -> usize {
+        self.mux_bearers.len()
+    }
+
+    /// Number of open peer sessions multiplexed across the shared bearer(s).
+    pub fn peer_session_count(&self) -> usize {
+        self.peers.len()
     }
 
     /// Submit a replicated raw append (`OP_POOL_APPEND`).
@@ -800,7 +814,12 @@ impl AsyncSnodeClient {
 
     fn ensure_peer(&mut self, addr: SessionKey) -> Result<(), SnodeClientError> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.peers.entry(addr) {
-            let session = open_session(addr.0, addr.1, self.port_per_lane)?;
+            let session = open_shared_session(
+                &mut self.mux_bearers,
+                addr.0,
+                addr.1,
+                self.port_per_lane,
+            )?;
             e.insert(PeerState {
                 session,
                 pending: VecDeque::new(),
