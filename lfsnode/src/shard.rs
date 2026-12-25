@@ -112,6 +112,13 @@ impl ShardEngine {
             .unwrap_or(0)
     }
 
+    /// Update the shard's active lease epoch after a lease renewal.
+    pub fn set_lease_epoch(&mut self, lease_epoch: u64) {
+        self.lease_epoch = lease_epoch;
+        // Note: morze_log::LogWriter::epoch is currently private with no setter
+        // in blocks/log/src/writer.rs (outside owned files).
+    }
+
     /// Acquire a lease for `shard_id` via `cnode`, open the shard's `morze-log`
     /// WAL (sealing prior unsealed segments and reconciling torn tails), load
     /// the latest checkpoint chunk if present, and replay WAL records.
@@ -246,7 +253,15 @@ impl ShardEngine {
             let records = reader
                 .read_from(standby.applied_lsn, usize::MAX, &chunk_store)
                 .map_err(map_log_err)?;
+            let mut max_epoch = standby.lease_epoch;
             for rec in records {
+                if rec.epoch < max_epoch {
+                    continue;
+                }
+                if rec.lsn < standby.applied_lsn {
+                    continue;
+                }
+                max_epoch = rec.epoch;
                 let op: WalOp = crate::disk_codec::decode_wal_op_packed(&rec.payload)?;
                 standby.apply_op(&op)?;
                 standby.applied_lsn = rec.lsn + 1;
@@ -403,7 +418,15 @@ impl ShardEngine {
             let records = reader
                 .read_from(start_lsn, usize::MAX, &chunk_store)
                 .map_err(map_log_err)?;
+            let mut max_epoch = 0u64;
             for rec in records {
+                if rec.epoch < max_epoch {
+                    continue;
+                }
+                if rec.lsn < engine.applied_lsn {
+                    continue;
+                }
+                max_epoch = rec.epoch;
                 let op: WalOp = crate::disk_codec::decode_wal_op_packed(&rec.payload)?;
                 engine.apply_op(&op)?;
                 engine.applied_lsn = rec.lsn + 1;
@@ -1328,5 +1351,238 @@ impl ShardEngine {
             let _ = store.delete_chunk(self.meta_pool_id, chunk);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use crate::model::FsProtectionSpec;
+    use crate::traits::StoreError;
+    use morze_log::codec::encode_into;
+    use morze_log::SegmentMeta;
+
+    #[derive(Default)]
+    struct MemStore {
+        chunks: RefCell<HashMap<(PoolId, ChunkId), Vec<u8>>>,
+    }
+
+    impl ShardStore for MemStore {
+        fn put_chunk(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            data: &[u8],
+        ) -> Result<(), StoreError> {
+            self.chunks
+                .borrow_mut()
+                .insert((pool_id, chunk_id), data.to_vec());
+            Ok(())
+        }
+
+        fn append_chunk(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<u64, StoreError> {
+            let mut map = self.chunks.borrow_mut();
+            let entry = map.entry((pool_id, chunk_id)).or_default();
+            let actual = entry.len() as u64;
+            if offset != actual {
+                return Err(StoreError::OffsetMismatch {
+                    expected: offset,
+                    got: actual,
+                });
+            }
+            entry.extend_from_slice(data);
+            Ok(entry.len() as u64)
+        }
+
+        fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError> {
+            self.chunks
+                .borrow()
+                .get(&(pool_id, chunk_id))
+                .cloned()
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })
+        }
+
+        fn get_range(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, StoreError> {
+            let map = self.chunks.borrow();
+            let buf = map
+                .get(&(pool_id, chunk_id))
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })?;
+            let start = (offset as usize).min(buf.len());
+            let end = start.saturating_add(len).min(buf.len());
+            Ok(buf[start..end].to_vec())
+        }
+
+        fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
+            self.chunks.borrow_mut().remove(&(pool_id, chunk_id));
+            Ok(())
+        }
+
+        fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            let map = self.chunks.borrow();
+            let buf = map
+                .get(&(pool_id, chunk_id))
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })?;
+            Ok(buf.len() as u64)
+        }
+
+        fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            self.seal_chunk(pool_id, chunk_id)
+        }
+
+        fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
+            Ok(self
+                .chunks
+                .borrow()
+                .keys()
+                .filter(|(p, _)| *p == pool_id)
+                .map(|(_, c)| *c)
+                .collect())
+        }
+    }
+
+    fn append_wal_frame(buf: &mut Vec<u8>, epoch: u64, lsn: u64, op: &WalOp) {
+        let payload = crate::disk_codec::encode_wal_op_packed(op).unwrap();
+        encode_into(buf, epoch, lsn, &payload).unwrap();
+    }
+
+    #[test]
+    fn replay_skips_duplicate_lsn_across_two_segments_no_duplicate_extent() {
+        let store = MemStore::default();
+        let pool_id = 1;
+        let create_op = WalOp::Create {
+            parent: 1,
+            name: "f".into(),
+            inode: 2,
+            meta: InodeMeta::new(0, 0, 0o644, 1),
+            settings: None,
+        };
+        let ext_op = WalOp::CommitRollingAppend {
+            inode: 2,
+            extent: FileExtent {
+                file_offset: 0,
+                len: 4096,
+                pool_id,
+                chunk_id: 900,
+                chunk_offset: 0,
+                protection: FsProtectionSpec::default_r3(),
+                sealed: true,
+            },
+            new_size: 4096,
+            now_ms: 2,
+        };
+
+        let mut seg0 = Vec::new();
+        append_wal_frame(&mut seg0, 1, 0, &create_op);
+        append_wal_frame(&mut seg0, 1, 1, &ext_op);
+
+        // Segment 1 erroneously repeats LSN 1 with the same extent append.
+        let mut seg1 = Vec::new();
+        append_wal_frame(&mut seg1, 1, 1, &ext_op);
+
+        store.put_chunk(pool_id, 10, &seg0).unwrap();
+        store.put_chunk(pool_id, 11, &seg1).unwrap();
+
+        let manifest = LogManifest {
+            log_name: shard_log_name(1),
+            epoch: 1,
+            next_seg_id: 2,
+            trimmed_lsn: 0,
+            segments: vec![
+                SegmentMeta {
+                    seg_id: 0,
+                    pool_id,
+                    chunk_id: 10,
+                    start_lsn: 0,
+                    end_lsn: Some(1),
+                    byte_len: seg0.len() as u64,
+                    sealed: true,
+                },
+                SegmentMeta {
+                    seg_id: 1,
+                    pool_id,
+                    chunk_id: 11,
+                    start_lsn: 1,
+                    end_lsn: Some(1),
+                    byte_len: seg1.len() as u64,
+                    sealed: true,
+                },
+            ],
+        };
+
+        let engine =
+            ShardEngine::replay_readonly_manifest(1, 1, pool_id, None, Some(&manifest), 2, 100, &store)
+                .unwrap();
+        let inode = engine.inodes.get(&2).expect("file inode 2 must exist");
+        assert_eq!(
+            inode.extents.len(),
+            1,
+            "duplicate LSN must not duplicate extent"
+        );
+        assert_eq!(engine.applied_lsn, 2);
+    }
+
+    #[test]
+    fn replay_fences_stale_epoch_records() {
+        let store = MemStore::default();
+        let pool_id = 1;
+        let create_ok = WalOp::Create {
+            parent: 1,
+            name: "ok".into(),
+            inode: 2,
+            meta: InodeMeta::new(0, 0, 0o644, 1),
+            settings: None,
+        };
+        let create_zombie = WalOp::Create {
+            parent: 1,
+            name: "zombie".into(),
+            inode: 3,
+            meta: InodeMeta::new(0, 0, 0o644, 2),
+            settings: None,
+        };
+
+        let mut seg0 = Vec::new();
+        append_wal_frame(&mut seg0, 2, 0, &create_ok);
+        append_wal_frame(&mut seg0, 1, 1, &create_zombie);
+        store.put_chunk(pool_id, 20, &seg0).unwrap();
+
+        let manifest = LogManifest {
+            log_name: shard_log_name(1),
+            epoch: 2,
+            next_seg_id: 1,
+            trimmed_lsn: 0,
+            segments: vec![SegmentMeta {
+                seg_id: 0,
+                pool_id,
+                chunk_id: 20,
+                start_lsn: 0,
+                end_lsn: Some(1),
+                byte_len: seg0.len() as u64,
+                sealed: true,
+            }],
+        };
+
+        let engine =
+            ShardEngine::replay_readonly_manifest(1, 1, pool_id, None, Some(&manifest), 2, 100, &store)
+                .unwrap();
+        assert!(engine.inodes.contains_key(&2));
+        assert!(
+            !engine.inodes.contains_key(&3),
+            "stale-epoch zombie frame must be fenced at replay"
+        );
     }
 }

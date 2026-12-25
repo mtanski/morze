@@ -494,3 +494,25 @@ fn w1_1_cow_flush_guards_inflight_wal_and_restores_wal_state_on_abort() {
     assert_eq!(fetch_get(&mut recovered, &disk, b"k2"), Some(b"v2".to_vec()));
     assert_eq!(fetch_get(&mut recovered, &disk, b"k3"), Some(b"v3".to_vec()));
 }
+
+#[test]
+fn n1_scan_wal_skips_leading_checkpoint_seq_frame() {
+    let mut wal = vec![0u8; 3 * PAGE_SIZE];
+
+    // Poisoned image: start_off=0 still points at frame seq == checkpoint_seq (10),
+    // followed by seq=11 and seq=12.
+    let f10 = encode_batch(10, &[WalOp::Put(b"ckpt".to_vec(), b"old".to_vec())]);
+    let f11 = encode_batch(11, &[WalOp::Put(b"k11".to_vec(), b"v11".to_vec())]);
+    let f12 = encode_batch(12, &[WalOp::Put(b"k12".to_vec(), b"v12".to_vec())]);
+
+    wal[0..PAGE_SIZE].copy_from_slice(&f10);
+    wal[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&f11);
+    wal[2 * PAGE_SIZE..3 * PAGE_SIZE].copy_from_slice(&f12);
+
+    let (frames, last_seq, tail_off) = scan_wal(&wal, 0, 10);
+    assert_eq!(last_seq, 12);
+    assert_eq!(tail_off, 0);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].0, 11);
+    assert_eq!(frames[1].0, 12);
+}
