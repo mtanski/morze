@@ -224,7 +224,11 @@ impl GpuMrPool {
     /// `tensor.data_ptr()`), use [`Self::with_transient`] or call
     /// [`Self::evict`] immediately after the operation completes (including on
     /// error).
-    pub fn register<B: RdmaBackend>(
+    /// # Safety
+    /// `dev_ptr` must reference at least `len` valid, mapped bytes that remain
+    /// alive for as long as the entry is cached in the pool (or until `evict` /
+    /// `deregister_all` is called).
+    pub unsafe fn register<B: RdmaBackend>(
         &mut self,
         backend: &mut B,
         cuda: Option<&CudaDriver>,
@@ -235,6 +239,9 @@ impl GpuMrPool {
             return Err(GpuRdmaError::InvalidArgument(
                 "dev_ptr must be non-null and len > 0".into(),
             ));
+        }
+        if let Some(c) = cuda {
+            c.ensure_device_pointer(dev_ptr)?;
         }
 
         let key = (dev_ptr, len);
@@ -318,7 +325,11 @@ impl GpuMrPool {
 
     /// Register `[dev_ptr, dev_ptr + len)` for a single operation, invoke `f`,
     /// and evict/deregister any direct MR before returning (including on error).
-    pub fn with_transient<B, R, F>(
+    ///
+    /// # Safety
+    /// `dev_ptr` must reference at least `len` valid, mapped bytes for the
+    /// duration of `f`.
+    pub unsafe fn with_transient<B, R, F>(
         &mut self,
         backend: &mut B,
         cuda: Option<&CudaDriver>,
@@ -377,18 +388,21 @@ mod tests {
         // Fill pool with 4 registrations: ptrs[0..4].
         let mut rkeys = Vec::new();
         for &ptr in &ptrs[0..4] {
-            let slice = pool.register(&mut backend, None, ptr, 64).unwrap();
+            // SAFETY: `bufs` stays alive and unmodified for the duration of the test.
+            let slice = unsafe { pool.register(&mut backend, None, ptr, 64) }.unwrap();
             rkeys.push(slice.rkey);
         }
         assert_eq!(pool.len(), 4);
 
         // Reference ptrs[0] so it gets a second chance under CLOCK.
-        let hit = pool.register(&mut backend, None, ptrs[0], 64).unwrap();
+        // SAFETY: `bufs` stays alive for the duration of the test.
+        let hit = unsafe { pool.register(&mut backend, None, ptrs[0], 64) }.unwrap();
         assert_eq!(hit.rkey, rkeys[0]);
 
         // Insert ptrs[4]: CLOCK skips referenced ptrs[0] (clearing its bit)
         // and evicts unreferenced ptrs[1].
-        let _ = pool.register(&mut backend, None, ptrs[4], 64).unwrap();
+        // SAFETY: `bufs` stays alive for the duration of the test.
+        let _ = unsafe { pool.register(&mut backend, None, ptrs[4], 64) }.unwrap();
         assert_eq!(pool.len(), 4);
         assert!(
             pool.entries.contains_key(&(ptrs[0], 64)),
@@ -403,9 +417,11 @@ mod tests {
         assert!(pool.entries.contains_key(&(ptrs[4], 64)));
 
         // Re-reference ptrs[0] and insert ptrs[5]; ptrs[2] should be evicted next.
-        let hit2 = pool.register(&mut backend, None, ptrs[0], 64).unwrap();
+        // SAFETY: `bufs` stays alive for the duration of the test.
+        let hit2 = unsafe { pool.register(&mut backend, None, ptrs[0], 64) }.unwrap();
         assert_eq!(hit2.rkey, rkeys[0]);
-        let _ = pool.register(&mut backend, None, ptrs[5], 64).unwrap();
+        // SAFETY: `bufs` stays alive for the duration of the test.
+        let _ = unsafe { pool.register(&mut backend, None, ptrs[5], 64) }.unwrap();
         assert!(pool.entries.contains_key(&(ptrs[0], 64)));
         assert!(!pool.entries.contains_key(&(ptrs[2], 64)));
 

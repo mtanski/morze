@@ -239,8 +239,8 @@ fn affinity_selects_closest_rdma_device_by_pci_topology() {
 fn strict_mode_fails_loudly_without_direct_rdma() {
     let mut backend = NoDirectRdmaMock::new();
     let mut pool = GpuMrPool::new(GpuRdmaMode::Strict);
-    let err = pool
-        .register(&mut backend, None, 0xdead_beef, 4096)
+    // SAFETY: NoDirectRdmaMock rejects registration without dereferencing the pointer.
+    let err = unsafe { pool.register(&mut backend, None, 0xdead_beef, 4096) }
         .expect_err("Strict mode must fail when dmabuf and peermem are unavailable");
     assert!(
         matches!(err, GpuRdmaError::UnsupportedDirectRdma(_)),
@@ -253,8 +253,8 @@ fn strict_mode_fails_loudly_without_direct_rdma() {
 fn allow_host_staging_marks_host_staged() {
     let mut backend = NoDirectRdmaMock::new();
     let mut pool = GpuMrPool::new(GpuRdmaMode::AllowHostStaging);
-    let slice = pool
-        .register(&mut backend, None, 0x1000_0000, 4096)
+    // SAFETY: NoDirectRdmaMock rejects registration without dereferencing the pointer.
+    let slice = unsafe { pool.register(&mut backend, None, 0x1000_0000, 4096) }
         .expect("AllowHostStaging must succeed with explicit HostStaged marker");
     assert_eq!(slice.kind, GpuRegistrationKind::HostStaged);
     assert_eq!(slice.dev_ptr, 0x1000_0000);
@@ -263,9 +263,8 @@ fn allow_host_staging_marks_host_staged() {
     assert!(pool.is_empty(), "HostStaged entries must never be cached");
 
     // Second lookup also returns HostStaged without populating the cache.
-    let second = pool
-        .register(&mut backend, None, 0x1000_0000, 4096)
-        .unwrap();
+    // SAFETY: NoDirectRdmaMock rejects registration without dereferencing the pointer.
+    let second = unsafe { pool.register(&mut backend, None, 0x1000_0000, 4096) }.unwrap();
     assert_eq!(second, slice);
     assert!(pool.is_empty());
     pool.deregister_all(&mut backend).unwrap();
@@ -283,15 +282,18 @@ fn pool_evict_and_bounded_capacity() {
     let p2 = b2.as_ptr() as u64;
     let p3 = b3.as_ptr() as u64;
 
-    let s1 = pool.register(&mut backend, None, p1, b1.len()).unwrap();
+    // SAFETY: `b1`, `b2`, `b3` remain alive and unmoved for the duration of the test.
+    let s1 = unsafe { pool.register(&mut backend, None, p1, b1.len()) }.unwrap();
     assert_eq!(s1.kind, GpuRegistrationKind::Peermem);
     assert_eq!(pool.len(), 1);
 
-    let _s2 = pool.register(&mut backend, None, p2, b2.len()).unwrap();
+    // SAFETY: `b2` remains alive and unmoved for the duration of the test.
+    let _s2 = unsafe { pool.register(&mut backend, None, p2, b2.len()) }.unwrap();
     assert_eq!(pool.len(), 2);
 
     // Overflowing capacity evicts the oldest entry (p1) while keeping len == 2.
-    let _s3 = pool.register(&mut backend, None, p3, b3.len()).unwrap();
+    // SAFETY: `b3` remains alive and unmoved for the duration of the test.
+    let _s3 = unsafe { pool.register(&mut backend, None, p3, b3.len()) }.unwrap();
     assert_eq!(pool.len(), 2);
     assert!(!pool.evict(&mut backend, p1, b1.len()).unwrap());
     assert!(pool.evict(&mut backend, p2, b2.len()).unwrap());
@@ -308,23 +310,27 @@ fn transient_direct_mr_evicted_on_success_and_error() {
     let buf = vec![42u8; 4096];
     let ptr = buf.as_ptr() as u64;
 
-    let kind = pool
-        .with_transient(&mut backend, None, ptr, buf.len(), |slice| {
+    // SAFETY: `buf` remains alive and unmoved for the duration of `with_transient`.
+    let kind = unsafe {
+        pool.with_transient(&mut backend, None, ptr, buf.len(), |slice| {
             assert_eq!(slice.kind, GpuRegistrationKind::Peermem);
             assert_ne!(slice.rkey, 0);
             Ok(slice.kind)
         })
-        .unwrap();
+    }
+    .unwrap();
     assert_eq!(kind, GpuRegistrationKind::Peermem);
     assert!(pool.is_empty(), "transient MR must be evicted on success");
     assert!(!pool.evict(&mut backend, ptr, buf.len()).unwrap());
 
-    let err = pool
-        .with_transient::<_, (), _>(&mut backend, None, ptr, buf.len(), |slice| {
+    // SAFETY: `buf` remains alive and unmoved for the duration of `with_transient`.
+    let err = unsafe {
+        pool.with_transient::<_, (), _>(&mut backend, None, ptr, buf.len(), |slice| {
             assert_eq!(slice.kind, GpuRegistrationKind::Peermem);
             Err(GpuRdmaError::InvalidArgument("injected op failure".into()))
         })
-        .expect_err("op error must propagate");
+    }
+    .expect_err("op error must propagate");
     assert!(matches!(err, GpuRdmaError::InvalidArgument(_)));
     assert!(pool.is_empty(), "transient MR must be evicted on error");
     assert!(!pool.evict(&mut backend, ptr, buf.len()).unwrap());

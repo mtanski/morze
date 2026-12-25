@@ -261,6 +261,12 @@ const _: () = assert!(std::mem::size_of::<IbvPortAttr>() == 0x30);
 const _: () = assert!(
     std::mem::size_of::<IbvContextOps>() == 32 * std::mem::size_of::<*const c_void>()
 );
+const _: () = assert!(std::mem::size_of::<IbvGlobalRoute>() == 24);
+const _: () = assert!(std::mem::size_of::<IbvAhAttr>() == 32);
+const _: () = assert!(std::mem::size_of::<IbvQpCap>() == 20);
+const _: () = assert!(std::mem::size_of::<IbvSge>() == 16);
+const _: () = assert!(std::mem::size_of::<IbvSendWrRdma>() == 16);
+const _: () = assert!(std::mem::size_of::<IbvWc>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -673,9 +679,22 @@ impl VerbsBackend {
         let post_send = unsafe { (*self.ctx).ops.post_send }
             .ok_or_else(|| RdmaError::NotAvailable("ctx.ops.post_send is null".into()))?;
 
+        let sge_len = u32::try_from(len).map_err(|_| {
+            RdmaError::InvalidArgument(format!("transfer len {len} exceeds u32::MAX"))
+        })?;
+        let end = local_offset
+            .checked_add(len)
+            .ok_or_else(|| RdmaError::InvalidArgument("local MR slice overflow".into()))?;
+        if end > local.len {
+            return Err(RdmaError::InvalidArgument(format!(
+                "local MR slice [{local_offset}, {end}) exceeds length {}",
+                local.len
+            )));
+        }
+
         let mut sge = IbvSge {
             addr: local.addr + local_offset as u64,
-            length: len as u32,
+            length: sge_len,
             lkey: local.lkey,
         };
         let mut wr = IbvSendWr {
@@ -796,9 +815,9 @@ impl RdmaBackend for VerbsBackend {
     }
 
     fn dereg_mr(&mut self, mr: MrHandle) -> Result<(), RdmaError> {
-        let ptr = self
+        let ptr = *self
             .mrs
-            .remove(&mr.id)
+            .get(&mr.id)
             .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown mr {}", mr.id)))?;
         let rc = unsafe { (self.syms.dereg_mr)(ptr) };
         if rc != 0 {
@@ -807,6 +826,7 @@ impl RdmaBackend for VerbsBackend {
                 errno: rc.abs(),
             });
         }
+        self.mrs.remove(&mr.id);
         Ok(())
     }
 
@@ -847,19 +867,23 @@ impl RdmaBackend for VerbsBackend {
     }
 
     fn destroy_cq(&mut self, cq: CqHandle) -> Result<(), RdmaError> {
-        let entry = self
-            .cqs
-            .remove(&cq.id)
-            .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown cq {}", cq.id)))?;
-        let rc = unsafe { (self.syms.destroy_cq)(entry.cq) };
-        if !entry.channel.is_null() {
-            unsafe { (self.syms.destroy_comp_channel)(entry.channel) };
-        }
+        let (cq_ptr, channel) = {
+            let entry = self
+                .cqs
+                .get(&cq.id)
+                .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown cq {}", cq.id)))?;
+            (entry.cq, entry.channel)
+        };
+        let rc = unsafe { (self.syms.destroy_cq)(cq_ptr) };
         if rc != 0 {
             return Err(RdmaError::Syscall {
                 op: "ibv_destroy_cq",
                 errno: rc.abs(),
             });
+        }
+        self.cqs.remove(&cq.id);
+        if !channel.is_null() {
+            unsafe { (self.syms.destroy_comp_channel)(channel) };
         }
         Ok(())
     }
@@ -1030,9 +1054,9 @@ impl RdmaBackend for VerbsBackend {
     }
 
     fn destroy_qp(&mut self, qp: QpHandle) -> Result<(), RdmaError> {
-        let ptr = self
+        let ptr = *self
             .qps
-            .remove(&qp.id)
+            .get(&qp.id)
             .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown qp {}", qp.id)))?;
         let rc = unsafe { (self.syms.destroy_qp)(ptr) };
         if rc != 0 {
@@ -1041,6 +1065,7 @@ impl RdmaBackend for VerbsBackend {
                 errno: rc.abs(),
             });
         }
+        self.qps.remove(&qp.id);
         Ok(())
     }
 
