@@ -106,7 +106,7 @@ const SYNTHETIC_TOKEN_BIT: u64 = 1u64 << 63;
 /// Default per-lane coalesced staging write buffer size (2 MiB).
 pub const DEFAULT_STAGING_BUF_BYTES: usize = 2 * 1024 * 1024;
 /// Writes up to this size use `ZoneKind::Packed` sequential packing.
-const PACKED_THRESHOLD_BYTES: usize = 64 * 1024;
+const PACKED_THRESHOLD_BYTES: usize = 128 * 1024;
 
 struct StagingOp {
     token: u64,
