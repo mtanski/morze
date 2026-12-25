@@ -201,6 +201,7 @@ pub fn scan_wal(wal_bytes: &[u8], start_off: usize, checkpoint_seq: u64) -> (Vec
 
     let mut pos = start_off;
     let mut wrapped = false;
+    let mut skipped_ckpt_frame = false;
 
     loop {
         if pos >= wal_len {
@@ -216,6 +217,21 @@ pub fn scan_wal(wal_bytes: &[u8], start_off: usize, checkpoint_seq: u64) -> (Vec
             Some((seq, ops, frame_len)) if seq == expected_seq => {
                 last_seq = seq;
                 frames.push((seq, ops));
+                pos += frame_len;
+                if pos == wal_len && !wrapped {
+                    wrapped = true;
+                    pos = 0;
+                }
+            }
+            Some((seq, _, frame_len))
+                if !skipped_ckpt_frame
+                    && frames.is_empty()
+                    && seq == checkpoint_seq
+                    && checkpoint_seq > 0 =>
+            {
+                // Belt-and-braces repair for an already-poisoned image whose
+                // start_off still points at the checkpointed frame.
+                skipped_ckpt_frame = true;
                 pos += frame_len;
                 if pos == wal_len && !wrapped {
                     wrapped = true;

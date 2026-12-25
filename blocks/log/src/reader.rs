@@ -69,6 +69,7 @@ impl LogReader {
 
         let mut out = Vec::new();
         let mut buf = Vec::new();
+        let mut last_lsn: Option<u64> = None;
 
         let seg_count = manifest.segments.len();
         for (idx, seg) in manifest.segments.iter().enumerate() {
@@ -123,6 +124,10 @@ impl LogReader {
             let (records, _) = decode_stream(&buf);
             for rec in records {
                 if rec.lsn >= start_lsn {
+                    if last_lsn.is_some_and(|prev| rec.lsn <= prev) {
+                        continue;
+                    }
+                    last_lsn = Some(rec.lsn);
                     out.push(rec);
                     if out.len() >= max_records {
                         break;

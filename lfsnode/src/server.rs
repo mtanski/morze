@@ -64,8 +64,8 @@ const DEDUPE_CACHE_CAP: usize = 4096;
 /// Keyed by `(shard_id, request_id)` (`request_id == 0` is never cached).
 /// Also tracks in-flight `(shard_id, request_id)` pairs so concurrent retries
 /// are rejected with `CODE_OVERLOADED` instead of double-executing.
-/// `CODE_NOT_OWNER` and `CODE_OVERLOADED` replies are never cached so
-/// clients always retry/redirect properly.
+/// `CODE_NOT_OWNER`, `CODE_OVERLOADED`, and `CODE_FS_ERR` replies are never
+/// cached so clients always retry/redirect properly.
 struct DedupeCache {
     map: HashMap<(FsShardId, u64), Reply>,
     order: VecDeque<(FsShardId, u64)>,
@@ -119,7 +119,7 @@ impl DedupeCache {
         if matches!(
             reply,
             Reply::Err {
-                code: CODE_NOT_OWNER | CODE_OVERLOADED,
+                code: CODE_NOT_OWNER | CODE_OVERLOADED | CODE_FS_ERR,
                 ..
             }
         ) {
@@ -694,7 +694,7 @@ impl LaneState {
                         lease_epoch,
                     } => {
                         if let Some(shard) = self.shards.get_mut(&shard_id) {
-                            shard.engine.lease_epoch = lease_epoch;
+                            shard.engine.set_lease_epoch(lease_epoch);
                         }
                     }
                     ControlEvent::LeaseLost(shard_id) => {
@@ -985,6 +985,25 @@ impl LaneState {
         }
     }
 
+    fn best_effort_release_lease(&self, shard_id: FsShardId, known_epoch: Option<u64>) {
+        let key = shard_table::lease_key(shard_id);
+        let epoch = known_epoch.or_else(|| {
+            self.coord
+                .lease_get(&key)
+                .ok()
+                .flatten()
+                .filter(|l| l.owner == Some(self.id))
+                .map(|l| l.lease_epoch)
+        });
+        if let Some(lease_epoch) = epoch.filter(|&e| e > 0) {
+            let _ = self.coord.propose(CnodeCommand::ReleaseLease {
+                key,
+                owner: self.id,
+                lease_epoch,
+            });
+        }
+    }
+
     fn ensure_shard(&mut self, shard_id: FsShardId, now: u64) -> Result<(), FsError> {
         if !self.shards.contains_key(&shard_id) {
             let map = self.coord.get_map()?;
@@ -1010,6 +1029,7 @@ impl LaneState {
                 ) {
                     Ok(promoted) => promoted,
                     Err(e) => {
+                        self.best_effort_release_lease(shard_id, None);
                         if let Ok(refreshed) =
                             ShardEngine::open_standby_readonly(shard_id, &self.coord, &self.store)
                         {
@@ -1019,21 +1039,33 @@ impl LaneState {
                     }
                 }
             } else {
-                ShardEngine::open_from_store(
+                match ShardEngine::open_from_store(
                     shard_id,
                     self.id,
                     lease_until,
                     now,
                     &self.coord,
                     &self.store,
-                )?
+                ) {
+                    Ok(eng) => eng,
+                    Err(e) => {
+                        self.best_effort_release_lease(shard_id, None);
+                        return Err(e);
+                    }
+                }
             };
             let lease_epoch = engine.lease_epoch;
             let meta_pool_id = engine.meta_pool_id;
             let mut lsm_shard = LsmShard::new(engine);
             if self.use_lsm {
                 let lsm_cfg = LsmStoreConfig::new(shard_id, meta_pool_id);
-                let lsm = LsmMetadataStore::open_from_coord(lsm_cfg, &self.coord)?;
+                let lsm = match LsmMetadataStore::open_from_coord(lsm_cfg, &self.coord) {
+                    Ok(lsm) => lsm,
+                    Err(e) => {
+                        self.best_effort_release_lease(shard_id, Some(lease_epoch));
+                        return Err(e);
+                    }
+                };
                 lsm_shard = lsm_shard.with_lsm(lsm);
             }
             self.shards.insert(shard_id, lsm_shard);
@@ -1937,11 +1969,13 @@ mod tests {
         cache.insert(1, 0, Reply::ok(vec![1]));
         assert!(cache.get(1, 0).is_none());
 
-        // CODE_NOT_OWNER and CODE_OVERLOADED are never cached.
+        // CODE_NOT_OWNER, CODE_OVERLOADED, and CODE_FS_ERR are never cached.
         cache.insert(1, 10, Reply::err(CODE_NOT_OWNER, "not owner"));
         cache.insert(1, 11, Reply::err(CODE_OVERLOADED, "overloaded"));
+        cache.insert(1, 12, Reply::err(CODE_FS_ERR, "transient fs err"));
         assert!(cache.get(1, 10).is_none());
         assert!(cache.get(1, 11).is_none());
+        assert!(cache.get(1, 12).is_none());
 
         // Keyed by (shard_id, request_id): same request_id on different shards do not collide.
         cache.insert(1, 1, Reply::ok(vec![1]));
