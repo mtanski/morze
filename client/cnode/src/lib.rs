@@ -26,6 +26,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 8;
 const DEFAULT_MTU: usize = 4096;
 const FRAME_SIZE: usize = 65_507;
+const MAX_CLUSTER_MAP_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CnodeClientError {
@@ -216,7 +217,12 @@ impl CnodeClient {
                             }
                         }
                     } else {
-                        let mut b = Vec::with_capacity(total as usize);
+                        if total > MAX_CLUSTER_MAP_BYTES as u32 {
+                            return Err(CnodeClientError::Proto(format!(
+                                "cluster map total_bytes {total} exceeds MAX_CLUSTER_MAP_BYTES ({MAX_CLUSTER_MAP_BYTES})"
+                            )));
+                        }
+                        let mut b = Vec::with_capacity((total as usize).min(1024 * 1024));
                         b.extend_from_slice(&data);
                         (epoch, data.len() as u32, total, more, b)
                     }
@@ -240,7 +246,12 @@ impl CnodeClient {
                             if o != 0 {
                                 continue;
                             }
-                            let mut b = Vec::with_capacity(t as usize);
+                            if t > MAX_CLUSTER_MAP_BYTES as u32 {
+                                return Err(CnodeClientError::Proto(format!(
+                                    "cluster map total_bytes {t} exceeds MAX_CLUSTER_MAP_BYTES ({MAX_CLUSTER_MAP_BYTES})"
+                                )));
+                            }
+                            let mut b = Vec::with_capacity((t as usize).min(1024 * 1024));
                             b.extend_from_slice(&d);
                             (resp.map_epoch, d.len() as u32, t, m, b)
                         }

@@ -126,10 +126,13 @@ pub fn kv_txn(
                 }
             }
             KvCompare::LeaseEpochEq { lease_key, epoch } => {
-                let actual = leases.get(lease_key).map(|l| l.lease_epoch).unwrap_or(0);
-                if actual != *epoch {
+                let actual = leases
+                    .get(lease_key)
+                    .filter(|l| l.owner.is_some())
+                    .map(|l| l.lease_epoch);
+                if actual != Some(*epoch) {
                     return Err(MapError::TxnFailed(format!(
-                        "lease {lease_key:?} epoch mismatch: expected {epoch}, got {actual}"
+                        "lease {lease_key:?} epoch mismatch: expected {epoch}, got {actual:?}"
                     )));
                 }
             }

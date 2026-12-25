@@ -19,7 +19,9 @@ use raft::eraftpb::{
 use raft::{Config as RaftConfig, RawNode, StateRole, Storage};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::{Session, SubmitError};
-use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
+use shinkansen::rpc::dispatch::{
+    Event, HandlerOutcome, Reply, Request, RpcHandler, CODE_OVERLOADED,
+};
 use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
@@ -59,7 +61,10 @@ const RAFT_SNAP_CHUNK_BYTES: usize = 512 * 1024;
 const RAFT_SNAP_CHUNK_HEADER_LEN: usize = 32;
 const RAFT_SNAP_STALE_MS: u64 = 30_000;
 const RAFT_SNAP_MAX_INFLIGHT: usize = 8;
+const RAFT_SNAP_MAX_BYTES: usize = MAX_SNAPSHOT_PACKED_BYTES + 1024 * 1024;
+const RAFT_SNAP_MAX_CHUNKS: u32 = (RAFT_SNAP_MAX_BYTES / RAFT_SNAP_CHUNK_BYTES + 2) as u32;
 const RAFT_STEP_DIRECT_MAX_BYTES: usize = 768 * 1024;
+const MAX_SNAPSHOT_PACKED_BYTES: usize = 32 * 1024 * 1024;
 
 type ProposalKey = (u64, u64, u64);
 
@@ -175,7 +180,21 @@ enum IncomingReq {
 struct QueueHandler {
     op: u8,
     name: &'static str,
-    tx: mpsc::Sender<IncomingReq>,
+    tx: mpsc::SyncSender<IncomingReq>,
+}
+
+impl QueueHandler {
+    fn enqueue_client(&self, req: IncomingReq) -> HandlerOutcome {
+        match self.tx.try_send(req) {
+            Ok(()) => HandlerOutcome::Pending,
+            Err(mpsc::TrySendError::Full(_)) => {
+                HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server busy"))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server shutting down"))
+            }
+        }
+    }
 }
 
 impl RpcHandler for QueueHandler {
@@ -190,80 +209,56 @@ impl RpcHandler for QueueHandler {
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
         match self.op {
             OP_RAFT_STEP => {
-                let _ = self.tx.send(IncomingReq::RaftStep {
+                let _ = self.tx.try_send(IncomingReq::RaftStep {
                     payload: req.payload.to_vec(),
                 });
                 HandlerOutcome::Reply(Reply::ok(Vec::new()))
             }
             OP_RAFT_SNAP_CHUNK => {
-                let _ = self.tx.send(IncomingReq::RaftSnapChunk {
+                let _ = self.tx.try_send(IncomingReq::RaftSnapChunk {
                     payload: req.payload.to_vec(),
                 });
                 HandlerOutcome::Reply(Reply::ok(Vec::new()))
             }
-            OP_PROPOSE => {
-                let _ = self.tx.send(IncomingReq::Propose {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_GET_MAP => {
-                let _ = self.tx.send(IncomingReq::GetMap {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_STATUS => {
-                let _ = self.tx.send(IncomingReq::Status {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                });
-                HandlerOutcome::Pending
-            }
-            OP_CONF_CHANGE => {
-                let _ = self.tx.send(IncomingReq::ConfChange {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_KV_GET => {
-                let _ = self.tx.send(IncomingReq::KvGet {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_KV_LIST => {
-                let _ = self.tx.send(IncomingReq::KvList {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_LEASE_GET => {
-                let _ = self.tx.send(IncomingReq::LeaseGet {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_LEASE_LIST => {
-                let _ = self.tx.send(IncomingReq::LeaseList {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
+            OP_PROPOSE => self.enqueue_client(IncomingReq::Propose {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_GET_MAP => self.enqueue_client(IncomingReq::GetMap {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_STATUS => self.enqueue_client(IncomingReq::Status {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+            }),
+            OP_CONF_CHANGE => self.enqueue_client(IncomingReq::ConfChange {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_KV_GET => self.enqueue_client(IncomingReq::KvGet {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_KV_LIST => self.enqueue_client(IncomingReq::KvList {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_LEASE_GET => self.enqueue_client(IncomingReq::LeaseGet {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
+            OP_LEASE_LIST => self.enqueue_client(IncomingReq::LeaseList {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            }),
             _ => HandlerOutcome::Reply(Reply::err(CODE_INVALID_REQ, "unknown op")),
         }
     }
@@ -369,7 +364,7 @@ impl CnodeServer {
         let local_addr = bearer.local_addr();
         let mut server = Session::server(bearer, Budget::new(128, SERVER_FRAME_SIZE));
 
-        let (incoming_tx, incoming_rx) = mpsc::channel();
+        let (incoming_tx, incoming_rx) = mpsc::sync_channel(4096);
         for (op, name) in [
             (OP_RAFT_STEP, "raft_step"),
             (OP_RAFT_SNAP_CHUNK, "raft_snap_chunk"),
@@ -574,8 +569,11 @@ impl CnodeServer {
                     }
                 }
                 IncomingReq::RaftSnapChunk { payload } => {
-                    if let Some((from_id, assembled)) =
-                        self.snap_reassembler.ingest(&payload, now_ms)
+                    let peers = &self.peers;
+                    let self_id = self.id;
+                    if let Some((from_id, assembled)) = self
+                        .snap_reassembler
+                        .ingest(&payload, now_ms, |id| id == self_id || peers.contains_key(&id))
                     {
                         if !self.peers.contains_key(&from_id) {
                             eprintln!(
@@ -705,11 +703,20 @@ impl CnodeServer {
                     let max_lease = now_ms.saturating_add(MAX_LEASE_MS);
                     match &mut cmd {
                         CnodeCommand::RegisterNode { lease_until_ms, .. }
-                        | CnodeCommand::Heartbeat { lease_until_ms, .. }
-                        | CnodeCommand::AcquireLease { lease_until_ms, .. }
-                            if *lease_until_ms > max_lease =>
-                        {
-                            *lease_until_ms = max_lease;
+                        | CnodeCommand::Heartbeat { lease_until_ms, .. } => {
+                            if *lease_until_ms > max_lease {
+                                *lease_until_ms = max_lease;
+                            }
+                        }
+                        CnodeCommand::AcquireLease {
+                            lease_until_ms,
+                            now_ms: cmd_now_ms,
+                            ..
+                        } => {
+                            *cmd_now_ms = now_ms;
+                            if *lease_until_ms > max_lease {
+                                *lease_until_ms = max_lease;
+                            }
                         }
                         _ => {}
                     }
@@ -886,19 +893,29 @@ impl CnodeServer {
                     .map(|s| s.conf_state)
                     .unwrap_or_default();
                 let data = self.state.to_capnp_packed();
-                match self
-                    .raw_node
-                    .mut_store()
-                    .create_snapshot(snap_idx, term, conf_state, data)
-                {
-                    Ok(()) => {
-                        self.last_snapshot_index = snap_idx;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "cnode-{}: failed to create snapshot at {snap_idx}: {e}",
-                            self.id
-                        );
+                if data.len() > MAX_SNAPSHOT_PACKED_BYTES {
+                    self.last_snapshot_index = snap_idx;
+                    eprintln!(
+                        "cnode-{}: skipping snapshot at {snap_idx}: packed size {} exceeds MAX_SNAPSHOT_PACKED_BYTES ({})",
+                        self.id,
+                        data.len(),
+                        MAX_SNAPSHOT_PACKED_BYTES
+                    );
+                } else {
+                    match self
+                        .raw_node
+                        .mut_store()
+                        .create_snapshot(snap_idx, term, conf_state, data)
+                    {
+                        Ok(()) => {
+                            self.last_snapshot_index = snap_idx;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "cnode-{}: failed to create snapshot at {snap_idx}: {e}",
+                                self.id
+                            );
+                        }
                     }
                 }
             }
@@ -1137,13 +1154,26 @@ impl CnodeServer {
             if req.since_epoch < current_epoch {
                 if let Some(deltas) = collect_deltas(&self.map_deltas, req.since_epoch, current_epoch)
                 {
-                    let encoded = GetMapResp {
-                        map_epoch: current_epoch,
-                        body: GetMapBody::Deltas(deltas),
-                    }
-                    .to_capnp();
-                    if encoded.len() <= MAX_DELTA_RESP_BYTES {
-                        return encoded;
+                    let est_records: usize = deltas
+                        .iter()
+                        .map(|d| {
+                            d.upsert_nodes.len()
+                                + d.remove_nodes.len()
+                                + d.upsert_pools.len()
+                                + d.remove_pools.len()
+                                + d.upsert_acting_overrides.len()
+                                + d.remove_acting_overrides.len()
+                        })
+                        .sum();
+                    if deltas.len() <= 64 && est_records <= MAX_DELTA_RESP_BYTES / 64 {
+                        let encoded = GetMapResp {
+                            map_epoch: current_epoch,
+                            body: GetMapBody::Deltas(deltas),
+                        }
+                        .to_capnp();
+                        if encoded.len() <= MAX_DELTA_RESP_BYTES {
+                            return encoded;
+                        }
                     }
                 }
             }
@@ -1410,7 +1440,12 @@ impl RaftSnapReassembler {
             .retain(|_, t| now_ms.saturating_sub(t.last_updated_ms) <= RAFT_SNAP_STALE_MS);
     }
 
-    fn ingest(&mut self, frame: &[u8], now_ms: u64) -> Option<(u64, Vec<u8>)> {
+    fn ingest(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        known_peer: impl Fn(u64) -> bool,
+    ) -> Option<(u64, Vec<u8>)> {
         self.evict_stale(now_ms);
         if frame.len() < RAFT_SNAP_CHUNK_HEADER_LEN {
             return None;
@@ -1423,7 +1458,11 @@ impl RaftSnapReassembler {
         let chunk_len = u32::from_le_bytes(frame[28..32].try_into().ok()?) as usize;
         let data = &frame[RAFT_SNAP_CHUNK_HEADER_LEN..];
 
-        if total_chunks == 0
+        if !known_peer(from_id)
+            || total_bytes == 0
+            || total_bytes > RAFT_SNAP_MAX_BYTES
+            || total_chunks == 0
+            || total_chunks > RAFT_SNAP_MAX_CHUNKS
             || chunk_idx >= total_chunks
             || data.len() != chunk_len
             || data.len() > RAFT_SNAP_CHUNK_BYTES
@@ -1980,7 +2019,7 @@ mod tests {
         // Deliver out of order and duplicate one chunk.
         for &idx in &[2usize, 0, 2, 3, 1] {
             if idx < chunks.len() {
-                if let Some(done) = reassembler.ingest(&chunks[idx], 1000) {
+                if let Some(done) = reassembler.ingest(&chunks[idx], 1000, |id| id == 1) {
                     result = Some(done);
                 }
             }
@@ -1993,13 +2032,112 @@ mod tests {
         assert_eq!(decoded.get_snapshot().data.len(), 1600 * 1024);
 
         // Stale transfer eviction after > 30 s.
-        assert!(reassembler.ingest(&chunks[0], 10_000).is_none());
+        assert!(reassembler.ingest(&chunks[0], 10_000, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
         assert!(reassembler
-            .ingest(&chunks[1], 10_000 + RAFT_SNAP_STALE_MS + 1)
+            .ingest(&chunks[1], 10_000 + RAFT_SNAP_STALE_MS + 1, |id| id == 1)
             .is_none());
         // Old transfer evicted, new transfer only has chunk 1.
         assert_eq!(reassembler.inflight.len(), 1);
-        assert!(reassembler.ingest(&chunks[0], 10_000 + RAFT_SNAP_STALE_MS + 2).is_none());
+        assert!(reassembler
+            .ingest(&chunks[0], 10_000 + RAFT_SNAP_STALE_MS + 2, |id| id == 1)
+            .is_none());
+    }
+
+    #[test]
+    fn raft_snap_reassembler_rejects_unknown_and_oversized() {
+        use super::{
+            RaftSnapReassembler, RAFT_SNAP_CHUNK_HEADER_LEN, RAFT_SNAP_MAX_BYTES,
+            RAFT_SNAP_MAX_CHUNKS,
+        };
+
+        let make_frame = |from_id: u64, transfer_id: u64, total_chunks: u32, total_bytes: u32| {
+            let mut f = vec![0u8; RAFT_SNAP_CHUNK_HEADER_LEN + 4];
+            f[0..8].copy_from_slice(&from_id.to_le_bytes());
+            f[8..16].copy_from_slice(&transfer_id.to_le_bytes());
+            f[16..20].copy_from_slice(&0u32.to_le_bytes());
+            f[20..24].copy_from_slice(&total_chunks.to_le_bytes());
+            f[24..28].copy_from_slice(&total_bytes.to_le_bytes());
+            f[28..32].copy_from_slice(&4u32.to_le_bytes());
+            f
+        };
+
+        let mut reassembler = RaftSnapReassembler::new();
+        // Seed one legitimate transfer.
+        let legit = make_frame(1, 100, 2, 16);
+        assert!(reassembler.ingest(&legit, 1000, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+
+        // Unknown peer rejected without inserting or evicting.
+        let unknown = make_frame(99, 200, 1, 16);
+        assert!(reassembler.ingest(&unknown, 1001, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+
+        // Zero total_bytes rejected.
+        let zero = make_frame(1, 201, 1, 0);
+        assert!(reassembler.ingest(&zero, 1002, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+
+        // Oversized total_bytes rejected.
+        let too_big = make_frame(1, 202, 1, (RAFT_SNAP_MAX_BYTES + 1) as u32);
+        assert!(reassembler.ingest(&too_big, 1003, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+
+        // Oversized total_chunks rejected.
+        let too_many = make_frame(1, 203, RAFT_SNAP_MAX_CHUNKS + 1, 16);
+        assert!(reassembler.ingest(&too_many, 1004, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+    }
+
+    #[test]
+    fn max_snapshot_packed_bytes_guard_matches_reader_limit() {
+        assert_eq!(super::MAX_SNAPSHOT_PACKED_BYTES, 32 * 1024 * 1024);
+        assert_eq!(
+            super::RAFT_SNAP_MAX_BYTES,
+            super::MAX_SNAPSHOT_PACKED_BYTES + 1024 * 1024
+        );
+        assert_eq!(
+            morze_cnode_proto::capnp_codec::PACKED_READER_OPTIONS.traversal_limit_in_words,
+            Some(4 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn queue_handler_does_not_block_when_channel_full() {
+        use super::{
+            mpsc, HandlerOutcome, IncomingReq, QueueHandler, Request, RpcHandler, CODE_OVERLOADED,
+            OP_STATUS,
+        };
+        let (tx, _rx) = mpsc::sync_channel::<IncomingReq>(4096);
+        let mut handler = QueueHandler {
+            op: OP_STATUS,
+            name: "status",
+            tx,
+        };
+        let req = Request {
+            peer_key: 1,
+            request_id: 1,
+            op: OP_STATUS,
+            flags: 0,
+            tenant: 0,
+            epoch: 0,
+            deadline_ms: 0,
+            payload: &[],
+            segments: None,
+        };
+        let mut pending = 0usize;
+        let mut busy = 0usize;
+        for _ in 0..4200 {
+            match handler.handle(&req) {
+                HandlerOutcome::Pending => pending += 1,
+                HandlerOutcome::Reply(reply) => {
+                    assert_eq!(reply.code(), CODE_OVERLOADED);
+                    busy += 1;
+                }
+                _ => panic!("unexpected handler outcome"),
+            }
+        }
+        assert_eq!(pending, 4096);
+        assert_eq!(busy, 104);
     }
 }
