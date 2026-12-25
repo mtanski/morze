@@ -1897,10 +1897,6 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                     if let Some(t) = &self.trace {
                         trace!(t, Ev::Stall, 0, self.stall_rounds as u64, bits);
                     }
-                    eprintln!(
-                        "lane stall: {} rounds without progress (lane {}, completions_parked={}, sqes_queued={}, tickets_in_flight={})",
-                        self.stall_rounds, self.lane, parked, queued, tickets
-                    );
                 }
             } else {
                 self.stall_rounds = 0;

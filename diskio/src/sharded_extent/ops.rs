@@ -2019,6 +2019,9 @@ impl LaneExtentStore {
                                 if !self.has_dirty_wal_shards() && self.inflight_writes.is_empty() {
                                     self.dirty = false;
                                 }
+                            } else {
+                                // Back off on error to avoid tight-looping `DelayedDataSync`.
+                                self.last_sync = std::time::Instant::now();
                             }
                         }
                         MetaIoKind::CowPageSync { shard } => match result {
