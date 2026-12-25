@@ -638,7 +638,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = read_quorum(protection);
+        let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RDMA,
             pool_id,
@@ -665,7 +665,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = read_quorum(protection);
+        let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RANGE_RDMA,
             pool_id,

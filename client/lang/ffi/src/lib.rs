@@ -1532,18 +1532,21 @@ pub extern "C" fn morze_rdma_available() -> i32 {
 /// Return `1` if built with `feature = "gpu-rdma"` and `libcuda.so.1` loads, else `0`.
 #[no_mangle]
 pub extern "C" fn morze_gpu_rdma_available() -> i32 {
-    #[cfg(feature = "gpu-rdma")]
-    {
-        if morze_gpu_rdma::gpu_rdma_available() {
-            1
-        } else {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "gpu-rdma")]
+        {
+            if morze_gpu_rdma::gpu_rdma_available() {
+                1
+            } else {
+                0
+            }
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
             0
         }
-    }
-    #[cfg(not(feature = "gpu-rdma"))]
-    {
-        0
-    }
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(feature = "rdma")]
@@ -1705,6 +1708,12 @@ pub unsafe extern "C" fn morze_gpu_fs_read_into_ptr(
     run_i32(|| {
         let _client = mut_ref(client, "client")?;
         let _path = cstr_arg(path, "path")?;
+        if len > 0 && gpu_dev_ptr.is_null() {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                "gpu_dev_ptr is null with len > 0".to_string(),
+            ));
+        }
         #[cfg(feature = "gpu-rdma")]
         {
             let (read_len, _kind) = unsafe {
@@ -1747,6 +1756,12 @@ pub unsafe extern "C" fn morze_gpu_fs_write_from_ptr(
     run_i32(|| {
         let _client = mut_ref(client, "client")?;
         let _path = cstr_arg(path, "path")?;
+        if len > 0 && gpu_dev_ptr.is_null() {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                "gpu_dev_ptr is null with len > 0".to_string(),
+            ));
+        }
         #[cfg(feature = "gpu-rdma")]
         {
             let (_written, _kind) = unsafe {
@@ -1786,6 +1801,12 @@ pub unsafe extern "C" fn morze_gpu_fs_append_from_ptr(
     run_i32(|| {
         let _client = mut_ref(client, "client")?;
         let _path = cstr_arg(path, "path")?;
+        if len > 0 && gpu_dev_ptr.is_null() {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                "gpu_dev_ptr is null with len > 0".to_string(),
+            ));
+        }
         #[cfg(feature = "gpu-rdma")]
         {
             let (new_size, _kind) = unsafe {
