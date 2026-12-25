@@ -158,6 +158,7 @@ impl ExtentFs {
 
     #[inline]
     fn shard_for_pool(&self, pool_id: u32, id: &[u8; 16]) -> (u16, ChunkId) {
+        self.sync_pool_pgs();
         let cid = u128::from_le_bytes(*id);
         let shard = self
             .state_mut()

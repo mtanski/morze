@@ -95,6 +95,7 @@ pub struct RdmaCompletion {
     pub request_id: u64,
     pub status: WcStatus,
     pub byte_len: u32,
+    pub requested_len: u32,
     /// For successful `OP_POOL_PUT_RDMA` / `OP_POOL_APPEND_RDMA`, the staging
     /// slot holding the transferred bytes. The caller reads via `staging_slice`
     /// and returns it with `release_staging`. Always `None` on error (the lane
@@ -201,6 +202,7 @@ impl<B: RdmaBackend> RdmaLaneState<B> {
                         request_id: op.request_id,
                         status: WcStatus::WrFlushErr,
                         byte_len: 0,
+                        requested_len: op.requested_len,
                         staging_slot: None,
                     });
                 }
@@ -814,6 +816,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 } else {
                     wc.byte_len
                 },
+                requested_len: op.requested_len,
                 staging_slot,
             });
         }
@@ -976,6 +979,16 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 CODE_RDMA_FAILED,
                 format!(
                     "RDMA read byte_len {byte_len} exceeds staging slot len {slot_len}"
+                ),
+            ));
+        }
+        if byte_len != c.requested_len as usize {
+            let _ = self.release_staging(slot);
+            return HandlerOutcome::Reply(Reply::err_owned(
+                CODE_RDMA_FAILED,
+                format!(
+                    "RDMA read byte_len {byte_len} does not match requested len {}",
+                    c.requested_len
                 ),
             ));
         }
@@ -1538,6 +1551,16 @@ fn complete_get_rdma_ticket<B: RdmaBackend + Send + 'static>(
         }
     };
     let data = if data.len() > desc.len as usize {
+        if opcode == OP_POOL_GET_RDMA {
+            return HandlerOutcome::Reply(Reply::err_owned(
+                CODE_RDMA_FAILED,
+                format!(
+                    "chunk len {} exceeds remote descriptor len {}",
+                    data.len(),
+                    desc.len
+                ),
+            ));
+        }
         data.slice(..desc.len as usize)
     } else {
         data

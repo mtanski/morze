@@ -193,6 +193,7 @@ impl GpuSnodeClient {
             dev_ptr,
             len,
         )? {
+            self.cuda.stream_synchronize(cuda_stream)?;
             let got = self.inner.get_into_mr(
                 pool_id,
                 chunk_id,
@@ -260,6 +261,7 @@ impl GpuSnodeClient {
                 len: req_len as usize,
                 rkey: slice.rkey,
             };
+            self.cuda.stream_synchronize(cuda_stream)?;
             let got = self
                 .inner
                 .get_range_into_mr(pool_id, chunk_id, offset, dst, protection)?;
@@ -493,6 +495,7 @@ impl GpuFsClient {
             dev_ptr,
             len,
         )? {
+            self.cuda.stream_synchronize(cuda_stream)?;
             let handle = self.inner.open_read(path)?;
             let got = handle.read_at_into_mr(&mut self.inner, 0, to_remote_mr_slice(slice))?;
             return Ok((got, slice.kind));
@@ -541,6 +544,7 @@ impl GpuFsClient {
             dev_ptr,
             len,
         )? {
+            self.cuda.stream_synchronize(cuda_stream)?;
             let handle = self.inner.open_read(path)?;
             let got = handle.read_at_into_mr(&mut self.inner, offset, to_remote_mr_slice(slice))?;
             return Ok((got, slice.kind));
