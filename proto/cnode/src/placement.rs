@@ -177,6 +177,258 @@ pub fn place_chunk(
     Ok(ranked)
 }
 
+/// Severity of a pool feasibility check against a live [`ClusterMap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FeasibilitySeverity {
+    Ok,
+    Warning,
+    Error,
+}
+
+/// Rebuildability and placement assessment for a single [`ProtectionSpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectionFeasibility {
+    pub protection: ProtectionSpec,
+    pub severity: FeasibilitySeverity,
+    pub total_shards: usize,
+    pub parity_shards: usize,
+    pub placeable_slots: usize,
+    pub survivable_after_one_domain_loss: usize,
+    pub min_slots_to_place: usize,
+    pub min_slots_to_rebuild_one: usize,
+    pub min_slots_to_rebuild_full: usize,
+    pub messages: Vec<String>,
+}
+
+/// Cluster-wide feasibility report for creating or graduating a [`PoolPolicy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolFeasibility {
+    pub eligible_drives: usize,
+    pub distinct_primary_domains: usize,
+    pub placeable_slots: usize,
+    pub survivable_after_one_domain_loss: usize,
+    pub recommended_graduation: String,
+    pub checks: Vec<ProtectionFeasibility>,
+}
+
+impl PoolFeasibility {
+    /// Highest severity across all protection specs in this policy.
+    pub fn severity(&self) -> FeasibilitySeverity {
+        self.checks
+            .iter()
+            .map(|c| c.severity)
+            .max()
+            .unwrap_or(FeasibilitySeverity::Ok)
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.severity() == FeasibilitySeverity::Error
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|c| c.severity == FeasibilitySeverity::Warning)
+    }
+}
+
+fn format_protection_short(p: &ProtectionSpec) -> String {
+    match p {
+        ProtectionSpec::Replicate { n, w } => format!("rep:{n}:{w}"),
+        ProtectionSpec::Ec { k, m, stripe_unit } => format!("ec:{k}:{m}:{stripe_unit}"),
+    }
+}
+
+fn recommended_scheme_for_slots(slots: usize, eligible_drives: usize) -> String {
+    if slots >= 200 && eligible_drives >= 2_000 {
+        "cold wide LRC(150,10,4) or ec:10:4:4096 (hot: rep:3:2 or ec:8:3:4096)".to_string()
+    } else if slots >= 18 {
+        "ec:10:4:4096 or ec:8:3:4096 (full parity rebuild headroom + 2.5% spike safe)".to_string()
+    } else if slots >= 12 {
+        "ec:8:2:4096 (rebuildable through 2 domain losses; graduate to ec:8:3 or ec:10:4 as cluster grows)".to_string()
+    } else if slots >= 8 {
+        "ec:4:2:4096 (1.5x overhead, full 2-domain rebuild headroom)".to_string()
+    } else if slots >= 7 {
+        "ec:4:2:4096 (rebuildable for 1 domain loss; add 1 more domain for full 2-loss headroom)".to_string()
+    } else if slots >= 4 {
+        "rep:3:2 (3x overhead, rebuildable after 1 domain loss; graduate to ec:4:2 at >= 7 domains)".to_string()
+    } else if slots >= 3 {
+        "rep:3:2 (writable only; add >= 1 more failure domain before production so rebuilds have a spare target)".to_string()
+    } else {
+        "add at least 3-4 failure domains before creating a redundant production pool".to_string()
+    }
+}
+
+/// Evaluate whether every protection spec in `policy` can be placed and cleanly
+/// rebuilt on `map` without violating `policy.failure_domain_level` or
+/// `policy.domain_constraints`.
+///
+/// - [`FeasibilitySeverity::Error`]: unplaceable (`placeable_slots < total_shards`).
+/// - [`FeasibilitySeverity::Warning`]: writable, but cannot rebuild after 1 domain
+///   loss (`placeable_slots < total_shards + 1` or losing one domain drops below
+///   `total_shards`), lacks full parity rebuild headroom (`< total_shards + parity`),
+///   or carries elevated 2.5% outage-spike risk on large clusters.
+pub fn assess_pool_feasibility(
+    map: &ClusterMap,
+    policy: &crate::map::PoolPolicy,
+) -> PoolFeasibility {
+    let mut candidates: Vec<PlacementCandidate> = Vec::new();
+    let mut primary_domains: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut domain_of_candidate: Vec<String> = Vec::new();
+
+    for node in map.nodes.values() {
+        if node.state != NodeState::Up {
+            continue;
+        }
+        let dom = node
+            .failure_domain
+            .domain_at(&policy.failure_domain_level)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| node.node_id.to_string());
+        for dev in node.devices.values() {
+            if dev.state != DeviceState::In {
+                continue;
+            }
+            if let Some(ref required_class) = policy.device_class {
+                if dev.caps.device_class != *required_class {
+                    continue;
+                }
+            }
+            primary_domains.insert(dom.clone());
+            domain_of_candidate.push(dom.clone());
+            candidates.push(PlacementCandidate {
+                id: dev.device_id,
+                weight: dev.capacity_bytes.max(1) as f64,
+                domains: node.failure_domain.0.clone(),
+                fallback_domain: node.node_id.to_string(),
+            });
+        }
+    }
+
+    let eligible_drives = candidates.len();
+    let distinct_primary_domains = primary_domains.len();
+
+    let default_constraints;
+    let constraints: &[DomainConstraint] = if policy.domain_constraints.is_empty() {
+        default_constraints = [DomainConstraint::max_one(&policy.failure_domain_level)];
+        &default_constraints
+    } else {
+        &policy.domain_constraints
+    };
+
+    let placeable_slots =
+        morze_placement::rank_candidates(0, 0, &candidates, constraints, None, None).len();
+
+    // Compute the worst-case placeable slot count when any single primary failure
+    // domain goes offline.
+    let survivable_after_one_domain_loss = if distinct_primary_domains <= 1 {
+        0
+    } else {
+        let mut worst = placeable_slots;
+        let mut filtered: Vec<PlacementCandidate> = Vec::with_capacity(candidates.len());
+        for dom in &primary_domains {
+            filtered.clear();
+            for (cand, cand_dom) in candidates.iter().zip(domain_of_candidate.iter()) {
+                if cand_dom != dom {
+                    filtered.push(cand.clone());
+                }
+            }
+            let slots =
+                morze_placement::rank_candidates(0, 0, &filtered, constraints, None, None).len();
+            if slots < worst {
+                worst = slots;
+            }
+        }
+        worst
+    };
+
+    let mut specs: Vec<ProtectionSpec> = Vec::new();
+    specs.push(policy.default_protection);
+    for &p in &policy.allowed_protections {
+        if !specs.contains(&p) {
+            specs.push(p);
+        }
+    }
+
+    let recommended_graduation =
+        recommended_scheme_for_slots(placeable_slots, eligible_drives);
+
+    let mut checks = Vec::with_capacity(specs.len());
+    for p in specs {
+        let total_shards = p.total_shards();
+        let parity_shards = match p {
+            ProtectionSpec::Replicate { n, w } => n.saturating_sub(w) as usize,
+            ProtectionSpec::Ec { m, .. } => m as usize,
+        };
+        let min_slots_to_place = total_shards;
+        let min_slots_to_rebuild_one = total_shards + 1;
+        let min_slots_to_rebuild_full = total_shards + parity_shards;
+        let label = format_protection_short(&p);
+        let mut severity = FeasibilitySeverity::Ok;
+        let mut messages = Vec::new();
+
+        if placeable_slots < min_slots_to_place {
+            severity = FeasibilitySeverity::Error;
+            messages.push(format!(
+                "{label} is UNPLACEABLE: requires {min_slots_to_place} constraint-compliant slots across '{}' domains, but cluster only provides {placeable_slots} ({eligible_drives} eligible drives in {distinct_primary_domains} domains)",
+                policy.failure_domain_level
+            ));
+        } else if placeable_slots < min_slots_to_rebuild_one
+            || survivable_after_one_domain_loss < min_slots_to_place
+        {
+            severity = FeasibilitySeverity::Warning;
+            messages.push(format!(
+                "{label} is NOT REBUILDABLE after 1 '{}' failure: stripe needs {min_slots_to_place} slots and cluster has only {placeable_slots} ({survivable_after_one_domain_loss} after losing 1 domain); add at least {} more '{}' domain(s) (need >= {min_slots_to_rebuild_one} for 1-loss rebuild, >= {min_slots_to_rebuild_full} for full parity rebuild)",
+                policy.failure_domain_level,
+                min_slots_to_rebuild_one.saturating_sub(placeable_slots).max(1),
+                policy.failure_domain_level,
+            ));
+        } else if placeable_slots < min_slots_to_rebuild_full {
+            severity = FeasibilitySeverity::Warning;
+            messages.push(format!(
+                "{label} has partial rebuild headroom: {placeable_slots} slots can rebuild 1 failure (need >= {min_slots_to_rebuild_one}), but full {parity_shards}-shard parity rebuild needs >= {min_slots_to_rebuild_full} slots"
+            ));
+        }
+
+        if severity != FeasibilitySeverity::Error {
+            if let ProtectionSpec::Ec { k, m, .. } = p {
+                let width = (k as usize) + (m as usize);
+                if eligible_drives >= 200 && m <= 2 && (width as f64) * 0.025 >= 0.20 {
+                    if severity < FeasibilitySeverity::Warning {
+                        severity = FeasibilitySeverity::Warning;
+                    }
+                    messages.push(format!(
+                        "{label} has elevated 2.5% outage-spike risk on a {eligible_drives}-drive cluster (expected {:.2} dead shards/stripe at 2.5% simultaneous loss with m={m}); consider graduating to m >= 3 (e.g. ec:8:3 or ec:10:4) or wide LRC",
+                        (width as f64) * 0.025
+                    ));
+                }
+            }
+        }
+
+        checks.push(ProtectionFeasibility {
+            protection: p,
+            severity,
+            total_shards,
+            parity_shards,
+            placeable_slots,
+            survivable_after_one_domain_loss,
+            min_slots_to_place,
+            min_slots_to_rebuild_one,
+            min_slots_to_rebuild_full,
+            messages,
+        });
+    }
+
+    PoolFeasibility {
+        eligible_drives,
+        distinct_primary_domains,
+        placeable_slots,
+        survivable_after_one_domain_loss,
+        recommended_graduation,
+        checks,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +734,48 @@ mod tests {
             assert_eq!(chunk_shard(chunk_id, pg_count, shard_count), expected);
             assert!(chunk_shard(chunk_id, pg_count, shard_count) < shard_count);
         }
+    }
+
+    #[test]
+    fn assess_pool_feasibility_flags_unplaceable_and_non_rebuildable_ec() {
+        let policy = PoolPolicy {
+            device_class: None,
+            failure_domain_level: "rack".to_string(),
+            flush_policy: FlushPolicy::Fsync,
+            default_protection: EC82,
+            allowed_protections: vec![EC82],
+            max_bytes: None,
+            domain_constraints: Vec::new(),
+            is_meta: false,
+        };
+
+        // 6 racks: EC(8,2) cannot even place (hard Error).
+        let map6 = make_map_with_racks(6, 2);
+        let r6 = assess_pool_feasibility(&map6, &policy);
+        assert_eq!(r6.severity(), FeasibilitySeverity::Error);
+        assert!(r6.has_errors());
+        assert_eq!(r6.placeable_slots, 6);
+
+        // 10 racks: EC(8,2) can write, but CANNOT rebuild after 1 rack failure (Warning).
+        let map10 = make_map_with_racks(10, 1);
+        let r10 = assess_pool_feasibility(&map10, &policy);
+        assert_eq!(r10.severity(), FeasibilitySeverity::Warning);
+        assert!(!r10.has_errors());
+        assert!(r10.has_warnings());
+        assert_eq!(r10.survivable_after_one_domain_loss, 9);
+        assert!(r10.checks[0].messages[0].contains("NOT REBUILDABLE"));
+
+        // 11 racks: rebuildable for 1 failure, partial headroom for 2 failures (Warning).
+        let map11 = make_map_with_racks(11, 1);
+        let r11 = assess_pool_feasibility(&map11, &policy);
+        assert_eq!(r11.severity(), FeasibilitySeverity::Warning);
+        assert!(r11.checks[0].messages[0].contains("partial rebuild headroom"));
+
+        // 12 racks: full 2-shard parity rebuild headroom (Ok).
+        let map12 = make_map_with_racks(12, 1);
+        let r12 = assess_pool_feasibility(&map12, &policy);
+        assert_eq!(r12.severity(), FeasibilitySeverity::Ok);
+        assert!(!r12.has_errors());
+        assert!(!r12.has_warnings());
     }
 }

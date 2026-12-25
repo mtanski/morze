@@ -5,7 +5,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use cnode::wire::Anchor;
-use cnode::{place_chunk, DeviceState, DomainConstraint, NodeState, PoolPolicy, ProtectionSpec};
+use cnode::{
+    assess_pool_feasibility, place_chunk, DeviceState, DomainConstraint, FeasibilitySeverity,
+    NodeState, PoolPolicy, ProtectionSpec,
+};
 use diskio::FlushPolicy;
 use lfsnode::model::{CompressionMode, DirEntry, DirSettings, FsProtectionSpec, WriteMode};
 use morze_cnode_client::CnodeClient;
@@ -340,6 +343,33 @@ enum PoolAction {
         /// Repeatable domain constraint (e.g. power:2, net:2, rack:1)
         #[arg(long = "domain-constraint")]
         domain_constraints: Vec<String>,
+        /// Allow creating a pool even if the cluster currently lacks enough domains/drives to place it (e.g. bootstrap)
+        #[arg(long)]
+        force: bool,
+        /// Treat rebuildability and spike warnings as hard errors
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Check whether a pool policy is placeable and rebuildable on the current cluster
+    Check {
+        /// Failure domain level (e.g. rack, host, region)
+        #[arg(long, default_value = "rack")]
+        domain: String,
+        /// Replication spec N/W (e.g. 3/2)
+        #[arg(long, conflicts_with = "ec")]
+        rep: Option<String>,
+        /// Erasure coding spec K+M (e.g. 8+2)
+        #[arg(long)]
+        ec: Option<String>,
+        /// Default protection spec (e.g. rep:3:2 or ec:5:2:4096)
+        #[arg(long, conflicts_with_all = ["rep", "ec"])]
+        default_protection: Option<String>,
+        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096 or 3/2,8+2)
+        #[arg(long, value_delimiter = ',')]
+        allowed: Vec<String>,
+        /// Repeatable domain constraint (e.g. power:2, net:2, rack:1)
+        #[arg(long = "domain-constraint")]
+        domain_constraints: Vec<String>,
     },
 }
 
@@ -643,6 +673,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 default_protection,
                 allowed,
                 domain_constraints,
+                force,
+                strict,
             } => {
                 let protection = if let Some(ref dp) = default_protection {
                     parse_protection_spec(dp)?
@@ -680,6 +712,56 @@ fn run(cli: Cli) -> Result<(), String> {
                     domain_constraints: parsed_constraints,
                     is_meta: false,
                 };
+                let map = client
+                    .get_map(0)
+                    .map_err(|e| format!("get_map failed before pool validation: {e}"))?;
+                let report = assess_pool_feasibility(&map, &policy);
+                let mut errors: Vec<String> = Vec::new();
+                let mut warnings: Vec<String> = Vec::new();
+                for check in &report.checks {
+                    match check.severity {
+                        FeasibilitySeverity::Error => errors.extend(check.messages.iter().cloned()),
+                        FeasibilitySeverity::Warning => {
+                            warnings.extend(check.messages.iter().cloned())
+                        }
+                        FeasibilitySeverity::Ok => {}
+                    }
+                }
+                if report.eligible_drives == 0 && !errors.is_empty() {
+                    if *strict && !*force {
+                        return Err(format!(
+                            "refusing to create pool {id} ({name}) under --strict: cluster currently has 0 registered drives (bootstrap mode); {}",
+                            errors.join("; "),
+                        ));
+                    }
+                    warnings.push(
+                        "cluster currently has 0 registered drives (bootstrap mode); verify topology with 'morze-ctl pool check' once snodes register".to_string(),
+                    );
+                } else if !errors.is_empty() && !*force {
+                    return Err(format!(
+                        "refusing to create pool {id} ({name}): {}\nrecommended for current cluster ({} slots): {}\n(pass --force to override)",
+                        errors.join("; "),
+                        report.placeable_slots,
+                        report.recommended_graduation,
+                    ));
+                }
+                if !warnings.is_empty() && *strict {
+                    return Err(format!(
+                        "refusing to create pool {id} ({name}) under --strict: {}\nrecommended for current cluster ({} slots): {}",
+                        warnings.join("; "),
+                        report.placeable_slots,
+                        report.recommended_graduation,
+                    ));
+                }
+                for w in &warnings {
+                    eprintln!("warning: {w}");
+                }
+                if !warnings.is_empty() && !cli.json {
+                    eprintln!(
+                        "hint: recommended for current cluster ({} slots): {}",
+                        report.placeable_slots, report.recommended_graduation
+                    );
+                }
                 let epoch = client
                     .create_pool(*id, name.clone(), policy, *pg_count)
                     .map_err(|e| format!("create_pool failed: {e}"))?;
@@ -691,10 +773,119 @@ fn run(cli: Cli) -> Result<(), String> {
                             "name": name,
                             "pg_count": pg_count,
                             "map_epoch": epoch,
+                            "placeable_slots": report.placeable_slots,
+                            "survivable_after_one_domain_loss": report.survivable_after_one_domain_loss,
+                            "warnings": warnings,
+                            "recommended_graduation": report.recommended_graduation,
                         })
                     );
                 } else {
                     println!("created pool {id} ({name}) at map_epoch {epoch}");
+                }
+            }
+            PoolAction::Check {
+                domain,
+                rep,
+                ec,
+                default_protection,
+                allowed,
+                domain_constraints,
+            } => {
+                let protection = if let Some(ref dp) = default_protection {
+                    parse_protection_spec(dp)?
+                } else {
+                    parse_protection(rep, ec)?.unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
+                };
+                let mut allowed_protections = Vec::new();
+                for spec_str in allowed {
+                    let s = spec_str.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let p = parse_protection_spec(s)?;
+                    if !allowed_protections.contains(&p) {
+                        allowed_protections.push(p);
+                    }
+                }
+                if !allowed_protections.contains(&protection) {
+                    allowed_protections.insert(0, protection);
+                }
+                let mut parsed_constraints = Vec::with_capacity(domain_constraints.len());
+                for c_str in domain_constraints {
+                    let c = DomainConstraint::parse(c_str).map_err(|e| {
+                        format!("invalid --domain-constraint '{c_str}': {e}")
+                    })?;
+                    parsed_constraints.push(c);
+                }
+                let policy = PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: domain.clone(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: protection,
+                    allowed_protections,
+                    max_bytes: None,
+                    domain_constraints: parsed_constraints,
+                    is_meta: false,
+                };
+                let map = client
+                    .get_map(0)
+                    .map_err(|e| format!("get_map failed: {e}"))?;
+                let report = assess_pool_feasibility(&map, &policy);
+                if cli.json {
+                    let checks_json: Vec<_> = report
+                        .checks
+                        .iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "severity": format!("{:?}", c.severity).to_lowercase(),
+                                "total_shards": c.total_shards,
+                                "parity_shards": c.parity_shards,
+                                "min_slots_to_place": c.min_slots_to_place,
+                                "min_slots_to_rebuild_one": c.min_slots_to_rebuild_one,
+                                "min_slots_to_rebuild_full": c.min_slots_to_rebuild_full,
+                                "messages": c.messages,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "severity": format!("{:?}", report.severity()).to_lowercase(),
+                            "eligible_drives": report.eligible_drives,
+                            "distinct_primary_domains": report.distinct_primary_domains,
+                            "placeable_slots": report.placeable_slots,
+                            "survivable_after_one_domain_loss": report.survivable_after_one_domain_loss,
+                            "recommended_graduation": report.recommended_graduation,
+                            "checks": checks_json,
+                        })
+                    );
+                } else {
+                    println!(
+                        "Cluster topology: {} eligible drives, {} '{}' domains, {} placeable slots ({} after 1 domain loss)",
+                        report.eligible_drives,
+                        report.distinct_primary_domains,
+                        domain,
+                        report.placeable_slots,
+                        report.survivable_after_one_domain_loss,
+                    );
+                    for c in &report.checks {
+                        println!(
+                            "  [{:?}] shards={} (parity={}) | min place={} | rebuild-1={} | rebuild-full={}",
+                            c.severity,
+                            c.total_shards,
+                            c.parity_shards,
+                            c.min_slots_to_place,
+                            c.min_slots_to_rebuild_one,
+                            c.min_slots_to_rebuild_full,
+                        );
+                        for m in &c.messages {
+                            println!("    - {m}");
+                        }
+                    }
+                    println!("Recommended: {}", report.recommended_graduation);
+                }
+                if report.has_errors() {
+                    return Err("pool policy is not placeable on the current cluster".to_string());
                 }
             }
         },

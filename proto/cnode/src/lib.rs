@@ -29,7 +29,10 @@ pub use map::{
     PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
 };
 pub use morze_placement::DomainConstraint;
-pub use placement::{chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget};
+pub use placement::{
+    assess_pool_feasibility, chunk_pg, chunk_shard, place_chunk, rank_drives, FeasibilitySeverity,
+    PlacementError, PlacementTarget, PoolFeasibility, ProtectionFeasibility,
+};
 pub use state::CnodeState;
 pub use wire::{
     Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_DEVICE_NOT_FOUND, CODE_INVALID_ARG,
