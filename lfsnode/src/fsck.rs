@@ -342,7 +342,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     // Protect Layer-2 log manifests stored under `fs/logs/{log_name}`.
     if let Ok(entries) = coord.kv_list("fs/logs/") {
         for (key, entry) in entries {
-            match crate::disk_codec::decode_log_manifest_packed(&entry.value) {
+            match morze_log::codec::decode_manifest(&entry.value) {
                 Ok(log_manifest) => {
                     for seg in log_manifest.segments {
                         referenced_meta

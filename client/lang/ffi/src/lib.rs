@@ -543,7 +543,7 @@ pub unsafe extern "C" fn morze_fs_unlink(fs: *mut MorzeFsClient, path: *const c_
     run_i32(|| {
         let fs = mut_ref(fs, "fs")?;
         let path = cstr_arg(path, "path")?;
-        let _ = fs.0.unlink(path).map_err(fs_err)?;
+        let _ = fs.0.unlink_and_gc(path).map_err(fs_err)?;
         Ok(())
     })
 }
