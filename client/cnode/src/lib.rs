@@ -562,7 +562,12 @@ impl CnodeClient {
                         });
                     }
                 }
-                Err(CnodeClientError::Timeout(_)) if attempt + 1 < self.peers.len() => {
+                Err(CnodeClientError::Timeout(_))
+                    if attempt + 1 < max_attempts.min(self.peers.len().max(2)) =>
+                {
+                    self.leader_idx = (self.leader_idx + 1) % self.peers.len();
+                }
+                Err(CnodeClientError::Handshake(_)) if attempt + 1 < max_attempts => {
                     self.leader_idx = (self.leader_idx + 1) % self.peers.len();
                 }
                 Err(err) => return Err(err),
@@ -586,6 +591,15 @@ impl CnodeClient {
         }
 
         poll_call(&mut self.session, op, 0, 0, payload, self.timeout_ms, false).map_err(|err| {
+            if matches!(
+                err,
+                RpcCallError::Timeout(_) | RpcCallError::Handshake(_) | RpcCallError::Submit(_)
+            ) {
+                if let Ok(new_session) = open_session(addr) {
+                    self.session = new_session;
+                    self.target_addr = addr;
+                }
+            }
             match err {
                 RpcCallError::Submit(msg) => CnodeClientError::Submit(msg),
                 RpcCallError::Rpc { code, message } => CnodeClientError::Rpc { code, message },

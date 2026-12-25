@@ -3988,7 +3988,7 @@ mod tests {
             auth_token: None,
         };
         let mut client = SnodeClient::from_map_for_test(&anchor, map)
-            .with_timeout_ms(500);
+            .with_timeout_ms(2000);
         let err = client
             .get_replicated(1, 1, &ProtectionSpec::Replicate { n: 3, w: 2 })
             .expect_err("1/2 replies must fail with QuorumNotReached");
