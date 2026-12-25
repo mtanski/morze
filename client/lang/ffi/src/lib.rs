@@ -1287,6 +1287,12 @@ pub unsafe extern "C" fn morze_pool_reencode_file(
 ) -> i32 {
     run_i32(|| {
         let guard = unsafe { PoolGuard::acquire(pool) }?;
+        if k == 0 || m == 0 || stripe_unit == 0 {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                format!("invalid EC spec k={k}, m={m}, stripe_unit={stripe_unit}"),
+            ));
+        }
         let path = cstr_arg(path, "path")?;
         let target = ProtectionSpec::Ec { k, m, stripe_unit };
         guard.pool.inner.reencode_file(path, target).map_err(fs_err)
@@ -1593,10 +1599,7 @@ pub unsafe extern "C" fn morze_gpu_fs_open(
             };
             let anchor: Anchor = serde_json::from_str(_anchor_str)
                 .map_err(|e| format!("failed to parse anchor_json: {e}"))?;
-            let mut fs = FsClient::from_anchor(&anchor).map_err(|e| e.to_string())?;
-            if let Some(ref dev) = _dev_opt {
-                fs.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev.clone()));
-            }
+            let fs = FsClient::from_anchor(&anchor).map_err(|e| e.to_string())?;
             let cfg = morze_gpu_rdma::GpuRdmaConfig {
                 mode,
                 rdma_device: _dev_opt,
