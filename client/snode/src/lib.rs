@@ -140,10 +140,13 @@ pub struct SnodeClient {
     map: ClusterMap,
     mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
     sessions: HashMap<SessionKey, Session<MuxBearer<BatchIoUring>>>,
+    session_ring: Vec<(SessionKey, bool)>,
+    session_ring_index: HashMap<SessionKey, usize>,
+    session_clock_hand: usize,
     timeout_ms: u64,
     port_per_lane: bool,
     write_seq: u32,
-    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>, bool)>,
     placement_cache_index: HashMap<PlacementCacheKey, usize>,
     placement_cache_epoch: u64,
     placement_cache_next: usize,
@@ -167,6 +170,9 @@ impl SnodeClient {
             map,
             mux_bearers: HashMap::new(),
             sessions: HashMap::new(),
+            session_ring: Vec::new(),
+            session_ring_index: HashMap::new(),
+            session_clock_hand: 0,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             port_per_lane: false,
             write_seq: initial_write_seq(),
@@ -272,6 +278,7 @@ impl SnodeClient {
             };
             if let Some(&idx) = self.placement_cache_index.get(&key) {
                 if self.placement_cache[idx].1.len() >= required_quorum {
+                    self.placement_cache[idx].2 = true;
                     return Ok(idx);
                 }
             }
@@ -304,20 +311,31 @@ impl SnodeClient {
 
         if let Some(&idx) = self.placement_cache_index.get(&key) {
             self.placement_cache[idx].1 = addrs;
+            self.placement_cache[idx].2 = true;
             return Ok(idx);
         }
         if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
             let idx = self.placement_cache.len();
-            self.placement_cache.push((key, addrs));
+            self.placement_cache.push((key, addrs, false));
             self.placement_cache_index.insert(key, idx);
             Ok(idx)
         } else {
-            let idx = self.placement_cache_next;
+            // CLOCK second-chance replacement: clear referenced bits until
+            // finding the first unreferenced slot to evict.
+            let cap = self.placement_cache.len();
+            let idx = loop {
+                let slot = self.placement_cache_next;
+                self.placement_cache_next = (slot + 1) % cap;
+                if self.placement_cache[slot].2 {
+                    self.placement_cache[slot].2 = false;
+                } else {
+                    break slot;
+                }
+            };
             let old_key = self.placement_cache[idx].0;
             self.placement_cache_index.remove(&old_key);
-            self.placement_cache[idx] = (key, addrs);
+            self.placement_cache[idx] = (key, addrs, false);
             self.placement_cache_index.insert(key, idx);
-            self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
             Ok(idx)
         }
     }
@@ -549,6 +567,9 @@ impl SnodeClient {
                         op.remaining = op.remaining.saturating_sub(1);
                         continue;
                     };
+                    if let Some(&pos) = self.session_ring_index.get(&slot.addr) {
+                        self.session_ring[pos].1 = true;
+                    }
                     let is_stream = op.payload.len() > 8192;
                     let res = if is_stream {
                         session.submit_stream_idempotent(
@@ -701,7 +722,7 @@ impl SnodeClient {
                     }
                 }
                 for addr in evict_addrs {
-                    self.sessions.remove(&addr);
+                    self.remove_session(&addr);
                 }
 
                 if pending_ops == 0 {
@@ -726,7 +747,7 @@ impl SnodeClient {
                 if now >= deadline_ms {
                     for slot in &slots {
                         if slot.state != SlotState::Done {
-                            self.sessions.remove(&slot.addr);
+                            self.remove_session(&slot.addr);
                         }
                     }
                     for op in &op_states {
@@ -1581,24 +1602,51 @@ impl SnodeClient {
         chunk_lane_for(chunk_id, pg_count, shard_count, lanes)
     }
 
+    fn mark_session_referenced(&mut self, addr: &SessionKey) {
+        if let Some(&pos) = self.session_ring_index.get(addr) {
+            self.session_ring[pos].1 = true;
+        }
+    }
+
+    fn remove_session(&mut self, addr: &SessionKey) {
+        self.sessions.remove(addr);
+        if let Some(pos) = self.session_ring_index.remove(addr) {
+            self.session_ring.swap_remove(pos);
+            if pos < self.session_ring.len() {
+                let moved_key = self.session_ring[pos].0;
+                self.session_ring_index.insert(moved_key, pos);
+            }
+            if self.session_ring.is_empty() {
+                self.session_clock_hand = 0;
+            } else if pos < self.session_clock_hand {
+                self.session_clock_hand -= 1;
+            } else if self.session_clock_hand >= self.session_ring.len() {
+                self.session_clock_hand = 0;
+            }
+        }
+    }
+
     fn ensure_session(
         &mut self,
         addr: SessionKey,
         protected: &[SessionKey],
     ) -> Result<(), SnodeClientError> {
         if self.sessions.contains_key(&addr) {
+            self.mark_session_referenced(&addr);
             return Ok(());
         }
         while self.sessions.len() >= MAX_CLIENT_SESSIONS {
-            let evict = self
-                .sessions
-                .keys()
-                .copied()
-                .find(|k| !protected.contains(k));
-            let Some(evict) = evict else {
+            if clock_evict_session(
+                &mut self.sessions,
+                &mut self.session_ring,
+                &mut self.session_ring_index,
+                &mut self.session_clock_hand,
+                protected,
+            )
+            .is_none()
+            {
                 break;
-            };
-            self.sessions.remove(&evict);
+            }
         }
         let session = open_shared_session(
             &mut self.mux_bearers,
@@ -1607,6 +1655,13 @@ impl SnodeClient {
             self.port_per_lane,
         )?;
         self.sessions.insert(addr, session);
+        if let Some(&pos) = self.session_ring_index.get(&addr) {
+            self.session_ring[pos].1 = false;
+        } else {
+            let pos = self.session_ring.len();
+            self.session_ring.push((addr, false));
+            self.session_ring_index.insert(addr, pos);
+        }
         Ok(())
     }
 
@@ -1618,17 +1673,18 @@ impl SnodeClient {
         payload: &[u8],
     ) -> Result<Vec<u8>, SnodeClientError> {
         self.ensure_session(addr, &[])?;
+        self.mark_session_referenced(&addr);
         let session = self.sessions.get_mut(&addr).expect("session initialized");
         match poll_call(session, op, 0, epoch, payload, self.timeout_ms, true) {
             Ok(body) => Ok(body),
             Err(RpcCallError::Submit(msg)) => Err(SnodeClientError::Submit(msg)),
             Err(RpcCallError::Rpc { code, message }) => Err(SnodeClientError::Rpc { code, message }),
             Err(RpcCallError::Timeout(ms)) => {
-                self.sessions.remove(&addr);
+                self.remove_session(&addr);
                 Err(SnodeClientError::Timeout(ms))
             }
             Err(RpcCallError::Handshake(msg)) => {
-                self.sessions.remove(&addr);
+                self.remove_session(&addr);
                 Err(SnodeClientError::Handshake(msg))
             }
             Err(RpcCallError::UnexpectedReply(kind)) => Err(SnodeClientError::UnexpectedReply(kind)),
@@ -1710,6 +1766,9 @@ impl SnodeClient {
                     result.degraded = true;
                     continue;
                 };
+                if let Some(&pos) = self.session_ring_index.get(&slot.addr) {
+                    self.session_ring[pos].1 = true;
+                }
                 let res = if is_stream {
                     session.submit_stream_idempotent(
                         op,
@@ -1838,7 +1897,7 @@ impl SnodeClient {
                 }
             }
             for addr in evict_addrs.drain(..) {
-                self.sessions.remove(&addr);
+                self.remove_session(&addr);
             }
 
             if result.replies.len() >= required_quorum {
@@ -1854,7 +1913,7 @@ impl SnodeClient {
             if now >= deadline_ms {
                 for slot in active_slots.iter() {
                     if slot.state != SlotState::Done {
-                        self.sessions.remove(&slot.addr);
+                        self.remove_session(&slot.addr);
                     }
                 }
                 result.degraded = true;
@@ -1871,6 +1930,63 @@ impl SnodeClient {
             }
         }
     }
+}
+
+/// CLOCK second-chance eviction over a session table and ring.
+/// Skips `protected` keys and clears `referenced` on hot sessions before
+/// evicting the first unreferenced non-protected session.
+fn clock_evict_session<V>(
+    sessions: &mut HashMap<SessionKey, V>,
+    session_ring: &mut Vec<(SessionKey, bool)>,
+    session_ring_index: &mut HashMap<SessionKey, usize>,
+    session_clock_hand: &mut usize,
+    protected: &[SessionKey],
+) -> Option<SessionKey> {
+    let len = session_ring.len();
+    if len == 0 {
+        return None;
+    }
+    // At most 2 * len steps: first pass clears `referenced` on non-protected
+    // entries, second pass evicts the first unreferenced non-protected entry.
+    let mut visited = 0usize;
+    let mut evicted_pos = None;
+    while visited < 2 * len {
+        let pos = *session_clock_hand % session_ring.len();
+        let (key, referenced) = session_ring[pos];
+        *session_clock_hand = (pos + 1) % session_ring.len();
+        visited += 1;
+
+        if protected.contains(&key) {
+            continue;
+        }
+        if !sessions.contains_key(&key) {
+            // Stale ring entry; remove it directly.
+            evicted_pos = Some(pos);
+            break;
+        }
+        if referenced {
+            session_ring[pos].1 = false;
+        } else {
+            evicted_pos = Some(pos);
+            break;
+        }
+    }
+    let pos = evicted_pos?;
+    let (key, _) = session_ring.swap_remove(pos);
+    session_ring_index.remove(&key);
+    if pos < session_ring.len() {
+        let moved_key = session_ring[pos].0;
+        session_ring_index.insert(moved_key, pos);
+    }
+    if session_ring.is_empty() {
+        *session_clock_hand = 0;
+    } else if pos < *session_clock_hand {
+        *session_clock_hand -= 1;
+    } else if *session_clock_hand >= session_ring.len() {
+        *session_clock_hand = 0;
+    }
+    sessions.remove(&key);
+    Some(key)
 }
 
 #[derive(Default)]
@@ -2620,5 +2736,196 @@ mod tests {
             1,
             "all 64 loopback peers must share a single BatchIoUring socket"
         );
+    }
+
+    #[test]
+    fn placement_cache_clock_preserves_hot_pgs_across_cold_sweep() {
+        use cnode::map::{
+            DeviceRecord, DeviceState, DriveCaps, FailureDomain, NodeRecord, NodeState, Pool,
+            PoolPolicy,
+        };
+        use diskio::{DeviceClass, FlushPolicy};
+        use std::collections::{BTreeMap, HashSet};
+
+        let pg_count = 1u64 << 20;
+        let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let mut map = ClusterMap::new(1);
+        for i in 1u64..=4 {
+            let mut devices = BTreeMap::new();
+            devices.insert(
+                i,
+                DeviceRecord {
+                    device_id: i,
+                    udp_port: 9000 + i as u16,
+                    caps: DriveCaps {
+                        device_class: DeviceClass::Nvme,
+                        alloc_unit_bytes: 4 * 1024 * 1024,
+                        lanes: 4,
+                    },
+                    shard_count: 64,
+                    capacity_bytes: 1_000_000_000,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                    rdma: None,
+                },
+            );
+            map.nodes.insert(
+                i,
+                NodeRecord {
+                    node_id: i,
+                    addr: format!("127.0.0.{i}"),
+                    failure_domain: FailureDomain(vec![("host".to_string(), format!("host-{i}"))]),
+                    state: NodeState::Up,
+                    lease_until_ms: 60_000,
+                    devices,
+                },
+            );
+        }
+        map.pools.insert(
+            1,
+            Pool {
+                pool_id: 1,
+                name: "default".to_string(),
+                pg_count,
+                policy: PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: "host".to_string(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: prot,
+                    allowed_protections: vec![prot],
+                    max_bytes: None,
+                    domain_constraints: Vec::new(),
+                    is_meta: false,
+                },
+            },
+        );
+
+        let mut client = AsyncSnodeClient::from_map(map);
+        let mut seen_pgs = HashSet::new();
+        let mut hot_chunks: Vec<(ChunkId, PgId)> = Vec::new();
+        let mut next_chunk = 1u128;
+
+        // Collect 4 hot distinct PGs and insert them.
+        while hot_chunks.len() < 4 {
+            let pg = chunk_pg(next_chunk, pg_count);
+            if seen_pgs.insert(pg) {
+                client.resolve_cached_targets(1, next_chunk, &prot, 2).unwrap();
+                hot_chunks.push((next_chunk, pg));
+            }
+            next_chunk += 1;
+        }
+        let hot_slots: Vec<usize> = hot_chunks
+            .iter()
+            .map(|&(chunk, _)| client.resolve_cached_targets(1, chunk, &prot, 2).unwrap())
+            .collect();
+
+        // Fill remaining capacity with cold PGs.
+        while client.placement_cache.len() < PLACEMENT_CACHE_CAP {
+            let pg = chunk_pg(next_chunk, pg_count);
+            if seen_pgs.insert(pg) {
+                client.resolve_cached_targets(1, next_chunk, &prot, 2).unwrap();
+            }
+            next_chunk += 1;
+        }
+
+        // Sweep 2 * PLACEMENT_CACHE_CAP cold PGs, re-referencing the hot PGs
+        // once per half-revolution so CLOCK gives them second-chance protection.
+        let total_cold = 2 * PLACEMENT_CACHE_CAP;
+        let refresh_stride = PLACEMENT_CACHE_CAP / 2;
+        let mut swept = 0usize;
+        let mut first_cold_pg = None;
+        while swept < total_cold {
+            let pg = chunk_pg(next_chunk, pg_count);
+            next_chunk += 1;
+            if !seen_pgs.insert(pg) {
+                continue;
+            }
+            if first_cold_pg.is_none() {
+                first_cold_pg = Some(pg);
+            }
+            client
+                .resolve_cached_targets(1, next_chunk - 1, &prot, 2)
+                .unwrap();
+            swept += 1;
+            if swept % refresh_stride == 0 {
+                for &(chunk, _) in &hot_chunks {
+                    client.resolve_cached_targets(1, chunk, &prot, 2).unwrap();
+                }
+            }
+        }
+
+        // Every hot PG must still live at its original slot.
+        for (&(chunk, pg), &expected_slot) in hot_chunks.iter().zip(hot_slots.iter()) {
+            let key = PlacementCacheKey {
+                pool_id: 1,
+                pg_id: pg,
+                protection: prot.into(),
+            };
+            assert_eq!(
+                client.placement_cache_index.get(&key).copied(),
+                Some(expected_slot),
+                "hot pg {pg} (chunk {chunk}) must survive 2 * cap cold sweep"
+            );
+        }
+
+        // Early cold PG must have been evicted.
+        let cold_key = PlacementCacheKey {
+            pool_id: 1,
+            pg_id: first_cold_pg.unwrap(),
+            protection: prot.into(),
+        };
+        assert!(!client.placement_cache_index.contains_key(&cold_key));
+    }
+
+    #[test]
+    fn session_clock_eviction_preserves_referenced_and_protected_sessions() {
+        let keys: Vec<SessionKey> = (0u16..4)
+            .map(|i| (format!("127.0.0.1:{}", 13000 + i).parse().unwrap(), 0))
+            .collect();
+
+        let mut sessions: HashMap<SessionKey, u32> = HashMap::new();
+        let mut ring: Vec<(SessionKey, bool)> = Vec::new();
+        let mut ring_index: HashMap<SessionKey, usize> = HashMap::new();
+        let mut hand = 0usize;
+
+        for (i, &k) in keys.iter().enumerate() {
+            sessions.insert(k, i as u32);
+            ring_index.insert(k, ring.len());
+            ring.push((k, false));
+        }
+
+        // keys[0] is protected, keys[1] is hot (referenced), keys[2] is idle.
+        let hot_pos = ring_index[&keys[1]];
+        ring[hot_pos].1 = true;
+        let evicted =
+            clock_evict_session(&mut sessions, &mut ring, &mut ring_index, &mut hand, &[keys[0]]);
+        assert_eq!(evicted, Some(keys[2]));
+        assert!(sessions.contains_key(&keys[0]));
+        assert!(sessions.contains_key(&keys[1]));
+        let hot_pos_after = ring_index[&keys[1]];
+        assert!(
+            !ring[hot_pos_after].1,
+            "second-chance pass must clear referenced bit on skipped session"
+        );
+        assert!(sessions.contains_key(&keys[3]));
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring_index.len(), 3);
+
+        // Next eviction with no protected keys evicts idle keys[3] before keys[0].
+        let evicted2 = clock_evict_session(&mut sessions, &mut ring, &mut ring_index, &mut hand, &[]);
+        assert_eq!(evicted2, Some(keys[3]));
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring_index.len(), 2);
+
+        // With all remaining keys protected, eviction returns None cleanly.
+        let evicted3 = clock_evict_session(
+            &mut sessions,
+            &mut ring,
+            &mut ring_index,
+            &mut hand,
+            &[keys[0], keys[1]],
+        );
+        assert_eq!(evicted3, None);
+        assert_eq!(sessions.len(), 2);
     }
 }

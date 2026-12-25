@@ -312,7 +312,7 @@ pub struct AsyncSnodeClient {
     port_per_lane: bool,
     write_seq: u32,
     next_op_id: AsyncSnodeOpId,
-    pub(crate) placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    pub(crate) placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>, bool)>,
     pub(crate) placement_cache_index: HashMap<PlacementCacheKey, usize>,
     placement_cache_epoch: u64,
     placement_cache_next: usize,
@@ -762,6 +762,7 @@ impl AsyncSnodeClient {
             };
             if let Some(&idx) = self.placement_cache_index.get(&key) {
                 if self.placement_cache[idx].1.len() >= required_quorum {
+                    self.placement_cache[idx].2 = true;
                     return Ok(idx);
                 }
             }
@@ -794,20 +795,31 @@ impl AsyncSnodeClient {
 
         if let Some(&idx) = self.placement_cache_index.get(&key) {
             self.placement_cache[idx].1 = addrs;
+            self.placement_cache[idx].2 = true;
             return Ok(idx);
         }
         if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
             let idx = self.placement_cache.len();
-            self.placement_cache.push((key, addrs));
+            self.placement_cache.push((key, addrs, false));
             self.placement_cache_index.insert(key, idx);
             Ok(idx)
         } else {
-            let idx = self.placement_cache_next;
+            // CLOCK second-chance replacement: clear referenced bits until
+            // finding the first unreferenced slot to evict.
+            let cap = self.placement_cache.len();
+            let idx = loop {
+                let slot = self.placement_cache_next;
+                self.placement_cache_next = (slot + 1) % cap;
+                if self.placement_cache[slot].2 {
+                    self.placement_cache[slot].2 = false;
+                } else {
+                    break slot;
+                }
+            };
             let old_key = self.placement_cache[idx].0;
             self.placement_cache_index.remove(&old_key);
-            self.placement_cache[idx] = (key, addrs);
+            self.placement_cache[idx] = (key, addrs, false);
             self.placement_cache_index.insert(key, idx);
-            self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
             Ok(idx)
         }
     }
