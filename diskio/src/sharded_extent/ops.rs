@@ -434,10 +434,13 @@ impl LaneExtentStore {
         pool_id: u32,
         chunk_id: ChunkId,
     ) -> io::Result<()> {
+        if !self.index.contains_key(&(shard, pool_id, chunk_id)) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "chunk not found"));
+        }
+        let _ = self.mdb_delete_in_pool(shard, pool_id, chunk_id)?;
         let removed = self
             .index_remove(&(shard, pool_id, chunk_id))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
-        let _ = self.mdb_delete_in_pool(shard, pool_id, chunk_id)?;
         self.tail_cache_remove(&(shard, pool_id, chunk_id));
         // Defer freeing extents/units until the covering delete WAL frame
         // (and sync barrier under Durable/Fsync) completes.
@@ -868,8 +871,8 @@ impl LaneExtentStore {
             extents: Vec::new(),
             block_extents: ExtentList::Empty,
         };
-        self.index_insert(key, meta.clone());
         self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
+        self.index_insert(key, meta.clone());
         if let Some(old) = prev_meta {
             self.retired_pending.push_legacy(old.extents);
             self.retired_pending.push_blocks(old.block_extents);
@@ -1280,9 +1283,9 @@ impl LaneExtentStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
         let new_len = meta.len;
         meta.sealed = true;
+        self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
         self.tail_cache_remove(&key);
         self.index_insert(key, meta.clone());
-        self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
         self.dirty = true;
 
         Ok(match self.flush_policy {
