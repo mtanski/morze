@@ -411,8 +411,8 @@ pub fn list_jobs_by_priority<C: RepairCoord + ?Sized>(
 /// Claims the highest-priority `Pending` or lease-expired `InProgress` job.
 ///
 /// When `pool_filter` is `Some(pool_id)`, only jobs belonging to that pool are considered.
-/// When `supports_ec` is `false`, `ProtectionSpec::Ec` jobs are skipped so replicate-only
-/// workers do not enter a claim->fail->reclaim loop.
+/// When `supports_ec` is `false`, `ProtectionSpec::Ec` and `ProtectionSpec::UniformLrc`
+/// jobs are skipped so replicate-only workers do not enter a claim->fail->reclaim loop.
 /// Uses `AcquireLease` followed by a `KvTxn` fenced by `LeaseEpochEq`.
 pub fn claim_next_job<C: RepairCoord + ?Sized>(
     coord: &mut C,
@@ -433,7 +433,12 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
                     return None;
                 }
             }
-            if !supports_ec && matches!(job.target.protection(), ProtectionSpec::Ec { .. }) {
+            if !supports_ec
+                && matches!(
+                    job.target.protection(),
+                    ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. }
+                )
+            {
                 return None;
             }
             match job.status {

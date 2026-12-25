@@ -60,6 +60,7 @@ pub fn min_recoverable_shards(spec: &ProtectionSpec) -> u8 {
     match *spec {
         ProtectionSpec::Replicate { .. } => 1,
         ProtectionSpec::Ec { k, .. } => k,
+        ProtectionSpec::UniformLrc { k, .. } => k,
     }
 }
 
@@ -80,7 +81,14 @@ pub fn compute_priority(
             min_recoverable,
         });
     }
-    let slack = surviving_shards - min_recoverable;
+    let slack = match *spec {
+        ProtectionSpec::UniformLrc { k, l, g, .. } => {
+            let guaranteed_floor =
+                (k as usize + l as usize + g as usize).saturating_sub(g as usize + 1) as u8;
+            surviving_shards.saturating_sub(guaranteed_floor)
+        }
+        _ => surviving_shards - min_recoverable,
+    };
     Ok(RepairPriority {
         slack_inv: u8::MAX - slack,
         hazard_drives: min_recoverable,
@@ -161,5 +169,64 @@ mod tests {
         // Second drive fails on Ec(8,2) -> now 8/10 surviving (slack=0, hazard=8).
         let ec_two_lost = compute_priority(&ec_8_2, 8, 0, false, 50).unwrap();
         assert!(ec_two_lost > rep_two_lost);
+    }
+
+    #[test]
+    fn ulrc_priority_ordering_and_slack() {
+        // ulrc:6:2:2 => total=10, guaranteed_tolerance=g+1=3, guaranteed_floor=7, hazard_drives=6.
+        let ulrc_6_2_2 = ProtectionSpec::UniformLrc {
+            k: 6,
+            l: 2,
+            g: 2,
+            stripe_unit: 4096,
+        };
+        let ec_8_2 = ProtectionSpec::Ec {
+            k: 8,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+        assert_eq!(min_recoverable_shards(&ulrc_6_2_2), 6);
+
+        let p_ulrc_9 = compute_priority(&ulrc_6_2_2, 9, 0, false, 100).unwrap();
+        let p_ulrc_8 = compute_priority(&ulrc_6_2_2, 8, 0, false, 100).unwrap();
+        let p_ulrc_7 = compute_priority(&ulrc_6_2_2, 7, 0, false, 100).unwrap();
+        let p_ulrc_6 = compute_priority(&ulrc_6_2_2, 6, 0, false, 100).unwrap();
+        let p_ec82_8 = compute_priority(&ec_8_2, 8, 0, false, 100).unwrap();
+        let p_rep32_1 = compute_priority(&rep_3_2, 1, 0, false, 100).unwrap();
+
+        assert_eq!(p_ulrc_9.urgency(), RepairUrgency::Normal { slack: 2 });
+        assert_eq!(p_ulrc_9.hazard_drives, 6);
+        assert_eq!(p_ulrc_8.urgency(), RepairUrgency::High { slack: 1 });
+        assert_eq!(p_ulrc_8.hazard_drives, 6);
+        // Losing g+1=3 shards (7/10 surviving) hits CRITICAL immediately.
+        assert_eq!(p_ulrc_7.urgency(), RepairUrgency::Critical { slack: 0 });
+        assert_eq!(p_ulrc_7.hazard_drives, 6);
+        assert_eq!(p_ulrc_6.urgency(), RepairUrgency::Critical { slack: 0 });
+        assert_eq!(p_ulrc_6.hazard_drives, 6);
+
+        assert!(p_ec82_8 > p_ulrc_7);
+        assert!(p_ulrc_7 > p_rep32_1);
+        assert!(p_rep32_1 > p_ulrc_8);
+        assert!(p_ulrc_8 > p_ulrc_9);
+    }
+
+    #[test]
+    fn ulrc_below_k_surviving_is_unrecoverable() {
+        let ulrc_6_2_2 = ProtectionSpec::UniformLrc {
+            k: 6,
+            l: 2,
+            g: 2,
+            stripe_unit: 4096,
+        };
+        let err = compute_priority(&ulrc_6_2_2, 5, 0, false, 100).unwrap_err();
+        assert_eq!(
+            err,
+            UnrecoverableError {
+                surviving: 5,
+                min_recoverable: 6,
+            }
+        );
     }
 }

@@ -8,7 +8,10 @@ use cnode::{
     MapEpoch, MapError, NodeId, NodeState, PoolId, PoolPolicy, ProtectionSpec,
 };
 use diskio::FlushPolicy;
-use morze_ec::{decode_stripe, encode_stripe, RsCodec};
+use morze_ec::{
+    decode_stripe, encode_stripe, parse_shard_header, RsCodec, UniformCauchyLrcCodec,
+    MZEC_HEADER_LEN,
+};
 use rnode::{
     claim_next_job, complete_job, enqueue_or_escalate_job, job_lease_key, list_jobs_by_priority,
     scan_cluster_map_for_degraded_pgs, RepairCoord, RepairError, RepairStatus, RepairStore,
@@ -1465,4 +1468,590 @@ fn ec_repair_probes_only_pg_candidate_devices() {
         probed_pg.is_subset(&expected_candidates),
         "PG EC repair probed unrelated devices: probed={probed_pg:?}, allowed={expected_candidates:?}"
     );
+}
+
+struct CountingUlrcStore {
+    inner: SimStore,
+    header_probes: std::cell::RefCell<BTreeMap<DeviceId, usize>>,
+    payload_range_reads: std::cell::RefCell<BTreeMap<DeviceId, usize>>,
+    payload_bytes_read: std::cell::RefCell<BTreeMap<DeviceId, usize>>,
+    full_gets: std::cell::RefCell<BTreeMap<DeviceId, usize>>,
+    written_devices: Vec<DeviceId>,
+}
+
+impl CountingUlrcStore {
+    fn new(inner: SimStore) -> Self {
+        Self {
+            inner,
+            header_probes: std::cell::RefCell::new(BTreeMap::new()),
+            payload_range_reads: std::cell::RefCell::new(BTreeMap::new()),
+            payload_bytes_read: std::cell::RefCell::new(BTreeMap::new()),
+            full_gets: std::cell::RefCell::new(BTreeMap::new()),
+            written_devices: Vec::new(),
+        }
+    }
+
+    fn payload_devices_touched(&self) -> HashSet<DeviceId> {
+        self.payload_bytes_read
+            .borrow()
+            .iter()
+            .filter_map(|(&d, &bytes)| (bytes > 0).then_some(d))
+            .collect()
+    }
+}
+
+impl RepairStore for CountingUlrcStore {
+    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+        self.inner.list_device_chunks(pool_id, device_id)
+    }
+
+    fn get_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+    ) -> Option<Vec<u8>> {
+        *self.full_gets.borrow_mut().entry(device_id).or_insert(0) += 1;
+        let data = self.inner.get_from_device(pool_id, device_id, chunk_id)?;
+        let payload_len = data.len().saturating_sub(MZEC_HEADER_LEN);
+        *self
+            .payload_bytes_read
+            .borrow_mut()
+            .entry(device_id)
+            .or_insert(0) += payload_len;
+        Some(data)
+    }
+
+    fn get_range_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+    ) -> Option<Vec<u8>> {
+        let is_header_probe = offset == 0 && (len as usize) <= MZEC_HEADER_LEN;
+        if is_header_probe {
+            *self
+                .header_probes
+                .borrow_mut()
+                .entry(device_id)
+                .or_insert(0) += 1;
+        } else {
+            *self
+                .payload_range_reads
+                .borrow_mut()
+                .entry(device_id)
+                .or_insert(0) += 1;
+        }
+        let full = self.inner.get_from_device(pool_id, device_id, chunk_id)?;
+        let start = (offset as usize).min(full.len());
+        let end = start.saturating_add(len as usize).min(full.len());
+        let slice = full[start..end].to_vec();
+        if !is_header_probe {
+            *self
+                .payload_bytes_read
+                .borrow_mut()
+                .entry(device_id)
+                .or_insert(0) += slice.len();
+        }
+        Some(slice)
+    }
+
+    fn put_to_device(
+        &mut self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<(), RepairError> {
+        self.written_devices.push(device_id);
+        self.inner.put_to_device(pool_id, device_id, chunk_id, data)
+    }
+
+    fn verify_chunk(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        expected: &[u8],
+    ) -> bool {
+        self.inner.verify_chunk(pool_id, device_id, chunk_id, expected)
+    }
+}
+
+fn collect_all_ulrc_shards(
+    store: &SimStore,
+    pool_id: PoolId,
+    chunk_id: ChunkId,
+    total: usize,
+    node_count: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let mut recovered: Vec<Option<Vec<u8>>> = vec![None; total];
+    for dev_id in 1..=node_count {
+        if let Some(bytes) = store.get_from_device(pool_id, dev_id, chunk_id) {
+            if let Ok(hdr) = parse_shard_header(&bytes) {
+                let idx = hdr.shard_idx as usize;
+                if idx < total {
+                    recovered[idx] = Some(bytes);
+                }
+            }
+        }
+    }
+    recovered
+}
+
+#[test]
+fn ulrc_single_data_shard_repairs_via_local_xor_strip_streaming() {
+    let k = 6u8;
+    let l = 2u8;
+    let g = 2u8;
+    let total = (k + l + g) as usize;
+    let node_count = (total + 2) as u64;
+    let ulrc = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(node_count, 1);
+    coord.add_pool(1, "ulrc-6-2-2", 16, ulrc);
+
+    let codec = UniformCauchyLrcCodec::new(k, l, g).unwrap();
+    // 600_000 bytes per shard (> 256 KiB strip size => 3 strips per helper device).
+    let shard_payload_len = 600_000usize;
+    let payload: Vec<u8> = (0..(k as usize * shard_payload_len))
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+    assert_eq!(shards[0].len(), MZEC_HEADER_LEN + shard_payload_len);
+
+    let chunk_id: ChunkId = 20_001;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let missing_idx = 0usize; // data shard 0
+    let failed_dev = ideal[missing_idx].device_id;
+
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if idx != missing_idx {
+            inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    // Mark failed_dev Out so repair places shard 0 on a live replacement drive.
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ulrc-data-local".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: vec![failed_dev],
+            protection: ulrc,
+        },
+        (total - 1) as u8,
+        1000,
+        false,
+        10,
+    )
+    .unwrap();
+
+    // Replicate-only worker must NOT claim a UniformLrc job.
+    assert!(
+        claim_next_job(&mut coord, 99, 50, 1000, Some(1), false)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut store = CountingUlrcStore::new(inner);
+    let mut worker = RepairWorker::new(1).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+
+    // Zero full-shard gets (pure header probe + strip range reads).
+    assert!(
+        store.full_gets.borrow().is_empty(),
+        "local XOR repair must not perform full-shard get_from_device reads: {:?}",
+        store.full_gets.borrow()
+    );
+
+    let expected_helpers: HashSet<DeviceId> = codec
+        .local_helpers_for(missing_idx)
+        .into_iter()
+        .map(|h| ideal[h].device_id)
+        .collect();
+    let touched = store.payload_devices_touched();
+    assert_eq!(touched, expected_helpers);
+    assert!(
+        touched.len() <= codec.max_local_repair_width(),
+        "touched {} devices > r_loc {}",
+        touched.len(),
+        codec.max_local_repair_width()
+    );
+    assert!(touched.len() < k as usize);
+
+    // Each helper read exactly 3 strips summing to shard_payload_len.
+    let expected_strips = shard_payload_len.div_ceil(rnode::worker::ULRC_REPAIR_STRIP_BYTES);
+    assert!(expected_strips >= 3);
+    for &h_dev in &expected_helpers {
+        assert_eq!(store.payload_range_reads.borrow()[&h_dev], expected_strips);
+        assert_eq!(store.payload_bytes_read.borrow()[&h_dev], shard_payload_len);
+    }
+
+    // Replacement drive received exact missing shard; failed drive was not written.
+    assert_eq!(store.written_devices.len(), 1);
+    let dst = store.written_devices[0];
+    assert_ne!(dst, failed_dev);
+    assert_eq!(
+        store.inner.get_from_device(1, dst, chunk_id).unwrap(),
+        shards[missing_idx]
+    );
+    let recovered = collect_all_ulrc_shards(&store.inner, 1, chunk_id, total, node_count);
+    assert!(recovered.iter().all(|s| s.is_some()));
+    assert_eq!(decode_stripe(&codec, &recovered).unwrap(), payload);
+}
+
+#[test]
+fn ulrc_single_global_parity_shard_repairs_via_local_xor() {
+    let k = 16u8;
+    let l = 2u8;
+    let g = 3u8;
+    let total = (k + l + g) as usize; // N = 21, max_local_repair_width = 10
+    let node_count = (total + 1) as u64;
+    let ulrc = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(node_count, 1);
+    coord.add_pool(1, "ulrc-16-2-3", 16, ulrc);
+
+    let codec = UniformCauchyLrcCodec::new(k, l, g).unwrap();
+    // 300_000 bytes per shard (> 256 KiB strip size => 2 strips).
+    let shard_payload_len = 300_000usize;
+    let payload: Vec<u8> = (0..(k as usize * shard_payload_len))
+        .map(|i| ((i.wrapping_mul(53) + 7) & 0xFF) as u8)
+        .collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let chunk_id: ChunkId = 20_002;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let missing_idx = k as usize; // first global Cauchy parity shard (index 16)
+    let failed_dev = ideal[missing_idx].device_id;
+
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if idx != missing_idx {
+            inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ulrc-global-parity-local".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: vec![failed_dev],
+            protection: ulrc,
+        },
+        (total - 1) as u8,
+        500,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut store = CountingUlrcStore::new(inner);
+    let mut worker = RepairWorker::new(2).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+    assert!(store.full_gets.borrow().is_empty());
+
+    let expected_helpers: HashSet<DeviceId> = codec
+        .local_helpers_for(missing_idx)
+        .into_iter()
+        .map(|h| ideal[h].device_id)
+        .collect();
+    let touched = store.payload_devices_touched();
+    assert_eq!(touched, expected_helpers);
+    assert!(touched.len() <= codec.max_local_repair_width());
+    assert!(touched.len() < k as usize);
+
+    assert_eq!(store.written_devices.len(), 1);
+    let dst = store.written_devices[0];
+    assert_eq!(
+        store.inner.get_from_device(1, dst, chunk_id).unwrap(),
+        shards[missing_idx]
+    );
+}
+
+#[test]
+fn ulrc_single_local_parity_shard_repairs_via_local_xor() {
+    let k = 6u8;
+    let l = 2u8;
+    let g = 2u8;
+    let total = (k + l + g) as usize;
+    let node_count = (total + 1) as u64;
+    let ulrc = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(node_count, 1);
+    coord.add_pool(1, "ulrc-6-2-2", 16, ulrc);
+
+    let codec = UniformCauchyLrcCodec::new(k, l, g).unwrap();
+    let shard_payload_len = 300_000usize;
+    let payload: Vec<u8> = (0..(k as usize * shard_payload_len))
+        .map(|i| ((i.wrapping_mul(19) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let chunk_id: ChunkId = 20_003;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let missing_idx = (k + g) as usize; // first local XOR parity shard (index 8)
+    let failed_dev = ideal[missing_idx].device_id;
+
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if idx != missing_idx {
+            inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ulrc-local-parity-local".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: vec![failed_dev],
+            protection: ulrc,
+        },
+        (total - 1) as u8,
+        1000,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut store = CountingUlrcStore::new(inner);
+    let mut worker = RepairWorker::new(3).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+    assert!(store.full_gets.borrow().is_empty());
+
+    let expected_helpers: HashSet<DeviceId> = codec
+        .local_helpers_for(missing_idx)
+        .into_iter()
+        .map(|h| ideal[h].device_id)
+        .collect();
+    let touched = store.payload_devices_touched();
+    assert_eq!(touched, expected_helpers);
+    assert!(touched.len() <= codec.max_local_repair_width());
+    assert!(touched.len() < k as usize);
+
+    assert_eq!(store.written_devices.len(), 1);
+    let dst = store.written_devices[0];
+    assert_eq!(
+        store.inner.get_from_device(1, dst, chunk_id).unwrap(),
+        shards[missing_idx]
+    );
+}
+
+#[test]
+fn ulrc_multi_erasure_same_group_falls_back_to_global_cauchy_rs() {
+    let k = 6u8;
+    let l = 2u8;
+    let g = 2u8;
+    let total = (k + l + g) as usize; // guaranteed tolerance = g + 1 = 3
+    let node_count = (total + 2) as u64;
+    let ulrc = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(node_count, 1);
+    coord.add_pool(1, "ulrc-6-2-2", 16, ulrc);
+
+    let codec = UniformCauchyLrcCodec::new(k, l, g).unwrap();
+    let payload: Vec<u8> = (0..120_000usize)
+        .map(|i| ((i.wrapping_mul(41) + 11) & 0xFF) as u8)
+        .collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let chunk_id: ChunkId = 20_004;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+
+    // Lose 2 shards in the SAME local group (group 0: shards 0 and 1).
+    let missing_indices = [0usize, 1usize];
+    assert_eq!(codec.group_of(missing_indices[0]), codec.group_of(missing_indices[1]));
+    let missing_devs: Vec<DeviceId> = missing_indices
+        .iter()
+        .map(|&idx| ideal[idx].device_id)
+        .collect();
+
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if !missing_indices.contains(&idx) {
+            inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ulrc-multi-erasure".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: missing_devs,
+            protection: ulrc,
+        },
+        (total - missing_indices.len()) as u8,
+        2000,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut store = CountingUlrcStore::new(inner);
+    let mut worker = RepairWorker::new(4).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 2);
+
+    // Pass 2 global Cauchy RS fallback reads exactly k helper shards via get_from_device.
+    assert_eq!(store.full_gets.borrow().len(), k as usize);
+
+    for &idx in &missing_indices {
+        let dev = ideal[idx].device_id;
+        assert_eq!(
+            store.inner.get_from_device(1, dev, chunk_id).unwrap(),
+            shards[idx]
+        );
+    }
+    let recovered = collect_all_ulrc_shards(&store.inner, 1, chunk_id, total, node_count);
+    assert!(recovered.iter().all(|s| s.is_some()));
+    assert_eq!(decode_stripe(&codec, &recovered).unwrap(), payload);
+}
+
+#[test]
+fn ulrc_unrecoverable_marks_job_unrecoverable() {
+    let k = 6u8;
+    let l = 2u8;
+    let g = 2u8;
+    let total = (k + l + g) as usize;
+    let ulrc = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit: 4096,
+    };
+    let mut coord = SimCoord::new(total as u64, 1);
+    coord.add_pool(1, "ulrc-6-2-2", 16, ulrc);
+
+    let codec = UniformCauchyLrcCodec::new(k, l, g).unwrap();
+    let payload = b"unrecoverable-ulrc-payload".to_vec();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let chunk_id: ChunkId = 20_005;
+    let pg_id = chunk_pg(chunk_id, 16);
+    let ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+
+    // Only 5 surviving shards (< k = 6).
+    let missing_indices = [0usize, 1, 2, 3, 4];
+    let missing_devs: Vec<DeviceId> = missing_indices
+        .iter()
+        .map(|&idx| ideal[idx].device_id)
+        .collect();
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if !missing_indices.contains(&idx) {
+            inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+        }
+    }
+
+    // Enqueue with surviving_shards = 6 so the worker claims it and hits repair_ulrc_chunk's guard.
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ulrc-unrecoverable".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: missing_devs,
+            protection: ulrc,
+        },
+        k,
+        5000,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut store = CountingUlrcStore::new(inner);
+    let mut worker = RepairWorker::new(5).with_pool(1).with_ec(true);
+    let job = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .expect("worker should mark unrecoverable ULRC job");
+    assert_eq!(job.status, RepairStatus::Unrecoverable);
+    let err = job.last_error.as_deref().unwrap_or("");
+    assert!(err.contains("only 5/6 shards available"), "got {err:?}");
+
+    // Must not spin-loop on subsequent ticks.
+    assert!(worker
+        .tick(200, 1000, &mut coord, &mut store)
+        .unwrap()
+        .is_none());
 }

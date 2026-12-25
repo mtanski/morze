@@ -14,6 +14,7 @@ struct ProtectionSpec {
   union {
     replicate @0 :Replicate;
     ec @1 :Ec;
+    uniformLrc @2 :UniformLrc;
   }
 
   struct Replicate {
@@ -25,6 +26,13 @@ struct ProtectionSpec {
     k @0 :UInt8;
     m @1 :UInt8;
     stripeUnit @2 :UInt32;
+  }
+
+  struct UniformLrc {
+    k @0 :UInt8;
+    l @1 :UInt8;
+    g @2 :UInt8;
+    stripeUnit @3 :UInt32;
   }
 }
 
