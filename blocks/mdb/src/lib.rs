@@ -107,6 +107,17 @@ pub struct WalFlush {
     pub seq: u64,
 }
 
+/// Outcome of [`Mdb::prepare_wal_flush_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalFlushPrep {
+    /// No pending WAL ops, or a WAL/CoW flush is already in flight.
+    Empty,
+    /// A WAL frame is ready to be written and synced.
+    Ready(WalFlush),
+    /// The WAL ring is full of un-checkpointed frames; run a CoW checkpoint first.
+    Full,
+}
+
 /// Descriptor for a CoW checkpoint flush (pages first, then inactive A/B Manifest).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CowFlush {
@@ -622,39 +633,56 @@ impl Mdb {
         let (child_idx, child_id) = child_target.unwrap();
         let split = self.insert_into(child_id, key, val, wal_seq)?;
 
-        // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
-        let needs_split = {
-            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
-            let NodeKind::Internal { children, keys } = &mut page.kind else {
-                unreachable!()
-            };
-
-            let Some((sep, right_child_id)) = split else {
-                return Ok(None);
-            };
-
-            keys.insert(child_idx, sep);
-            children.insert(child_idx + 1, right_child_id);
-
-            Page::internal_body_bytes(keys) > PAGE_BODY_CAPACITY && keys.len() >= 2
+        let Some((sep, right_child_id)) = split else {
+            // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
+            let _ = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            return Ok(None);
         };
 
-        if !needs_split {
-            return Ok(None);
-        }
+        let needs_split = {
+            let page = self.cache.peek(page_id).unwrap();
+            let NodeKind::Internal { keys, .. } = &page.page.kind else {
+                unreachable!()
+            };
+            Page::internal_body_bytes(keys) + sep.len() + 2 > PAGE_BODY_CAPACITY
+                && keys.len() + 1 >= 2
+        };
 
-        // Allocate the right sibling page before splitting the live internal node.
-        let right_id = self.alloc_uncommitted_page()?;
-        let (promoted, right_keys, right_children) = {
+        // Allocate the right sibling page (and verify a second page is available
+        // when splitting the root) before mutating the live internal node so
+        // StorageFull leaves it intact and never orphans the root's right half.
+        let right_id = if needs_split {
+            let rid = self.alloc_uncommitted_page()?;
+            if page_id == self.root_page {
+                self.uncommitted_pages.insert(rid);
+                let root_check = self.alloc_uncommitted_page();
+                self.uncommitted_pages.remove(&rid);
+                root_check?;
+            }
+            Some(rid)
+        } else {
+            None
+        };
+
+        // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
+        let split_out = {
             let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
             let NodeKind::Internal { children, keys } = &mut page.kind else {
                 unreachable!()
             };
-            let mid = find_internal_split_index(keys);
-            let promoted = keys.remove(mid);
-            let right_keys = keys.split_off(mid);
-            let right_children = children.split_off(mid + 1);
-            (promoted, right_keys, right_children)
+            keys.insert(child_idx, sep);
+            children.insert(child_idx + 1, right_child_id);
+            right_id.map(|rid| {
+                let mid = find_internal_split_index(keys);
+                let promoted = keys.remove(mid);
+                let right_keys = keys.split_off(mid);
+                let right_children = children.split_off(mid + 1);
+                (rid, promoted, right_keys, right_children)
+            })
+        };
+
+        let Some((right_id, promoted, right_keys, right_children)) = split_out else {
+            return Ok(None);
         };
         let right_page = Page {
             page_id: right_id,
@@ -789,11 +817,20 @@ impl Mdb {
     /// once the frame is durable on disk, or [`Self::abort_wal_flush`] on
     /// write/sync failure.
     pub fn prepare_wal_flush(&mut self) -> Option<WalFlush> {
+        match self.prepare_wal_flush_checked() {
+            WalFlushPrep::Ready(wf) => Some(wf),
+            WalFlushPrep::Empty | WalFlushPrep::Full => None,
+        }
+    }
+
+    /// Like [`Self::prepare_wal_flush`], but distinguishes an empty/in-flight
+    /// queue from a full WAL ring that requires a CoW checkpoint first.
+    pub fn prepare_wal_flush_checked(&mut self) -> WalFlushPrep {
         if self.inflight_wal.is_some()
             || self.inflight_cow.as_ref().is_some_and(|c| c.has_pending_wal)
             || self.pending_wal_ops.is_empty()
         {
-            return None;
+            return WalFlushPrep::Empty;
         }
         let seq = self.next_wal_seq;
         let data = wal::encode_batch(seq, &self.pending_wal_ops);
@@ -801,7 +838,7 @@ impl Mdb {
         let wal_len = self.layout.wal_len;
 
         if frame_len > wal_len {
-            return None;
+            return WalFlushPrep::Full;
         }
 
         let write_off = self.wal_write_off as u64;
@@ -820,17 +857,17 @@ impl Mdb {
             } else if frame_len <= ckpt_off {
                 0
             } else {
-                return None;
+                return WalFlushPrep::Full;
             }
         } else if write_off < ckpt_off {
             if write_off + frame_len <= ckpt_off {
                 write_off
             } else {
-                return None;
+                return WalFlushPrep::Full;
             }
         } else {
             // Ring is completely full of un-checkpointed frames.
-            return None;
+            return WalFlushPrep::Full;
         };
 
         let new_write_off = ((target_off + frame_len) % wal_len) as u32;
@@ -842,7 +879,7 @@ impl Mdb {
         });
 
         let dev_off = self.layout.wal_offset + target_off;
-        Some(WalFlush { dev_off, data, seq })
+        WalFlushPrep::Ready(WalFlush { dev_off, data, seq })
     }
 
     /// Commits an in-flight WAL flush after its frame is durable on disk.
@@ -1102,7 +1139,9 @@ impl Mdb {
 
         for pid in cow.pending_pages {
             self.pending_pages.remove(&pid);
-            self.uncommitted_pages.insert(pid);
+            if self.cache.contains(pid) {
+                self.uncommitted_pages.insert(pid);
+            }
         }
         self.deferred_reclaim.extend(cow.superseded_pages);
     }

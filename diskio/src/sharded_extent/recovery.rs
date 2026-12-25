@@ -469,14 +469,46 @@ impl LaneExtentStore {
         }
         self.pending_wal_writes = remaining_wal;
 
-        let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("shard {shard} is not owned by lane {}", self.lane),
-            ));
+        let prep = {
+            let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("shard {shard} is not owned by lane {}", self.lane),
+                ));
+            };
+            let prep = sh.mdb.prepare_wal_flush_checked();
+            match prep {
+                morze_mdb::WalFlushPrep::Empty => sh.wal_dirty = false,
+                morze_mdb::WalFlushPrep::Full => sh.wal_dirty = true,
+                morze_mdb::WalFlushPrep::Ready(_) => {}
+            }
+            prep
         };
-        let Some(wf) = sh.mdb.prepare_wal_flush() else {
-            sh.wal_dirty = false;
+        let wf = match prep {
+            morze_mdb::WalFlushPrep::Ready(wf) => wf,
+            morze_mdb::WalFlushPrep::Empty => return Ok(()),
+            morze_mdb::WalFlushPrep::Full => {
+                self.flush_shard_cow_sync(shard)?;
+                let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) else {
+                    return Ok(());
+                };
+                match sh.mdb.prepare_wal_flush_checked() {
+                    morze_mdb::WalFlushPrep::Ready(wf) => wf,
+                    morze_mdb::WalFlushPrep::Empty => {
+                        sh.wal_dirty = false;
+                        return Ok(());
+                    }
+                    morze_mdb::WalFlushPrep::Full => {
+                        sh.wal_dirty = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::StorageFull,
+                            format!("shard {shard} WAL ring still full after CoW checkpoint"),
+                        ));
+                    }
+                }
+            }
+        };
+        let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) else {
             return Ok(());
         };
         let dev_off = sh.base_offset + wf.dev_off;
@@ -530,23 +562,30 @@ impl LaneExtentStore {
         else {
             return Ok(());
         };
-        for (rel_off, bytes) in page_writes {
-            let dev_off = sh.base_offset + rel_off;
-            if self.dev.attached() {
-                sh.file.write_all_at(&bytes, dev_off)?;
-            } else {
-                self.dev.write_all_sync(dev_off, &bytes)?;
+        let res = (|| -> io::Result<()> {
+            for (rel_off, bytes) in page_writes {
+                let dev_off = sh.base_offset + rel_off;
+                if self.dev.attached() {
+                    sh.file.write_all_at(&bytes, dev_off)?;
+                } else {
+                    self.dev.write_all_sync(dev_off, &bytes)?;
+                }
             }
-        }
-        if self.dev.attached() {
-            sh.file.sync_data()?;
-            sh.file
-                .write_all_at(&manifest_write.1, sh.base_offset + manifest_write.0)?;
-            sh.file.sync_data()?;
-        } else {
-            self.dev.sync()?;
-            self.dev
-                .write_all_sync(sh.base_offset + manifest_write.0, &manifest_write.1)?;
+            if self.dev.attached() {
+                sh.file.sync_data()?;
+                sh.file
+                    .write_all_at(&manifest_write.1, sh.base_offset + manifest_write.0)?;
+                sh.file.sync_data()?;
+            } else {
+                self.dev.sync()?;
+                self.dev
+                    .write_all_sync(sh.base_offset + manifest_write.0, &manifest_write.1)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            sh.mdb.abort_cow_flush();
+            return Err(e);
         }
         sh.mdb.complete_cow_flush(new_checkpoint_seq);
         sh.wal_bytes_since_cow = 0;
@@ -581,6 +620,9 @@ impl LaneExtentStore {
 
     pub(super) fn rollback_index_update(&mut self, mu: PendingMetaUpdate) {
         let key = (mu.shard, mu.pool_id, mu.chunk_id);
+        if self.index.get(&key) != Some(&mu.meta) {
+            return;
+        }
         match mu.prev_meta {
             Some(old) => {
                 self.index_insert(key, old);
@@ -658,27 +700,36 @@ impl LaneExtentStore {
             let Some(sh) = self.shards.get_mut(sid as usize).and_then(|s| s.as_mut()) else {
                 continue;
             };
-            if let Some(wf) = sh.mdb.prepare_wal_flush() {
-                let dev_off = sh.base_offset + wf.dev_off;
-                let len = wf.data.len();
-                let mut abuf = if len == 4096 {
-                    self.buf_pool_4k.acquire(4096)
-                } else if len == 65536 {
-                    self.buf_pool_64k.acquire(65536)
-                } else {
-                    unsafe { AlignedBuf::uninit(len) }
-                };
-                abuf.as_mut_slice()[..len].copy_from_slice(&wf.data);
-                sh.wal_dirty = true;
-                self.pending_wal_writes.push_back(PendingWalWrite {
-                    shard: sid,
-                    seq: wf.seq,
-                    dev_off,
-                    buf: Arc::new(abuf),
-                    len,
-                });
-            } else if !self.pending_wal_writes.iter().any(|pw| pw.shard == sid) {
-                sh.wal_dirty = false;
+            match sh.mdb.prepare_wal_flush_checked() {
+                morze_mdb::WalFlushPrep::Ready(wf) => {
+                    let dev_off = sh.base_offset + wf.dev_off;
+                    let len = wf.data.len();
+                    let mut abuf = if len == 4096 {
+                        self.buf_pool_4k.acquire(4096)
+                    } else if len == 65536 {
+                        self.buf_pool_64k.acquire(65536)
+                    } else {
+                        unsafe { AlignedBuf::uninit(len) }
+                    };
+                    abuf.as_mut_slice()[..len].copy_from_slice(&wf.data);
+                    sh.wal_dirty = true;
+                    self.pending_wal_writes.push_back(PendingWalWrite {
+                        shard: sid,
+                        seq: wf.seq,
+                        dev_off,
+                        buf: Arc::new(abuf),
+                        len,
+                    });
+                }
+                morze_mdb::WalFlushPrep::Full => {
+                    sh.wal_dirty = true;
+                    let _ = self.maybe_start_cow_flush(sid);
+                }
+                morze_mdb::WalFlushPrep::Empty => {
+                    if !self.pending_wal_writes.iter().any(|pw| pw.shard == sid) {
+                        sh.wal_dirty = false;
+                    }
+                }
             }
         }
 
