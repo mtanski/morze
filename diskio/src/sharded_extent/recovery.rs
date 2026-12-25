@@ -273,6 +273,7 @@ pub fn open_lanes(
             live_blocks: u32,
         }
         let mut index = FxHashMap::default();
+        let mut pool_keys = std::collections::BTreeSet::new();
         let mut zone_alloc = LaneZoneAllocator::new(sb.alloc_unit_bytes);
         let mut restored_zones: FxHashMap<UnitId, RecoveredZone> = FxHashMap::default();
         for sh in shards.iter_mut().flatten() {
@@ -302,6 +303,7 @@ pub fn open_lanes(
                     }
                 }
                 index.insert((sid, pool_id, cid), meta);
+                pool_keys.insert((pool_id, cid));
             }
             sh.recovered_entries.clear();
             sh.recovered_entries.shrink_to_fit();
@@ -376,6 +378,7 @@ pub fn open_lanes(
             shard_ids,
             shards,
             index,
+            pool_keys,
             dev,
             unit_cache: caches.remove(0),
             zone_alloc,
@@ -580,10 +583,10 @@ impl LaneExtentStore {
         let key = (mu.shard, mu.pool_id, mu.chunk_id);
         match mu.prev_meta {
             Some(old) => {
-                self.index.insert(key, old);
+                self.index_insert(key, old);
             }
             None => {
-                self.index.remove(&key);
+                self.index_remove(&key);
             }
         }
     }

@@ -2055,3 +2055,85 @@ fn ulrc_unrecoverable_marks_job_unrecoverable() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn replicate_quorum_records_third_holder_and_never_overwrites_divergent_replica() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let pg_count = 1u64;
+    // 5 nodes: 1 failed (Out) device from the ideal 3, 3 live holders of the chunk
+    // (2 stale + 1 newer/divergent), and 1 live spare replacement device.
+    let mut coord = SimCoord::new(5, 1);
+    coord.add_pool(1, "rep-3-2", pg_count, rep_3_2);
+
+    let chunk_id: ChunkId = 90_001;
+    let pg_id = chunk_pg(chunk_id, pg_count);
+
+    // Pick one of the top-3 ideal devices to mark Out so PG repair runs.
+    let initial_ranked = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    let failed_dev = initial_ranked[0].device_id;
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    // After marking failed_dev Out, live_ranked[0..3] are the 3 candidate devices
+    // for this PG, and live_ranked[3] is the 4th live spare device.
+    let live_ranked = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    assert_eq!(live_ranked.len(), 4);
+    let mut holders: Vec<DeviceId> = live_ranked[..3].iter().map(|t| t.device_id).collect();
+    holders.sort_unstable();
+    let spare_dev = live_ranked[3].device_id;
+
+    // Seed the first two candidate devices (in ascending DeviceId order) with stale data
+    // so read_quorum = 2 is satisfied by them, and seed the 3rd candidate device with
+    // newer/divergent data.
+    let stale_data = b"stale-replica-v1".to_vec();
+    let newer_data = b"newer-divergent-replica-v2-longer".to_vec();
+    let mut store = SimStore::new();
+    store.seed(1, holders[0], chunk_id, stale_data.clone());
+    store.seed(1, holders[1], chunk_id, stale_data.clone());
+    store.seed(1, holders[2], chunk_id, newer_data.clone());
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        format!("pg-1-{pg_id}-p2-1"),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id,
+            failed_devices: vec![failed_dev],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(42).with_pool(1);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .expect("worker should complete PG repair");
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+
+    // Device holders[2] MUST have been recorded in existing_holders via the post-quorum
+    // probe and skipped by select_repair_targets (NOT overwritten with stale_data).
+    assert_eq!(
+        store.get_from_device(1, holders[2], chunk_id).unwrap(),
+        newer_data,
+        "3rd existing holder must NOT be overwritten during repair"
+    );
+
+    // Instead, the 4th live spare device (ranked after holders[2]) received the repair copy.
+    assert_eq!(
+        store.get_from_device(1, spare_dev, chunk_id).unwrap(),
+        stale_data,
+        "4th live spare device should receive the repaired replica"
+    );
+    assert!(store.get_from_device(1, failed_dev, chunk_id).is_none());
+}

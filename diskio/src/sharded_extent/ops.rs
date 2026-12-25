@@ -42,7 +42,7 @@ impl LaneExtentStore {
         ) {
             self.dirty = true;
         }
-        self.index.insert((shard, pool_id, chunk_id), meta);
+        self.index_insert((shard, pool_id, chunk_id), meta);
         self.tail_cache_remove(&(shard, pool_id, chunk_id));
         Ok(())
     }
@@ -199,7 +199,7 @@ impl LaneExtentStore {
 
         match res {
             Ok(new_len) => {
-                self.index.insert((shard, pool_id, chunk_id), meta);
+                self.index_insert((shard, pool_id, chunk_id), meta);
                 Ok(new_len)
             }
             Err(e) => {
@@ -413,7 +413,7 @@ impl LaneExtentStore {
         ) {
             self.dirty = true;
         }
-        self.index.insert((shard, pool_id, chunk_id), meta);
+        self.index_insert((shard, pool_id, chunk_id), meta);
         self.tail_cache_remove(&(shard, pool_id, chunk_id));
         Ok(())
     }
@@ -435,8 +435,7 @@ impl LaneExtentStore {
         chunk_id: ChunkId,
     ) -> io::Result<()> {
         let removed = self
-            .index
-            .remove(&(shard, pool_id, chunk_id))
+            .index_remove(&(shard, pool_id, chunk_id))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "chunk not found"))?;
         let _ = self.mdb_delete_in_pool(shard, pool_id, chunk_id)?;
         self.tail_cache_remove(&(shard, pool_id, chunk_id));
@@ -490,27 +489,19 @@ impl LaneExtentStore {
     /// List chunk ids in `pool_id` across this lane's owned shards, starting
     /// at `>= cursor`, sorted ascending and capped at `limit`.
     pub fn list_pool_chunks(&self, pool_id: u32, cursor: ChunkId, limit: usize) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = self
-            .index
-            .keys()
-            .filter(|(_, p, cid)| *p == pool_id && *cid >= cursor)
-            .map(|(_, _, cid)| *cid)
-            .collect();
-        ids.sort_unstable();
-        ids.truncate(limit);
-        ids
+        self.pool_keys
+            .range((pool_id, cursor)..=(pool_id, ChunkId::MAX))
+            .take(limit)
+            .map(|&(_, cid)| cid)
+            .collect()
     }
 
     /// List all chunk ids currently live in pool 0 across this lane's owned shards.
     pub fn list_all(&self) -> Vec<ChunkId> {
-        let mut ids: Vec<ChunkId> = self
-            .index
-            .keys()
-            .filter(|(_, p, _)| *p == 0)
-            .map(|(_, _, cid)| *cid)
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.pool_keys
+            .range((0, 0)..=(0, ChunkId::MAX))
+            .map(|&(_, cid)| cid)
+            .collect()
     }
 
     fn alloc_synth_token(&mut self) -> u64 {
@@ -877,7 +868,7 @@ impl LaneExtentStore {
             extents: Vec::new(),
             block_extents: ExtentList::Empty,
         };
-        self.index.insert(key, meta.clone());
+        self.index_insert(key, meta.clone());
         self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
         if let Some(old) = prev_meta {
             self.retired_pending.push_legacy(old.extents);
@@ -992,7 +983,7 @@ impl LaneExtentStore {
             }),
         });
 
-        self.index.insert(key, meta);
+        self.index_insert(key, meta);
         self.dirty = true;
         Ok(ExtentSubmit::Pending(op_token))
     }
@@ -1128,7 +1119,7 @@ impl LaneExtentStore {
             Some(meta_update),
         )?;
 
-        self.index.insert(key, meta);
+        self.index_insert(key, meta);
         self.dirty = true;
         Ok(ExtentSubmit::Pending(op_token))
     }
@@ -1207,7 +1198,7 @@ impl LaneExtentStore {
             Some(meta_update),
         )?;
 
-        self.index.insert(key, meta);
+        self.index_insert(key, meta);
         self.dirty = true;
         Ok(ExtentSubmit::Pending(op_token))
     }
@@ -1267,7 +1258,7 @@ impl LaneExtentStore {
             Some(meta_update),
         )?;
 
-        self.index.insert(key, meta);
+        self.index_insert(key, meta);
         self.dirty = true;
         Ok(ExtentSubmit::Pending(op_token))
     }
@@ -1290,7 +1281,7 @@ impl LaneExtentStore {
         let new_len = meta.len;
         meta.sealed = true;
         self.tail_cache_remove(&key);
-        self.index.insert(key, meta.clone());
+        self.index_insert(key, meta.clone());
         self.mdb_put_in_pool(shard, pool_id, chunk_id, &meta)?;
         self.dirty = true;
 

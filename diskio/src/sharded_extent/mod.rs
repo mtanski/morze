@@ -9,7 +9,7 @@
 //! shards `{ s in 0..M | s % K == L }` exclusively to lane `L`, each with its
 //! own `BlockDevice` fd and lock-free `LaneUnitCache`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -983,6 +983,7 @@ pub struct LaneExtentStore {
     shard_ids: Vec<u16>,
     shards: Vec<Option<ShardHandle>>,
     index: FxHashMap<(u16, u32, ChunkId), ChunkExtentMeta>,
+    pool_keys: BTreeSet<(u32, ChunkId)>,
     dev: BlockDevice,
     unit_cache: LaneUnitCache,
     zone_alloc: LaneZoneAllocator,
@@ -1184,6 +1185,27 @@ impl LaneExtentStore {
 
     pub fn device_class(&self) -> io::Result<DeviceClass> {
         self.superblock.device_class_enum()
+    }
+
+    pub(super) fn index_insert(&mut self, key: (u16, u32, ChunkId), meta: ChunkExtentMeta) {
+        self.index.insert(key, meta);
+        self.pool_keys.insert((key.1, key.2));
+    }
+
+    pub(super) fn index_remove(
+        &mut self,
+        key: &(u16, u32, ChunkId),
+    ) -> Option<ChunkExtentMeta> {
+        let removed = self.index.remove(key)?;
+        let still_present = self.shard_ids.len() > 1
+            && self
+                .shard_ids
+                .iter()
+                .any(|&s| s != key.0 && self.index.contains_key(&(s, key.1, key.2)));
+        if !still_present {
+            self.pool_keys.remove(&(key.1, key.2));
+        }
+        Some(removed)
     }
 
     pub fn used_bytes(&self) -> u64 {

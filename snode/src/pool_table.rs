@@ -10,13 +10,32 @@ use diskio::{FxHashMap, FxHasher};
 
 use crate::{cluster_caps, FsBackend, PendingReply, Submit, TicketOutcome, CODE_BAD_REQUEST};
 
-fn flatten_segments(segs: &[bytes::Bytes]) -> Vec<u8> {
-    let total: usize = segs.iter().map(|s| s.len()).sum();
-    let mut out = Vec::with_capacity(total);
-    for s in segs {
-        out.extend_from_slice(s);
+fn split_pool_put_segments(
+    segs: &[bytes::Bytes],
+    out_body: &mut Vec<bytes::Bytes>,
+) -> Option<(u32, [u8; 16])> {
+    let mut hdr = [0u8; 20];
+    let mut filled = 0usize;
+    out_body.clear();
+    for seg in segs {
+        if filled < 20 {
+            let take = (20 - filled).min(seg.len());
+            hdr[filled..filled + take].copy_from_slice(&seg[..take]);
+            filled += take;
+            if take < seg.len() {
+                out_body.push(seg.slice(take..));
+            }
+        } else if !seg.is_empty() {
+            out_body.push(seg.clone());
+        }
     }
-    out
+    if filled < 20 {
+        out_body.clear();
+        return None;
+    }
+    let pool_id = u32::from_le_bytes(hdr[..4].try_into().unwrap());
+    let chunk_id: [u8; 16] = hdr[4..20].try_into().unwrap();
+    Some((pool_id, chunk_id))
 }
 
 /// Pool-scoped chunk RPC opcodes (Stage 3).
@@ -103,6 +122,39 @@ impl PoolChunkTable {
             }
             map.insert(key, body.to_vec());
             (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(chunk_id)));
+            sealed.remove(&key);
+            *total = new_total;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_segments(
+        &self,
+        pool_id: u32,
+        chunk_id: &[u8; 16],
+        body_segs: &[bytes::Bytes],
+    ) -> Result<(), &'static str> {
+        let total_len: usize = body_segs.iter().map(|s| s.len()).sum();
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &mut *self.map.get();
+            let sealed = &mut *self.sealed.get();
+            let total = &mut *self.total_bytes.get();
+            let key = (pool_id, *chunk_id);
+            if !map.contains_key(&key) && map.len() >= self.max_entries {
+                return Err("ram pool capacity exceeded");
+            }
+            let prev_len = map.get(&key).map_or(0, Vec::len);
+            let new_total = total.saturating_sub(prev_len).saturating_add(total_len);
+            if new_total > self.cap_bytes {
+                return Err("ram pool capacity exceeded");
+            }
+            let mut dst = Vec::with_capacity(total_len);
+            for seg in body_segs {
+                dst.extend_from_slice(seg);
+            }
+            map.insert(key, dst);
+            (*self.ordered_keys.get()).insert((pool_id, u128::from_le_bytes(*chunk_id)));
             sealed.remove(&key);
             *total = new_total;
         }
@@ -241,6 +293,7 @@ pub(crate) struct PoolPut<B: FsBackend + ?Sized> {
     pub(crate) table: Arc<PoolChunkTable>,
     pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
     pub(crate) lane_count: usize,
+    pub(crate) seg_scratch: Vec<bytes::Bytes>,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B> {
@@ -261,13 +314,65 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         if let Err(err) = self.fence.check_write(req.epoch) {
             return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
         }
-        let joined: Vec<u8>;
+        if let Some(segs) = req.segments {
+            if segs.len() > 1 {
+                let Some((pool_id, chunk_id)) =
+                    split_pool_put_segments(segs, &mut self.seg_scratch)
+                else {
+                    return Reply::err(
+                        CODE_BAD_REQUEST,
+                        "pool_put expects [pool_id:4][chunk_id:16][body]",
+                    )
+                    .into();
+                };
+                if self.fs.supports_durable_pools() {
+                    let res = self
+                        .fs
+                        .submit_pool_put_segments(pool_id, chunk_id, &self.seg_scratch);
+                    self.seg_scratch.clear();
+                    return match res {
+                        Ok(Submit::Ticket(ticket)) => {
+                            self.fs.register_completion(
+                                ticket,
+                                req.peer_key,
+                                req.request_id,
+                                PendingReply::PoolPut,
+                            );
+                            shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                        }
+                        Ok(Submit::Done(Ok(()))) => {
+                            Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into()
+                        }
+                        Ok(Submit::Done(Err(e))) => {
+                            Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into()
+                        }
+                        Ok(Submit::Refused(code)) => {
+                            Reply::err_owned(code, "pool_put refused: overloaded".to_string())
+                                .into()
+                        }
+                        Err(e) => Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into(),
+                    };
+                } else if self.lane_count > 1 {
+                    self.seg_scratch.clear();
+                    return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1")
+                        .into();
+                } else {
+                    let res = self
+                        .table
+                        .put_segments(pool_id, &chunk_id, &self.seg_scratch);
+                    self.seg_scratch.clear();
+                    return match res {
+                        Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
+                        Err(msg) => Reply::err(CODE_RESOURCE_EXHAUSTED, msg).into(),
+                    };
+                }
+            }
+        }
         let payload: &[u8] = if let Some(segs) = req.segments {
             if segs.len() == 1 {
                 &segs[0]
             } else {
-                joined = flatten_segments(segs);
-                &joined
+                &[]
             }
         } else {
             req.payload
@@ -569,6 +674,7 @@ pub(crate) struct PoolAppend<B: FsBackend + ?Sized> {
     pub(crate) table: Arc<PoolChunkTable>,
     pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
     pub(crate) lane_count: usize,
+    pub(crate) scratch: Vec<u8>,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend<B> {
@@ -589,13 +695,15 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend
         if let Err(err) = self.fence.check_write(req.epoch) {
             return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
         }
-        let joined: Vec<u8>;
         let payload: &[u8] = if let Some(segs) = req.segments {
             if segs.len() == 1 {
                 &segs[0]
             } else {
-                joined = flatten_segments(segs);
-                &joined
+                self.scratch.clear();
+                for s in segs {
+                    self.scratch.extend_from_slice(s);
+                }
+                &self.scratch
             }
         } else {
             req.payload
@@ -744,5 +852,88 @@ mod tests {
 
         let page2 = table.list(1, &2u128.to_le_bytes(), 1);
         assert_eq!(page2, vec![id256]);
+    }
+
+    #[test]
+    fn pool_put_and_append_multi_segment_zero_copy() {
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        let fs = Arc::new(crate::MemFs::new());
+        let table = Arc::new(PoolChunkTable::new());
+        let fence = Arc::new(cluster_caps::LaneEpochFence::new(1));
+        let mut put = PoolPut {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+            lane_count: 1,
+            seg_scratch: Vec::new(),
+        };
+        let mut append = PoolAppend {
+            fs: Arc::clone(&fs),
+            table: Arc::clone(&table),
+            fence: Arc::clone(&fence),
+            lane_count: 1,
+            scratch: Vec::new(),
+        };
+
+        let id = [0x55u8; 16];
+        let mut full_put = Vec::new();
+        full_put.extend_from_slice(&3u32.to_le_bytes());
+        full_put.extend_from_slice(&id);
+        full_put.extend_from_slice(b"hello-world-segments");
+
+        // Split the 20-byte header itself across segments 0 and 1, plus a 3rd body segment.
+        let put_segs = [
+            bytes::Bytes::copy_from_slice(&full_put[..10]),
+            bytes::Bytes::copy_from_slice(&full_put[10..26]),
+            bytes::Bytes::copy_from_slice(&full_put[26..]),
+        ];
+        let req = Request {
+            op: OP_POOL_PUT,
+            flags: 0,
+            tenant: 0,
+            epoch: 1,
+            deadline_ms: 0,
+            request_id: 1,
+            peer_key: 1,
+            payload: &[],
+            segments: Some(&put_segs),
+        };
+        match put.handle(&req) {
+            HandlerOutcome::Reply(Reply::Ok { .. }) => {}
+            other => panic!("expected Ok on multi-segment pool_put, got {other:?}"),
+        }
+        assert_eq!(table.get(3, &id).unwrap(), b"hello-world-segments");
+
+        // Multi-segment PoolAppend reuses scratch buffer across calls.
+        let id2 = [0x66u8; 16];
+        let mut full_app = Vec::new();
+        full_app.extend_from_slice(&3u32.to_le_bytes());
+        full_app.extend_from_slice(&id2);
+        full_app.extend_from_slice(&0u64.to_le_bytes());
+        full_app.extend_from_slice(b"part1-part2");
+        let app_segs = [
+            bytes::Bytes::copy_from_slice(&full_app[..14]),
+            bytes::Bytes::copy_from_slice(&full_app[14..32]),
+            bytes::Bytes::copy_from_slice(&full_app[32..]),
+        ];
+        let app_req = Request {
+            op: OP_POOL_APPEND,
+            flags: 0,
+            tenant: 0,
+            epoch: 1,
+            deadline_ms: 0,
+            request_id: 2,
+            peer_key: 1,
+            payload: &[],
+            segments: Some(&app_segs),
+        };
+        match append.handle(&app_req) {
+            HandlerOutcome::Reply(Reply::Ok { body }) => {
+                assert_eq!(u64::from_le_bytes(body.as_ref().try_into().unwrap()), 11);
+            }
+            other => panic!("expected Ok(11) on multi-segment pool_append, got {other:?}"),
+        }
+        assert_eq!(table.get(3, &id2).unwrap(), b"part1-part2");
+        assert!(append.scratch.capacity() >= full_app.len());
     }
 }

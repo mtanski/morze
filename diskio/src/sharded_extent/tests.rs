@@ -1204,3 +1204,156 @@ fn mdb_bounded_cache_evicts_and_faults_back_on_put_delete_reopen() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn list_pool_chunks_numeric_order_pagination_delete_and_reopen() {
+    let path = temp_path("list_pool_chunks_btreeset");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(2),
+        alloc_unit_bytes: 256 * 1024,
+        unit_count: 16,
+        shard_meta_len: 256 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        lanes[0].drain_standby();
+
+        // Insert out-of-order across 256-carry boundaries in pool 7 across both shards,
+        // plus an unrelated pool 9 entry to verify pool isolation.
+        lanes[0].put_whole_in_pool(1, 7, 512, b"five-twelve").unwrap();
+        lanes[0].put_whole_in_pool(0, 7, 1, b"one").unwrap();
+        lanes[0].put_whole_in_pool(1, 7, 256, b"two-fifty-six").unwrap();
+        lanes[0].put_whole_in_pool(0, 9, 2, b"other-pool").unwrap();
+
+        // Numeric ordering across 256-carry boundaries.
+        assert_eq!(lanes[0].list_pool_chunks(7, 0, 10), vec![1, 256, 512]);
+        assert_eq!(lanes[0].list_pool_chunks(9, 0, 10), vec![2]);
+
+        // Cursor pagination.
+        let p1 = lanes[0].list_pool_chunks(7, 0, 1);
+        assert_eq!(p1, vec![1]);
+        let p2 = lanes[0].list_pool_chunks(7, p1[0] + 1, 1);
+        assert_eq!(p2, vec![256]);
+        let p3 = lanes[0].list_pool_chunks(7, p2[0] + 1, 2);
+        assert_eq!(p3, vec![512]);
+        let p4 = lanes[0].list_pool_chunks(7, p3[0] + 1, 2);
+        assert!(p4.is_empty());
+
+        // Delete middle element and verify immediate removal from pool_keys.
+        lanes[0].delete_in_pool(1, 7, 256).unwrap();
+        assert_eq!(lanes[0].list_pool_chunks(7, 0, 10), vec![1, 512]);
+
+        lanes[0].sync().unwrap();
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    // Reopen and verify pool_keys was rebuilt accurately from recovery.
+    let (mgr, lanes) = open_lanes(&path, 1).expect("reopen");
+    assert_eq!(lanes[0].list_pool_chunks(7, 0, 10), vec![1, 512]);
+    assert_eq!(lanes[0].list_pool_chunks(9, 0, 10), vec![2]);
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn delayed_policy_continuous_writes_trigger_cow_without_would_block() {
+    let path = temp_path("delayed_cow_no_wouldblock");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024,
+        unit_count: 32,
+        // wal_len = 64 KiB, so wal_len / 2 = 32 KiB (8 WAL frames trigger CoW).
+        shard_meta_len: 256 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let chunk_count = 80u128;
+    let payload = vec![0x3Cu8; 4096];
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        let store = &mut lanes[0];
+        store.set_flush_policy(FlushPolicy::Delayed { max_ms: 50 });
+        store.drain_standby();
+
+        let mut completions = Vec::new();
+        let mut saw_cow_checkpoint = false;
+
+        for cid in 1..=chunk_count {
+            match store
+                .submit_put_whole_in_pool(0, 0, cid, &payload)
+                .expect("submit_put_whole_in_pool must succeed")
+            {
+                ExtentSubmit::Pending(_) | ExtentSubmit::Done(Ok(_)) => {}
+                ExtentSubmit::Done(Err(e)) => panic!("put {cid} failed: {e}"),
+            }
+            store.flush_staging().expect("flush_staging must succeed");
+            store.submit_pending_now();
+
+            // Drive completions and flush_async continuously while WAL writes are active.
+            for _ in 0..8 {
+                completions.clear();
+                store.poll_op_completions_into(&mut completions);
+                for c in completions.drain(..) {
+                    if let ExtentCompletion::Write { result, .. } = c {
+                        result.expect("write completion must succeed");
+                    }
+                }
+                if let Err(e) = store.flush_async() {
+                    panic!(
+                        "flush_async under Delayed policy returned unexpected error at cid={cid}: {e} (kind={:?})",
+                        e.kind()
+                    );
+                }
+                store.submit_pending_now();
+                if let Some(err) = store.take_last_cow_err() {
+                    panic!("async CoW flush failed at cid={cid}: {err}");
+                }
+                if store.shard_meta_used_bytes(0).unwrap() > 0 {
+                    saw_cow_checkpoint = true;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let drained = store.quiesce().expect("quiesce must succeed");
+        for c in drained {
+            if let ExtentCompletion::Write { result, .. } = c {
+                result.expect("quiesced write completion must succeed");
+            }
+        }
+        assert!(
+            store.take_last_cow_err().is_none(),
+            "CoW must complete with zero errors"
+        );
+        if store.shard_meta_used_bytes(0).unwrap() > 0 {
+            saw_cow_checkpoint = true;
+        }
+        assert!(
+            saw_cow_checkpoint,
+            "continuous writes past wal_len / 2 must trigger a CoW B+tree checkpoint"
+        );
+
+        store.sync().expect("sync must succeed");
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    // Reopen and verify all chunks are intact after CoW checkpoints.
+    let (mgr, lanes) = open_lanes(&path, 1).expect("reopen");
+    for cid in 1..=chunk_count {
+        let got = lanes[0]
+            .read_range_in_pool(0, 0, cid, 0, payload.len())
+            .expect("read after reopen");
+        assert_eq!(got, payload);
+    }
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
