@@ -1,7 +1,7 @@
 //! GPU memory registration pool supporting `dmabuf` (primary),
 //! `nvidia-peermem` (fallback), and explicit host-staging mode.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::FromRawFd;
 
@@ -45,19 +45,22 @@ pub struct GpuMrSlice {
     pub kind: GpuRegistrationKind,
 }
 
-struct CachedGpuMr {
+struct GpuMrSlot {
+    key: (u64, usize),
     handle: Option<MrHandle>,
     rkey: u32,
     kind: GpuRegistrationKind,
+    referenced: bool,
 }
 
 /// Bounded cache of direct GPU memory region registrations keyed by
-/// `(dev_ptr, len)`.
+/// `(dev_ptr, len)` using CLOCK (second-chance) eviction.
 pub struct GpuMrPool {
     mode: GpuRdmaMode,
     cap: usize,
-    entries: HashMap<(u64, usize), CachedGpuMr>,
-    order: VecDeque<(u64, usize)>,
+    entries: HashMap<(u64, usize), usize>,
+    slots: Vec<Option<GpuMrSlot>>,
+    hand: usize,
 }
 
 impl GpuMrPool {
@@ -74,7 +77,8 @@ impl GpuMrPool {
             mode,
             cap,
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            slots: Vec::with_capacity(cap.min(DEFAULT_POOL_CAP)),
+            hand: 0,
         }
     }
 
@@ -102,32 +106,80 @@ impl GpuMrPool {
         &mut self,
         backend: &mut B,
         key: (u64, usize),
-        entry: CachedGpuMr,
+        handle: Option<MrHandle>,
+        rkey: u32,
+        kind: GpuRegistrationKind,
     ) {
         if self.cap == 0 {
-            if let Some(handle) = entry.handle {
-                let _ = backend.dereg_mr(handle);
+            if let Some(h) = handle {
+                let _ = backend.dereg_mr(h);
             }
             return;
         }
-        if !self.entries.contains_key(&key) {
-            while self.entries.len() >= self.cap {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(evicted) = self.entries.remove(&oldest) {
-                    if let Some(handle) = evicted.handle {
-                        let _ = backend.dereg_mr(handle);
-                    }
+        if let Some(&idx) = self.entries.get(&key) {
+            if let Some(prev) = self.slots[idx].replace(GpuMrSlot {
+                key,
+                handle,
+                rkey,
+                kind,
+                referenced: true,
+            }) {
+                if let Some(h) = prev.handle {
+                    let _ = backend.dereg_mr(h);
                 }
             }
-            self.order.push_back(key);
+            return;
         }
-        if let Some(prev) = self.entries.insert(key, entry) {
-            if let Some(handle) = prev.handle {
-                let _ = backend.dereg_mr(handle);
+
+        let new_slot = GpuMrSlot {
+            key,
+            handle,
+            rkey,
+            kind,
+            referenced: false,
+        };
+
+        if self.entries.len() < self.cap {
+            if self.slots.len() < self.cap {
+                let idx = self.slots.len();
+                self.slots.push(Some(new_slot));
+                self.entries.insert(key, idx);
+                return;
+            }
+            let len = self.slots.len();
+            for offset in 0..len {
+                let idx = (self.hand + offset) % len;
+                if self.slots[idx].is_none() {
+                    self.slots[idx] = Some(new_slot);
+                    self.entries.insert(key, idx);
+                    self.hand = (idx + 1) % len;
+                    return;
+                }
             }
         }
+
+        // Pool is full: advance CLOCK hand, clearing referenced bits until
+        // finding the first unreferenced slot to evict.
+        let len = self.slots.len();
+        let evict_idx = loop {
+            let idx = self.hand % len;
+            self.hand = (idx + 1) % len;
+            match self.slots[idx].as_mut() {
+                None => break idx,
+                Some(slot) if slot.referenced => {
+                    slot.referenced = false;
+                }
+                Some(_) => break idx,
+            }
+        };
+        if let Some(evicted) = self.slots[evict_idx].take() {
+            self.entries.remove(&evicted.key);
+            if let Some(h) = evicted.handle {
+                let _ = backend.dereg_mr(h);
+            }
+        }
+        self.slots[evict_idx] = Some(new_slot);
+        self.entries.insert(key, evict_idx);
     }
 
     /// Deregister and remove the cached entry for `(dev_ptr, len)`, if present.
@@ -140,12 +192,13 @@ impl GpuMrPool {
         len: usize,
     ) -> Result<bool, GpuRdmaError> {
         let key = (dev_ptr, len);
-        let Some(entry) = self.entries.remove(&key) else {
+        let Some(idx) = self.entries.remove(&key) else {
             return Ok(false);
         };
-        self.order.retain(|k| *k != key);
-        if let Some(handle) = entry.handle {
-            backend.dereg_mr(handle)?;
+        if let Some(entry) = self.slots[idx].take() {
+            if let Some(handle) = entry.handle {
+                backend.dereg_mr(handle)?;
+            }
         }
         Ok(true)
     }
@@ -185,13 +238,16 @@ impl GpuMrPool {
         }
 
         let key = (dev_ptr, len);
-        if let Some(cached) = self.entries.get(&key) {
-            return Ok(GpuMrSlice {
-                dev_ptr,
-                len,
-                rkey: cached.rkey,
-                kind: cached.kind,
-            });
+        if let Some(&idx) = self.entries.get(&key) {
+            if let Some(cached) = self.slots[idx].as_mut() {
+                cached.referenced = true;
+                return Ok(GpuMrSlice {
+                    dev_ptr,
+                    len,
+                    rkey: cached.rkey,
+                    kind: cached.kind,
+                });
+            }
         }
 
         let dmabuf_err = if let Some(driver) = cuda {
@@ -211,11 +267,9 @@ impl GpuMrPool {
                             self.insert_entry(
                                 backend,
                                 key,
-                                CachedGpuMr {
-                                    handle: Some(mr),
-                                    rkey: mr.info.rkey,
-                                    kind: GpuRegistrationKind::Dmabuf,
-                                },
+                                Some(mr),
+                                mr.info.rkey,
+                                GpuRegistrationKind::Dmabuf,
                             );
                             return Ok(slice);
                         }
@@ -241,11 +295,9 @@ impl GpuMrPool {
                 self.insert_entry(
                     backend,
                     key,
-                    CachedGpuMr {
-                        handle: Some(mr),
-                        rkey: mr.info.rkey,
-                        kind: GpuRegistrationKind::Peermem,
-                    },
+                    Some(mr),
+                    mr.info.rkey,
+                    GpuRegistrationKind::Peermem,
                 );
                 Ok(slice)
             }
@@ -288,14 +340,16 @@ impl GpuMrPool {
 
     /// Deregister all cached RDMA memory regions from `backend`.
     pub fn deregister_all<B: RdmaBackend>(&mut self, backend: &mut B) -> Result<(), GpuRdmaError> {
-        let entries = std::mem::take(&mut self.entries);
-        self.order.clear();
+        self.entries.clear();
+        self.hand = 0;
         let mut first_err: Option<GpuRdmaError> = None;
-        for (_, entry) in entries {
-            if let Some(handle) = entry.handle {
-                if let Err(e) = backend.dereg_mr(handle) {
-                    if first_err.is_none() {
-                        first_err = Some(GpuRdmaError::Rdma(e));
+        for slot in self.slots.drain(..) {
+            if let Some(entry) = slot {
+                if let Some(handle) = entry.handle {
+                    if let Err(e) = backend.dereg_mr(handle) {
+                        if first_err.is_none() {
+                            first_err = Some(GpuRdmaError::Rdma(e));
+                        }
                     }
                 }
             }
@@ -304,5 +358,58 @@ impl GpuMrPool {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morze_rdma::mock::MockRdmaBackend;
+
+    #[test]
+    fn gpu_mr_pool_clock_preserves_referenced_entries() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = GpuMrPool::with_capacity(GpuRdmaMode::Strict, 4);
+
+        let mut bufs: Vec<Vec<u8>> = (0..6).map(|i| vec![i as u8; 64]).collect();
+        let ptrs: Vec<u64> = bufs.iter_mut().map(|b| b.as_mut_ptr() as u64).collect();
+
+        // Fill pool with 4 registrations: ptrs[0..4].
+        let mut rkeys = Vec::new();
+        for &ptr in &ptrs[0..4] {
+            let slice = pool.register(&mut backend, None, ptr, 64).unwrap();
+            rkeys.push(slice.rkey);
+        }
+        assert_eq!(pool.len(), 4);
+
+        // Reference ptrs[0] so it gets a second chance under CLOCK.
+        let hit = pool.register(&mut backend, None, ptrs[0], 64).unwrap();
+        assert_eq!(hit.rkey, rkeys[0]);
+
+        // Insert ptrs[4]: CLOCK skips referenced ptrs[0] (clearing its bit)
+        // and evicts unreferenced ptrs[1].
+        let _ = pool.register(&mut backend, None, ptrs[4], 64).unwrap();
+        assert_eq!(pool.len(), 4);
+        assert!(
+            pool.entries.contains_key(&(ptrs[0], 64)),
+            "referenced entry ptrs[0] must survive eviction"
+        );
+        assert!(
+            !pool.entries.contains_key(&(ptrs[1], 64)),
+            "unreferenced oldest entry ptrs[1] must be evicted"
+        );
+        assert!(pool.entries.contains_key(&(ptrs[2], 64)));
+        assert!(pool.entries.contains_key(&(ptrs[3], 64)));
+        assert!(pool.entries.contains_key(&(ptrs[4], 64)));
+
+        // Re-reference ptrs[0] and insert ptrs[5]; ptrs[2] should be evicted next.
+        let hit2 = pool.register(&mut backend, None, ptrs[0], 64).unwrap();
+        assert_eq!(hit2.rkey, rkeys[0]);
+        let _ = pool.register(&mut backend, None, ptrs[5], 64).unwrap();
+        assert!(pool.entries.contains_key(&(ptrs[0], 64)));
+        assert!(!pool.entries.contains_key(&(ptrs[2], 64)));
+
+        pool.deregister_all(&mut backend).unwrap();
+        assert!(pool.is_empty());
     }
 }
