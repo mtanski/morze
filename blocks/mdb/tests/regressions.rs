@@ -681,3 +681,52 @@ fn bounded_page_cache_evicts_clean_pages_pins_root_and_faults_back() {
         assert_eq!(fetch_get(&mut final_mdb, &disk, k), None);
     }
 }
+
+#[test]
+fn s3fifo_page_cache_is_scan_resistant_and_uses_ghost_readmission() {
+    use morze_mdb::cache::PageCache;
+
+    let dummy = |page_id: u32| Page {
+        page_id,
+        page_gen: 1,
+        kind: NodeKind::Leaf {
+            entries: Vec::new(),
+        },
+    };
+
+    let cap = 32usize;
+    let mut cache = PageCache::new(cap);
+
+    // Hot pages get accessed once (freq >= 1) and must survive a 10x cold scan.
+    for id in 0..4u32 {
+        cache.insert_clean(dummy(id));
+        assert!(cache.get(id).is_some());
+    }
+    for id in 100..(100 + (10 * cap) as u32) {
+        cache.insert_clean(dummy(id));
+    }
+    assert!(cache.len() <= cap);
+    for id in 0..4u32 {
+        assert!(
+            cache.contains(id),
+            "hot page {id} must survive 10x sequential cold scan"
+        );
+    }
+
+    // Ghost re-admission: an evicted unhit page re-enters directly into main.
+    let mut ghost_cache = PageCache::new(20);
+    ghost_cache.insert_clean(dummy(42));
+    for id in 100..122u32 {
+        ghost_cache.insert_clean(dummy(id));
+    }
+    assert!(!ghost_cache.contains(42));
+    ghost_cache.insert_clean(dummy(42));
+    assert!(ghost_cache.contains(42));
+    for id in 1000..(1000 + 10 * 20u32) {
+        ghost_cache.insert_clean(dummy(id));
+    }
+    assert!(
+        ghost_cache.contains(42),
+        "ghost-readmitted page 42 must survive 10x sequential cold scan"
+    );
+}
