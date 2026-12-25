@@ -1723,7 +1723,7 @@
         "bzlTransitiveDigest": "uVGyTIzdixx+cqBryVWln6MG7fVkcbp1+7WKXhr927A=",
         "usagesDigest": "iuG21iB1vuOjZtIh0V7KVBwRluKMr/V1+imUwsYAqGQ=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "6e96f07cf00bb33f05dcf8e4466c25812a5432807abb4569496a87843427ad95",
+          "@@//Cargo.lock": "beb3b486bbbcb4fdf2da6c78a2102f95b8070147c71390f25c2cf5b90df35c9e",
           "@@//Cargo.toml": "034cf4a2eb6a6fbb389d9fee52126f9b92c2410cc5f810a4dbdbff9d4495921c",
           "@@//blocks/ec/Cargo.toml": "c346190f299d9a9af8eb44e39c0407ef5afeb153b160d4bdfe2ddc52ffe4628f",
           "@@//blocks/log/Cargo.toml": "addf4aabcb63deec87d0d62793f6394e879a6c85419c9b7a1f99a2a057219ba8",
@@ -1737,7 +1737,7 @@
           "@@//client/gpu-rdma/Cargo.toml": "c6bd306116b0b2a07d7663c01606e566a90ca074b05fd84fb92d873f2b86f0f7",
           "@@//client/lang/ffi/Cargo.toml": "dd48c9c6c97d31c7c83db0f4d3e3605f3463b30e8663a76b37c1fba4b4dbf5a6",
           "@@//client/lang/python/Cargo.toml": "1bbec5d51d16c9147f7ecc477571b476f38de83b660626b9dab722fe97c52347",
-          "@@//client/morze-ctl/Cargo.toml": "c83eb2445bd8da7677f3283d625754564473e00200ee188e1b34cd68b1e927b7",
+          "@@//client/morze-ctl/Cargo.toml": "208b0adcff682925cddf193fa7bd1c3274ac13ac41b6bf0dc73d055eeac14bed",
           "@@//client/snode/Cargo.toml": "bae98f2b47a7f5f508514436104e17ac81b73e15eda1cfa9d0967eb8abfe5103",
           "@@//client/tikv-adapter/Cargo.toml": "1ea3108129b3769d2ea164d70b51d1b171aaba9c255d4e643d3f927070290c7f",
           "@@//cnode/Cargo.toml": "31c452a52f5363af3c0f200181bb1e6669b636580145ab5b35fd45d80c8a281f",
