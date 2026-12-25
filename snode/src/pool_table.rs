@@ -1,0 +1,673 @@
+//! Per-lane pool-scoped chunk fallback table and RPC handlers (`0x15..=0x1B`).
+
+use std::cell::UnsafeCell;
+use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
+use std::io;
+use std::sync::Arc;
+
+use diskio::{FxHashMap, FxHasher};
+
+use crate::{cluster_caps, FsBackend, PendingReply, Submit, CODE_BAD_REQUEST};
+
+/// Pool-scoped chunk RPC opcodes (Stage 3).
+pub const OP_POOL_PUT: u8 = 0x15;
+pub const OP_POOL_GET: u8 = 0x16;
+pub const OP_POOL_LIST: u8 = 0x17;
+pub const OP_POOL_DELETE: u8 = 0x18;
+pub const OP_POOL_APPEND: u8 = 0x19;
+pub const OP_POOL_SEAL: u8 = 0x1A;
+pub const OP_POOL_GET_RANGE: u8 = 0x1B;
+
+/// Error code returned when appending to a sealed chunk.
+pub const CODE_SEALED: u16 = 0x0013;
+/// Error code returned when append offset does not match the chunk length.
+pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
+
+/// Error code returned when the per-lane RAM fallback pool exceeds its byte cap.
+pub const CODE_RESOURCE_EXHAUSTED: u16 = shinkansen::rpc::dispatch::CODE_RESOURCE_EXHAUSTED;
+
+/// Per-lane byte cap for the RAM fallback `PoolChunkTable` (256 MiB).
+pub const RAM_POOL_CAP_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) enum PoolAppendErr {
+    Sealed,
+    OffsetMismatch { expected: u64, got: u64 },
+    NotFound,
+    ResourceExhausted,
+}
+
+type PoolChunkMap = FxHashMap<(u32, [u8; 16]), Vec<u8>>;
+type PoolChunkSet = HashSet<(u32, [u8; 16]), BuildHasherDefault<FxHasher>>;
+
+/// Per-lane pool-scoped chunk store (`UnsafeCell`, zero mutexes/atomics).
+/// One instance is created per lane inside `build_server_with_limits`.
+pub(crate) struct PoolChunkTable {
+    map: UnsafeCell<PoolChunkMap>,
+    sealed: UnsafeCell<PoolChunkSet>,
+    total_bytes: UnsafeCell<usize>,
+    cap_bytes: usize,
+}
+
+// SAFETY: accessed exclusively from the single owning lane thread.
+unsafe impl Sync for PoolChunkTable {}
+
+impl PoolChunkTable {
+    pub(crate) fn new() -> Self {
+        Self::with_cap(RAM_POOL_CAP_BYTES)
+    }
+
+    pub(crate) fn with_cap(cap_bytes: usize) -> Self {
+        Self {
+            map: UnsafeCell::new(PoolChunkMap::default()),
+            sealed: UnsafeCell::new(PoolChunkSet::default()),
+            total_bytes: UnsafeCell::new(0),
+            cap_bytes,
+        }
+    }
+
+    pub(crate) fn put(&self, pool_id: u32, chunk_id: [u8; 16], body: &[u8]) -> Result<(), ()> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &mut *self.map.get();
+            let sealed = &mut *self.sealed.get();
+            let total = &mut *self.total_bytes.get();
+            let prev_len = map.get(&(pool_id, chunk_id)).map_or(0, Vec::len);
+            let new_total = total.saturating_sub(prev_len).saturating_add(body.len());
+            if new_total > self.cap_bytes {
+                return Err(());
+            }
+            map.insert((pool_id, chunk_id), body.to_vec());
+            sealed.remove(&(pool_id, chunk_id));
+            *total = new_total;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(
+        &self,
+        pool_id: u32,
+        chunk_id: [u8; 16],
+        offset: u64,
+        body: &[u8],
+    ) -> Result<u64, PoolAppendErr> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &mut *self.map.get();
+            let sealed = &*self.sealed.get();
+            let total = &mut *self.total_bytes.get();
+            let key = (pool_id, chunk_id);
+            if sealed.contains(&key) {
+                return Err(PoolAppendErr::Sealed);
+            }
+            match map.get_mut(&key) {
+                None => {
+                    if offset != 0 {
+                        return Err(PoolAppendErr::NotFound);
+                    }
+                    let new_total = total.saturating_add(body.len());
+                    if new_total > self.cap_bytes {
+                        return Err(PoolAppendErr::ResourceExhausted);
+                    }
+                    map.insert(key, body.to_vec());
+                    *total = new_total;
+                    Ok(body.len() as u64)
+                }
+                Some(existing) => {
+                    let cur_len = existing.len() as u64;
+                    if offset != cur_len {
+                        if !body.is_empty()
+                            && offset.checked_add(body.len() as u64) == Some(cur_len)
+                            && &existing[offset as usize..] == body
+                        {
+                            return Ok(cur_len);
+                        }
+                        return Err(PoolAppendErr::OffsetMismatch {
+                            expected: cur_len,
+                            got: offset,
+                        });
+                    }
+                    let new_total = total.saturating_add(body.len());
+                    if new_total > self.cap_bytes {
+                        return Err(PoolAppendErr::ResourceExhausted);
+                    }
+                    existing.extend_from_slice(body);
+                    *total = new_total;
+                    Ok(existing.len() as u64)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn seal(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<u64> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &*self.map.get();
+            let key = (pool_id, *chunk_id);
+            let existing = map.get(&key)?;
+            (*self.sealed.get()).insert(key);
+            Some(existing.len() as u64)
+        }
+    }
+
+    pub(crate) fn get(&self, pool_id: u32, chunk_id: &[u8; 16]) -> Option<Vec<u8>> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe { (*self.map.get()).get(&(pool_id, *chunk_id)).cloned() }
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        pool_id: u32,
+        chunk_id: &[u8; 16],
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let data = (*self.map.get()).get(&(pool_id, *chunk_id))?;
+            let total = data.len() as u64;
+            if offset >= total {
+                return Some(Vec::new());
+            }
+            let start = offset as usize;
+            let end = start.saturating_add(len).min(data.len());
+            Some(data[start..end].to_vec())
+        }
+    }
+
+    pub(crate) fn delete(&self, pool_id: u32, chunk_id: &[u8; 16]) -> bool {
+        // SAFETY: lane-local single-threaded access.
+        unsafe {
+            let map = &mut *self.map.get();
+            let sealed = &mut *self.sealed.get();
+            let total = &mut *self.total_bytes.get();
+            let key = (pool_id, *chunk_id);
+            sealed.remove(&key);
+            if let Some(removed) = map.remove(&key) {
+                *total = total.saturating_sub(removed.len());
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    pub(crate) fn list(&self, pool_id: u32, cursor: &[u8; 16], limit: usize) -> Vec<[u8; 16]> {
+        // SAFETY: lane-local single-threaded access.
+        let map = unsafe { &*self.map.get() };
+        let mut ids: Vec<[u8; 16]> = map
+            .keys()
+            .filter_map(|(p, id)| if *p == pool_id && id > cursor { Some(*id) } else { None })
+            .collect();
+        ids.sort();
+        ids.truncate(limit);
+        ids
+    }
+}
+
+/// Pool-scoped PUT handler (tag `0x15`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][body...]`.
+pub(crate) struct PoolPut<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B> {
+    fn name(&self) -> &'static str {
+        "pool_put"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_PUT
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() < 20 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_put expects [pool_id:4][chunk_id:16][body]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let body = &req.payload[20..];
+        if self.fs.supports_durable_pools() {
+            match self.fs.submit_pool_put(pool_id, chunk_id, body) {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::PoolPut,
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(()))) => Reply::ok(b"ok".to_vec()).into(),
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_put refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.put(pool_id, chunk_id, body) {
+                Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+                Err(()) => Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into(),
+            }
+        }
+    }
+}
+
+/// Pool-scoped GET handler (tag `0x16`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+pub(crate) struct PoolGet<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B> {
+    fn name(&self) -> &'static str {
+        "pool_get"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_GET
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 20 {
+            return Reply::err(CODE_BAD_REQUEST, "pool_get expects [pool_id:4][chunk_id:16]").into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .submit_pool_get_range(pool_id, chunk_id, 0, usize::MAX)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::Get {
+                            id: chunk_id,
+                            trace: None,
+                        },
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
+                Ok(Submit::Done(Ok(None))) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_get refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.get(pool_id, &chunk_id) {
+                Some(data) => Reply::ok(data).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
+        }
+    }
+}
+
+/// Pool-scoped GET_RANGE handler (tag `0x1B`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][offset: u64 LE][len: u32 LE]` (32 bytes).
+pub(crate) struct PoolGetRange<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGetRange<B> {
+    fn name(&self) -> &'static str {
+        "pool_get_range"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_GET_RANGE
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 32 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_get_range expects [pool_id:4][chunk_id:16][offset:8][len:4]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
+        let len = u32::from_le_bytes(req.payload[28..32].try_into().unwrap()) as usize;
+        if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .submit_pool_get_range(pool_id, chunk_id, offset, len)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::Get {
+                            id: chunk_id,
+                            trace: None,
+                        },
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
+                Ok(Submit::Done(Ok(None))) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_get_range refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.get_range(pool_id, &chunk_id, offset, len) {
+                Some(data) => Reply::ok(data).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
+        }
+    }
+}
+
+/// Pool-scoped LIST handler (tag `0x17`).
+/// Payload: `[pool_id: u32 LE][cursor: 16 bytes][limit: u32 LE]`.
+/// Response: `[count: u32 LE][id: 16 bytes]...`.
+pub(crate) struct PoolList<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B> {
+    fn name(&self) -> &'static str {
+        "pool_list"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_LIST
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 24 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_list expects [pool_id:4][cursor:16][limit:4]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let cursor: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let limit = u32::from_le_bytes(req.payload[20..24].try_into().unwrap()) as usize;
+        let ids: Vec<[u8; 16]> = if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .pool_list(pool_id, u128::from_le_bytes(cursor), limit.min(1024))
+            {
+                Ok(v) => v.into_iter().map(u128::to_le_bytes).collect(),
+                Err(e) => return Reply::err_owned(0x0003, format!("pool_list failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+        } else {
+            self.table.list(pool_id, &cursor, limit.min(1024))
+        };
+        let mut out = Vec::with_capacity(4 + ids.len() * 16);
+        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for id in ids {
+            out.extend_from_slice(&id);
+        }
+        Reply::ok(out).into()
+    }
+}
+
+/// Pool-scoped DELETE handler (tag `0x18`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+pub(crate) struct PoolDelete<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete<B> {
+    fn name(&self) -> &'static str {
+        "pool_delete"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_DELETE
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if req.payload.len() != 20 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_delete expects [pool_id:4][chunk_id:16]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let res = if self.fs.supports_durable_pools() {
+            self.fs.pool_delete(pool_id, &chunk_id)
+        } else if self.lane_count > 1 {
+            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+        } else {
+            Ok(self.table.delete(pool_id, &chunk_id))
+        };
+        match res {
+            Ok(true) => Reply::ok(b"ok".to_vec()).into(),
+            Ok(false) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
+        }
+    }
+}
+
+pub(crate) fn pool_append_err_reply(e: io::Error) -> shinkansen::rpc::dispatch::Reply {
+    use shinkansen::rpc::dispatch::Reply;
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            Reply::err_owned(CODE_SEALED, format!("chunk is sealed: {e}"))
+        }
+        io::ErrorKind::InvalidInput => {
+            Reply::err_owned(CODE_OFFSET_MISMATCH, format!("offset mismatch: {e}"))
+        }
+        io::ErrorKind::NotFound => Reply::err_owned(
+            shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+            format!("not found: {e}"),
+        ),
+        _ => Reply::err_owned(0x0002, format!("pool_append failed: {e}")),
+    }
+}
+
+/// Pool-scoped APPEND handler (tag `0x19`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes][offset: u64 LE][data...]`.
+/// Reply: `[new_len: u64 LE]` (8 bytes).
+pub(crate) struct PoolAppend<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend<B> {
+    fn name(&self) -> &'static str {
+        "pool_append"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_APPEND
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() < 28 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_append expects [pool_id:4][chunk_id:16][offset:8][data]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
+        let body = &req.payload[28..];
+        if self.fs.supports_durable_pools() {
+            match self
+                .fs
+                .submit_pool_append(pool_id, chunk_id, offset, body)
+            {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::PoolAppend,
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(new_len))) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
+                Ok(Submit::Done(Err(e))) => pool_append_err_reply(e).into(),
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_append refused: overloaded".to_string()).into()
+                }
+                Err(e) => pool_append_err_reply(e).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.append(pool_id, chunk_id, offset, body) {
+                Ok(new_len) => Reply::ok(new_len.to_le_bytes().to_vec()).into(),
+                Err(PoolAppendErr::Sealed) => Reply::err(CODE_SEALED, "chunk is sealed").into(),
+                Err(PoolAppendErr::OffsetMismatch { expected, got }) => Reply::err_owned(
+                    CODE_OFFSET_MISMATCH,
+                    format!("offset mismatch: expected {expected}, got {got}"),
+                )
+                .into(),
+                Err(PoolAppendErr::NotFound) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Err(PoolAppendErr::ResourceExhausted) => {
+                    Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into()
+                }
+            }
+        }
+    }
+}
+
+/// Pool-scoped SEAL handler (tag `0x1A`).
+/// Payload: `[pool_id: u32 LE][chunk_id: 16 bytes]`.
+/// Reply: `[final_len: u64 LE]` (8 bytes).
+pub(crate) struct PoolSeal<B: FsBackend + ?Sized> {
+    pub(crate) fs: Arc<B>,
+    pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
+    pub(crate) lane_count: usize,
+}
+
+impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolSeal<B> {
+    fn name(&self) -> &'static str {
+        "pool_seal"
+    }
+    fn tag(&self) -> u8 {
+        OP_POOL_SEAL
+    }
+    fn handle(
+        &mut self,
+        req: &shinkansen::rpc::dispatch::Request<'_>,
+    ) -> shinkansen::rpc::dispatch::HandlerOutcome {
+        use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
+        if req.payload.len() != 20 {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_seal expects [pool_id:4][chunk_id:16]",
+            )
+            .into();
+        }
+        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        if self.fs.supports_durable_pools() {
+            match self.fs.submit_pool_seal(pool_id, chunk_id) {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::PoolSeal,
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(final_len))) => {
+                    Reply::ok(final_len.to_le_bytes().to_vec()).into()
+                }
+                Ok(Submit::Done(Err(e))) if e.kind() == io::ErrorKind::NotFound => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_seal failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_seal refused: overloaded".to_string()).into()
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_seal failed: {e}")).into(),
+            }
+        } else if self.lane_count > 1 {
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else {
+            match self.table.seal(pool_id, &chunk_id) {
+                Some(final_len) => Reply::ok(final_len.to_le_bytes().to_vec()).into(),
+                None => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
+            }
+        }
+    }
+}

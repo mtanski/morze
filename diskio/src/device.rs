@@ -461,7 +461,7 @@ pub fn block_device_size(file: &File) -> Option<u64> {
 
 /// One opened device: regular file or partition, direct IO only.
 pub struct BlockDevice {
-    inner: Backend,
+    inner: Box<DirectDev>,
     size: u64,
 }
 
@@ -471,12 +471,6 @@ pub struct BlockDevice {
 #[inline]
 pub(crate) fn token_slot(token: u64) -> Option<usize> {
     DirectDev::token_slot(token)
-}
-
-enum Backend {
-    Direct(Box<DirectDev>),
-    #[allow(dead_code)] // stub variant: fields reserved for the passthrough impl
-    Passthrough(Box<PassthroughDev>),
 }
 
 struct DirectDev {
@@ -861,89 +855,13 @@ impl PartitionBounds {
     }
 }
 
-struct PassthroughDev {
-    #[allow(dead_code)]
-    path: PathBuf,
-    file: File,
-    nsid: u32,
-    bounds: Option<PartitionBounds>,
-    ring: std::cell::UnsafeCell<IoUring<io_uring::squeue::Entry128, io_uring::cqueue::Entry>>,
-}
-
-// SAFETY: same lane-thread ownership discipline as `DirectDev`.
-unsafe impl Sync for PassthroughDev {}
-
-impl PassthroughDev {
-    fn submit_and_wait(&self, cmd: &NvmeUringCmd, user_data: u64) -> io::Result<()> {
-        let sqe = opcode::UringCmd80::new(types::Fd(self.file.as_raw_fd()), NVME_URING_CMD_IO)
-            .cmd(cmd.as_bytes())
-            .build()
-            .user_data(user_data);
-        let ring = unsafe { &mut *self.ring.get() };
-        unsafe {
-            ring.submission()
-                .push(&sqe)
-                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "passthrough SQ full"))?;
-        }
-        ring.submit_and_wait(1)?;
-        let cqe = ring
-            .completion()
-            .next()
-            .ok_or_else(|| io::Error::other("missing passthrough CQE"))?;
-        if cqe.result() != 0 {
-            return Err(io::Error::other(format!(
-                "NVMe passthrough command failed: result={}",
-                cqe.result()
-            )));
-        }
-        Ok(())
-    }
-
-    fn read_at_sync(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let bounds = self
-            .bounds
-            .as_ref()
-            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
-        let cmd = bounds.build_read_cmd(
-            self.nsid,
-            offset,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-        )?;
-        self.submit_and_wait(&cmd, 1)
-    }
-
-    fn write_at_sync(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        let bounds = self
-            .bounds
-            .as_ref()
-            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
-        let cmd = bounds.build_write_cmd(
-            self.nsid,
-            offset,
-            buf.as_ptr() as u64,
-            buf.len() as u64,
-        )?;
-        self.submit_and_wait(&cmd, 2)
-    }
-
-    fn flush_sync(&self) -> io::Result<()> {
-        let bounds = self
-            .bounds
-            .as_ref()
-            .ok_or_else(|| unsupported("passthrough requires partition LBA bounds"))?;
-        let cmd = bounds.build_flush_cmd(self.nsid);
-        self.submit_and_wait(&cmd, 3)
-    }
-}
-
 impl BlockDevice {
     /// Open the device per `cfg`. Regular files may be created and
     /// sized (`create_bytes`); block devices are never resized.
     pub fn open(cfg: &DeviceConfig) -> io::Result<Self> {
         match cfg.mode {
             IoMode::Direct => Self::open_direct(cfg, true),
-            IoMode::Passthrough => Self::open_passthrough(cfg),
+            IoMode::Passthrough => Err(unsupported("nvme passthrough is not implemented")),
         }
     }
 
@@ -954,7 +872,7 @@ impl BlockDevice {
     pub fn open_for_lane(cfg: &DeviceConfig) -> io::Result<Self> {
         match cfg.mode {
             IoMode::Direct => Self::open_direct(cfg, false),
-            IoMode::Passthrough => Self::open_passthrough(cfg),
+            IoMode::Passthrough => Err(unsupported("nvme passthrough is not implemented")),
         }
     }
 
@@ -1001,7 +919,7 @@ impl BlockDevice {
         };
         let fallback_pool = AlignedBufPool::new(DEFAULT_FIXED_READ_SLOT_SIZE, 256);
         Ok(Self {
-            inner: Backend::Direct(Box::new(DirectDev {
+            inner: Box::new(DirectDev {
                 file,
                 state: std::cell::UnsafeCell::new(DevState {
                     ring,
@@ -1026,31 +944,7 @@ impl BlockDevice {
                 }),
                 is_block_device: is_dev,
                 flush_policy: cfg.flush_policy,
-            })),
-            size,
-        })
-    }
-
-    fn open_passthrough(cfg: &DeviceConfig) -> io::Result<Self> {
-        let meta = std::fs::metadata(&cfg.path)?;
-        if !meta.file_type().is_char_device() {
-            return Err(invalid("passthrough requires a character device"));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!cfg.read_only)
-            .open(&cfg.path)?;
-        let ring = IoUring::<io_uring::squeue::Entry128, io_uring::cqueue::Entry>::builder()
-            .build(RING_DEPTH)?;
-        let size = block_device_size(&file).unwrap_or(0);
-        Ok(Self {
-            inner: Backend::Passthrough(Box::new(PassthroughDev {
-                path: cfg.path.clone(),
-                file,
-                nsid: cfg.nsid,
-                bounds: None,
-                ring: std::cell::UnsafeCell::new(ring),
-            })),
+            }),
             size,
         })
     }
@@ -1061,105 +955,70 @@ impl BlockDevice {
     }
 
     pub fn flush_policy(&self) -> FlushPolicy {
-        match &self.inner {
-            Backend::Direct(dev) => dev.flush_policy,
-            Backend::Passthrough(_) => FlushPolicy::Delayed { max_ms: 50 },
-        }
+        self.inner.flush_policy
     }
 
     /// Whether the underlying file is a block device (vs regular file).
     pub fn is_block_device(&self) -> bool {
-        match &self.inner {
-            Backend::Direct(d) => d.is_block_device,
-            Backend::Passthrough(_) => true,
-        }
+        self.inner.is_block_device
     }
 
     /// Snapshot of the device-level I/O counters (see `IoCounters`
     /// for exactly what is counted). Plain copy under the lane-
     /// thread discipline: call from the owning thread (production:
     /// before the lane starts and after it has been joined -- the
-    /// same discipline as the sync wrappers). The Passthrough
-    /// backend reports zeros until it exists.
+    /// same discipline as the sync wrappers).
     pub fn io_counters(&self) -> IoCounters {
-        match &self.inner {
-            Backend::Direct(dev) => {
-                let s = dev.state_mut();
-                IoCounters {
-                    dev_writes: s.dev_writes,
-                    dev_write_bytes: s.dev_write_bytes,
-                    dev_reads: s.dev_reads,
-                    dev_read_bytes: s.dev_read_bytes,
-                    dev_syncs: s.dev_syncs,
-                }
-            }
-            Backend::Passthrough(_) => IoCounters::default(),
+        let s = self.inner.state_mut();
+        IoCounters {
+            dev_writes: s.dev_writes,
+            dev_write_bytes: s.dev_write_bytes,
+            dev_reads: s.dev_reads,
+            dev_read_bytes: s.dev_read_bytes,
+            dev_syncs: s.dev_syncs,
         }
     }
 
     /// Number of reads submitted via `opcode::ReadFixed`.
     pub fn read_fixed_ops(&self) -> u64 {
-        match &self.inner {
-            Backend::Direct(dev) => dev.state_mut().read_fixed_ops,
-            Backend::Passthrough(_) => 0,
-        }
+        self.inner.state_mut().read_fixed_ops
     }
 
     /// Number of reads through `submit_read_auto` / `read_exact_at`
     /// that fell back to `opcode::Read` (no pool, oversized, or pool
     /// exhausted).
     pub fn read_fixed_fallback_ops(&self) -> u64 {
-        match &self.inner {
-            Backend::Direct(dev) => dev.state_mut().read_fixed_fallback_ops,
-            Backend::Passthrough(_) => 0,
-        }
+        self.inner.state_mut().read_fixed_fallback_ops
     }
 
     /// Handle to the active registered fixed read-buffer pool, if any.
     pub fn read_fixed_pool(&self) -> Option<Arc<laneio::FixedReadPool>> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.state_mut().read_pool.as_ref().map(Arc::clone),
-            Backend::Passthrough(_) => None,
-        }
+        self.inner.state_mut().read_pool.as_ref().map(Arc::clone)
     }
 
     /// Aligned read of exactly `out.len()` bytes at `offset`
     /// (any caller alignment accepted; handled inside).
     pub fn read_exact_at(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.read_exact_at(out, offset),
-            Backend::Passthrough(pt) => pt.read_at_sync(offset, out),
-        }
+        self.inner.read_exact_at(out, offset)
     }
 
     /// One aligned write + sync, awaited. `data` may be unaligned:
     /// it is staged through an `AlignedBuf` copy (metadata path).
     /// `offset` must be 4096-aligned.
     pub fn write_all_sync(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.write_all_sync(offset, data),
-            Backend::Passthrough(pt) => pt.write_at_sync(offset, data),
-        }
+        self.inner.write_all_sync(offset, data)
     }
 
     /// Submit every write, then one fsync; await all completions.
     /// Each entry must already be 4096-aligned in address, offset,
     /// and length (the store's staging buffer guarantees this).
     pub fn write_batch(&self, writes: &[BatchWrite<'_>]) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.write_batch(writes),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough writes not yet implemented"))
-            }
-        }
+        self.inner.write_batch(writes)
     }
 
     /// Flush device caches (one fsync round-trip).
     pub fn sync(&self) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.sync(),
-            Backend::Passthrough(pt) => pt.flush_sync(),
-        }
+        self.inner.sync()
     }
 
     // -- Split-phase async submission -----------------------------------
@@ -1180,12 +1039,7 @@ impl BlockDevice {
     /// only `len` bytes go to the device), `len` and `offset`
     /// 4096-aligned.
     pub fn submit_write(&self, offset: u64, data: Arc<AlignedBuf>, len: usize) -> io::Result<u64> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.submit_write(offset, data, len),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough writes not yet implemented"))
-            }
-        }
+        self.inner.submit_write(offset, data, len)
     }
 
     /// Queue an aligned read of exactly `buf.len()` bytes at
@@ -1198,13 +1052,7 @@ impl BlockDevice {
         offset: u64,
         buf: AlignedBuf,
     ) -> Result<u64, (io::Error, Option<AlignedBuf>)> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.submit_read(offset, buf),
-            Backend::Passthrough(_) => Err((
-                unsupported("nvme passthrough reads not yet implemented"),
-                Some(buf),
-            )),
-        }
+        self.inner.submit_read(offset, buf)
     }
 
     /// Queue an aligned read of `want` bytes at `offset`, preferring
@@ -1218,34 +1066,20 @@ impl BlockDevice {
         want: usize,
         fallback_buf: Option<AlignedBuf>,
     ) -> Result<u64, (io::Error, Option<AlignedBuf>)> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.submit_read_auto(offset, want, fallback_buf),
-            Backend::Passthrough(_) => Err((
-                unsupported("nvme passthrough reads not yet implemented"),
-                fallback_buf,
-            )),
-        }
+        self.inner.submit_read_auto(offset, want, fallback_buf)
     }
 
     /// Queue one fsync (DATASYNC).
     pub fn submit_sync(&self) -> io::Result<u64> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.submit_sync(),
-            Backend::Passthrough(_) => {
-                Err(unsupported("nvme passthrough sync not yet implemented"))
-            }
-        }
+        self.inner.submit_sync()
     }
 
     /// Harvest every completion available right now (non-blocking).
     pub fn poll_completions(&self) -> Vec<DevCompletion> {
-        match &self.inner {
-            // The non-blocking harvest submits any deferred SQEs
-            // (failures logged and retried inside) and then
-            // harvests whatever is ready without blocking.
-            Backend::Direct(dev) => dev.poll_completions(false).unwrap_or_default(),
-            Backend::Passthrough(_) => Vec::new(),
-        }
+        // The non-blocking harvest submits any deferred SQEs
+        // (failures logged and retried inside) and then
+        // harvests whatever is ready without blocking.
+        self.inner.poll_completions(false).unwrap_or_default()
     }
 
     /// Submit any deferred SQEs now (the store's harvest calls
@@ -1253,53 +1087,35 @@ impl BlockDevice {
     /// leave in the same round they were queued: one submit per
     /// round, no extra round of read latency).
     pub fn submit_pending_now(&self) {
-        if let Backend::Direct(dev) = &self.inner {
-            dev.submit_pending_now();
-        }
+        self.inner.submit_pending_now();
     }
 
     /// The lane source's ring's io_uring-enter counters as a JSON
     /// object (see `laneio::enters`): attached mode only, empty
     /// otherwise. Shutdown-path read for the stats line.
     pub fn io_enters_json(&self) -> String {
-        match &self.inner {
-            Backend::Direct(dev) => dev.io_enters_json(),
-            Backend::Passthrough(_) => String::new(),
-        }
+        self.inner.io_enters_json()
     }
 
     /// Non-blocking harvest appending into the caller's buffer
     /// (the store's per-round scratch: no allocation per round).
     pub fn poll_completions_into(&self, out: &mut Vec<DevCompletion>) {
-        match &self.inner {
-            Backend::Direct(dev) => {
-                let _ = dev.poll_completions_into(false, out);
-            }
-            Backend::Passthrough(_) => {}
-        }
+        let _ = self.inner.poll_completions_into(false, out);
     }
 
     /// Harvest completions, waiting for at least one when none is
     /// ready and operations are in flight (the synchronous drive
     /// loops' blocking point -- cold paths only).
     pub fn wait_completions(&self) -> io::Result<Vec<DevCompletion>> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.poll_completions(true),
-            Backend::Passthrough(_) => Ok(Vec::new()),
-        }
+        self.inner.poll_completions(true)
     }
 
     /// Whether any operation is in flight or an SQE sits queued
     /// but unsubmitted: the device's side of the store's
     /// quiescence check gating attach/detach of a lane source.
     pub fn has_inflight(&self) -> bool {
-        match &self.inner {
-            Backend::Direct(dev) => {
-                let s = dev.state_mut();
-                s.live != 0 || s.pending_submit
-            }
-            Backend::Passthrough(_) => false,
-        }
+        let s = self.inner.state_mut();
+        s.live != 0 || s.pending_submit
     }
 
     /// Attach the device to a lane completion source (see the
@@ -1313,12 +1129,7 @@ impl BlockDevice {
     /// The owned ring is closed on attach; `detach_lane` hands a
     /// fresh one back (post-lane shutdown, standalone tools).
     pub fn attach_lane(&self, source: Arc<dyn Source>) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.attach_lane(source),
-            Backend::Passthrough(_) => Err(unsupported(
-                "nvme passthrough cannot attach to a lane source",
-            )),
-        }
+        self.inner.attach_lane(source)
     }
 
     /// Detach the lane source: requires no operations in flight
@@ -1327,23 +1138,15 @@ impl BlockDevice {
     /// (plain tokens, own-ring harvests, working blocking
     /// wrappers).
     pub fn detach_lane(&self) -> io::Result<()> {
-        match &self.inner {
-            Backend::Direct(dev) => dev.detach_lane(),
-            Backend::Passthrough(_) => Err(unsupported(
-                "nvme passthrough cannot detach a lane source",
-            )),
-        }
+        self.inner.detach_lane()
     }
 
     /// Whether a lane source is currently attached (see
     /// `attach_lane`): callers pick their blocking vs non-blocking
     /// entry points by it (the store's log-append and the snode
-    /// adapter's flush). Passthrough is never attached.
+    /// adapter's flush).
     pub fn attached(&self) -> bool {
-        match &self.inner {
-            Backend::Direct(dev) => dev.attached(),
-            Backend::Passthrough(_) => false,
-        }
+        self.inner.attached()
     }
 }
 
@@ -2358,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_open_chardev_stub() {
+    fn passthrough_open_returns_unsupported() {
         let cfg = DeviceConfig {
             path: PathBuf::from("/dev/null"),
             mode: IoMode::Passthrough,
@@ -2367,13 +2170,8 @@ mod tests {
             nsid: 1,
             flush_policy: FlushPolicy::Fsync,
         };
-        let dev = BlockDevice::open(&cfg).unwrap();
-        assert!(dev.write_all_sync(0, b"x").is_err());
-        assert!(dev.write_batch(&[]).is_err());
-        assert!(dev.sync().is_err());
-        // Refused (Unsupported) submissions never count: the
-        // Passthrough stub reports zeros forever.
-        assert_eq!(dev.io_counters(), IoCounters::default());
+        let err = BlockDevice::open(&cfg).err().expect("passthrough unsupported");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -2951,9 +2749,7 @@ mod tests {
         dev.write_all_sync(0, &blk_a).unwrap();
         dev.write_all_sync(4096, &blk_b).unwrap();
 
-        let Backend::Direct(direct) = &dev.inner else {
-            panic!("expected DirectDev backend");
-        };
+        let direct = &dev.inner;
 
         // Op A: submit a 4K read at offset 0 and harvest it into `state.done`
         // WITHOUT consuming it (simulating SegReader having a completed read

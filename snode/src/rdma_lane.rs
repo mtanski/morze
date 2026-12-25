@@ -10,11 +10,12 @@
 //! - a lane-private `MrPool` staging MR (for `RDMA_READ` PUT/APPEND payloads).
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::Arc;
+
+use diskio::FxHashMap;
 
 use laneio::FixedReadPool;
 use morze_rdma::verbs::VerbsBackend;
@@ -31,14 +32,14 @@ use shinkansen::bearer::Bearer;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler, CODE_NOT_FOUND};
 
-use crate::{FsBackend, Submit, TicketOutcome};
+use crate::{FsBackend, PendingReply, Submit, TicketOutcome, CODE_BAD_REQUEST};
 
 /// Serialized length of `OP_POOL_GET_RDMA` / `OP_POOL_PUT_RDMA` request payloads.
 const RDMA_KEY_DESC_LEN: usize = 4 + 16 + RdmaDesc::ENCODED_LEN;
 /// Serialized length of `OP_POOL_GET_RANGE_RDMA` / `OP_POOL_APPEND_RDMA` request payloads.
 const RDMA_OFFSET_DESC_LEN: usize = 4 + 16 + 8 + RdmaDesc::ENCODED_LEN;
 /// Wire error code for malformed RDMA control/data requests.
-const CODE_RDMA_BAD_REQUEST: u16 = 0x0004;
+const CODE_RDMA_BAD_REQUEST: u16 = CODE_BAD_REQUEST;
 /// Wire error code for RDMA backend/transfer failures.
 const CODE_RDMA_FAILED: u16 = 0x0002;
 
@@ -129,11 +130,11 @@ struct RdmaLaneState<B: RdmaBackend> {
     read_pool_mr: MrHandle,
     staging_pool: MrPool,
     cq: CqHandle,
-    qps: HashMap<u32, PeerQp>,
+    qps: FxHashMap<u32, PeerQp>,
     next_qp_id: u32,
     next_wr_id: u64,
-    inflight: HashMap<u64, InflightRdmaOp>,
-    pending_puts: HashMap<u64, PendingRdmaPut>,
+    inflight: FxHashMap<u64, InflightRdmaOp>,
+    pending_puts: FxHashMap<u64, PendingRdmaPut>,
     wc_scratch: Vec<WorkCompletion>,
     evict_scratch: Vec<u32>,
     evicted_ops_scratch: Vec<u64>,
@@ -262,11 +263,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 read_pool_mr,
                 staging_pool,
                 cq,
-                qps: HashMap::new(),
+                qps: FxHashMap::default(),
                 next_qp_id: 1,
                 next_wr_id: 1,
-                inflight: HashMap::with_capacity(cap),
-                pending_puts: HashMap::with_capacity(cap),
+                inflight: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+                pending_puts: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
                 wc_scratch: Vec::with_capacity(cap),
                 evict_scratch: Vec::with_capacity(8),
                 evicted_ops_scratch: Vec::with_capacity(16),
@@ -865,24 +866,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                         ticket,
                         c.peer_key,
                         c.request_id,
-                        Box::new(move |outcome| match outcome {
-                            TicketOutcome::Put(Ok(())) => {
-                                HandlerOutcome::Reply(Reply::ok(put_len.to_le_bytes().to_vec()))
-                            }
-                            TicketOutcome::WriteLen(Ok(new_len)) => {
-                                HandlerOutcome::Reply(Reply::ok(new_len.to_le_bytes().to_vec()))
-                            }
-                            TicketOutcome::Put(Err(e)) | TicketOutcome::WriteLen(Err(e)) => {
-                                HandlerOutcome::Reply(Reply::err_owned(
-                                    CODE_RDMA_FAILED,
-                                    format!("rdma commit failed: {e}"),
-                                ))
-                            }
-                            _ => HandlerOutcome::Reply(Reply::err_owned(
-                                CODE_RDMA_FAILED,
-                                "rdma commit failed: outcome kind mismatch".to_string(),
-                            )),
-                        }),
+                        PendingReply::RdmaCommit { put_len },
                     );
                     HandlerOutcome::Pending
                 }
@@ -1076,20 +1060,18 @@ impl<B: RdmaBackend + Send + 'static, F: FsBackend + ?Sized> RpcHandler for Rdma
                 .submit_pool_get_range(pool_id, chunk_id, 0, usize::MAX)
             {
                 Ok(Submit::Ticket(ticket)) => {
+                    let sink: Arc<dyn RdmaGetSink> = lane;
                     self.fs.register_completion(
                         ticket,
                         peer_key,
                         request_id,
-                        Box::new(move |outcome| {
-                            complete_get_rdma_ticket(
-                                &lane,
-                                OP_POOL_GET_RDMA,
-                                peer_key,
-                                request_id,
-                                desc,
-                                outcome,
-                            )
-                        }),
+                        PendingReply::RdmaGet {
+                            lane: sink,
+                            op: OP_POOL_GET_RDMA,
+                            peer_key,
+                            request_id,
+                            desc,
+                        },
                     );
                     HandlerOutcome::Pending
                 }
@@ -1162,20 +1144,18 @@ impl<B: RdmaBackend + Send + 'static, F: FsBackend + ?Sized> RpcHandler
                 .submit_pool_get_range(pool_id, chunk_id, offset, desc.len as usize)
             {
                 Ok(Submit::Ticket(ticket)) => {
+                    let sink: Arc<dyn RdmaGetSink> = lane;
                     self.fs.register_completion(
                         ticket,
                         peer_key,
                         request_id,
-                        Box::new(move |outcome| {
-                            complete_get_rdma_ticket(
-                                &lane,
-                                OP_POOL_GET_RANGE_RDMA,
-                                peer_key,
-                                request_id,
-                                desc,
-                                outcome,
-                            )
-                        }),
+                        PendingReply::RdmaGet {
+                            lane: sink,
+                            op: OP_POOL_GET_RANGE_RDMA,
+                            peer_key,
+                            request_id,
+                            desc,
+                        },
                     );
                     HandlerOutcome::Pending
                 }
@@ -1331,6 +1311,32 @@ pub fn register_rdma_handlers<B, F, T>(
         fs,
     }));
     server.add_handler(Box::new(RdmaAppendHandler { lane }));
+}
+
+/// Type-erased sink for async `OP_POOL_GET_RDMA` / `OP_POOL_GET_RANGE_RDMA`
+/// completions stored inline in `PendingReply::RdmaGet`.
+pub trait RdmaGetSink: Send + Sync {
+    fn complete_get_rdma(
+        &self,
+        op: u8,
+        peer_key: u64,
+        request_id: u64,
+        desc: RdmaDesc,
+        outcome: TicketOutcome,
+    ) -> HandlerOutcome;
+}
+
+impl<B: RdmaBackend + Send + 'static> RdmaGetSink for RdmaLane<B> {
+    fn complete_get_rdma(
+        &self,
+        op: u8,
+        peer_key: u64,
+        request_id: u64,
+        desc: RdmaDesc,
+        outcome: TicketOutcome,
+    ) -> HandlerOutcome {
+        complete_get_rdma_ticket(self, op, peer_key, request_id, desc, outcome)
+    }
 }
 
 fn complete_get_rdma_ticket<B: RdmaBackend + Send + 'static>(

@@ -870,22 +870,42 @@ fn build_rdma_lane<T: Bearer>(
     (Arc::new(lane), caps)
 }
 
-/// The one spawn the two bearer shapes share (plain, or
-/// `ConfiguredMtu`-wrapped under `--mtu`): everything but the
-/// bearer is passed through to `spawn_lane` unchanged.
-#[allow(clippy::too_many_arguments)] // one flat shape shared by binary and multi-lane spawns
+/// Spawn one lane with `LaneConfig`.
+#[allow(clippy::too_many_arguments)]
 fn serve_lane<T: Bearer + Send + 'static>(
     bearer: T,
     fs: Arc<dyn snode::FsBackend>,
     local: SocketAddr,
+    lane: usize,
+    lane_count: usize,
     trace: Option<Arc<TraceRing>>,
     dump: Arc<AtomicBool>,
     limits: shinkansen::config::Limits,
     profile: bool,
     stop: Arc<AtomicBool>,
+    initial_map_epoch: u64,
+    shared_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+    #[cfg(feature = "rdma")] rdma_lane: Option<
+        Arc<snode::rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>,
+    >,
 ) -> std::io::Result<snode::Lane> {
     snode::spawn_lane(
-        bearer, fs, local, 0, trace, dump, limits, profile, stop, 0,
+        bearer,
+        fs,
+        snode::LaneConfig {
+            local,
+            lane,
+            lane_count,
+            trace,
+            dump,
+            limits,
+            profile,
+            stop,
+            initial_map_epoch,
+            shared_epoch,
+            #[cfg(feature = "rdma")]
+            rdma_lane,
+        },
     )
 }
 
@@ -1069,32 +1089,14 @@ fn main() {
                 {
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
                     #[cfg(feature = "rdma")]
-                    let spawn_res = {
-                        let rdma_lane = cli.rdma_dev.as_deref().map(|dev| {
-                            let (lane, caps) = build_rdma_lane(dev, ip, cli.rdma_gid_index, &bearer);
-                            if rdma_caps.is_none() {
-                                rdma_caps = Some(caps);
-                            }
-                            lane
-                        });
-                        snode::spawn_lane_steered_with_rdma(
-                            bearer,
-                            fs,
-                            bound,
-                            lane_id,
-                            k,
-                            None,
-                            Arc::clone(&dump),
-                            limits.clone(),
-                            false,
-                            Arc::clone(&stop),
-                            cli.map_epoch,
-                            Some(Arc::clone(&shared_epoch)),
-                            rdma_lane,
-                        )
-                    };
-                    #[cfg(not(feature = "rdma"))]
-                    let spawn_res = snode::spawn_lane_steered_with_epoch(
+                    let rdma_lane = cli.rdma_dev.as_deref().map(|dev| {
+                        let (lane, caps) = build_rdma_lane(dev, ip, cli.rdma_gid_index, &bearer);
+                        if rdma_caps.is_none() {
+                            rdma_caps = Some(caps);
+                        }
+                        lane
+                    });
+                    let spawn_res = serve_lane(
                         bearer,
                         fs,
                         bound,
@@ -1107,6 +1109,8 @@ fn main() {
                         Arc::clone(&stop),
                         cli.map_epoch,
                         Some(Arc::clone(&shared_epoch)),
+                        #[cfg(feature = "rdma")]
+                        rdma_lane,
                     );
                     match spawn_res {
                         Ok(l) => lanes.push(l),
@@ -1154,7 +1158,16 @@ fn main() {
                 {
                     let lane_local = bearer.local_addr();
                     let bearer = ConfiguredMtu { inner: bearer, mtu };
-                    match snode::spawn_lane_steered_with_epoch(
+                    #[cfg(feature = "rdma")]
+                    let rdma_lane = cli.rdma_dev.as_deref().map(|dev| {
+                        let (lane, caps) =
+                            build_rdma_lane(dev, ip, cli.rdma_gid_index, &bearer);
+                        if rdma_caps.is_none() {
+                            rdma_caps = Some(caps);
+                        }
+                        lane
+                    });
+                    let spawn_res = serve_lane(
                         bearer,
                         fs,
                         lane_local,
@@ -1167,7 +1180,10 @@ fn main() {
                         Arc::clone(&stop),
                         cli.map_epoch,
                         Some(Arc::clone(&shared_epoch)),
-                    ) {
+                        #[cfg(feature = "rdma")]
+                        rdma_lane,
+                    );
+                    match spawn_res {
                         Ok(l) => lanes.push(l),
                         Err(e) => {
                             eprintln!("snode: failed to spawn AF_XDP lane {lane_id}: {e}");
@@ -1319,17 +1335,21 @@ fn main() {
             max_outstanding_smalls: cli.qd,
             ..Default::default()
         };
-        let lane = match snode::spawn_lane(
+        let lane = match serve_lane(
             bearer,
             fs,
             bound,
             0,
+            1,
             None,
             Arc::clone(&dump),
             limits,
             false,
             Arc::clone(&stop),
             cli.map_epoch,
+            None,
+            #[cfg(feature = "rdma")]
+            None,
         ) {
             Ok(l) => l,
             Err(e) => {
@@ -1518,59 +1538,24 @@ fn main() {
                 single_rdma_caps = Some(caps);
                 lane
             });
-            let lane = if mtu_override == Some(discovered_mtu) {
-                #[cfg(feature = "rdma")]
-                {
-                    snode::spawn_lane_steered_with_rdma(
-                        bearer,
-                        backend.fs.clone(),
-                        bound,
-                        0,
-                        1,
-                        trace.clone(),
-                        Arc::clone(&dump),
-                        limits.clone(),
-                        profile,
-                        Arc::clone(&stop),
-                        cnode_initial_epoch,
-                        None,
-                        rdma_lane,
-                    )
-                }
-                #[cfg(not(feature = "rdma"))]
+            let lane = if mtu_override.is_none() || mtu_override == Some(discovered_mtu) {
                 serve_lane(
                     bearer,
                     backend.fs.clone(),
                     bound,
+                    0,
+                    1,
                     trace.clone(),
                     Arc::clone(&dump),
                     limits.clone(),
                     profile,
                     Arc::clone(&stop),
+                    cnode_initial_epoch,
+                    None,
+                    #[cfg(feature = "rdma")]
+                    rdma_lane,
                 )
             } else {
-                #[cfg(feature = "rdma")]
-                {
-                    snode::spawn_lane_steered_with_rdma(
-                        ConfiguredMtu {
-                            inner: bearer,
-                            mtu: path_mtu,
-                        },
-                        backend.fs.clone(),
-                        bound,
-                        0,
-                        1,
-                        trace.clone(),
-                        Arc::clone(&dump),
-                        limits.clone(),
-                        profile,
-                        Arc::clone(&stop),
-                        cnode_initial_epoch,
-                        None,
-                        rdma_lane,
-                    )
-                }
-                #[cfg(not(feature = "rdma"))]
                 serve_lane(
                     ConfiguredMtu {
                         inner: bearer,
@@ -1578,11 +1563,17 @@ fn main() {
                     },
                     backend.fs.clone(),
                     bound,
+                    0,
+                    1,
                     trace.clone(),
                     Arc::clone(&dump),
                     limits.clone(),
                     profile,
                     Arc::clone(&stop),
+                    cnode_initial_epoch,
+                    None,
+                    #[cfg(feature = "rdma")]
+                    rdma_lane,
                 )
             };
             (lane, bound, path_mtu)
@@ -1625,15 +1616,27 @@ fn main() {
                 path_mtu,
                 rx_buffers,
             );
+            #[cfg(feature = "rdma")]
+            let rdma_lane = rdma_dev.as_deref().map(|dev| {
+                let (lane, caps) = build_rdma_lane(dev, local.ip(), rdma_gid_index, &bearer);
+                single_rdma_caps = Some(caps);
+                lane
+            });
             let lane = serve_lane(
                 bearer,
                 backend.fs.clone(),
                 bound,
+                0,
+                1,
                 trace.clone(),
                 Arc::clone(&dump),
                 limits.clone(),
                 profile,
                 Arc::clone(&stop),
+                cnode_initial_epoch,
+                None,
+                #[cfg(feature = "rdma")]
+                rdma_lane,
             );
             (lane, bound, path_mtu)
         }

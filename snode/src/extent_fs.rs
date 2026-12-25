@@ -18,9 +18,7 @@ use diskio::{ChunkId, ExtentCompletion, ExtentSubmit, FxHashMap, LaneExtentStore
 use shinkansen::rpc::dispatch::HandlerOutcome;
 
 use crate::cluster_caps::{chunk_pg, chunk_shard, DEFAULT_PG_COUNT};
-use crate::{FsBackend, Submit, TicketOutcome};
-
-type CompletionFn = Box<dyn FnOnce(TicketOutcome) -> HandlerOutcome + Send>;
+use crate::{FsBackend, PendingReply, Submit, TicketOutcome};
 
 /// Cap for the in-lane admission queue absorbing bursts while waiting for
 /// `UnitManager` zone refills or SQ headroom.
@@ -61,7 +59,7 @@ fn is_retryable_submit_err(e: &io::Error) -> bool {
 
 struct ExtentState {
     store: LaneExtentStore,
-    registry: FxHashMap<u64, (u64, u64, CompletionFn)>,
+    registry: FxHashMap<u64, (u64, u64, PendingReply)>,
     /// Maps a backend `store_token` back to the caller's `admission_token`
     /// for ops that passed through `pending_puts`.
     token_alias: FxHashMap<u64, u64>,
@@ -177,9 +175,9 @@ impl ExtentFs {
                 Ok(ExtentSubmit::Done(outcome)) => {
                     let qp = st.pending_puts.pop_front().unwrap();
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
-                    if let Some((pk, rid, build)) = st.registry.remove(&qp.admission_token) {
+                    if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {
                         st.ready
-                            .push_back((pk, rid, build(TicketOutcome::WriteLen(outcome))));
+                            .push_back((pk, rid, reply.into_outcome(TicketOutcome::WriteLen(outcome))));
                     }
                 }
                 Err(e) if is_retryable_submit_err(&e) => {
@@ -188,9 +186,9 @@ impl ExtentFs {
                 Err(e) => {
                     let qp = st.pending_puts.pop_front().unwrap();
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
-                    if let Some((pk, rid, build)) = st.registry.remove(&qp.admission_token) {
+                    if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {
                         st.ready
-                            .push_back((pk, rid, build(TicketOutcome::WriteLen(Err(e)))));
+                            .push_back((pk, rid, reply.into_outcome(TicketOutcome::WriteLen(Err(e)))));
                     }
                 }
             }
@@ -215,8 +213,8 @@ impl ExtentFs {
                 }
             };
             let reg_tok = st.token_alias.remove(&token).unwrap_or(token);
-            if let Some((pk, rid, build)) = st.registry.remove(&reg_tok) {
-                st.ready.push_back((pk, rid, build(outcome)));
+            if let Some((pk, rid, reply)) = st.registry.remove(&reg_tok) {
+                st.ready.push_back((pk, rid, reply.into_outcome(outcome)));
             }
         }
     }
@@ -305,68 +303,11 @@ impl FsBackend for ExtentFs {
     }
 
     fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        if !self.attached.load(Ordering::Acquire) {
-            return Ok(Submit::Done(
-                self.get(&id).map(|o| o.map(bytes::Bytes::from)),
-            ));
-        }
-        let (shard, cid) = self.shard_for(&id);
-        let st = self.state_mut();
-        let Some(total) = st.store.chunk_len_in_pool(shard, 0, cid) else {
-            return Ok(Submit::Done(Ok(None)));
-        };
-        if total == 0 {
-            return Ok(Submit::Done(Ok(Some(bytes::Bytes::new()))));
-        }
-        match st
-            .store
-            .submit_read_range_in_pool(shard, 0, cid, 0, total as usize)
-        {
-            Ok(Some(token)) => Ok(Submit::Ticket(token)),
-            Ok(None) => Ok(Submit::Done(Ok(None))),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                match st.store.read_range_in_pool(shard, 0, cid, 0, total as usize) {
-                    Ok(data) => Ok(Submit::Done(Ok(Some(bytes::Bytes::from(data))))),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Submit::Done(Ok(None))),
-                    Err(e) => Ok(Submit::Done(Err(e))),
-                }
-            }
-            Err(e) => Err(e),
-        }
+        self.submit_pool_get_range(0, id, 0, usize::MAX)
     }
 
     fn submit_put(&self, id: [u8; 16], body: &[u8]) -> io::Result<Submit<()>> {
-        if !self.attached.load(Ordering::Acquire) {
-            return Ok(Submit::Done(self.put(&id, body)));
-        }
-        let (shard, cid) = self.shard_for(&id);
-        let st = self.state_mut();
-        if !st.pending_puts.is_empty() {
-            Self::drain_admission_queue(st);
-        }
-        if !st.pending_puts.is_empty() {
-            return Ok(Self::enqueue_put(
-                st,
-                shard,
-                0,
-                cid,
-                QueuedPutBody::Flat(body.to_vec()),
-            ));
-        }
-        st.store.drain_standby();
-        match st.store.submit_put_whole_in_pool(shard, 0, cid, body) {
-            Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
-            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(()))),
-            Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
-            Err(e) if is_retryable_submit_err(&e) => Ok(Self::enqueue_put(
-                st,
-                shard,
-                0,
-                cid,
-                QueuedPutBody::Flat(body.to_vec()),
-            )),
-            Err(e) => Err(e),
-        }
+        self.submit_pool_put(0, id, body)
     }
 
     fn submit_put_segments(
@@ -548,11 +489,11 @@ impl FsBackend for ExtentFs {
         ticket: u64,
         peer_key: u64,
         request_id: u64,
-        build: CompletionFn,
+        reply: PendingReply,
     ) {
         self.state_mut()
             .registry
-            .insert(ticket, (peer_key, request_id, build));
+            .insert(ticket, (peer_key, request_id, reply));
     }
 
     fn drain_completions_into(&self, out: &mut Vec<(u64, u64, HandlerOutcome)>) {
