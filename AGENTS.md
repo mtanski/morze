@@ -86,3 +86,27 @@ limit to make a failing run pass: report the failure.
 - Never touch any raw block device other than `/dev/nvme0n1p4`. Always verify
   `findmnt /dev/nvme0n1p4` is empty before writing, and keep SSD writes
   minimal (populate once, then use `--get-only`).
+
+## Recurring Pitfalls (Never Repeat)
+- **No test-only features:** Do not mark a feature done or claim it shipped in
+  docs until a production binary calls it and an e2e test exercises it.
+- **Validate before allocating on network ingress:** Authenticate/allow-list the
+  sender and clamp untrusted lengths against explicit constants before
+  `Vec::with_capacity` / `vec![0; n]`; use bounded channels (`sync_channel` +
+  `try_send`) for incoming RPC frames.
+- **Numeric indexed pagination only:** Never sort `[u8; 16]` little-endian IDs
+  bytewise (skips across 256-carry boundaries) and never materialize+sort a full
+  pool/directory per page. Maintain a sorted `BTreeSet`/`BTreeMap` keyed by
+  native `u128` and bound paginated queries by cursor + `limit`.
+- **No swallowed errors or `eprintln!` on lane threads:** Surface errors via
+  atomic metrics + state flags (or shard eviction/reopen), never `eprintln!`
+  inside a lane reactor loop.
+- **KV key & Cap'n Proto migration discipline:** Always keep a read fallback
+  when renaming KV keys; always run `scripts/gen-capnp.sh` after editing
+  `.capnp` files and verify `*_capnp_drift_test`.
+- **Clean commit messages:** Never put internal tracking labels (`Wave 1/2/3`,
+  `P0`-`P3`, `Tier A`/`B`, `REVIEW.md`, `N1`-`N9`) in commit messages or public
+  docs; describe the actual change.
+- **Avoid stale-binary e2e flakes:** Prefer `bazel test --config=e2e //:e2e`.
+  When running `cargo test` for e2e suites that spawn `target/{debug,release}`
+  binaries, rebuild those binaries first.

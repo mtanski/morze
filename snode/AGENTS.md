@@ -1,36 +1,16 @@
 # snode Agent Rules
 
-Follow the repo-root [AGENTS.md](../AGENTS.md) rules plus these `snode`-specific requirements.
+Follow the repo-root [AGENTS.md](../AGENTS.md) rules plus these storage-node standards.
 
-## Zero-mutex lane-owned backends
-- Every `FsBackend` used on a lane thread (`DiskFs`, `ExtentFs`, `SharedHddFs`)
-  must be lock-free on the hot path: use `UnsafeCell` + `unsafe impl Sync`
-  (one instance per lane), never `Mutex` or `RwLock`.
-- Reuse scratch buffers in `drain_completions_into` and `harvest_inner`.
-
-## `laneio`-attached contract
-- When `lane_attached()` is `true`, `flush()`, `quiesce()`,
-  `has_completions()`, `submit_*`, and `drain_completions_into()` must be
-  strictly non-blocking.
-- Call `submit_pending_now()` (and harvest completions) in attached `flush()` —
-  never call blocking `sync()`.
-- Always verify `lane_flush_failed=0` in server logs after benchmark runs.
-
-## Benchmarking & memlock
-- Multi-lane `ReadFixed` pools pin `~8192 kB` per lane (`VmPin` in
-  `/proc/<pid>/status`). Because default `ulimit -l` is `8192` KiB, launch
-  multi-lane `snode` with:
-  ```bash
-  sudo -n systemd-run --scope -q -p MemoryMax=4G -p MemorySwapMax=0 -p OOMPolicy=kill \
-    prlimit --memlock=unlimited -- taskset -c <cpus> ./target/release/snode ...
-  ```
-- Confirm `VmPin` scales as `~8192 kB * K` for `--lanes K`.
-- Always pass `--get-only` with `snode-bench --range-read` so populated 4 MiB
-  chunks on `/dev/nvme0n1p4` are not overwritten by PUTs.
-- Keep `--clients` a multiple of `--lanes K` so sessions distribute evenly.
-
-## Required checks
-- Unit tests: `scripts/capped.sh -m 4G -- cargo test --manifest-path snode/Cargo.toml --lib`
-- Single-lane ceiling: `bash scripts/lane-ceiling.sh`
-- Multi-lane sweeps: run real `snode` + `snode-bench` (`--mem` and
-  `--device /dev/nvme0n1p4`) with `failed=0`.
+## Hot-Path & Storage Rules
+- Never call `flatten_segments` on multi-segment `PUT`/`APPEND` hot paths: use
+  zero-copy `submit_pool_put_segments` / `put_segments` or a reusable lane-local
+  `scratch` buffer.
+- Treat `Mdb::prepare_cow_flush()` `WouldBlock` (inflight WAL) as a benign skip
+  (`Ok(false)`), and trigger `maybe_start_cow_flush` from `on_wal_batch_drained`
+  so `FlushPolicy::None`/`Delayed` never starve CoW checkpoints.
+- When recycling a freed slot in a CLOCK cache, advance the CLOCK hand past the
+  refilled slot so freshly inserted entries are never the immediate eviction
+  victim.
+- Publish per-pool `pg_count` unconditionally on boot and retry loudly on
+  `get_map` failure.
