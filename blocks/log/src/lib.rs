@@ -19,4 +19,4 @@ pub use model::{
 pub use reader::LogReader;
 pub use snode_adapter::{CnodeManifestStore, SnodeLogStore};
 pub use traits::{LogChunkStore, LogManifestStore};
-pub use writer::{derive_chunk_id, LogWriter};
+pub use writer::{derive_chunk_id, LogWriter, PreparedAppend};

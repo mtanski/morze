@@ -6,6 +6,16 @@ use crate::codec::{decode_stream, encode_into};
 use crate::model::{LogConfig, LogError, LogManifest, RepairHint, SegmentMeta};
 use crate::traits::{LogChunkStore, LogManifestStore};
 
+/// Encoded single-segment append ready for asynchronous dispatch to `snode`.
+#[derive(Clone, Debug)]
+pub struct PreparedAppend {
+    pub pool_id: PoolId,
+    pub chunk_id: ChunkId,
+    pub expected_offset: u64,
+    pub frame: Vec<u8>,
+    pub lsn: u64,
+}
+
 pub struct LogWriter {
     owner_id: u64,
     epoch: u64,
@@ -147,6 +157,40 @@ impl LogWriter {
 
     pub fn manifest(&self) -> &LogManifest {
         &self.manifest
+    }
+
+    /// Encode a single payload for non-blocking append on the current active
+    /// segment without modifying writer state. Returns `None` if the frame
+    /// exceeds `max_rpc_bytes` or would trigger segment rollover.
+    pub fn try_prepare_append(&self, payload: &[u8]) -> Option<PreparedAppend> {
+        let active_idx = self.active_segment_index().ok()?;
+        let seg = &self.manifest.segments[active_idx];
+        let lsn = self.next_lsn;
+        let mut frame = Vec::with_capacity(payload.len() + 32);
+        encode_into(&mut frame, self.epoch, lsn, payload);
+        if frame.len() > self.cfg.max_rpc_bytes {
+            return None;
+        }
+        if self.active_offset.saturating_add(frame.len() as u64) >= self.cfg.max_segment_bytes {
+            return None;
+        }
+        Some(PreparedAppend {
+            pool_id: seg.pool_id,
+            chunk_id: seg.chunk_id,
+            expected_offset: self.active_offset,
+            frame,
+            lsn,
+        })
+    }
+
+    /// Commit a previously prepared append after `snode` acknowledges `new_len`.
+    pub fn commit_prepared_append(&mut self, prepared: &PreparedAppend, new_len: u64) {
+        if let Ok(active_idx) = self.active_segment_index() {
+            self.active_offset = new_len;
+            self.manifest.segments[active_idx].byte_len = new_len;
+            self.manifest.segments[active_idx].end_lsn = Some(prepared.lsn);
+            self.next_lsn = prepared.lsn + 1;
+        }
     }
 
     /// Append a single payload, returning its assigned LSN.

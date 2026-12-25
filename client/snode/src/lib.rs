@@ -1,5 +1,10 @@
 //! Client library for communicating with `snode` storage nodes using `cnode` placement.
 
+pub mod async_client;
+pub use async_client::{
+    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome,
+};
+
 #[cfg(feature = "rdma")]
 pub mod rdma;
 #[cfg(feature = "rdma")]
@@ -46,10 +51,10 @@ pub const CODE_SEALED: u16 = 0x0013;
 /// Returned by `snode` when an append offset does not match the chunk's current length.
 pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
 
-const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 65_507;
-const PLACEMENT_CACHE_CAP: usize = 16;
+pub(crate) const PLACEMENT_CACHE_CAP: usize = 16;
 const POLL_SPIN_ITERS: usize = 2048;
 const POLL_CLOCK_STRIDE: usize = 128;
 const POLL_YIELD_ITERS: usize = 64;
@@ -103,14 +108,14 @@ const VERSION_MAGIC: &[u8; 4] = b"MZVR";
 const VERSION_HEADER_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PlacementCacheKey {
-    pool_id: PoolId,
-    chunk_id: ChunkId,
-    protection: ProtectionSpec,
+pub(crate) struct PlacementCacheKey {
+    pub(crate) pool_id: PoolId,
+    pub(crate) chunk_id: ChunkId,
+    pub(crate) protection: ProtectionSpec,
 }
 
 /// Session routing key: `(device socket address, target lane index)`.
-type SessionKey = (SocketAddr, u8);
+pub(crate) type SessionKey = (SocketAddr, u8);
 
 /// Client for issuing pool-aware data-plane RPCs against `snode` servers.
 pub struct SnodeClient {
@@ -1872,21 +1877,21 @@ struct FanoutSlot {
     stream_buf: Vec<u8>,
 }
 
-fn full_replica_count(protection: &ProtectionSpec) -> usize {
+pub(crate) fn full_replica_count(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { n, .. } => n as usize,
         ProtectionSpec::Ec { k, m, .. } => k as usize + m as usize,
     }
 }
 
-fn write_quorum(protection: &ProtectionSpec) -> usize {
+pub(crate) fn write_quorum(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { w, .. } => w as usize,
         ProtectionSpec::Ec { k, .. } => k as usize,
     }
 }
 
-fn read_quorum(protection: &ProtectionSpec) -> usize {
+pub(crate) fn read_quorum(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { n, w } => (n.saturating_sub(w)).saturating_add(1) as usize,
         ProtectionSpec::Ec { k, .. } => k as usize,
@@ -1895,7 +1900,7 @@ fn read_quorum(protection: &ProtectionSpec) -> usize {
 
 /// Place a chunk strictly via `cnode::place_chunk`, falling back to degraded
 /// placement over the remaining live drives when `got >= required_quorum`.
-fn place_chunk_or_degraded(
+pub(crate) fn place_chunk_or_degraded(
     map: &ClusterMap,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -1928,7 +1933,7 @@ fn encode_versioned_data(epoch: u64, seq: u32, data: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
+pub(crate) fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
     if raw.len() >= VERSION_HEADER_LEN && &raw[..4] == VERSION_MAGIC {
         let epoch = u64::from_le_bytes(raw[4..12].try_into().expect("8 bytes"));
         let seq = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
@@ -1938,20 +1943,22 @@ fn decode_versioned_data(raw: &[u8]) -> ((u64, u32), &[u8]) {
     }
 }
 
-fn select_highest_version(reads: Vec<((u64, u32), Vec<u8>)>) -> Option<((u64, u32), Vec<u8>)> {
+pub(crate) fn select_highest_version(
+    reads: Vec<((u64, u32), Vec<u8>)>,
+) -> Option<((u64, u32), Vec<u8>)> {
     reads
         .into_iter()
         .max_by_key(|((epoch, seq), data)| (*epoch, *seq, data.len()))
 }
 
-fn write_key_payload(buf: &mut Vec<u8>, pool_id: PoolId, chunk_id: ChunkId) {
+pub(crate) fn write_key_payload(buf: &mut Vec<u8>, pool_id: PoolId, chunk_id: ChunkId) {
     buf.clear();
     buf.reserve(20);
     buf.extend_from_slice(&pool_id.to_le_bytes());
     buf.extend_from_slice(&chunk_id.to_le_bytes());
 }
 
-fn write_versioned_put_payload(
+pub(crate) fn write_versioned_put_payload(
     buf: &mut Vec<u8>,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -1969,7 +1976,7 @@ fn write_versioned_put_payload(
     buf.extend_from_slice(data);
 }
 
-fn write_append_payload(
+pub(crate) fn write_append_payload(
     buf: &mut Vec<u8>,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -1984,7 +1991,7 @@ fn write_append_payload(
     buf.extend_from_slice(data);
 }
 
-fn write_get_range_payload(
+pub(crate) fn write_get_range_payload(
     buf: &mut Vec<u8>,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -1999,14 +2006,14 @@ fn write_get_range_payload(
     buf.extend_from_slice(&len.to_le_bytes());
 }
 
-fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20] {
+pub(crate) fn encode_key_payload(pool_id: PoolId, chunk_id: ChunkId) -> [u8; 20] {
     let mut buf = [0u8; 20];
     buf[..4].copy_from_slice(&pool_id.to_le_bytes());
     buf[4..20].copy_from_slice(&chunk_id.to_le_bytes());
     buf
 }
 
-fn encode_put_payload(pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_put_payload(pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(20 + data.len());
     buf.extend_from_slice(&pool_id.to_le_bytes());
     buf.extend_from_slice(&chunk_id.to_le_bytes());
@@ -2034,7 +2041,7 @@ fn encode_get_range_payload(pool_id: PoolId, chunk_id: ChunkId, offset: u64, len
     buf
 }
 
-fn decode_u64_reply(body: &[u8]) -> Result<u64, SnodeClientError> {
+pub(crate) fn decode_u64_reply(body: &[u8]) -> Result<u64, SnodeClientError> {
     if body.len() != 8 {
         return Err(SnodeClientError::MalformedResponse(
             "expected 8-byte u64 LE reply",
@@ -2069,7 +2076,7 @@ fn decode_list_response(body: &[u8]) -> Result<Vec<ChunkId>, SnodeClientError> {
     Ok(out)
 }
 
-fn resolve_target_addr(target: &PlacementTarget) -> Result<SocketAddr, SnodeClientError> {
+pub(crate) fn resolve_target_addr(target: &PlacementTarget) -> Result<SocketAddr, SnodeClientError> {
     if let Ok(ip) = target.addr.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, target.udp_port));
     }
@@ -2094,7 +2101,7 @@ fn chunk_lane_for(chunk_id: ChunkId, pg_count: u64, shard_count: usize, lanes: u
     (chunk_shard(chunk_id, pg_count, shard_count) % lanes) as u8
 }
 
-fn target_lane(
+pub(crate) fn target_lane(
     map: &ClusterMap,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -2132,7 +2139,7 @@ fn route_session_addr(base: SocketAddr, lane_id: u8, port_per_lane: bool) -> Soc
     }
 }
 
-fn open_session(
+pub(crate) fn open_session(
     target: SocketAddr,
     lane_id: u8,
     port_per_lane: bool,
@@ -2165,7 +2172,7 @@ fn open_session(
     Ok(session)
 }
 
-fn initial_write_seq() -> u32 {
+pub(crate) fn initial_write_seq() -> u32 {
     let seed = (now_ms() & 0xFFFF_FFFF) as u32;
     if seed == 0 { 1 } else { seed }
 }

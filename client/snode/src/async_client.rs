@@ -1,0 +1,1135 @@
+//! Non-blocking, sans-sleep async client for pool-aware `snode` RPCs.
+
+use std::collections::{HashMap, VecDeque};
+
+use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
+use cnode::wire::Anchor;
+use morze_cnode_client::CnodeClient;
+use morze_ec::{decode_stripe, encode_stripe, parse_shard_header, RsCodec};
+use shinkansen::bearer::BatchIoUring;
+use shinkansen::client::session::SubmitError;
+use shinkansen::client::Session;
+use shinkansen::rpc::dispatch::{Event, Reply, CODE_NOT_FOUND};
+
+use crate::{
+    decode_u64_reply, decode_versioned_data, encode_key_payload, encode_put_payload,
+    full_replica_count, initial_write_seq, open_session, place_chunk_or_degraded, read_quorum,
+    resolve_target_addr, select_highest_version, target_lane, write_append_payload,
+    write_get_range_payload, write_key_payload, write_quorum, write_versioned_put_payload,
+    PlacementCacheKey, SessionKey, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED,
+    CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS, OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET,
+    OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL, PLACEMENT_CACHE_CAP,
+};
+
+const STREAM_THRESHOLD_BYTES: usize = 8192;
+
+/// Opaque identifier for an in-flight asynchronous `snode` operation.
+pub type AsyncSnodeOpId = u64;
+
+/// Completion record returned by [`AsyncSnodeClient::poll`].
+#[derive(Debug)]
+pub struct AsyncSnodeCompletion {
+    pub op_id: AsyncSnodeOpId,
+    pub outcome: AsyncSnodeOutcome,
+}
+
+/// Terminal outcome for an asynchronous `snode` operation.
+#[derive(Debug)]
+pub enum AsyncSnodeOutcome {
+    AppendOk { new_len: u64, degraded: bool },
+    PutOk { acked: usize, degraded: bool },
+    GetOk { data: Vec<u8> },
+    SealOk { final_len: u64 },
+    DeleteOk { acked: usize },
+    Error(SnodeClientError),
+}
+
+struct PeerState {
+    session: Session<BatchIoUring>,
+    pending: VecDeque<(AsyncSnodeOpId, usize)>,
+    in_flight: HashMap<u64, (AsyncSnodeOpId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    AppendReplicated,
+    PutReplicated,
+    PutEc { k: u8, m: u8 },
+    GetReplicated,
+    GetRangeReplicated,
+    GetEc { k: u8, m: u8 },
+    SealReplicated,
+    DeleteReplicated,
+    DeleteEc { k: u8, m: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Pending,
+    InFlight(u64),
+    Done,
+}
+
+struct OpSlot {
+    addr: SessionKey,
+    state: SlotState,
+    /// Optional per-slot payload (used by EC PUT shards).
+    payload: Option<Vec<u8>>,
+    stream_buf: Vec<u8>,
+}
+
+struct OpState {
+    kind: OpKind,
+    op_code: u8,
+    chunk_id: ChunkId,
+    epoch: u64,
+    need: usize,
+    full_n: usize,
+    target_count: usize,
+    deadline_ms: u64,
+    shared_payload: Vec<u8>,
+    slots: Vec<OpSlot>,
+    acked: usize,
+    remaining: usize,
+    max_len: u64,
+    degraded: bool,
+    last_error: String,
+    priority_rpc_error: Option<(u16, String)>,
+    not_found_error: Option<(u16, String)>,
+    versioned_reads: Vec<((u64, u32), Vec<u8>)>,
+    range_best: Option<Vec<u8>>,
+    ec_shards: Vec<Option<Vec<u8>>>,
+}
+
+impl OpState {
+    fn record_rpc_error(&mut self, code: u16, message: String) {
+        self.degraded = true;
+        if code == CODE_STALE_EPOCH {
+            self.last_error = format!("stale epoch (code={code:#x})");
+            return;
+        }
+        if matches!(code, CODE_SEALED | CODE_OFFSET_MISMATCH) {
+            self.priority_rpc_error = Some((code, message.clone()));
+        } else if code == CODE_NOT_FOUND && self.not_found_error.is_none() {
+            self.not_found_error = Some((code, message.clone()));
+        }
+        self.last_error = SnodeClientError::Rpc { code, message }.to_string();
+    }
+
+    fn slot_payload(&self, slot_idx: usize) -> &[u8] {
+        self.slots[slot_idx]
+            .payload
+            .as_deref()
+            .unwrap_or(&self.shared_payload)
+    }
+
+    fn is_read(&self) -> bool {
+        matches!(
+            self.kind,
+            OpKind::GetReplicated | OpKind::GetRangeReplicated | OpKind::GetEc { .. }
+        )
+    }
+
+    fn quorum_error(&self, timeout_ms: u64) -> SnodeClientError {
+        if let Some((code, message)) = &self.priority_rpc_error {
+            return SnodeClientError::Rpc {
+                code: *code,
+                message: message.clone(),
+            };
+        }
+        if let Some((code, message)) = &self.not_found_error {
+            if self.acked == 0 || !self.is_read() {
+                return SnodeClientError::Rpc {
+                    code: *code,
+                    message: message.clone(),
+                };
+            }
+        }
+        let last_error = if self.last_error.is_empty() {
+            SnodeClientError::Timeout(timeout_ms).to_string()
+        } else {
+            self.last_error.clone()
+        };
+        if self.is_read() && self.acked == 0 {
+            SnodeClientError::AllReplicasFailed {
+                chunk_id: self.chunk_id,
+                last_error,
+            }
+        } else {
+            SnodeClientError::QuorumNotReached {
+                acked: self.acked,
+                need: self.need,
+                last_error,
+            }
+        }
+    }
+
+    fn finalize_success(&mut self) -> AsyncSnodeOutcome {
+        match self.kind {
+            OpKind::AppendReplicated => AsyncSnodeOutcome::AppendOk {
+                new_len: self.max_len,
+                degraded: self.degraded || self.target_count < self.full_n,
+            },
+            OpKind::PutReplicated | OpKind::PutEc { .. } => AsyncSnodeOutcome::PutOk {
+                acked: self.acked,
+                degraded: self.degraded || self.target_count < self.full_n,
+            },
+            OpKind::GetReplicated => {
+                let reads = std::mem::take(&mut self.versioned_reads);
+                match select_highest_version(reads) {
+                    Some((_, data)) => AsyncSnodeOutcome::GetOk { data },
+                    None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
+                        chunk_id: self.chunk_id,
+                        last_error: self.last_error.clone(),
+                    }),
+                }
+            }
+            OpKind::GetRangeReplicated => match self.range_best.take() {
+                Some(data) => AsyncSnodeOutcome::GetOk { data },
+                None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
+                    chunk_id: self.chunk_id,
+                    last_error: self.last_error.clone(),
+                }),
+            },
+            OpKind::GetEc { k, m } => match RsCodec::new(k, m) {
+                Ok(codec) => match decode_stripe(&codec, &self.ec_shards) {
+                    Ok(data) => AsyncSnodeOutcome::GetOk { data },
+                    Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
+                },
+                Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
+            },
+            OpKind::SealReplicated => AsyncSnodeOutcome::SealOk {
+                final_len: self.max_len,
+            },
+            OpKind::DeleteReplicated | OpKind::DeleteEc { .. } => {
+                AsyncSnodeOutcome::DeleteOk { acked: self.acked }
+            }
+        }
+    }
+
+    fn apply_ok_reply(&mut self, body: &[u8]) {
+        match self.kind {
+            OpKind::AppendReplicated | OpKind::SealReplicated => match decode_u64_reply(body) {
+                Ok(len) => {
+                    self.max_len = self.max_len.max(len);
+                    self.acked += 1;
+                }
+                Err(e) => {
+                    self.degraded = true;
+                    self.last_error = e.to_string();
+                }
+            },
+            OpKind::PutReplicated
+            | OpKind::PutEc { .. }
+            | OpKind::DeleteReplicated
+            | OpKind::DeleteEc { .. } => {
+                self.acked += 1;
+            }
+            OpKind::GetReplicated => {
+                let (ver, data) = decode_versioned_data(body);
+                self.versioned_reads.push((ver, data.to_vec()));
+                self.acked += 1;
+            }
+            OpKind::GetRangeReplicated => {
+                let replace = self
+                    .range_best
+                    .as_ref()
+                    .map(|b| body.len() > b.len())
+                    .unwrap_or(true);
+                if replace {
+                    self.range_best = Some(body.to_vec());
+                }
+                self.acked += 1;
+            }
+            OpKind::GetEc { k, m } => {
+                let total = k as usize + m as usize;
+                match parse_shard_header(body) {
+                    Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
+                        let idx = hdr.shard_idx as usize;
+                        if self.ec_shards[idx].is_none() {
+                            self.ec_shards[idx] = Some(body.to_vec());
+                            self.acked += 1;
+                        }
+                    }
+                    Ok(hdr) => {
+                        self.degraded = true;
+                        self.last_error = format!(
+                            "unexpected shard geometry RS({},{}) idx={}",
+                            hdr.k, hdr.m, hdr.shard_idx
+                        );
+                    }
+                    Err(e) => {
+                        self.degraded = true;
+                        self.last_error = e.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_terminal(&mut self, now_ms: u64, timeout_ms: u64) -> Option<AsyncSnodeOutcome> {
+        if self.acked >= self.need {
+            return Some(self.finalize_success());
+        }
+        if self.acked + self.remaining < self.need {
+            return Some(AsyncSnodeOutcome::Error(self.quorum_error(timeout_ms)));
+        }
+        if now_ms >= self.deadline_ms {
+            return Some(AsyncSnodeOutcome::Error(self.quorum_error(timeout_ms)));
+        }
+        None
+    }
+}
+
+/// Non-blocking, single-threaded, sans-sleep client for pool-aware `snode` RPCs.
+///
+/// Owns one lazily opened `shinkansen::Session<BatchIoUring>` per `(addr, lane)`
+/// peer, queues sends across `SubmitError::Handshake` / `SubmitError::NoCredit`,
+/// and completes operations via [`AsyncSnodeClient::poll`].
+pub struct AsyncSnodeClient {
+    map: ClusterMap,
+    peers: HashMap<SessionKey, PeerState>,
+    ops: HashMap<AsyncSnodeOpId, OpState>,
+    timeout_ms: u64,
+    port_per_lane: bool,
+    write_seq: u32,
+    next_op_id: AsyncSnodeOpId,
+    placement_cache: Vec<(PlacementCacheKey, Vec<SessionKey>)>,
+    placement_cache_epoch: u64,
+    placement_cache_next: usize,
+    peer_keys_scratch: Vec<SessionKey>,
+    target_addrs_scratch: Vec<SessionKey>,
+    events_scratch: Vec<Event>,
+    evict_scratch: Vec<SessionKey>,
+    expired_scratch: Vec<AsyncSnodeOpId>,
+    fail_scratch: Vec<(AsyncSnodeOpId, usize)>,
+}
+
+impl AsyncSnodeClient {
+    /// Construct a client from a cluster [`Anchor`], fetching the initial [`ClusterMap`].
+    pub fn from_anchor(anchor: &Anchor) -> Result<Self, SnodeClientError> {
+        let mut cnode = CnodeClient::from_anchor(anchor)?;
+        let map = cnode.get_map(0)?;
+        Ok(Self::from_map(map))
+    }
+
+    /// Construct a client from an already-fetched [`ClusterMap`].
+    pub fn from_map(map: ClusterMap) -> Self {
+        let map_epoch = map.map_epoch;
+        Self {
+            map,
+            peers: HashMap::new(),
+            ops: HashMap::new(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            port_per_lane: false,
+            write_seq: initial_write_seq(),
+            next_op_id: 1,
+            placement_cache: Vec::with_capacity(PLACEMENT_CACHE_CAP),
+            placement_cache_epoch: map_epoch,
+            placement_cache_next: 0,
+            peer_keys_scratch: Vec::new(),
+            target_addrs_scratch: Vec::new(),
+            events_scratch: Vec::new(),
+            evict_scratch: Vec::new(),
+            expired_scratch: Vec::new(),
+            fail_scratch: Vec::new(),
+        }
+    }
+
+    /// Set the per-operation timeout in milliseconds.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Enable port-per-lane routing (`base_port + lane_id`) for AF_XDP servers.
+    pub fn with_port_per_lane(mut self, port_per_lane: bool) -> Self {
+        self.port_per_lane = port_per_lane;
+        self
+    }
+
+    /// Return the currently cached [`ClusterMap`].
+    pub fn map(&self) -> &ClusterMap {
+        &self.map
+    }
+
+    /// Replace the cached [`ClusterMap`], invalidating the placement cache if epoch changed.
+    pub fn update_map(&mut self, map: ClusterMap) {
+        if map.map_epoch != self.placement_cache_epoch {
+            self.placement_cache.clear();
+            self.placement_cache_next = 0;
+            self.placement_cache_epoch = map.map_epoch;
+        }
+        self.map = map;
+    }
+
+    /// Number of currently in-flight operations.
+    pub fn in_flight(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Submit a replicated raw append (`OP_POOL_APPEND`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_append_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: &[u8],
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let need = write_quorum(prot);
+        let full_n = full_replica_count(prot);
+        let mut payload = Vec::with_capacity(28 + data.len());
+        write_append_payload(&mut payload, pool_id, chunk_id, offset, data);
+        self.submit_uniform_op(
+            pool_id,
+            chunk_id,
+            prot,
+            OpKind::AppendReplicated,
+            OP_POOL_APPEND,
+            need,
+            full_n,
+            payload,
+            now_ms,
+        )
+    }
+
+    /// Submit a protected PUT (`OP_POOL_PUT`), dispatching on replicate vs EC.
+    pub fn submit_put_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        match *prot {
+            ProtectionSpec::Replicate { .. } => {
+                self.write_seq = self.write_seq.wrapping_add(1);
+                let seq = self.write_seq;
+                let need = write_quorum(prot);
+                let full_n = full_replica_count(prot);
+                let epoch = self.map.map_epoch;
+                let mut payload = Vec::with_capacity(36 + data.len());
+                write_versioned_put_payload(&mut payload, pool_id, chunk_id, epoch, seq, data);
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::PutReplicated,
+                    OP_POOL_PUT,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+            ProtectionSpec::Ec { k, m, .. } => {
+                let codec = RsCodec::new(k, m)?;
+                let shards = encode_stripe(&codec, data)?;
+                let need = k as usize;
+                let full_n = k as usize + m as usize;
+                let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, prot, need)?;
+                let target_count = self.placement_cache[cache_idx].1.len().min(full_n);
+                self.target_addrs_scratch.clear();
+                self.target_addrs_scratch
+                    .extend_from_slice(&self.placement_cache[cache_idx].1[..target_count]);
+                let op_id = self.alloc_op_id();
+                let epoch = self.map.map_epoch;
+                let deadline_ms = now_ms.saturating_add(self.timeout_ms);
+
+                let mut slots = Vec::with_capacity(target_count);
+                let mut last_error = String::new();
+                for i in 0..target_count {
+                    let addr = self.target_addrs_scratch[i];
+                    if let Err(e) = self.ensure_peer(addr) {
+                        last_error = e.to_string();
+                        continue;
+                    }
+                    let slot_idx = slots.len();
+                    let payload = encode_put_payload(pool_id, chunk_id, &shards[i]);
+                    slots.push(OpSlot {
+                        addr,
+                        state: SlotState::Pending,
+                        payload: Some(payload),
+                        stream_buf: Vec::new(),
+                    });
+                    self.peers
+                        .get_mut(&addr)
+                        .expect("peer initialized")
+                        .pending
+                        .push_back((op_id, slot_idx));
+                }
+
+                let remaining = slots.len();
+                if remaining < need {
+                    self.discard_pending_for(op_id);
+                    return Err(SnodeClientError::QuorumNotReached {
+                        acked: 0,
+                        need,
+                        last_error,
+                    });
+                }
+
+                self.ops.insert(
+                    op_id,
+                    OpState {
+                        kind: OpKind::PutEc { k, m },
+                        op_code: OP_POOL_PUT,
+                        chunk_id,
+                        epoch,
+                        need,
+                        full_n,
+                        target_count,
+                        deadline_ms,
+                        shared_payload: Vec::new(),
+                        slots,
+                        acked: 0,
+                        remaining,
+                        max_len: 0,
+                        degraded: target_count < full_n || remaining < target_count,
+                        last_error,
+                        priority_rpc_error: None,
+                        not_found_error: None,
+                        versioned_reads: Vec::new(),
+                        range_best: None,
+                        ec_shards: Vec::new(),
+                    },
+                );
+                self.flush_op_peers(op_id, now_ms);
+                Ok(op_id)
+            }
+        }
+    }
+
+    /// Submit a replicated byte-range GET (`OP_POOL_GET_RANGE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_get_range_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let need = read_quorum(prot);
+        let full_n = full_replica_count(prot);
+        let mut payload = Vec::with_capacity(32);
+        write_get_range_payload(&mut payload, pool_id, chunk_id, offset, len);
+        self.submit_uniform_op(
+            pool_id,
+            chunk_id,
+            prot,
+            OpKind::GetRangeReplicated,
+            OP_POOL_GET_RANGE,
+            need,
+            full_n,
+            payload,
+            now_ms,
+        )
+    }
+
+    /// Submit a protected GET (`OP_POOL_GET`), dispatching on replicate vs EC.
+    pub fn submit_get_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let mut payload = Vec::with_capacity(20);
+        write_key_payload(&mut payload, pool_id, chunk_id);
+        match *prot {
+            ProtectionSpec::Replicate { .. } => {
+                let need = read_quorum(prot);
+                let full_n = full_replica_count(prot);
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::GetReplicated,
+                    OP_POOL_GET,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+            ProtectionSpec::Ec { k, m, .. } => {
+                let need = k as usize;
+                let full_n = k as usize + m as usize;
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::GetEc { k, m },
+                    OP_POOL_GET,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+        }
+    }
+
+    /// Submit a replicated seal (`OP_POOL_SEAL`).
+    pub fn submit_seal_replicated(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let need = write_quorum(prot);
+        let full_n = full_replica_count(prot);
+        let payload = encode_key_payload(pool_id, chunk_id).to_vec();
+        self.submit_uniform_op(
+            pool_id,
+            chunk_id,
+            prot,
+            OpKind::SealReplicated,
+            OP_POOL_SEAL,
+            need,
+            full_n,
+            payload,
+            now_ms,
+        )
+    }
+
+    /// Submit a protected DELETE (`OP_POOL_DELETE`), dispatching on replicate vs EC.
+    pub fn submit_delete_protected(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: &ProtectionSpec,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let payload = encode_key_payload(pool_id, chunk_id).to_vec();
+        match *prot {
+            ProtectionSpec::Replicate { .. } => {
+                let need = write_quorum(prot);
+                let full_n = full_replica_count(prot);
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::DeleteReplicated,
+                    OP_POOL_DELETE,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+            ProtectionSpec::Ec { k, m, .. } => {
+                let need = k as usize;
+                let full_n = k as usize + m as usize;
+                self.submit_uniform_op(
+                    pool_id,
+                    chunk_id,
+                    prot,
+                    OpKind::DeleteEc { k, m },
+                    OP_POOL_DELETE,
+                    need,
+                    full_n,
+                    payload,
+                    now_ms,
+                )
+            }
+        }
+    }
+
+    /// Poll all active peer sessions once without sleeping, flushing queued
+    /// sends and pushing any completed operations into `out`.
+    pub fn poll(&mut self, now_ms: u64, out: &mut Vec<AsyncSnodeCompletion>) {
+        self.peer_keys_scratch.clear();
+        self.peer_keys_scratch.extend(self.peers.keys().copied());
+        self.evict_scratch.clear();
+
+        let keys_len = self.peer_keys_scratch.len();
+        for idx in 0..keys_len {
+            let addr = self.peer_keys_scratch[idx];
+            self.flush_peer_pending(addr, now_ms);
+
+            let mut events = std::mem::take(&mut self.events_scratch);
+            events.clear();
+            if let Some(peer) = self.peers.get_mut(&addr) {
+                peer.session.poll_into(now_ms, &mut events);
+            } else {
+                self.events_scratch = events;
+                continue;
+            }
+
+            for ev in events.drain(..) {
+                self.handle_event(addr, ev, now_ms, out);
+            }
+            self.events_scratch = events;
+        }
+
+        for i in 0..self.evict_scratch.len() {
+            let addr = self.evict_scratch[i];
+            self.peers.remove(&addr);
+        }
+
+        self.expired_scratch.clear();
+        for (&op_id, op) in &self.ops {
+            if now_ms >= op.deadline_ms {
+                self.expired_scratch.push(op_id);
+            }
+        }
+        for i in 0..self.expired_scratch.len() {
+            let op_id = self.expired_scratch[i];
+            if let Some(mut op) = self.ops.remove(&op_id) {
+                let outcome = op
+                    .take_terminal(now_ms, self.timeout_ms)
+                    .unwrap_or_else(|| AsyncSnodeOutcome::Error(op.quorum_error(self.timeout_ms)));
+                out.push(AsyncSnodeCompletion { op_id, outcome });
+            }
+        }
+    }
+
+    fn alloc_op_id(&mut self) -> AsyncSnodeOpId {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn sync_placement_cache_epoch(&mut self) {
+        if self.map.map_epoch != self.placement_cache_epoch {
+            self.placement_cache.clear();
+            self.placement_cache_next = 0;
+            self.placement_cache_epoch = self.map.map_epoch;
+        }
+    }
+
+    fn resolve_cached_targets(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+        required_quorum: usize,
+    ) -> Result<usize, SnodeClientError> {
+        self.sync_placement_cache_epoch();
+        let key = PlacementCacheKey {
+            pool_id,
+            chunk_id,
+            protection: *protection,
+        };
+        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+            if self.placement_cache[idx].1.len() >= required_quorum {
+                return Ok(idx);
+            }
+        }
+
+        let targets =
+            place_chunk_or_degraded(&self.map, pool_id, chunk_id, protection, required_quorum)?;
+        let mut addrs = Vec::with_capacity(targets.len());
+        let mut last_err = None;
+        for target in &targets {
+            match resolve_target_addr(target) {
+                Ok(addr) => {
+                    let lane = target_lane(&self.map, pool_id, chunk_id, target);
+                    addrs.push((addr, lane));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if addrs.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+
+        if let Some(idx) = self.placement_cache.iter().position(|(k, _)| *k == key) {
+            self.placement_cache[idx].1 = addrs;
+            return Ok(idx);
+        }
+        if self.placement_cache.len() < PLACEMENT_CACHE_CAP {
+            let idx = self.placement_cache.len();
+            self.placement_cache.push((key, addrs));
+            Ok(idx)
+        } else {
+            let idx = self.placement_cache_next;
+            self.placement_cache[idx] = (key, addrs);
+            self.placement_cache_next = (idx + 1) % PLACEMENT_CACHE_CAP;
+            Ok(idx)
+        }
+    }
+
+    fn ensure_peer(&mut self, addr: SessionKey) -> Result<(), SnodeClientError> {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.peers.entry(addr) {
+            let session = open_session(addr.0, addr.1, self.port_per_lane)?;
+            e.insert(PeerState {
+                session,
+                pending: VecDeque::new(),
+                in_flight: HashMap::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn discard_pending_for(&mut self, op_id: AsyncSnodeOpId) {
+        for peer in self.peers.values_mut() {
+            peer.pending.retain(|&(id, _)| id != op_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_uniform_op(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: &ProtectionSpec,
+        kind: OpKind,
+        op_code: u8,
+        need: usize,
+        full_n: usize,
+        shared_payload: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, prot, need)?;
+        let target_count = match kind {
+            OpKind::GetEc { k, m } | OpKind::DeleteEc { k, m } => {
+                self.placement_cache[cache_idx].1.len().min(k as usize + m as usize)
+            }
+            _ => self.placement_cache[cache_idx].1.len(),
+        };
+        self.target_addrs_scratch.clear();
+        self.target_addrs_scratch
+            .extend_from_slice(&self.placement_cache[cache_idx].1[..target_count]);
+        let op_id = self.alloc_op_id();
+        let epoch = self.map.map_epoch;
+        let deadline_ms = now_ms.saturating_add(self.timeout_ms);
+
+        let mut slots = Vec::with_capacity(target_count);
+        let mut last_error = String::new();
+        for i in 0..target_count {
+            let addr = self.target_addrs_scratch[i];
+            if let Err(e) = self.ensure_peer(addr) {
+                last_error = e.to_string();
+                continue;
+            }
+            let slot_idx = slots.len();
+            slots.push(OpSlot {
+                addr,
+                state: SlotState::Pending,
+                payload: None,
+                stream_buf: Vec::new(),
+            });
+            self.peers
+                .get_mut(&addr)
+                .expect("peer initialized")
+                .pending
+                .push_back((op_id, slot_idx));
+        }
+
+        let remaining = slots.len();
+        if remaining < need {
+            self.discard_pending_for(op_id);
+            return Err(SnodeClientError::QuorumNotReached {
+                acked: 0,
+                need,
+                last_error,
+            });
+        }
+
+        let ec_shards = match kind {
+            OpKind::GetEc { k, m } => vec![None; k as usize + m as usize],
+            _ => Vec::new(),
+        };
+
+        self.ops.insert(
+            op_id,
+            OpState {
+                kind,
+                op_code,
+                chunk_id,
+                epoch,
+                need,
+                full_n,
+                target_count,
+                deadline_ms,
+                shared_payload,
+                slots,
+                acked: 0,
+                remaining,
+                max_len: 0,
+                degraded: target_count < full_n || remaining < target_count,
+                last_error,
+                priority_rpc_error: None,
+                not_found_error: None,
+                versioned_reads: Vec::new(),
+                range_best: None,
+                ec_shards,
+            },
+        );
+        self.flush_op_peers(op_id, now_ms);
+        Ok(op_id)
+    }
+
+    fn flush_op_peers(&mut self, op_id: AsyncSnodeOpId, now_ms: u64) {
+        self.peer_keys_scratch.clear();
+        if let Some(op) = self.ops.get(&op_id) {
+            for slot in &op.slots {
+                if !self.peer_keys_scratch.contains(&slot.addr) {
+                    self.peer_keys_scratch.push(slot.addr);
+                }
+            }
+        }
+        let len = self.peer_keys_scratch.len();
+        for i in 0..len {
+            let addr = self.peer_keys_scratch[i];
+            self.flush_peer_pending(addr, now_ms);
+        }
+    }
+
+    fn flush_peer_pending(&mut self, addr: SessionKey, now_ms: u64) {
+        loop {
+            let Some((op_id, slot_idx)) = self
+                .peers
+                .get(&addr)
+                .and_then(|p| p.pending.front().copied())
+            else {
+                break;
+            };
+
+            let Some(op) = self.ops.get_mut(&op_id) else {
+                // Op already completed or expired; drop queued send.
+                if let Some(peer) = self.peers.get_mut(&addr) {
+                    peer.pending.pop_front();
+                }
+                continue;
+            };
+
+            if op.slots[slot_idx].state != SlotState::Pending {
+                if let Some(peer) = self.peers.get_mut(&addr) {
+                    peer.pending.pop_front();
+                }
+                continue;
+            }
+
+            let op_code = op.op_code;
+            let epoch = op.epoch;
+            let payload = op.slot_payload(slot_idx);
+            let is_stream = payload.len() > STREAM_THRESHOLD_BYTES;
+
+            let Some(peer) = self.peers.get_mut(&addr) else {
+                break;
+            };
+            let res = if is_stream {
+                peer.session.submit_stream_idempotent(
+                    op_code,
+                    0,
+                    epoch,
+                    payload,
+                    self.timeout_ms,
+                    now_ms,
+                    true,
+                )
+            } else {
+                peer.session.submit_small(
+                    op_code,
+                    0,
+                    epoch,
+                    payload,
+                    self.timeout_ms,
+                    now_ms,
+                    true,
+                )
+            };
+
+            match res {
+                Ok(req_id) => {
+                    peer.pending.pop_front();
+                    peer.in_flight.insert(req_id, (op_id, slot_idx));
+                    op.slots[slot_idx].state = SlotState::InFlight(req_id);
+                }
+                Err(SubmitError::Handshake) | Err(SubmitError::NoCredit) => {
+                    // Keep at front of queue; retry on next poll tick.
+                    break;
+                }
+                Err(e) => {
+                    peer.pending.pop_front();
+                    op.slots[slot_idx].state = SlotState::Done;
+                    op.remaining = op.remaining.saturating_sub(1);
+                    op.degraded = true;
+                    op.last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                }
+            }
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        addr: SessionKey,
+        event: Event,
+        now_ms: u64,
+        out: &mut Vec<AsyncSnodeCompletion>,
+    ) {
+        match event {
+            Event::HandshakeFailed { reason } => {
+                let msg = SnodeClientError::Handshake(format!("{reason:?}")).to_string();
+                self.fail_peer_slots(addr, &msg, now_ms, out);
+                if !self.evict_scratch.contains(&addr) {
+                    self.evict_scratch.push(addr);
+                }
+            }
+            Event::Completed { request_id, reply } => {
+                let entry = self
+                    .peers
+                    .get_mut(&addr)
+                    .and_then(|p| p.in_flight.remove(&request_id));
+                let Some((op_id, slot_idx)) = entry else {
+                    return;
+                };
+                self.complete_slot(op_id, slot_idx, reply, now_ms, out);
+            }
+            Event::StreamChunk {
+                request_id, reply, ..
+            } => {
+                let entry = self
+                    .peers
+                    .get(&addr)
+                    .and_then(|p| p.in_flight.get(&request_id).copied());
+                let Some((op_id, slot_idx)) = entry else {
+                    return;
+                };
+                let mut finish_err = false;
+                if let Some(op) = self.ops.get_mut(&op_id) {
+                    if op.slots[slot_idx].state == SlotState::InFlight(request_id) {
+                        match reply {
+                            Reply::Ok { body } | Reply::Chunk { body } => {
+                                op.slots[slot_idx].stream_buf.extend_from_slice(&body);
+                            }
+                            Reply::Err { code, message } | Reply::ChunkErr { code, message } => {
+                                op.slots[slot_idx].state = SlotState::Done;
+                                op.remaining = op.remaining.saturating_sub(1);
+                                op.record_rpc_error(code, message);
+                                finish_err = true;
+                            }
+                        }
+                    }
+                }
+                if finish_err {
+                    if let Some(peer) = self.peers.get_mut(&addr) {
+                        peer.in_flight.remove(&request_id);
+                    }
+                    self.maybe_finish_op(op_id, now_ms, out);
+                }
+            }
+            Event::StreamCompleted { request_id, .. } => {
+                let entry = self
+                    .peers
+                    .get_mut(&addr)
+                    .and_then(|p| p.in_flight.remove(&request_id));
+                let Some((op_id, slot_idx)) = entry else {
+                    return;
+                };
+                if let Some(op) = self.ops.get_mut(&op_id) {
+                    if op.slots[slot_idx].state == SlotState::InFlight(request_id) {
+                        op.slots[slot_idx].state = SlotState::Done;
+                        op.remaining = op.remaining.saturating_sub(1);
+                        let body = std::mem::take(&mut op.slots[slot_idx].stream_buf);
+                        op.apply_ok_reply(&body);
+                    }
+                }
+                self.maybe_finish_op(op_id, now_ms, out);
+            }
+            Event::TimedOut { request_id, .. } => {
+                let has = self
+                    .peers
+                    .get(&addr)
+                    .map(|p| p.in_flight.contains_key(&request_id))
+                    .unwrap_or(false);
+                if has {
+                    let msg = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                    self.fail_peer_slots(addr, &msg, now_ms, out);
+                    if !self.evict_scratch.contains(&addr) {
+                        self.evict_scratch.push(addr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn complete_slot(
+        &mut self,
+        op_id: AsyncSnodeOpId,
+        slot_idx: usize,
+        reply: Reply,
+        now_ms: u64,
+        out: &mut Vec<AsyncSnodeCompletion>,
+    ) {
+        if let Some(op) = self.ops.get_mut(&op_id) {
+            if op.slots[slot_idx].state == SlotState::Done {
+                return;
+            }
+            op.slots[slot_idx].state = SlotState::Done;
+            op.remaining = op.remaining.saturating_sub(1);
+            match reply {
+                Reply::Ok { body } => {
+                    op.apply_ok_reply(&body);
+                }
+                Reply::Err { code, message } => {
+                    op.record_rpc_error(code, message);
+                }
+                Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                    op.degraded = true;
+                    op.last_error = SnodeClientError::UnexpectedReply("chunk").to_string();
+                }
+            }
+        }
+        self.maybe_finish_op(op_id, now_ms, out);
+    }
+
+    fn fail_peer_slots(
+        &mut self,
+        addr: SessionKey,
+        msg: &str,
+        now_ms: u64,
+        out: &mut Vec<AsyncSnodeCompletion>,
+    ) {
+        self.fail_scratch.clear();
+        if let Some(peer) = self.peers.get_mut(&addr) {
+            while let Some(pair) = peer.pending.pop_front() {
+                self.fail_scratch.push(pair);
+            }
+            for (_, pair) in peer.in_flight.drain() {
+                self.fail_scratch.push(pair);
+            }
+        }
+        for i in 0..self.fail_scratch.len() {
+            let (op_id, slot_idx) = self.fail_scratch[i];
+            if let Some(op) = self.ops.get_mut(&op_id) {
+                if op.slots[slot_idx].state != SlotState::Done {
+                    op.slots[slot_idx].state = SlotState::Done;
+                    op.remaining = op.remaining.saturating_sub(1);
+                    op.degraded = true;
+                    op.last_error = msg.to_string();
+                }
+            }
+            self.maybe_finish_op(op_id, now_ms, out);
+        }
+    }
+
+    fn maybe_finish_op(
+        &mut self,
+        op_id: AsyncSnodeOpId,
+        now_ms: u64,
+        out: &mut Vec<AsyncSnodeCompletion>,
+    ) {
+        let term = self
+            .ops
+            .get_mut(&op_id)
+            .and_then(|op| op.take_terminal(now_ms, self.timeout_ms));
+        if let Some(outcome) = term {
+            self.ops.remove(&op_id);
+            out.push(AsyncSnodeCompletion { op_id, outcome });
+        }
+    }
+}

@@ -1,0 +1,489 @@
+//! Integration tests for the non-blocking, sans-sleep `AsyncSnodeClient`.
+//!
+//! Spawns real `CnodeServer` and `snode --mem` processes on loopback and exercises:
+//! - concurrent pipelined appends, puts, gets, get_range, seal, and delete;
+//! - partial replica failure (1 of 3 snodes killed, `w=2` quorum survives);
+//! - `CODE_SEALED`, `CODE_OFFSET_MISMATCH`, `CODE_NOT_FOUND`, and per-op timeout.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use cnode::map::{PoolPolicy, ProtectionSpec};
+use cnode::wire::{Anchor, AnchorPeer};
+use cnode_server::node::{CnodeHandle, CnodeServer};
+use diskio::{format_extent_store, DeviceClass, ExtentFormatConfig, FlushPolicy};
+use morze_cnode_client::CnodeClient;
+use morze_snode_client::{
+    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
+    CODE_OFFSET_MISMATCH, CODE_SEALED,
+};
+use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
+
+struct ChildGuard(Vec<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        for mut child in self.0.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn free_udp_port() -> u16 {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral port");
+    sock.local_addr().unwrap().port()
+}
+
+fn bin_path(name: &str) -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    repo_root.join("target").join("release").join(name)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn drain_all(
+    client: &mut AsyncSnodeClient,
+    expected: usize,
+    timeout: Duration,
+) -> HashMap<AsyncSnodeOpId, AsyncSnodeOutcome> {
+    let deadline = Instant::now() + timeout;
+    let mut done = HashMap::new();
+    let mut buf: Vec<AsyncSnodeCompletion> = Vec::new();
+    while done.len() < expected {
+        buf.clear();
+        client.poll(now_ms(), &mut buf);
+        for c in buf.drain(..) {
+            done.insert(c.op_id, c.outcome);
+        }
+        if done.len() < expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for async completions: got {}/{expected}, in_flight={}",
+                done.len(),
+                client.in_flight()
+            );
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(client.in_flight(), 0);
+    done
+}
+
+fn spawn_cluster_with_lanes(
+    tag: &str,
+    lanes: usize,
+    use_extent_device: bool,
+) -> (
+    PathBuf,
+    CnodeHandle,
+    Anchor,
+    CnodeClient,
+    ChildGuard,
+    ProtectionSpec,
+) {
+    let snode_bin = bin_path("snode");
+    assert!(
+        snode_bin.exists(),
+        "build snode release binary first: {}",
+        snode_bin.display()
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("morze_async_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0xA57C_0001_CAFE_BABE,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+        }],
+        auth_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    let bind_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
+    let db_path = tmp_dir.join("cnode-1.redb");
+    let cnode = CnodeServer::spawn(cnode_server::node::CnodeConfig::new(
+        1,
+        anchor.clone(),
+        db_path,
+        bind_addr,
+    ))
+    .expect("spawn CnodeServer");
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode failed to elect leader");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut snodes = ChildGuard(Vec::new());
+    for i in 1..=3u64 {
+        let port = free_udp_port();
+        let mut cmd = Command::new(&snode_bin);
+        cmd.args([
+            "--bind-ip",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--lanes",
+            &lanes.to_string(),
+        ]);
+        if use_extent_device {
+            let img_path = tmp_dir.join(format!("snode-{i}.mzex"));
+            format_extent_store(
+                &img_path,
+                &ExtentFormatConfig {
+                    device_class: DeviceClass::Nvme,
+                    shard_count: Some(lanes as u16),
+                    alloc_unit_bytes: 64 * 1024,
+                    unit_count: 64,
+                    shard_meta_len: 512 * 1024,
+                },
+            )
+            .expect("format MZEX image");
+            cmd.args(["--device", img_path.to_str().unwrap()]);
+        } else {
+            cmd.arg("--mem");
+        }
+        let child = cmd
+            .args([
+                "--cnode-anchor",
+                anchor_path.to_str().unwrap(),
+                "--node-id",
+                &i.to_string(),
+                "--rack",
+                &format!("rack-{i}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn snode");
+        snodes.0.push(child);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 3 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "not all 3 snodes registered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: rep32,
+        allowed_protections: vec![rep32],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(1, "default".to_string(), policy, 64)
+        .expect("create pool 1");
+
+    (tmp_dir, cnode, anchor, cnode_client, snodes, rep32)
+}
+
+fn spawn_cluster(
+    tag: &str,
+) -> (
+    PathBuf,
+    CnodeHandle,
+    Anchor,
+    CnodeClient,
+    ChildGuard,
+    ProtectionSpec,
+) {
+    spawn_cluster_with_lanes(tag, 1, false)
+}
+
+#[test]
+fn async_client_pipelined_ops_partial_failure_and_errors() {
+    let (tmp_dir, _cnode, anchor, mut cnode_client, mut snodes, rep32) =
+        spawn_cluster("full");
+
+    let map = cnode_client.get_map(0).expect("get_map");
+    let mut client = AsyncSnodeClient::from_anchor(&anchor)
+        .expect("from_anchor")
+        .with_timeout_ms(1_500);
+    client.update_map(map);
+
+    // 1. Pipelined concurrent PUTs across multiple chunks.
+    let t0 = now_ms();
+    let mut put_ids = Vec::new();
+    for i in 0u128..8 {
+        let data = format!("put-payload-{i}").into_bytes();
+        let id = client
+            .submit_put_protected(1, 100 + i, &data, &rep32, t0)
+            .expect("submit_put_protected");
+        put_ids.push((i, id, data));
+    }
+    assert_eq!(client.in_flight(), 8);
+    let done = drain_all(&mut client, 8, Duration::from_secs(5));
+    for (i, id, _) in &put_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::PutOk { acked, degraded }) => {
+                assert!(*acked >= 2, "chunk {i} acked={acked}");
+                assert!(!degraded, "chunk {i} unexpectedly degraded");
+            }
+            other => panic!("unexpected PUT outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    // 2. Pipelined concurrent GETs verify exact payloads.
+    let t0 = now_ms();
+    let mut get_ids = Vec::new();
+    for (i, _, expected) in &put_ids {
+        let id = client
+            .submit_get_protected(1, 100 + *i, &rep32, t0)
+            .expect("submit_get_protected");
+        get_ids.push((*i, id, expected.clone()));
+    }
+    let done = drain_all(&mut client, 8, Duration::from_secs(5));
+    for (i, id, expected) in &get_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, expected, "chunk {i}"),
+            other => panic!("unexpected GET outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    // 3. Pipelined concurrent APPENDs across 8 chunks, then GET_RANGE, SEAL, and error codes.
+    let t0 = now_ms();
+    let mut append_ids = Vec::new();
+    for i in 0u128..8 {
+        let data = format!("append-{i:02}").into_bytes();
+        let id = client
+            .submit_append_replicated(1, 200 + i, 0, &data, &rep32, t0)
+            .expect("submit_append_replicated");
+        append_ids.push((i, id, data));
+    }
+    let done = drain_all(&mut client, 8, Duration::from_secs(5));
+    for (i, id, data) in &append_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::AppendOk { new_len, degraded }) => {
+                assert_eq!(*new_len, data.len() as u64, "chunk {i}");
+                assert!(!degraded, "chunk {i} unexpectedly degraded");
+            }
+            other => panic!("unexpected APPEND outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    // GET_RANGE on appended chunk 200.
+    let range_id = client
+        .submit_get_range_replicated(1, 200, 0, 9, &rep32, now_ms())
+        .expect("submit_get_range_replicated");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&range_id) {
+        Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, b"append-00"),
+        other => panic!("unexpected GET_RANGE outcome: {other:?}"),
+    }
+
+    // Offset mismatch error propagation.
+    let mismatch_id = client
+        .submit_append_replicated(1, 200, 1234, b"bad", &rep32, now_ms())
+        .expect("submit mismatch append");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&mismatch_id) {
+        Some(AsyncSnodeOutcome::Error(SnodeClientError::Rpc { code, .. })) => {
+            assert_eq!(*code, CODE_OFFSET_MISMATCH);
+        }
+        other => panic!("expected CODE_OFFSET_MISMATCH, got {other:?}"),
+    }
+
+    // SEAL chunk 200, then verify CODE_SEALED on subsequent append.
+    let seal_id = client
+        .submit_seal_replicated(1, 200, &rep32, now_ms())
+        .expect("submit_seal_replicated");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&seal_id) {
+        Some(AsyncSnodeOutcome::SealOk { final_len }) => assert_eq!(*final_len, 9),
+        other => panic!("unexpected SEAL outcome: {other:?}"),
+    }
+
+    let sealed_id = client
+        .submit_append_replicated(1, 200, 9, b"after-seal", &rep32, now_ms())
+        .expect("submit sealed append");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&sealed_id) {
+        Some(AsyncSnodeOutcome::Error(SnodeClientError::Rpc { code, .. })) => {
+            assert_eq!(*code, CODE_SEALED);
+        }
+        other => panic!("expected CODE_SEALED, got {other:?}"),
+    }
+
+    // CODE_NOT_FOUND on missing chunk GET.
+    let missing_id = client
+        .submit_get_protected(1, 9999, &rep32, now_ms())
+        .expect("submit missing GET");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&missing_id) {
+        Some(AsyncSnodeOutcome::Error(SnodeClientError::Rpc { code, .. })) => {
+            assert_eq!(*code, CODE_NOT_FOUND);
+        }
+        other => panic!("expected CODE_NOT_FOUND, got {other:?}"),
+    }
+
+    // DELETE chunk 100.
+    let del_id = client
+        .submit_delete_protected(1, 100, &rep32, now_ms())
+        .expect("submit_delete_protected");
+    let done = drain_all(&mut client, 1, Duration::from_secs(5));
+    match done.get(&del_id) {
+        Some(AsyncSnodeOutcome::DeleteOk { acked }) => assert!(*acked >= 2),
+        other => panic!("unexpected DELETE outcome: {other:?}"),
+    }
+
+    // 4. Partial replica failure: kill 1 of 3 snodes, w=2 still completes without blocking.
+    let mut victim = snodes.0.pop().expect("3 snodes running");
+    let _ = victim.kill();
+    let _ = victim.wait();
+
+    let mut degraded_client = AsyncSnodeClient::from_map(client.map().clone())
+        .with_timeout_ms(800);
+    let append_id = degraded_client
+        .submit_append_replicated(1, 300, 0, b"survives-1-down", &rep32, now_ms())
+        .expect("submit append with 1 down");
+    let done = drain_all(&mut degraded_client, 1, Duration::from_secs(5));
+    match done.get(&append_id) {
+        Some(AsyncSnodeOutcome::AppendOk { new_len, .. }) => {
+            assert_eq!(*new_len, b"survives-1-down".len() as u64);
+        }
+        other => panic!("expected AppendOk with 1 replica down, got {other:?}"),
+    }
+
+    // 5. Per-op timeout via advancing now_ms (no sleep).
+    let mut timeout_client = AsyncSnodeClient::from_map(client.map().clone())
+        .with_timeout_ms(250);
+    let t_start = 10_000u64;
+    let op_id = timeout_client
+        .submit_get_protected(1, 4242, &rep32, t_start)
+        .expect("submit op for timeout test");
+    let mut out = Vec::new();
+    timeout_client.poll(t_start + 300, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].op_id, op_id);
+    assert!(
+        matches!(out[0].outcome, AsyncSnodeOutcome::Error(_)),
+        "expected timeout error, got {:?}",
+        out[0].outcome
+    );
+    assert_eq!(timeout_client.in_flight(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn async_client_multi_lane_4() {
+    let (tmp_dir, _cnode, anchor, mut cnode_client, _snodes, rep32) =
+        spawn_cluster_with_lanes("lanes4", 4, true);
+
+    let map = cnode_client.get_map(0).expect("get_map");
+    let mut client = AsyncSnodeClient::from_anchor(&anchor)
+        .expect("from_anchor")
+        .with_timeout_ms(1_500);
+    client.update_map(map);
+
+    let t0 = now_ms();
+    let mut put_ids = Vec::new();
+    for i in 0u128..16 {
+        let data = format!("lanes4-put-{i}").into_bytes();
+        let id = client
+            .submit_put_protected(1, 500 + i, &data, &rep32, t0)
+            .expect("submit_put_protected");
+        put_ids.push((i, id, data));
+    }
+    let done = drain_all(&mut client, put_ids.len(), Duration::from_secs(5));
+    for (i, id, _) in &put_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::PutOk { acked, degraded }) => {
+                assert!(*acked >= 2, "chunk {i} acked={acked}");
+                assert!(!degraded, "chunk {i} unexpectedly degraded");
+            }
+            other => panic!("unexpected PUT outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    let t0 = now_ms();
+    let mut get_ids = Vec::new();
+    for (i, _, expected) in &put_ids {
+        let id = client
+            .submit_get_protected(1, 500 + *i, &rep32, t0)
+            .expect("submit_get_protected");
+        get_ids.push((*i, id, expected.clone()));
+    }
+    let done = drain_all(&mut client, get_ids.len(), Duration::from_secs(5));
+    for (i, id, expected) in &get_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, expected, "chunk {i}"),
+            other => panic!("unexpected GET outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    let mut append_ids = Vec::new();
+    for batch_start in (0u128..16).step_by(4) {
+        let t0 = now_ms();
+        let mut batch = Vec::new();
+        for i in batch_start..(batch_start + 4) {
+            let data = format!("lanes4-append-{i:02}").into_bytes();
+            let id = client
+                .submit_append_replicated(1, 600 + i, 0, &data, &rep32, t0)
+                .expect("submit_append_replicated");
+            batch.push((i, id, data));
+        }
+        let done = drain_all(&mut client, batch.len(), Duration::from_secs(5));
+        for (i, id, data) in &batch {
+            match done.get(id) {
+                Some(AsyncSnodeOutcome::AppendOk { new_len, degraded }) => {
+                    assert_eq!(*new_len, data.len() as u64, "chunk {i}");
+                    assert!(!degraded, "chunk {i} unexpectedly degraded");
+                }
+                other => panic!("unexpected APPEND outcome for chunk {i}: {other:?}"),
+            }
+        }
+        append_ids.extend(batch);
+    }
+
+    let t0 = now_ms();
+    let mut range_ids = Vec::new();
+    for (i, _, data) in &append_ids {
+        let id = client
+            .submit_get_range_replicated(1, 600 + *i, 0, data.len() as u32, &rep32, t0)
+            .expect("submit_get_range_replicated");
+        range_ids.push((*i, id, data.clone()));
+    }
+    let done = drain_all(&mut client, range_ids.len(), Duration::from_secs(5));
+    for (i, id, expected) in &range_ids {
+        match done.get(id) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, expected, "chunk {i}"),
+            other => panic!("unexpected GET_RANGE outcome for chunk {i}: {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
