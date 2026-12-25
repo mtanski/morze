@@ -12,6 +12,11 @@ pub const DEFAULT_READER_OPTIONS: ReaderOptions = ReaderOptions {
     nesting_limit: 64,
 };
 
+pub const PACKED_READER_OPTIONS: ReaderOptions = ReaderOptions {
+    traversal_limit_in_words: Some(64 * 1024),
+    nesting_limit: 64,
+};
+
 fn read_chunk_id(bytes: &[u8]) -> Result<ChunkId, String> {
     if bytes.len() != 16 {
         return Err(format!("expected 16-byte ChunkId, got {}", bytes.len()));
@@ -142,7 +147,7 @@ pub fn encode_repair_job(job: &RepairJob) -> Result<Vec<u8>, String> {
 
 /// Decodes a [`RepairJob`] from packed Cap'n Proto bytes.
 pub fn decode_repair_job(mut bytes: &[u8]) -> Result<RepairJob, String> {
-    let reader = serialize_packed::read_message(&mut bytes, DEFAULT_READER_OPTIONS)
+    let reader = serialize_packed::read_message(&mut bytes, PACKED_READER_OPTIONS)
         .map_err(|e| format!("capnp unpack: {e}"))?;
     let r = reader
         .get_root::<cp::repair_job::Reader<'_>>()
@@ -295,5 +300,16 @@ mod tests {
     fn decode_rejects_corrupt_bytes() {
         assert!(decode_repair_job(&[]).is_err());
         assert!(decode_repair_job(b"not capnp").is_err());
+    }
+
+    #[test]
+    fn decode_rejects_huge_segment_header() {
+        // Packed 8-byte header word: segment_count - 1 = 0, segment_0_words = 0x0010_0000 (8 MiB > 512 KiB).
+        let huge_segment = [0x40u8, 0x10];
+        assert!(decode_repair_job(&huge_segment).is_err());
+
+        // Packed 8-byte header word: segment_count - 1 = 0x0100_0000 (huge segment table).
+        let huge_count = [0x08u8, 0x01];
+        assert!(decode_repair_job(&huge_count).is_err());
     }
 }

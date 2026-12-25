@@ -28,6 +28,11 @@ pub const DEFAULT_READER_OPTIONS: ReaderOptions = ReaderOptions {
     nesting_limit: 64,
 };
 
+pub const PACKED_READER_OPTIONS: ReaderOptions = ReaderOptions {
+    traversal_limit_in_words: Some(4 * 1024 * 1024),
+    nesting_limit: 64,
+};
+
 fn capnp_err(msg: impl Into<String>) -> MapError {
     MapError::ProtoDecode(msg.into())
 }
@@ -53,7 +58,7 @@ fn encode_packed(msg: &Builder<HeapAllocator>) -> Vec<u8> {
 fn read_packed(
     mut bytes: &[u8],
 ) -> Result<capnp::message::Reader<capnp::serialize::OwnedSegments>, MapError> {
-    serialize_packed::read_message(&mut bytes, DEFAULT_READER_OPTIONS)
+    serialize_packed::read_message(&mut bytes, PACKED_READER_OPTIONS)
         .map_err(|e| capnp_err(format!("capnp unpack: {e}")))
 }
 
@@ -1580,5 +1585,24 @@ mod tests {
         };
         let dec_future = CnodeStatus::from_capnp(&future.to_capnp()).unwrap();
         assert_eq!(dec_future.protocol_version, 42);
+    }
+
+    #[test]
+    fn packed_read_rejects_huge_segment_header() {
+        // Packed 8-byte header word: segment_count - 1 = 0, segment_0_words = 0x1000_0000 (2 GiB).
+        let huge_segment = [0x80u8, 0x10];
+        match read_packed(&huge_segment) {
+            Err(MapError::ProtoDecode(_)) => {}
+            Err(err) => panic!("unexpected error variant: {err:?}"),
+            Ok(_) => panic!("expected huge_segment to be rejected"),
+        }
+
+        // Packed 8-byte header word: segment_count - 1 = 0x0100_0000 (huge segment table).
+        let huge_count = [0x08u8, 0x01];
+        match read_packed(&huge_count) {
+            Err(MapError::ProtoDecode(_)) => {}
+            Err(err) => panic!("unexpected error variant: {err:?}"),
+            Ok(_) => panic!("expected huge_count to be rejected"),
+        }
     }
 }
