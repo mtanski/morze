@@ -1,8 +1,15 @@
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:capnp.bzl", "capnp_rust_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
+
+capnp_rust_codegen(
+    name = "lfs_disk_capnp_gen",
+    src = "schema/lfs_disk.capnp",
+    out = "lfs_disk_capnp.rs",
+)
 
 rust_library(
     name = "lfsnode",
@@ -14,6 +21,7 @@ rust_library(
     edition = "2021",
     deps = [
         "//proto/cnode",
+        "@crates//:capnp",
         "@crates//:prost",
         "@crates//:serde",
         "@crates//:thiserror",

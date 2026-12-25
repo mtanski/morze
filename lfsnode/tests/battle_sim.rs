@@ -1240,7 +1240,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     //    sealed byte_len on leader1's segment, `morze-log` replay stops at the
     //    sealed `byte_len` and never reads zombie entries.
     let mut zombie_buf = Vec::new();
-    let zombie_op1 = serde_json::to_vec(&lfsnode::WalOp::Create {
+    let zombie_op1 = lfsnode::disk_codec::encode_wal_op_packed(&lfsnode::WalOp::Create {
         parent: 1,
         name: "zombie_shadow".into(),
         inode: 999,
@@ -1249,7 +1249,7 @@ fn zombie_wal_commit_fenced_and_cannot_shadow_new_owner() {
     })
     .unwrap();
     morze_log::encode_into(&mut zombie_buf, 1, lsn_before, &zombie_op1);
-    let zombie_op2 = serde_json::to_vec(&lfsnode::WalOp::Create {
+    let zombie_op2 = lfsnode::disk_codec::encode_wal_op_packed(&lfsnode::WalOp::Create {
         parent: 1,
         name: "zombie_higher_lsn".into(),
         inode: 1000,
@@ -1465,12 +1465,14 @@ fn merge_crash_after_import_self_heals_on_reopen() {
     // Simulate crash right after parent writes RemoveDelegationAndImport WAL record,
     // before commit_merge marks the child Dissolved.
     let mut encoded = Vec::new();
-    let op_bytes = serde_json::to_vec(&lfsnode::WalOp::RemoveDelegationAndImport {
-        parent: 1,
-        name: "sub".into(),
-        inodes: snap.inodes,
-        dir_entries: snap.dir_entries,
-    })
+    let op_bytes = lfsnode::disk_codec::encode_wal_op_packed(
+        &lfsnode::WalOp::RemoveDelegationAndImport {
+            parent: 1,
+            name: "sub".into(),
+            inodes: snap.inodes,
+            dir_entries: snap.dir_entries,
+        },
+    )
     .unwrap();
     morze_log::encode_into(&mut encoded, root.lease_epoch, root.applied_lsn, &op_bytes);
     store

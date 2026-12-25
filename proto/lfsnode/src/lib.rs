@@ -1,5 +1,11 @@
 //! Protocol, wire types, data model, and protobuf codecs for `lfsnode`.
 
+#[allow(dead_code, unused_parens, clippy::all)]
+pub mod lfs_disk_capnp {
+    include!("gen/lfs_disk_capnp.rs");
+}
+
+pub mod disk_codec;
 pub mod model;
 pub mod pb;
 pub mod wire;

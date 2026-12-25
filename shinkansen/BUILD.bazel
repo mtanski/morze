@@ -15,6 +15,7 @@ rust_library(
         "//laneio",
         "//reactor",
         "@crates//:bytes",
+        "@crates//:capnp",
         "@crates//:etherparse",
         "@crates//:io-uring",
         "@crates//:libc",
@@ -45,6 +46,7 @@ rust_test(
             "//laneio",
             "//reactor",
             "@crates//:bytes",
+        "@crates//:capnp",
             "@crates//:libc",
         ],
     )

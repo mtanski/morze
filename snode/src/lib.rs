@@ -495,7 +495,7 @@ impl PendingReply {
                     if let Some(t) = &trace {
                         trace!(t, Ev::Op, rid_of(&id), OP_PUT_DONE, payload_len as u64);
                     }
-                    HandlerOutcome::Reply(Reply::ok(b"ok".to_vec()))
+                    HandlerOutcome::Reply(Reply::ok_bytes(bytes::Bytes::from_static(b"ok")))
                 }
                 TicketOutcome::Put(Err(e)) | TicketOutcome::WriteLen(Err(e)) => {
                     if let Some(t) = &trace {
@@ -511,7 +511,7 @@ impl PendingReply {
             Self::Get { id, trace } => get_outcome(&trace, &id, outcome),
             Self::PoolPut => match outcome {
                 TicketOutcome::Put(Ok(())) | TicketOutcome::WriteLen(Ok(_)) => {
-                    HandlerOutcome::Reply(Reply::ok(b"ok".to_vec()))
+                    HandlerOutcome::Reply(Reply::ok_bytes(bytes::Bytes::from_static(b"ok")))
                 }
                 TicketOutcome::Put(Err(e)) | TicketOutcome::WriteLen(Err(e)) => {
                     HandlerOutcome::Reply(Reply::err_owned(
@@ -926,7 +926,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPu
                     trace!(t, Ev::Op, rid_of(&id), OP_PUT_ADMIT, payload_len as u64);
                     trace!(t, Ev::Op, rid_of(&id), OP_PUT_DONE, payload_len as u64);
                 }
-                Reply::ok(b"ok".to_vec()).into()
+                Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into()
             }
             Ok(Submit::Done(Err(e))) => {
                 if let Some(t) = &self.trace {

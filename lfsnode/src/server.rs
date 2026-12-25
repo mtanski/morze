@@ -1323,7 +1323,7 @@ impl LfsServer {
             addr: addrs[0].clone(),
             lane_addrs: addrs,
         };
-        let Ok(value) = serde_json::to_vec(&info) else {
+        let Ok(value) = morze_lfs_proto::disk_codec::encode_node_info_packed(&info) else {
             return false;
         };
         coord

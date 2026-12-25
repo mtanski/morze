@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cnode::{ChunkId, PoolId, ProtectionSpec};
-use morze_log::model::LogManifest;
 use morze_lsm::{LsmManifest, SstFooter, SstIndex, SST_FOOTER_SIZE};
 
 use crate::log_bridge::load_manifest_from_coord;
@@ -343,7 +342,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     // Protect Layer-2 log manifests stored under `fs/logs/{log_name}`.
     if let Ok(entries) = coord.kv_list("fs/logs/") {
         for (key, entry) in entries {
-            match serde_json::from_slice::<LogManifest>(&entry.value) {
+            match crate::disk_codec::decode_log_manifest_packed(&entry.value) {
                 Ok(log_manifest) => {
                     for seg in log_manifest.segments {
                         referenced_meta

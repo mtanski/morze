@@ -1026,7 +1026,7 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaDisconnectHandler<B> {
             req.payload[3],
         ]);
         match self.lane.handle_disconnect(req.peer_key, qp_id) {
-            Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+            Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
             Err(e) => {
                 Reply::err_owned(CODE_RDMA_FAILED, format!("rdma disconnect failed: {e}")).into()
             }

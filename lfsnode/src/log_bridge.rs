@@ -30,7 +30,7 @@ pub fn load_manifest_from_coord(
     let Some(entry) = coord.kv_get(&key).map_err(|e| LogError::Io(e.to_string()))? else {
         return Ok(None);
     };
-    let manifest = serde_json::from_slice::<LogManifest>(&entry.value)
+    let manifest = crate::disk_codec::decode_log_manifest_packed(&entry.value)
         .map_err(|e| LogError::Corrupt(format!("invalid wal manifest for shard {shard_id}: {e}")))?;
     Ok(Some(manifest))
 }
@@ -141,7 +141,7 @@ impl LogManifestStore for ShardLogManifestStore<'_> {
     ) -> Result<(), LogError> {
         let lkey = shard_table::lease_key(self.shard_id);
         let mkey = wal_manifest_key(self.shard_id);
-        let value = serde_json::to_vec(manifest)
+        let value = crate::disk_codec::encode_log_manifest_packed(manifest)
             .map_err(|e| LogError::Corrupt(format!("serialize wal manifest failed: {e}")))?;
         let cmd = CnodeCommand::KvTxn {
             compares: vec![KvCompare::LeaseEpochEq {
