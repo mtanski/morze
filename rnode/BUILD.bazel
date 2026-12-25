@@ -1,9 +1,15 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:capnp.bzl", "capnp_rust_library")
 load("//bazel:defs.bzl", "morze_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
+
+capnp_rust_library(
+    name = "repair_capnp",
+    src = "schema/repair.capnp",
+)
 
 _RNODE_ALIASES = {
     "//proto/cnode": "cnode",
@@ -15,11 +21,13 @@ _RNODE_TEST_ALIASES = {
 }
 
 _RNODE_DEPS = [
+    ":repair_capnp",
     "//blocks/ec",
     "//blocks/placement",
     "//client/cnode",
     "//client/snode",
     "//proto/cnode",
+    "@crates//:capnp",
     "@crates//:clap",
     "@crates//:serde",
     "@crates//:serde_json",
@@ -36,10 +44,11 @@ rust_library(
     crate_name = "rnode",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
+        exclude = ["src/main.rs", "src/gen/**"],
     ),
     aliases = _RNODE_ALIASES,
     edition = "2021",
+    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
     deps = _RNODE_DEPS,
 )
 
@@ -55,6 +64,7 @@ rust_test(
     name = "rnode_unit_test",
     aliases = _RNODE_TEST_ALIASES,
     crate = ":rnode_lib",
+    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
     deps = _RNODE_DEV_DEPS,
 )
 

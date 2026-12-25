@@ -121,7 +121,6 @@ morze_integration_test(
         "stall_repro",
         "stream_exchange",
         "tx_batch",
-        "typed_exchange",
         "unified_submit",
         "units",
         "window",

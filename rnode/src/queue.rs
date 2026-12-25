@@ -9,6 +9,7 @@ use cnode::{
 use morze_placement::{DomainConstraint, PlacementCandidate};
 use thiserror::Error;
 
+use crate::codec::{decode_repair_job, encode_repair_job};
 use crate::model::{RepairJob, RepairJobId, RepairStatus, RepairTarget};
 use crate::priority::{compute_priority, min_recoverable_shards, RepairPriority};
 
@@ -33,7 +34,7 @@ pub enum RepairError {
     #[error("cnode map error: {0}")]
     Map(#[from] MapError),
     #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    Codec(String),
     #[error("repair job {0:?} not found")]
     JobNotFound(RepairJobId),
     #[error("unrecoverable repair job {0:?}: {1}")]
@@ -59,7 +60,8 @@ fn load_job<C: RepairCoord + ?Sized>(
     let key = job_key(job_id);
     match coord.kv_get(&key)? {
         Some(entry) => {
-            let job: RepairJob = serde_json::from_slice(&entry.value)?;
+            let job: RepairJob =
+                decode_repair_job(&entry.value).map_err(RepairError::Codec)?;
             Ok(Some((job, entry.version)))
         }
         None => Ok(None),
@@ -168,7 +170,7 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
         ));
     }
 
-    let value = serde_json::to_vec(&job)?;
+    let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
     coord.propose(CnodeCommand::KvTxn {
         compares: vec![compare],
         ops: vec![KvOp::Put {
@@ -324,7 +326,7 @@ pub fn list_jobs_by_priority<C: RepairCoord + ?Sized>(
     let mut unrecoverable: Vec<RepairJob> = Vec::new();
 
     for (_key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
-        let job: RepairJob = serde_json::from_slice(&entry.value)?;
+        let job: RepairJob = decode_repair_job(&entry.value).map_err(RepairError::Codec)?;
         if job.status == RepairStatus::Unrecoverable {
             unrecoverable.push(job);
             continue;
@@ -419,7 +421,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
         job.assigned_worker = Some(worker_id);
         job.lease_epoch = lease_epoch;
 
-        let value = serde_json::to_vec(&job)?;
+        let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
         match coord.propose(CnodeCommand::KvTxn {
             compares: vec![KvCompare::LeaseEpochEq {
                 lease_key: lkey.clone(),
@@ -455,7 +457,7 @@ pub fn complete_job<C: RepairCoord + ?Sized>(
     job.last_error = None;
 
     let lkey = job_lease_key(job_id);
-    let value = serde_json::to_vec(&job)?;
+    let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
     coord.propose(CnodeCommand::KvTxn {
         compares: vec![KvCompare::LeaseEpochEq {
             lease_key: lkey.clone(),
@@ -493,7 +495,7 @@ pub fn mark_unrecoverable<C: RepairCoord + ?Sized>(
     job.last_error = Some(reason);
 
     let lkey = job_lease_key(job_id);
-    let value = serde_json::to_vec(&job)?;
+    let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
     coord.propose(CnodeCommand::KvTxn {
         compares: vec![KvCompare::LeaseEpochEq {
             lease_key: lkey.clone(),
@@ -526,7 +528,7 @@ pub fn gc_completed_jobs<C: RepairCoord + ?Sized>(
     let mut ops = Vec::new();
     let mut compares = Vec::new();
     for (key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
-        let Ok(job) = serde_json::from_slice::<RepairJob>(&entry.value) else {
+        let Ok(job) = decode_repair_job(&entry.value) else {
             continue;
         };
         if job.status == RepairStatus::Completed

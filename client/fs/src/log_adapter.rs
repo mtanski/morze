@@ -82,8 +82,8 @@ impl LogManifestStore for LfsManifestStore {
             Err(ref e) if is_fs_not_found(e) => return Ok(None),
             Err(e) => return Err(map_fs_err(e)),
         };
-        let manifest = serde_json::from_slice::<LogManifest>(&bytes)
-            .map_err(|e| LogError::Corrupt(format!("invalid manifest json at {path}: {e}")))?;
+        let manifest = morze_log::codec::decode_manifest(&bytes)
+            .map_err(|e| LogError::Corrupt(format!("invalid manifest capnp at {path}: {e}")))?;
         Ok(Some(manifest))
     }
 
@@ -94,7 +94,7 @@ impl LogManifestStore for LfsManifestStore {
     ) -> Result<(), LogError> {
         let path = self.manifest_path(&manifest.log_name);
         let tmp_path = format!("{path}.tmp");
-        let payload = serde_json::to_vec(manifest)
+        let payload = morze_log::codec::encode_manifest(manifest)
             .map_err(|e| LogError::Corrupt(format!("serialize manifest failed: {e}")))?;
 
         let mut fs = self.fs.borrow_mut();

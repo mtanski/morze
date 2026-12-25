@@ -6,6 +6,7 @@ license-file = "../LICENSE"
 description = "Sans-IO repair and rebalance engine for morze"
 
 [dependencies]
+capnp = "0.28"
 clap = { version = "4", features = ["derive"] }
 cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 morze-cnode-client = { path = "../client/cnode" }
@@ -19,3 +20,6 @@ thiserror = "2"
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../cnode" }
 diskio = { path = "../diskio" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }

@@ -879,7 +879,7 @@ mod tests {
 
         // Job must NOT be marked Completed.
         let entry = coord.kv_get(&job_key("pg-1-0")).unwrap().unwrap();
-        let job: RepairJob = serde_json::from_slice(&entry.value).unwrap();
+        let job: RepairJob = crate::codec::decode_repair_job(&entry.value).unwrap();
         assert_eq!(job.status, RepairStatus::InProgress);
     }
 }

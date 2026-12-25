@@ -12,8 +12,6 @@ pub mod wire;
 pub mod request;
 pub mod dispatch;
 pub mod capnp;
-pub mod typed;
-pub mod service;
 
 pub use header::{Header, HeaderSpec, HEADER_LEN, VER, MAGIC_BYTES};
 pub use frame::{
