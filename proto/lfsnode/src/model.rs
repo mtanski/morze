@@ -84,6 +84,12 @@ pub enum FsProtectionSpec {
         m: u8,
         stripe_unit: u32,
     },
+    UniformLrc {
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    },
     Compose {
         tail: Box<FsProtectionSpec>,
         body: Box<FsProtectionSpec>,

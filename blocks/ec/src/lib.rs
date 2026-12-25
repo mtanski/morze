@@ -18,6 +18,7 @@ pub use reencode::{
 };
 pub use stripe::{
     decode_stripe, encode_stripe, pack_stripe, parse_shard_header, reconstruct_missing_shards,
+    reconstruct_ulrc_local_shard, reconstruct_ulrc_local_strip, stripe_range_shard_spans,
     unpack_stripe, ShardHeader, MZEC_HEADER_LEN, MZEC_MAGIC, MZEC_VERSION,
 };
 pub use tamo_barg::TamoBargCodec;
