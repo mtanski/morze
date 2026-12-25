@@ -301,13 +301,14 @@ impl<B: Bearer> Session<B> {
         let pk = self.peer_key_cached(source);
         let known_id = self.dedup.seen(pk, request_id);
         let (complete, oversize, dup_bitmap, owned_back) = {
-            let a = self
-                .assembling
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    *self.assembling_per_peer.entry(key.0.clone()).or_default() += 1;
-                    RequestAssembly::new(now_ms)
-                });
+            let mut inserted = false;
+            let a = self.assembling.entry(key.clone()).or_insert_with(|| {
+                inserted = true;
+                RequestAssembly::new(now_ms)
+            });
+            if inserted {
+                self.peers.entry(key.0.clone()).or_default().assembling += 1;
+            }
             if a.header.is_some() {
                 // Duplicate first fragment: a repair probe (or a
                 // retransmit of work already held). Keep the
@@ -394,13 +395,14 @@ impl<B: Bearer> Session<B> {
         // size. Computed before the assembly entry borrows the map.
         let interim_unit_limit = self.link_for(source).unit_bytes();
         let (complete, oversize, owned_back) = {
-            let a = self
-                .assembling
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    *self.assembling_per_peer.entry(key.0.clone()).or_default() += 1;
-                    RequestAssembly::new(now_ms)
-                });
+            let mut inserted = false;
+            let a = self.assembling.entry(key.clone()).or_insert_with(|| {
+                inserted = true;
+                RequestAssembly::new(now_ms)
+            });
+            if inserted {
+                self.peers.entry(key.0.clone()).or_default().assembling += 1;
+            }
             let (seg, owned_back) = assembly_seg(owned, payload_len, 8, copied);
             let _ = a.insert_segment(offset, seg);
             a.last_seen_ms = now_ms;
@@ -548,7 +550,7 @@ impl<B: Bearer> Session<B> {
         }
     }
 
-    /// Remove an assembly entry, maintaining `assembling_per_peer`
+    /// Remove an assembly entry, maintaining `PeerState::assembling`
     /// and clearing `evict_empty_at_ms`.
     pub(in crate::client::session) fn assembling_remove(
         &mut self,
@@ -556,11 +558,8 @@ impl<B: Bearer> Session<B> {
     ) -> Option<RequestAssembly> {
         let a = self.assembling.remove(key)?;
         self.evict_empty_at_ms = None;
-        if let Some(c) = self.assembling_per_peer.get_mut(&key.0) {
-            *c -= 1;
-            if *c == 0 {
-                self.assembling_per_peer.remove(&key.0);
-            }
+        if let Some(st) = self.peers.get_mut(&key.0) {
+            st.assembling = st.assembling.saturating_sub(1);
         }
         Some(a)
     }
@@ -586,9 +585,8 @@ impl<B: Bearer> Session<B> {
         // the segment Bytes directly (no join copy; staging copies
         // segment bytes once, as it would the joined payload).
         if a.segs.len() > 1
-            && self
-                .handlers
-                .get(&header.op)
+            && self.handlers[header.op as usize]
+                .as_ref()
                 .map(|h| h.wants_segments())
                 .unwrap_or(false)
         {

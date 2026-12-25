@@ -24,11 +24,12 @@
 //! handle unregisters it: its bindings, queue and any outstanding
 //! handshake gate are released.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use crate::bearer::Bearer;
+use crate::config::FxHashMap;
 use crate::rpc::frame::{FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK};
 
 /// Per-slot inbound queue cap, in datagrams. A slot that is not
@@ -70,7 +71,7 @@ struct MuxShared<B: Bearer> {
     /// unique across destinations. Bindings accumulate: a
     /// re-HELLOd slot keeps its old ids so late replies under them
     /// still route (the session matches by full request id).
-    by_session: HashMap<(B::Peer, u64), usize>,
+    by_session: FxHashMap<(B::Peer, u64), usize>,
     /// The slot whose HELLO is out and whose ACK has not drained
     /// yet; gates other slots' HELLOs (see module docs).
     awaiting: Option<usize>,
@@ -106,7 +107,7 @@ fn route_enqueue<B: Bearer>(
 /// else by (source, session) binding.
 fn route_datagram<B: Bearer>(
     slots: &mut [Slot<B>],
-    by_session: &mut HashMap<(B::Peer, u64), usize>,
+    by_session: &mut FxHashMap<(B::Peer, u64), usize>,
     awaiting: &mut Option<usize>,
     dropped: &mut u64,
     queued_bytes: &mut usize,
@@ -140,7 +141,7 @@ impl<B: Bearer> MuxShared<B> {
                 queue: VecDeque::new(),
                 live: true,
             }],
-            by_session: HashMap::new(),
+            by_session: FxHashMap::default(),
             awaiting: None,
             queued_bytes: 0,
             dropped: 0,

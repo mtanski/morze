@@ -29,10 +29,10 @@ impl<B: Bearer> Session<B> {
                 .iter()
                 .filter(|(p, st)| {
                     now_ms >= st.blackhole_until_ms
-                        && self.peer_bulk_bytes.get(*p).copied().unwrap_or(0) == 0
-                        && self.pending_per_peer.get(&st.peer_key).copied().unwrap_or(0) == 0
+                        && st.bulk_bytes == 0
+                        && st.pending == 0
                         && self.outbox.peer_count(*p) == 0
-                        && self.assembling_per_peer.get(*p).copied().unwrap_or(0) == 0
+                        && st.assembling == 0
                 })
                 .min_by_key(|(_, st)| st.last_seen_ms)
                 .map(|(p, _)| p.clone());
@@ -47,13 +47,7 @@ impl<B: Bearer> Session<B> {
                 }
             }
         }
-        let pk = if self.peers.contains_key(source) {
-            0
-        } else {
-            self.peer_key_cached(source)
-        };
         let st = self.peers.entry(source.clone()).or_insert_with(|| PeerState {
-            peer_key: pk,
             window_start_ms: now_ms,
             ..PeerState::default()
         });
@@ -276,8 +270,6 @@ pub(crate) const BLACKHOLE_MAX_MS: u64 = 60_000;
 /// (design.md, N17).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeerState {
-    /// Cached peer discriminator hash (used by O(1) eviction).
-    peer_key: u64,
     /// Last datagram arrival (eviction LRU).
     last_seen_ms: u64,
     /// A one-second window of the peer's datagrams.
@@ -297,6 +289,15 @@ pub(crate) struct PeerState {
     pub(super) advertised: usize,
     /// Last LIMIT send time (ms) for the repeat cadence above.
     last_limit_ms: u64,
+    /// Live assembly count for this peer (maintained at insert/remove;
+    /// full-table eviction checks it O(1)).
+    pub(in crate::client::session) assembling: usize,
+    /// Live pending deferred-request count for this peer (maintained at
+    /// insert/take; admission cap reads it O(1)).
+    pub(in crate::client::session) pending: usize,
+    /// Held bulk frame bytes for this peer (the contested ceiling's
+    /// counter, maintained wherever `bulk_outstanding_bytes` changes).
+    pub(in crate::client::session) bulk_bytes: usize,
     /// The session id this peer was assigned at HELLO (0 = none
     /// yet; raw peers that never HELLO keep 0 and their LIMITs
     /// ride header session 0). Stamped on LIMIT frames so a

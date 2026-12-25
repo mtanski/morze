@@ -129,9 +129,6 @@ pub struct Session<B: Bearer> {
     /// (peer, request id). Bounded per assembly by the unit cap
     /// and swept by deadline (server poll).
     assembling: FxHashMap<(B::Peer, u64), RequestAssembly>,
-    /// Live assembly count per peer (maintained at insert/remove;
-    /// full-table eviction checks it O(1)).
-    assembling_per_peer: FxHashMap<B::Peer, usize>,
     /// If full-table eviction found no evictable peer at `now_ms`,
     /// skip re-scanning until `now_ms` advances or state is removed.
     evict_empty_at_ms: Option<u64>,
@@ -139,9 +136,6 @@ pub struct Session<B: Bearer> {
     /// two clients cannot complete each other's requests (the
     /// entry keeps the source address for the reply send).
     pending: FxHashMap<(u64, u64), PendingEntry<B::Peer>>,
-    /// Live pending count per peer key (maintained at insert/take;
-    /// the admission cap reads it O(1) instead of scanning keys).
-    pending_per_peer: FxHashMap<u64, usize>,
     /// Server-side streaming outboxes, keyed by (peer, request id):
     /// the id alone is not unique across clients. Slab storage
     /// (stream_types::OutboxSlab): the pump walks slot indices in
@@ -157,7 +151,7 @@ pub struct Session<B: Bearer> {
     early_grants: FxHashMap<(B::Peer, u64), (u32, u32, u64)>,
     /// Client-side open streaming RPCs, keyed by request id.
     receiving: FxHashMap<u64, StreamReceive>,
-    handlers: FxHashMap<u8, Box<dyn RpcHandler + Send>>,
+    handlers: [Option<Box<dyn RpcHandler + Send>>; 256],
     /// OS-seeded hasher for request-id minting; per-session so
     /// two clients never share a sequence.
     /// The per-session sequential request counter (sequential-ids.md):
@@ -192,12 +186,6 @@ pub struct Session<B: Bearer> {
     /// round cannot over-commit the pool while queued pieces hold
     /// only small `SlotClass::Header` slots (R26).
     queued_gather_bytes: usize,
-    /// Held frame bytes per peer on the server: the contested
-    /// ceiling's counter, in BYTES of the frames a peer's outboxes
-    /// hold (design.md, N16; limits.peer_ceiling_*, a fraction of `pool_bytes`).
-    /// Maintained exactly where `bulk_outstanding_bytes` is.
-    /// Server-side only.
-    peer_bulk_bytes: FxHashMap<B::Peer, usize>,
     /// Where the fair pump starts each poll (rotates every poll so no
     /// outbox is always first; design.md, N18).
     pump_cursor: usize,
@@ -531,21 +519,18 @@ impl<B: Bearer> Session<B> {
             dedup: DedupTable::new(),
             parked: FxHashMap::default(),
             assembling: FxHashMap::default(),
-            assembling_per_peer: FxHashMap::default(),
             evict_empty_at_ms: None,
             pending: FxHashMap::default(),
-            pending_per_peer: FxHashMap::default(),
             outbox: OutboxSlab::default(),
             early_grants: FxHashMap::default(),
             receiving: FxHashMap::default(),
-            handlers: FxHashMap::default(),
+            handlers: std::array::from_fn(|_| None),
             seq_counter: 0,
             limits: Limits::default(),
             pool: None,
             bulk_outstanding_bytes: 0,
             retained_gather_bytes: 0,
             queued_gather_bytes: 0,
-            peer_bulk_bytes: FxHashMap::default(),
             pump_cursor: 0,
             pump_scratch: Vec::new(),
             watermark_level: 0,
@@ -811,7 +796,7 @@ impl<B: Bearer> Session<B> {
     /// Register a server-side handler.
     pub fn add_handler(&mut self, handler: Box<dyn RpcHandler + Send>) {
         let tag = handler.tag();
-        self.handlers.insert(tag, handler);
+        self.handlers[tag as usize] = Some(handler);
     }
 
     /// Poll the bearer and the in-flight table. Returns the events

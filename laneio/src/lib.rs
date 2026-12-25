@@ -39,7 +39,7 @@
 #[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::cell::UnsafeCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -304,26 +304,33 @@ impl Drop for WithGuard<'_> {
     }
 }
 
+#[inline]
+const fn domain_idx(domain: u16) -> Option<usize> {
+    match domain {
+        DOMAIN_NETWORK => Some(0),
+        DOMAIN_DEVICE => Some(1),
+        _ => None,
+    }
+}
+
 struct RingState {
     ring: io_uring::IoUring,
     /// Registered fixed read-buffer pool for `opcode::ReadFixed`.
     /// Declared *after* `ring` so Rust drops (closes/unregisters) the
     /// `io_uring` fd before dropping this `Arc<FixedReadPool>`.
     read_pool: Option<Arc<FixedReadPool>>,
-    /// One inbox per registered domain (see `new`): completions
-    /// parked by the loop, keyed by the domain their `user_data`
-    /// tag names.
-    inboxes: HashMap<u16, Vec<(u64, i32)>>,
+    /// One inbox per registered domain (`DOMAIN_NETWORK` = 0,
+    /// `DOMAIN_DEVICE` = 1): completions parked by the loop, keyed
+    /// by the domain their `user_data` tag names.
+    inboxes: [Vec<(u64, i32)>; 2],
     /// Catch-all for untagged and unknown-domain completions: kept
     /// readable via `take_unrouted` so nothing is ever dropped.
     unrouted: Vec<(u64, i32)>,
-    /// Domains with an inbox, fixed at construction.
-    domains: Vec<u16>,
     /// Per-domain count of QUEUED-UNSENT SQEs (the tag-tracking
     /// behind `RingSource`'s fair-share cap and `queued_of`).
     /// Incremented per counted push (see `push_for`), decremented
     /// when the kernel consumes the entry.
-    sq_queued: HashMap<u16, u32>,
+    sq_queued: [u32; 2],
     /// The SQ's contents in QUEUE ORDER, one element per unsent
     /// entry: `Some(domain)` = counted toward that domain
     /// (`push_for`/`push_many_for`), `None` = uncounted (the plain
@@ -360,11 +367,9 @@ impl RingState {
         while self.sq_domains.len() > live {
             match self.sq_domains.pop_front() {
                 Some(Some(d)) => {
-                    let c = self
-                        .sq_queued
-                        .get_mut(&d)
-                        .expect("tag-tracked push recorded a counter");
-                    *c -= 1;
+                    if let Some(i) = domain_idx(d) {
+                        self.sq_queued[i] -= 1;
+                    }
                 }
                 Some(None) => {}
                 None => break,
@@ -403,16 +408,13 @@ impl Ring {
                 Err(_) => (io_uring::IoUring::new(cq_entries)?, false),
             },
         };
-        let domains = vec![DOMAIN_NETWORK, DOMAIN_DEVICE];
-        let inboxes = domains.iter().map(|&d| (d, Vec::new())).collect();
         Ok(Self {
             state: UnsafeCell::new(RingState {
                 ring,
                 read_pool: None,
-                inboxes,
+                inboxes: [Vec::new(), Vec::new()],
                 unrouted: Vec::new(),
-                domains,
-                sq_queued: HashMap::new(),
+                sq_queued: [0; 2],
                 sq_domains: VecDeque::new(),
             }),
             #[cfg(debug_assertions)]
@@ -603,7 +605,7 @@ impl Ring {
     pub fn queued_of(&self, domain: u16) -> u32 {
         let state = self.state_mut();
         state.resync_sq();
-        state.sq_queued.get(&domain).copied().unwrap_or(0)
+        domain_idx(domain).map_or(0, |i| state.sq_queued[i])
     }
 
     /// Completions parked in ANY inbox or the catch-all (SQEs are
@@ -611,7 +613,8 @@ impl Ring {
     /// shapes): the watchdog's "completions parked" bit.
     pub fn parked(&self) -> bool {
         let state = self.state_mut();
-        state.inboxes.values().any(|inbox| !inbox.is_empty())
+        !state.inboxes[0].is_empty()
+            || !state.inboxes[1].is_empty()
             || !state.unrouted.is_empty()
     }
 
@@ -658,7 +661,9 @@ impl Ring {
                 state.sq_domains.push_back(counted);
             }
             if let Some(d) = counted {
-                *state.sq_queued.entry(d).or_insert(0) += n as u32;
+                if let Some(i) = domain_idx(d) {
+                    state.sq_queued[i] += n as u32;
+                }
             }
             entries.drain(..n);
             pushed += n;
@@ -683,7 +688,9 @@ impl Ring {
         }
         state.sq_domains.push_back(counted);
         if let Some(d) = counted {
-            *state.sq_queued.entry(d).or_insert(0) += 1;
+            if let Some(i) = domain_idx(d) {
+                state.sq_queued[i] += 1;
+            }
         }
         true
     }
@@ -757,13 +764,8 @@ impl Ring {
     /// (`take_unrouted`) so nothing is ever dropped.
     pub fn park(&self, user_data: u64, result: i32) {
         let state = self.state_mut();
-        let d = domain_of(user_data);
-        if d != 0 && state.domains.contains(&d) {
-            state
-                .inboxes
-                .get_mut(&d)
-                .expect("registered domain has an inbox")
-                .push((user_data, result));
+        if let Some(i) = domain_idx(domain_of(user_data)) {
+            state.inboxes[i].push((user_data, result));
         } else {
             state.unrouted.push((user_data, result));
         }
@@ -773,18 +775,15 @@ impl Ring {
     /// inbox. Other domains' inboxes and the catch-all are untouched.
     pub fn take(&self, domain: u16, out: &mut Vec<(u64, i32)>) {
         let state = self.state_mut();
-        if let Some(inbox) = state.inboxes.get_mut(&domain) {
-            out.append(inbox);
+        if let Some(i) = domain_idx(domain) {
+            out.append(&mut state.inboxes[i]);
         }
     }
 
     /// Completions pending in `domain`'s inbox.
     pub fn pending(&self, domain: u16) -> bool {
         let state = self.state_mut();
-        state
-            .inboxes
-            .get(&domain)
-            .is_some_and(|inbox| !inbox.is_empty())
+        domain_idx(domain).is_some_and(|i| !state.inboxes[i].is_empty())
     }
 
     /// Completions pending in ANY inbox (catch-all included) OR
@@ -792,7 +791,8 @@ impl Ring {
     /// some kind.
     pub fn has_pending(&self) -> bool {
         let state = self.state_mut();
-        state.inboxes.values().any(|inbox| !inbox.is_empty())
+        !state.inboxes[0].is_empty()
+            || !state.inboxes[1].is_empty()
             || !state.unrouted.is_empty()
             || !state.ring.submission().is_empty()
     }

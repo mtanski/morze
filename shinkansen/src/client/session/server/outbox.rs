@@ -159,10 +159,8 @@ impl<B: Bearer> Session<B> {
             self.bulk_outstanding_bytes = self.bulk_outstanding_bytes.saturating_sub(len);
             // The peer's share follows its frames back (design.md, N16). The outbox
             // knows its source.
-            let entry = self.peer_bulk_bytes.entry(outbox.source.clone()).or_insert(0);
-            *entry = entry.saturating_sub(len);
-            if *entry == 0 {
-                self.peer_bulk_bytes.remove(&outbox.source);
+            if let Some(st) = self.peers.get_mut(&outbox.source) {
+                st.bulk_bytes = st.bulk_bytes.saturating_sub(len);
             }
         }
     }
@@ -715,11 +713,11 @@ impl<B: Bearer> Session<B> {
         };
         // The ceiling in bytes: this peer's held bytes, and whether a
         // DIFFERENT peer currently holds any (the contested rule).
-        let mut mine = self.peer_bulk_bytes.get(&peer).copied().unwrap_or(0);
+        let mut mine = self.peers.get(&peer).map_or(0, |st| st.bulk_bytes);
         let others_hold = self
-            .peer_bulk_bytes
+            .peers
             .iter()
-            .any(|(p, n)| *p != peer && *n > 0);
+            .any(|(p, st)| *p != peer && st.bulk_bytes > 0);
         let ceiling_bytes =
             self.limits.peer_ceiling_num * self.limits.pool_bytes / self.limits.peer_ceiling_den;
         let start_unit = first_piece.unit;
@@ -770,7 +768,7 @@ impl<B: Bearer> Session<B> {
             }
         }
         if sent_any {
-            self.peer_bulk_bytes.insert(peer, mine);
+            self.peers.entry(peer).or_default().bulk_bytes = mine;
         }
         sent_any
     }

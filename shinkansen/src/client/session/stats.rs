@@ -90,7 +90,7 @@ impl<B: Bearer> Session<B> {
     /// contested ceiling's counter, maintained exactly where
     /// `bulk_outstanding_bytes` is. 0 for an unknown peer.
     pub fn peer_bulk_bytes(&self, peer: &B::Peer) -> usize {
-        self.peer_bulk_bytes.get(peer).copied().unwrap_or(0)
+        self.peers.get(peer).map_or(0, |st| st.bulk_bytes)
     }
 
     /// The bulk class's outstanding frames (protocol.md, section 8.6): the

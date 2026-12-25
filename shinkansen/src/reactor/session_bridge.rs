@@ -14,7 +14,7 @@
 //! fiber resume.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -23,21 +23,22 @@ use reactor_core::{Fiber, FiberOp, FiberResult, FiberStatus, PollTask, RpcReply,
 
 use crate::bearer::Bearer;
 use crate::client::session::Session;
+use crate::config::{FxHashMap, FxHashSet};
 use crate::rpc::dispatch::{Event, Reply};
 
 /// Shared bridge state: the demux tables and queues both the bridge
 /// task and every `FiberTask` touch each round.
 pub struct BridgeShared {
     /// rid -> slot parked on its Call.
-    pub(crate) waiting_call: HashMap<u64, usize>,
+    pub(crate) waiting_call: FxHashMap<u64, usize>,
     /// rid -> slot parked on StreamNext.
-    pub(crate) waiting_stream: HashMap<u64, usize>,
+    pub(crate) waiting_stream: FxHashMap<u64, usize>,
     /// Buffered streamed chunks for rids whose fiber is not waiting.
-    pub(crate) stream_chunks: HashMap<u64, VecDeque<bytes::Bytes>>,
+    pub(crate) stream_chunks: FxHashMap<u64, VecDeque<bytes::Bytes>>,
     /// Terminal error replies for streams (delivered once, then gone).
-    pub(crate) stream_err: HashMap<u64, RpcReply>,
+    pub(crate) stream_err: FxHashMap<u64, RpcReply>,
     /// Streams whose final chunk was delivered (StreamEnd pending).
-    pub(crate) stream_done: HashSet<u64>,
+    pub(crate) stream_done: FxHashSet<u64>,
     /// Call/CallStream ops awaiting flow credit: (slot, op, deadline).
     pub(crate) pending: Vec<(usize, FiberOp, u64)>,
     /// Fresh Call/CallStream ops emitted by fiber tasks this round.
@@ -77,11 +78,11 @@ impl BridgeShared {
 
     pub fn new() -> Self {
         Self {
-            waiting_call: HashMap::new(),
-            waiting_stream: HashMap::new(),
-            stream_chunks: HashMap::new(),
-            stream_err: HashMap::new(),
-            stream_done: HashSet::new(),
+            waiting_call: FxHashMap::default(),
+            waiting_stream: FxHashMap::default(),
+            stream_chunks: FxHashMap::default(),
+            stream_err: FxHashMap::default(),
+            stream_done: FxHashSet::default(),
             pending: Vec::new(),
             submit_queue: VecDeque::new(),
             outgoing: Vec::new(),

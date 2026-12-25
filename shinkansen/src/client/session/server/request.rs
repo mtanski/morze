@@ -118,8 +118,9 @@ impl<B: Bearer> Session<B> {
 
     /// Insert a pending entry, charging the per-peer count.
     pub(in crate::client::session) fn pending_insert(&mut self, key: (u64, u64), entry: PendingEntry<B::Peer>) {
+        let peer = entry.source.clone();
         if self.pending.insert(key, entry).is_none() {
-            *self.pending_per_peer.entry(key.0).or_default() += 1;
+            self.peers.entry(peer).or_default().pending += 1;
         }
     }
 
@@ -130,11 +131,8 @@ impl<B: Bearer> Session<B> {
     ) -> Option<PendingEntry<B::Peer>> {
         let entry = self.pending.remove(key)?;
         self.evict_empty_at_ms = None;
-        if let Some(c) = self.pending_per_peer.get_mut(&key.0) {
-            *c -= 1;
-            if *c == 0 {
-                self.pending_per_peer.remove(&key.0);
-            }
+        if let Some(st) = self.peers.get_mut(&entry.source) {
+            st.pending = st.pending.saturating_sub(1);
         }
         Some(entry)
     }
@@ -826,7 +824,7 @@ impl<B: Bearer> Session<B> {
             segments,
         };
 
-        let handler = self.handlers.get_mut(&req_header.op);
+        let handler = self.handlers[req_header.op as usize].as_mut();
         if handler.is_none() {
             // Unknown op: an explicit error reply, not a silent drop.
             let reply = Reply::err(CODE_UNKNOWN_OP, "unknown op");
@@ -1097,11 +1095,7 @@ impl<B: Bearer> Session<B> {
                 // The peer's pending cap: a deferred request past the
                 // cap is refused, not queued (the table is per-peer
                 // memory an idle client can otherwise pin).
-                let peer_pending = self
-                    .pending_per_peer
-                    .get(&peer)
-                    .copied()
-                    .unwrap_or(0);
+                let peer_pending = self.peers.get(&source).map_or(0, |st| st.pending);
                 if peer_pending >= self.limits.peer_max_pending {
                     self.refuse(
                         peer,
