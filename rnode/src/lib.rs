@@ -16,6 +16,7 @@ pub mod queue;
 pub mod worker;
 
 pub use adapters::{CnodeRepairCoord, SnodeRepairStore};
+pub use cnode::{AtomicChunkIdAllocator, ChunkIdAllocator, ChunkIdRange, ChunkKind};
 pub use codec::{decode_repair_job, encode_repair_job};
 
 pub use model::{RepairJob, RepairJobId, RepairStatus, RepairTarget};

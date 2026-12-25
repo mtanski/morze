@@ -11,6 +11,7 @@ pub mod cnode_capnp {
 }
 
 pub mod capnp_codec;
+pub mod chunk_alloc;
 pub mod kv;
 pub mod map;
 pub mod placement;
@@ -20,6 +21,10 @@ pub mod wire;
 pub use capnp_codec::{
     GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
     LeaseListReq, LeaseListResp,
+};
+pub use chunk_alloc::{
+    chunk_instance_id, chunk_kind, chunk_placement_set_hint, chunk_seq, encode_chunk_id,
+    AtomicChunkIdAllocator, ChunkIdAllocator, ChunkIdRange, ChunkKind,
 };
 pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 
