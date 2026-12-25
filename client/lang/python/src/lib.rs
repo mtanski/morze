@@ -336,7 +336,7 @@ impl NativeFsClient {
         let mut client = self.take_client()?;
         let path_owned = path.to_owned();
         let (client, res) = py.allow_threads(move || {
-            let r = client.unlink(&path_owned).map(|_| ()).map_err(fs_err_to_py);
+            let r = client.unlink_and_gc(&path_owned).map(|_| ()).map_err(fs_err_to_py);
             (client, r)
         });
         self.inner = Some(client);
@@ -433,10 +433,7 @@ impl NativeGpuFsClient {
         let gpu_fs = py.allow_threads(move || {
             let anchor = Anchor::load(&path_owned)
                 .map_err(|e| MorzeIoError::new_err(format!("failed to load anchor: {e}")))?;
-            let mut fs = FsClient::from_anchor(&anchor).map_err(fs_err_to_py)?;
-            if let Some(ref dev) = dev_owned {
-                fs.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev.clone()));
-            }
+            let fs = FsClient::from_anchor(&anchor).map_err(fs_err_to_py)?;
             let cfg = morze_gpu_rdma::GpuRdmaConfig {
                 mode: gpu_mode,
                 rdma_device: dev_owned,

@@ -320,7 +320,7 @@ public:
     Result<void> enable_rdma(
         const std::string& dev_name,
         int gid_index = -1,
-        size_t threshold_bytes = 16384
+        size_t threshold_bytes = 65536
     ) {
         int32_t rc = morze_fs_enable_rdma(
             ptr_, dev_name.c_str(), static_cast<int32_t>(gid_index), threshold_bytes);
@@ -690,7 +690,7 @@ public:
     Result<void> enable_rdma(
         const std::string& dev_name,
         int gid_index = -1,
-        size_t threshold_bytes = 16384
+        size_t threshold_bytes = 65536
     ) {
         int32_t rc = morze_snode_enable_rdma(
             ptr_, dev_name.c_str(), static_cast<int32_t>(gid_index), threshold_bytes);

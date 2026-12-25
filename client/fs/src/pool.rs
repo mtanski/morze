@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use cnode::map::ProtectionSpec;
 use cnode::wire::Anchor;
@@ -14,6 +14,8 @@ use crate::{
     fs_prot_to_snode, snode_prot_to_fs, split_path, AppendHandle, AppendOpts, FsClient,
     FsClientError,
 };
+
+const EXTENT_CACHE_CAP: usize = 4096;
 
 /// Cached immutable extent metadata for a sealed file.
 #[derive(Clone, Debug)]
@@ -38,7 +40,7 @@ pub struct FsClientPool {
     max_clients: usize,
     state: Mutex<PoolState>,
     available: Condvar,
-    cache: RwLock<HashMap<String, CachedFile>>,
+    cache: RwLock<HashMap<String, Arc<CachedFile>>>,
 }
 
 /// RAII guard returning a borrowed [`FsClient`] to its [`FsClientPool`] on drop.
@@ -182,13 +184,18 @@ impl FsClientPool {
             Some(c) => c,
             None => {
                 let ino = client.stat(path)?;
-                let entry = CachedFile {
+                let entry = Arc::new(CachedFile {
                     size: ino.meta.size,
                     extents: ino.extents,
-                };
+                });
                 if entry.extents.iter().all(|e| e.sealed) {
                     let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-                    cache.insert(path.to_string(), entry.clone());
+                    if cache.len() >= EXTENT_CACHE_CAP && !cache.contains_key(path) {
+                        if let Some(evict_key) = cache.keys().next().cloned() {
+                            cache.remove(&evict_key);
+                        }
+                    }
+                    cache.insert(path.to_string(), Arc::clone(&entry));
                 }
                 entry
             }
@@ -242,11 +249,11 @@ impl FsClientPool {
         res
     }
 
-    /// Unlink `path` and invalidate its cache entry.
+    /// Unlink `path`, GC its orphaned chunks, and invalidate its cache entry.
     pub fn unlink(&self, path: &str) -> Result<(), FsClientError> {
         self.invalidate(path);
         let res = self.with_client(|client| {
-            let _ = client.unlink(path)?;
+            let _ = client.unlink_and_gc(path)?;
             Ok(())
         });
         self.invalidate(path);

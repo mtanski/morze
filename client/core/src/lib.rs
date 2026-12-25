@@ -139,6 +139,7 @@ pub fn poll_call(
     let deadline_ms = now.saturating_add(timeout_ms);
     let mut req_id: Option<u64> = None;
     let mut stream_buf: Vec<u8> = Vec::new();
+    let mut events_scratch: Vec<Event> = Vec::new();
     let mut backoff = PollBackoff::new();
     let mut clock_tick: usize = 0;
 
@@ -171,7 +172,8 @@ pub fn poll_call(
                 }
             }
         }
-        for event in session.poll(now) {
+        session.poll_into(now, &mut events_scratch);
+        for event in events_scratch.drain(..) {
             match event {
                 Event::Completed { request_id, reply } if Some(request_id) == req_id => {
                     match reply {

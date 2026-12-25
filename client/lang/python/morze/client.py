@@ -149,7 +149,7 @@ class FsClient:
         self,
         dev_name: str,
         gid_index: int = -1,
-        threshold_bytes: int = 16384,
+        threshold_bytes: int = 65536,
     ) -> None:
         """Enable RDMA transport for data transfers above threshold_bytes."""
         nc = self._require_open()

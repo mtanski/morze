@@ -766,27 +766,30 @@ impl SnodeClient {
                 self.resolve_cached_targets(pool_id, chunk_id, protection, r_quorum)?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET, epoch, r_quorum);
-            let reads: Vec<((u64, u32), Vec<u8>)> = result
-                .replies
-                .into_iter()
-                .map(|(_, body)| {
-                    let (ver, data) = decode_versioned_data(&body);
-                    (ver, data.to_vec())
-                })
-                .collect();
+            let reply_count = result.replies.len();
 
             let is_not_found =
                 result.last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
-            if reads.len() < r_quorum
+            if reply_count < r_quorum
                 && !refreshed
-                && (result.stale || (reads.is_empty() && !is_not_found))
+                && (result.stale || (reply_count == 0 && !is_not_found))
             {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
             }
-            if let Some((_, best)) = select_highest_version(reads) {
-                return Ok(best);
+            if let Some(((_, offset), mut body)) = result
+                .replies
+                .into_iter()
+                .map(|(_, body)| (decode_versioned_offset(&body), body))
+                .max_by_key(|(((epoch, seq), offset), body)| {
+                    (*epoch, *seq, body.len().saturating_sub(*offset))
+                })
+            {
+                if offset > 0 {
+                    body.drain(..offset);
+                }
+                return Ok(body);
             }
             return Err(SnodeClientError::AllReplicasFailed {
                 chunk_id,
@@ -1576,6 +1579,7 @@ impl SnodeClient {
         let mut now = now_ms();
         let mut backoff = PollBackoff::new();
         let mut clock_tick: usize = 0;
+        let mut evict_addrs: Vec<SessionKey> = Vec::new();
 
         loop {
             if clock_tick == 0 {
@@ -1621,7 +1625,7 @@ impl SnodeClient {
                 }
             }
 
-            let mut evict_addrs: Vec<SessionKey> = Vec::new();
+            evict_addrs.clear();
             for &addr in &unique_addrs {
                 let has_active = active_slots
                     .iter()
@@ -1720,7 +1724,7 @@ impl SnodeClient {
                     }
                 }
             }
-            for addr in evict_addrs {
+            for addr in evict_addrs.drain(..) {
                 self.sessions.remove(&addr);
             }
 
