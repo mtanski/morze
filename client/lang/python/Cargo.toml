@@ -22,8 +22,3 @@ morze-rdma = { path = "../../../blocks/rdma", optional = true }
 morze-gpu-rdma = { path = "../../gpu-rdma", optional = true }
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
 lfsnode = { path = "../../../lfsnode" }
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

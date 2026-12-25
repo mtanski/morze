@@ -32,8 +32,3 @@ rdma = ["dep:morze-rdma"]
 # in the dependency graph (laneio/shinkansen/diskio), this only
 # names it for tests.
 io-uring = "0.7"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

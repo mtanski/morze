@@ -8,8 +8,3 @@ license-file = "../LICENSE"
 [dependencies]
 io-uring = "0.7"
 libc = "0.2"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

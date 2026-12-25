@@ -16,8 +16,3 @@ cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 morze-cnode-client = { path = "../cnode" }
 protobuf = "2"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

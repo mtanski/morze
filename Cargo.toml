@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "blocks/ec",
+    "blocks/log",
+    "blocks/lsm",
+    "blocks/mdb",
+    "blocks/placement",
+    "blocks/rdma",
+    "client/cnode",
+    "client/fs",
+    "client/gpu-rdma",
+    "client/lang/ffi",
+    "client/lang/python",
+    "client/morze-ctl",
+    "client/snode",
+    "client/tikv-adapter",
+    "cnode",
+    "diskio",
+    "laneio",
+    "lfsnode",
+    "proto/cnode",
+    "proto/lfsnode",
+    "reactor",
+    "rnode",
+    "shinkansen",
+    "snode",
+]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

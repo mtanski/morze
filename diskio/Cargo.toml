@@ -13,8 +13,3 @@ laneio = { path = "../laneio" }
 libc = "0.2"
 morze-mdb = { path = "../blocks/mdb" }
 rtrb = "0.3"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

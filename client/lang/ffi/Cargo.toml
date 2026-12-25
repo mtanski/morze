@@ -21,8 +21,3 @@ serde_json = "1"
 default = []
 rdma = ["morze-fs-client/rdma", "morze-snode-client/rdma", "dep:morze-rdma"]
 gpu-rdma = ["rdma", "dep:morze-gpu-rdma"]
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

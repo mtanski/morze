@@ -20,8 +20,3 @@ rdma = ["dep:morze-rdma"]
 cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 serde_json = "1"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

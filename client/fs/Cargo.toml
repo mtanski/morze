@@ -23,8 +23,3 @@ rdma = ["morze-snode-client/rdma", "dep:morze-rdma"]
 cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }
 snode = { path = "../../snode" }
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1

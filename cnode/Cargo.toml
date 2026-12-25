@@ -18,8 +18,3 @@ serde_json = "1"
 shinkansen = { path = "../shinkansen" }
 slog = "2"
 thiserror = "2"
-
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
