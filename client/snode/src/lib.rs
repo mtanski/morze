@@ -885,6 +885,21 @@ impl SnodeClient {
                 self.refresh_map()?;
                 continue;
             }
+            if reply_count < r_quorum {
+                if reply_count == 0 {
+                    return Err(SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error: result.last_error,
+                        last_status_code: result.last_status_code,
+                    });
+                }
+                return Err(SnodeClientError::QuorumNotReached {
+                    acked: reply_count,
+                    need: r_quorum,
+                    last_error: result.last_error,
+                    last_status_code: result.last_status_code,
+                });
+            }
             if let Some(((_, offset), mut body)) = result
                 .replies
                 .into_iter()
@@ -931,12 +946,28 @@ impl SnodeClient {
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET_RANGE, epoch, r_quorum);
             let replies = result.replies;
 
+            let reply_count = replies.len();
             let is_not_found =
                 result.last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
-            if replies.len() < r_quorum && !refreshed && (result.stale || !is_not_found) {
+            if reply_count < r_quorum && !refreshed && (result.stale || !is_not_found) {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
+            }
+            if reply_count < r_quorum {
+                if reply_count == 0 {
+                    return Err(SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error: result.last_error,
+                        last_status_code: result.last_status_code,
+                    });
+                }
+                return Err(SnodeClientError::QuorumNotReached {
+                    acked: reply_count,
+                    need: r_quorum,
+                    last_error: result.last_error,
+                    last_status_code: result.last_status_code,
+                });
             }
             if let Some((_, best)) = replies.into_iter().max_by_key(|(_, body)| body.len()) {
                 return Ok(best);
