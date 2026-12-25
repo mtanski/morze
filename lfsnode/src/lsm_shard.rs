@@ -566,6 +566,7 @@ pub struct InFlightBatch {
 pub struct BatchOutcome {
     pub replies: Vec<(ReplyTarget, Reply)>,
     pub evict_shard: bool,
+    pub lsm_mirror_errors: u64,
 }
 
 /// Apply a committed [`WalOp`] to both `ShardEngine` memory and `HotCache`.
@@ -963,6 +964,10 @@ pub struct LsmShard {
     pub heat: HeatTracker,
     pub pending_batch: Option<InFlightBatch>,
     pub next_batch: Vec<PendingMutation>,
+    pub lsm_mirror_errors: u64,
+    pub lsm_degraded: bool,
+    pub compact_inflight: bool,
+    pub frozen: bool,
     lsm: Option<LsmMetadataStore>,
     max_cached_inodes: Option<usize>,
     overlay_inodes: HashMap<InodeId, Option<Inode>>,
@@ -987,6 +992,10 @@ impl LsmShard {
             heat: HeatTracker::default(),
             pending_batch: None,
             next_batch: Vec::new(),
+            lsm_mirror_errors: 0,
+            lsm_degraded: false,
+            compact_inflight: false,
+            frozen: false,
             lsm: None,
             max_cached_inodes: None,
             overlay_inodes: HashMap::new(),
@@ -1129,7 +1138,37 @@ impl LsmShard {
     }
 
     pub fn lsm_should_flush(&self) -> bool {
+        if self.lsm_degraded {
+            return false;
+        }
         self.lsm.as_ref().is_some_and(|l| l.should_flush())
+    }
+
+    pub fn lsm_needs_compaction(&self) -> bool {
+        if self.lsm_degraded {
+            return false;
+        }
+        self.lsm.as_ref().is_some_and(|l| l.needs_compaction())
+    }
+
+    /// Flush the LSM memtable to L0 without running compaction on the lane thread,
+    /// and evict cold entries if the flush succeeded.
+    pub fn flush_lsm_memtable_only(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+    ) -> Result<bool, FsError> {
+        if self.lsm_degraded || self.compact_inflight {
+            return Ok(false);
+        }
+        let Some(ref mut lsm) = self.lsm else {
+            return Ok(false);
+        };
+        let flushed = lsm.flush_memtable_no_compact(store, coord, self.engine.lease_epoch)?;
+        if flushed.is_some() {
+            self.evict_cold_entries();
+        }
+        Ok(flushed.is_some())
     }
 
     pub fn flush_lsm_if_needed(
@@ -1152,7 +1191,7 @@ impl LsmShard {
     /// using CLOCK second-chance eviction with zero per-call `Vec` allocation.
     /// Returns the number of evicted inodes.
     pub fn evict_cold_entries(&mut self) -> usize {
-        if self.lsm.is_none() {
+        if self.lsm_degraded || self.lsm.as_ref().is_none_or(|l| l.memtable_len() > 0) {
             return 0;
         }
         let Some(cap) = self.max_cached_inodes else {
@@ -1393,12 +1432,14 @@ impl LsmShard {
                 .put_dirent(parent, name.to_string(), entry.clone());
             return Ok((Some(entry), false));
         }
-        if let Some(ref mut lsm) = self.lsm {
-            if let Some(entry) = lsm.get_dirent(store, parent, name)? {
-                self.touch_dirent_clock(key);
-                self.hot_cache
-                    .put_dirent(parent, name.to_string(), entry.clone());
-                return Ok((Some(entry), false));
+        if !self.lsm_degraded {
+            if let Some(ref mut lsm) = self.lsm {
+                if let Some(entry) = lsm.get_dirent(store, parent, name)? {
+                    self.touch_dirent_clock(key);
+                    self.hot_cache
+                        .put_dirent(parent, name.to_string(), entry.clone());
+                    return Ok((Some(entry), false));
+                }
             }
         }
         Ok((None, false))
@@ -1429,11 +1470,13 @@ impl LsmShard {
             self.hot_cache.put_inode(cloned.clone());
             return Ok((cloned, false));
         }
-        if let Some(ref mut lsm) = self.lsm {
-            if let Some(node) = lsm.get_inode(store, inode)? {
-                self.touch_inode_clock(inode);
-                self.hot_cache.put_inode(node.clone());
-                return Ok((node, false));
+        if !self.lsm_degraded {
+            if let Some(ref mut lsm) = self.lsm {
+                if let Some(node) = lsm.get_inode(store, inode)? {
+                    self.touch_inode_clock(inode);
+                    self.hot_cache.put_inode(node.clone());
+                    return Ok((node, false));
+                }
             }
         }
         Err(FsError::InodeNotFound(inode))
@@ -1494,6 +1537,7 @@ impl LsmShard {
             .dir_entries
             .range((start, std::ops::Bound::Unbounded))
             .take_while(|((p, _), _)| *p == dir)
+            .take(fetch_limit)
         {
             merged.insert(name.clone(), entry.clone());
         }
@@ -1633,6 +1677,12 @@ impl LsmShard {
         target: ReplyTarget,
         now_ms: u64,
     ) -> Result<(), FsError> {
+        if self.frozen {
+            return Err(FsError::InvalidState(format!(
+                "shard {} is frozen for merge",
+                self.engine.shard_id
+            )));
+        }
         let (op, response, heat_dir) = match req {
             FsRequest::Mkdir {
                 parent,
@@ -2154,6 +2204,7 @@ impl LsmShard {
             return BatchOutcome {
                 replies: Vec::new(),
                 evict_shard: false,
+                lsm_mirror_errors: 0,
             };
         };
 
@@ -2163,6 +2214,7 @@ impl LsmShard {
             .prepared
             .lsn
             .saturating_sub(batch.mutations.len().saturating_sub(1) as u64);
+        let mut mirror_errors = 0u64;
         for (idx, m) in batch.mutations.into_iter().enumerate() {
             let lsn = base_lsn + idx as u64;
             if let Err(err) = apply_and_mirror_wal_op(
@@ -2172,6 +2224,9 @@ impl LsmShard {
                 lsn,
                 &m.op,
             ) {
+                self.lsm_mirror_errors = self.lsm_mirror_errors.saturating_add(1);
+                self.lsm_degraded = true;
+                mirror_errors = mirror_errors.saturating_add(1);
                 eprintln!(
                     "lfsnode: mirror_wal_op_to_lsm failed for shard {} lsn {}: {err}",
                     self.engine.shard_id, lsn
@@ -2192,9 +2247,11 @@ impl LsmShard {
         } else {
             self.rebuild_overlay();
         }
+        let evict_shard = mirror_errors > 0 && self.max_cached_inodes.is_some();
         BatchOutcome {
             replies,
-            evict_shard: false,
+            evict_shard,
+            lsm_mirror_errors: mirror_errors,
         }
     }
 
@@ -2228,6 +2285,7 @@ impl LsmShard {
         BatchOutcome {
             replies,
             evict_shard: true,
+            lsm_mirror_errors: 0,
         }
     }
 

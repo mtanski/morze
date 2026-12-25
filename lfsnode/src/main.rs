@@ -113,6 +113,7 @@ fn main() {
         lanes: cli.lanes.max(1),
         follow_shards: cli.follow,
         use_lsm: true,
+        max_cached_inodes: None,
         auto_split: cli.auto_split,
         wal_checkpoint_bytes: lfsnode::server::DEFAULT_WAL_CHECKPOINT_BYTES,
         metrics_bind: cli.metrics_bind,

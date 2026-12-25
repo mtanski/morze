@@ -30,8 +30,9 @@ pub use metrics::{spawn_metrics_http, LaneMetrics, MetricsRegistry};
 pub use lsm_store::{
     cas_lsm_manifest, decode_dirent_key, decode_inode_key, decode_lsm_manifest, dirent_key,
     dirent_prefix, encode_lsm_manifest, format_protection_spec, inode_key,
-    load_lsm_manifest, lsm_manifest_key, parse_protection_spec, CompactionOutcome,
-    LsmMetadataStore, LsmStoreConfig, KEY_PREFIX_DIRENT, KEY_PREFIX_INODE,
+    legacy_lsm_manifest_key, legacy_lsm_wal_key, load_lsm_manifest, lsm_manifest_key,
+    parse_protection_spec, CompactionOutcome, LsmMetadataStore, LsmStoreConfig, KEY_PREFIX_DIRENT,
+    KEY_PREFIX_INODE,
 };
 pub use model::{
     AppendCommitMode, CompressionMode, DirEntry, DirSettings, FileExtent, FsError,

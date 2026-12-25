@@ -1595,3 +1595,208 @@ fn hot_cache_is_scan_resistant_with_two_bit_clock() {
     );
     assert_eq!(cache.dirent_len(), 4);
 }
+
+#[test]
+fn legacy_lsm_kv_keys_fallback_and_migrate_on_flush() {
+    use lfsnode::lsm_store::{
+        encode_wal_record, legacy_lsm_manifest_key, legacy_lsm_wal_key, LsmWalState, WAL_KIND_PUT,
+    };
+
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 77u64;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let cfg = make_config(shard_id, ProtectionSpec::Replicate { n: 3, w: 2 }, 8);
+    let mut seed = LsmMetadataStore::new(cfg.clone()).expect("create seed store");
+    let inode_a = Inode::new_file(10, 1, InodeMeta::new(0, 0, 0o644, 10), None);
+    seed.put_inode(&inode_a, 1).unwrap();
+    seed.flush(&store, &coord, lease_epoch).unwrap();
+
+    // Move the manifest from the new key to the legacy key and delete the new key.
+    let raw_manifest = coord
+        .kv_get(&lsm_manifest_key(shard_id))
+        .unwrap()
+        .expect("new manifest exists")
+        .value;
+    coord
+        .propose(CnodeCommand::KvTxn {
+            compares: Vec::new(),
+            ops: vec![
+                cnode::KvOp::Put {
+                    key: legacy_lsm_manifest_key(shard_id),
+                    value: raw_manifest,
+                    lease_key: None,
+                },
+                cnode::KvOp::Delete {
+                    key: lsm_manifest_key(shard_id),
+                },
+            ],
+        })
+        .unwrap();
+
+    // Also seed a legacy WAL key with an unflushed inode_b.
+    let wal_chunk = seed.chunk_id_for_wal(0).unwrap();
+    let inode_b = Inode::new_file(11, 1, InodeMeta::new(0, 0, 0o644, 11), None);
+    let wal_val = morze_lfs_proto::disk_codec::encode_inode_packed(&inode_b).unwrap();
+    let wal_frame = encode_wal_record(WAL_KIND_PUT, &inode_key(11), &wal_val);
+    store
+        .put_chunk_protected(META_POOL, wal_chunk, &wal_frame, &cfg.wal_protection)
+        .unwrap();
+    let legacy_wal_state = LsmWalState {
+        chunk_id: wal_chunk,
+        seq: 0,
+    };
+    let legacy_wal_bytes =
+        lfsnode::disk_codec::encode_lsm_wal_state_packed(&legacy_wal_state).unwrap();
+    coord
+        .propose(CnodeCommand::KvTxn {
+            compares: Vec::new(),
+            ops: vec![cnode::KvOp::Put {
+                key: legacy_lsm_wal_key(shard_id),
+                value: legacy_wal_bytes,
+                lease_key: None,
+            }],
+        })
+        .unwrap();
+
+    assert!(coord.kv_get(&lsm_manifest_key(shard_id)).unwrap().is_none());
+    assert!(coord.kv_get(&lsm_wal_key(shard_id)).unwrap().is_none());
+
+    // open_with_wal falls back to both legacy manifest and legacy WAL keys,
+    // keeping manifest_version == 0 for the new primary key.
+    let mut reopened =
+        LsmMetadataStore::open_with_wal(cfg.clone(), &coord, &store).expect("open_with_wal");
+    assert_eq!(reopened.manifest_version(), 0);
+    assert_eq!(reopened.get_inode(&store, 10).unwrap().map(|i| i.id), Some(10));
+    assert_eq!(reopened.get_inode(&store, 11).unwrap().map(|i| i.id), Some(11));
+
+    // Flushing migrates both manifest and WAL state cleanly to the new keys.
+    reopened
+        .flush(&store, &coord, lease_epoch)
+        .expect("migrate flush");
+    assert!(coord.kv_get(&lsm_manifest_key(shard_id)).unwrap().is_some());
+    assert!(coord.kv_get(&lsm_wal_key(shard_id)).unwrap().is_some());
+    assert!(reopened.manifest_version() >= 1);
+
+    let mut post = LsmMetadataStore::open_with_wal(cfg, &coord, &store).expect("reopen new keys");
+    assert_eq!(post.get_inode(&store, 10).unwrap().map(|i| i.id), Some(10));
+    assert_eq!(post.get_inode(&store, 11).unwrap().map(|i| i.id), Some(11));
+}
+
+#[test]
+fn lfs_config_tight_max_cached_inodes_fault_in_degraded_guard_and_bg_compaction() {
+    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let anchor = cnode::wire::Anchor {
+        cluster_uuid: 1,
+        peers: Vec::new(),
+        auth_token: None,
+    };
+    let default_cfg = lfsnode::LfsConfig::new(1, anchor.clone(), bind);
+    assert_eq!(default_cfg.max_cached_inodes, Some(1_000_000));
+    let tight_cfg = default_cfg.with_max_cached_inodes(Some(4));
+    assert_eq!(tight_cfg.max_cached_inodes, Some(4));
+
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 88u64;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let mut lsm_cfg = make_config(shard_id, ProtectionSpec::Replicate { n: 3, w: 2 }, 8);
+    lsm_cfg.memtable_flush_threshold = 8;
+    lsm_cfg.lsm.l0_compaction_trigger = 2;
+    let lsm = LsmMetadataStore::new(lsm_cfg.clone()).expect("create store");
+
+    let mut engine = lfsnode::ShardEngine {
+        shard_id,
+        root_inode: 1,
+        meta_pool_id: META_POOL,
+        leader_lfsnode: 1,
+        lease_epoch,
+        log_writer: None,
+        applied_lsn: 0,
+        next_inode: 2,
+        inode_hi: 100_000,
+        inodes: BTreeMap::new(),
+        dir_entries: BTreeMap::new(),
+    };
+    engine
+        .inodes
+        .insert(1, Inode::new_dir(1, None, InodeMeta::new(0, 0, 0o755, 0), None));
+    let mut shard = lfsnode::LsmShard::new(engine)
+        .with_lsm(lsm)
+        .with_max_cached_inodes(tight_cfg.max_cached_inodes);
+
+    // Populate 20 files across multiple L0 flushes using flush_lsm_memtable_only
+    // (does not compact inline on the lane thread).
+    let mut lsn = 1u64;
+    for i in 0..20u64 {
+        let ino = 2 + i;
+        let name = format!("f_{i:03}");
+        let node = Inode::new_file(ino, 1, InodeMeta::new(0, 0, 0o644, i), None);
+        shard.lsm_mut().unwrap().put_inode(&node, lsn).unwrap();
+        lsn += 1;
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_dirent(1, &name, &DirEntry::Inode(ino), lsn)
+            .unwrap();
+        lsn += 1;
+        shard.engine.inodes.insert(ino, node);
+        shard.engine.dir_entries.insert((1, name), DirEntry::Inode(ino));
+        let _ = shard.flush_lsm_memtable_only(&store, &coord).unwrap();
+    }
+
+    // While memtable has unflushed entries, evict_cold_entries must NOT evict.
+    let extra_ino = 999u64;
+    let extra = Inode::new_file(extra_ino, 1, InodeMeta::new(0, 0, 0o644, 999), None);
+    shard.lsm_mut().unwrap().put_inode(&extra, lsn).unwrap();
+    shard.engine.inodes.insert(extra_ino, extra);
+    assert!(shard.lsm_mut().unwrap().memtable_len() > 0);
+    assert_eq!(shard.evict_cold_entries(), 0);
+
+    // Flush remaining memtable, then verify lsm_degraded blocks eviction.
+    shard
+        .lsm_mut()
+        .unwrap()
+        .flush(&store, &coord, lease_epoch)
+        .unwrap();
+    shard.lsm_degraded = true;
+    assert_eq!(shard.evict_cold_entries(), 0);
+    shard.lsm_degraded = false;
+
+    // Now eviction succeeds down to tight_cfg.max_cached_inodes (4).
+    let evicted = shard.evict_cold_entries();
+    assert!(evicted > 0);
+    assert!(shard.engine.inodes.len() <= 4);
+
+    // Background control-thread compaction handoff: needs_compaction is true,
+    // background store compacts and lane applies the compacted manifest cleanly.
+    assert!(shard.lsm_needs_compaction());
+    let mut bg = LsmMetadataStore::open_from_coord(lsm_cfg, &coord).expect("bg open");
+    let outcomes = bg.compact_all(&store, &coord, lease_epoch).expect("bg compact");
+    assert!(!outcomes.is_empty());
+    shard
+        .lsm_mut()
+        .unwrap()
+        .apply_compacted_manifest(bg.manifest().clone(), bg.manifest_version());
+    assert!(!shard.lsm_needs_compaction());
+
+    // Transparently serve evicted entries via lookup_with_store / stat_with_store / readdir_page_with_store.
+    for i in 0..20u64 {
+        let ino = 2 + i;
+        let name = format!("f_{i:03}");
+        let (st, _) = shard.stat_with_store(ino, &store, 500).expect("stat");
+        assert_eq!(st.id, ino);
+        let (de, _) = shard.lookup_with_store(1, &name, &store, 500).expect("lookup");
+        assert_eq!(de, Some(DirEntry::Inode(ino)));
+    }
+    let (page, has_more, next_cursor) = shard
+        .readdir_page_with_store(1, "f_009", 5, &store, 500)
+        .expect("readdir after cursor");
+    assert_eq!(page.len(), 5);
+    assert_eq!(page[0].0, "f_010");
+    assert_eq!(page[4].0, "f_014");
+    assert!(has_more);
+    assert_eq!(next_cursor, "f_014");
+}

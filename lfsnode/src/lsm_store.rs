@@ -81,9 +81,19 @@ pub fn lsm_manifest_key(shard_id: FsShardId) -> String {
     format!("fs/lsm_manifests/{shard_id}")
 }
 
+/// Legacy `cnode` KV key storing the binary-encoded [`LsmManifest`] for `shard_id`.
+pub fn legacy_lsm_manifest_key(shard_id: FsShardId) -> String {
+    format!("fs/shards/{shard_id}/lsm_manifest")
+}
+
 /// `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
 pub fn lsm_wal_key(shard_id: FsShardId) -> String {
     format!("fs/lsm_wal/{shard_id}")
+}
+
+/// Legacy `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
+pub fn legacy_lsm_wal_key(shard_id: FsShardId) -> String {
+    format!("fs/shards/{shard_id}/lsm_wal")
 }
 
 /// Metadata persisted in `cnode` KV at [`lsm_wal_key`] identifying the active WAL chunk.
@@ -222,13 +232,21 @@ pub fn decode_wal_records(bytes: &[u8]) -> Result<Vec<LsmWalRecord>, FsError> {
 }
 
 /// Load a shard's active [`LsmWalState`] from `cnode` KV (or `None` if unset).
+/// Falls back to [`legacy_lsm_wal_key`] if the primary key is absent.
 pub fn load_lsm_wal_state(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LsmWalState>, FsError> {
     let key = lsm_wal_key(shard_id);
-    let Some(entry) = coord.kv_get(&key)? else {
-        return Ok(None);
+    let entry = match coord.kv_get(&key)? {
+        Some(e) => e,
+        None => {
+            let legacy = legacy_lsm_wal_key(shard_id);
+            let Some(e) = coord.kv_get(&legacy)? else {
+                return Ok(None);
+            };
+            e
+        }
     };
     crate::disk_codec::decode_lsm_wal_state_packed(&entry.value)
         .map(Some)
@@ -413,15 +431,30 @@ pub fn decode_lsm_manifest(bytes: &[u8]) -> Result<LsmManifest, FsError> {
 }
 
 /// Load a shard's [`LsmManifest`] from `cnode` KV (or `None` if unset).
+/// Falls back to [`legacy_lsm_manifest_key`] if the primary key is absent.
 pub fn load_lsm_manifest(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LsmManifest>, FsError> {
+    Ok(load_lsm_manifest_with_version(coord, shard_id)?.map(|(m, _)| m))
+}
+
+/// Load a shard's [`LsmManifest`] and KV version for the primary key.
+/// When falling back to [`legacy_lsm_manifest_key`], returns version `0` so the
+/// next CAS write creates the new primary key cleanly without version mismatch.
+fn load_lsm_manifest_with_version(
+    coord: &dyn CoordClient,
+    shard_id: FsShardId,
+) -> Result<Option<(LsmManifest, u64)>, FsError> {
     let key = lsm_manifest_key(shard_id);
-    let Some(entry) = coord.kv_get(&key)? else {
-        return Ok(None);
-    };
-    decode_lsm_manifest(&entry.value).map(Some)
+    if let Some(entry) = coord.kv_get(&key)? {
+        return decode_lsm_manifest(&entry.value).map(|m| Some((m, entry.version)));
+    }
+    let legacy = legacy_lsm_manifest_key(shard_id);
+    if let Some(entry) = coord.kv_get(&legacy)? {
+        return decode_lsm_manifest(&entry.value).map(|m| Some((m, 0)));
+    }
+    Ok(None)
 }
 
 /// Atomically CAS a shard's [`LsmManifest`] under the shard's `lease_epoch`.
@@ -542,6 +575,7 @@ pub struct LsmMetadataStore {
     max_fetch_steps: usize,
     active_wal: Option<LsmWalState>,
     wal_buf: Vec<u8>,
+    manifest_version: u64,
 }
 
 impl LsmMetadataStore {
@@ -555,6 +589,7 @@ impl LsmMetadataStore {
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
             active_wal: None,
             wal_buf: Vec::new(),
+            manifest_version: 0,
         })
     }
 
@@ -568,21 +603,24 @@ impl LsmMetadataStore {
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
             active_wal: None,
             wal_buf: Vec::new(),
+            manifest_version: 0,
         })
     }
 
     /// Load the shard's [`LsmManifest`] from `cnode` (or start empty if unset).
+    /// Falls back to legacy KV keys if the new keys are absent, keeping
+    /// `manifest_version = 0` so the next CAS write migrates cleanly.
     pub fn open_from_coord(
         config: LsmStoreConfig,
         coord: &dyn CoordClient,
     ) -> Result<Self, FsError> {
         config.validate()?;
         let _map = coord.get_map()?;
-        let manifest = load_lsm_manifest(coord, config.shard_id)?;
+        let manifest_with_ver = load_lsm_manifest_with_version(coord, config.shard_id)?;
         let active_wal = load_lsm_wal_state(coord, config.shard_id)?;
-        let engine = match manifest {
-            Some(m) => LsmEngine::open(config.lsm.clone(), m),
-            None => LsmEngine::new(config.lsm.clone()),
+        let (engine, manifest_version) = match manifest_with_ver {
+            Some((m, ver)) => (LsmEngine::open(config.lsm.clone(), m), ver),
+            None => (LsmEngine::new(config.lsm.clone()), 0),
         };
         Ok(Self {
             config,
@@ -590,6 +628,7 @@ impl LsmMetadataStore {
             max_fetch_steps: DEFAULT_MAX_FETCH_STEPS,
             active_wal,
             wal_buf: Vec::new(),
+            manifest_version,
         })
     }
 
@@ -668,6 +707,47 @@ impl LsmMetadataStore {
     /// Current manifest snapshot.
     pub fn manifest(&self) -> &LsmManifest {
         self.engine.manifest()
+    }
+
+    /// Current manifest KV version tracked for the primary manifest key.
+    pub fn manifest_version(&self) -> u64 {
+        self.manifest_version
+    }
+
+    /// Total number of unflushed entries/tables pending in the memtable.
+    pub fn memtable_len(&self) -> usize {
+        self.engine
+            .active_memtable_len()
+            .saturating_add(self.engine.frozen_memtable_count())
+    }
+
+    /// Return `true` when `LsmEngine` has an eligible compaction job.
+    pub fn needs_compaction(&self) -> bool {
+        self.engine.pick_compaction().is_some()
+    }
+
+    /// Install a compacted manifest produced by the background control thread
+    /// if its version is newer than the locally installed manifest version.
+    pub fn apply_compacted_manifest(&mut self, manifest: LsmManifest, version: u64) {
+        if version <= self.manifest_version {
+            return;
+        }
+        let new_ids: BTreeSet<u64> = manifest
+            .levels
+            .iter()
+            .flat_map(|lvl| lvl.iter().map(|m| m.sst_id))
+            .collect();
+        let obsolete: Vec<SstMeta> = self
+            .engine
+            .manifest()
+            .levels
+            .iter()
+            .flat_map(|lvl| lvl.iter())
+            .filter(|m| !new_ids.contains(&m.sst_id))
+            .cloned()
+            .collect();
+        self.engine.commit_compaction(manifest, &obsolete);
+        self.manifest_version = version;
     }
 
     /// Borrow the bounded LRU block cache.
@@ -1198,6 +1278,21 @@ impl LsmMetadataStore {
             && self.engine.active_memtable_len() >= self.config.memtable_flush_threshold
     }
 
+    /// Flush the active MemTable if it has reached `memtable_flush_threshold`
+    /// WITHOUT running compaction (for lane threads offloading compaction to
+    /// the background control thread).
+    pub fn flush_memtable_no_compact(
+        &mut self,
+        store: &dyn ShardStore,
+        coord: &dyn CoordClient,
+        lease_epoch: u64,
+    ) -> Result<Option<SstMeta>, FsError> {
+        if !self.should_flush() {
+            return Ok(None);
+        }
+        self.flush(store, coord, lease_epoch)
+    }
+
     /// Flush the active MemTable if it has reached `memtable_flush_threshold`,
     /// and automatically run compaction when L0 reaches `l0_compaction_trigger`.
     pub fn flush_if_needed(
@@ -1256,6 +1351,7 @@ impl LsmMetadataStore {
             }
 
             self.engine.commit_flush(meta.clone(), checkpoint_lsn);
+            self.manifest_version = self.manifest_version.saturating_add(1);
             last_meta = Some(meta);
         }
 
@@ -1435,6 +1531,7 @@ impl LsmMetadataStore {
 
         self.engine
             .commit_compaction(final_manifest.clone(), &result.obsolete_ssts);
+        self.manifest_version = self.manifest_version.saturating_add(1);
 
         // Best-effort deletion of obsolete SST chunks strictly after the new manifest
         // is durably committed via CAS.

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::ClusterMap;
 use cnode::wire::Anchor;
-use cnode::{ChunkId, CnodeCommand, KvOp};
+use cnode::{ChunkId, CnodeCommand, KvOp, PoolId};
+use morze_lsm::LsmManifest;
 use morze_snode_client::{
     AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
     CODE_SEALED, CODE_STALE_EPOCH,
@@ -155,6 +156,9 @@ impl DedupeCache {
 /// Default active WAL segment size threshold that triggers an automatic checkpoint.
 pub const DEFAULT_WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Default maximum number of clean inodes kept in RAM per shard when LSM is enabled.
+pub const DEFAULT_MAX_CACHED_INODES: usize = 1_000_000;
+
 /// Configuration for spawning an [`LfsServer`].
 #[derive(Debug, Clone)]
 pub struct LfsConfig {
@@ -165,6 +169,7 @@ pub struct LfsConfig {
     pub lanes: usize,
     pub follow_shards: bool,
     pub use_lsm: bool,
+    pub max_cached_inodes: Option<usize>,
     pub auto_split: bool,
     pub wal_checkpoint_bytes: u64,
     pub metrics_bind: Option<SocketAddr>,
@@ -182,6 +187,7 @@ impl LfsConfig {
             lanes: 1,
             follow_shards: false,
             use_lsm: true,
+            max_cached_inodes: None,
             auto_split: false,
             wal_checkpoint_bytes: DEFAULT_WAL_CHECKPOINT_BYTES,
             metrics_bind: None,
@@ -202,6 +208,11 @@ impl LfsConfig {
 
     pub fn with_use_lsm(mut self, use_lsm: bool) -> Self {
         self.use_lsm = use_lsm;
+        self
+    }
+
+    pub fn with_max_cached_inodes(mut self, cap: Option<usize>) -> Self {
+        self.max_cached_inodes = cap;
         self
     }
 
@@ -291,6 +302,12 @@ enum ControlCmd {
         lane_id: usize,
         ops_total: u64,
     },
+    CompactLsm {
+        lane_id: usize,
+        shard_id: FsShardId,
+        meta_pool_id: PoolId,
+        lease_epoch: u64,
+    },
     Shutdown,
 }
 
@@ -307,6 +324,10 @@ enum ControlEvent {
     StandbyRemove(FsShardId),
     ClusterMap(ClusterMap),
     LaneLoads(Vec<u64>),
+    LsmCompacted {
+        shard_id: FsShardId,
+        manifest: Option<(LsmManifest, u64)>,
+    },
 }
 
 enum ForwardedMsg {
@@ -415,6 +436,7 @@ struct LaneState {
     num_lanes: usize,
     lease_ttl_ms: u64,
     use_lsm: bool,
+    max_cached_inodes: Option<usize>,
     auto_split: bool,
     wal_checkpoint_bytes: u64,
     local_addr: SocketAddr,
@@ -724,6 +746,7 @@ impl LaneState {
                                 self.send_reply(target, reply, now);
                             }
                         }
+                        self.drain_pending_admin(shard_id, now);
                     }
                     ControlEvent::ClusterMap(map) => {
                         self.snode_async.update_map(map);
@@ -748,6 +771,16 @@ impl LaneState {
                     }
                     ControlEvent::LaneLoads(loads) => {
                         self.lane_loads = loads;
+                    }
+                    ControlEvent::LsmCompacted { shard_id, manifest } => {
+                        if let Some(shard) = self.shards.get_mut(&shard_id) {
+                            shard.compact_inflight = false;
+                            if let Some((m, v)) = manifest {
+                                if let Some(lsm) = shard.lsm_mut() {
+                                    lsm.apply_compacted_manifest(m, v);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -823,6 +856,10 @@ impl LaneState {
             }
         };
 
+        for _ in 0..outcome.lsm_mirror_errors {
+            self.metrics.inc_lsm_mirror_errors();
+        }
+
         let mut replies = std::mem::take(&mut outcome.replies);
         for (target, reply) in replies.drain(..) {
             self.send_reply(target, reply, now);
@@ -835,11 +872,35 @@ impl LaneState {
             return;
         }
 
+        let mut compact_cmd = None;
+        let mut stale_lease = false;
         if let Some(shard) = self.shards.get_mut(&shard_id) {
             shard.reclaim_replies(replies);
             if shard.lsm_should_flush() {
-                let _ = shard.flush_lsm_if_needed(&self.store, &self.coord);
+                if let Err(FsError::StaleLease(_)) =
+                    shard.flush_lsm_memtable_only(&self.store, &self.coord)
+                {
+                    stale_lease = true;
+                }
             }
+            if !stale_lease && shard.lsm_needs_compaction() && !shard.compact_inflight {
+                shard.compact_inflight = true;
+                compact_cmd = Some(ControlCmd::CompactLsm {
+                    lane_id: self.lane_id,
+                    shard_id,
+                    meta_pool_id: shard.engine.meta_pool_id,
+                    lease_epoch: shard.engine.lease_epoch,
+                });
+            }
+        }
+        if stale_lease {
+            self.shards.remove(&shard_id);
+            self.push_ctrl_cmd(ControlCmd::UntrackShard { shard_id }, true);
+            self.drain_pending_admin(shard_id, now);
+            return;
+        }
+        if let Some(cmd) = compact_cmd {
+            self.push_ctrl_cmd(cmd, true);
         }
 
         let need_ckpt = self.wal_checkpoint_bytes > 0
@@ -849,11 +910,38 @@ impl LaneState {
                 .is_some_and(|s| s.engine.active_wal_offset() >= self.wal_checkpoint_bytes);
         if need_ckpt {
             let ckpt_chunk = self.next_chunk_id();
+            let mut ckpt_compact_cmd = None;
+            let mut ckpt_stale = false;
             if let Some(shard) = self.shards.get_mut(&shard_id) {
-                let _ = shard
-                    .engine
-                    .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store);
-                let _ = shard.flush_lsm_if_needed(&self.store, &self.coord);
+                if let Err(FsError::StaleLease(_)) =
+                    shard
+                        .engine
+                        .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)
+                {
+                    ckpt_stale = true;
+                } else if let Err(FsError::StaleLease(_)) =
+                    shard.flush_lsm_memtable_only(&self.store, &self.coord)
+                {
+                    ckpt_stale = true;
+                }
+                if !ckpt_stale && shard.lsm_needs_compaction() && !shard.compact_inflight {
+                    shard.compact_inflight = true;
+                    ckpt_compact_cmd = Some(ControlCmd::CompactLsm {
+                        lane_id: self.lane_id,
+                        shard_id,
+                        meta_pool_id: shard.engine.meta_pool_id,
+                        lease_epoch: shard.engine.lease_epoch,
+                    });
+                }
+            }
+            if ckpt_stale {
+                self.shards.remove(&shard_id);
+                self.push_ctrl_cmd(ControlCmd::UntrackShard { shard_id }, true);
+                self.drain_pending_admin(shard_id, now);
+                return;
+            }
+            if let Some(cmd) = ckpt_compact_cmd {
+                self.push_ctrl_cmd(cmd, true);
             }
         }
 
@@ -1073,7 +1161,7 @@ impl LaneState {
             let mut lsm_shard = LsmShard::new(engine);
             if self.use_lsm {
                 let lsm_cfg = LsmStoreConfig::new(shard_id, meta_pool_id);
-                let lsm = match LsmMetadataStore::open_from_coord(lsm_cfg, &self.coord) {
+                let lsm = match LsmMetadataStore::open_with_wal(lsm_cfg, &self.coord, &self.store) {
                     Ok(lsm) => lsm,
                     Err(e) => {
                         self.best_effort_release_lease(shard_id, Some(lease_epoch));
@@ -1081,6 +1169,9 @@ impl LaneState {
                     }
                 };
                 lsm_shard = lsm_shard.with_lsm(lsm);
+                if let Some(cap) = self.max_cached_inodes {
+                    lsm_shard = lsm_shard.with_max_cached_inodes(Some(cap));
+                }
             }
             self.shards.insert(shard_id, lsm_shard);
             self.push_ctrl_cmd(
@@ -1222,30 +1313,65 @@ impl LaneState {
         };
 
         match req {
-            // Lock-free, zero-I/O hot-cache reads execute immediately even while WAL is in flight.
+            // Lock-free, zero-I/O hot-cache reads (faulting from LSM SSTs only on cold miss).
             FsRequest::Lookup { parent, name, .. } => {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
-                let (entry, hit) = shard.lookup_cached_hit(parent, &name, now);
-                if hit {
-                    self.metrics.inc_hot_cache_hits();
+                let reply = if self.use_lsm {
+                    match shard.lookup_with_store(parent, &name, &self.store, now) {
+                        Ok((entry, hit)) => {
+                            if hit {
+                                self.metrics.inc_hot_cache_hits();
+                            } else {
+                                self.metrics.inc_hot_cache_misses();
+                            }
+                            Reply::ok(FsResponse::Lookup(entry).to_capnp())
+                        }
+                        Err(e) => {
+                            self.metrics.inc_hot_cache_misses();
+                            Self::err_to_reply(e)
+                        }
+                    }
                 } else {
-                    self.metrics.inc_hot_cache_misses();
-                }
-                self.send_reply(target, Reply::ok(FsResponse::Lookup(entry).to_capnp()), now);
+                    let (entry, hit) = shard.lookup_cached_hit(parent, &name, now);
+                    if hit {
+                        self.metrics.inc_hot_cache_hits();
+                    } else {
+                        self.metrics.inc_hot_cache_misses();
+                    }
+                    Reply::ok(FsResponse::Lookup(entry).to_capnp())
+                };
+                self.send_reply(target, reply, now);
             }
             FsRequest::Stat { inode, .. } => {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
-                let (res, hit) = shard.stat_cached_hit(inode, now);
-                if hit {
-                    self.metrics.inc_hot_cache_hits();
+                let reply = if self.use_lsm {
+                    match shard.stat_with_store(inode, &self.store, now) {
+                        Ok((ino, hit)) => {
+                            if hit {
+                                self.metrics.inc_hot_cache_hits();
+                            } else {
+                                self.metrics.inc_hot_cache_misses();
+                            }
+                            Reply::ok(FsResponse::Stat(ino).to_capnp())
+                        }
+                        Err(e) => {
+                            self.metrics.inc_hot_cache_misses();
+                            Self::err_to_reply(e)
+                        }
+                    }
                 } else {
-                    self.metrics.inc_hot_cache_misses();
-                }
-                let reply = match res {
-                    Ok(ino) => Reply::ok(FsResponse::Stat(ino).to_capnp()),
-                    Err(e) => Self::err_to_reply(e),
+                    let (res, hit) = shard.stat_cached_hit(inode, now);
+                    if hit {
+                        self.metrics.inc_hot_cache_hits();
+                    } else {
+                        self.metrics.inc_hot_cache_misses();
+                    }
+                    match res {
+                        Ok(ino) => Reply::ok(FsResponse::Stat(ino).to_capnp()),
+                        Err(e) => Self::err_to_reply(e),
+                    }
                 };
                 self.send_reply(target, reply, now);
             }
@@ -1257,7 +1383,12 @@ impl LaneState {
             } => {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
-                let reply = match shard.readdir_page_cached(dir, &cursor, limit, now) {
+                let res = if self.use_lsm {
+                    shard.readdir_page_with_store(dir, &cursor, limit, &self.store, now)
+                } else {
+                    shard.readdir_page_cached(dir, &cursor, limit, now)
+                };
+                let reply = match res {
                     Ok((entries, has_more, next_cursor)) => Reply::ok(
                         FsResponse::Readdir {
                             entries,
@@ -1413,7 +1544,10 @@ impl LaneState {
             } => {
                 let reply = match self.shards.get_mut(&shard_id) {
                     Some(shard) => match shard.engine.prepare_merge(parent_shard_id, &self.coord) {
-                        Ok(snap) => Reply::ok(FsResponse::PrepareMerge(snap.into()).to_capnp()),
+                        Ok(snap) => {
+                            shard.frozen = true;
+                            Reply::ok(FsResponse::PrepareMerge(snap.into()).to_capnp())
+                        }
                         Err(e) => Self::err_to_reply(e),
                     },
                     None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
@@ -1594,7 +1728,7 @@ impl LfsServer {
         let lease_renew_interval =
             Duration::from_millis(lease_renew_interval_ms(lease_ttl_ms, node_id));
         let follow_shards = config.follow_shards;
-        let ctrl_store = if follow_shards {
+        let ctrl_store = if follow_shards || config.use_lsm {
             Some(
                 SnodeShardStore::from_anchor(&config.anchor)
                     .map_err(|e| io::Error::other(e.to_string()))?,
@@ -1686,6 +1820,57 @@ impl LfsServer {
                                     {
                                         lane_loads[lane_id] = ops_total;
                                         loads_changed = true;
+                                    }
+                                }
+                                ControlCmd::CompactLsm {
+                                    lane_id,
+                                    shard_id,
+                                    meta_pool_id,
+                                    lease_epoch,
+                                } => {
+                                    let manifest = if let Some(ref store) = ctrl_store {
+                                        let cfg = LsmStoreConfig::new(shard_id, meta_pool_id);
+                                        match LsmMetadataStore::open_from_coord(cfg, &ctrl_coord) {
+                                            Ok(mut lsm) => {
+                                                match lsm.compact_all(
+                                                    store,
+                                                    &ctrl_coord,
+                                                    lease_epoch,
+                                                ) {
+                                                    Ok(outcomes) if !outcomes.is_empty() => Some((
+                                                        lsm.manifest().clone(),
+                                                        lsm.manifest_version(),
+                                                    )),
+                                                    Ok(_) => None,
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "lfsnode-{node_id}-ctrl: background LSM compaction failed for shard {shard_id}: {err}"
+                                                        );
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "lfsnode-{node_id}-ctrl: open_from_coord failed for shard {shard_id} compaction: {err}"
+                                                );
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let evt = ControlEvent::LsmCompacted { shard_id, manifest };
+                                    if let Some(tx) = ctrl_evt_txs.get_mut(lane_id) {
+                                        if pending_evts[lane_id].is_empty() {
+                                            if let Err(rtrb::PushError::Full(returned)) =
+                                                tx.push(evt)
+                                            {
+                                                pending_evts[lane_id].push_back(returned);
+                                            }
+                                        } else {
+                                            pending_evts[lane_id].push_back(evt);
+                                        }
                                     }
                                 }
                                 ControlCmd::Shutdown => {
@@ -1920,6 +2105,7 @@ impl LfsServer {
                 num_lanes,
                 lease_ttl_ms: config.lease_ttl_ms,
                 use_lsm: config.use_lsm,
+                max_cached_inodes: config.max_cached_inodes,
                 auto_split: config.auto_split,
                 wal_checkpoint_bytes: config.wal_checkpoint_bytes,
                 local_addr,
