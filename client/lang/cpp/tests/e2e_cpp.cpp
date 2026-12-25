@@ -49,6 +49,23 @@ uint16_t pick_free_udp_port() {
 }
 
 std::string find_bin(const char* name) {
+    const char* env_key = nullptr;
+    if (std::strcmp(name, "cnode") == 0) {
+        env_key = "MORZE_CNODE_BIN";
+    } else if (std::strcmp(name, "snode") == 0) {
+        env_key = "MORZE_SNODE_BIN";
+    } else if (std::strcmp(name, "lfsnode") == 0) {
+        env_key = "MORZE_LFSNODE_BIN";
+    } else if (std::strcmp(name, "morze-ctl") == 0) {
+        env_key = "MORZE_CTL_BIN";
+    }
+    if (env_key != nullptr) {
+        if (const char* p = std::getenv(env_key); p != nullptr && p[0] != '\0') {
+            if (::access(p, X_OK) == 0) {
+                return p;
+            }
+        }
+    }
     for (const char* prefix : {"target/release/", "../../../target/release/"}) {
         std::string p = std::string(prefix) + name;
         if (::access(p.c_str(), X_OK) == 0) {

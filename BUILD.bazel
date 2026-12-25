@@ -76,3 +76,27 @@ alias(
     name = "morze-ctl",
     actual = "//client/morze-ctl:morze-ctl",
 )
+
+test_suite(
+    name = "e2e",
+    tags = ["manual"],
+    tests = [
+        "//blocks/log:e2e_log",
+        "//blocks/log:sim_log",
+        "//blocks/rdma:rdma_tests",
+        "//client/fs:e2e_fs",
+        "//client/fs:e2e_log_layer2",
+        "//client/lang/cpp:e2e_cpp",
+        "//client/lang/go:morze_test",
+        "//client/lang/python:test_morze",
+        "//client/snode:async_client",
+        "//client/snode:e2e_ec",
+        "//client/snode:e2e_replicated",
+        "//client/tikv-adapter:e2e_raft_engine",
+        "//cnode:cluster_raft_test",
+        "//lfsnode:lsm_store_tests",
+        "//rnode:e2e_repair_test",
+        "//rnode:sim_repair_test",
+        "//snode:rdma_lane_tests",
+    ],
+)

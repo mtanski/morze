@@ -48,7 +48,9 @@ morze_integration_test(
     name = "crash_safety",
     srcs = ["tests/crash_safety.rs"],
     aliases = _TIKV_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _TIKV_TEST_DEPS,
 )
 
@@ -56,7 +58,9 @@ morze_integration_test(
     name = "e2e_raft_engine",
     srcs = ["tests/e2e_raft_engine.rs"],
     aliases = _TIKV_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _TIKV_TEST_DEPS,
 )
 

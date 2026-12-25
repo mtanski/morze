@@ -30,6 +30,29 @@ func pickFreeUDPPort(tb testing.TB) int {
 
 func findBin(tb testing.TB, name string) string {
 	tb.Helper()
+	var envKey string
+	switch name {
+	case "cnode":
+		envKey = "MORZE_CNODE_BIN"
+	case "snode":
+		envKey = "MORZE_SNODE_BIN"
+	case "lfsnode":
+		envKey = "MORZE_LFSNODE_BIN"
+	case "morze-ctl":
+		envKey = "MORZE_CTL_BIN"
+	}
+	if envKey != "" {
+		if p := os.Getenv(envKey); p != "" {
+			for _, candidate := range []string{p, filepath.Join("..", "..", "..", p)} {
+				if info, err := os.Stat(candidate); err == nil && info.Mode()&0o111 != 0 {
+					if abs, err := filepath.Abs(candidate); err == nil {
+						return abs
+					}
+					return candidate
+				}
+			}
+		}
+	}
 	for _, prefix := range []string{"../../../target/release/", "target/release/"} {
 		p := filepath.Join(prefix, name)
 		if info, err := os.Stat(p); err == nil && info.Mode()&0o111 != 0 {

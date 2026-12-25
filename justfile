@@ -79,6 +79,11 @@ model *ARGS:
 validate:
     bash models/shinkansen/validate.sh
 
+# Pre-push validation: all unit tests + full E2E/RDMA/client matrix via Bazel.
+prepush:
+    bash scripts/capped.sh -m 6G -- bazel test //...
+    bash scripts/capped.sh -m 6G -- bazel test --config=e2e //:e2e
+
 # Remove build artifacts: the shared target dir (keeps the model and node_modules).
 clean:
     rm -rf "{{CARGO_TARGET_DIR}}"

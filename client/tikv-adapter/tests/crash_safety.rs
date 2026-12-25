@@ -61,6 +61,19 @@ fn free_udp_port() -> u16 {
 }
 
 fn bin_path(name: &str) -> PathBuf {
+    let key = format!("MORZE_{}_BIN", name.to_uppercase().replace('-', "_"));
+    if let Ok(p) = std::env::var(&key) {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if name == "morze-ctl" {
+        if let Ok(p) = std::env::var("MORZE_CTL_BIN") {
+            if !p.is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     repo_root.join("target").join("release").join(name)
