@@ -6,6 +6,7 @@ pub mod codec;
 pub mod reencode;
 pub mod stripe;
 pub mod tamo_barg;
+pub mod ulrc;
 
 pub use calc::{
     calculate, format_nines, CalcReport, CalcScheme, FaultKind, FaultLayer, LayerDurabilityReport,
@@ -20,3 +21,4 @@ pub use stripe::{
     unpack_stripe, ShardHeader, MZEC_HEADER_LEN, MZEC_MAGIC, MZEC_VERSION,
 };
 pub use tamo_barg::TamoBargCodec;
+pub use ulrc::UniformCauchyLrcCodec;

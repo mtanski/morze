@@ -27,6 +27,13 @@ pub enum EcError {
         r_loc: u8,
         reason: &'static str,
     },
+    #[error("invalid Uniform Cauchy LRC parameters k={k}, l={l}, g={g}: {reason}")]
+    InvalidUlrcParams {
+        k: u8,
+        l: u8,
+        g: u8,
+        reason: &'static str,
+    },
     #[error("shard count mismatch: expected {expected}, got {got}")]
     ShardCountMismatch { expected: usize, got: usize },
     #[error("shard length mismatch: expected {expected}, got {got}")]
@@ -55,6 +62,7 @@ pub enum EcError {
 pub enum EcScheme {
     Rs { k: u8, m: u8 },
     TamoBarg { n: u8, k: u8, r_loc: u8 },
+    UniformLrc { k: u8, l: u8, g: u8 },
 }
 
 /// Plan describing which helper shards are needed to repair one target shard.

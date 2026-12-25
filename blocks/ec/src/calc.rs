@@ -26,6 +26,10 @@ pub enum CalcScheme {
     /// Total `n` shards partitioned into `n / (r_loc + 1)` disjoint local repair
     /// groups of size `r_loc + 1`, encoding `k` data shards.
     TamoBarg { n: u8, k: u8, r_loc: u8 },
+    /// Uniform Cauchy Locally Repairable Code (Kadekodi et al., FAST '23) over GF(2^8).
+    /// Distributes all `k + g` data and global parity shards evenly across `l`
+    /// local groups, each protected by 1 pure-XOR local parity. Total shards = `k + l + g`.
+    UniformLrc { k: u8, l: u8, g: u8 },
 }
 
 impl CalcScheme {
@@ -36,6 +40,7 @@ impl CalcScheme {
     /// - Reed-Solomon: `rs:5:2`, `5+2`
     /// - LRC: `lrc:32:2:2`, `32+2+2`
     /// - Tamo-Barg LRC: `tb:165:145:14`
+    /// - Uniform Cauchy LRC: `ulrc:32:4:4`
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -67,6 +72,17 @@ impl CalcScheme {
                 ));
             }
             CalcScheme::Lrc { k, l, r }
+        } else if let Some(rest) = lower.strip_prefix("ulrc:") {
+            let mut parts = rest.split(':');
+            let k = parse_u8(parts.next(), "k", trimmed)?;
+            let l = parse_u8(parts.next(), "l", trimmed)?;
+            let g = parse_u8(parts.next(), "g", trimmed)?;
+            if parts.next().is_some() {
+                return Err(format!(
+                    "invalid ulrc scheme '{trimmed}': expected ulrc:<k>:<l>:<g>"
+                ));
+            }
+            CalcScheme::UniformLrc { k, l, g }
         } else if let Some(rest) = lower.strip_prefix("tb:") {
             let mut parts = rest.split(':');
             let n = parse_u8(parts.next(), "n", trimmed)?;
@@ -108,7 +124,7 @@ impl CalcScheme {
             }
         } else {
             return Err(format!(
-                "invalid scheme '{trimmed}': expected rep:N:W, N/W, rs:K:M, K+M, lrc:K:L:R, K+L+R, or tb:N:K:R"
+                "invalid scheme '{trimmed}': expected rep:N:W, N/W, rs:K:M, K+M, lrc:K:L:R, K+L+R, ulrc:K:L:G, or tb:N:K:R"
             ));
         };
 
@@ -148,6 +164,23 @@ impl CalcScheme {
                     return Err(format!(
                         "LRC total shards k+l+r={total} exceeds GF(2^8) limit 255"
                     ));
+                }
+            }
+            CalcScheme::UniformLrc { k, l, g } => {
+                if k == 0 || g == 0 {
+                    return Err("ULRC requires k >= 1 and g >= 1".to_string());
+                }
+                if l < 2 {
+                    return Err("ULRC requires l >= 2".to_string());
+                }
+                let total = k as u16 + l as u16 + g as u16;
+                if total > 255 {
+                    return Err(format!(
+                        "ULRC total shards k+l+g={total} exceeds GF(2^8) limit 255"
+                    ));
+                }
+                if (k as usize) + (g as usize) < (l as usize) {
+                    return Err(format!("ULRC requires k+g >= l (got k={k}, g={g}, l={l})"));
                 }
             }
             CalcScheme::TamoBarg { n, k, r_loc } => {
@@ -194,6 +227,7 @@ impl CalcScheme {
             CalcScheme::Replicate { .. } => 1,
             CalcScheme::Rs { k, .. }
             | CalcScheme::Lrc { k, .. }
+            | CalcScheme::UniformLrc { k, .. }
             | CalcScheme::TamoBarg { k, .. } => k as u32,
         }
     }
@@ -204,6 +238,7 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => n as u32,
             CalcScheme::Rs { k, m } => k as u32 + m as u32,
             CalcScheme::Lrc { k, l, r } => k as u32 + l as u32 + r as u32,
+            CalcScheme::UniformLrc { k, l, g } => k as u32 + l as u32 + g as u32,
             CalcScheme::TamoBarg { n, .. } => n as u32,
         }
     }
@@ -214,6 +249,13 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => (n - 1) as u32,
             CalcScheme::Rs { m, .. } => m as u32,
             CalcScheme::Lrc { r, .. } => r as u32 + 1,
+            CalcScheme::UniformLrc { l, g, .. } => {
+                if l >= 2 {
+                    g as u32 + 1
+                } else {
+                    g as u32
+                }
+            }
             CalcScheme::TamoBarg { n, k, r_loc } => {
                 let d_min = (n as i32) - (k as i32) - (k as u32).div_ceil(r_loc as u32) as i32 + 2;
                 (d_min - 1).max(0) as u32
@@ -227,6 +269,7 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => (n - 1) as u32,
             CalcScheme::Rs { m, .. } => m as u32,
             CalcScheme::Lrc { l, r, .. } => l as u32 + r as u32,
+            CalcScheme::UniformLrc { l, g, .. } => l as u32 + g as u32,
             CalcScheme::TamoBarg { n, k, .. } => (n as u32).saturating_sub(k as u32),
         }
     }
@@ -236,6 +279,7 @@ impl CalcScheme {
     pub fn local_group_data_shards(&self) -> Option<u32> {
         match *self {
             CalcScheme::Lrc { k, l, .. } => Some((k as u32).div_ceil(l as u32)),
+            CalcScheme::UniformLrc { k, l, g } => Some((k as u32 + g as u32).div_ceil(l as u32)),
             CalcScheme::TamoBarg { r_loc, .. } => Some(r_loc as u32),
             _ => None,
         }
@@ -248,6 +292,7 @@ impl fmt::Display for CalcScheme {
             CalcScheme::Replicate { n, w } => write!(f, "rep:{n}:{w}"),
             CalcScheme::Rs { k, m } => write!(f, "rs:{k}:{m}"),
             CalcScheme::Lrc { k, l, r } => write!(f, "lrc:{k}:{l}:{r}"),
+            CalcScheme::UniformLrc { k, l, g } => write!(f, "ulrc:{k}:{l}:{g}"),
             CalcScheme::TamoBarg { n, k, r_loc } => write!(f, "tb:{n}:{k}:{r_loc}"),
         }
     }
@@ -505,7 +550,10 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
     let storage_overhead = total_shards as f64 / data_shards as f64;
     let effective_storage_overhead = match scheme {
         CalcScheme::Replicate { .. } => storage_overhead,
-        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } | CalcScheme::TamoBarg { .. } => {
+        CalcScheme::Rs { .. }
+        | CalcScheme::Lrc { .. }
+        | CalcScheme::UniformLrc { .. }
+        | CalcScheme::TamoBarg { .. } => {
             if topo.chunk_bytes > 0 {
                 let header_overhead =
                     (total_shards as f64 * MZEC_HEADER_LEN as f64) / topo.chunk_bytes as f64;
@@ -526,6 +574,7 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
         CalcScheme::Replicate { .. } => 1.0,
         CalcScheme::Rs { k, .. } => k as f64,
         CalcScheme::Lrc { k, l, .. } => (k as u32).div_ceil(l as u32) as f64,
+        CalcScheme::UniformLrc { k, l, g } => (k as u32 + g as u32).div_ceil(l as u32) as f64,
         CalcScheme::TamoBarg { r_loc, .. } => r_loc as f64,
     };
     let single_shard_repair_amp = degraded_point_read_amp;
@@ -547,6 +596,13 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
             let local_ok = (1.0 - p).powi(g as i32);
             (1.0 - p) * 1.0 + p * (local_ok * gf + (1.0 - local_ok) * kf)
         }
+        CalcScheme::UniformLrc { k, l, g } => {
+            let grp = (k as u32 + g as u32).div_ceil(l as u32);
+            let gf = grp as f64;
+            let kf = k as f64;
+            let local_ok = (1.0 - p).powi(grp as i32);
+            (1.0 - p) * 1.0 + p * (local_ok * gf + (1.0 - local_ok) * kf)
+        }
         CalcScheme::TamoBarg { k, r_loc, .. } => {
             let g = r_loc as u32;
             let gf = g as f64;
@@ -558,7 +614,10 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
 
     let expected_stripe_read_amp = match scheme {
         CalcScheme::Replicate { .. } => 1.0,
-        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } | CalcScheme::TamoBarg { .. } => {
+        CalcScheme::Rs { .. }
+        | CalcScheme::Lrc { .. }
+        | CalcScheme::UniformLrc { .. }
+        | CalcScheme::TamoBarg { .. } => {
             let degraded_data_prob = prob_at_least_one(data_shards, p);
             1.0 + degraded_data_prob * ((degraded_point_read_amp - 1.0) / data_shards as f64)
         }
