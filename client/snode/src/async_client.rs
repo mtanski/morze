@@ -27,6 +27,7 @@ use crate::{
 };
 
 const STREAM_THRESHOLD_BYTES: usize = 8192;
+const MAX_PEERS: usize = 256;
 
 /// Opaque identifier for an in-flight asynchronous `snode` operation.
 pub type AsyncSnodeOpId = u64;
@@ -956,18 +957,31 @@ impl AsyncSnodeClient {
     }
 
     fn ensure_peer(&mut self, addr: SessionKey) -> Result<(), SnodeClientError> {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.peers.entry(addr) {
+        if !self.peers.contains_key(&addr) {
+            if self.peers.len() >= MAX_PEERS {
+                if let Some(&evict_key) = self
+                    .peers
+                    .iter()
+                    .find(|(_, p)| p.pending.is_empty() && p.in_flight.is_empty())
+                    .map(|(k, _)| k)
+                {
+                    self.peers.remove(&evict_key);
+                }
+            }
             let session = open_shared_session(
                 &mut self.mux_bearers,
                 addr.0,
                 addr.1,
                 self.port_per_lane,
             )?;
-            e.insert(PeerState {
-                session,
-                pending: VecDeque::new(),
-                in_flight: HashMap::new(),
-            });
+            self.peers.insert(
+                addr,
+                PeerState {
+                    session,
+                    pending: VecDeque::new(),
+                    in_flight: HashMap::new(),
+                },
+            );
         }
         Ok(())
     }

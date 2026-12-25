@@ -1117,6 +1117,11 @@ impl FsClient {
         let protection = opts
             .protection
             .unwrap_or_else(|| fs_prot_to_snode(&resolved.default_protection));
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            return Err(FsClientError::Fs(format!(
+                "open_append only supports replicated protection, got {protection:?}"
+            )));
+        }
         let fs_protection = snode_prot_to_fs(&protection);
         let commit_mode = opts.commit_mode.unwrap_or(resolved.commit_mode);
         let max_chunk_bytes = opts

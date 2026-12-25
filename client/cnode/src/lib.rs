@@ -211,7 +211,19 @@ impl CnodeClient {
                                 total_bytes: t,
                                 has_more: m,
                                 data: d,
-                            } => (resp.map_epoch, o, t, m, d),
+                            } => {
+                                if o != 0 {
+                                    continue;
+                                }
+                                if t > MAX_CLUSTER_MAP_BYTES as u32 {
+                                    return Err(CnodeClientError::Proto(format!(
+                                        "cluster map total_bytes {t} exceeds MAX_CLUSTER_MAP_BYTES ({MAX_CLUSTER_MAP_BYTES})"
+                                    )));
+                                }
+                                let mut b = Vec::with_capacity((t as usize).min(1024 * 1024));
+                                b.extend_from_slice(&d);
+                                (resp.map_epoch, d.len() as u32, t, m, b)
+                            }
                             _ => {
                                 return Err(CnodeClientError::UnexpectedReply("GetMapResp::Chunk"));
                             }
@@ -287,6 +299,11 @@ impl CnodeClient {
                             restarted = true;
                             break;
                         }
+                        if data.is_empty() && more {
+                            return Err(CnodeClientError::Proto(
+                                "empty cluster map chunk with has_more=true".into(),
+                            ));
+                        }
                         buf.extend_from_slice(&data);
                         offset += data.len() as u32;
                         has_more = more;
@@ -347,7 +364,7 @@ impl CnodeClient {
             for (k, v) in page.entries {
                 out.insert(k, v);
             }
-            if !page.has_more || page.next_cursor.is_empty() {
+            if !page.has_more || page.next_cursor.is_empty() || page.next_cursor <= cursor {
                 break;
             }
             cursor = page.next_cursor;
@@ -398,7 +415,7 @@ impl CnodeClient {
             for rec in page.records {
                 out.insert(rec.key.clone(), rec);
             }
-            if !page.has_more || page.next_cursor.is_empty() {
+            if !page.has_more || page.next_cursor.is_empty() || page.next_cursor <= cursor {
                 break;
             }
             cursor = page.next_cursor;
