@@ -1938,13 +1938,15 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
     let show_bottleneck = reports.iter().any(|r| !r.layer_reports.is_empty());
     if show_bottleneck {
         println!(
-            "{:<13} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:<12}",
+            "{:<13} {:>4} {:>7} {:>6} {:>6} {:>5} {:>7} {:>7} {:>6} {:>7} {:>7} {:>8} {:>8} {:<10}",
             "SCHEME",
             "N",
             "MIN/MAX",
             "OVHD",
-            "TB/PB",
-            "EXP_RD",
+            "WR_BW",
+            "WR_IO",
+            "AVG_RD",
+            "STRP_RD",
             "REPAIR",
             "DOM_TOL",
             "DUR_9S",
@@ -1954,13 +1956,15 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
         );
     } else {
         println!(
-            "{:<13} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8}",
+            "{:<13} {:>4} {:>7} {:>6} {:>6} {:>5} {:>7} {:>7} {:>6} {:>7} {:>7} {:>8} {:>8}",
             "SCHEME",
             "N",
             "MIN/MAX",
             "OVHD",
-            "TB/PB",
-            "EXP_RD",
+            "WR_BW",
+            "WR_IO",
+            "AVG_RD",
+            "STRP_RD",
             "REPAIR",
             "DOM_TOL",
             "DUR_9S",
@@ -1976,13 +1980,15 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
         };
         if show_bottleneck {
             println!(
-                "{:<13} {:>5} {:>7} {:>7.3} {:>8.1} {:>7.3} {:>7.1} {:>8} {:>8} {:>8} {:>8.2e} {:<12}",
+                "{:<13} {:>4} {:>7} {:>6.3} {:>6.2} {:>5} {:>7.3} {:>7.3} {:>6.1} {:>7} {:>7} {:>8} {:>8.2e} {:<10}",
                 r.scheme_label,
                 r.total_shards,
                 tol,
                 r.effective_storage_overhead,
-                r.raw_tb_per_pb_usable,
+                r.write_bw_overhead,
+                r.write_iops_fanout,
                 r.expected_point_read_amp,
+                r.expected_stripe_read_amp,
                 r.single_shard_repair_amp,
                 r.effective_domain_tolerance,
                 format_nines(r.permanent_durability_nines),
@@ -1992,13 +1998,15 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
             );
         } else {
             println!(
-                "{:<13} {:>5} {:>7} {:>7.3} {:>8.1} {:>7.3} {:>7.1} {:>8} {:>8} {:>8} {:>8.2e}",
+                "{:<13} {:>4} {:>7} {:>6.3} {:>6.2} {:>5} {:>7.3} {:>7.3} {:>6.1} {:>7} {:>7} {:>8} {:>8.2e}",
                 r.scheme_label,
                 r.total_shards,
                 tol,
                 r.effective_storage_overhead,
-                r.raw_tb_per_pb_usable,
+                r.write_bw_overhead,
+                r.write_iops_fanout,
                 r.expected_point_read_amp,
+                r.expected_stripe_read_amp,
                 r.single_shard_repair_amp,
                 r.effective_domain_tolerance,
                 format_nines(r.permanent_durability_nines),
@@ -2018,12 +2026,14 @@ fn print_ec_compare(reports: &[CalcReport], topo: &TopologyParams) {
         println!("  N        Total shards per stripe (data + local parity + global parity)");
         println!("  MIN/MAX  Guaranteed / maximum simultaneous shard erasures survived");
         println!("  OVHD     Effective storage overhead (includes 16-byte MZEC shard header)");
-        println!("  TB/PB    Raw terabytes required per 1 PB of usable data");
-        println!("  EXP_RD   Expected point-read amplification at the given loss_rate");
-        println!("  REPAIR   Shards read to rebuild one missing shard (1x rep, k RS, ceil(k/l) LRC)");
+        println!("  WR_BW    Write bandwidth overhead (total_shards / data_shards)");
+        println!("  WR_IO    Write IOPS fan-out (shards written per stripe write)");
+        println!("  AVG_RD   Average point-read amplification at the given loss_rate");
+        println!("  STRP_RD  Average full-stripe read amplification at the given loss_rate");
+        println!("  REPAIR   Shards read to rebuild one missing shard (1x rep, k RS, ceil(k/l) LRC, r_loc TB)");
         println!("  DOM_TOL  Effective failure-domain outages tolerated simultaneously");
-        println!("  DRV_9S   Annualized drive durability in nines (-log10 P_loss)");
-        println!("  DOM_9S   Annualized failure-domain durability in nines (-log10 P_loss)");
+        println!("  DUR_9S   Permanent durability in nines across drives and permanent layers");
+        println!("  AVAIL_9S Steady-state read availability in nines across all layers");
         println!("  FAIL_P   Probability a stripe is unreadable at the given loss_rate");
     }
 }
