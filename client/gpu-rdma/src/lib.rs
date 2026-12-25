@@ -105,12 +105,6 @@ fn try_register_direct_mr(
     }
 }
 
-fn evict_direct_mr(pool: &mut GpuMrPool, snode: &mut SnodeClient, dev_ptr: u64, len: usize) {
-    if let Some(backend) = snode.rdma_state_mut().and_then(|s| s.backend_mut()) {
-        let _ = pool.evict(backend, dev_ptr, len);
-    }
-}
-
 /// GPU-aware wrapper around [`SnodeClient`].
 pub struct GpuSnodeClient {
     inner: SnodeClient,
@@ -183,14 +177,12 @@ impl GpuSnodeClient {
             dev_ptr,
             len,
         )? {
-            let res = self.inner.get_into_mr(
+            let got = self.inner.get_into_mr(
                 pool_id,
                 chunk_id,
                 to_remote_mr_slice(slice),
                 protection,
-            );
-            evict_direct_mr(&mut self.pool, &mut self.inner, slice.dev_ptr, slice.len);
-            let got = res?;
+            )?;
             return Ok((got, slice.kind));
         }
         let data = self.inner.get_replicated(pool_id, chunk_id, protection)?;
@@ -252,11 +244,9 @@ impl GpuSnodeClient {
                 len: req_len as usize,
                 rkey: slice.rkey,
             };
-            let res = self
+            let got = self
                 .inner
-                .get_range_into_mr(pool_id, chunk_id, offset, dst, protection);
-            evict_direct_mr(&mut self.pool, &mut self.inner, slice.dev_ptr, slice.len);
-            let got = res?;
+                .get_range_into_mr(pool_id, chunk_id, offset, dst, protection)?;
             return Ok((got, slice.kind));
         }
         let data = self
@@ -309,17 +299,14 @@ impl GpuSnodeClient {
             dev_ptr,
             len,
         )? {
-            let res = (|| -> Result<usize, GpuRdmaError> {
-                self.cuda.stream_synchronize(cuda_stream)?;
-                Ok(self.inner.put_from_mr(
-                    pool_id,
-                    chunk_id,
-                    to_remote_mr_slice(slice),
-                    protection,
-                )?)
-            })();
-            evict_direct_mr(&mut self.pool, &mut self.inner, slice.dev_ptr, slice.len);
-            return Ok((res?, slice.kind));
+            self.cuda.stream_synchronize(cuda_stream)?;
+            let acked = self.inner.put_from_mr(
+                pool_id,
+                chunk_id,
+                to_remote_mr_slice(slice),
+                protection,
+            )?;
+            return Ok((acked, slice.kind));
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(
@@ -369,18 +356,15 @@ impl GpuSnodeClient {
             dev_ptr,
             len,
         )? {
-            let res = (|| -> Result<u64, GpuRdmaError> {
-                self.cuda.stream_synchronize(cuda_stream)?;
-                Ok(self.inner.append_from_mr(
-                    pool_id,
-                    chunk_id,
-                    offset,
-                    to_remote_mr_slice(slice),
-                    protection,
-                )?)
-            })();
-            evict_direct_mr(&mut self.pool, &mut self.inner, slice.dev_ptr, slice.len);
-            return Ok((res?, slice.kind));
+            self.cuda.stream_synchronize(cuda_stream)?;
+            let new_len = self.inner.append_from_mr(
+                pool_id,
+                chunk_id,
+                offset,
+                to_remote_mr_slice(slice),
+                protection,
+            )?;
+            return Ok((new_len, slice.kind));
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(
@@ -493,17 +477,9 @@ impl GpuFsClient {
             dev_ptr,
             len,
         )? {
-            let res = (|| -> Result<usize, GpuRdmaError> {
-                let handle = self.inner.open_read(path)?;
-                Ok(handle.read_at_into_mr(&mut self.inner, 0, to_remote_mr_slice(slice))?)
-            })();
-            evict_direct_mr(
-                &mut self.pool,
-                self.inner.snode_mut(),
-                slice.dev_ptr,
-                slice.len,
-            );
-            return Ok((res?, slice.kind));
+            let handle = self.inner.open_read(path)?;
+            let got = handle.read_at_into_mr(&mut self.inner, 0, to_remote_mr_slice(slice))?;
+            return Ok((got, slice.kind));
         }
         let data = self.inner.read_file(path)?;
         if data.len() > len {
@@ -549,17 +525,9 @@ impl GpuFsClient {
             dev_ptr,
             len,
         )? {
-            let res = (|| -> Result<usize, GpuRdmaError> {
-                let handle = self.inner.open_read(path)?;
-                Ok(handle.read_at_into_mr(&mut self.inner, offset, to_remote_mr_slice(slice))?)
-            })();
-            evict_direct_mr(
-                &mut self.pool,
-                self.inner.snode_mut(),
-                slice.dev_ptr,
-                slice.len,
-            );
-            return Ok((res?, slice.kind));
+            let handle = self.inner.open_read(path)?;
+            let got = handle.read_at_into_mr(&mut self.inner, offset, to_remote_mr_slice(slice))?;
+            return Ok((got, slice.kind));
         }
         let handle = self.inner.open_read(path)?;
         let data = handle.read_at(&mut self.inner, offset, len)?;
@@ -608,19 +576,11 @@ impl GpuFsClient {
             dev_ptr,
             len,
         )? {
-            let res = (|| -> Result<u64, GpuRdmaError> {
-                self.cuda.stream_synchronize(cuda_stream)?;
-                let mut handle = self.inner.open_append(path, AppendOpts::default())?;
-                handle.append_from_mr(&mut self.inner, to_remote_mr_slice(slice))?;
-                Ok(handle.close(&mut self.inner)?)
-            })();
-            evict_direct_mr(
-                &mut self.pool,
-                self.inner.snode_mut(),
-                slice.dev_ptr,
-                slice.len,
-            );
-            return Ok((res?, slice.kind));
+            self.cuda.stream_synchronize(cuda_stream)?;
+            let mut handle = self.inner.open_append(path, AppendOpts::default())?;
+            handle.append_from_mr(&mut self.inner, to_remote_mr_slice(slice))?;
+            let written = handle.close(&mut self.inner)?;
+            return Ok((written, slice.kind));
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(

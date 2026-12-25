@@ -63,7 +63,15 @@ morze_integration_test(
     name = "battle_e2e",
     srcs = ["tests/battle_e2e.rs"],
     aliases = _FS_TEST_ALIASES,
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//snode:snode",
+    ],
     edition = "2021",
+    env = {
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     deps = _FS_TEST_DEPS,
 )
 

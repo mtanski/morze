@@ -480,8 +480,7 @@ impl FsClient {
     /// Create a new `FsClient` from a cluster [`Anchor`].
     pub fn from_anchor(anchor: &Anchor) -> Result<Self, FsClientError> {
         let cnode = CnodeClient::from_anchor(anchor)?;
-        let mut snode = SnodeClient::from_anchor(anchor)?.with_timeout_ms(1_500);
-        let _ = snode.refresh_map();
+        let snode = SnodeClient::from_anchor(anchor)?.with_timeout_ms(1_500);
         let mut client = Self {
             anchor: anchor.clone(),
             cnode,
@@ -975,7 +974,6 @@ impl FsClient {
         let prot = fs_prot_to_snode(&resolved.default_protection);
         let fs_prot = snode_prot_to_fs(&prot);
         let chunk_id = self.next_chunk_id();
-        self.snode.refresh_map()?;
         if !data.is_empty() {
             match prot {
                 ProtectionSpec::Replicate { .. } => {
@@ -1052,8 +1050,6 @@ impl FsClient {
                 _ => None,
             })
             .unwrap_or(DEFAULT_MAX_CHUNK_BYTES);
-
-        self.snode.refresh_map()?;
 
         if let Some(tail) = cur.extents.last() {
             if !tail.sealed {
@@ -1146,7 +1142,6 @@ impl FsClient {
             return Ok(cur.meta.size);
         }
         let prot = fs_prot_to_snode(&tail.protection);
-        self.snode.refresh_map()?;
         let actual_len = match self.snode.get_replicated(tail.pool_id, tail.chunk_id, &prot) {
             Ok(bytes) => bytes.len() as u64,
             Err(ref e) if is_not_found_snode_err(e) => 0,
@@ -1215,7 +1210,6 @@ impl FsClient {
             return Ok(inode.meta.size);
         }
         let prot = fs_prot_to_snode(&ext.protection);
-        self.snode.refresh_map()?;
         let durable_len = match self.snode.seal_replicated(ext.pool_id, ext.chunk_id, &prot) {
             Ok(len) => len,
             Err(ref e) if is_not_found_snode_err(e) => 0,
@@ -1260,7 +1254,6 @@ impl FsClient {
     /// zero-`lfsnode`-RPC range reads directly from `snode`.
     pub fn open_read(&mut self, path: &str) -> Result<ReadHandle, FsClientError> {
         let inode = self.stat(path)?;
-        self.snode.refresh_map()?;
         Ok(ReadHandle { inode })
     }
 
@@ -1330,7 +1323,6 @@ impl FsClient {
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, FsClientError> {
         let ino = self.stat(path)?;
         let mut out = vec![0u8; ino.meta.size as usize];
-        self.snode.refresh_map()?;
         for ext in &ino.extents {
             if ext.len == 0 {
                 continue;
@@ -1414,7 +1406,6 @@ impl FsClient {
             }
         };
 
-        self.snode.refresh_map()?;
         let mut data = vec![0u8; cur.meta.size as usize];
         for ext in &cur.extents {
             if ext.len == 0 {

@@ -19,7 +19,7 @@ const CLIENT_BIDIR_MR_ACCESS: u32 = MR_ACCESS_REMOTE_WRITE | MR_ACCESS_REMOTE_RE
 use morze_client_core::{poll_call, RpcCallError};
 
 use crate::{
-    decode_u64_reply, open_session, read_quorum, write_quorum, SessionKey, SnodeClient,
+    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
 };
 
@@ -617,7 +617,8 @@ impl SnodeClient {
 
     /// Issue `OP_POOL_GET_RDMA` so `snode` RDMA-writes the chunk directly into `dst`.
     ///
-    /// Returns the maximum byte length confirmed across the read quorum.
+    /// Stops at a single verified replica (`need = 1`) so a second replica
+    /// cannot blindly overwrite `dst` without version comparison.
     pub fn get_into_mr(
         &mut self,
         pool_id: PoolId,
@@ -625,7 +626,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = read_quorum(protection);
+        let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RDMA,
             pool_id,
@@ -641,7 +642,8 @@ impl SnodeClient {
 
     /// Issue `OP_POOL_GET_RANGE_RDMA` so `snode` RDMA-writes `[offset..offset+dst.len]` into `dst`.
     ///
-    /// Returns the maximum byte length confirmed across the read quorum.
+    /// Stops at a single verified replica (`need = 1`) so a second replica
+    /// cannot blindly overwrite `dst` without version comparison.
     pub fn get_range_into_mr(
         &mut self,
         pool_id: PoolId,
@@ -650,7 +652,7 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
-        let need = read_quorum(protection);
+        let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RANGE_RDMA,
             pool_id,
