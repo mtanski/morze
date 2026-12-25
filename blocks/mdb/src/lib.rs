@@ -830,11 +830,13 @@ impl Mdb {
         let mut remap: FxHashMap<u32, u32> =
             FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
         let mut pending_pages = Vec::with_capacity(order.len());
+        let mut pending_set: FxHashSet<u32> =
+            FxHashSet::with_capacity_and_hasher(order.len(), Default::default());
         let mut superseded_pages = Vec::new();
 
         for &old_id in &order {
             let new_id = if self.committed_pages.contains(old_id) {
-                let fresh = self.find_free_cow_page(&mut alloc_cursor_next, &pending_pages)?;
+                let fresh = self.find_free_cow_page(&mut alloc_cursor_next, &pending_set)?;
                 superseded_pages.push(old_id);
                 fresh
             } else {
@@ -842,6 +844,7 @@ impl Mdb {
             };
             remap.insert(old_id, new_id);
             pending_pages.push(new_id);
+            pending_set.insert(new_id);
         }
 
         // Phase 2 (fallible, read-only on `self`): encode every page from a snapshot.
@@ -1028,7 +1031,11 @@ impl Mdb {
         ))
     }
 
-    fn find_free_cow_page(&self, cursor: &mut u32, extra_used: &[u32]) -> io::Result<u32> {
+    fn find_free_cow_page(
+        &self,
+        cursor: &mut u32,
+        extra_used: &FxHashSet<u32>,
+    ) -> io::Result<u32> {
         let count = self.layout.page_count;
         for step in 0..count {
             let pid = (*cursor + step) % count;

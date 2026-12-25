@@ -202,26 +202,10 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     Ok(job)
 }
 
-/// Rank drives for `(pool_id, pg_id)` treating every node as `Up` and every
-/// device as `In`, without cloning `ClusterMap`.
-pub(crate) fn rank_ideal_drives(
+fn build_pool_candidates(
     map: &ClusterMap,
-    pool_id: PoolId,
-    pg_id: PgId,
-) -> Option<Vec<(NodeId, DeviceId)>> {
-    let pool = map.pools.get(&pool_id)?;
-    if let Some(override_devs) = map.acting_overrides.get(&(pool_id, pg_id)) {
-        let mut out = Vec::with_capacity(override_devs.len());
-        for &dev_id in override_devs {
-            let (node, dev) = map
-                .nodes
-                .values()
-                .find_map(|n| n.devices.get(&dev_id).map(|d| (n, d)))?;
-            out.push((node.node_id, dev.device_id));
-        }
-        return Some(out);
-    }
-
+    pool: &cnode::Pool,
+) -> (Vec<PlacementCandidate>, Vec<(NodeId, DeviceId)>) {
     let mut candidates: Vec<PlacementCandidate> = Vec::new();
     let mut refs: Vec<(NodeId, DeviceId)> = Vec::new();
     for node in map.nodes.values() {
@@ -240,6 +224,49 @@ pub(crate) fn rank_ideal_drives(
             refs.push((node.node_id, dev.device_id));
         }
     }
+    (candidates, refs)
+}
+
+fn rank_ideal_drives_with_candidates(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    pg_id: PgId,
+    candidates: &[PlacementCandidate],
+    refs: &[(NodeId, DeviceId)],
+    constraints: &[DomainConstraint],
+) -> Option<Vec<(NodeId, DeviceId)>> {
+    if let Some(override_devs) = map.acting_overrides.get(&(pool_id, pg_id)) {
+        let mut out = Vec::with_capacity(override_devs.len());
+        for &dev_id in override_devs {
+            let (node, dev) = map
+                .nodes
+                .values()
+                .find_map(|n| n.devices.get(&dev_id).map(|d| (n, d)))?;
+            out.push((node.node_id, dev.device_id));
+        }
+        return Some(out);
+    }
+
+    let selected = morze_placement::rank_candidates(
+        u64::from(pool_id),
+        pg_id,
+        candidates,
+        constraints,
+        None,
+        None,
+    );
+    Some(selected.into_iter().map(|idx| refs[idx]).collect())
+}
+
+/// Rank drives for `(pool_id, pg_id)` treating every node as `Up` and every
+/// device as `In`, without cloning `ClusterMap`.
+pub(crate) fn rank_ideal_drives(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    pg_id: PgId,
+) -> Option<Vec<(NodeId, DeviceId)>> {
+    let pool = map.pools.get(&pool_id)?;
+    let (candidates, refs) = build_pool_candidates(map, pool);
 
     let default_constraints;
     let constraints: &[DomainConstraint] = if pool.policy.domain_constraints.is_empty() {
@@ -249,15 +276,7 @@ pub(crate) fn rank_ideal_drives(
         &pool.policy.domain_constraints
     };
 
-    let selected = morze_placement::rank_candidates(
-        u64::from(pool_id),
-        pg_id,
-        &candidates,
-        constraints,
-        None,
-        None,
-    );
-    Some(selected.into_iter().map(|idx| refs[idx]).collect())
+    rank_ideal_drives_with_candidates(map, pool_id, pg_id, &candidates, &refs, constraints)
 }
 
 /// Scans `ClusterMap` for `Down`/`Draining` nodes and `Out`/`Degraded` devices and
@@ -283,8 +302,23 @@ pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
         let spec = pool.policy.default_protection;
         let total = spec.total_shards();
         let is_meta_pool = pool.policy.is_meta || pool.name.contains("meta");
+        let (candidates, refs) = build_pool_candidates(map, pool);
+        let default_constraints;
+        let constraints: &[DomainConstraint] = if pool.policy.domain_constraints.is_empty() {
+            default_constraints = [DomainConstraint::max_one(&pool.policy.failure_domain_level)];
+            &default_constraints
+        } else {
+            &pool.policy.domain_constraints
+        };
         for pg_id in 0..pool.pg_count {
-            let Some(mut ideal_drives) = rank_ideal_drives(map, pool.pool_id, pg_id) else {
+            let Some(mut ideal_drives) = rank_ideal_drives_with_candidates(
+                map,
+                pool.pool_id,
+                pg_id,
+                &candidates,
+                &refs,
+                constraints,
+            ) else {
                 continue;
             };
             ideal_drives.truncate(total);
@@ -389,6 +423,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
     supports_ec: bool,
 ) -> Result<Option<RepairJob>, RepairError> {
     let ordered = list_jobs_by_priority(coord)?;
+    let leases = coord.lease_list(JOB_LEASE_PREFIX)?;
     let candidates: Vec<RepairJob> = ordered
         .into_iter()
         .filter_map(|(job, prio)| {
@@ -405,10 +440,8 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
                 RepairStatus::Pending => Some(job),
                 RepairStatus::InProgress => {
                     let lkey = job_lease_key(&job.job_id);
-                    let expired = coord
-                        .lease_get(&lkey)
-                        .ok()
-                        .flatten()
+                    let expired = leases
+                        .get(&lkey)
                         .map(|l| l.owner.is_none() || l.lease_until_ms <= now_ms)
                         .unwrap_or(true);
                     if expired { Some(job) } else { None }

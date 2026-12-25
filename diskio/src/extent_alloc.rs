@@ -502,7 +502,9 @@ impl LaneZoneAllocator {
                 self.active_packed.insert(shard, uid);
             }
             ZoneKind::FreeExtent => {
-                self.extent_zones.entry(shard).or_default().push(uid);
+                if state.bitmap.as_ref().is_some_and(|bm| bm.free_blocks() > 0) {
+                    self.extent_zones.entry(shard).or_default().push(uid);
+                }
             }
             _ => {}
         }
@@ -576,16 +578,37 @@ impl LaneZoneAllocator {
         let mut out = ExtentList::Empty;
         let mut remaining = want_blocks;
 
-        // 1. Single contiguous run in an existing zone.
+        // 1. Single contiguous run in an existing non-full zone.
         if remaining <= self.zone_blocks {
-            if let Some(uids) = self.extent_zones.get(&shard) {
-                for &uid in uids {
-                    if let Some(bm) = self.zones.get_mut(&uid).and_then(|z| z.bitmap.as_mut()) {
-                        if let Some(rel) = bm.alloc_contiguous(remaining) {
-                            let base = self.zone_base_blocks(uid);
-                            out.push(Extent::new(base + rel as u64, remaining));
-                            return Ok(out);
-                        }
+            if let Some(uids) = self.extent_zones.get_mut(&shard) {
+                let mut i = 0;
+                while i < uids.len() {
+                    let uid = uids[i];
+                    let mut became_full = false;
+                    let found = self
+                        .zones
+                        .get_mut(&uid)
+                        .and_then(|z| z.bitmap.as_mut())
+                        .and_then(|bm| {
+                            if bm.free_blocks() == 0 {
+                                became_full = true;
+                                return None;
+                            }
+                            let res = bm.alloc_contiguous(remaining);
+                            if bm.free_blocks() == 0 {
+                                became_full = true;
+                            }
+                            res
+                        });
+                    if became_full {
+                        uids.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                    if let Some(rel) = found {
+                        let base = uid as u64 * self.zone_blocks as u64;
+                        out.push(Extent::new(base + rel as u64, remaining));
+                        return Ok(out);
                     }
                 }
             }
@@ -598,6 +621,7 @@ impl LaneZoneAllocator {
                 if let Some(uid) = unit_cache.try_alloc() {
                     let mut bm = HierarchicalBitmap::new_all_free(self.zone_blocks);
                     bm.mark_used(0, take);
+                    let has_free = bm.free_blocks() > 0;
                     let base = self.zone_base_blocks(uid);
                     self.zones.insert(
                         uid,
@@ -611,7 +635,9 @@ impl LaneZoneAllocator {
                             bitmap: Some(bm),
                         },
                     );
-                    self.extent_zones.entry(shard).or_default().push(uid);
+                    if has_free {
+                        self.extent_zones.entry(shard).or_default().push(uid);
+                    }
                     out.push(Extent::new(base, take));
                     remaining -= take;
                     continue;
@@ -625,29 +651,41 @@ impl LaneZoneAllocator {
             if remaining == 0 {
                 break;
             }
-            let uids: Vec<UnitId> = self
-                .extent_zones
-                .get(&shard)
-                .cloned()
-                .unwrap_or_default();
-            for uid in uids {
-                while remaining > 0 {
-                    let found = self
-                        .zones
-                        .get_mut(&uid)
-                        .and_then(|z| z.bitmap.as_mut())
-                        .and_then(|bm| bm.alloc_largest_run(remaining, floor));
-                    match found {
-                        Some((rel, got)) => {
-                            let base = self.zone_base_blocks(uid);
-                            out.push(Extent::new(base + rel as u64, got));
-                            remaining -= got;
+            if let Some(uids) = self.extent_zones.get_mut(&shard) {
+                let mut i = 0;
+                while i < uids.len() && remaining > 0 {
+                    let uid = uids[i];
+                    let mut became_full = false;
+                    while remaining > 0 {
+                        let found = self
+                            .zones
+                            .get_mut(&uid)
+                            .and_then(|z| z.bitmap.as_mut())
+                            .and_then(|bm| {
+                                if bm.free_blocks() == 0 {
+                                    became_full = true;
+                                    return None;
+                                }
+                                let res = bm.alloc_largest_run(remaining, floor);
+                                if bm.free_blocks() == 0 {
+                                    became_full = true;
+                                }
+                                res
+                            });
+                        match found {
+                            Some((rel, got)) => {
+                                let base = uid as u64 * self.zone_blocks as u64;
+                                out.push(Extent::new(base + rel as u64, got));
+                                remaining -= got;
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
-                }
-                if remaining == 0 {
-                    break;
+                    if became_full {
+                        uids.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         }
@@ -661,6 +699,7 @@ impl LaneZoneAllocator {
                 let take = remaining.min(self.zone_blocks);
                 let mut bm = HierarchicalBitmap::new_all_free(self.zone_blocks);
                 bm.mark_used(0, take);
+                let has_free = bm.free_blocks() > 0;
                 let base = self.zone_base_blocks(uid);
                 self.zones.insert(
                     uid,
@@ -674,7 +713,9 @@ impl LaneZoneAllocator {
                         bitmap: Some(bm),
                     },
                 );
-                self.extent_zones.entry(shard).or_default().push(uid);
+                if has_free {
+                    self.extent_zones.entry(shard).or_default().push(uid);
+                }
                 out.push(Extent::new(base, take));
                 remaining -= take;
             }
@@ -713,10 +754,14 @@ impl LaneZoneAllocator {
                             }
                         }
                         ZoneKind::FreeExtent => {
+                            let owner_shard = z.owner_shard;
                             if let Some(bm) = z.bitmap.as_mut() {
+                                let was_full = bm.free_blocks() == 0;
                                 bm.mark_free(rel, part_len);
                                 if bm.is_all_free() {
                                     empty = true;
+                                } else if was_full && bm.free_blocks() > 0 {
+                                    self.extent_zones.entry(owner_shard).or_default().push(uid);
                                 }
                             }
                         }

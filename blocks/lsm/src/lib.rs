@@ -476,12 +476,13 @@ impl LsmEngine {
 
         // 4. L1..Ln SSTables (non-overlapping within each level).
         for level in self.manifest.levels.iter().skip(1) {
-            for meta in level {
+            let idx = level.partition_point(|m| m.max_key.as_slice() < key);
+            if let Some(meta) = level.get(idx) {
                 if !meta.overlaps_key(key) {
                     continue;
                 }
                 match lookup_in_sst(&self.meta_cache, &mut self.block_cache, meta, key) {
-                    SstLookup::Miss => break,
+                    SstLookup::Miss => continue,
                     SstLookup::Hit(val) => return LsmGet::Hit(val),
                     SstLookup::NeedMeta { offset, len } => {
                         return LsmGet::NeedMeta {
@@ -543,13 +544,24 @@ impl LsmEngine {
 
         // Merge in-memory tables once at the start of the scan (newest wins).
         if !state.mem_merged {
-            for (k, v) in &self.active_memtable {
+            let start = match cursor {
+                Some(c) if c > prefix => c,
+                _ => prefix,
+            };
+            let range = (std::ops::Bound::Included(start), std::ops::Bound::Unbounded);
+            for (k, v) in self.active_memtable.range::<[u8], _>(range) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
                 if key_matches_scan(k, prefix, cursor) {
                     state.merged.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
             for frozen in self.frozen_memtables.iter().rev() {
-                for (k, v) in &frozen.entries {
+                for (k, v) in frozen.entries.range::<[u8], _>(range) {
+                    if !k.starts_with(prefix) {
+                        break;
+                    }
                     if key_matches_scan(k, prefix, cursor) {
                         state.merged.entry(k.clone()).or_insert_with(|| v.clone());
                     }

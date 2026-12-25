@@ -592,8 +592,8 @@ impl LaneExtentStore {
     ) -> (Vec<(u16, u64)>, Option<io::Error>) {
         // First prepare any newly dirty shards into the retained queue so
         // frames are never dropped if `submit_write` fails partway through.
-        let sids = self.shard_ids.clone();
-        for sid in sids {
+        for i in 0..self.shard_ids.len() {
+            let sid = self.shard_ids[i];
             let Some(sh) = self.shards.get_mut(sid as usize).and_then(|s| s.as_mut()) else {
                 continue;
             };
