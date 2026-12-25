@@ -126,6 +126,8 @@ pub enum FsRequest {
         name: String,
         meta: InodeMeta,
         settings: Option<DirSettings>,
+        #[serde(default)]
+        request_id: u64,
     },
     Create {
         shard_id: FsShardId,
@@ -133,16 +135,22 @@ pub enum FsRequest {
         name: String,
         meta: InodeMeta,
         now_ms: u64,
+        #[serde(default)]
+        request_id: u64,
     },
     Unlink {
         shard_id: FsShardId,
         parent: InodeId,
         name: String,
+        #[serde(default)]
+        request_id: u64,
     },
     Rmdir {
         shard_id: FsShardId,
         parent: InodeId,
         name: String,
+        #[serde(default)]
+        request_id: u64,
     },
     Rename {
         shard_id: FsShardId,
@@ -150,6 +158,8 @@ pub enum FsRequest {
         old_name: String,
         new_parent: InodeId,
         new_name: String,
+        #[serde(default)]
+        request_id: u64,
     },
     SetPerms {
         shard_id: FsShardId,
@@ -173,17 +183,23 @@ pub enum FsRequest {
         inode: InodeId,
         extent: FileExtent,
         mtime_ms: u64,
+        #[serde(default)]
+        request_id: u64,
     },
     CommitTailAppend {
         shard_id: FsShardId,
         inode: InodeId,
         new_size: u64,
         mtime_ms: u64,
+        #[serde(default)]
+        request_id: u64,
     },
     SealFile {
         shard_id: FsShardId,
         inode: InodeId,
         mtime_ms: u64,
+        #[serde(default)]
+        request_id: u64,
     },
     ReplaceExtents {
         shard_id: FsShardId,
@@ -191,6 +207,8 @@ pub enum FsRequest {
         expected_extents_len: usize,
         new_extents: Vec<FileExtent>,
         now_ms: u64,
+        #[serde(default)]
+        request_id: u64,
     },
     Checkpoint {
         shard_id: FsShardId,

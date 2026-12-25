@@ -262,6 +262,7 @@ fn dummy_target(request_id: u64) -> ReplyTarget {
         from_lane: None,
         peer_key: 1,
         request_id,
+        client_req_id: 0,
     }
 }
 
@@ -276,6 +277,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                 name: "log.bin".to_string(),
                 meta: InodeMeta::new(0, 0, 0o644, 100),
                 now_ms: 100,
+                request_id: 0,
             },
             dummy_target(1),
             100,
@@ -298,6 +300,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                     sealed: false,
                 },
                 mtime_ms: 101,
+                request_id: 0,
             },
             dummy_target(2),
             101,
@@ -311,6 +314,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                 inode: file_ino,
                 new_size: 25,
                 mtime_ms: 102,
+                request_id: 0,
             },
             dummy_target(3),
             102,
@@ -324,6 +328,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                 inode: file_ino,
                 new_size: 40,
                 mtime_ms: 103,
+                request_id: 0,
             },
             dummy_target(4),
             103,
@@ -336,6 +341,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                 shard_id: 0,
                 inode: file_ino,
                 mtime_ms: 104,
+                request_id: 0,
             },
             dummy_target(5),
             104,
@@ -349,6 +355,7 @@ fn lsm_shard_same_batch_append_and_seal_overlay() {
                 inode: file_ino,
                 new_size: 50,
                 mtime_ms: 105,
+                request_id: 0,
             },
             dummy_target(6),
             105,
@@ -369,6 +376,7 @@ fn lsm_shard_same_batch_rename_cycle_rejected() {
                 name: "A".to_string(),
                 meta: InodeMeta::new(0, 0, 0o755, 100),
                 settings: None,
+                request_id: 0,
             },
             dummy_target(1),
             100,
@@ -382,6 +390,7 @@ fn lsm_shard_same_batch_rename_cycle_rejected() {
                 name: "B".to_string(),
                 meta: InodeMeta::new(0, 0, 0o755, 101),
                 settings: None,
+                request_id: 0,
             },
             dummy_target(2),
             101,
@@ -397,6 +406,7 @@ fn lsm_shard_same_batch_rename_cycle_rejected() {
                 old_name: "A".to_string(),
                 new_parent: 3,
                 new_name: "A".to_string(),
+                request_id: 0,
             },
             dummy_target(3),
             102,
@@ -412,6 +422,7 @@ fn lsm_shard_same_batch_rename_cycle_rejected() {
                 old_name: "B".to_string(),
                 new_parent: 2,
                 new_name: "B".to_string(),
+                request_id: 0,
             },
             dummy_target(4),
             103,
@@ -567,6 +578,7 @@ fn multilane_server_direct_and_forwarded_ops() {
             name: "sub".to_string(),
             meta: InodeMeta::new(0, 0, 0o755, now_ms()),
             settings: None,
+            request_id: 0,
         },
     )
     .expect("mkdir /sub")
@@ -599,6 +611,7 @@ fn multilane_server_direct_and_forwarded_ops() {
             name: "fwd.txt".to_string(),
             meta: InodeMeta::new(0, 0, 0o644, now_ms()),
             now_ms: now_ms(),
+            request_id: 0,
         },
     )
     .expect("forwarded create on shard 1 via lane 0")
@@ -642,6 +655,7 @@ fn multilane_server_direct_and_forwarded_ops() {
                     name,
                     meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                     now_ms: now_ms(),
+                    request_id: 0,
                 },
             )
             .expect("concurrent shard 0 create")
@@ -675,6 +689,7 @@ fn multilane_server_direct_and_forwarded_ops() {
                     name,
                     meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                     now_ms: now_ms(),
+                    request_id: 0,
                 },
             )
             .expect("concurrent shard 1 create")
@@ -863,6 +878,7 @@ fn split_shards_from_root(root_addr: SocketAddr, shard_count: u64) -> Vec<u64> {
                 name: dir_name.clone(),
                 meta: InodeMeta::new(0, 0, 0o755, now_ms()),
                 settings: None,
+                request_id: 0,
             },
         )
         .expect("mkdir shard root")
@@ -956,6 +972,7 @@ fn two_lfsnodes_four_lanes_eight_shards_concurrent_and_failover() {
                         name: name.clone(),
                         meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                         now_ms: now_ms(),
+                        request_id: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("create shard {shard_id} file {i}: {e}"))
@@ -1062,6 +1079,7 @@ fn two_lfsnodes_four_lanes_eight_shards_concurrent_and_failover() {
                     name: new_name.clone(),
                     meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                     now_ms: now_ms(),
+                    request_id: 0,
                 },
             )
             .unwrap_or_else(|e| panic!("post-failover create shard {shard_id} {new_name}: {e}"))
@@ -1138,6 +1156,7 @@ fn multilane_lfsnode_survives_snode_kill_under_write_load() {
                         name: name.clone(),
                         meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                         now_ms: now_ms(),
+                        request_id: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("create shard {shard_id} op {i} failed: {e}"))
@@ -1219,6 +1238,7 @@ fn same_batch_create_unlink_recreate_and_rename_over_uncommitted() {
                 name: "x".to_string(),
                 meta: InodeMeta::new(0, 0, 0o644, t0),
                 now_ms: t0,
+                request_id: 0,
             },
             dummy_target(1),
             t0,
@@ -1236,6 +1256,7 @@ fn same_batch_create_unlink_recreate_and_rename_over_uncommitted() {
                 shard_id: 0,
                 parent: 1,
                 name: "x".to_string(),
+                request_id: 0,
             },
             dummy_target(2),
             t0 + 1,
@@ -1251,6 +1272,7 @@ fn same_batch_create_unlink_recreate_and_rename_over_uncommitted() {
                 name: "x".to_string(),
                 meta: InodeMeta::new(0, 0, 0o644, t0 + 2),
                 now_ms: t0 + 2,
+                request_id: 0,
             },
             dummy_target(3),
             t0 + 2,
@@ -1270,6 +1292,7 @@ fn same_batch_create_unlink_recreate_and_rename_over_uncommitted() {
                 name: "y".to_string(),
                 meta: InodeMeta::new(0, 0, 0o644, t0 + 3),
                 now_ms: t0 + 3,
+                request_id: 0,
             },
             dummy_target(4),
             t0 + 3,
@@ -1289,6 +1312,7 @@ fn same_batch_create_unlink_recreate_and_rename_over_uncommitted() {
                 old_name: "y".to_string(),
                 new_parent: 1,
                 new_name: "x".to_string(),
+                request_id: 0,
             },
             dummy_target(5),
             t0 + 4,
@@ -1517,6 +1541,7 @@ fn wal_segment_rollover_during_group_commit() {
                         name: name.clone(),
                         meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                         now_ms: now_ms(),
+                        request_id: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("create {name} failed during rollover: {e}"))
@@ -1608,6 +1633,7 @@ fn lfsnode_restart_with_changed_lane_count() {
                 name: name.clone(),
                 meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                 now_ms: now_ms(),
+                request_id: 0,
             },
         )
         .expect("create before restart")
@@ -1730,6 +1756,7 @@ fn graceful_shutdown_releases_leases_for_fast_failover() {
             name: "fast_failover.txt".to_string(),
             meta: InodeMeta::new(0, 0, 0o644, now_ms()),
             now_ms: now_ms(),
+            request_id: 0,
         },
     )
     .expect("create on lfsnode-1")
@@ -1862,6 +1889,7 @@ fn warm_follower_tails_wal_and_promotes_on_crash() {
                 name,
                 meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                 now_ms: now_ms(),
+                request_id: 0,
             },
         )
         .expect("create file on lfsnode-1")
@@ -1921,6 +1949,7 @@ fn auto_split_triggers_on_hot_directory() {
             name: "hot".to_string(),
             meta: InodeMeta::new(0, 0, 0o755, now_ms()),
             settings: None,
+            request_id: 0,
         },
     )
     .expect("mkdir /hot")
@@ -1956,6 +1985,7 @@ fn auto_split_triggers_on_hot_directory() {
                 name,
                 meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                 now_ms: now_ms(),
+                request_id: 0,
             },
         ) {
             Ok(FsResponse::Create(_)) => {}

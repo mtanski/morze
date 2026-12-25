@@ -490,6 +490,7 @@ fn seed_inodes(
             name,
             meta: default_file_meta(now),
             now_ms: now,
+            request_id: 0,
         };
         match client.call(&req) {
             Ok(FsResponse::Create(ino)) => inodes.push(ino),
@@ -543,6 +544,7 @@ fn prepare_shards(
                 xattrs: Default::default(),
             },
             settings: None,
+            request_id: 0,
         }) {
             Ok(FsResponse::Mkdir(id)) => id,
             _ => return Err(format!("failed to mkdir root for shard {child_shard_id}")),
@@ -695,6 +697,7 @@ fn run() -> Result<(), String> {
                             name: format!("b_{run_tag}_{cid}_{i}"),
                             meta: default_file_meta(now),
                             now_ms: now,
+                            request_id: 0,
                         }
                     }
                     Workload::Mixed => {
@@ -712,6 +715,7 @@ fn run() -> Result<(), String> {
                                 name: format!("m_{run_tag}_{cid}_{i}"),
                                 meta: default_file_meta(now),
                                 now_ms: now,
+                                request_id: 0,
                             }
                         }
                     }
@@ -729,6 +733,7 @@ fn run() -> Result<(), String> {
                                 name: format!("s_{run_tag}_{cid}_{i}"),
                                 meta: default_file_meta(now),
                                 now_ms: now,
+                                request_id: 0,
                             }
                         }
                     }

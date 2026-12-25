@@ -177,6 +177,7 @@ struct MkdirReq {
   name @2 :Text;
   meta @3 :InodeMeta;
   settings @4 :DirSettings;
+  requestId @5 :UInt64;
 }
 
 struct CreateReq {
@@ -185,12 +186,14 @@ struct CreateReq {
   name @2 :Text;
   meta @3 :InodeMeta;
   nowMs @4 :UInt64;
+  requestId @5 :UInt64;
 }
 
 struct NameReq {
   shardId @0 :UInt64;
   parent @1 :UInt64;
   name @2 :Text;
+  requestId @3 :UInt64;
 }
 
 struct RenameReq {
@@ -199,6 +202,7 @@ struct RenameReq {
   oldName @2 :Text;
   newParent @3 :UInt64;
   newName @4 :Text;
+  requestId @5 :UInt64;
 }
 
 struct SetPermsReq {
@@ -226,6 +230,7 @@ struct CommitRollingReq {
   inode @1 :UInt64;
   extent @2 :FileExtent;
   mtimeMs @3 :UInt64;
+  requestId @4 :UInt64;
 }
 
 struct CommitTailReq {
@@ -233,12 +238,14 @@ struct CommitTailReq {
   inode @1 :UInt64;
   newSize @2 :UInt64;
   mtimeMs @3 :UInt64;
+  requestId @4 :UInt64;
 }
 
 struct SealFileReq {
   shardId @0 :UInt64;
   inode @1 :UInt64;
   mtimeMs @2 :UInt64;
+  requestId @3 :UInt64;
 }
 
 struct ReplaceExtentsReq {
@@ -247,6 +254,7 @@ struct ReplaceExtentsReq {
   expectedExtentsLen @2 :UInt64;
   newExtents @3 :List(FileExtent);
   nowMs @4 :UInt64;
+  requestId @5 :UInt64;
 }
 
 struct CheckpointReq {

@@ -430,6 +430,7 @@ pub struct ReplyTarget {
     pub from_lane: Option<usize>,
     pub peer_key: u64,
     pub request_id: u64,
+    pub client_req_id: u64,
 }
 
 /// One validated metadata mutation awaiting or undergoing WAL group commit.
@@ -1733,6 +1734,7 @@ mod tests {
             from_lane: None,
             peer_key: 1,
             request_id: 1,
+            client_req_id: 0,
         }
     }
 
@@ -1773,6 +1775,7 @@ mod tests {
                     shard_id: 1,
                     parent: 1,
                     name: "d1".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 2,
@@ -1787,6 +1790,7 @@ mod tests {
                     shard_id: 1,
                     parent: 2,
                     name: "f1".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 3,
@@ -1798,6 +1802,7 @@ mod tests {
                     shard_id: 1,
                     parent: 1,
                     name: "d1".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 4,
@@ -1813,6 +1818,7 @@ mod tests {
                     name: "f2".into(),
                     meta: InodeMeta::new(0, 0, 0o644, 5),
                     now_ms: 5,
+                    request_id: 0,
                 },
                 dummy_target(),
                 5,
@@ -1826,6 +1832,7 @@ mod tests {
                     old_name: "f2".into(),
                     new_parent: 4,
                     new_name: "moved".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 6,
@@ -1837,6 +1844,7 @@ mod tests {
                     shard_id: 1,
                     parent: 1,
                     name: "d2".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 7,
@@ -1853,6 +1861,7 @@ mod tests {
                     old_name: "moved".into(),
                     new_parent: 1,
                     new_name: "f2_back".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 8,
@@ -1864,6 +1873,7 @@ mod tests {
                     shard_id: 1,
                     parent: 1,
                     name: "d2".into(),
+                    request_id: 0,
                 },
                 dummy_target(),
                 9,
