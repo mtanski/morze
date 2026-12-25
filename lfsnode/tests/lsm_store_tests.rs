@@ -1034,3 +1034,67 @@ fn gc_orphan_chunks_removes_only_unreferenced_data_chunks() {
         after.issues
     );
 }
+
+#[test]
+fn lsm_shard_id_24bit_guard_and_separate_kv_prefixes() {
+    let limit = 1u64 << 24;
+    let cfg_bad = make_config(limit, ProtectionSpec::Replicate { n: 3, w: 2 }, 8);
+    let lsm_bad = LsmMetadataStore::new(cfg_bad).expect("create store");
+    assert!(
+        lsm_bad.chunk_id_for_sst(0).is_err(),
+        "chunk_id_for_sst must reject shard_id >= 2^24"
+    );
+    assert!(
+        lsm_bad.chunk_id_for_wal(0).is_err(),
+        "chunk_id_for_wal must reject shard_id >= 2^24"
+    );
+
+    let cfg_ok = make_config(limit - 1, ProtectionSpec::Replicate { n: 3, w: 2 }, 8);
+    let lsm_ok = LsmMetadataStore::new(cfg_ok).expect("create store");
+    assert!(lsm_ok.chunk_id_for_sst(0).is_ok());
+    assert!(lsm_ok.chunk_id_for_wal(0).is_ok());
+
+    let shard_id = 42u64;
+    let m_key = lsm_manifest_key(shard_id);
+    let w_key = lsm_wal_key(shard_id);
+    let wm_key = lfsnode::log_bridge::wal_manifest_key(shard_id);
+    assert_eq!(m_key, "fs/lsm_manifests/42");
+    assert_eq!(w_key, "fs/lsm_wal/42");
+    assert_eq!(wm_key, "fs/wal_manifests/42");
+    assert!(!m_key.starts_with("fs/shards/"));
+    assert!(!w_key.starts_with("fs/shards/"));
+    assert!(!wm_key.starts_with("fs/shards/"));
+
+    let coord = SimCoord::default();
+    init_fs_root(&coord, META_POOL, 1).expect("init root");
+    coord
+        .propose(CnodeCommand::KvTxn {
+            compares: vec![],
+            ops: vec![
+                cnode::KvOp::Put {
+                    key: m_key,
+                    value: vec![1, 2, 3],
+                    lease_key: None,
+                },
+                cnode::KvOp::Put {
+                    key: w_key,
+                    value: vec![4, 5, 6],
+                    lease_key: None,
+                },
+                cnode::KvOp::Put {
+                    key: wm_key,
+                    value: vec![7, 8, 9],
+                    lease_key: None,
+                },
+            ],
+        })
+        .expect("put manifest keys");
+
+    let shard_entries = coord.kv_list("fs/shards/").expect("kv_list fs/shards/");
+    assert_eq!(
+        shard_entries.len(),
+        1,
+        "fs/shards/ must only contain compact FsShardRecord entries"
+    );
+    assert!(shard_entries.contains_key("fs/shards/0"));
+}

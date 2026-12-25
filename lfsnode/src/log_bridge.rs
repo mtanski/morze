@@ -13,7 +13,7 @@ use crate::traits::{CoordClient, ShardStore, StoreError};
 
 /// `cnode` KV key storing the serialized `morze_log::LogManifest` for `shard_id`.
 pub fn wal_manifest_key(shard_id: FsShardId) -> String {
-    format!("fs/shards/{shard_id}/wal_manifest")
+    format!("fs/wal_manifests/{shard_id}")
 }
 
 /// Deterministic `morze-log` name for `shard_id`'s WAL.

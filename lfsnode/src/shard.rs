@@ -685,6 +685,48 @@ impl ShardEngine {
             .collect())
     }
 
+    pub fn readdir_page(
+        &self,
+        dir: InodeId,
+        cursor: &str,
+        limit: u32,
+    ) -> Result<(Vec<(String, DirEntry)>, bool, String), FsError> {
+        let node = self.stat(dir)?;
+        if node.kind != InodeKind::Dir {
+            return Err(FsError::NotADir(dir));
+        }
+        let page_cap = if limit == 0 {
+            crate::wire::READDIR_DEFAULT_LIMIT
+        } else {
+            limit.clamp(1, crate::wire::READDIR_MAX_LIMIT)
+        } as usize;
+        let start = if cursor.is_empty() {
+            std::ops::Bound::Included((dir, String::new()))
+        } else {
+            std::ops::Bound::Excluded((dir, cursor.to_string()))
+        };
+        let mut entries: Vec<(String, DirEntry)> = self
+            .dir_entries
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|((p, _), _)| *p == dir)
+            .take(page_cap + 1)
+            .map(|((_, name), entry)| (name.clone(), entry.clone()))
+            .collect();
+        let has_more = entries.len() > page_cap;
+        if has_more {
+            entries.truncate(page_cap);
+        }
+        let next_cursor = if has_more {
+            entries
+                .last()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok((entries, has_more, next_cursor))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mkdir(
         &mut self,
@@ -1583,6 +1625,50 @@ mod tests {
         assert!(
             !engine.inodes.contains_key(&3),
             "stale-epoch zombie frame must be fenced at replay"
+        );
+    }
+
+    #[test]
+    fn readdir_page_paginates_across_multiple_pages() {
+        let store = MemStore::default();
+        let mut engine =
+            ShardEngine::replay_readonly_manifest(0, 1, 1, None, None, 2, 100, &store).unwrap();
+        let expected_names = ["a", "b", "c", "d", "e"];
+        for (idx, name) in expected_names.iter().enumerate() {
+            let id = 2 + idx as u64;
+            let op = WalOp::Create {
+                parent: 1,
+                name: (*name).to_string(),
+                inode: id,
+                meta: InodeMeta::new(0, 0, 0o644, 1),
+                settings: None,
+            };
+            engine.apply_op(&op).unwrap();
+        }
+
+        // Page through with limit=2 -> 3 pages (2, 2, 1).
+        let (p1, more1, cur1) = engine.readdir_page(1, "", 2).unwrap();
+        assert!(more1);
+        assert_eq!(p1.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(cur1, "b");
+
+        let (p2, more2, cur2) = engine.readdir_page(1, &cur1, 2).unwrap();
+        assert!(more2);
+        assert_eq!(p2.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["c", "d"]);
+        assert_eq!(cur2, "d");
+
+        let (p3, more3, cur3) = engine.readdir_page(1, &cur2, 2).unwrap();
+        assert!(!more3);
+        assert_eq!(p3.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["e"]);
+        assert_eq!(cur3, "");
+
+        // Default limit=0 returns all 5 entries in a single page.
+        let (all, more_all, cur_all) = engine.readdir_page(1, "", 0).unwrap();
+        assert!(!more_all);
+        assert_eq!(cur_all, "");
+        assert_eq!(
+            all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            expected_names
         );
     }
 }

@@ -809,10 +809,33 @@ impl FsClient {
 
     pub fn readdir(&mut self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
         let (shard_id, dir) = self.resolve_path(path)?;
-        match self.call_shard(shard_id, FsRequest::Readdir { shard_id, dir })? {
-            FsResponse::Readdir(entries) => Ok(entries),
-            _ => Err(FsClientError::UnexpectedReply("expected Readdir")),
+        let mut all = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            match self.call_shard(
+                shard_id,
+                FsRequest::Readdir {
+                    shard_id,
+                    dir,
+                    cursor: cursor.clone(),
+                    limit: lfsnode::wire::READDIR_DEFAULT_LIMIT,
+                },
+            )? {
+                FsResponse::Readdir {
+                    entries,
+                    has_more,
+                    next_cursor,
+                } => {
+                    all.extend(entries);
+                    if !has_more || next_cursor.is_empty() || next_cursor == cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+                _ => return Err(FsClientError::UnexpectedReply("expected Readdir")),
+            }
         }
+        Ok(all)
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<Vec<ChunkId>, FsClientError> {

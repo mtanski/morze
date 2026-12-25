@@ -169,6 +169,8 @@ struct StatReq {
 struct ReaddirReq {
   shardId @0 :UInt64;
   dir @1 :UInt64;
+  cursor @2 :Text;
+  limit @3 :UInt32;
 }
 
 struct MkdirReq {
@@ -290,6 +292,8 @@ struct LookupResp {
 
 struct ReaddirResp {
   entries @0 :List(NamedDirEntry);
+  hasMore @1 :Bool;
+  nextCursor @2 :Text;
 }
 
 struct InodeIdResp {

@@ -37,6 +37,9 @@ const WAL_RECORD_HEADER_SIZE: usize = 13;
 /// Trailer size of one `MLWL` record: `crc32(4)`.
 const WAL_RECORD_TRAILER_SIZE: usize = 4;
 
+/// Maximum exclusive shard ID that fits in the top 24 bits of a 64-bit chunk ID.
+pub const SHARD_ID_LIMIT: u64 = 1u64 << 24;
+
 /// 40-bit per-shard chunk ID window mask.
 pub const SST_ID_WINDOW_MASK: u64 = (1u64 << 40) - 1;
 
@@ -69,12 +72,12 @@ pub const DEFAULT_PROTECTION: ProtectionSpec = ProtectionSpec::Replicate { n: 3,
 
 /// `cnode` KV key storing the binary-encoded [`LsmManifest`] (`MZMF`) for `shard_id`.
 pub fn lsm_manifest_key(shard_id: FsShardId) -> String {
-    format!("fs/shards/{shard_id}/lsm_manifest")
+    format!("fs/lsm_manifests/{shard_id}")
 }
 
 /// `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
 pub fn lsm_wal_key(shard_id: FsShardId) -> String {
-    format!("fs/shards/{shard_id}/lsm_wal")
+    format!("fs/lsm_wal/{shard_id}")
 }
 
 /// Metadata persisted in `cnode` KV at [`lsm_wal_key`] identifying the active WAL chunk.
@@ -621,6 +624,12 @@ impl LsmMetadataStore {
     /// Deterministic `u64` chunk ID mapping for a given `sst_id` bounded strictly
     /// inside this shard's non-overlapping 39-bit SST ID window.
     pub fn chunk_id_for_sst(&self, sst_id: u64) -> Result<u64, FsError> {
+        if self.config.shard_id >= SHARD_ID_LIMIT {
+            return Err(FsError::InvalidState(format!(
+                "shard_id {} exceeds 24-bit limit {SHARD_ID_LIMIT}",
+                self.config.shard_id
+            )));
+        }
         if sst_id >= SST_ID_WINDOW_LIMIT {
             return Err(FsError::InvalidState(format!(
                 "sst_id {sst_id} exceeds shard {} SST ID window limit {SST_ID_WINDOW_LIMIT}",
@@ -649,6 +658,12 @@ impl LsmMetadataStore {
 
     /// Deterministic `ChunkId` for a rotated LSM WAL sequence number inside this shard's window.
     pub fn chunk_id_for_wal(&self, seq: u64) -> Result<ChunkId, FsError> {
+        if self.config.shard_id >= SHARD_ID_LIMIT {
+            return Err(FsError::InvalidState(format!(
+                "shard_id {} exceeds 24-bit limit {SHARD_ID_LIMIT}",
+                self.config.shard_id
+            )));
+        }
         if seq >= WAL_ID_WINDOW_LIMIT {
             return Err(FsError::InvalidState(format!(
                 "wal seq {seq} exceeds shard {} WAL ID window limit {WAL_ID_WINDOW_LIMIT}",

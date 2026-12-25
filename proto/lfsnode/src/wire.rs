@@ -57,6 +57,10 @@ pub const ALL_LFS_FS_OPS: &[(u8, &str)] = &[
     (OP_LFS_COMPLETE_MERGE, "lfs_complete_merge"),
 ];
 
+/// Default and maximum number of entries returned per paginated `Readdir` RPC.
+pub const READDIR_DEFAULT_LIMIT: u32 = 4096;
+pub const READDIR_MAX_LIMIT: u32 = 4096;
+
 /// Generic filesystem error reply code.
 pub const CODE_FS_ERR: u16 = 0x0010;
 /// Returned when the contacted `lfsnode` does not own the requested shard.
@@ -119,6 +123,10 @@ pub enum FsRequest {
     Readdir {
         shard_id: FsShardId,
         dir: InodeId,
+        #[serde(default)]
+        cursor: String,
+        #[serde(default)]
+        limit: u32,
     },
     Mkdir {
         shard_id: FsShardId,
@@ -236,7 +244,13 @@ pub enum FsRequest {
 pub enum FsResponse {
     Lookup(Option<DirEntry>),
     Stat(Inode),
-    Readdir(Vec<(String, DirEntry)>),
+    Readdir {
+        entries: Vec<(String, DirEntry)>,
+        #[serde(default)]
+        has_more: bool,
+        #[serde(default)]
+        next_cursor: String,
+    },
     Mkdir(InodeId),
     Create(InodeId),
     Unlink(Vec<ChunkId>),

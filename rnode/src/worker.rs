@@ -192,10 +192,13 @@ impl RepairWorker {
                 pool_id,
                 chunk_id,
                 pg_id,
+                protection,
                 ..
             } => {
                 let map = coord.get_map();
                 let (source_devices, live_devices) = collect_devices(map);
+                let candidate_devices =
+                    pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
                 repair_ec_chunk(
                     job_id,
                     &codec,
@@ -206,7 +209,7 @@ impl RepairWorker {
                     *pool_id,
                     *chunk_id,
                     *pg_id,
-                    &source_devices,
+                    &candidate_devices,
                     &live_devices,
                 )
             }
@@ -215,7 +218,7 @@ impl RepairWorker {
                 pg_id,
                 ..
             } => {
-                let (source_devices, live_devices, pg_count, candidate_devices) = {
+                let (live_devices, pg_count, candidate_devices) = {
                     let map = coord.get_map();
                     let (source_devices, live_devices) = collect_devices(map);
                     let pg_count = map
@@ -232,11 +235,11 @@ impl RepairWorker {
                         *target.protection(),
                         &source_devices,
                     );
-                    (source_devices, live_devices, pg_count, candidate_devices)
+                    (live_devices, pg_count, candidate_devices)
                 };
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
-                for d in candidate_devices {
+                for &d in &candidate_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
@@ -258,7 +261,7 @@ impl RepairWorker {
                         *pool_id,
                         cid,
                         *pg_id,
-                        &source_devices,
+                        &candidate_devices,
                         &live_devices,
                     )?;
                 }
@@ -285,12 +288,14 @@ impl RepairWorker {
                 chunk_id,
                 pg_id,
                 bad_devices,
-                ..
+                protection,
             } => {
                 let map = coord.get_map();
                 let (source_devices, live_devices) = collect_devices(map);
+                let candidate_devices =
+                    pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
                 let (data, existing_holders) =
-                    read_replicate_quorum(store, *pool_id, *chunk_id, &source_devices, read_quorum);
+                    read_replicate_quorum(store, *pool_id, *chunk_id, &candidate_devices, read_quorum);
                 let data = data.ok_or_else(|| {
                     RepairError::Execution(format!(
                         "no healthy replica for pool {pool_id} chunk {chunk_id}"
@@ -323,7 +328,7 @@ impl RepairWorker {
                 failed_devices,
                 ..
             } => {
-                let (source_devices, live_devices, pg_count, candidate_devices) = {
+                let (live_devices, pg_count, candidate_devices) = {
                     let map = coord.get_map();
                     let (source_devices, live_devices) = collect_devices(map);
                     let pg_count = map
@@ -340,11 +345,11 @@ impl RepairWorker {
                         *target.protection(),
                         &source_devices,
                     );
-                    (source_devices, live_devices, pg_count, candidate_devices)
+                    (live_devices, pg_count, candidate_devices)
                 };
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
-                for d in candidate_devices {
+                for &d in &candidate_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
@@ -357,7 +362,7 @@ impl RepairWorker {
                 for cid in chunks {
                     renewer.maybe_renew(coord)?;
                     let (data, existing_holders) =
-                        read_replicate_quorum(store, *pool_id, cid, &source_devices, read_quorum);
+                        read_replicate_quorum(store, *pool_id, cid, &candidate_devices, read_quorum);
                     let Some(data) = data else {
                         unreadable_chunks.push(cid);
                         continue;
