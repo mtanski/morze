@@ -1391,8 +1391,11 @@ fn lsm_shard_out_of_ram_serving_under_tight_inode_cache() {
     // Ensure evicted file_0010 is visible via readdir, then test overlay tombstone
     // by inserting it directly into the overlay (simulating pending unlink on evicted inode).
     shard.evict_cold_entries();
-    let evicted_ino = 12u64;
-    let evicted_name = "file_0010";
+    let evicted_i = (0..220u64)
+        .find(|i| !shard.engine.inodes.contains_key(&(2 + i)))
+        .expect("at least one file must be evicted under cap 16");
+    let evicted_ino = 2 + evicted_i;
+    let evicted_name = format!("file_{evicted_i:04}");
     assert!(!shard.engine.inodes.contains_key(&evicted_ino));
     let (loaded, _) = shard
         .stat_with_store(evicted_ino, &store, 10001)
@@ -1418,7 +1421,7 @@ fn lsm_shard_out_of_ram_serving_under_tight_inode_cache() {
     assert_eq!(reopened_stat.id, evicted_ino);
     assert_eq!(
         reopened_shard
-            .lookup_with_store(1, evicted_name, &store, 10002)
+            .lookup_with_store(1, &evicted_name, &store, 10002)
             .unwrap()
             .0,
         Some(DirEntry::Inode(evicted_ino))
@@ -1448,4 +1451,147 @@ fn lsm_shard_out_of_ram_serving_under_tight_inode_cache() {
     assert_eq!(snap_engine.inodes.len(), 221);
     assert_eq!(snap_engine.dir_entries.len(), 220);
     assert_eq!(snap_engine.next_inode, 222);
+}
+
+#[test]
+fn lsm_shard_evict_cold_entries_uses_clock_second_chance() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    let shard_id = 42u64;
+    let lease_epoch = coord.acquire_lease(shard_id);
+
+    let mut cfg = LsmStoreConfig::new(shard_id, META_POOL);
+    cfg.memtable_flush_threshold = 1024;
+    let lsm = LsmMetadataStore::new(cfg.clone()).expect("create store");
+
+    let mut engine = lfsnode::ShardEngine {
+        shard_id,
+        root_inode: 1,
+        meta_pool_id: META_POOL,
+        leader_lfsnode: 1,
+        lease_epoch,
+        log_writer: None,
+        applied_lsn: 0,
+        next_inode: 2,
+        inode_hi: 100_000,
+        inodes: std::collections::BTreeMap::new(),
+        dir_entries: std::collections::BTreeMap::new(),
+    };
+    engine
+        .inodes
+        .insert(1, Inode::new_dir(1, None, InodeMeta::new(0, 0, 0o755, 0), None));
+    let mut shard = lfsnode::LsmShard::new(engine)
+        .with_lsm(lsm)
+        .with_max_cached_inodes(Some(6));
+
+    // Seed low-ID hot directories (2, 3, 4) and high-ID cold files (10..30).
+    let mut lsn = 1u64;
+    for id in [2u64, 3, 4] {
+        let dir = Inode::new_dir(id, Some(1), InodeMeta::new(0, 0, 0o755, id), None);
+        let name = format!("hot_dir_{id}");
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_inode(&dir, lsn)
+            .expect("put hot dir");
+        lsn += 1;
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_dirent(1, &name, &DirEntry::Inode(id), lsn)
+            .expect("put hot dirent");
+        lsn += 1;
+        shard.engine.inodes.insert(id, dir);
+        shard
+            .engine
+            .dir_entries
+            .insert((1, name), DirEntry::Inode(id));
+    }
+    for id in 10u64..30 {
+        let file = Inode::new_file(id, 1, InodeMeta::new(0, 0, 0o644, id), None);
+        let name = format!("cold_file_{id}");
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_inode(&file, lsn)
+            .expect("put cold file");
+        lsn += 1;
+        shard
+            .lsm_mut()
+            .unwrap()
+            .put_dirent(1, &name, &DirEntry::Inode(id), lsn)
+            .expect("put cold dirent");
+        lsn += 1;
+        shard.engine.inodes.insert(id, file);
+        shard
+            .engine
+            .dir_entries
+            .insert((1, name), DirEntry::Inode(id));
+    }
+
+    shard
+        .lsm_mut()
+        .unwrap()
+        .flush(&store, &coord, lease_epoch)
+        .expect("flush");
+
+    // Touch the low-ID hot directories repeatedly so CLOCK sets their ref bits.
+    for id in [2u64, 3, 4] {
+        let _ = shard
+            .stat_with_store(id, &store, 100)
+            .expect("stat hot dir");
+        let _ = shard
+            .lookup_with_store(1, &format!("hot_dir_{id}"), &store, 100)
+            .expect("lookup hot dir");
+    }
+
+    shard.evict_cold_entries();
+
+    assert_eq!(shard.engine.inodes.len(), 6);
+    assert!(shard.engine.inodes.contains_key(&1), "root stays pinned");
+    for id in [2u64, 3, 4] {
+        assert!(
+            shard.engine.inodes.contains_key(&id),
+            "hot low-ID dir {id} must survive CLOCK eviction"
+        );
+    }
+    // Most cold high-ID files must have been evicted.
+    let cold_remaining = (10u64..30)
+        .filter(|id| shard.engine.inodes.contains_key(id))
+        .count();
+    assert_eq!(cold_remaining, 2);
+}
+
+#[test]
+fn hot_cache_is_scan_resistant_with_two_bit_clock() {
+    let mut cache = lfsnode::lsm_shard::HotCache::new(4, 4);
+
+    // Insert 4 inodes (1..=4) and hit inode 1 twice so its 2-bit freq rises.
+    for id in 1u64..=4 {
+        cache.put_inode(Inode::new_file(id, 1, InodeMeta::new(0, 0, 0o644, id), None));
+    }
+    assert!(cache.get_inode(1).is_some());
+    assert!(cache.get_inode(1).is_some());
+
+    // Stream 6 cold one-shot inodes through the cache; hot inode 1 must survive.
+    for id in 10u64..16 {
+        cache.put_inode(Inode::new_file(id, 1, InodeMeta::new(0, 0, 0o644, id), None));
+    }
+    assert!(cache.get_inode(1).is_some(), "hot inode must survive scan");
+    assert_eq!(cache.inode_len(), 4);
+
+    // Same check for dirents (no String clones on hits).
+    for i in 0..4u64 {
+        cache.put_dirent(1, format!("d{i}"), DirEntry::Inode(i));
+    }
+    assert!(cache.get_dirent(1, "d0").is_some());
+    assert!(cache.get_dirent(1, "d0").is_some());
+    for i in 10..16u64 {
+        cache.put_dirent(1, format!("cold_{i}"), DirEntry::Inode(i));
+    }
+    assert!(
+        cache.get_dirent(1, "d0").is_some(),
+        "hot dirent must survive scan"
+    );
+    assert_eq!(cache.dirent_len(), 4);
 }

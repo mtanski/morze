@@ -127,7 +127,8 @@ struct TailBlock {
     aligned_dev_off: u64,
     valid_len: usize,
     data: [u8; ALIGN as usize],
-    gen: u64,
+    slot: usize,
+    referenced: bool,
 }
 
 /// Result of submitting an async extent operation.
@@ -994,8 +995,9 @@ pub struct LaneExtentStore {
     dirty: bool,
     last_sync: std::time::Instant,
     tail_cache: FxHashMap<(u16, u32, ChunkId), TailBlock>,
-    tail_cache_order: VecDeque<((u16, u32, ChunkId), u64)>,
-    tail_cache_gen: u64,
+    tail_cache_slots: Vec<Option<(u16, u32, ChunkId)>>,
+    tail_cache_free: Vec<usize>,
+    tail_cache_hand: usize,
     inflight_writes: FxHashMap<u64, PendingWrite>,
     dev_to_op: FxHashMap<u64, u64>,
     awaiting_sync: Vec<AwaitingSyncOp>,
@@ -1112,34 +1114,64 @@ impl LaneExtentStore {
     }
 
     #[inline]
+    fn tail_cache_get(&mut self, key: &(u16, u32, ChunkId)) -> Option<&TailBlock> {
+        let tb = self.tail_cache.get_mut(key)?;
+        tb.referenced = true;
+        Some(tb)
+    }
+
+    #[inline]
     fn tail_cache_remove(&mut self, key: &(u16, u32, ChunkId)) {
-        self.tail_cache.remove(key);
+        if let Some(tb) = self.tail_cache.remove(key) {
+            if let Some(slot) = self.tail_cache_slots.get_mut(tb.slot) {
+                *slot = None;
+                self.tail_cache_free.push(tb.slot);
+            }
+        }
     }
 
     fn tail_cache_insert(&mut self, key: (u16, u32, ChunkId), mut block: TailBlock) {
-        let gen = self.tail_cache_gen;
-        self.tail_cache_gen = gen.wrapping_add(1);
-        block.gen = gen;
-        self.tail_cache.insert(key, block);
-        self.tail_cache_order.push_back((key, gen));
-        while self.tail_cache.len() > TAIL_CACHE_CAP {
-            if let Some((old_key, old_gen)) = self.tail_cache_order.pop_front() {
-                if self
-                    .tail_cache
-                    .get(&old_key)
-                    .is_some_and(|tb| tb.gen == old_gen)
-                {
-                    self.tail_cache.remove(&old_key);
+        if let Some(existing) = self.tail_cache.get_mut(&key) {
+            existing.aligned_dev_off = block.aligned_dev_off;
+            existing.valid_len = block.valid_len;
+            existing.data = block.data;
+            existing.referenced = true;
+            return;
+        }
+        let slot = if let Some(idx) = self.tail_cache_free.pop() {
+            self.tail_cache_slots[idx] = Some(key);
+            idx
+        } else if self.tail_cache_slots.len() < TAIL_CACHE_CAP {
+            let idx = self.tail_cache_slots.len();
+            self.tail_cache_slots.push(Some(key));
+            idx
+        } else {
+            let cap = self.tail_cache_slots.len();
+            loop {
+                let idx = self.tail_cache_hand;
+                self.tail_cache_hand = if idx + 1 >= cap { 0 } else { idx + 1 };
+                match self.tail_cache_slots[idx] {
+                    None => {
+                        self.tail_cache_slots[idx] = Some(key);
+                        break idx;
+                    }
+                    Some(old_key) => {
+                        if let Some(tb) = self.tail_cache.get_mut(&old_key) {
+                            if tb.referenced {
+                                tb.referenced = false;
+                                continue;
+                            }
+                        }
+                        self.tail_cache.remove(&old_key);
+                        self.tail_cache_slots[idx] = Some(key);
+                        break idx;
+                    }
                 }
-            } else {
-                break;
             }
-        }
-        if self.tail_cache_order.len() > TAIL_CACHE_CAP.saturating_mul(2) {
-            let tc = &self.tail_cache;
-            self.tail_cache_order
-                .retain(|(k, g)| tc.get(k).is_some_and(|tb| tb.gen == *g));
-        }
+        };
+        block.slot = slot;
+        block.referenced = false;
+        self.tail_cache.insert(key, block);
     }
 
     pub fn shard_ids(&self) -> &[u16] {

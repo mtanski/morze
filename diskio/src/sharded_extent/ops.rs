@@ -143,8 +143,7 @@ impl LaneExtentStore {
                     let mut block = vec![0u8; aligned_len];
                     if head > 0 {
                         let cached = self
-                            .tail_cache
-                            .get(&(shard, pool_id, chunk_id))
+                            .tail_cache_get(&(shard, pool_id, chunk_id))
                             .filter(|tb| tb.aligned_dev_off == aligned_start);
                         if let Some(tb) = cached {
                             let copy_len = head.min(tb.valid_len);
@@ -170,7 +169,8 @@ impl LaneExtentStore {
                                 aligned_dev_off: aligned_start + last_block_start as u64,
                                 valid_len: tail_rem,
                                 data: data_blk,
-                                gen: 0,
+                                slot: 0,
+                                referenced: false,
                             },
                         );
                     }
@@ -584,8 +584,7 @@ impl LaneExtentStore {
 
             if head > 0 {
                 let cached = self
-                    .tail_cache
-                    .get(&key)
+                    .tail_cache_get(&key)
                     .filter(|tb| tb.aligned_dev_off == aligned_start);
                 if let Some(tb) = cached {
                     let copy_len = head.min(tb.valid_len);
@@ -618,7 +617,8 @@ impl LaneExtentStore {
                         aligned_dev_off: aligned_start + last_block_start as u64,
                         valid_len: tail_rem,
                         data: data_blk,
-                        gen: 0,
+                        slot: 0,
+                        referenced: false,
                     },
                 );
             }

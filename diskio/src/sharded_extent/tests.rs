@@ -689,7 +689,8 @@ fn tail_cache_is_bounded_and_evicts_fifo() {
                 aligned_dev_off: (i as u64) * ALIGN,
                 valid_len: 123,
                 data: [0u8; ALIGN as usize],
-                gen: 0,
+                slot: 0,
+                referenced: false,
             },
         );
     }
@@ -701,7 +702,7 @@ fn tail_cache_is_bounded_and_evicts_fifo() {
     assert!(store.tail_cache.contains_key(&(0, 0, 128)));
     assert!(store.tail_cache.contains_key(&(0, 0, (total - 1) as ChunkId)));
 
-    // Remove and re-insert must not exceed cap or leave unbounded queue entries.
+    // Remove and re-insert must not exceed cap or leave unbounded slot storage.
     for i in 128..(128 + TAIL_CACHE_CAP) {
         store.tail_cache_remove(&(0, 0, i as ChunkId));
         store.tail_cache_insert(
@@ -710,12 +711,82 @@ fn tail_cache_is_bounded_and_evicts_fifo() {
                 aligned_dev_off: 0,
                 valid_len: 64,
                 data: [0u8; ALIGN as usize],
-                gen: 0,
+                slot: 0,
+                referenced: false,
             },
         );
     }
     assert_eq!(store.tail_cache.len(), TAIL_CACHE_CAP);
-    assert!(store.tail_cache_order.len() <= TAIL_CACHE_CAP * 2);
+    assert!(store.tail_cache_slots.len() <= TAIL_CACHE_CAP);
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn tail_cache_clock_preserves_referenced_hot_block() {
+    let path = temp_path("tail_cache_clock");
+    let _sb = format_extent_store(&path, &test_fmt()).expect("format");
+
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    let store = &mut lanes[0];
+
+    // Fill the cache to capacity.
+    for i in 0..TAIL_CACHE_CAP {
+        store.tail_cache_insert(
+            (0, 0, i as ChunkId),
+            TailBlock {
+                aligned_dev_off: (i as u64) * ALIGN,
+                valid_len: 128,
+                data: [0u8; ALIGN as usize],
+                slot: 0,
+                referenced: false,
+            },
+        );
+    }
+    assert_eq!(store.tail_cache.len(), TAIL_CACHE_CAP);
+
+    // Touch chunk 0 (oldest slot, right at the clock hand) so it gets a second chance.
+    let hot_key = (0, 0, 0 as ChunkId);
+    assert!(store.tail_cache_get(&hot_key).is_some());
+
+    // Push TAIL_CACHE_CAP - 1 cold entries: clock clears hot_key's ref bit and
+    // evicts the unreferenced slots 1..TAIL_CACHE_CAP instead of hot_key.
+    for i in 0..(TAIL_CACHE_CAP - 1) {
+        let cold_id = (TAIL_CACHE_CAP + i) as ChunkId;
+        store.tail_cache_insert(
+            (0, 0, cold_id),
+            TailBlock {
+                aligned_dev_off: (cold_id as u64) * ALIGN,
+                valid_len: 64,
+                data: [0u8; ALIGN as usize],
+                slot: 0,
+                referenced: false,
+            },
+        );
+    }
+    assert_eq!(store.tail_cache.len(), TAIL_CACHE_CAP);
+    assert!(
+        store.tail_cache.contains_key(&hot_key),
+        "referenced hot tail block must survive cold wave"
+    );
+    assert!(!store.tail_cache.contains_key(&(0, 0, 1 as ChunkId)));
+
+    // One more cold insert without re-referencing hot_key now evicts it.
+    let extra_id = (TAIL_CACHE_CAP * 2) as ChunkId;
+    store.tail_cache_insert(
+        (0, 0, extra_id),
+        TailBlock {
+            aligned_dev_off: (extra_id as u64) * ALIGN,
+            valid_len: 64,
+            data: [0u8; ALIGN as usize],
+            slot: 0,
+            referenced: false,
+        },
+    );
+    assert!(!store.tail_cache.contains_key(&hot_key));
+    assert_eq!(store.tail_cache.len(), TAIL_CACHE_CAP);
 
     drop(lanes);
     mgr.shutdown();
