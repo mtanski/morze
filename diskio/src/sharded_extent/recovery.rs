@@ -565,16 +565,15 @@ impl LaneExtentStore {
         }
     }
 
-    pub(super) fn apply_pending_meta_update(&mut self, mu: PendingMetaUpdate) {
+    pub(super) fn apply_pending_meta_update(&mut self, mu: PendingMetaUpdate) -> io::Result<()> {
         if let Err(e) = self.mdb_put_in_pool(mu.shard, mu.pool_id, mu.chunk_id, &mu.meta) {
-            eprintln!(
-                "sharded_extent: failed to stage mdb put for shard {} pool {} chunk {:#x}: {e}",
-                mu.shard, mu.pool_id, mu.chunk_id
-            );
+            self.rollback_index_update(mu);
+            return Err(e);
         }
         self.retired_pending.push_legacy(mu.old_legacy);
         self.retired_pending.push_blocks(mu.old_blocks);
         self.dirty = true;
+        Ok(())
     }
 
     pub(super) fn rollback_index_update(&mut self, mu: PendingMetaUpdate) {
@@ -716,9 +715,6 @@ impl LaneExtentStore {
                     if let Some(sh) = self.shards.get_mut(sid as usize).and_then(|s| s.as_mut()) {
                         sh.wal_dirty = true;
                     }
-                    if e.kind() == io::ErrorKind::WouldBlock && !submitted.is_empty() {
-                        return (submitted, None);
-                    }
                     return (submitted, Some(e));
                 }
             }
@@ -739,7 +735,11 @@ impl LaneExtentStore {
             page_writes,
             manifest_write,
             new_checkpoint_seq,
-        }) = sh.mdb.prepare_cow_flush()?
+        }) = (match sh.mdb.prepare_cow_flush() {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        })
         else {
             return Ok(false);
         };

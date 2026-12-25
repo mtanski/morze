@@ -1601,6 +1601,19 @@ impl LaneExtentStore {
                     self.dirty = false;
                 }
             }
+            if self.cow_inflight.is_none() {
+                for i in 0..self.shard_ids.len() {
+                    let sid = self.shard_ids[i];
+                    let needs_cow = self
+                        .shards
+                        .get(sid as usize)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|sh| sh.needs_cow_flush());
+                    if needs_cow && matches!(self.maybe_start_cow_flush(sid), Ok(true)) {
+                        break;
+                    }
+                }
+            }
             return;
         }
         match self.dev.submit_sync() {
@@ -1852,24 +1865,42 @@ impl LaneExtentStore {
                             }
                         }
                         None => {
-                            if let Some(mu) = pw.meta_update {
-                                self.apply_pending_meta_update(mu);
-                            }
+                            let primary_err = if let Some(mu) = pw.meta_update {
+                                self.apply_pending_meta_update(mu).err()
+                            } else {
+                                None
+                            };
+                            let mut extra_errs = Vec::new();
                             for extra in &mut pw.extra_ops {
-                                if let Some(mu) = extra.meta_update.take() {
-                                    self.apply_pending_meta_update(mu);
-                                }
+                                let err = if let Some(mu) = extra.meta_update.take() {
+                                    self.apply_pending_meta_update(mu).err()
+                                } else {
+                                    None
+                                };
+                                extra_errs.push(err);
                             }
                             if defer_writes {
-                                self.awaiting_sync.push(AwaitingSyncOp {
-                                    token: op_token,
-                                    new_len: pw.new_len,
-                                });
-                                for extra in pw.extra_ops {
-                                    self.awaiting_sync.push(AwaitingSyncOp {
-                                        token: extra.token,
-                                        new_len: extra.new_len,
-                                    });
+                                match primary_err {
+                                    Some(e) => out.push(ExtentCompletion::Write {
+                                        token: op_token,
+                                        result: Err(e),
+                                    }),
+                                    None => self.awaiting_sync.push(AwaitingSyncOp {
+                                        token: op_token,
+                                        new_len: pw.new_len,
+                                    }),
+                                }
+                                for (extra, err) in pw.extra_ops.into_iter().zip(extra_errs) {
+                                    match err {
+                                        Some(e) => out.push(ExtentCompletion::Write {
+                                            token: extra.token,
+                                            result: Err(e),
+                                        }),
+                                        None => self.awaiting_sync.push(AwaitingSyncOp {
+                                            token: extra.token,
+                                            new_len: extra.new_len,
+                                        }),
+                                    }
                                 }
                             } else {
                                 if matches!(policy, FlushPolicy::Delayed { .. }) {
@@ -1879,15 +1910,27 @@ impl LaneExtentStore {
                                     // resetting on every write CQE starves timers.
                                     self.unsynced_bytes = 0;
                                 }
-                                out.push(ExtentCompletion::Write {
-                                    token: op_token,
-                                    result: Ok(pw.new_len),
-                                });
-                                for extra in pw.extra_ops {
-                                    out.push(ExtentCompletion::Write {
-                                        token: extra.token,
-                                        result: Ok(extra.new_len),
-                                    });
+                                match primary_err {
+                                    Some(e) => out.push(ExtentCompletion::Write {
+                                        token: op_token,
+                                        result: Err(e),
+                                    }),
+                                    None => out.push(ExtentCompletion::Write {
+                                        token: op_token,
+                                        result: Ok(pw.new_len),
+                                    }),
+                                }
+                                for (extra, err) in pw.extra_ops.into_iter().zip(extra_errs) {
+                                    match err {
+                                        Some(e) => out.push(ExtentCompletion::Write {
+                                            token: extra.token,
+                                            result: Err(e),
+                                        }),
+                                        None => out.push(ExtentCompletion::Write {
+                                            token: extra.token,
+                                            result: Ok(extra.new_len),
+                                        }),
+                                    }
                                 }
                             }
                         }

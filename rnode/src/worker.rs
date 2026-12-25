@@ -973,14 +973,15 @@ fn read_replicate_quorum<S: RepairStore + ?Sized>(
     let mut samples: Vec<Vec<u8>> = Vec::new();
     let mut existing_holders: Vec<DeviceId> = Vec::new();
     for &d in source_devices {
+        if samples.len() >= read_quorum {
+            if store.get_range_from_device(pool_id, d, chunk_id, 0, 1).is_some() {
+                existing_holders.push(d);
+            }
+            continue;
+        }
         if let Some(bytes) = store.get_from_device(pool_id, d, chunk_id) {
             existing_holders.push(d);
-            if samples.len() < read_quorum {
-                samples.push(bytes);
-                if samples.len() >= read_quorum {
-                    break;
-                }
-            }
+            samples.push(bytes);
         }
     }
     let chosen = pick_majority_or_longest(samples);
