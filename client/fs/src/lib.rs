@@ -550,7 +550,7 @@ impl FsClient {
     /// Query `OP_LFS_STATUS` from a specific `lfsnode` address.
     pub fn node_status(&mut self, addr: SocketAddr) -> Result<LfsStatus, FsClientError> {
         let body = self.call_addr(addr, OP_LFS_STATUS, &[])?;
-        LfsStatus::from_proto(&body).map_err(FsClientError::Fs)
+        LfsStatus::from_capnp(&body).map_err(FsClientError::Fs)
     }
 
     /// Initialize the root filesystem shard (`shard 0`, inode `1`) in `cnode` KV.
@@ -1531,12 +1531,12 @@ impl FsClient {
         }
 
         let op = req.op();
-        let payload = req.to_proto();
+        let payload = req.to_capnp();
 
         // Try cached owner first.
         if let Some(&owner_addr) = self.shard_owners.get(&shard_id) {
             match self.call_addr(owner_addr, op, &payload) {
-                Ok(body) => return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs),
+                Ok(body) => return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs),
                 Err(FsClientError::Rpc { code, message })
                     if code == CODE_NOT_OWNER || message.contains("held by node") =>
                 {
@@ -1573,7 +1573,7 @@ impl FsClient {
                     match self.call_addr(addr, op, &payload) {
                         Ok(body) => {
                             self.shard_owners.insert(shard_id, addr);
-                            return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs);
+                            return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
                         }
                         Err(FsClientError::Rpc { code, message })
                             if code == CODE_NOT_OWNER || message.contains("held by node") => {}
@@ -1594,7 +1594,7 @@ impl FsClient {
             match self.call_addr(addr, op, &payload) {
                 Ok(body) => {
                     self.shard_owners.insert(shard_id, addr);
-                    return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs);
+                    return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
                 }
                 Err(FsClientError::Rpc { code, message })
                     if code == CODE_NOT_OWNER || message.contains("held by node") =>
@@ -1625,7 +1625,7 @@ impl FsClient {
                                     self.call_addr(owner_addr, op, &payload)
                                 {
                                     self.shard_owners.insert(shard_id, owner_addr);
-                                    return FsResponse::from_proto(op, &body)
+                                    return FsResponse::from_capnp(op, &body)
                                         .map_err(FsClientError::Fs);
                                 }
                             }
