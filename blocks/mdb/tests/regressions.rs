@@ -516,3 +516,61 @@ fn n1_scan_wal_skips_leading_checkpoint_seq_frame() {
     assert_eq!(frames[0].0, 11);
     assert_eq!(frames[1].0, 12);
 }
+
+#[test]
+fn empty_leaf_reclamation_and_root_collapse_on_cow_cycles() {
+    let mut disk = MemDisk::new(512 * 1024, 32 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 128);
+
+    // Repeated insert + delete + CoW checkpoint cycles must reclaim empty leaves
+    // and collapse root internal nodes without unbounded page growth.
+    let val = vec![0x55u8; 1500];
+    for cycle in 0..8u32 {
+        let mut keys = Vec::new();
+        for i in 0..16u32 {
+            let k = format!("c{cycle:02}-k{i:03}").into_bytes();
+            mdb.put(&k, &val).unwrap();
+            keys.push(k);
+        }
+        disk.apply_cow_flush(&mut mdb);
+        assert!(mdb.committed_page_count() > 1, "expected multi-page tree");
+        assert_eq!(disk.reachable_pages().len(), mdb.committed_page_count());
+
+        for k in &keys {
+            assert!(mdb.delete(k).unwrap());
+        }
+        disk.apply_cow_flush(&mut mdb);
+        assert_eq!(
+            mdb.committed_page_count(),
+            0,
+            "cycle {cycle}: empty tree must reclaim all committed pages"
+        );
+        assert_eq!(mdb.root_page(), EMPTY_PAGE);
+        assert!(disk.reachable_pages().is_empty());
+
+        let reopened = disk.recover(64).unwrap();
+        assert_eq!(reopened.root_page(), EMPTY_PAGE);
+        assert_eq!(reopened.committed_page_count(), 0);
+    }
+
+    // Also test partial deletion that collapses an internal root down to its sole leaf.
+    // With 1500 B values, split_off(mid=1) puts [k0] in the left leaf and [k1, k2] in the right.
+    let k0 = b"left-00".to_vec();
+    let k1 = b"left-01".to_vec();
+    let k2 = b"right-0".to_vec();
+    mdb.put(&k0, &val).unwrap();
+    mdb.put(&k1, &val).unwrap();
+    mdb.put(&k2, &val).unwrap();
+    disk.apply_cow_flush(&mut mdb);
+    assert!(mdb.committed_page_count() >= 3);
+
+    assert!(mdb.delete(&k0).unwrap());
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(mdb.committed_page_count(), 1);
+    assert_eq!(disk.reachable_pages().len(), 1);
+
+    let mut reopened = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut reopened, &disk, &k0), None);
+    assert_eq!(fetch_get(&mut reopened, &disk, &k1), Some(val.clone()));
+    assert_eq!(fetch_get(&mut reopened, &disk, &k2), Some(val));
+}

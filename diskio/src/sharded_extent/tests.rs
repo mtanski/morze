@@ -854,7 +854,11 @@ fn staging_buf_bytes_validation_and_clamping() {
         io::ErrorKind::InvalidInput
     );
     assert_eq!(
-        store.set_staging_buf_bytes(65536 + 1).unwrap_err().kind(),
+        store.set_staging_buf_bytes(65536).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        store.set_staging_buf_bytes(128 * 1024 + 1).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     if unit_bytes >= PACKED_THRESHOLD_BYTES {
@@ -875,6 +879,48 @@ fn staging_buf_bytes_validation_and_clamping() {
     );
 
     store.quiesce().unwrap();
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn recovered_entries_cleared_after_open_lanes() {
+    let path = temp_path("recovered_entries_cleared");
+    let _sb = format_extent_store(&path, &test_fmt()).expect("format");
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 2).expect("open K=2");
+        for s in 0..8u16 {
+            let lane = (s as usize) % 2;
+            lanes[lane]
+                .put_whole_in_pool(s, 0, 2000 + s as ChunkId, &vec![0x3Cu8; 4096])
+                .unwrap();
+        }
+        for l in &mut lanes {
+            l.sync().unwrap();
+        }
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    let (mgr, lanes) = open_lanes(&path, 2).expect("reopen K=2");
+    for lane in &lanes {
+        for sh in lane.shards.iter().flatten() {
+            assert!(
+                sh.recovered_entries.is_empty(),
+                "shard {} recovered_entries must be empty after open_lanes",
+                sh.shard_id
+            );
+            assert_eq!(
+                sh.recovered_entries.capacity(),
+                0,
+                "shard {} recovered_entries capacity must be shrunk to 0",
+                sh.shard_id
+            );
+        }
+    }
+    assert_eq!(lanes[0].read_range_in_pool(0, 0, 2000, 0, 4096).unwrap(), vec![0x3Cu8; 4096]);
     drop(lanes);
     mgr.shutdown();
     let _ = std::fs::remove_file(path);

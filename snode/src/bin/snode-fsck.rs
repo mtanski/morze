@@ -25,14 +25,25 @@ use std::process::ExitCode;
 use diskio::{format_extent_store, fsck_extent_store, DeviceClass, ExtentFormatConfig};
 
 const USAGE: &str = "usage: snode-fsck <format|extent-format|format-extent|fsck|check|extent-fsck|check-extent|populate-extent> <image> [args]
-  format          <image> [--size-mb N] [--shards M] [--unit-kb K] [--class nvme|zns|cmrhdd|hmsmr] [--meta-mib N]
-  extent-format   <image> [--size-mb N] [--shards M] [--unit-kb K] [--class nvme|zns|cmrhdd|hmsmr] [--meta-mib N]
-  format-extent   <image> [--class nvme|zns|cmrhdd|hmsmr] [--shards M] [--unit-mib N] [--units N] [--meta-mib N]
+  format          <image> [--size-mb N] [--shards M] [--unit-kb K] [--class nvme|zns|cmrhdd|hmsmr] [--shard-meta-mb N|--meta-mib N]
+  extent-format   <image> [--size-mb N] [--shards M] [--unit-kb K] [--class nvme|zns|cmrhdd|hmsmr] [--shard-meta-mb N|--meta-mib N]
+  format-extent   <image> [--class nvme|zns|cmrhdd|hmsmr] [--shards M] [--unit-mib N] [--units N] [--shard-meta-mb N|--meta-mib N]
   fsck            <image>               verify MZEX superblocks, shards, and disjoint UnitIds
   check           <image>               verify MZEX superblocks, shards, and disjoint UnitIds
   extent-fsck     <image>               verify MZEX superblocks, shards, and disjoint UnitIds
   check-extent    <image>               verify MZEX superblocks, shards, and disjoint UnitIds
   populate-extent <image> [--chunks N] [--chunk-mib M]";
+
+fn resolve_shard_meta_len(meta_mib: u64, total_bytes: u64, shard_count: u16) -> u64 {
+    if meta_mib > 0 {
+        return meta_mib * 1024 * 1024;
+    }
+    const MIN_META_LEN: u64 = 8 * 1024 * 1024;
+    const MAX_META_LEN: u64 = 1024 * 1024 * 1024;
+    let raw = (total_bytes / 200) / shard_count.max(1) as u64;
+    let aligned = raw & !4095u64;
+    aligned.clamp(MIN_META_LEN, MAX_META_LEN)
+}
 
 fn err_exit(e: &dyn std::fmt::Display) -> ExitCode {
     eprintln!("snode-fsck: {e}");
@@ -58,7 +69,7 @@ fn cmd_format_size_mb(args: &[String]) -> ExitCode {
     let mut size_mb: u64 = 64;
     let mut shard_count: Option<u16> = None;
     let mut unit_kb: u64 = 4096;
-    let mut meta_mib: u64 = 8;
+    let mut meta_mib: u64 = 0;
     let mut rest = &args[2..];
     while let [flag, val, tail @ ..] = rest {
         match flag.as_str() {
@@ -92,10 +103,10 @@ fn cmd_format_size_mb(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--meta-mib" => match val.parse::<u64>() {
-                Ok(n) if n > 0 => meta_mib = n,
+            "--meta-mib" | "--shard-meta-mb" => match val.parse::<u64>() {
+                Ok(n) => meta_mib = n,
                 _ => {
-                    eprintln!("snode-fsck: invalid --meta-mib {val:?}");
+                    eprintln!("snode-fsck: invalid {flag} {val:?}");
                     return ExitCode::from(2);
                 }
             },
@@ -117,6 +128,10 @@ fn cmd_format_size_mb(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let effective_shards =
+        shard_count.unwrap_or_else(|| diskio::default_shard_count(device_class));
+    let total_bytes = unit_count_u64 * unit_kb * 1024;
+    let shard_meta_len = resolve_shard_meta_len(meta_mib, total_bytes, effective_shards);
     match format_extent_store(
         &PathBuf::from(image),
         &ExtentFormatConfig {
@@ -124,7 +139,7 @@ fn cmd_format_size_mb(args: &[String]) -> ExitCode {
             shard_count,
             alloc_unit_bytes: unit_kb * 1024,
             unit_count: unit_count_u64 as u32,
-            shard_meta_len: meta_mib * 1024 * 1024,
+            shard_meta_len,
         },
     ) {
         Ok(sb) => {
@@ -150,7 +165,7 @@ fn cmd_format_units(args: &[String]) -> ExitCode {
     let mut shard_count: Option<u16> = None;
     let mut unit_mib: u64 = 4;
     let mut unit_count: u32 = 512;
-    let mut meta_mib: u64 = 8;
+    let mut meta_mib: u64 = 0;
     let mut rest = &args[2..];
     while let [flag, val, tail @ ..] = rest {
         match flag.as_str() {
@@ -164,7 +179,7 @@ fn cmd_format_units(args: &[String]) -> ExitCode {
             "--shards" => shard_count = Some(val.parse().expect("invalid --shards")),
             "--unit-mib" => unit_mib = val.parse().expect("invalid --unit-mib"),
             "--units" => unit_count = val.parse().expect("invalid --units"),
-            "--meta-mib" => meta_mib = val.parse().expect("invalid --meta-mib"),
+            "--meta-mib" | "--shard-meta-mb" => meta_mib = val.parse().expect("invalid --shard-meta-mb"),
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -176,14 +191,19 @@ fn cmd_format_units(args: &[String]) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    let effective_shards =
+        shard_count.unwrap_or_else(|| diskio::default_shard_count(device_class));
+    let alloc_unit_bytes = unit_mib * 1024 * 1024;
+    let total_bytes = unit_count as u64 * alloc_unit_bytes;
+    let shard_meta_len = resolve_shard_meta_len(meta_mib, total_bytes, effective_shards);
     match format_extent_store(
         &PathBuf::from(image),
         &ExtentFormatConfig {
             device_class,
             shard_count,
-            alloc_unit_bytes: unit_mib * 1024 * 1024,
+            alloc_unit_bytes,
             unit_count,
-            shard_meta_len: meta_mib * 1024 * 1024,
+            shard_meta_len,
         },
     ) {
         Ok(sb) => {

@@ -634,21 +634,57 @@ impl Mdb {
         Ok(Some((promoted, right_id)))
     }
 
+    fn retire_page(&mut self, pid: u32) {
+        if self.committed_pages.contains(pid) || self.pending_pages.contains(&pid) {
+            self.deferred_reclaim.push(pid);
+        } else {
+            self.uncommitted_pages.remove(&pid);
+        }
+        self.cache.remove(pid);
+    }
+
     fn apply_delete_internal(&mut self, key: &[u8]) -> io::Result<bool> {
         if self.root_page == EMPTY_PAGE {
             return Ok(false);
         }
         let wal_seq = self.next_wal_seq;
-        self.delete_from(self.root_page, key, wal_seq)
+        let (deleted, root_empty) = self.delete_from(self.root_page, key, wal_seq)?;
+        if !deleted {
+            return Ok(false);
+        }
+        if root_empty {
+            let old_root = self.root_page;
+            self.root_page = EMPTY_PAGE;
+            self.retire_page(old_root);
+        } else {
+            loop {
+                let sole_child = match self.cache.peek(self.root_page) {
+                    Some(entry) => match &entry.page.kind {
+                        NodeKind::Internal { children, .. } if children.len() == 1 => {
+                            Some(children[0])
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let Some(child_id) = sole_child else {
+                    break;
+                };
+                let old_root = self.root_page;
+                self.root_page = child_id;
+                self.retire_page(old_root);
+            }
+        }
+        Ok(true)
     }
 
-    fn delete_from(&mut self, page_id: u32, key: &[u8], wal_seq: u64) -> io::Result<bool> {
-        let (is_leaf, child_id) = match self.cache.peek(page_id) {
+    fn delete_from(&mut self, page_id: u32, key: &[u8], wal_seq: u64) -> io::Result<(bool, bool)> {
+        let (is_leaf, child_target) = match self.cache.peek(page_id) {
             Some(entry) => match &entry.page.kind {
                 NodeKind::Leaf { .. } => (true, None),
                 NodeKind::Internal { children, keys } => {
                     let idx = keys.partition_point(|sep| sep.as_slice() <= key);
-                    (false, Some(children[idx]))
+                    (false, Some((idx, children[idx])))
                 }
             },
             None => {
@@ -665,22 +701,45 @@ impl Mdb {
                 unreachable!()
             };
             let Ok(idx) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
-                return Ok(false);
+                return Ok((false, false));
             };
             let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
             let NodeKind::Leaf { entries } = &mut page.kind else {
                 unreachable!()
             };
             entries.remove(idx);
-            return Ok(true);
+            let is_empty = entries.is_empty();
+            return Ok((true, is_empty));
         }
 
-        let deleted = self.delete_from(child_id.unwrap(), key, wal_seq)?;
-        if deleted {
-            // Mark ancestor dirty for CoW flush propagation.
-            let _ = self.cache.get_mut_dirty(page_id, wal_seq);
+        let (child_idx, child_id) = child_target.unwrap();
+        let (deleted, child_empty) = self.delete_from(child_id, key, wal_seq)?;
+        if !deleted {
+            return Ok((false, false));
         }
-        Ok(deleted)
+        let now_empty = {
+            let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
+            if child_empty {
+                let NodeKind::Internal { children, keys } = &mut page.kind else {
+                    unreachable!()
+                };
+                children.remove(child_idx);
+                if !keys.is_empty() {
+                    if child_idx == 0 {
+                        keys.remove(0);
+                    } else {
+                        keys.remove(child_idx - 1);
+                    }
+                }
+                children.is_empty()
+            } else {
+                false
+            }
+        };
+        if child_empty {
+            self.retire_page(child_id);
+        }
+        Ok((true, now_empty))
     }
 
     /// Drains pending delta operations into a 4 KiB-aligned `MZWL` WAL write descriptor.

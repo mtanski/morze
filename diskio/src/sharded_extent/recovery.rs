@@ -264,14 +264,14 @@ pub fn open_lanes(
 
     let zone_blocks = (sb.alloc_unit_bytes / EXTENT_BLOCK_SIZE) as u32;
     let mut stores = Vec::with_capacity(lane_count);
-    for (lane, (shard_ids, shards)) in per_lane.into_iter().enumerate() {
+    for (lane, (shard_ids, mut shards)) in per_lane.into_iter().enumerate() {
         let mut index = FxHashMap::default();
         let mut zone_alloc = LaneZoneAllocator::new(sb.alloc_unit_bytes);
         let mut restored_zones: FxHashMap<UnitId, (u16, HierarchicalBitmap)> =
             FxHashMap::default();
-        for sh in shards.iter().flatten() {
+        for sh in shards.iter_mut().flatten() {
             let sid = sh.shard_id;
-            for (pool_id, cid, meta) in sh.all_chunks_with_pools()? {
+            for (pool_id, cid, meta) in sh.recovered_entries.drain(..) {
                 for ext in meta.block_extents.as_slice() {
                     let mut cur = ext.offset_blocks;
                     let end = ext.end_blocks();
@@ -290,6 +290,8 @@ pub fn open_lanes(
                 }
                 index.insert((sid, pool_id, cid), meta);
             }
+            sh.recovered_entries.clear();
+            sh.recovered_entries.shrink_to_fit();
         }
         for (uid, (owner_shard, bm)) in restored_zones {
             zone_alloc.restore_zone(ZoneState {
