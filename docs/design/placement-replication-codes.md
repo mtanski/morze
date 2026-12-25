@@ -161,6 +161,34 @@ Measured on a 160-rack, 61.44 TB enterprise NVMe cluster (`drive_afr = 2%`, `reb
    - *Pass 2 (global Cauchy RS fallback):* If a group loses `>= 2` shards, the global `G` parities plus any remaining linearly independent local parities recover up to `t_min = G + 1` guaranteed erasures (and up to `L + G` erasures when spread across local groups).
 4. **UniLRC topology-aware rack placement (`UniformCauchyLrcCodec::unilrc_rack_cap()`):** Rather than forcing `N` distinct racks for a 136-shard stripe, placing controlled local-group siblings within the same rack (capped at `<= t_min` total shards per rack, or tighter per operator policy) cuts cross-rack spine repair traffic by `2-3x` while preserving full single-rack fault tolerance.
 
+### HDD / HM-SMR / QLC Pareto-Optimal Code Search
+
+Live `morze-ctl ec compare` search results filtered by `DUR_9S >= 9.0`, `AVAIL_9S >= 5.0`, under a 2.5% outage spike:
+
+| Topology (`racks / fw`) | Media Tier | Workload | Recommended Code | `N` | `OVHD` | `REPAIR` | Spike Read (`rd` / `strp`) | `DUR_9S` |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 racks / 8 `fw` | CMR / SMR / QLC | Random & Stream | `rs:10:4` | 14 | `1.400x` | `10x` rep | `1.23x` rd | `11.0-11.9n` |
+| 32 racks / 16 `fw` | CMR / SMR / QLC | Random & Stream | `ulrc:24:2:3` | 29 | `1.208x` | `14x` XOR | `1.40x` rd | `9.3-10.1n` |
+| 64 racks / 32 `fw` | 24 TB CMR HDD | Random | `ulrc:32:3:3` | 38 | `1.188x` | `12x` XOR | `1.41x` rd | `9.3n` |
+| 64 racks / 32 `fw` | 24 TB CMR HDD | Stream | `ulrc:48:3:4` | 55 | `1.146x` | `18x` XOR | `1.25x` strp | `10.7n` |
+| 64 racks / 32 `fw` | 32 TB HM-SMR | Random | `ulrc:40:4:4` | 48 | `1.200x` | `11x` XOR | `1.43x` rd | `10.2n` |
+| 64 racks / 32 `fw` | 32 TB HM-SMR | Stream | `ulrc:48:3:4` | 55 | `1.146x` | `18x` XOR | `1.25x` strp | `9.8n` |
+| 64 racks / 32 `fw` | 122 TB QLC NVMe | Random | `ulrc:32:3:3` | 38 | `1.188x` | `12x` XOR | `1.41x` rd | `9.5n` |
+| 64 racks / 32 `fw` | 122 TB QLC NVMe | Stream | `ulrc:40:2:3` | 45 | `1.125x` | `22x` XOR | `1.33x` strp | `9.1n` |
+| 160 racks / 48 `fw` | CMR / QLC | Random | `ulrc:32:3:3` | 38 | `1.188x` | `12x` XOR | `1.41x` rd | `9.3-9.5n` |
+| 160 racks / 48 `fw` | 32 TB HM-SMR | Random | `ulrc:40:4:4` | 48 | `1.200x` | `11x` XOR | `1.43x` rd | `10.2n` |
+| 160 racks / 48 `fw` | CMR / SMR / QLC | Cold Stream | `ulrc:120:6:5` | 131 | `1.092x` | `21x` XOR | `1.16x` strp | `9.1-10.3n` |
+
+### UniLRC Topology-Aware Layout Tradeoffs
+
+- **When UniLRC rack packing (`c <= t_min` local siblings per rack) IS beneficial:**
+  - Dense cold HDD, HM-SMR, and QLC pods where stripe width exceeds rack count (`N > racks`).
+  - Oversubscribed spine networks paired with pod- or rack-local `rnode` repair workers, keeping single-shard XOR repair traffic inside the rack/pod.
+- **When UniLRC rack packing is NOT beneficial:**
+  - Warm random-read NVMe tiers where `racks >= N` (full rack spread avoids correlated blast radius with minimal spine cost).
+  - Deployments with remote cross-spine `rnode` workers that cannot exploit rack-local repair.
+  - Scenarios where a ToR reboot takes out `>= 2` shards in the same local group, triggering global Cauchy RS fallback instead of pure-XOR local repair.
+
 ## 5. Why Plain Azure LRC, Tamo-Barg, and Sub-15% Random-Read Codes Are Not Production Defaults
 
 Both Azure/Xorbas LRC (`lrc:K:L:R`) and Tamo-Barg (`tb:N:K:R_loc`, implemented via Intel ISA-L in `blocks/ec/src/tamo_barg.rs`) remain in `blocks/ec` and `morze-ctl ec compare` for modeling and benchmarking, **but Morze does not recommend either as a production default**.
