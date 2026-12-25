@@ -462,16 +462,28 @@ pub fn cas_lsm_manifest(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
     expected_epoch: u64,
+    expected_version: u64,
     manifest: &LsmManifest,
 ) -> Result<(), FsError> {
     let lkey = shard_table::lease_key(shard_id);
     let mkey = lsm_manifest_key(shard_id);
     let value = encode_lsm_manifest(manifest);
+    let version_cmp = if expected_version == 0 {
+        KvCompare::NotExists(mkey.clone())
+    } else {
+        KvCompare::VersionEq {
+            key: mkey.clone(),
+            version: expected_version,
+        }
+    };
     let cmd = CnodeCommand::KvTxn {
-        compares: vec![KvCompare::LeaseEpochEq {
-            lease_key: lkey.clone(),
-            epoch: expected_epoch,
-        }],
+        compares: vec![
+            KvCompare::LeaseEpochEq {
+                lease_key: lkey.clone(),
+                epoch: expected_epoch,
+            },
+            version_cmp,
+        ],
         ops: vec![KvOp::Put {
             key: mkey,
             value,
@@ -1341,8 +1353,13 @@ impl LsmMetadataStore {
                 candidate_manifest.wal_checkpoint_lsn = checkpoint_lsn;
             }
 
-            if let Err(err) =
-                cas_lsm_manifest(coord, self.config.shard_id, lease_epoch, &candidate_manifest)
+            if let Err(err) = cas_lsm_manifest(
+                coord,
+                self.config.shard_id,
+                lease_epoch,
+                self.manifest_version,
+                &candidate_manifest,
+            )
             {
                 if is_explicit_cas_rejection(&err) {
                     let _ = store.delete_chunk_protected(pool_id, u128::from(meta.chunk_id), &prot);
@@ -1518,8 +1535,13 @@ impl LsmMetadataStore {
             final_new_ssts.push(meta);
         }
 
-        if let Err(err) =
-            cas_lsm_manifest(coord, self.config.shard_id, lease_epoch, &final_manifest)
+        if let Err(err) = cas_lsm_manifest(
+            coord,
+            self.config.shard_id,
+            lease_epoch,
+            self.manifest_version,
+            &final_manifest,
+        )
         {
             if is_explicit_cas_rejection(&err) {
                 for cid in &written_chunks {

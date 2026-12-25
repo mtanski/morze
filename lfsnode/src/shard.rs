@@ -1256,9 +1256,10 @@ impl ShardEngine {
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<InodeId, FsError> {
-        if child_shard >= (1u64 << 32) - 2 {
+        if child_shard >= crate::lsm_store::SHARD_ID_LIMIT {
             return Err(FsError::InvalidState(format!(
-                "child shard id {child_shard} exceeds max range"
+                "child shard id {child_shard} exceeds 24-bit limit {}",
+                crate::lsm_store::SHARD_ID_LIMIT
             )));
         }
         let child_root = self.lookup(parent_dir, name)?;

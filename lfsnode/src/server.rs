@@ -510,10 +510,6 @@ impl LaneState {
             if self.pending_ctrl_cmds.is_empty() {
                 if self.ctrl_tx.push(cmd).is_err() {
                     self.metrics.inc_overloaded();
-                    eprintln!(
-                        "lfsnode lane {}: control cmd ring full; dropping non-critical cmd",
-                        self.lane_id
-                    );
                 }
             }
             return;
@@ -521,10 +517,6 @@ impl LaneState {
         if self.pending_ctrl_cmds.is_empty() {
             if let Err(rtrb::PushError::Full(returned)) = self.ctrl_tx.push(cmd) {
                 self.metrics.inc_overloaded();
-                eprintln!(
-                    "lfsnode lane {}: control cmd ring full; buffering critical cmd",
-                    self.lane_id
-                );
                 self.pending_ctrl_cmds.push_back(returned);
             }
         } else {
@@ -555,10 +547,7 @@ impl LaneState {
                 Err(rtrb::PushError::Full(returned)) => {
                     cmd = returned;
                     if Instant::now() >= deadline {
-                        eprintln!(
-                            "lfsnode lane {}: timed out pushing shutdown ctrl cmd",
-                            self.lane_id
-                        );
+                        self.metrics.inc_overloaded();
                         return;
                     }
                     thread::sleep(Duration::from_millis(1));
@@ -598,10 +587,6 @@ impl LaneState {
             if self.fwd_tx.get(from_lane).is_some_and(Option::is_some) {
                 if self.pending_fwd_out[from_lane].len() >= MAX_PENDING_FWD_OUT {
                     self.metrics.inc_overloaded();
-                    eprintln!(
-                        "lfsnode lane {}: pending_fwd_out full for lane {from_lane}; returning CODE_OVERLOADED",
-                        self.lane_id
-                    );
                     if let Some(Some(tx)) = self.fwd_tx.get_mut(from_lane) {
                         let _ = tx.push(ForwardedMsg::Reply {
                             peer_key: target.peer_key,
@@ -809,10 +794,15 @@ impl LaneState {
                 thread::sleep(Duration::from_micros(50));
             }
         }
-        // Graceful shutdown: drain pending WAL batches and release all leases.
+        // Graceful shutdown: drain pending WAL batches, flush LSM memtables, and release all leases.
         let owned_sids: Vec<FsShardId> = self.shards.keys().copied().collect();
         for sid in owned_sids {
             self.drain_shard_wal(sid);
+            if let Some(shard) = self.shards.get_mut(&sid) {
+                if shard.flush_lsm_memtable_only(&self.store, &self.coord).is_err() {
+                    self.metrics.inc_lsm_mirror_errors();
+                }
+            }
         }
         self.push_ctrl_cmd_blocking(ControlCmd::ReleaseAll(self.lane_id));
         self.push_ctrl_cmd_blocking(ControlCmd::Shutdown);
