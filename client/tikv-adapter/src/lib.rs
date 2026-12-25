@@ -337,7 +337,7 @@ impl MorzeRaftFs {
                 format!("{lfs_dir_trimmed}/{name}")
             };
             match client.stat(&child_lfs_path) {
-                Ok(ino) if ino.meta.kind == lfsnode::InodeKind::File => {
+                Ok(ino) if ino.kind == lfsnode::InodeKind::File => {
                     Self::create_local_stub(&local_path)?;
                     created += 1;
                 }
