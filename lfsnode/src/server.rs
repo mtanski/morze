@@ -1033,7 +1033,7 @@ impl LaneState {
                 let target_lane = self.owner_lane(shard_id);
                 if target_lane != self.lane_id {
                     if self.fwd_tx.get(target_lane).is_some_and(Option::is_some) {
-                        if self.pending_fwd_out[target_lane].len() >= MAX_PENDING_FWD_OUT {
+                        if self.pending_fwd_out[target_lane].len() >= MAX_PENDING_FWD_OUT / 2 {
                             self.metrics.inc_overloaded();
                             self.send_reply(
                                 ReplyTarget {

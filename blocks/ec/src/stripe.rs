@@ -43,6 +43,9 @@ impl ShardHeader {
 
     /// Computes the payload byte length for a shard with this header.
     pub fn payload_len(&self) -> Result<usize, EcError> {
+        if self.k == 0 {
+            return Err(EcError::BadHeader("k must be >= 1"));
+        }
         if self.orig_len == 0 {
             return Ok(0);
         }

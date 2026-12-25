@@ -176,9 +176,9 @@ pub(crate) fn isal_encode_striped(
     if len == 0 || rows == 0 {
         return;
     }
-    debug_assert_eq!(data.len(), k);
-    debug_assert_eq!(out.len(), rows);
-    debug_assert!(tbls.len() >= 32 * k * rows);
+    assert_eq!(data.len(), k);
+    assert_eq!(out.len(), rows);
+    assert!(tbls.len() >= 32 * k * rows);
 
     let mut data_ptrs: Vec<*mut u8> = Vec::with_capacity(k);
     let mut out_ptrs: Vec<*mut u8> = Vec::with_capacity(rows);
@@ -188,12 +188,12 @@ pub(crate) fn isal_encode_striped(
         let chunk = (len - offset).min(ISAL_STRIP_LEN);
         data_ptrs.clear();
         for src in data {
-            debug_assert!(src.len() >= offset + chunk);
+            assert!(src.len() >= offset + chunk);
             data_ptrs.push(src.as_ptr().wrapping_add(offset) as *mut u8);
         }
         out_ptrs.clear();
         for dst in out.iter_mut() {
-            debug_assert!(dst.len() >= offset + chunk);
+            assert!(dst.len() >= offset + chunk);
             out_ptrs.push(dst.as_mut_ptr().wrapping_add(offset));
         }
         // SAFETY: Each pointer references at least `chunk` valid bytes, output
