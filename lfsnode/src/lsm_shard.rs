@@ -1004,6 +1004,18 @@ impl LsmShard {
         self.engine.readdir(dir)
     }
 
+    /// Paginated readdir with heat tracking.
+    pub fn readdir_page_cached(
+        &mut self,
+        dir: InodeId,
+        cursor: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<(Vec<(String, DirEntry)>, bool, String), FsError> {
+        self.heat.record_op(dir, now_ms);
+        self.engine.readdir_page(dir, cursor, limit)
+    }
+
     /// GetDirSettings with heat tracking.
     pub fn get_dir_settings_cached(
         &mut self,

@@ -650,10 +650,19 @@ impl FsRequest {
                 b.set_shard_id(*shard_id);
                 b.set_inode(*inode);
             }
-            FsRequest::Readdir { shard_id, dir } => {
+            FsRequest::Readdir {
+                shard_id,
+                dir,
+                cursor,
+                limit,
+            } => {
                 let mut b = msg.init_root::<cp::readdir_req::Builder<'_>>();
                 b.set_shard_id(*shard_id);
                 b.set_dir(*dir);
+                if !cursor.is_empty() {
+                    b.set_cursor(cursor.as_str());
+                }
+                b.set_limit(*limit);
             }
             FsRequest::Mkdir {
                 shard_id,
@@ -881,9 +890,16 @@ impl FsRequest {
                 let r = reader
                     .get_root::<cp::readdir_req::Reader<'_>>()
                     .map_err(|e| e.to_string())?;
+                let cursor = if r.has_cursor() {
+                    read_text(r.get_cursor())?
+                } else {
+                    String::new()
+                };
                 Ok(FsRequest::Readdir {
                     shard_id: r.get_shard_id(),
                     dir: r.get_dir(),
+                    cursor,
+                    limit: r.get_limit(),
                 })
             }
             OP_LFS_MKDIR => {
@@ -1114,8 +1130,16 @@ impl FsResponse {
             FsResponse::Stat(ino) => {
                 write_inode(ino, msg.init_root());
             }
-            FsResponse::Readdir(entries) => {
-                let b = msg.init_root::<cp::readdir_resp::Builder<'_>>();
+            FsResponse::Readdir {
+                entries,
+                has_more,
+                next_cursor,
+            } => {
+                let mut b = msg.init_root::<cp::readdir_resp::Builder<'_>>();
+                b.set_has_more(*has_more);
+                if !next_cursor.is_empty() {
+                    b.set_next_cursor(next_cursor.as_str());
+                }
                 if !entries.is_empty() {
                     let mut list = b.init_entries(entries.len() as u32);
                     for (i, (name, entry)) in entries.iter().enumerate() {
@@ -1215,7 +1239,17 @@ impl FsResponse {
                         out.push((name, entry));
                     }
                 }
-                Ok(FsResponse::Readdir(out))
+                let has_more = r.get_has_more();
+                let next_cursor = if r.has_next_cursor() {
+                    read_text(r.get_next_cursor())?
+                } else {
+                    String::new()
+                };
+                Ok(FsResponse::Readdir {
+                    entries: out,
+                    has_more,
+                    next_cursor,
+                })
             }
             OP_LFS_MKDIR => {
                 let r = reader
@@ -1391,6 +1425,8 @@ mod tests {
             FsRequest::Readdir {
                 shard_id: 1,
                 dir: 2,
+                cursor: "abc".into(),
+                limit: 128,
             },
             FsRequest::Mkdir {
                 shard_id: 1,
@@ -1514,7 +1550,11 @@ mod tests {
             ),
             (
                 OP_LFS_READDIR,
-                FsResponse::Readdir(vec![("f".into(), DirEntry::Inode(5))]),
+                FsResponse::Readdir {
+                    entries: vec![("f".into(), DirEntry::Inode(5))],
+                    has_more: true,
+                    next_cursor: "f".into(),
+                },
             ),
             (OP_LFS_MKDIR, FsResponse::Mkdir(5)),
             (OP_LFS_CREATE, FsResponse::Create(6)),
@@ -1555,6 +1595,104 @@ mod tests {
             let bytes = resp.to_capnp();
             let dec = FsResponse::from_capnp(op, &bytes).unwrap();
             assert_eq!(dec.to_capnp(), bytes);
+        }
+    }
+
+    #[test]
+    fn readdir_pagination_defaults_and_multipage_roundtrip() {
+        // Legacy request with no cursor/limit defaults to empty cursor and limit=0.
+        let mut req_msg = Builder::new_default();
+        {
+            let mut b = req_msg.init_root::<cp::readdir_req::Builder<'_>>();
+            b.set_shard_id(7);
+            b.set_dir(42);
+        }
+        let dec_req = FsRequest::from_capnp(OP_LFS_READDIR, &encode_unpacked(&req_msg)).unwrap();
+        match dec_req {
+            FsRequest::Readdir {
+                shard_id,
+                dir,
+                cursor,
+                limit,
+            } => {
+                assert_eq!(shard_id, 7);
+                assert_eq!(dir, 42);
+                assert_eq!(cursor, "");
+                assert_eq!(limit, 0);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        // Legacy response with no hasMore/nextCursor defaults to false and empty.
+        let mut resp_msg = Builder::new_default();
+        {
+            let b = resp_msg.init_root::<cp::readdir_resp::Builder<'_>>();
+            let mut list = b.init_entries(1);
+            let mut item = list.reborrow().get(0);
+            item.set_name("alpha");
+            write_dir_entry(&DirEntry::Inode(10), item.init_entry());
+        }
+        let dec_resp =
+            FsResponse::from_capnp(OP_LFS_READDIR, &encode_unpacked(&resp_msg)).unwrap();
+        match dec_resp {
+            FsResponse::Readdir {
+                entries,
+                has_more,
+                next_cursor,
+            } => {
+                assert_eq!(entries, vec![("alpha".to_string(), DirEntry::Inode(10))]);
+                assert!(!has_more);
+                assert_eq!(next_cursor, "");
+            }
+            other => panic!("unexpected resp: {other:?}"),
+        }
+
+        // Multi-page sequence roundtrip (>2 pages).
+        let pages = vec![
+            (vec![("a".into(), DirEntry::Inode(1)), ("b".into(), DirEntry::Inode(2))], true, "b"),
+            (vec![("c".into(), DirEntry::Inode(3)), ("d".into(), DirEntry::Inode(4))], true, "d"),
+            (vec![("e".into(), DirEntry::Inode(5))], false, ""),
+        ];
+        let mut cursor = String::new();
+        for (entries, has_more, next_cursor) in pages {
+            let req = FsRequest::Readdir {
+                shard_id: 3,
+                dir: 9,
+                cursor: cursor.clone(),
+                limit: 2,
+            };
+            let req_dec = FsRequest::from_capnp(OP_LFS_READDIR, &req.to_capnp()).unwrap();
+            match req_dec {
+                FsRequest::Readdir {
+                    cursor: dc,
+                    limit: dl,
+                    ..
+                } => {
+                    assert_eq!(dc, cursor);
+                    assert_eq!(dl, 2);
+                }
+                other => panic!("unexpected req: {other:?}"),
+            }
+
+            let resp = FsResponse::Readdir {
+                entries: entries.clone(),
+                has_more,
+                next_cursor: next_cursor.to_string(),
+            };
+            let resp_dec = FsResponse::from_capnp(OP_LFS_READDIR, &resp.to_capnp()).unwrap();
+            match resp_dec {
+                FsResponse::Readdir {
+                    entries: de,
+                    has_more: dh,
+                    next_cursor: dn,
+                } => {
+                    assert_eq!(de, entries);
+                    assert_eq!(dh, has_more);
+                    assert_eq!(dn, next_cursor);
+                    cursor = dn;
+                }
+                other => panic!("unexpected resp: {other:?}"),
+            }
         }
     }
 }

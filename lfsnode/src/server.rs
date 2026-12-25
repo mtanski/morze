@@ -1235,11 +1235,23 @@ impl LaneState {
                 };
                 self.send_reply(target, reply, now);
             }
-            FsRequest::Readdir { dir, .. } => {
+            FsRequest::Readdir {
+                dir,
+                cursor,
+                limit,
+                ..
+            } => {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
-                let reply = match shard.readdir_cached(dir, now) {
-                    Ok(entries) => Reply::ok(FsResponse::Readdir(entries).to_capnp()),
+                let reply = match shard.readdir_page_cached(dir, &cursor, limit, now) {
+                    Ok((entries, has_more, next_cursor)) => Reply::ok(
+                        FsResponse::Readdir {
+                            entries,
+                            has_more,
+                            next_cursor,
+                        }
+                        .to_capnp(),
+                    ),
                     Err(e) => Self::err_to_reply(e),
                 };
                 self.send_reply(target, reply, now);

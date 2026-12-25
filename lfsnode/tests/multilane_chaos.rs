@@ -262,6 +262,7 @@ fn dummy_target(request_id: u64) -> ReplyTarget {
         from_lane: None,
         peer_key: 1,
         request_id,
+        shard_id: 0,
         client_req_id: 0,
     }
 }
@@ -1700,6 +1701,7 @@ fn lfsnode_restart_with_changed_lane_count() {
                 name: new_name.clone(),
                 meta: InodeMeta::new(0, 0, 0o644, now_ms()),
                 now_ms: now_ms(),
+                request_id: 0,
             },
         )
         .unwrap_or_else(|e| panic!("create {new_name} after restart failed: {e}"))

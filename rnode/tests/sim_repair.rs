@@ -1214,6 +1214,7 @@ fn scanner_uses_pool_policy_is_meta_flag() {
 struct RecordingStore {
     inner: SimStore,
     listed_devices: std::cell::RefCell<Vec<DeviceId>>,
+    probed_devices: std::cell::RefCell<Vec<DeviceId>>,
 }
 
 impl RecordingStore {
@@ -1221,6 +1222,7 @@ impl RecordingStore {
         Self {
             inner,
             listed_devices: std::cell::RefCell::new(Vec::new()),
+            probed_devices: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -1237,6 +1239,7 @@ impl RepairStore for RecordingStore {
         device_id: DeviceId,
         chunk_id: ChunkId,
     ) -> Option<Vec<u8>> {
+        self.probed_devices.borrow_mut().push(device_id);
         self.inner.get_from_device(pool_id, device_id, chunk_id)
     }
 
@@ -1328,4 +1331,138 @@ fn pg_repair_discovers_chunks_only_on_pg_candidate_devices() {
 
     let listed: HashSet<DeviceId> = store.listed_devices.borrow().iter().copied().collect();
     assert_eq!(listed, expected_candidates);
+}
+
+#[test]
+fn ec_repair_probes_only_pg_candidate_devices() {
+    let k = 4u8;
+    let m = 2u8;
+    let total = (k + m) as usize;
+    let ec_4_2 = ProtectionSpec::Ec {
+        k,
+        m,
+        stripe_unit: 4096,
+    };
+    let pg_count = 16u64;
+    // 14 devices in cluster; PG only spans 6 of them.
+    let mut coord = SimCoord::new(14, 1);
+    coord.add_pool(1, "ec-4-2", pg_count, ec_4_2);
+
+    let codec = RsCodec::new(k, m).unwrap();
+    let payload: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+    let shards = encode_stripe(&codec, &payload).unwrap();
+
+    let chunk_id: ChunkId = 9001;
+    let pg_id = chunk_pg(chunk_id, pg_count);
+    let mut ideal = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    ideal.truncate(total);
+
+    let missing_idx = 2usize;
+    let failed_dev = ideal[missing_idx].device_id;
+
+    let mut inner = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if idx == missing_idx {
+            continue;
+        }
+        inner.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+    }
+
+    // Mark the missing shard's ideal device Out so live_ranked shifts by one.
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    let mut live = rank_drives(coord.get_map(), 1, pg_id).unwrap();
+    live.truncate(total);
+
+    let expected_candidates: HashSet<DeviceId> = ideal
+        .iter()
+        .chain(live.iter())
+        .map(|t| t.device_id)
+        .filter(|&d| d != failed_dev)
+        .collect();
+    assert!(
+        expected_candidates.len() < 13,
+        "cluster must have unrelated devices outside the PG"
+    );
+
+    // 1. Test Chunk-level EC repair scoping.
+    let mut chunk_store = RecordingStore::new(inner);
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-chunk-scoped".to_string(),
+        RepairTarget::Chunk {
+            pool_id: 1,
+            chunk_id,
+            pg_id,
+            bad_devices: vec![failed_dev],
+            protection: ec_4_2,
+        },
+        k + m - 1,
+        2000,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(60).with_pool(1).with_ec(true);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut chunk_store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+
+    let probed_chunk: HashSet<DeviceId> =
+        chunk_store.probed_devices.borrow().iter().copied().collect();
+    assert!(!probed_chunk.is_empty());
+    assert!(
+        probed_chunk.is_subset(&expected_candidates),
+        "chunk EC repair probed unrelated devices: probed={probed_chunk:?}, allowed={expected_candidates:?}"
+    );
+
+    // 2. Test PG-level EC repair scoping.
+    let mut inner_pg = SimStore::new();
+    for (idx, shard) in shards.iter().enumerate() {
+        if idx == missing_idx {
+            continue;
+        }
+        inner_pg.seed(1, ideal[idx].device_id, chunk_id, shard.clone());
+    }
+    let mut pg_store = RecordingStore::new(inner_pg);
+    enqueue_or_escalate_job(
+        &mut coord,
+        "ec-pg-scoped".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id,
+            failed_devices: vec![failed_dev],
+            protection: ec_4_2,
+        },
+        k + m - 1,
+        2000,
+        false,
+        20,
+    )
+    .unwrap();
+
+    let done_pg = worker
+        .tick(200, 1000, &mut coord, &mut pg_store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done_pg.status, RepairStatus::Completed);
+    assert_eq!(done_pg.repaired_chunks, 1);
+
+    let probed_pg: HashSet<DeviceId> =
+        pg_store.probed_devices.borrow().iter().copied().collect();
+    assert!(!probed_pg.is_empty());
+    assert!(
+        probed_pg.is_subset(&expected_candidates),
+        "PG EC repair probed unrelated devices: probed={probed_pg:?}, allowed={expected_candidates:?}"
+    );
 }
