@@ -270,7 +270,7 @@ pub(crate) fn simulate_placement(
         constraints.push(DomainConstraint::max_one("rack"));
     }
     let group_count = match scheme {
-        CalcScheme::Lrc { l, .. } => l as usize,
+        CalcScheme::Lrc { l, .. } | CalcScheme::UniformLrc { l, .. } => l as usize,
         CalcScheme::TamoBarg { n, r_loc, .. } => (n as usize) / (r_loc as usize + 1),
         _ => 1,
     };

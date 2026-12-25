@@ -1033,6 +1033,7 @@ dependencies = [
  "morze-cnode-proto",
  "morze-ec",
  "morze-fs-client",
+ "morze-placement",
  "morze-snode-client",
  "ratatui",
  "rnode",
