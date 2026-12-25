@@ -303,6 +303,11 @@ impl<B: Bearer> Session<B> {
                 self.malformed += 1;
             }
             Direction::Server => {
+                if !self.peers.contains_key(source)
+                    && self.peers.len() >= self.limits.max_tracked_peers
+                {
+                    return;
+                }
                 let st = self.peers.entry(source.clone()).or_default();
                 if st.version_mismatch_reported {
                     self.malformed += 1;
