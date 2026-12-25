@@ -115,6 +115,13 @@ impl HotCache {
         }
         let slot = if let Some(idx) = self.inode_free.pop() {
             self.inode_slots[idx] = Some(id);
+            if self.inode_hand == idx {
+                self.inode_hand = if idx + 1 >= self.inode_slots.len() {
+                    0
+                } else {
+                    idx + 1
+                };
+            }
             idx
         } else if self.inode_slots.len() < self.inode_cap {
             let idx = self.inode_slots.len();
@@ -188,6 +195,13 @@ impl HotCache {
         let name_rc: Arc<str> = Arc::from(name);
         let slot = if let Some(idx) = self.dirent_free.pop() {
             self.dirent_slots[idx] = Some((parent, Arc::clone(&name_rc)));
+            if self.dirent_hand == idx {
+                self.dirent_hand = if idx + 1 >= self.dirent_slots.len() {
+                    0
+                } else {
+                    idx + 1
+                };
+            }
             idx
         } else if self.dirent_slots.len() < self.dirent_cap {
             let idx = self.dirent_slots.len();
@@ -962,7 +976,7 @@ pub struct LsmShard {
     inode_refs: HashMap<InodeId, bool>,
     dirent_clock: Vec<(InodeId, String)>,
     dirent_clock_hand: usize,
-    dirent_refs: HashMap<(InodeId, String), bool>,
+    dirent_refs: HashMap<InodeId, HashMap<String, bool>>,
 }
 
 impl LsmShard {
@@ -992,6 +1006,9 @@ impl LsmShard {
 
     #[inline]
     fn touch_inode_clock(&mut self, id: InodeId) {
+        if self.max_cached_inodes.is_none() {
+            return;
+        }
         if let Some(r) = self.inode_refs.get_mut(&id) {
             *r = true;
         } else {
@@ -1001,13 +1018,44 @@ impl LsmShard {
     }
 
     #[inline]
-    fn touch_dirent_clock(&mut self, key: (InodeId, String)) {
-        if let Some(r) = self.dirent_refs.get_mut(&key) {
-            *r = true;
-        } else {
-            self.dirent_refs.insert(key.clone(), true);
-            self.dirent_clock.push(key);
+    fn touch_dirent_clock_ref(&mut self, parent: InodeId, name: &str) {
+        if self.max_cached_inodes.is_none() {
+            return;
         }
+        if let Some(r) = self
+            .dirent_refs
+            .get_mut(&parent)
+            .and_then(|m| m.get_mut(name))
+        {
+            *r = true;
+            return;
+        }
+        let owned = name.to_string();
+        self.dirent_refs
+            .entry(parent)
+            .or_default()
+            .insert(owned.clone(), true);
+        self.dirent_clock.push((parent, owned));
+    }
+
+    #[inline]
+    fn touch_dirent_clock(&mut self, key: (InodeId, String)) {
+        if self.max_cached_inodes.is_none() {
+            return;
+        }
+        if let Some(r) = self
+            .dirent_refs
+            .get_mut(&key.0)
+            .and_then(|m| m.get_mut(key.1.as_str()))
+        {
+            *r = true;
+            return;
+        }
+        self.dirent_refs
+            .entry(key.0)
+            .or_default()
+            .insert(key.1.clone(), true);
+        self.dirent_clock.push(key);
     }
 
     #[inline]
@@ -1162,12 +1210,20 @@ impl LsmShard {
         // Trim clean directory entries using CLOCK eviction, keeping RAM bounded.
         let dirent_cap = cap.saturating_mul(2).max(1);
         if self.engine.dir_entries.len() > dirent_cap {
+            let dirent_ref_count: usize = self.dirent_refs.values().map(|m| m.len()).sum();
             if self.dirent_clock.len() != self.engine.dir_entries.len()
-                || self.dirent_refs.len() != self.engine.dir_entries.len()
+                || dirent_ref_count != self.engine.dir_entries.len()
             {
                 for key in self.engine.dir_entries.keys() {
-                    if !self.dirent_refs.contains_key(key) {
-                        self.dirent_refs.insert(key.clone(), false);
+                    if !self
+                        .dirent_refs
+                        .get(&key.0)
+                        .is_some_and(|m| m.contains_key(key.1.as_str()))
+                    {
+                        self.dirent_refs
+                            .entry(key.0)
+                            .or_default()
+                            .insert(key.1.clone(), false);
                         self.dirent_clock.push(key.clone());
                     }
                 }
@@ -1187,7 +1243,11 @@ impl LsmShard {
                         true
                     } else if self.overlay_dirents.contains_key(key) {
                         false
-                    } else if let Some(referenced) = self.dirent_refs.get_mut(key) {
+                    } else if let Some(referenced) = self
+                        .dirent_refs
+                        .get_mut(&key.0)
+                        .and_then(|m| m.get_mut(key.1.as_str()))
+                    {
                         if *referenced {
                             *referenced = false;
                             false
@@ -1206,7 +1266,12 @@ impl LsmShard {
                 if self.dirent_clock_hand >= self.dirent_clock.len() {
                     self.dirent_clock_hand = 0;
                 }
-                self.dirent_refs.remove(&key);
+                if let Some(children) = self.dirent_refs.get_mut(&key.0) {
+                    children.remove(key.1.as_str());
+                    if children.is_empty() {
+                        self.dirent_refs.remove(&key.0);
+                    }
+                }
                 if self.engine.dir_entries.remove(&key).is_some() {
                     self.hot_cache.remove_dirent(key.0, &key.1);
                 }
@@ -1252,7 +1317,7 @@ impl LsmShard {
     ) -> (Option<DirEntry>, bool) {
         self.heat.record_op(parent, now_ms);
         if let Some(entry) = self.hot_cache.get_dirent(parent, name).cloned() {
-            self.touch_dirent_clock((parent, name.to_string()));
+            self.touch_dirent_clock_ref(parent, name);
             return (Some(entry), true);
         }
         let key = (parent, name.to_string());

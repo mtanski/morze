@@ -849,20 +849,80 @@ impl FsClient {
 
     /// Unlink a file and delete its non-empty data chunk extents from `snode`.
     ///
+    /// Persists pending chunk GC tombstones under `fs/gc/{pool_id}/{chunk_id:032x}`
+    /// *after* unlinking succeeds so a failed `unlink` never causes
+    /// [`Self::resume_pending_gc`] to delete live data.
+    ///
     /// Returns the number of data chunks deleted.
     pub fn unlink_and_gc(&mut self, path: &str) -> Result<usize, FsClientError> {
         let ino = self.stat(path)?;
-        let _ = self.unlink(path)?;
-        let mut deleted = 0usize;
+        let unlinked_chunks = self.unlink(path)?;
+        let mut pending = Vec::new();
         for ext in &ino.extents {
-            if ext.len > 0 {
-                let prot = fs_prot_to_snode(&ext.protection);
-                self.snode
-                    .delete_protected(ext.pool_id, ext.chunk_id, &prot)?;
-                deleted += 1;
+            if ext.len > 0 && unlinked_chunks.contains(&ext.chunk_id) {
+                let key = format!("fs/gc/{}/{:032x}", ext.pool_id, ext.chunk_id);
+                let entry = PendingGcEntry {
+                    pool_id: ext.pool_id,
+                    chunk_id: ext.chunk_id,
+                    protection: ext.protection.clone(),
+                };
+                let bytes = entry.to_json_bytes()?;
+                self.put_kv(&key, &bytes)?;
+                pending.push((key, entry));
             }
         }
+        let mut deleted = 0usize;
+        for (key, entry) in pending {
+            let prot = fs_prot_to_snode(&entry.protection);
+            match self
+                .snode
+                .delete_protected(entry.pool_id, entry.chunk_id, &prot)
+            {
+                Ok(_) => {}
+                Err(ref err) if is_not_found_snode_err(err) => {}
+                Err(err) => return Err(err.into()),
+            }
+            self.delete_kv(&key)?;
+            deleted += 1;
+        }
         Ok(deleted)
+    }
+
+    /// Resume deleting any chunks left behind by interrupted `unlink_and_gc`
+    /// calls by scanning `fs/gc/` tombstones in `cnode` KV.
+    ///
+    /// Treats `CODE_NOT_FOUND` from `snode` as already-deleted success and
+    /// removes the tombstone.
+    pub fn resume_pending_gc(&mut self) -> Result<usize, FsClientError> {
+        let entries = self.cnode.kv_list("fs/gc/")?;
+        let mut deleted = 0usize;
+        for (key, kv) in entries {
+            let Some(entry) = PendingGcEntry::from_json_bytes(&kv.value) else {
+                continue;
+            };
+            let prot = fs_prot_to_snode(&entry.protection);
+            match self
+                .snode
+                .delete_protected(entry.pool_id, entry.chunk_id, &prot)
+            {
+                Ok(_) => {}
+                Err(ref err) if is_not_found_snode_err(err) => {}
+                Err(err) => return Err(err.into()),
+            }
+            self.delete_kv(&key)?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    fn delete_kv(&mut self, key: &str) -> Result<(), FsClientError> {
+        self.cnode.propose(&CnodeCommand::KvTxn {
+            compares: Vec::new(),
+            ops: vec![KvOp::Delete {
+                key: key.to_owned(),
+            }],
+        })?;
+        Ok(())
     }
 
     pub fn rmdir(&mut self, path: &str) -> Result<(), FsClientError> {
@@ -1777,7 +1837,6 @@ fn is_rollover_on_degraded_err(err: &SnodeClientError) -> bool {
         SnodeClientError::QuorumNotReached { .. } => true,
         SnodeClientError::Rpc { code, .. } => {
             *code == shinkansen::rpc::dispatch::CODE_NOT_FOUND
-                || *code == morze_snode_client::CODE_SEALED
         }
         _ => false,
     }
@@ -1817,6 +1876,39 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingGcEntry {
+    pool_id: u32,
+    chunk_id: ChunkId,
+    protection: FsProtectionSpec,
+}
+
+impl PendingGcEntry {
+    fn to_json_bytes(&self) -> Result<Vec<u8>, FsClientError> {
+        let prot_json = serde_json::to_value(&self.protection)?;
+        let val = serde_json::json!({
+            "pool_id": self.pool_id,
+            "chunk_id": format!("{:032x}", self.chunk_id),
+            "protection": prot_json,
+        });
+        Ok(serde_json::to_vec(&val)?)
+    }
+
+    fn from_json_bytes(bytes: &[u8]) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let pool_id = u32::try_from(val.get("pool_id")?.as_u64()?).ok()?;
+        let cid_hex = val.get("chunk_id")?.as_str()?;
+        let chunk_id = u128::from_str_radix(cid_hex, 16).ok()?;
+        let protection: FsProtectionSpec =
+            serde_json::from_value(val.get("protection")?.clone()).ok()?;
+        Some(Self {
+            pool_id,
+            chunk_id,
+            protection,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1927,5 +2019,19 @@ mod tests {
             }
         );
         assert_eq!(fs_prot_to_snode(&fs_spec), snode_spec);
+    }
+
+    #[test]
+    fn pending_gc_tombstone_json_roundtrip() {
+        let entry = PendingGcEntry {
+            pool_id: 7,
+            chunk_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10_u128,
+            protection: FsProtectionSpec::Replicate { n: 3, w: 2 },
+        };
+        let key = format!("fs/gc/{}/{:032x}", entry.pool_id, entry.chunk_id);
+        assert_eq!(key, "fs/gc/7/0102030405060708090a0b0c0d0e0f10");
+        let bytes = entry.to_json_bytes().unwrap();
+        let decoded = PendingGcEntry::from_json_bytes(&bytes).unwrap();
+        assert_eq!(decoded, entry);
     }
 }
