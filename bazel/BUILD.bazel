@@ -1,3 +1,4 @@
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
@@ -22,8 +23,21 @@ bool_flag(
 )
 
 config_setting(
-    name = "rdma_enabled",
+    name = "rdma_flag_enabled",
     flag_values = {":rdma": "true"},
+)
+
+config_setting(
+    name = "gpu_rdma_enabled",
+    flag_values = {":gpu_rdma": "true"},
+)
+
+selects.config_setting_group(
+    name = "rdma_enabled",
+    match_any = [
+        ":rdma_flag_enabled",
+        ":gpu_rdma_enabled",
+    ],
 )
 
 config_setting(
@@ -32,9 +46,4 @@ config_setting(
         ":rdma": "true",
         ":gpu_rdma": "false",
     },
-)
-
-config_setting(
-    name = "gpu_rdma_enabled",
-    flag_values = {":gpu_rdma": "true"},
 )
