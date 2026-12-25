@@ -226,7 +226,12 @@ pub fn open_lanes(
     } else {
         // Reserve headroom in the global pool so a single hot lane/shard can
         // dynamically pull zones without idle lanes hoarding all capacity.
-        (sb.unit_count as usize / (lane_count * 4)).clamp(1, 64)
+        let min_standby = if (sb.unit_count as usize) >= lane_count * 2 {
+            2
+        } else {
+            1
+        };
+        (sb.unit_count as usize / (lane_count * 4)).clamp(min_standby, 64)
     };
     let (mgr, mut caches) = UnitManagerHandle::spawn(
         UnitManagerConfig {
@@ -333,6 +338,7 @@ pub fn open_lanes(
             sync_inflight: false,
             meta_ops: FxHashMap::default(),
             wal_batch: None,
+            next_wal_batch_id: 1,
             pending_wal_writes: VecDeque::new(),
             retired_pending: RetiredExtents::default(),
             cow_inflight: None,
@@ -340,6 +346,7 @@ pub fn open_lanes(
             unsynced_bytes: 0,
             next_synth_token: 1,
             staging: None,
+            staging_reads: Vec::new(),
             staging_buf_bytes,
             buf_pool_4k: crate::device::AlignedBufPool::new(4096, 512),
             buf_pool_64k: crate::device::AlignedBufPool::new(65536, 256),
@@ -575,11 +582,14 @@ impl LaneExtentStore {
 
     /// Submit pending WAL frames for all dirty shards onto the lane's async
     /// `io_uring` ring without dropping unsubmitted frames on error.
-    /// Returns the `(shard, seq)` pairs of the WAL write SQEs submitted.
+    /// Returns the `(shard, seq)` pairs of the WAL write SQEs submitted plus
+    /// any error encountered (so callers can keep `wal_batch` installed until
+    /// all already-submitted SQEs drain).
     pub(super) fn submit_pending_wal_writes(
         &mut self,
         use_dsync: bool,
-    ) -> io::Result<Vec<(u16, u64)>> {
+        batch_id: u64,
+    ) -> (Vec<(u16, u64)>, Option<io::Error>) {
         // First prepare any newly dirty shards into the retained queue so
         // frames are never dropped if `submit_write` fails partway through.
         let sids = self.shard_ids.clone();
@@ -626,7 +636,7 @@ impl LaneExtentStore {
                     let seq = pw.seq;
                     let retry = if use_dsync { Some(pw.clone()) } else { None };
                     self.meta_ops
-                        .insert(tok, MetaIoKind::WalWrite { retry });
+                        .insert(tok, MetaIoKind::WalWrite { batch_id, retry });
                     let more_for_shard =
                         self.pending_wal_writes.iter().any(|p| p.shard == shard);
                     if let Some(sh) = self
@@ -648,13 +658,13 @@ impl LaneExtentStore {
                         sh.wal_dirty = true;
                     }
                     if e.kind() == io::ErrorKind::WouldBlock && !submitted.is_empty() {
-                        return Ok(submitted);
+                        return (submitted, None);
                     }
-                    return Err(e);
+                    return (submitted, Some(e));
                 }
             }
         }
-        Ok(submitted)
+        (submitted, None)
     }
 
     /// Start an async CoW B+tree checkpoint flush for `shard` on `io_uring`
