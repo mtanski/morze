@@ -195,6 +195,21 @@ impl RepairStore for SnodeRepairStore {
             .ok()
     }
 
+    fn get_range_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+    ) -> Option<Vec<u8>> {
+        let &addr = self.device_addrs.get(&device_id)?;
+        self.client
+            .borrow_mut()
+            .get_range_from_device(addr, pool_id, chunk_id, offset, len)
+            .ok()
+    }
+
     fn put_to_device(
         &mut self,
         pool_id: PoolId,
