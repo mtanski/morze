@@ -1063,21 +1063,23 @@ impl LaneState {
             let Some(dir_node) = shard.engine.inodes.get(&dir_inode) else {
                 return;
             };
-            if dir_node.kind != crate::model::InodeKind::Dir || dir_node.parent.is_none() {
+            if dir_node.kind != crate::model::InodeKind::Dir {
                 return;
             }
+            let Some(parent_id) = dir_node.parent else {
+                return;
+            };
             let threshold = dir_node.settings.as_ref().and_then(|s| s.split_threshold);
             if shard.heat.should_split(dir_inode, threshold, now).is_none() {
                 return;
             }
-            let Some((parent_id, dir_name)) = shard
+            let Some(dir_name) = shard
                 .engine
                 .dir_entries
-                .iter()
-                .find_map(|((p, name), entry)| match entry {
-                    crate::model::DirEntry::Inode(id) if *id == dir_inode => {
-                        Some((*p, name.clone()))
-                    }
+                .range((parent_id, String::new())..)
+                .take_while(|((p, _), _)| *p == parent_id)
+                .find_map(|((_, name), entry)| match entry {
+                    crate::model::DirEntry::Inode(id) if *id == dir_inode => Some(name.clone()),
                     _ => None,
                 })
             else {
@@ -1783,22 +1785,22 @@ impl LfsServer {
                                     i += 1;
                                 }
                                 Err(_) => {
-                                    let pushed = if let Some(tx) = ctrl_evt_txs.get_mut(lane_id) {
-                                        let ok = tx.push(ControlEvent::LeaseLost(sid)).is_ok();
-                                        if !ok {
-                                            eprintln!(
-                                                "lfsnode-{node_id}-ctrl: lane {lane_id} evt ring full; retrying LeaseLost for shard {sid}"
-                                            );
+                                    let evt = ControlEvent::LeaseLost(sid);
+                                    if let Some(tx) = ctrl_evt_txs.get_mut(lane_id) {
+                                        if pending_evts[lane_id].is_empty() {
+                                            if let Err(rtrb::PushError::Full(returned)) =
+                                                tx.push(evt)
+                                            {
+                                                eprintln!(
+                                                    "lfsnode-{node_id}-ctrl: lane {lane_id} evt ring full; buffering LeaseLost for shard {sid}"
+                                                );
+                                                pending_evts[lane_id].push_back(returned);
+                                            }
+                                        } else {
+                                            pending_evts[lane_id].push_back(evt);
                                         }
-                                        ok
-                                    } else {
-                                        true
-                                    };
-                                    if pushed {
-                                        tracked.swap_remove(i);
-                                    } else {
-                                        i += 1;
                                     }
+                                    tracked.swap_remove(i);
                                 }
                             }
                         }

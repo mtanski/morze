@@ -1,7 +1,7 @@
 //! Single-threaded `cnode` consensus server running `raft::RawNode<RedbRaftStorage>`
 //! + `ClusterMap` + `shinkansen::Session<BatchIoUring>` with no Tokio runtime.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -43,6 +43,7 @@ const CLIENT_FRAME_SIZE: usize = 65_507;
 const RPC_TIMEOUT_MS: u64 = 5_000;
 const SNAPSHOT_INTERVAL: u64 = 2048;
 const MAX_LEASE_MS: u64 = 60_000;
+const MAX_OUTBOUND_QUEUE_PER_PEER: usize = 256;
 const PROPOSAL_CTX_LEN: usize = 24;
 
 type ProposalKey = (u64, u64, u64);
@@ -252,7 +253,7 @@ pub struct CnodeServer {
     incoming_rx: mpsc::Receiver<IncomingReq>,
     peers: HashMap<u64, SocketAddr>,
     peer_clients: HashMap<u64, Session<BatchIoUring>>,
-    outbound_queues: HashMap<u64, Vec<Vec<u8>>>,
+    outbound_queues: HashMap<u64, VecDeque<Vec<u8>>>,
     pending_proposals: HashMap<ProposalKey, (u64, u64)>,
     next_proposal_id: u64,
     applied_index: u64,
@@ -641,6 +642,7 @@ impl CnodeServer {
                     match &mut cmd {
                         CnodeCommand::RegisterNode { lease_until_ms, .. }
                         | CnodeCommand::Heartbeat { lease_until_ms, .. }
+                        | CnodeCommand::AcquireLease { lease_until_ms, .. }
                             if *lease_until_ms > max_lease =>
                         {
                             *lease_until_ms = max_lease;
@@ -953,7 +955,11 @@ impl CnodeServer {
                     .expect("bind peer client bearer");
                 Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr)
             });
-            self.outbound_queues.entry(to).or_default().push(payload);
+            let q = self.outbound_queues.entry(to).or_default();
+            if q.len() >= MAX_OUTBOUND_QUEUE_PER_PEER {
+                q.pop_front();
+            }
+            q.push_back(payload);
         }
         self.flush_outbound(now_ms);
     }

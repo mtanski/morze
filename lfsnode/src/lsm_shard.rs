@@ -103,6 +103,11 @@ impl HotCache {
         let gen = self.alloc_gen();
         self.inodes.insert(id, (gen, inode));
         self.inode_order.push_back((id, gen));
+        if self.inode_order.len() > 2 * self.inode_cap {
+            let inodes = &self.inodes;
+            self.inode_order
+                .retain(|(oid, ogen)| inodes.get(oid).is_some_and(|(cur, _)| cur == ogen));
+        }
     }
 
     pub fn remove_inode(&mut self, id: InodeId) {
@@ -152,6 +157,15 @@ impl HotCache {
             .insert(name.clone(), (gen, entry));
         self.dirent_len += 1;
         self.dirent_order.push_back((parent, name, gen));
+        if self.dirent_order.len() > 2 * self.dirent_cap {
+            let dirents = &self.dirents;
+            self.dirent_order.retain(|(op, oname, ogen)| {
+                dirents
+                    .get(op)
+                    .and_then(|c| c.get(oname.as_str()))
+                    .is_some_and(|(cur, _)| cur == ogen)
+            });
+        }
     }
 
     pub fn remove_dirent(&mut self, parent: InodeId, name: &str) {
@@ -1457,7 +1471,14 @@ impl LsmShard {
         let mut take_count = 0usize;
         for (idx, m) in self.next_batch.iter().enumerate() {
             let before = self.frame_buf.len();
-            encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json);
+            if let Err(err) =
+                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json)
+            {
+                self.frame_buf.clear();
+                return Err(SnodeClientError::Submit(format!(
+                    "encode WAL batch record failed: {err}"
+                )));
+            }
             if self.frame_buf.len() > DEFAULT_MAX_RPC_BYTES
                 || expected_offset.saturating_add(self.frame_buf.len() as u64)
                     >= DEFAULT_MAX_SEGMENT_BYTES
@@ -1537,7 +1558,15 @@ impl LsmShard {
 
         self.frame_buf.clear();
         for (idx, m) in batch.mutations.iter().enumerate() {
-            encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json);
+            if let Err(err) =
+                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json)
+            {
+                self.frame_buf.clear();
+                self.prepend_next_batch(batch.mutations);
+                return Err(SnodeClientError::Submit(format!(
+                    "encode WAL retry record failed: {err}"
+                )));
+            }
         }
         let op_id = match snode.submit_append_replicated(
             pool_id,

@@ -8,7 +8,16 @@ use std::sync::Arc;
 
 use diskio::{FxHashMap, FxHasher};
 
-use crate::{cluster_caps, FsBackend, PendingReply, Submit, CODE_BAD_REQUEST};
+use crate::{cluster_caps, FsBackend, PendingReply, Submit, TicketOutcome, CODE_BAD_REQUEST};
+
+fn flatten_segments(segs: &[bytes::Bytes]) -> Vec<u8> {
+    let total: usize = segs.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for s in segs {
+        out.extend_from_slice(s);
+    }
+    out
+}
 
 /// Pool-scoped chunk RPC opcodes (Stage 3).
 pub const OP_POOL_PUT: u8 = 0x15;
@@ -221,6 +230,9 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
     fn tag(&self) -> u8 {
         OP_POOL_PUT
     }
+    fn wants_segments(&self) -> bool {
+        true
+    }
     fn handle(
         &mut self,
         req: &shinkansen::rpc::dispatch::Request<'_>,
@@ -229,16 +241,27 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         if let Err(err) = self.fence.check_write(req.epoch) {
             return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
         }
-        if req.payload.len() < 20 {
+        let joined: Vec<u8>;
+        let payload: &[u8] = if let Some(segs) = req.segments {
+            if segs.len() == 1 {
+                &segs[0]
+            } else {
+                joined = flatten_segments(segs);
+                &joined
+            }
+        } else {
+            req.payload
+        };
+        if payload.len() < 20 {
             return Reply::err(
                 CODE_BAD_REQUEST,
                 "pool_put expects [pool_id:4][chunk_id:16][body]",
             )
             .into();
         }
-        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
-        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        let body = &req.payload[20..];
+        let pool_id = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = payload[4..20].try_into().unwrap();
+        let body = &payload[20..];
         if self.fs.supports_durable_pools() {
             match self.fs.submit_pool_put(pool_id, chunk_id, body) {
                 Ok(Submit::Ticket(ticket)) => {
@@ -312,12 +335,8 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGet<B>
                     );
                     shinkansen::rpc::dispatch::HandlerOutcome::Pending
                 }
-                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
-                Ok(Submit::Done(Ok(None))) => {
-                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
-                }
-                Ok(Submit::Done(Err(e))) => {
-                    Reply::err_owned(0x0002, format!("pool_get failed: {e}")).into()
+                Ok(Submit::Done(res)) => {
+                    crate::get_outcome(&None, &chunk_id, TicketOutcome::Get(res))
                 }
                 Ok(Submit::Refused(code)) => {
                     Reply::err_owned(code, "pool_get refused: overloaded".to_string()).into()
@@ -383,12 +402,8 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolGetRan
                     );
                     shinkansen::rpc::dispatch::HandlerOutcome::Pending
                 }
-                Ok(Submit::Done(Ok(Some(data)))) => Reply::ok_bytes(data).into(),
-                Ok(Submit::Done(Ok(None))) => {
-                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
-                }
-                Ok(Submit::Done(Err(e))) => {
-                    Reply::err_owned(0x0002, format!("pool_get_range failed: {e}")).into()
+                Ok(Submit::Done(res)) => {
+                    crate::get_outcome(&None, &chunk_id, TicketOutcome::Get(res))
                 }
                 Ok(Submit::Refused(code)) => {
                     Reply::err_owned(code, "pool_get_range refused: overloaded".to_string()).into()
@@ -537,6 +552,9 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend
     fn tag(&self) -> u8 {
         OP_POOL_APPEND
     }
+    fn wants_segments(&self) -> bool {
+        true
+    }
     fn handle(
         &mut self,
         req: &shinkansen::rpc::dispatch::Request<'_>,
@@ -545,17 +563,28 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend
         if let Err(err) = self.fence.check_write(req.epoch) {
             return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
         }
-        if req.payload.len() < 28 {
+        let joined: Vec<u8>;
+        let payload: &[u8] = if let Some(segs) = req.segments {
+            if segs.len() == 1 {
+                &segs[0]
+            } else {
+                joined = flatten_segments(segs);
+                &joined
+            }
+        } else {
+            req.payload
+        };
+        if payload.len() < 28 {
             return Reply::err(
                 CODE_BAD_REQUEST,
                 "pool_append expects [pool_id:4][chunk_id:16][offset:8][data]",
             )
             .into();
         }
-        let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
-        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        let offset = u64::from_le_bytes(req.payload[20..28].try_into().unwrap());
-        let body = &req.payload[28..];
+        let pool_id = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let chunk_id: [u8; 16] = payload[4..20].try_into().unwrap();
+        let offset = u64::from_le_bytes(payload[20..28].try_into().unwrap());
+        let body = &payload[28..];
         if self.fs.supports_durable_pools() {
             match self
                 .fs
