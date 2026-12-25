@@ -969,13 +969,13 @@ impl<B: RdmaBackend> RdmaLane<B> {
             ));
         };
         let byte_len = c.byte_len as usize;
-        if byte_len > slot.len {
+        let slot_len = slot.len;
+        if byte_len > slot_len {
             let _ = self.release_staging(slot);
             return HandlerOutcome::Reply(Reply::err_owned(
                 CODE_RDMA_FAILED,
                 format!(
-                    "RDMA read byte_len {byte_len} exceeds staging slot len {}",
-                    slot.len
+                    "RDMA read byte_len {byte_len} exceeds staging slot len {slot_len}"
                 ),
             ));
         }

@@ -360,7 +360,7 @@ fn recover_unsealed_tail_acked_empty_and_missing() {
     // Acked unsealed tail recovers exact length and bytes.
     let h_acked = Arc::new(
         fresh_fs
-            .open(&acked_path, Permission::ReadOnly)
+            .open(&acked_path, Permission::ReadWrite)
             .expect("open acked"),
     );
     assert_eq!(h_acked.file_size().unwrap(), acked_data.len());
