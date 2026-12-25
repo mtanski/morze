@@ -19,6 +19,7 @@ const KEY_CONF_STATE: &str = "conf_state";
 const KEY_SNAPSHOT: &str = "snapshot";
 const KEY_FIRST_INDEX: &str = "first_index";
 const KEY_LAST_INDEX: &str = "last_index";
+const KEY_PEERS: &str = "peers";
 
 /// Persistent Raft log and metadata store backed by `redb`.
 pub struct RedbRaftStorage {
@@ -247,6 +248,74 @@ impl RedbRaftStorage {
         }
         txn.commit().map_err(store_err)?;
         Ok(())
+    }
+
+    /// Persist an updated `ConfState` returned by `RawNode::apply_conf_change`.
+    pub fn set_conf_state(&mut self, cs: &ConfState) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(store_err)?;
+        {
+            let mut meta_tbl = txn.open_table(META).map_err(store_err)?;
+            let encoded_cs = cs.encode_to_vec();
+            meta_tbl
+                .insert(KEY_CONF_STATE, encoded_cs.as_slice())
+                .map_err(store_err)?;
+        }
+        txn.commit().map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Persist the dynamic peer address map (`(node_id, addr_str)` pairs) in `META`.
+    pub fn save_peers(&mut self, peers: &[(u64, String)]) -> Result<(), Error> {
+        let mut buf = Vec::with_capacity(4 + peers.len() * 24);
+        buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+        for (id, addr) in peers {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&(addr.len() as u32).to_le_bytes());
+            buf.extend_from_slice(addr.as_bytes());
+        }
+        let txn = self.db.begin_write().map_err(store_err)?;
+        {
+            let mut meta_tbl = txn.open_table(META).map_err(store_err)?;
+            meta_tbl
+                .insert(KEY_PEERS, buf.as_slice())
+                .map_err(store_err)?;
+        }
+        txn.commit().map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Load the persisted dynamic peer address map from `META`, if present.
+    pub fn load_peers(&self) -> Result<Option<Vec<(u64, String)>>, Error> {
+        let txn = self.db.begin_read().map_err(store_err)?;
+        let meta_tbl = txn.open_table(META).map_err(store_err)?;
+        let Some(val) = meta_tbl.get(KEY_PEERS).map_err(store_err)? else {
+            return Ok(None);
+        };
+        let bytes = val.value();
+        if bytes.len() < 4 {
+            return Err(store_err_msg("corrupt peers in raft_meta"));
+        }
+        let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let mut pos = 4;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 12 > bytes.len() {
+                return Err(store_err_msg("truncated peers entry in raft_meta"));
+            }
+            let id = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                return Err(store_err_msg("truncated peer addr in raft_meta"));
+            }
+            let addr = std::str::from_utf8(&bytes[pos..pos + len])
+                .map_err(|_| store_err_msg("invalid utf-8 peer addr in raft_meta"))?
+                .to_string();
+            pos += len;
+            out.push((id, addr));
+        }
+        Ok(Some(out))
     }
 
     fn read_snapshot_inner(&self) -> Result<Option<Snapshot>, Error> {
@@ -674,6 +743,44 @@ mod tests {
             .unwrap();
         assert_eq!(ents.len(), 1);
         assert_eq!(ents[0].data, b"set-pool-1");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn set_conf_state_and_peers_survive_reopen() {
+        let path = temp_db_path("conf_state_peers");
+        {
+            let mut store = RedbRaftStorage::open(&path).unwrap();
+            assert_eq!(store.load_peers().unwrap(), None);
+
+            let cs = ConfState {
+                voters: vec![1, 2, 4],
+                ..Default::default()
+            };
+            store.set_conf_state(&cs).unwrap();
+
+            let peers = vec![
+                (1, "127.0.0.1:7001".to_string()),
+                (2, "127.0.0.1:7002".to_string()),
+                (4, "127.0.0.1:7004".to_string()),
+            ];
+            store.save_peers(&peers).unwrap();
+        }
+
+        let reopened = RedbRaftStorage::open(&path).unwrap();
+        assert_eq!(
+            reopened.initial_state().unwrap().conf_state.voters,
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            reopened.load_peers().unwrap(),
+            Some(vec![
+                (1, "127.0.0.1:7001".to_string()),
+                (2, "127.0.0.1:7002".to_string()),
+                (4, "127.0.0.1:7004".to_string()),
+            ])
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

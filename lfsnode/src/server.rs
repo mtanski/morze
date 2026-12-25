@@ -8,7 +8,7 @@
 //! cluster map refreshes, and 2s shard lease renewals.
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,12 +61,15 @@ const MAX_SNODE_INFLIGHT: usize = 512;
 const DEDUPE_CACHE_CAP: usize = 4096;
 
 /// Bounded per-lane FIFO idempotency cache for mutating metadata RPCs.
-/// Keyed by client-assigned `request_id` (`0` is never cached).
+/// Keyed by `(shard_id, request_id)` (`request_id == 0` is never cached).
+/// Also tracks in-flight `(shard_id, request_id)` pairs so concurrent retries
+/// are rejected with `CODE_OVERLOADED` instead of double-executing.
 /// `CODE_NOT_OWNER` and `CODE_OVERLOADED` replies are never cached so
 /// clients always retry/redirect properly.
 struct DedupeCache {
-    map: HashMap<u64, Reply>,
-    order: VecDeque<u64>,
+    map: HashMap<(FsShardId, u64), Reply>,
+    order: VecDeque<(FsShardId, u64)>,
+    inflight: HashSet<(FsShardId, u64)>,
     cap: usize,
 }
 
@@ -75,22 +78,44 @@ impl DedupeCache {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            inflight: HashSet::new(),
             cap: cap.max(1),
         }
     }
 
     #[inline]
-    fn get(&self, request_id: u64) -> Option<Reply> {
+    fn get(&self, shard_id: FsShardId, request_id: u64) -> Option<Reply> {
         if request_id == 0 {
             return None;
         }
-        self.map.get(&request_id).cloned()
+        self.map.get(&(shard_id, request_id)).cloned()
     }
 
-    fn insert(&mut self, request_id: u64, reply: Reply) {
+    #[inline]
+    fn is_inflight(&self, shard_id: FsShardId, request_id: u64) -> bool {
+        request_id != 0 && self.inflight.contains(&(shard_id, request_id))
+    }
+
+    #[inline]
+    fn insert_inflight(&mut self, shard_id: FsShardId, request_id: u64) {
+        if request_id != 0 {
+            self.inflight.insert((shard_id, request_id));
+        }
+    }
+
+    #[inline]
+    fn remove_inflight(&mut self, shard_id: FsShardId, request_id: u64) {
+        if request_id != 0 {
+            self.inflight.remove(&(shard_id, request_id));
+        }
+    }
+
+    fn insert(&mut self, shard_id: FsShardId, request_id: u64, reply: Reply) {
         if request_id == 0 {
             return;
         }
+        let key = (shard_id, request_id);
+        self.inflight.remove(&key);
         if matches!(
             reply,
             Reply::Err {
@@ -100,7 +125,7 @@ impl DedupeCache {
         ) {
             return;
         }
-        if self.map.contains_key(&request_id) {
+        if self.map.contains_key(&key) {
             return;
         }
         while self.order.len() >= self.cap {
@@ -108,8 +133,8 @@ impl DedupeCache {
                 self.map.remove(&oldest);
             }
         }
-        self.order.push_back(request_id);
-        self.map.insert(request_id, reply);
+        self.order.push_back(key);
+        self.map.insert(key, reply);
     }
 }
 
@@ -265,6 +290,7 @@ enum ControlEvent {
         shard_id: FsShardId,
         engine: ShardEngine,
     },
+    StandbyRemove(FsShardId),
     ClusterMap(ClusterMap),
     LaneLoads(Vec<u64>),
 }
@@ -527,7 +553,10 @@ impl LaneState {
 
     fn send_reply(&mut self, target: ReplyTarget, reply: Reply, now: u64) {
         if target.client_req_id != 0 {
-            self.dedupe.insert(target.client_req_id, reply.clone());
+            self.dedupe
+                .remove_inflight(target.shard_id, target.client_req_id);
+            self.dedupe
+                .insert(target.shard_id, target.client_req_id, reply.clone());
         }
         if let Some(from_lane) = target.from_lane {
             if self.fwd_tx.get(from_lane).is_some_and(Option::is_some) {
@@ -620,6 +649,7 @@ impl LaneState {
                                 peer_key,
                                 request_id,
                                 client_req_id: req.request_id(),
+                                shard_id: request_shard_id(&req),
                             };
                             self.dispatch_local_fs(req, target, now);
                         }
@@ -698,6 +728,9 @@ impl LaneState {
                                 self.standby_shards.insert(shard_id, engine);
                             }
                         }
+                    }
+                    ControlEvent::StandbyRemove(shard_id) => {
+                        self.standby_shards.remove(&shard_id);
                     }
                     ControlEvent::LaneLoads(loads) => {
                         self.lane_loads = loads;
@@ -883,6 +916,7 @@ impl LaneState {
                         peer_key,
                         request_id,
                         client_req_id: 0,
+                        shard_id: 0,
                     },
                     Reply::ok(status.to_capnp()),
                     now,
@@ -905,6 +939,7 @@ impl LaneState {
                                     peer_key,
                                     request_id,
                                     client_req_id: 0,
+                                    shard_id,
                                 },
                                 Reply::err(CODE_OVERLOADED, "overloaded"),
                                 now,
@@ -928,6 +963,7 @@ impl LaneState {
                             peer_key,
                             request_id,
                             client_req_id: 0,
+                            shard_id,
                         },
                         Reply::err_owned(
                             CODE_FS_ERR,
@@ -942,6 +978,7 @@ impl LaneState {
                     peer_key,
                     request_id,
                     client_req_id: parsed.request_id(),
+                    shard_id,
                 };
                 self.dispatch_local_fs(parsed, target, now);
             }
@@ -1097,12 +1134,25 @@ impl LaneState {
         }
         let client_req_id = req.request_id();
         if client_req_id != 0 {
-            if let Some(cached) = self.dedupe.get(client_req_id) {
+            if let Some(cached) = self.dedupe.get(shard_id, client_req_id) {
                 let hit_target = ReplyTarget {
                     client_req_id: 0,
                     ..target
                 };
                 self.send_reply(hit_target, cached, now);
+                return;
+            }
+            if self.dedupe.is_inflight(shard_id, client_req_id) {
+                self.metrics.inc_overloaded();
+                let busy_target = ReplyTarget {
+                    client_req_id: 0,
+                    ..target
+                };
+                self.send_reply(
+                    busy_target,
+                    Reply::err(CODE_OVERLOADED, "request already in flight"),
+                    now,
+                );
                 return;
             }
         }
@@ -1191,6 +1241,7 @@ impl LaneState {
                     self.send_reply(target, Reply::err(CODE_OVERLOADED, "overloaded"), now);
                     return;
                 }
+                self.dedupe.insert_inflight(shard_id, client_req_id);
                 let enqueue_res = {
                     let shard = self.shards.get_mut(&shard_id).expect("shard present");
                     shard.enqueue_mutation(req, target, now)
@@ -1207,6 +1258,7 @@ impl LaneState {
             | FsRequest::SplitSubtree { .. }
             | FsRequest::PrepareMerge { .. }
             | FsRequest::CompleteMerge { .. } => {
+                self.dedupe.insert_inflight(shard_id, client_req_id);
                 let has_pending = self
                     .shards
                     .get(&shard_id)
@@ -1498,6 +1550,11 @@ impl LfsServer {
                 let mut last_follow = Instant::now();
                 let mut last_epoch = last_epoch_init;
                 let mut tracked: Vec<(usize, FsShardId, u64)> = Vec::new();
+                #[allow(clippy::type_complexity)]
+                let mut last_standby_ver: HashMap<
+                    FsShardId,
+                    (Option<ChunkId>, u64, u64, Option<(u64, Option<u64>, u64, bool)>),
+                > = HashMap::new();
                 let mut lane_loads = vec![0u64; num_lanes];
                 let mut shutdown_count = 0usize;
                 let mut pending_evts: Vec<VecDeque<ControlEvent>> =
@@ -1597,11 +1654,55 @@ impl LfsServer {
                     if follow_shards && last_follow.elapsed() >= FOLLOW_INTERVAL {
                         if let Some(ref store) = ctrl_store {
                             let table = shard_table::load_shard_table(&ctrl_coord);
+                            // Prune dissolved shards or shards removed from the table.
+                            let stale_sids: Vec<FsShardId> = last_standby_ver
+                                .keys()
+                                .copied()
+                                .filter(|sid| {
+                                    table
+                                        .get(sid)
+                                        .is_none_or(|r| r.state == shard_table::ShardState::Dissolved)
+                                })
+                                .collect();
+                            for sid in stale_sids {
+                                last_standby_ver.remove(&sid);
+                                let owner_lane = (sid as usize) % num_lanes;
+                                if let Some(tx) = ctrl_evt_txs.get_mut(owner_lane) {
+                                    let evt = ControlEvent::StandbyRemove(sid);
+                                    if pending_evts[owner_lane].is_empty() {
+                                        if let Err(rtrb::PushError::Full(returned)) = tx.push(evt) {
+                                            pending_evts[owner_lane].push_back(returned);
+                                        }
+                                    } else {
+                                        pending_evts[owner_lane].push_back(evt);
+                                    }
+                                }
+                            }
                             for (&sid, rec) in &table {
                                 if rec.state == shard_table::ShardState::Dissolved {
                                     continue;
                                 }
                                 if tracked.iter().any(|&(_, owned, _)| owned == sid) {
+                                    last_standby_ver.remove(&sid);
+                                    continue;
+                                }
+                                let manifest =
+                                    crate::log_bridge::load_manifest_from_coord(&ctrl_coord, sid)
+                                        .ok()
+                                        .flatten();
+                                let manifest_epoch = manifest.as_ref().map(|m| m.epoch).unwrap_or(0);
+                                let tail_seg = manifest.as_ref().and_then(|m| {
+                                    m.segments
+                                        .last()
+                                        .map(|s| (s.seg_id, s.end_lsn, s.byte_len, s.sealed))
+                                });
+                                let ver = (
+                                    rec.checkpoint_chunk,
+                                    rec.applied_lsn,
+                                    manifest_epoch,
+                                    tail_seg,
+                                );
+                                if last_standby_ver.get(&sid) == Some(&ver) {
                                     continue;
                                 }
                                 if let Ok(engine) =
@@ -1619,6 +1720,8 @@ impl LfsServer {
                                             eprintln!(
                                                 "lfsnode-{node_id}-ctrl: lane {owner_lane} evt ring full; skipping StandbyUpdate for shard {sid}"
                                             );
+                                        } else {
+                                            last_standby_ver.insert(sid, ver);
                                         }
                                     }
                                 }
@@ -1829,25 +1932,38 @@ mod tests {
     fn dedupe_cache_eviction_and_skip_rules() {
         let mut cache = DedupeCache::new(2);
         // Zero request_id is never cached.
-        cache.insert(0, Reply::ok(vec![1]));
-        assert!(cache.get(0).is_none());
+        cache.insert(1, 0, Reply::ok(vec![1]));
+        assert!(cache.get(1, 0).is_none());
 
         // CODE_NOT_OWNER and CODE_OVERLOADED are never cached.
-        cache.insert(10, Reply::err(CODE_NOT_OWNER, "not owner"));
-        cache.insert(11, Reply::err(CODE_OVERLOADED, "overloaded"));
-        assert!(cache.get(10).is_none());
-        assert!(cache.get(11).is_none());
+        cache.insert(1, 10, Reply::err(CODE_NOT_OWNER, "not owner"));
+        cache.insert(1, 11, Reply::err(CODE_OVERLOADED, "overloaded"));
+        assert!(cache.get(1, 10).is_none());
+        assert!(cache.get(1, 11).is_none());
+
+        // Keyed by (shard_id, request_id): same request_id on different shards do not collide.
+        cache.insert(1, 1, Reply::ok(vec![1]));
+        cache.insert(2, 1, Reply::ok(vec![2]));
+        assert_eq!(cache.get(1, 1), Some(Reply::ok(vec![1])));
+        assert_eq!(cache.get(2, 1), Some(Reply::ok(vec![2])));
 
         // FIFO eviction at cap=2.
-        cache.insert(1, Reply::ok(vec![1]));
-        cache.insert(2, Reply::ok(vec![2]));
-        assert_eq!(cache.get(1), Some(Reply::ok(vec![1])));
-        assert_eq!(cache.get(2), Some(Reply::ok(vec![2])));
+        cache.insert(1, 3, Reply::ok(vec![3]));
+        assert!(cache.get(1, 1).is_none());
+        assert_eq!(cache.get(2, 1), Some(Reply::ok(vec![2])));
+        assert_eq!(cache.get(1, 3), Some(Reply::ok(vec![3])));
 
-        cache.insert(3, Reply::ok(vec![3]));
-        assert!(cache.get(1).is_none());
-        assert_eq!(cache.get(2), Some(Reply::ok(vec![2])));
-        assert_eq!(cache.get(3), Some(Reply::ok(vec![3])));
+        // In-flight tracking is per-(shard_id, request_id) and cleared on insert/remove.
+        cache.insert_inflight(1, 42);
+        assert!(cache.is_inflight(1, 42));
+        assert!(!cache.is_inflight(2, 42));
+        cache.insert(1, 42, Reply::ok(vec![42]));
+        assert!(!cache.is_inflight(1, 42));
+        assert_eq!(cache.get(1, 42), Some(Reply::ok(vec![42])));
+        cache.insert_inflight(1, 99);
+        assert!(cache.is_inflight(1, 99));
+        cache.remove_inflight(1, 99);
+        assert!(!cache.is_inflight(1, 99));
     }
 
     #[test]
@@ -1874,9 +1990,10 @@ mod tests {
         let mut dedupe = DedupeCache::new(DEDUPE_CACHE_CAP);
 
         fn dispatch(shard: &mut LsmShard, dedupe: &mut DedupeCache, req: FsRequest) -> Reply {
+            let sid = request_shard_id(&req);
             let rid = req.request_id();
             if rid != 0 {
-                if let Some(cached) = dedupe.get(rid) {
+                if let Some(cached) = dedupe.get(sid, rid) {
                     return cached;
                 }
             }
@@ -1885,6 +2002,7 @@ mod tests {
                 peer_key: 1,
                 request_id: 1,
                 client_req_id: rid,
+                shard_id: sid,
             };
             let reply = match shard.enqueue_mutation(req, target, 10) {
                 Ok(()) => {
@@ -1894,7 +2012,7 @@ mod tests {
                 Err(e) => LaneState::err_to_reply(e),
             };
             if rid != 0 {
-                dedupe.insert(rid, reply.clone());
+                dedupe.insert(sid, rid, reply.clone());
             }
             reply
         }

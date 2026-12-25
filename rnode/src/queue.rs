@@ -86,62 +86,82 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     let (mut job, compare) = match existing {
         Some((prev, version)) => {
             if prev.status == RepairStatus::Completed {
-                return Ok(prev);
-            }
-            let mut merged = prev;
-            if surviving_shards < merged.surviving_shards {
-                merged.surviving_shards = surviving_shards;
-            }
-            if domain_risk_bps > merged.domain_risk_bps {
-                merged.domain_risk_bps = domain_risk_bps;
-            }
-            if is_meta_pool {
-                merged.is_meta_pool = true;
-            }
-            match (&mut merged.target, target) {
+                let reopened = RepairJob {
+                    job_id: job_id.clone(),
+                    target,
+                    surviving_shards,
+                    domain_risk_bps,
+                    is_meta_pool,
+                    created_at_ms: now_ms,
+                    status: RepairStatus::Pending,
+                    assigned_worker: None,
+                    lease_epoch: prev.lease_epoch,
+                    repaired_chunks: 0,
+                    last_error: None,
+                };
                 (
-                    RepairTarget::Pg {
-                        failed_devices: dst,
-                        ..
+                    reopened,
+                    KvCompare::VersionEq {
+                        key: job_key(&job_id),
+                        version,
                     },
-                    RepairTarget::Pg {
-                        failed_devices: src,
-                        ..
-                    },
-                ) => {
-                    for d in src {
-                        if !dst.contains(&d) {
-                            dst.push(d);
+                )
+            } else {
+                let mut merged = prev;
+                if surviving_shards < merged.surviving_shards {
+                    merged.surviving_shards = surviving_shards;
+                }
+                if domain_risk_bps > merged.domain_risk_bps {
+                    merged.domain_risk_bps = domain_risk_bps;
+                }
+                if is_meta_pool {
+                    merged.is_meta_pool = true;
+                }
+                match (&mut merged.target, target) {
+                    (
+                        RepairTarget::Pg {
+                            failed_devices: dst,
+                            ..
+                        },
+                        RepairTarget::Pg {
+                            failed_devices: src,
+                            ..
+                        },
+                    ) => {
+                        for d in src {
+                            if !dst.contains(&d) {
+                                dst.push(d);
+                            }
                         }
+                        dst.sort_unstable();
                     }
-                    dst.sort_unstable();
+                    (
+                        RepairTarget::Chunk {
+                            bad_devices: dst, ..
+                        },
+                        RepairTarget::Chunk {
+                            bad_devices: src, ..
+                        },
+                    ) => {
+                        for d in src {
+                            if !dst.contains(&d) {
+                                dst.push(d);
+                            }
+                        }
+                        dst.sort_unstable();
+                    }
+                    (_, new_target) => {
+                        merged.target = new_target;
+                    }
                 }
                 (
-                    RepairTarget::Chunk {
-                        bad_devices: dst, ..
+                    merged,
+                    KvCompare::VersionEq {
+                        key: job_key(&job_id),
+                        version,
                     },
-                    RepairTarget::Chunk {
-                        bad_devices: src, ..
-                    },
-                ) => {
-                    for d in src {
-                        if !dst.contains(&d) {
-                            dst.push(d);
-                        }
-                    }
-                    dst.sort_unstable();
-                }
-                (_, new_target) => {
-                    merged.target = new_target;
-                }
+                )
             }
-            (
-                merged,
-                KvCompare::VersionEq {
-                    key: job_key(&job_id),
-                    version,
-                },
-            )
         }
         None => {
             let job = RepairJob {

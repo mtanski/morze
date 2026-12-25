@@ -325,7 +325,7 @@ impl CnodeServer {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
         let logger = Logger::root(slog::Discard, o!("node" => config.id));
-        let raw_node = RawNode::new(&raft_cfg, storage, &logger)
+        let mut raw_node = RawNode::new(&raft_cfg, storage, &logger)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
         let bearer = BatchIoUring::bind(config.bind, SERVER_FRAME_SIZE)?;
@@ -352,12 +352,30 @@ impl CnodeServer {
         }
 
         let mut peers = HashMap::new();
-        for p in &config.anchor.peers {
-            if let Ok(addr) = p.addr.parse::<SocketAddr>() {
-                peers.insert(p.id, addr);
+        let saved_peers = raw_node
+            .store()
+            .load_peers()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let peers_were_saved = saved_peers.is_some();
+        if let Some(saved) = saved_peers {
+            for (id, addr_str) in saved {
+                if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                    peers.insert(id, addr);
+                }
+            }
+        } else {
+            for p in &config.anchor.peers {
+                if let Ok(addr) = p.addr.parse::<SocketAddr>() {
+                    peers.insert(p.id, addr);
+                }
             }
         }
         peers.insert(config.id, local_addr);
+        if !peers_were_saved {
+            let entries: Vec<(u64, String)> =
+                peers.iter().map(|(&id, addr)| (id, addr.to_string())).collect();
+            let _ = raw_node.mut_store().save_peers(&entries);
+        }
 
         let now = Instant::now();
         Ok(Self {
@@ -842,19 +860,57 @@ impl CnodeServer {
                 EntryType::EntryConfChangeV2 => match ConfChangeV2::decode(entry.data.as_slice()) {
                     Ok(cc) => {
                         // Extract optional peer addr encoded after the 24-byte proposal key.
-                        if entry.context.len() > PROPOSAL_CTX_LEN {
-                            if let Ok(addr_str) =
-                                std::str::from_utf8(&entry.context[PROPOSAL_CTX_LEN..])
-                            {
-                                if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                                    if let Some(change) = cc.changes.first() {
-                                        self.peers.insert(change.node_id, addr);
+                        let added_addr = if entry.context.len() > PROPOSAL_CTX_LEN {
+                            std::str::from_utf8(&entry.context[PROPOSAL_CTX_LEN..])
+                                .ok()
+                                .and_then(|s| s.parse::<SocketAddr>().ok())
+                        } else {
+                            None
+                        };
+                        match self.raw_node.apply_conf_change(&cc) {
+                            Ok(cs) => {
+                                if let Err(e) = self.raw_node.mut_store().set_conf_state(&cs) {
+                                    eprintln!(
+                                        "cnode-{}: fatal set_conf_state error: {e}",
+                                        self.id
+                                    );
+                                    self.fatal_err = true;
+                                }
+                                let mut peers_changed = false;
+                                for change in &cc.changes {
+                                    match change.change_type() {
+                                        ConfChangeType::AddNode => {
+                                            if let Some(addr) = added_addr {
+                                                self.peers.insert(change.node_id, addr);
+                                                peers_changed = true;
+                                            }
+                                        }
+                                        ConfChangeType::RemoveNode => {
+                                            if self.peers.remove(&change.node_id).is_some() {
+                                                peers_changed = true;
+                                            }
+                                            self.peer_clients.remove(&change.node_id);
+                                            self.outbound_queues.remove(&change.node_id);
+                                        }
+                                        _ => {}
                                     }
                                 }
+                                if peers_changed {
+                                    let entries: Vec<(u64, String)> = self
+                                        .peers
+                                        .iter()
+                                        .map(|(&id, addr)| (id, addr.to_string()))
+                                        .collect();
+                                    if let Err(e) = self.raw_node.mut_store().save_peers(&entries) {
+                                        eprintln!(
+                                            "cnode-{}: fatal save_peers error: {e}",
+                                            self.id
+                                        );
+                                        self.fatal_err = true;
+                                    }
+                                }
+                                Some(Reply::ok(self.state.map.map_epoch.to_le_bytes().to_vec()))
                             }
-                        }
-                        match self.raw_node.apply_conf_change(&cc) {
-                            Ok(_cs) => Some(Reply::ok(self.state.map.map_epoch.to_le_bytes().to_vec())),
                             Err(e) => Some(Reply::err_owned(CODE_RAFT_ERR, e.to_string())),
                         }
                     }
