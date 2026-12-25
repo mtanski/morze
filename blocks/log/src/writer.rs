@@ -369,29 +369,23 @@ impl LogWriter {
         let chunk_id = self.manifest.segments[active_idx].chunk_id;
 
         let sealed_len = chunk_store.seal_chunk(pool_id, chunk_id, self.epoch)?;
-        self.manifest.segments[active_idx].byte_len = sealed_len;
-        self.manifest.segments[active_idx].sealed = true;
 
-        if let Some(reason) = degraded_reason {
-            self.repair_hints.push(RepairHint {
-                pool_id,
-                chunk_id,
-                reason,
-            });
-        }
+        let mut candidate = self.manifest.clone();
+        candidate.segments[active_idx].byte_len = sealed_len;
+        candidate.segments[active_idx].sealed = true;
 
-        let new_seg_id = self.manifest.next_seg_id;
-        self.manifest.next_seg_id = self.manifest.next_seg_id.checked_add(1).ok_or_else(|| {
+        let new_seg_id = candidate.next_seg_id;
+        candidate.next_seg_id = candidate.next_seg_id.checked_add(1).ok_or_else(|| {
             LogError::InvalidArg("next_seg_id overflow".to_owned())
         })?;
         let new_chunk_id = derive_chunk_id(
             self.owner_id,
             self.epoch,
             new_seg_id,
-            &self.manifest.log_name,
+            &candidate.log_name,
         );
 
-        self.manifest.segments.push(SegmentMeta {
+        candidate.segments.push(SegmentMeta {
             seg_id: new_seg_id,
             pool_id: self.cfg.pool_id,
             chunk_id: new_chunk_id,
@@ -400,9 +394,18 @@ impl LogWriter {
             byte_len: 0,
             sealed: false,
         });
+
+        manifest_store.cas_manifest(self.epoch, &candidate)?;
+        self.manifest = candidate;
         self.active_offset = 0;
 
-        manifest_store.cas_manifest(self.epoch, &self.manifest)?;
+        if let Some(reason) = degraded_reason {
+            self.repair_hints.push(RepairHint {
+                pool_id,
+                chunk_id,
+                reason,
+            });
+        }
         Ok(())
     }
 }

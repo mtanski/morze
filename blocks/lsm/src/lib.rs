@@ -212,6 +212,7 @@ struct ScanState {
     done_ssts: BTreeSet<u64>,
     next_block_idx: HashMap<u64, usize>,
     merged: BTreeMap<Vec<u8>, ValueEntry>,
+    cutoff: Option<Vec<u8>>,
     mem_merged: bool,
 }
 
@@ -536,6 +537,7 @@ impl LsmEngine {
                 done_ssts: BTreeSet::new(),
                 next_block_idx: HashMap::new(),
                 merged: BTreeMap::new(),
+                cutoff: None,
                 mem_merged: false,
             });
         }
@@ -554,7 +556,15 @@ impl LsmEngine {
                     break;
                 }
                 if key_matches_scan(k, prefix, cursor) {
-                    state.merged.entry(k.clone()).or_insert_with(|| v.clone());
+                    if !maybe_insert_merged(
+                        &mut state.merged,
+                        state.limit,
+                        &mut state.cutoff,
+                        k,
+                        v,
+                    ) {
+                        break;
+                    }
                 }
             }
             for frozen in self.frozen_memtables.iter().rev() {
@@ -563,7 +573,15 @@ impl LsmEngine {
                         break;
                     }
                     if key_matches_scan(k, prefix, cursor) {
-                        state.merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        if !maybe_insert_merged(
+                            &mut state.merged,
+                            state.limit,
+                            &mut state.cutoff,
+                            k,
+                            v,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
@@ -628,7 +646,15 @@ impl LsmEngine {
                 };
                 for (k, v) in block.entries() {
                     if key_matches_scan(k, prefix, cursor) {
-                        state.merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        if !maybe_insert_merged(
+                            &mut state.merged,
+                            state.limit,
+                            &mut state.cutoff,
+                            k,
+                            v,
+                        ) {
+                            break;
+                        }
                     }
                 }
                 idx += 1;
@@ -894,6 +920,46 @@ fn key_matches_scan(key: &[u8], prefix: &[u8], cursor: Option<&[u8]>) -> bool {
         }
     }
     true
+}
+
+fn maybe_insert_merged(
+    merged: &mut BTreeMap<Vec<u8>, ValueEntry>,
+    limit: usize,
+    cutoff: &mut Option<Vec<u8>>,
+    k: &[u8],
+    v: &ValueEntry,
+) -> bool {
+    if !merged.contains_key(k) {
+        if cutoff.as_deref().is_some_and(|c| k > c) {
+            return false;
+        }
+        merged.insert(k.to_vec(), v.clone());
+        if matches!(v, ValueEntry::Put(_)) {
+            *cutoff = prune_merged(merged, limit);
+        }
+    }
+    true
+}
+
+fn prune_merged(merged: &mut BTreeMap<Vec<u8>, ValueEntry>, limit: usize) -> Option<Vec<u8>> {
+    let mut live = 0usize;
+    let mut cutoff = None;
+    for (k, v) in merged.iter() {
+        if matches!(v, ValueEntry::Put(_)) {
+            live += 1;
+            if live == limit {
+                cutoff = Some(k.clone());
+                break;
+            }
+        }
+    }
+    if let Some(ref c) = cutoff {
+        let tail = merged.split_off(c);
+        if let Some((k, v)) = tail.into_iter().next() {
+            merged.insert(k, v);
+        }
+    }
+    cutoff
 }
 
 fn range_of(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
