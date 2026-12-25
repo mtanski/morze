@@ -185,6 +185,35 @@ pub struct SnodeClient {
 }
 
 impl SnodeClient {
+    #[cfg(test)]
+    fn from_map_for_test(anchor: &Anchor, map: ClusterMap) -> Self {
+        let map_epoch = map.map_epoch;
+        let cnode = CnodeClient::from_anchor(anchor).expect("cnode client");
+        Self {
+            cnode,
+            map,
+            mux_bearers: HashMap::new(),
+            sessions: HashMap::new(),
+            session_ring: Vec::new(),
+            session_ring_index: HashMap::new(),
+            session_clock_hand: 0,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            port_per_lane: false,
+            write_seq: initial_write_seq(),
+            placement_cache: Vec::new(),
+            placement_cache_index: HashMap::new(),
+            placement_cache_epoch: map_epoch,
+            placement_cache_next: 0,
+            payload_scratch: Vec::new(),
+            fanout_slots: Vec::new(),
+            fanout_addrs: Vec::new(),
+            #[cfg(feature = "rdma")]
+            rdma_config: None,
+            #[cfg(feature = "rdma")]
+            rdma_state: None,
+        }
+    }
+
     /// Construct a client from a cluster [`Anchor`], fetching the initial [`ClusterMap`].
     pub fn from_anchor(anchor: &Anchor) -> Result<Self, SnodeClientError> {
         let mut cnode = CnodeClient::from_anchor(anchor)?;
@@ -3804,5 +3833,176 @@ mod tests {
         );
         assert_eq!(evicted3, None);
         assert_eq!(sessions.len(), 2);
+    }
+
+    #[test]
+    fn get_replicated_returns_quorum_not_reached_when_under_r_quorum() {
+        use cnode::map::{FailureDomain, NodeRecord, NodeState, Pool, PoolPolicy};
+        use shinkansen::bearer::BatchIoUring;
+        use shinkansen::client::Session;
+        use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
+        use shinkansen::transport::Budget;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        struct OkGetHandler;
+        impl RpcHandler for OkGetHandler {
+            fn tag(&self) -> u8 {
+                OP_POOL_GET
+            }
+            fn name(&self) -> &'static str {
+                "ok_get"
+            }
+            fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+                let body = encode_versioned_data(1, 1, b"ok");
+                HandlerOutcome::Reply(Reply::ok(body))
+            }
+        }
+
+        struct ErrGetHandler;
+        impl RpcHandler for ErrGetHandler {
+            fn tag(&self) -> u8 {
+                OP_POOL_GET
+            }
+            fn name(&self) -> &'static str {
+                "err_get"
+            }
+            fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+                HandlerOutcome::Reply(Reply::err(1, "boom"))
+            }
+        }
+
+        struct UnchangedMapHandler;
+        impl RpcHandler for UnchangedMapHandler {
+            fn tag(&self) -> u8 {
+                cnode::wire::OP_GET_MAP
+            }
+            fn name(&self) -> &'static str {
+                "get_map"
+            }
+            fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+                let body = cnode::capnp_codec::GetMapResp {
+                    map_epoch: 1,
+                    body: cnode::capnp_codec::GetMapBody::Unchanged,
+                }
+                .to_capnp();
+                HandlerOutcome::Reply(Reply::ok(body))
+            }
+        }
+
+        fn spawn_stub(ok: bool) -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let frame_size = 65_507;
+            let bearer = BatchIoUring::bind(local, frame_size).unwrap();
+            let addr = bearer.local_addr();
+            let mut srv = Session::server(bearer, Budget::new(8, frame_size));
+            srv.add_handler(Box::new(UnchangedMapHandler));
+            if ok {
+                srv.add_handler(Box::new(OkGetHandler));
+            } else {
+                srv.add_handler(Box::new(ErrGetHandler));
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let h = std::thread::spawn(move || {
+                let mut events = Vec::new();
+                while !stop_c.load(Ordering::Relaxed) {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    events.clear();
+                    srv.poll_into(now_ms, &mut events);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            (addr, stop, h)
+        }
+
+        // n=3, w=2 => r_quorum = 2. Only 1 replica replies OK; 2 reply error.
+        let (a1, s1, h1) = spawn_stub(true);
+        let (a2, s2, h2) = spawn_stub(false);
+        let (a3, s3, h3) = spawn_stub(false);
+
+        let mut map = ClusterMap::new(1);
+        map.map_epoch = 1;
+        for (id, addr) in [(1u64, a1), (2u64, a2), (3u64, a3)] {
+            let mut devices = std::collections::BTreeMap::new();
+            devices.insert(
+                id,
+                cnode::map::DeviceRecord {
+                    device_id: id,
+                    udp_port: addr.port(),
+                    caps: cnode::map::DriveCaps {
+                        device_class: diskio::DeviceClass::Nvme,
+                        alloc_unit_bytes: 4 * 1024 * 1024,
+                        lanes: 1,
+                    },
+                    shard_count: 1,
+                    capacity_bytes: 1_000_000_000,
+                    used_bytes: 0,
+                    state: cnode::map::DeviceState::In,
+                    rdma: None,
+                },
+            );
+            map.nodes.insert(
+                id,
+                NodeRecord {
+                    node_id: id,
+                    addr: addr.to_string(),
+                    failure_domain: FailureDomain::default(),
+                    state: NodeState::Up,
+                    lease_until_ms: u64::MAX,
+                    devices,
+                },
+            );
+        }
+        map.pools.insert(
+            1,
+            Pool {
+                pool_id: 1,
+                name: "p1".to_string(),
+                policy: PoolPolicy {
+                    device_class: None,
+                    failure_domain_level: String::new(),
+                    flush_policy: diskio::FlushPolicy::None,
+                    default_protection: ProtectionSpec::Replicate { n: 3, w: 2 },
+                    allowed_protections: vec![ProtectionSpec::Replicate { n: 3, w: 2 }],
+                    max_bytes: None,
+                    domain_constraints: Vec::new(),
+                    is_meta: false,
+                },
+                pg_count: 1,
+            },
+        );
+
+        let anchor = cnode::wire::Anchor {
+            cluster_uuid: 1,
+            peers: vec![cnode::wire::AnchorPeer {
+                id: 1,
+                addr: a1.to_string(),
+            }],
+            auth_token: None,
+        };
+        let mut client = SnodeClient::from_map_for_test(&anchor, map)
+            .with_timeout_ms(500);
+        let err = client
+            .get_replicated(1, 1, &ProtectionSpec::Replicate { n: 3, w: 2 })
+            .expect_err("1/2 replies must fail with QuorumNotReached");
+        assert!(
+            matches!(
+                err,
+                SnodeClientError::QuorumNotReached { acked: 1, need: 2, .. }
+            ),
+            "expected QuorumNotReached {{ acked: 1, need: 2 }}, got {err:?}"
+        );
+
+        for (s, h) in [(s1, h1), (s2, h2), (s3, h3)] {
+            s.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
     }
 }

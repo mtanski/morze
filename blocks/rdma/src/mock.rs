@@ -62,6 +62,8 @@ pub struct MockRdmaBackend {
     gid: [u8; 16],
     lid: u16,
     force_cq_full: bool,
+    next_wc_status: Option<WcStatus>,
+    next_read_byte_len: Option<u32>,
 }
 
 impl Default for MockRdmaBackend {
@@ -91,6 +93,8 @@ impl MockRdmaBackend {
             gid: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1],
             lid: 0,
             force_cq_full: false,
+            next_wc_status: None,
+            next_read_byte_len: None,
         }
     }
 
@@ -123,6 +127,16 @@ impl MockRdmaBackend {
     /// Toggle a global CQ-full fault for the next `post_rdma_*` call.
     pub fn set_cq_full(&mut self, full: bool) {
         self.force_cq_full = full;
+    }
+
+    /// Inject a one-shot `WcStatus` for the next posted RDMA operation.
+    pub fn inject_next_wc_status(&mut self, status: WcStatus) {
+        self.next_wc_status = Some(status);
+    }
+
+    /// Inject a one-shot `byte_len` for the next signaled `RDMA_READ` completion.
+    pub fn inject_next_read_byte_len(&mut self, byte_len: u32) {
+        self.next_read_byte_len = Some(byte_len);
     }
 
     /// Check whether `req_notify_cq` was called on `cq` since the last completion.
@@ -194,6 +208,20 @@ impl MockRdmaBackend {
                 expected: QpState::Rts,
                 actual: state,
             });
+        }
+
+        if let Some(status) = self.next_wc_status.take() {
+            self.push_wc(
+                send_cq,
+                WorkCompletion {
+                    wr_id,
+                    status,
+                    opcode: if is_write { 0 } else { 2 },
+                    byte_len: 0,
+                    qp_num: qpn,
+                },
+            )?;
+            return Ok(());
         }
 
         match fault {
@@ -302,13 +330,18 @@ impl MockRdmaBackend {
         }
 
         if signaled {
+            let byte_len = if is_write {
+                0
+            } else {
+                self.next_read_byte_len.take().unwrap_or(len as u32)
+            };
             self.push_wc(
                 send_cq,
                 WorkCompletion {
                     wr_id,
                     status: WcStatus::Success,
                     opcode: if is_write { 0 } else { 2 },
-                    byte_len: len as u32,
+                    byte_len,
                     qp_num: qpn,
                 },
             )?;

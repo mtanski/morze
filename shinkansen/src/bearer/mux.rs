@@ -685,4 +685,73 @@ mod tests {
         assert_eq!(datagram_session(&buf[..n]), 5);
         assert_eq!(a.dropped_datagrams(), 0);
     }
+
+    #[test]
+    fn fuzz_decode_datagram_and_hello_ack_routing() {
+        use crate::rpc::wire::{build_datagram, decode_datagram};
+
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let mut b = a.slot();
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        assert_eq!(a.send(&hello, &10).unwrap(), hello.len());
+        let mut buf = [0u8; 65536];
+
+        // 2,000 deterministic mutated / truncated / random datagrams.
+        for i in 0..2_000usize {
+            let mode = i % 4;
+            let bytes: Vec<u8> = match mode {
+                0 => {
+                    // Completely random length (0..=128) and bytes.
+                    let len = (next_u64() as usize) % 129;
+                    (0..len).map(|_| (next_u64() & 0xff) as u8).collect()
+                }
+                1 => {
+                    // Valid HELLO_ACK truncated to a random prefix.
+                    let valid = build_datagram(FRAME_TYPE_HELLO_ACK, 77, i as u64, &[1, 2, 3, 4]);
+                    let cut = (next_u64() as usize) % valid.len();
+                    valid[..cut].to_vec()
+                }
+                2 => {
+                    // Valid HELLO_ACK with 1-3 mutated bytes.
+                    let mut valid =
+                        build_datagram(FRAME_TYPE_HELLO_ACK, 88, i as u64, &[0xaa; 16]);
+                    let flips = 1 + ((next_u64() as usize) % 3);
+                    for _ in 0..flips {
+                        let idx = (next_u64() as usize) % valid.len();
+                        valid[idx] ^= ((next_u64() & 0xff) as u8) | 1;
+                    }
+                    valid
+                }
+                _ => {
+                    // Valid DATA datagram with unknown session id.
+                    build_datagram(FRAME_TYPE_DATA, 0xdead_0000 + i as u64, i as u64, &[0x55; 8])
+                }
+            };
+
+            // Must never panic.
+            let _ = decode_datagram(&bytes);
+
+            // Push from an unrelated peer (99): must not hijack slot a's pending handshake to peer 10.
+            let mut q = inner.shared.lock().unwrap();
+            q.inbox.push_back((bytes, 99));
+            drop(q);
+            let _ = a.poll_recv(&mut buf).unwrap();
+            let _ = b.poll_recv(&mut buf).unwrap();
+        }
+
+        // Legitimate HELLO_ACK from peer 10 still binds cleanly to slot a.
+        push_inbound_from(&inner, FRAME_TYPE_HELLO_ACK, 4242, 10);
+        let (n, src) = a.poll_recv(&mut buf).unwrap().expect("ACK for slot a");
+        assert_eq!(src, 10);
+        assert_eq!(datagram_session(&buf[..n]), 4242);
+    }
 }

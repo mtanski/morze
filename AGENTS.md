@@ -110,3 +110,26 @@ limit to make a failing run pass: report the failure.
 - **Avoid stale-binary e2e flakes:** Prefer `bazel test --config=e2e //:e2e`.
   When running `cargo test` for e2e suites that spawn `target/{debug,release}`
   binaries, rebuild those binaries first.
+
+## Testing, Fuzzing & Hardware Emulation
+- **Adversarial & negative protocol tests:** Every RPC handler, wire codec, and
+  state machine must test malformed/truncated/oversized frames, skewed clocks
+  (`now_ms = u64::MAX`), unauthorized/spoofed peers, stale epochs/leases,
+  `< r_quorum` replies, and burst overload (> channel capacity).
+- **Mid-operation fault injection:** Inject errors mid-op (`ENOSPC`/`StorageFull`
+  during B-tree splits, `WouldBlock` mid-WAL-batch, CoW flush abort after
+  concurrent WAL writes, `EINTR`/I/O error mid-DMA batch, failed `unlink` before
+  `resume_pending_gc`).
+- **Force edge cases with tiny limits & non-multiple shapes:** Test eviction with
+  tiny limits (`max_cached_inodes: Some(4)`, tiny `PageCache`/`BlockCache`),
+  test EC/ULRC with non-multiple shapes (`k % l != 0`, e.g. `4:3:1`, `1:2:1`)
+  and 16B-unaligned buffers, and test pagination across 256-carry `u128`
+  boundaries.
+- **Faithful hardware emulators:** Mocks must model real hardware quirks (e.g.
+  `MockRdmaBackend` returns `0` / undefined `byte_len` on `RDMA_WRITE` like
+  `mlx5`/`irdma` and supports fault injection for `WrFlushErr` and corrupt
+  `byte_len`; storage mocks support `ENOSPC`/`EOPNOTSUPP`/`WouldBlock`/`EINTR`).
+- **Deterministic seeded fuzzing & release-mode safety checks:** Add
+  deterministic seeded fuzz tests (bounded iterations under `scripts/capped.sh`)
+  for wire decoders, B-tree/LSM/log state machines, and EC codecs; use `assert!`
+  (not `debug_assert!`) for any safety-critical bounds or re-entrancy check.

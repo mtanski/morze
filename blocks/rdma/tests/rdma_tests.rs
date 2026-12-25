@@ -198,6 +198,7 @@ fn mock_loopback_write_read_and_fault_injection() {
     assert_eq!(n, 1);
     assert_eq!(wcs[0].wr_id, 101);
     assert_eq!(wcs[0].status, WcStatus::Success);
+    assert_eq!(wcs[0].byte_len, 0);
     assert_eq!(&pool.slot_slice(&dst)[..payload.len()], payload);
 
     // Clear src and RDMA_READ back from dst.
@@ -209,6 +210,7 @@ fn mock_loopback_write_read_and_fault_injection() {
     assert_eq!(n, 1);
     assert_eq!(wcs[0].wr_id, 102);
     assert_eq!(wcs[0].status, WcStatus::Success);
+    assert_eq!(wcs[0].byte_len, payload.len() as u32);
     assert_eq!(&pool.slot_slice(&src)[..payload.len()], payload);
 
     // Fault: REM_ACCESS_ERR
@@ -284,6 +286,99 @@ fn discover_gid_index_prefers_rocev2_nonzero() {
     ));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mock_inject_wc_status_and_oversized_read_byte_len() {
+    let mut backend = MockRdmaBackend::new();
+    let cq = backend.create_cq(8, false).unwrap();
+    let qp = backend.create_qp(cq, cq, &QpInitConfig::default()).unwrap();
+    let ep = RdmaEndpointInfo {
+        qpn: qp.qpn,
+        psn: 1,
+        gid: backend.query_gid(1, 0).unwrap(),
+        lid: backend.query_port_lid(1).unwrap(),
+        mtu: 4096,
+        gid_index: 0,
+        transport: RdmaTransport::RoceV2,
+    };
+    backend.modify_qp_init(qp, 1, 0, DEFAULT_MR_ACCESS).unwrap();
+    backend.modify_qp_rtr(qp, 1, &ep, 0).unwrap();
+    backend.modify_qp_rts(qp, 1, 14, 7, 7, 4).unwrap();
+
+    let mut pool = MrPool::new(&mut backend, 4096, 2, DEFAULT_MR_ACCESS).unwrap();
+    let src = pool.lease().unwrap();
+    let dst = pool.lease().unwrap();
+    let desc = dst.remote_desc(64, qp.id).unwrap();
+    let mut wcs = Vec::with_capacity(4);
+
+    // Injected WrFlushErr
+    backend.inject_next_wc_status(WcStatus::WrFlushErr);
+    backend
+        .post_rdma_write(qp, 301, &src.info, 0, 64, &desc, true)
+        .unwrap();
+    assert_eq!(backend.poll_cq_into(cq, &mut wcs, 4).unwrap(), 1);
+    assert_eq!(wcs[0].wr_id, 301);
+    assert_eq!(wcs[0].status, WcStatus::WrFlushErr);
+    assert_eq!(wcs[0].byte_len, 0);
+
+    // Injected oversized RDMA_READ byte_len
+    backend.inject_next_read_byte_len(8192);
+    backend
+        .post_rdma_read(qp, 302, &src.info, 0, 64, &desc, true)
+        .unwrap();
+    assert_eq!(backend.poll_cq_into(cq, &mut wcs, 4).unwrap(), 1);
+    assert_eq!(wcs[0].wr_id, 302);
+    assert_eq!(wcs[0].status, WcStatus::Success);
+    assert_eq!(wcs[0].byte_len, 8192);
+
+    pool.release(src).unwrap();
+    pool.release(dst).unwrap();
+    pool.deregister(&mut backend).unwrap();
+    backend.destroy_qp(qp).unwrap();
+    backend.destroy_cq(cq).unwrap();
+}
+
+#[test]
+fn mr_pool_slot_slice_wrong_pool_panics() {
+    let mut backend = MockRdmaBackend::new();
+    let mut pool_a = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+    let mut pool_b = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+    let slot_b = pool_b.lease().unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = pool_a.slot_slice(&slot_b);
+    }));
+    let err = res.expect_err("expected MrSlot pool_id mismatch panic");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(|s| s.as_str()))
+        .unwrap_or("");
+    assert!(msg.contains("MrSlot pool_id mismatch"), "unexpected panic: {msg}");
+    pool_b.release(slot_b).unwrap();
+    pool_b.deregister(&mut backend).unwrap();
+    pool_a.deregister(&mut backend).unwrap();
+}
+
+#[test]
+fn mr_pool_slot_slice_out_of_bounds_panics() {
+    let mut backend = MockRdmaBackend::new();
+    let mut pool = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+    let mut slot = pool.lease().unwrap();
+    slot.len = 8192;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = pool.slot_slice(&slot);
+    }));
+    let err = res.expect_err("expected MrSlot range out of bounds panic");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(|s| s.as_str()))
+        .unwrap_or("");
+    assert!(msg.contains("MrSlot range out of bounds"), "unexpected panic: {msg}");
+    slot.len = 4096;
+    pool.release(slot).unwrap();
+    pool.deregister(&mut backend).unwrap();
 }
 
 #[test]

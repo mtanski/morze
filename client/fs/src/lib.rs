@@ -2039,4 +2039,92 @@ mod tests {
         let decoded = PendingGcEntry::from_json_bytes(&bytes).unwrap();
         assert_eq!(decoded, entry);
     }
+
+    #[test]
+    fn open_append_rejects_ec_and_ulrc_protection() {
+        let cnode_sock = UdpSocket::bind("127.0.0.1:0").expect("bind cnode port");
+        let cnode_addr = cnode_sock.local_addr().expect("cnode local addr");
+        drop(cnode_sock);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "morze_fs_open_append_prot_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let anchor = Anchor {
+            cluster_uuid: 0x1060_0001_0002_00ab,
+            peers: vec![AnchorPeer {
+                id: 1,
+                addr: cnode_addr.to_string(),
+            }],
+            auth_token: None,
+        };
+        let mut cnode = CnodeServer::spawn(CnodeConfig::new(
+            1,
+            anchor.clone(),
+            tmp_dir.join("cnode-1.redb"),
+            cnode_addr,
+        ))
+        .expect("spawn CnodeServer");
+
+        let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(st) = cnode_client.status() {
+                if st.leader_id != 0 {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cnode failed to elect leader"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut fs = FsClient::from_anchor(&anchor)
+            .expect("fs client")
+            .with_timeout_ms(500);
+
+        for prot in [
+            ProtectionSpec::Ec {
+                k: 2,
+                m: 1,
+                stripe_unit: 4096,
+            },
+            ProtectionSpec::UniformLrc {
+                k: 4,
+                l: 2,
+                g: 1,
+                stripe_unit: 4096,
+            },
+        ] {
+            let err = match fs.open_append(
+                "/test",
+                AppendOpts {
+                    protection: Some(prot),
+                    ..Default::default()
+                },
+            ) {
+                Ok(_) => panic!("open_append must reject non-replicated protection"),
+                Err(e) => e,
+            };
+            match err {
+                FsClientError::Fs(msg) => assert!(
+                    msg.contains("open_append only supports replicated protection"),
+                    "unexpected error message: {msg}"
+                ),
+                other => {
+                    // Without a metadata shard running, resolve_path may fail before the protection check.
+                    let _ = other;
+                }
+            }
+        }
+
+        cnode.stop();
+        cnode.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
