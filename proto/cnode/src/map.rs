@@ -533,7 +533,7 @@ mod tests {
                     ("region".to_string(), "us-east".to_string()),
                     ("rack".to_string(), "r1".to_string()),
                 ]),
-                devices: vec![sample_device(10)],
+                devices: vec![sample_device(10), sample_device(11)],
                 lease_until_ms: 1000,
             })
             .unwrap();
@@ -615,6 +615,18 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MapError::DefaultProtectionNotAllowed));
 
+        // Register node with devices 10, 11, 12 so acting override validation passes.
+        let e0 = map
+            .apply(CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "10.0.0.1:8000".to_string(),
+                failure_domain: FailureDomain(vec![("rack".to_string(), "r1".to_string())]),
+                devices: vec![sample_device(10), sample_device(11), sample_device(12)],
+                lease_until_ms: 5000,
+            })
+            .unwrap();
+        assert_eq!(e0, 1);
+
         // Valid pool
         let e1 = map
             .apply(CnodeCommand::CreatePool {
@@ -624,7 +636,7 @@ mod tests {
                 pg_count: 64,
             })
             .unwrap();
-        assert_eq!(e1, 1);
+        assert_eq!(e1, 2);
 
         let e2 = map
             .apply(CnodeCommand::SetActingOverride {
@@ -633,7 +645,7 @@ mod tests {
                 devices: vec![10, 11, 12],
             })
             .unwrap();
-        assert_eq!(e2, 2);
+        assert_eq!(e2, 3);
         assert_eq!(map.acting_overrides[&(1, 3)], vec![10, 11, 12]);
 
         let e3 = map
@@ -642,11 +654,11 @@ mod tests {
                 pg_id: 3,
             })
             .unwrap();
-        assert_eq!(e3, 3);
+        assert_eq!(e3, 4);
         assert!(map.acting_overrides.is_empty());
 
         let e4 = map.apply(CnodeCommand::NoOp).unwrap();
-        assert_eq!(e4, 3);
+        assert_eq!(e4, 4);
     }
 
     #[test]
@@ -656,7 +668,7 @@ mod tests {
             node_id: 1,
             addr: "10.0.0.1:8000".to_string(),
             failure_domain: FailureDomain(vec![("rack".to_string(), "r1".to_string())]),
-            devices: vec![sample_device(10)],
+            devices: vec![sample_device(10), sample_device(11)],
             lease_until_ms: 5000,
         })
         .unwrap();

@@ -285,15 +285,26 @@ impl ChunkIdAllocator {
     #[inline]
     pub fn alloc(&mut self) -> ChunkId {
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1) & SEQ_MASK;
+        assert!(seq <= SEQ_MASK, "ChunkIdAllocator 48-bit sequence exhausted");
+        self.next_seq = seq + 1;
         self.prefix | (seq as u128)
     }
 
     /// Reserve a contiguous batch of `count` [`ChunkId`]s in O(1) time (single add).
     #[inline]
     pub fn alloc_range(&mut self, count: u64) -> ChunkIdRange {
+        assert!(
+            count <= SEQ_MASK,
+            "ChunkIdAllocator::alloc_range count {count} exceeds SEQ_MASK"
+        );
         let start = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(count) & SEQ_MASK;
+        assert!(
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= SEQ_MASK + 1),
+            "ChunkIdAllocator 48-bit sequence exhausted"
+        );
+        self.next_seq = start + count;
         ChunkIdRange::new(self.prefix, start, count)
     }
 
@@ -364,14 +375,28 @@ impl AtomicChunkIdAllocator {
     /// Allocate a single [`ChunkId`] using a single relaxed `fetch_add`.
     #[inline]
     pub fn alloc(&self) -> ChunkId {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) & SEQ_MASK;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            seq <= SEQ_MASK,
+            "AtomicChunkIdAllocator 48-bit sequence exhausted"
+        );
         self.prefix | (seq as u128)
     }
 
     /// Reserve a contiguous batch of `count` [`ChunkId`]s using a single relaxed `fetch_add`.
     #[inline]
     pub fn alloc_range(&self, count: u64) -> ChunkIdRange {
-        let start = self.next_seq.fetch_add(count, Ordering::Relaxed) & SEQ_MASK;
+        assert!(
+            count <= SEQ_MASK,
+            "AtomicChunkIdAllocator::alloc_range count {count} exceeds SEQ_MASK"
+        );
+        let start = self.next_seq.fetch_add(count, Ordering::Relaxed);
+        assert!(
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= SEQ_MASK + 1),
+            "AtomicChunkIdAllocator 48-bit sequence exhausted"
+        );
         ChunkIdRange::new(self.prefix, start, count)
     }
 

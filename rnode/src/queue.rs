@@ -83,6 +83,7 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     now_ms: u64,
 ) -> Result<RepairJob, RepairError> {
     let existing = load_job(coord, &job_id)?;
+    let mut prev_for_noop: Option<RepairJob> = None;
     let (mut job, compare) = match existing {
         Some((prev, version)) => {
             if prev.status == RepairStatus::Completed {
@@ -107,6 +108,7 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
                     },
                 )
             } else {
+                prev_for_noop = Some(prev.clone());
                 let mut merged = prev;
                 if surviving_shards < merged.surviving_shards {
                     merged.surviving_shards = surviving_shards;
@@ -188,6 +190,10 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
             "surviving shards {} < minimum recoverable {}",
             job.surviving_shards, min_rec
         ));
+    }
+
+    if prev_for_noop.as_ref() == Some(&job) {
+        return Ok(job);
     }
 
     let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
