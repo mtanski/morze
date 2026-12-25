@@ -22,6 +22,10 @@ pub enum CalcScheme {
     /// Locally Repairable Code with K data shards split into L local groups
     /// (each with 1 local parity) and R global parity shards. Total shards = K + L + R.
     Lrc { k: u8, l: u8, r: u8 },
+    /// Tamo-Barg distance-optimal Locally Repairable Code over GF(2^8).
+    /// Total `n` shards partitioned into `n / (r_loc + 1)` disjoint local repair
+    /// groups of size `r_loc + 1`, encoding `k` data shards.
+    TamoBarg { n: u8, k: u8, r_loc: u8 },
 }
 
 impl CalcScheme {
@@ -31,6 +35,7 @@ impl CalcScheme {
     /// - Replication: `rep:3:2`, `3/2`
     /// - Reed-Solomon: `rs:5:2`, `5+2`
     /// - LRC: `lrc:32:2:2`, `32+2+2`
+    /// - Tamo-Barg LRC: `tb:165:145:14`
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -62,6 +67,17 @@ impl CalcScheme {
                 ));
             }
             CalcScheme::Lrc { k, l, r }
+        } else if let Some(rest) = lower.strip_prefix("tb:") {
+            let mut parts = rest.split(':');
+            let n = parse_u8(parts.next(), "n", trimmed)?;
+            let k = parse_u8(parts.next(), "k", trimmed)?;
+            let r_loc = parse_u8(parts.next(), "r", trimmed)?;
+            if parts.next().is_some() {
+                return Err(format!(
+                    "invalid tb scheme '{trimmed}': expected tb:<n>:<k>:<r>"
+                ));
+            }
+            CalcScheme::TamoBarg { n, k, r_loc }
         } else if lower.contains('/') {
             let mut parts = lower.split('/');
             let n = parse_u8(parts.next(), "n", trimmed)?;
@@ -92,7 +108,7 @@ impl CalcScheme {
             }
         } else {
             return Err(format!(
-                "invalid scheme '{trimmed}': expected rep:N:W, N/W, rs:K:M, K+M, lrc:K:L:R, or K+L+R"
+                "invalid scheme '{trimmed}': expected rep:N:W, N/W, rs:K:M, K+M, lrc:K:L:R, K+L+R, or tb:N:K:R"
             ));
         };
 
@@ -134,15 +150,51 @@ impl CalcScheme {
                     ));
                 }
             }
+            CalcScheme::TamoBarg { n, k, r_loc } => {
+                if k == 0 || r_loc == 0 {
+                    return Err("Tamo-Barg LRC requires k >= 1 and r_loc >= 1".to_string());
+                }
+                if n <= k {
+                    return Err(format!(
+                        "Tamo-Barg LRC requires n > k (got n={n}, k={k})"
+                    ));
+                }
+                let g = r_loc as u16 + 1;
+                if (n as u16) % g != 0 {
+                    return Err(format!(
+                        "Tamo-Barg LRC group size r_loc+1={g} must divide n={n}"
+                    ));
+                }
+                if 255 % g != 0 && !g.is_power_of_two() {
+                    return Err(format!(
+                        "Tamo-Barg LRC group size r_loc+1={g} is not a valid GF(2^8) coset size (must divide 255 or be a power of 2)"
+                    ));
+                }
+                let num_groups = (n as u16) / g;
+                if (k as u16) > num_groups * (r_loc as u16) {
+                    return Err(format!(
+                        "Tamo-Barg LRC k={k} exceeds group data capacity {num_groups} * {r_loc} = {}",
+                        num_groups * (r_loc as u16)
+                    ));
+                }
+                let d_min = (n as i32) - (k as i32) - (k as u32).div_ceil(r_loc as u32) as i32 + 2;
+                if d_min < 2 {
+                    return Err(format!(
+                        "Tamo-Barg LRC ({n},{k},{r_loc}) has Singleton-optimal d_min={d_min} < 2"
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Number of data shards (1 for replication, `k` for RS/LRC).
+    /// Number of data shards (1 for replication, `k` for RS/LRC/Tamo-Barg).
     pub fn data_shards(&self) -> u32 {
         match *self {
             CalcScheme::Replicate { .. } => 1,
-            CalcScheme::Rs { k, .. } | CalcScheme::Lrc { k, .. } => k as u32,
+            CalcScheme::Rs { k, .. }
+            | CalcScheme::Lrc { k, .. }
+            | CalcScheme::TamoBarg { k, .. } => k as u32,
         }
     }
 
@@ -152,6 +204,7 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => n as u32,
             CalcScheme::Rs { k, m } => k as u32 + m as u32,
             CalcScheme::Lrc { k, l, r } => k as u32 + l as u32 + r as u32,
+            CalcScheme::TamoBarg { n, .. } => n as u32,
         }
     }
 
@@ -161,6 +214,10 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => (n - 1) as u32,
             CalcScheme::Rs { m, .. } => m as u32,
             CalcScheme::Lrc { r, .. } => r as u32 + 1,
+            CalcScheme::TamoBarg { n, k, r_loc } => {
+                let d_min = (n as i32) - (k as i32) - (k as u32).div_ceil(r_loc as u32) as i32 + 2;
+                (d_min - 1).max(0) as u32
+            }
         }
     }
 
@@ -170,13 +227,16 @@ impl CalcScheme {
             CalcScheme::Replicate { n, .. } => (n - 1) as u32,
             CalcScheme::Rs { m, .. } => m as u32,
             CalcScheme::Lrc { l, r, .. } => l as u32 + r as u32,
+            CalcScheme::TamoBarg { n, k, .. } => (n as u32).saturating_sub(k as u32),
         }
     }
 
-    /// Maximum data shards in a single LRC local group (`ceil(k / l)`).
+    /// Maximum data shards in a single local repair group (`ceil(k / l)` for LRC,
+    /// `r_loc` for Tamo-Barg).
     pub fn local_group_data_shards(&self) -> Option<u32> {
         match *self {
             CalcScheme::Lrc { k, l, .. } => Some((k as u32).div_ceil(l as u32)),
+            CalcScheme::TamoBarg { r_loc, .. } => Some(r_loc as u32),
             _ => None,
         }
     }
@@ -188,6 +248,35 @@ impl fmt::Display for CalcScheme {
             CalcScheme::Replicate { n, w } => write!(f, "rep:{n}:{w}"),
             CalcScheme::Rs { k, m } => write!(f, "rs:{k}:{m}"),
             CalcScheme::Lrc { k, l, r } => write!(f, "lrc:{k}:{l}:{r}"),
+            CalcScheme::TamoBarg { n, k, r_loc } => write!(f, "tb:{n}:{k}:{r_loc}"),
+        }
+    }
+}
+
+/// Whether a fault-domain layer represents permanent data loss or transient unavailability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FaultKind {
+    #[default]
+    Permanent,
+    Transient,
+}
+
+impl FaultKind {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "perm" | "permanent" => Ok(Self::Permanent),
+            "trans" | "transient" => Ok(Self::Transient),
+            other => Err(format!(
+                "invalid fault kind '{other}': expected perm, permanent, trans, or transient"
+            )),
+        }
+    }
+
+    fn try_parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "perm" | "permanent" => Some(Self::Permanent),
+            "trans" | "transient" => Some(Self::Transient),
+            _ => None,
         }
     }
 }
@@ -201,16 +290,21 @@ pub struct FaultLayer {
     pub mttr_hours: f64,
     #[serde(default)]
     pub max_per_domain: Option<u32>,
+    #[serde(default)]
+    pub kind: FaultKind,
 }
 
 impl FaultLayer {
-    /// Parses a fault layer spec: `<name>:<domains>:<afr>:<mttr_hours>[:<max_per_domain>]`.
+    /// Parses a fault layer spec:
+    /// - 4 fields: `<name>:<domains>:<afr>:<mttr_hours>` (`max_per_domain = None`, `kind = Permanent`)
+    /// - 5 fields: `<name>:<domains>:<afr>:<mttr_hours>:<max_per_domain_or_kind>`
+    /// - 6 fields: `<name>:<domains>:<afr>:<mttr_hours>:<max_per_domain|auto>:<kind>`
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
         let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
-        if parts.len() != 4 && parts.len() != 5 {
+        if parts.len() < 4 || parts.len() > 6 {
             return Err(format!(
-                "invalid fault layer '{trimmed}': expected name:domains:afr:mttr_hours[:max_per_domain]"
+                "invalid fault layer '{trimmed}': expected name:domains:afr:mttr_hours[:max_per_domain|kind[:kind]]"
             ));
         }
         let name = parts[0].to_string();
@@ -244,21 +338,48 @@ impl FaultLayer {
                 "invalid fault layer '{trimmed}': mttr_hours must be finite and > 0"
             ));
         }
-        let max_per_domain = if parts.len() == 5 {
-            let max_per: u32 = parts[4].parse().map_err(|_| {
-                format!(
-                    "invalid max_per_domain '{}' in fault layer '{trimmed}'",
-                    parts[4]
-                )
-            })?;
-            if max_per == 0 {
-                return Err(format!(
-                    "invalid fault layer '{trimmed}': max_per_domain must be >= 1"
-                ));
+        let (max_per_domain, kind) = match parts.len() {
+            4 => (None, FaultKind::Permanent),
+            5 => {
+                if let Some(k) = FaultKind::try_parse(parts[4]) {
+                    (None, k)
+                } else {
+                    let max_per: u32 = parts[4].parse().map_err(|_| {
+                        format!(
+                            "invalid max_per_domain or fault kind '{}' in fault layer '{trimmed}'",
+                            parts[4]
+                        )
+                    })?;
+                    if max_per == 0 {
+                        return Err(format!(
+                            "invalid fault layer '{trimmed}': max_per_domain must be >= 1"
+                        ));
+                    }
+                    (Some(max_per), FaultKind::Permanent)
+                }
             }
-            Some(max_per)
-        } else {
-            None
+            6 => {
+                let max_per_domain = if parts[4].eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    let max_per: u32 = parts[4].parse().map_err(|_| {
+                        format!(
+                            "invalid max_per_domain '{}' in fault layer '{trimmed}'",
+                            parts[4]
+                        )
+                    })?;
+                    if max_per == 0 {
+                        return Err(format!(
+                            "invalid fault layer '{trimmed}': max_per_domain must be >= 1"
+                        ));
+                    }
+                    Some(max_per)
+                };
+                let kind = FaultKind::parse(parts[5])
+                    .map_err(|e| format!("invalid fault layer '{trimmed}': {e}"))?;
+                (max_per_domain, kind)
+            }
+            _ => unreachable!(),
         };
         Ok(Self {
             name,
@@ -266,19 +387,22 @@ impl FaultLayer {
             afr,
             mttr_hours,
             max_per_domain,
+            kind,
         })
     }
 }
 
-/// Per-layer durability summary produced when `TopologyParams::layers` is non-empty.
+/// Per-layer durability and availability summary produced when `TopologyParams::layers` is non-empty.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LayerDurabilityReport {
     pub name: String,
     pub domains: u32,
+    pub kind: FaultKind,
     pub max_shards_per_domain: u32,
     pub effective_tolerance: u32,
     pub annual_loss_prob: f64,
     pub durability_nines: f64,
+    pub availability_nines: f64,
     pub is_bottleneck: bool,
 }
 
@@ -353,6 +477,9 @@ pub struct CalcReport {
     pub domain_durability_nines: f64,
     pub layer_reports: Vec<LayerDurabilityReport>,
     pub bottleneck_layer: String,
+    pub permanent_durability_nines: f64,
+    pub availability_nines: f64,
+    pub availability_bottleneck_layer: String,
 }
 
 /// Formats a durability-nines metric, capping display at `>15.0`.
@@ -378,7 +505,7 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
     let storage_overhead = total_shards as f64 / data_shards as f64;
     let effective_storage_overhead = match scheme {
         CalcScheme::Replicate { .. } => storage_overhead,
-        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } => {
+        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } | CalcScheme::TamoBarg { .. } => {
             if topo.chunk_bytes > 0 {
                 let header_overhead =
                     (total_shards as f64 * MZEC_HEADER_LEN as f64) / topo.chunk_bytes as f64;
@@ -399,6 +526,7 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
         CalcScheme::Replicate { .. } => 1.0,
         CalcScheme::Rs { k, .. } => k as f64,
         CalcScheme::Lrc { k, l, .. } => (k as u32).div_ceil(l as u32) as f64,
+        CalcScheme::TamoBarg { r_loc, .. } => r_loc as f64,
     };
     let single_shard_repair_amp = degraded_point_read_amp;
 
@@ -419,11 +547,18 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
             let local_ok = (1.0 - p).powi(g as i32);
             (1.0 - p) * 1.0 + p * (local_ok * gf + (1.0 - local_ok) * kf)
         }
+        CalcScheme::TamoBarg { k, r_loc, .. } => {
+            let g = r_loc as u32;
+            let gf = g as f64;
+            let kf = k as f64;
+            let local_ok = (1.0 - p).powi(g as i32);
+            (1.0 - p) * 1.0 + p * (local_ok * gf + (1.0 - local_ok) * kf)
+        }
     };
 
     let expected_stripe_read_amp = match scheme {
         CalcScheme::Replicate { .. } => 1.0,
-        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } => {
+        CalcScheme::Rs { .. } | CalcScheme::Lrc { .. } | CalcScheme::TamoBarg { .. } => {
             let degraded_data_prob = prob_at_least_one(data_shards, p);
             1.0 + degraded_data_prob * ((degraded_point_read_amp - 1.0) / data_shards as f64)
         }
@@ -470,6 +605,20 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
     let annual_domain_loss_prob = loss_prob_from_log_mttdl(log_domain_mttdl_hours, 1.0);
     let domain_durability_nines = nines_from_log_mttdl(log_domain_mttdl_hours, 1.0);
 
+    let q_drive = ((topo.drive_afr.max(0.0) * drive_mttr_hours.max(0.0)) / HOURS_PER_YEAR)
+        .clamp(0.0, 1.0);
+    let drive_unavail = binomial_tail_gt(total_shards, q_drive, min_fault_tolerance);
+    let drive_avail_nines = nines_from_prob(drive_unavail);
+
+    let mut ln_avail_total = if drive_unavail >= 1.0 {
+        f64::NEG_INFINITY
+    } else {
+        (-drive_unavail).ln_1p()
+    };
+    let mut permanent_durability_nines = drive_durability_nines;
+    let mut availability_bottleneck_layer = "drive".to_string();
+    let mut weakest_avail_nines = drive_avail_nines;
+
     let mut layer_reports = Vec::with_capacity(topo.layers.len());
     let mut bottleneck_layer = if !topo.layers.is_empty() {
         "drive".to_string()
@@ -501,26 +650,56 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
             let layer_loss_prob = loss_prob_from_log_mttdl(log_layer_mttdl, 1.0);
             let layer_nines = nines_from_log_mttdl(log_layer_mttdl, 1.0);
 
-            if layer_max_shards > min_fault_tolerance {
-                warnings.push(format!(
-                    "layer '{}' ({layer_domains} domain(s)): up to {layer_max_shards} shard(s)/domain > min_fault_tolerance ({min_fault_tolerance}): single {} outage causes data loss (effective tolerance = 0)",
-                    layer.name, layer.name
-                ));
+            let layer_domains_touched = layer_domains.min(total_shards.div_ceil(layer_max_shards));
+            let q_layer = ((layer.afr.max(0.0) * layer.mttr_hours.max(0.0)) / HOURS_PER_YEAR)
+                .clamp(0.0, 1.0);
+            let layer_unavail = binomial_tail_gt(layer_domains_touched, q_layer, layer_eff_tol);
+            let layer_avail_nines = nines_from_prob(layer_unavail);
+
+            if layer_unavail >= 1.0 {
+                ln_avail_total = f64::NEG_INFINITY;
+            } else if ln_avail_total != f64::NEG_INFINITY {
+                ln_avail_total += (-layer_unavail).ln_1p();
             }
 
-            if layer_nines < weakest_nines {
+            if layer_avail_nines < weakest_avail_nines {
+                weakest_avail_nines = layer_avail_nines;
+                availability_bottleneck_layer = layer.name.clone();
+            }
+
+            if layer_max_shards > min_fault_tolerance {
+                match layer.kind {
+                    FaultKind::Permanent => {
+                        warnings.push(format!(
+                            "layer '{}' ({layer_domains} domain(s)): up to {layer_max_shards} shard(s)/domain > min_fault_tolerance ({min_fault_tolerance}): single {} outage causes data loss (effective tolerance = 0)",
+                            layer.name, layer.name
+                        ));
+                    }
+                    FaultKind::Transient => {
+                        warnings.push(format!(
+                            "layer '{}' ({layer_domains} domain(s)): up to {layer_max_shards} shard(s)/domain > min_fault_tolerance ({min_fault_tolerance}): single {} outage causes transient read unavailability (no permanent data loss)",
+                            layer.name, layer.name
+                        ));
+                    }
+                }
+            }
+
+            if layer.kind == FaultKind::Permanent && layer_nines < weakest_nines {
                 weakest_nines = layer_nines;
                 weakest_idx = Some(idx);
                 bottleneck_layer = layer.name.clone();
+                permanent_durability_nines = layer_nines;
             }
 
             layer_reports.push(LayerDurabilityReport {
                 name: layer.name.clone(),
                 domains: layer_domains,
+                kind: layer.kind,
                 max_shards_per_domain: layer_max_shards,
                 effective_tolerance: layer_eff_tol,
                 annual_loss_prob: layer_loss_prob,
                 durability_nines: layer_nines,
+                availability_nines: layer_avail_nines,
                 is_bottleneck: false,
             });
         }
@@ -529,6 +708,13 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
             layer_reports[idx].is_bottleneck = true;
         }
     }
+
+    let unavail_total = if ln_avail_total == f64::NEG_INFINITY {
+        1.0
+    } else {
+        (-ln_avail_total.exp_m1()).clamp(0.0, 1.0)
+    };
+    let availability_nines = nines_from_prob(unavail_total);
 
     Ok(CalcReport {
         scheme,
@@ -562,6 +748,9 @@ pub fn calculate(scheme: CalcScheme, topo: &TopologyParams) -> Result<CalcReport
         domain_durability_nines,
         layer_reports,
         bottleneck_layer,
+        permanent_durability_nines,
+        availability_nines,
+        availability_bottleneck_layer,
     })
 }
 
@@ -667,6 +856,16 @@ fn loss_prob_from_log_mttdl(log_mttdl_hours: f64, multiplier: f64) -> f64 {
     } else {
         let hazard = log_hazard.exp();
         (-(-hazard).exp_m1()).clamp(0.0, 1.0)
+    }
+}
+
+fn nines_from_prob(p: f64) -> f64 {
+    if p <= 0.0 {
+        99.9
+    } else if p >= 1.0 {
+        0.0
+    } else {
+        (-p.log10()).max(0.0)
     }
 }
 
@@ -911,5 +1110,150 @@ mod tests {
         let drive_btl = calculate(CalcScheme::parse("rs:5:2").unwrap(), &strong_layers).unwrap();
         assert_eq!(drive_btl.bottleneck_layer, "drive");
         assert!(drive_btl.layer_reports.iter().all(|l| !l.is_bottleneck));
+    }
+
+    #[test]
+    fn tamo_barg_parse_validate_and_metrics() {
+        let tb_mult = CalcScheme::parse("tb:165:145:14").unwrap();
+        assert_eq!(
+            tb_mult,
+            CalcScheme::TamoBarg {
+                n: 165,
+                k: 145,
+                r_loc: 14
+            }
+        );
+        assert_eq!(tb_mult.to_string(), "tb:165:145:14");
+        assert_eq!(tb_mult.data_shards(), 145);
+        assert_eq!(tb_mult.total_shards(), 165);
+        assert_eq!(tb_mult.min_fault_tolerance(), 10);
+        assert_eq!(tb_mult.max_fault_tolerance(), 20);
+        assert_eq!(tb_mult.local_group_data_shards(), Some(14));
+
+        let tb_add = CalcScheme::parse("TB:144:128:15").unwrap();
+        assert_eq!(
+            tb_add,
+            CalcScheme::TamoBarg {
+                n: 144,
+                k: 128,
+                r_loc: 15
+            }
+        );
+        assert_eq!(tb_add.min_fault_tolerance(), 8);
+        assert_eq!(tb_add.max_fault_tolerance(), 16);
+        assert_eq!(tb_add.local_group_data_shards(), Some(15));
+
+        let tb_105 = CalcScheme::parse("tb:105:92:14").unwrap();
+        assert_eq!(tb_105.min_fault_tolerance(), 7);
+        assert_eq!(tb_105.max_fault_tolerance(), 13);
+
+        // Invalid coset size: g = 10 neither divides 255 nor is a power of 2.
+        assert!(CalcScheme::parse("tb:100:85:9").is_err());
+        // Group size does not divide n.
+        assert!(CalcScheme::parse("tb:100:85:14").is_err());
+        // n <= k.
+        assert!(CalcScheme::parse("tb:15:15:14").is_err());
+        // Extra fields.
+        assert!(CalcScheme::parse("tb:165:145:14:1").is_err());
+
+        let topo = TopologyParams::default();
+        for (spec, expected_t_min, expected_r) in [
+            ("tb:165:145:14", 10, 14.0),
+            ("tb:144:128:15", 8, 15.0),
+            ("tb:105:92:14", 7, 14.0),
+        ] {
+            let report = calculate(CalcScheme::parse(spec).unwrap(), &topo).unwrap();
+            assert_eq!(report.min_fault_tolerance, expected_t_min, "{spec}");
+            assert!(
+                report.storage_overhead < 1.15,
+                "{spec} overhead {} >= 1.15",
+                report.storage_overhead
+            );
+            approx_eq(report.single_shard_repair_amp, expected_r, 1e-9);
+            approx_eq(report.degraded_point_read_amp, expected_r, 1e-9);
+            assert!(report.expected_point_read_amp.is_finite());
+            assert!(report.expected_stripe_read_amp.is_finite());
+        }
+    }
+
+    #[test]
+    fn fault_kind_parse_and_transient_vs_permanent() {
+        let l4 = FaultLayer::parse("host:48:0.01:2.0").unwrap();
+        assert_eq!(l4.max_per_domain, None);
+        assert_eq!(l4.kind, FaultKind::Permanent);
+
+        let l5_kind = FaultLayer::parse("cooling:2:0.05:1.0:transient").unwrap();
+        assert_eq!(l5_kind.max_per_domain, None);
+        assert_eq!(l5_kind.kind, FaultKind::Transient);
+
+        let l5_perm = FaultLayer::parse("rack:12:0.01:4.0:perm").unwrap();
+        assert_eq!(l5_perm.max_per_domain, None);
+        assert_eq!(l5_perm.kind, FaultKind::Permanent);
+
+        let l5_max = FaultLayer::parse("power:4:0.002:2.0:2").unwrap();
+        assert_eq!(l5_max.max_per_domain, Some(2));
+        assert_eq!(l5_max.kind, FaultKind::Permanent);
+
+        let l6_auto = FaultLayer::parse("cooling:2:0.05:1.0:auto:trans").unwrap();
+        assert_eq!(l6_auto.max_per_domain, None);
+        assert_eq!(l6_auto.kind, FaultKind::Transient);
+
+        let l6_num = FaultLayer::parse("power:2:0.02:2.0:4:transient").unwrap();
+        assert_eq!(l6_num.max_per_domain, Some(4));
+        assert_eq!(l6_num.kind, FaultKind::Transient);
+
+        assert!(FaultLayer::parse("cooling:2:0.05:1.0:unknown").is_err());
+        assert!(FaultLayer::parse("cooling:2:0.05:1.0:0:trans").is_err());
+
+        // Transient cooling trip reduces availability_nines without dragging down
+        // permanent_durability_nines or emitting permanent data-loss warnings.
+        let topo = TopologyParams {
+            layers: vec![
+                FaultLayer::parse("host:48:0.005:1.0:1:permanent").unwrap(),
+                FaultLayer::parse("cooling:2:0.2:4.0:4:transient").unwrap(),
+            ],
+            ..TopologyParams::default()
+        };
+        let report = calculate(CalcScheme::parse("rs:5:2").unwrap(), &topo).unwrap();
+        let host = report
+            .layer_reports
+            .iter()
+            .find(|l| l.name == "host")
+            .unwrap();
+        let cooling = report
+            .layer_reports
+            .iter()
+            .find(|l| l.name == "cooling")
+            .unwrap();
+
+        assert_eq!(host.kind, FaultKind::Permanent);
+        assert_eq!(cooling.kind, FaultKind::Transient);
+        assert_eq!(cooling.effective_tolerance, 0);
+        assert!(!cooling.is_bottleneck);
+
+        assert_ne!(report.bottleneck_layer, "cooling");
+        assert_eq!(report.availability_bottleneck_layer, "cooling");
+        assert!(
+            report.availability_nines < report.permanent_durability_nines,
+            "availability {} should be lower than permanent durability {}",
+            report.availability_nines,
+            report.permanent_durability_nines
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("single cooling outage causes transient read unavailability (no permanent data loss)")),
+            "expected transient warning, got {:?}",
+            report.warnings
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("single cooling outage causes data loss")),
+            "did not expect permanent data-loss warning for transient layer, got {:?}",
+            report.warnings
+        );
     }
 }

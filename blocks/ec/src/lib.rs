@@ -7,7 +7,7 @@ pub mod reencode;
 pub mod stripe;
 
 pub use calc::{
-    calculate, format_nines, CalcReport, CalcScheme, FaultLayer, LayerDurabilityReport,
+    calculate, format_nines, CalcReport, CalcScheme, FaultKind, FaultLayer, LayerDurabilityReport,
     TopologyParams,
 };
 pub use codec::{xor_parity, EcCodec, EcError, EcScheme, RepairPlan, RsCodec};
