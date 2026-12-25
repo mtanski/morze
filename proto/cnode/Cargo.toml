@@ -6,7 +6,7 @@ license = "MIT"
 description = "Wire types, ClusterMap, placement, and KV definitions for morze cnode"
 
 [dependencies]
-capnp = "0.28"
+capnp = { version = "0.28", features = ["unaligned"] }
 diskio = { path = "../../diskio" }
 morze-placement = { path = "../../blocks/placement" }
 serde = { version = "1", features = ["derive"] }

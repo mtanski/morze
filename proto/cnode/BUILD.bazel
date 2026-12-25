@@ -18,7 +18,7 @@ rust_library(
         exclude = ["src/gen/**"],
     ),
     edition = "2021",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
     deps = [
         ":cnode_capnp",
         "//blocks/placement",
@@ -33,5 +33,5 @@ rust_library(
 rust_test(
     name = "morze_cnode_proto_unit_test",
     crate = ":cnode",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
 )
