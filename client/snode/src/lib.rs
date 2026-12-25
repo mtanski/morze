@@ -242,12 +242,15 @@ impl SnodeClient {
 
     /// Refresh the cached [`ClusterMap`] from the `cnode` leader.
     pub fn refresh_map(&mut self) -> Result<&ClusterMap, SnodeClientError> {
-        self.map = self.cnode.get_map(self.map.map_epoch)?;
-        if self.map.map_epoch != self.placement_cache_epoch {
-            self.placement_cache.clear();
-            self.placement_cache_index.clear();
-            self.placement_cache_next = 0;
-            self.placement_cache_epoch = self.map.map_epoch;
+        let mut cached = Some(self.map.clone());
+        if self.cnode.sync_map(&mut cached)? {
+            if let Some(map) = cached {
+                self.map = map;
+                self.placement_cache.clear();
+                self.placement_cache_index.clear();
+                self.placement_cache_next = 0;
+                self.placement_cache_epoch = self.map.map_epoch;
+            }
         }
         Ok(&self.map)
     }
