@@ -1007,6 +1007,7 @@ fn pool_scoped_handlers_and_epoch_fencing() {
     let mut del = PoolDelete {
         fs,
         table,
+        fence,
         lane_count: 1,
     };
     let make_req = |op, epoch, payload| Request {
@@ -1064,21 +1065,33 @@ fn pool_scoped_handlers_and_epoch_fencing() {
         other => panic!("expected pool-two, got {other:?}"),
     }
 
-    // LIST pool 1 returns only 1 chunk.
+    // LIST pool 1 returns only 1 chunk (and inclusive cursor matches exact id).
     let mut list1 = Vec::new();
     list1.extend_from_slice(&1u32.to_le_bytes());
-    list1.extend_from_slice(&[0u8; 16]);
+    list1.extend_from_slice(&id);
     list1.extend_from_slice(&10u32.to_le_bytes());
     match list.handle(&make_req(OP_POOL_LIST, 0, &list1)) {
         HandlerOutcome::Reply(Reply::Ok { body }) => {
             assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()), 1);
             assert_eq!(&body[4..20], &id);
         }
-        other => panic!("expected list result, got {other:?}"),
+        other => panic!("expected inclusive list result, got {other:?}"),
     }
 
-    // DELETE pool 1 leaves pool 2 intact.
-    match del.handle(&make_req(OP_POOL_DELETE, 0, &key1)) {
+    // Stale epoch rejected on 0x18 (leaves pool 1 intact).
+    match del.handle(&make_req(OP_POOL_DELETE, 1, &key1)) {
+        HandlerOutcome::Reply(Reply::Err { code, .. }) => {
+            assert_eq!(code, cluster_caps::CODE_STALE_EPOCH);
+        }
+        other => panic!("expected CODE_STALE_EPOCH on delete, got {other:?}"),
+    }
+    match get.handle(&make_req(OP_POOL_GET, 0, &key1)) {
+        HandlerOutcome::Reply(Reply::Ok { body }) => assert_eq!(body.as_ref(), b"pool-one"),
+        other => panic!("expected pool-one after stale delete, got {other:?}"),
+    }
+
+    // DELETE pool 1 at current epoch leaves pool 2 intact.
+    match del.handle(&make_req(OP_POOL_DELETE, 2, &key1)) {
         HandlerOutcome::Reply(Reply::Ok { .. }) => {}
         other => panic!("expected Ok on delete, got {other:?}"),
     }
@@ -1105,6 +1118,27 @@ fn ram_pool_byte_cap_enforced() {
 }
 
 #[test]
+fn ram_pool_entry_cap_enforced() {
+    let table = PoolChunkTable::with_limits(1024, 2);
+    let id1 = [1u8; 16];
+    let id2 = [2u8; 16];
+    let id3 = [3u8; 16];
+    // Zero-byte chunks count against max_entries.
+    assert!(table.put(1, id1, b"").is_ok());
+    assert!(table.put(1, id2, b"").is_ok());
+    assert!(table.put(1, id3, b"").is_err());
+    assert!(matches!(
+        table.append(1, id3, 0, b""),
+        Err(pool_table::PoolAppendErr::ResourceExhausted)
+    ));
+    // Overwriting an existing entry is still allowed at the cap.
+    assert!(table.put(1, id1, b"ok").is_ok());
+    // Deleting frees a slot.
+    assert!(table.delete(1, &id2));
+    assert!(table.put(1, id3, b"").is_ok());
+}
+
+#[test]
 fn pool_append_and_seal_ram_handlers() {
     use shinkansen::rpc::dispatch::{HandlerOutcome, Reply, Request, RpcHandler};
     let fs = Arc::new(MemFs::new());
@@ -1124,6 +1158,7 @@ fn pool_append_and_seal_ram_handlers() {
     let mut del = PoolDelete {
         fs: Arc::clone(&fs),
         table: Arc::clone(&table),
+        fence: Arc::clone(&fence),
         lane_count: 1,
     };
     let mut append = PoolAppend {
@@ -1279,7 +1314,7 @@ fn pool_append_and_seal_ram_handlers() {
         HandlerOutcome::Reply(Reply::Ok { .. })
     ));
     assert!(matches!(
-        del.handle(&make_req(OP_POOL_DELETE, 0, &seal_req)),
+        del.handle(&make_req(OP_POOL_DELETE, 3, &seal_req)),
         HandlerOutcome::Reply(Reply::Ok { .. })
     ));
     let recreate = append_body(1, &id, 0, b"again");

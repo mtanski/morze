@@ -38,6 +38,8 @@ pub const CODE_RESOURCE_EXHAUSTED: u16 = shinkansen::rpc::dispatch::CODE_RESOURC
 
 /// Per-lane byte cap for the RAM fallback `PoolChunkTable` (256 MiB).
 pub const RAM_POOL_CAP_BYTES: usize = 256 * 1024 * 1024;
+/// Per-lane entry-count cap for the RAM fallback `PoolChunkTable`.
+pub const RAM_POOL_MAX_ENTRIES: usize = 1_000_000;
 
 pub(crate) enum PoolAppendErr {
     Sealed,
@@ -56,6 +58,7 @@ pub(crate) struct PoolChunkTable {
     sealed: UnsafeCell<PoolChunkSet>,
     total_bytes: UnsafeCell<usize>,
     cap_bytes: usize,
+    max_entries: usize,
 }
 
 // SAFETY: accessed exclusively from the single owning lane thread.
@@ -63,15 +66,21 @@ unsafe impl Sync for PoolChunkTable {}
 
 impl PoolChunkTable {
     pub(crate) fn new() -> Self {
-        Self::with_cap(RAM_POOL_CAP_BYTES)
+        Self::with_limits(RAM_POOL_CAP_BYTES, RAM_POOL_MAX_ENTRIES)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_cap(cap_bytes: usize) -> Self {
+        Self::with_limits(cap_bytes, RAM_POOL_MAX_ENTRIES)
+    }
+
+    pub(crate) fn with_limits(cap_bytes: usize, max_entries: usize) -> Self {
         Self {
             map: UnsafeCell::new(PoolChunkMap::default()),
             sealed: UnsafeCell::new(PoolChunkSet::default()),
             total_bytes: UnsafeCell::new(0),
             cap_bytes,
+            max_entries,
         }
     }
 
@@ -81,13 +90,17 @@ impl PoolChunkTable {
             let map = &mut *self.map.get();
             let sealed = &mut *self.sealed.get();
             let total = &mut *self.total_bytes.get();
-            let prev_len = map.get(&(pool_id, chunk_id)).map_or(0, Vec::len);
+            let key = (pool_id, chunk_id);
+            if !map.contains_key(&key) && map.len() >= self.max_entries {
+                return Err(());
+            }
+            let prev_len = map.get(&key).map_or(0, Vec::len);
             let new_total = total.saturating_sub(prev_len).saturating_add(body.len());
             if new_total > self.cap_bytes {
                 return Err(());
             }
-            map.insert((pool_id, chunk_id), body.to_vec());
-            sealed.remove(&(pool_id, chunk_id));
+            map.insert(key, body.to_vec());
+            sealed.remove(&key);
             *total = new_total;
         }
         Ok(())
@@ -113,6 +126,9 @@ impl PoolChunkTable {
                 None => {
                     if offset != 0 {
                         return Err(PoolAppendErr::NotFound);
+                    }
+                    if map.len() >= self.max_entries {
+                        return Err(PoolAppendErr::ResourceExhausted);
                     }
                     let new_total = total.saturating_add(body.len());
                     if new_total > self.cap_bytes {
@@ -206,7 +222,7 @@ impl PoolChunkTable {
         let map = unsafe { &*self.map.get() };
         let mut ids: Vec<[u8; 16]> = map
             .keys()
-            .filter_map(|(p, id)| if *p == pool_id && id > cursor { Some(*id) } else { None })
+            .filter_map(|(p, id)| if *p == pool_id && id >= cursor { Some(*id) } else { None })
             .collect();
         ids.sort();
         ids.truncate(limit);
@@ -287,7 +303,9 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
         } else {
             match self.table.put(pool_id, chunk_id, body) {
                 Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
-                Err(()) => Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into(),
+                Err(()) => {
+                    Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool capacity exceeded").into()
+                }
             }
         }
     }
@@ -479,6 +497,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolList<B
 pub(crate) struct PoolDelete<B: FsBackend + ?Sized> {
     pub(crate) fs: Arc<B>,
     pub(crate) table: Arc<PoolChunkTable>,
+    pub(crate) fence: Arc<cluster_caps::LaneEpochFence>,
     pub(crate) lane_count: usize,
 }
 
@@ -494,6 +513,9 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete
         req: &shinkansen::rpc::dispatch::Request<'_>,
     ) -> shinkansen::rpc::dispatch::HandlerOutcome {
         use shinkansen::rpc::dispatch::Reply;
+        if let Err(err) = self.fence.check_write(req.epoch) {
+            return Reply::err_owned(cluster_caps::CODE_STALE_EPOCH, err.to_string()).into();
+        }
         if req.payload.len() != 20 {
             return Reply::err(
                 CODE_BAD_REQUEST,
@@ -621,7 +643,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolAppend
                     Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
                 }
                 Err(PoolAppendErr::ResourceExhausted) => {
-                    Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into()
+                    Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool capacity exceeded").into()
                 }
             }
         }

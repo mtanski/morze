@@ -320,7 +320,7 @@ enum PoolAction {
         #[arg(long)]
         name: String,
         /// Placement group count (power of two)
-        #[arg(long, default_value_t = 256)]
+        #[arg(long, default_value_t = 1024)]
         pg_count: u64,
         /// Failure domain level (e.g. rack, host, region)
         #[arg(long, default_value = "rack")]

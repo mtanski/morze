@@ -48,6 +48,7 @@ pub const CODE_BAD_REQUEST: u16 = 0x0004;
 pub use pool_table::{
     CODE_OFFSET_MISMATCH, CODE_RESOURCE_EXHAUSTED, CODE_SEALED, OP_POOL_APPEND, OP_POOL_DELETE,
     OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_LIST, OP_POOL_PUT, OP_POOL_SEAL, RAM_POOL_CAP_BYTES,
+    RAM_POOL_MAX_ENTRIES,
 };
 use pool_table::{
     PoolAppend, PoolChunkTable, PoolDelete, PoolGet, PoolGetRange, PoolList, PoolPut, PoolSeal,
@@ -1226,6 +1227,7 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
     server.add_handler(Box::new(PoolDelete {
         fs: fs.clone(),
         table: Arc::clone(&pool_table),
+        fence: Arc::clone(&fence),
         lane_count,
     }));
     server.add_handler(Box::new(PoolAppend {

@@ -205,7 +205,15 @@ struct Cli {
     rdma_gid_index: Option<u8>,
 }
 
+fn validate_lanes(lanes: usize) -> Result<(), String> {
+    if !(1..=255).contains(&lanes) {
+        return Err(format!("--lanes must be in 1..=255, got {lanes}"));
+    }
+    Ok(())
+}
+
 fn resolve_cli(cli: Cli) -> Result<(NodeConfig, Option<u32>, BearerKind), String> {
+    validate_lanes(cli.lanes)?;
     if cli.mem && (cli.extent_device.is_some() || cli.shared_hdd.is_some()) {
         return Err("--mem cannot be combined with --device/--shared-hdd".to_string());
     }
@@ -948,6 +956,10 @@ fn main() {
     install_signal_handlers();
 
     let cli = Cli::parse();
+    if let Err(e) = validate_lanes(cli.lanes) {
+        eprintln!("snode: {e}");
+        std::process::exit(2);
+    }
     #[cfg(not(feature = "rdma"))]
     if cli.rdma_dev.is_some() {
         eprintln!("snode: --rdma-dev requires building with --features rdma");
@@ -1426,7 +1438,8 @@ fn main() {
     let cnode_anchor = cli.cnode_anchor.clone();
     let cnode_node_id = cli.node_id;
     let cnode_rack = cli.rack.clone();
-    let cnode_lanes = cli.lanes.max(1) as u32;
+    // Single-lane path serves exactly 1 lane regardless of --lanes.
+    let cnode_lanes = 1u32;
     let cnode_initial_epoch = cli.map_epoch;
     #[cfg(feature = "rdma")]
     let rdma_dev = cli.rdma_dev.clone();
@@ -1903,11 +1916,12 @@ fn run_cnode_control_loop(
         }
     };
 
+    let served_lanes = lanes.clamp(1, u8::MAX as u32);
     let (device_class, alloc_unit_bytes, shard_count, capacity_bytes) =
         real_caps.unwrap_or((
             DeviceClass::Nvme,
             16 * 1024 * 1024,
-            lanes.max(1) as u16,
+            served_lanes as u16,
             1024 * 1024 * 1024,
         ));
     let device = DeviceRecord {
@@ -1916,7 +1930,7 @@ fn run_cnode_control_loop(
         caps: DriveCaps {
             device_class,
             alloc_unit_bytes,
-            lanes: lanes.max(1) as u8,
+            lanes: served_lanes as u8,
         },
         shard_count,
         capacity_bytes,

@@ -201,6 +201,25 @@ impl SnodeClient {
         }
     }
 
+    fn resolve_cached_targets_with_refresh(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+        min_targets: usize,
+        refreshed: &mut bool,
+    ) -> Result<usize, SnodeClientError> {
+        match self.resolve_cached_targets(pool_id, chunk_id, protection, min_targets) {
+            Ok(idx) => Ok(idx),
+            Err(SnodeClientError::Placement(_)) if !*refreshed => {
+                *refreshed = true;
+                self.refresh_map()?;
+                self.resolve_cached_targets(pool_id, chunk_id, protection, min_targets)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Resolve target `SocketAddr`s for `(pool_id, chunk_id, protection)` using the
     /// 16-entry placement cache, returning the entry index inside `self.placement_cache`.
     fn resolve_cached_targets(
@@ -287,7 +306,7 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, need, &mut refreshed)?;
             let epoch = self.map.map_epoch;
             write_versioned_put_payload(
                 &mut self.payload_scratch,
@@ -334,7 +353,7 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, need, &mut refreshed)?;
             let target_count = self.placement_cache[cache_idx].1.len();
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_APPEND, epoch, need);
@@ -407,7 +426,7 @@ impl SnodeClient {
             let mut pending_ops = ops.len();
 
             for (op_idx, &(pool_id, chunk_id, offset, data)) in ops.iter().enumerate() {
-                let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+                let cache_idx = self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, need, &mut refreshed)?;
                 let mut payload = Vec::with_capacity(28 + data.len());
                 write_append_payload(&mut payload, pool_id, chunk_id, offset, data);
 
@@ -720,7 +739,7 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, need, &mut refreshed)?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_SEAL, epoch, need);
             let acked = result.replies.len();
@@ -763,7 +782,7 @@ impl SnodeClient {
 
         loop {
             let cache_idx =
-                self.resolve_cached_targets(pool_id, chunk_id, protection, r_quorum)?;
+                self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, r_quorum, &mut refreshed)?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET, epoch, r_quorum);
             let reply_count = result.replies.len();
@@ -819,7 +838,7 @@ impl SnodeClient {
 
         loop {
             let cache_idx =
-                self.resolve_cached_targets(pool_id, chunk_id, protection, r_quorum)?;
+                self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, r_quorum, &mut refreshed)?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET_RANGE, epoch, r_quorum);
             let replies = result.replies;
@@ -854,7 +873,7 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, need, &mut refreshed)?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_DELETE, epoch, need);
             let acked = result.replies.len();
@@ -1327,11 +1346,54 @@ impl SnodeClient {
         }
     }
 
+    fn list_pool_chunks_lane(
+        &mut self,
+        key: SessionKey,
+        pool_id: PoolId,
+        start_cursor: ChunkId,
+        limit: u32,
+    ) -> Result<Vec<ChunkId>, SnodeClientError> {
+        const MAX_LIST_PAGE: u32 = 1024;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cursor = start_cursor;
+        let mut payload = [0u8; 24];
+        payload[0..4].copy_from_slice(&pool_id.to_le_bytes());
+        loop {
+            let remaining = limit.saturating_sub(out.len() as u32);
+            if remaining == 0 {
+                break;
+            }
+            let page_limit = remaining.min(MAX_LIST_PAGE);
+            payload[4..20].copy_from_slice(&cursor.to_le_bytes());
+            payload[20..24].copy_from_slice(&page_limit.to_le_bytes());
+            let body = self.call_addr(key, OP_POOL_LIST, self.map.map_epoch, &payload)?;
+            let page = decode_list_response(&body)?;
+            let page_len = page.len();
+            let last_id = page.last().copied();
+            out.extend(page);
+            if (page_len as u32) < page_limit {
+                break;
+            }
+            let Some(last) = last_id else {
+                break;
+            };
+            if last == ChunkId::MAX {
+                break;
+            }
+            cursor = last.saturating_add(1);
+        }
+        Ok(out)
+    }
+
     /// List chunk IDs in `pool_id` on a specific `snode` address starting at `cursor`.
     ///
-    /// When the target device advertises more than one lane in the cached cluster map,
-    /// queries every lane `0..lanes` and returns the merged, sorted, deduplicated list
-    /// truncated to `limit`.
+    /// Paginates across server pages (up to 1024 entries per RPC) until `limit` entries
+    /// are collected or a short page is returned. When the target device advertises more
+    /// than one lane in the cached cluster map, queries every lane `0..lanes` and returns
+    /// the merged, sorted, deduplicated list truncated to `limit`.
     pub fn list_pool_chunks(
         &mut self,
         addr: SocketAddr,
@@ -1339,21 +1401,14 @@ impl SnodeClient {
         cursor: ChunkId,
         limit: u32,
     ) -> Result<Vec<ChunkId>, SnodeClientError> {
-        let mut payload = [0u8; 24];
-        payload[0..4].copy_from_slice(&pool_id.to_le_bytes());
-        payload[4..20].copy_from_slice(&cursor.to_le_bytes());
-        payload[20..24].copy_from_slice(&limit.to_le_bytes());
-
         let lanes = self.device_lanes_for_addr(addr);
         if lanes <= 1 {
-            let body = self.call_addr((addr, 0), OP_POOL_LIST, self.map.map_epoch, &payload)?;
-            return decode_list_response(&body);
+            return self.list_pool_chunks_lane((addr, 0), pool_id, cursor, limit);
         }
 
         let mut merged: Vec<ChunkId> = Vec::new();
         for lane_id in 0..lanes {
-            let body = self.call_addr((addr, lane_id), OP_POOL_LIST, self.map.map_epoch, &payload)?;
-            merged.extend(decode_list_response(&body)?);
+            merged.extend(self.list_pool_chunks_lane((addr, lane_id), pool_id, cursor, limit)?);
         }
         merge_list_chunks(&mut merged, limit);
         Ok(merged)
