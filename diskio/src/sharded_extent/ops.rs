@@ -1314,14 +1314,15 @@ impl LaneExtentStore {
         match self.flush_policy {
             FlushPolicy::None => {
                 if self.has_dirty_wal_shards() {
-                    let count = self.submit_pending_wal_writes(false)?;
-                    if count > 0 {
+                    let submitted = self.submit_pending_wal_writes(false)?;
+                    if !submitted.is_empty() {
                         let covered_retired = std::mem::take(&mut self.retired_pending);
                         self.wal_batch = Some(WalBatchInflight {
-                            remaining_writes: count,
+                            remaining_writes: submitted.len(),
                             covered_ops: Vec::new(),
                             covered_bytes: 0,
                             covered_retired,
+                            shard_seqs: submitted,
                             need_post_sync: false,
                             used_dsync: false,
                             failed_dsync_writes: Vec::new(),
@@ -1351,14 +1352,15 @@ impl LaneExtentStore {
             }
             FlushPolicy::Delayed { max_ms } => {
                 if self.has_dirty_wal_shards() {
-                    let count = self.submit_pending_wal_writes(false)?;
-                    if count > 0 {
+                    let submitted = self.submit_pending_wal_writes(false)?;
+                    if !submitted.is_empty() {
                         let covered_retired = std::mem::take(&mut self.retired_pending);
                         self.wal_batch = Some(WalBatchInflight {
-                            remaining_writes: count,
+                            remaining_writes: submitted.len(),
                             covered_ops: Vec::new(),
                             covered_bytes: 0,
                             covered_retired,
+                            shard_seqs: submitted,
                             need_post_sync: false,
                             used_dsync: false,
                             failed_dsync_writes: Vec::new(),
@@ -1486,11 +1488,29 @@ impl LaneExtentStore {
         }
     }
 
+    fn commit_wal_seqs(&mut self, shard_seqs: Vec<(u16, u64)>) {
+        for (shard, seq) in shard_seqs {
+            if let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) {
+                sh.mdb.commit_wal_flush(seq);
+            }
+        }
+    }
+
+    fn abort_wal_seqs(&mut self, shard_seqs: Vec<(u16, u64)>) {
+        for (shard, seq) in shard_seqs {
+            if let Some(sh) = self.shards.get_mut(shard as usize).and_then(|s| s.as_mut()) {
+                sh.mdb.abort_wal_flush(seq);
+                sh.wal_dirty = true;
+            }
+        }
+    }
+
     fn on_wal_batch_drained(&mut self, out: &mut Vec<ExtentCompletion>) {
         let Some(mut wb) = self.wal_batch.take() else {
             return;
         };
         if let Some(e) = wb.first_err {
+            self.abort_wal_seqs(wb.shard_seqs);
             self.retired_pending.extend(wb.covered_retired);
             Self::emit_err_for_ops(out, wb.covered_ops, &e);
             return;
@@ -1509,6 +1529,7 @@ impl LaneExtentStore {
                         resubmitted += 1;
                     }
                     Err(e) => {
+                        self.abort_wal_seqs(wb.shard_seqs);
                         self.retired_pending.extend(wb.covered_retired);
                         Self::emit_err_for_ops(out, wb.covered_ops, &e);
                         return;
@@ -1522,6 +1543,7 @@ impl LaneExtentStore {
             return;
         }
         if !wb.need_post_sync {
+            self.commit_wal_seqs(wb.shard_seqs);
             self.release_retired(wb.covered_retired);
             Self::emit_ok_for_ops(out, wb.covered_ops);
             if wb.used_dsync {
@@ -1545,10 +1567,12 @@ impl LaneExtentStore {
                         covered_ops: wb.covered_ops,
                         covered_bytes: wb.covered_bytes,
                         covered_retired: wb.covered_retired,
+                        shard_seqs: wb.shard_seqs,
                     },
                 );
             }
             Err(e) => {
+                self.abort_wal_seqs(wb.shard_seqs);
                 self.retired_pending.extend(wb.covered_retired);
                 Self::emit_err_for_ops(out, wb.covered_ops, &e);
             }
@@ -1816,7 +1840,7 @@ impl LaneExtentStore {
                                 let use_dsync = self.wal_write_dsync
                                     && matches!(self.flush_policy, FlushPolicy::Durable { .. });
                                 match self.submit_pending_wal_writes(use_dsync) {
-                                    Ok(0) => {
+                                    Ok(submitted) if submitted.is_empty() => {
                                         // No pending WAL delta writes to issue.
                                         self.release_retired(covered_retired);
                                         Self::emit_ok_for_ops(out, covered_ops);
@@ -1830,12 +1854,13 @@ impl LaneExtentStore {
                                             self.dirty = false;
                                         }
                                     }
-                                    Ok(count) => {
+                                    Ok(submitted) => {
                                         self.wal_batch = Some(WalBatchInflight {
-                                            remaining_writes: count,
+                                            remaining_writes: submitted.len(),
                                             covered_ops,
                                             covered_bytes,
                                             covered_retired,
+                                            shard_seqs: submitted,
                                             need_post_sync: !use_dsync,
                                             used_dsync: use_dsync,
                                             failed_dsync_writes: Vec::new(),
@@ -1857,8 +1882,10 @@ impl LaneExtentStore {
                             covered_ops,
                             covered_bytes,
                             covered_retired,
+                            shard_seqs,
                         } => match result {
                             Ok(()) => {
+                                self.commit_wal_seqs(shard_seqs);
                                 self.release_retired(covered_retired);
                                 Self::emit_ok_for_ops(out, covered_ops);
                                 self.unsynced_bytes =
@@ -1872,6 +1899,7 @@ impl LaneExtentStore {
                                 }
                             }
                             Err(e) => {
+                                self.abort_wal_seqs(shard_seqs);
                                 self.retired_pending.extend(covered_retired);
                                 Self::emit_err_for_ops(out, covered_ops, &e);
                             }

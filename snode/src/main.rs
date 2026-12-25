@@ -492,6 +492,25 @@ fn stats_line(
 /// effort before a failed-shutdown exit (the numbers are only
 /// complete once every shutdown submission has landed, which the
 /// flush + sync -- success or failure -- has already waited out).
+fn shutdown_flush_and_sync(fs: &dyn snode::FsBackend) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match fs.flush() {
+            Ok(()) => return fs.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "shutdown flush timed out draining in-flight IOs after 5s",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// `ring_mode` is captured by the caller BEFORE `detach_lane`
 /// (detach clears the attached flag; the line reports how the
 /// backend SERVED).
@@ -1272,7 +1291,7 @@ fn main() {
                     failed = true;
                 }
             }
-            if let Err(e) = fs.flush().and_then(|()| fs.sync_all()) {
+            if let Err(e) = shutdown_flush_and_sync(fs.as_ref()) {
                 eprintln!("snode: lane {lane_id} flush/sync_all failed: {e}");
                 failed = true;
             }
@@ -1393,7 +1412,7 @@ fn main() {
             eprintln!("snode: shared-hdd lane shutdown failed: {e}");
             failed = true;
         }
-        if let Err(e) = shutdown_fs.flush().and_then(|()| shutdown_fs.sync_all()) {
+        if let Err(e) = shutdown_flush_and_sync(shutdown_fs.as_ref()) {
             eprintln!("snode: shared-hdd flush/sync_all failed: {e}");
             failed = true;
         }
@@ -1798,7 +1817,7 @@ fn main() {
     // both paths -- its device numbers are only complete once every
     // shutdown submission has landed, which the flush + sync (on
     // either outcome) has already waited out.
-    match backend.fs.flush().and_then(|()| backend.fs.sync_all()) {
+    match shutdown_flush_and_sync(&*backend.fs) {
         Ok(()) => {
             emit_stats_line(&*backend.fs, backend.kind, ring_mode, counters_at_start, started, stalls, lane_busy_ns, lane_idle_ns, lane_rounds_work, lane_rounds_idle, lane_rx_errors, lane_tx_failed, &io_enters);
             drop(backend);

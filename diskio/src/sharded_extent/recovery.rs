@@ -392,6 +392,7 @@ impl LaneExtentStore {
                     self.pending_wal_writes = remaining_wal;
                     return Err(e);
                 }
+                sh.mdb.commit_wal_flush(pw.seq);
                 sh.wal_bytes_since_cow += pw.len as u64;
             } else {
                 remaining_wal.push_back(pw);
@@ -411,11 +412,21 @@ impl LaneExtentStore {
         };
         let dev_off = sh.base_offset + wf.dev_off;
         let len = wf.data.len() as u64;
-        if self.dev.attached() {
-            sh.file.write_all_at(&wf.data, dev_off)?;
-            sh.file.sync_data()?;
+        let res = if self.dev.attached() {
+            sh.file
+                .write_all_at(&wf.data, dev_off)
+                .and_then(|()| sh.file.sync_data())
         } else {
-            self.dev.write_all_sync(dev_off, &wf.data)?;
+            self.dev.write_all_sync(dev_off, &wf.data)
+        };
+        match res {
+            Ok(()) => {
+                sh.mdb.commit_wal_flush(wf.seq);
+            }
+            Err(e) => {
+                sh.mdb.abort_wal_flush(wf.seq);
+                return Err(e);
+            }
         }
         sh.wal_dirty = false;
         sh.wal_bytes_since_cow += len;
@@ -564,8 +575,11 @@ impl LaneExtentStore {
 
     /// Submit pending WAL frames for all dirty shards onto the lane's async
     /// `io_uring` ring without dropping unsubmitted frames on error.
-    /// Returns the number of WAL write SQEs submitted.
-    pub(super) fn submit_pending_wal_writes(&mut self, use_dsync: bool) -> io::Result<usize> {
+    /// Returns the `(shard, seq)` pairs of the WAL write SQEs submitted.
+    pub(super) fn submit_pending_wal_writes(
+        &mut self,
+        use_dsync: bool,
+    ) -> io::Result<Vec<(u16, u64)>> {
         // First prepare any newly dirty shards into the retained queue so
         // frames are never dropped if `submit_write` fails partway through.
         let sids = self.shard_ids.clone();
@@ -587,6 +601,7 @@ impl LaneExtentStore {
                 sh.wal_dirty = true;
                 self.pending_wal_writes.push_back(PendingWalWrite {
                     shard: sid,
+                    seq: wf.seq,
                     dev_off,
                     buf: Arc::new(abuf),
                     len,
@@ -596,7 +611,7 @@ impl LaneExtentStore {
             }
         }
 
-        let mut submitted = 0usize;
+        let mut submitted = Vec::new();
         while let Some(pw) = self.pending_wal_writes.pop_front() {
             let submit_res = if use_dsync {
                 self.dev
@@ -607,13 +622,16 @@ impl LaneExtentStore {
             };
             match submit_res {
                 Ok(tok) => {
+                    let shard = pw.shard;
+                    let seq = pw.seq;
                     let retry = if use_dsync { Some(pw.clone()) } else { None };
-                    self.meta_ops.insert(tok, MetaIoKind::WalWrite { retry });
+                    self.meta_ops
+                        .insert(tok, MetaIoKind::WalWrite { retry });
                     let more_for_shard =
-                        self.pending_wal_writes.iter().any(|p| p.shard == pw.shard);
+                        self.pending_wal_writes.iter().any(|p| p.shard == shard);
                     if let Some(sh) = self
                         .shards
-                        .get_mut(pw.shard as usize)
+                        .get_mut(shard as usize)
                         .and_then(|s| s.as_mut())
                     {
                         sh.wal_bytes_since_cow += pw.len as u64;
@@ -621,7 +639,7 @@ impl LaneExtentStore {
                             sh.wal_dirty = false;
                         }
                     }
-                    submitted += 1;
+                    submitted.push((shard, seq));
                 }
                 Err(e) => {
                     let sid = pw.shard;
@@ -629,7 +647,7 @@ impl LaneExtentStore {
                     if let Some(sh) = self.shards.get_mut(sid as usize).and_then(|s| s.as_mut()) {
                         sh.wal_dirty = true;
                     }
-                    if e.kind() == io::ErrorKind::WouldBlock && submitted > 0 {
+                    if e.kind() == io::ErrorKind::WouldBlock && !submitted.is_empty() {
                         return Ok(submitted);
                     }
                     return Err(e);

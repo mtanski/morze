@@ -24,6 +24,7 @@ fn main() {
             if let Some(wf) = mdb.prepare_wal_flush() {
                 let off = wf.dev_off as usize;
                 disk[off..off + wf.data.len()].copy_from_slice(&wf.data);
+                mdb.commit_wal_flush(wf.seq);
                 wal_frames += 1;
             }
         }
@@ -31,6 +32,7 @@ fn main() {
     if let Some(wf) = mdb.prepare_wal_flush() {
         let off = wf.dev_off as usize;
         disk[off..off + wf.data.len()].copy_from_slice(&wf.data);
+        mdb.commit_wal_flush(wf.seq);
         wal_frames += 1;
     }
     let put_dt = t0.elapsed();

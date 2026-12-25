@@ -184,6 +184,7 @@ impl RetiredExtents {
 #[derive(Clone)]
 struct PendingWalWrite {
     shard: u16,
+    seq: u64,
     dev_off: u64,
     buf: Arc<AlignedBuf>,
     len: usize,
@@ -234,6 +235,7 @@ enum MetaIoKind {
         covered_ops: Vec<AwaitingSyncOp>,
         covered_bytes: u64,
         covered_retired: RetiredExtents,
+        shard_seqs: Vec<(u16, u64)>,
     },
     DelayedDataSync {
         covered_bytes: u64,
@@ -256,6 +258,7 @@ struct WalBatchInflight {
     covered_ops: Vec<AwaitingSyncOp>,
     covered_bytes: u64,
     covered_retired: RetiredExtents,
+    shard_seqs: Vec<(u16, u64)>,
     need_post_sync: bool,
     used_dsync: bool,
     failed_dsync_writes: Vec<PendingWalWrite>,
@@ -896,10 +899,20 @@ impl ShardHandle {
     #[cfg(test)]
     pub(super) fn flush_wal_sync_for_test(&mut self) -> io::Result<()> {
         if let Some(wf) = self.mdb.prepare_wal_flush() {
-            self.file
-                .write_all_at(&wf.data, self.base_offset + wf.dev_off)?;
-            self.file.sync_data()?;
-            self.wal_bytes_since_cow += wf.data.len() as u64;
+            let res = self
+                .file
+                .write_all_at(&wf.data, self.base_offset + wf.dev_off)
+                .and_then(|()| self.file.sync_data());
+            match res {
+                Ok(()) => {
+                    self.mdb.commit_wal_flush(wf.seq);
+                    self.wal_bytes_since_cow += wf.data.len() as u64;
+                }
+                Err(e) => {
+                    self.mdb.abort_wal_flush(wf.seq);
+                    return Err(e);
+                }
+            }
         }
         self.wal_dirty = false;
         Ok(())
