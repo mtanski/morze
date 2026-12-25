@@ -276,7 +276,7 @@ impl CnodeServer {
             .initial_state()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let mut state = CnodeState::new(config.anchor.cluster_uuid);
-        let mut initial_applied = 0u64;
+        let initial_applied;
         if initial.conf_state.voters.is_empty() && !config.anchor.peers.is_empty() {
             let voters: Vec<u64> = config.anchor.peers.iter().map(|p| p.id).collect();
             let mut snap = Snapshot::default();
@@ -292,9 +292,13 @@ impl CnodeServer {
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             initial_applied = 1;
         } else {
-            if let Ok(first) = storage.first_index() {
-                initial_applied = first.saturating_sub(1);
-            }
+            let first = storage.first_index().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to read first log index: {e}"),
+                )
+            })?;
+            initial_applied = first.saturating_sub(1);
             let snap = storage.snapshot(0, 0).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
