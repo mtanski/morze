@@ -1042,6 +1042,17 @@ impl BlockDevice {
         self.inner.submit_write(offset, data, len)
     }
 
+    /// Queue an aligned write with `RWF_DSYNC` so the kernel flushes the
+    /// written data (and required metadata) before completing the CQE.
+    pub fn submit_write_dsync(
+        &self,
+        offset: u64,
+        data: Arc<AlignedBuf>,
+        len: usize,
+    ) -> io::Result<u64> {
+        self.inner.submit_write_with_flags(offset, data, len, libc::RWF_DSYNC)
+    }
+
     /// Queue an aligned read of exactly `buf.len()` bytes at
     /// `offset` (both 4096-aligned, as the store stages them). On
     /// `WouldBlock` the buffer comes back for a later retry; on
@@ -1609,6 +1620,16 @@ impl DirectDev {
     }
 
     fn submit_write(&self, offset: u64, data: Arc<AlignedBuf>, len: usize) -> io::Result<u64> {
+        self.submit_write_with_flags(offset, data, len, 0)
+    }
+
+    fn submit_write_with_flags(
+        &self,
+        offset: u64,
+        data: Arc<AlignedBuf>,
+        len: usize,
+        rw_flags: i32,
+    ) -> io::Result<u64> {
         debug_assert_eq!(offset % ALIGN, 0, "submit_write offset must be aligned");
         debug_assert_eq!(len as u64 % ALIGN, 0, "submit_write length must be aligned");
         assert!(len <= data.len(), "submit_write len exceeds buffer");
@@ -1618,6 +1639,7 @@ impl DirectDev {
             len as u32,
         )
         .offset(offset)
+        .rw_flags(rw_flags)
         .build();
         // SAFETY: `data` moves into the inflight record inside
         // submit_entry before the entry can reach the kernel; the
@@ -2808,6 +2830,23 @@ mod tests {
 
     #[test]
     fn read_fixed_hit_path_and_bytes_match() {
+        let required_bytes = (DEFAULT_FIXED_READ_SLOTS * DEFAULT_FIXED_READ_SLOT_SIZE) as u64;
+        unsafe {
+            let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) == 0 && rl.rlim_cur < required_bytes {
+                let target = rl.rlim_max.min(64 * 1024 * 1024).max(rl.rlim_cur);
+                if target > rl.rlim_cur {
+                    rl.rlim_cur = target;
+                    let _ = libc::setrlimit(libc::RLIMIT_MEMLOCK, &rl);
+                }
+                if rl.rlim_cur < required_bytes {
+                    eprintln!(
+                        "warning: RLIMIT_MEMLOCK={} bytes < {} bytes required for full {}-slot ReadFixed pool (max={})",
+                        rl.rlim_cur, required_bytes, DEFAULT_FIXED_READ_SLOTS, rl.rlim_max
+                    );
+                }
+            }
+        }
         let p = tmp("read-fixed-hit");
         let _clean = Cleanup(p.clone());
         let dev = BlockDevice::open(&attached_dev_cfg(&p)).unwrap();
@@ -2834,12 +2873,12 @@ mod tests {
         assert_eq!(out4, blk4);
         assert_eq!(dev.read_fixed_ops(), 1);
         assert_eq!(dev.read_fixed_fallback_ops(), 0);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS);
+        assert_eq!(pool.free_slots(), pool.slots());
 
         // Async submit_read_auto at 64 KiB (exact slot_size) also hits ReadFixed.
         let tok = dev.submit_read_auto(4096, 64 * 1024, None).map_err(|(e, _)| e).unwrap();
         assert_eq!(dev.read_fixed_ops(), 2);
-        assert_eq!(pool.free_slots(), DEFAULT_FIXED_READ_SLOTS - 1);
+        assert_eq!(pool.free_slots(), pool.slots() - 1);
 
         let mut got = None;
         for _ in 0..10_000 {
