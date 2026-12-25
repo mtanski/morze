@@ -128,6 +128,14 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     lanes: usize,
 
+    /// Per-lane UDP/AF_XDP RX buffer ring size (default 2048)
+    #[arg(long, default_value_t = 2048)]
+    rx_buffers: usize,
+
+    /// Per-lane packed-write staging buffer size in KiB (default 2048 = 2 MiB)
+    #[arg(long, default_value_t = 2048)]
+    staging_buf_kb: usize,
+
     /// Installed ClusterMap epoch for --device / --shared-hdd write fencing
     #[arg(long, default_value_t = 0)]
     map_epoch: u64,
@@ -986,7 +994,7 @@ fn main() {
             9000
         });
         let max_packet = (mtu as usize + 256).clamp(1536, 65536);
-        let rx_buffers = 512usize;
+        let rx_buffers = cli.rx_buffers.max(64);
         let tx_slots = 512usize;
         let limits = shinkansen::config::Limits {
             max_outstanding_smalls: cli.qd,
@@ -1035,6 +1043,11 @@ fn main() {
                 };
                 for st in &mut stores {
                     st.set_flush_policy(flush_policy);
+                    if let Err(e) = st.set_staging_buf_bytes(cli.staging_buf_kb.saturating_mul(1024))
+                    {
+                        eprintln!("snode: invalid --staging-buf-kb {}: {e}", cli.staging_buf_kb);
+                        std::process::exit(1);
+                    }
                 }
                 eprintln!(
                     "snode: extent device {} flush_policy={flush_policy:?}",
@@ -1312,6 +1325,10 @@ fn main() {
             };
             let mut st = stores.remove(0);
             st.set_flush_policy(flush_policy);
+            if let Err(e) = st.set_staging_buf_bytes(cli.staging_buf_kb.saturating_mul(1024)) {
+                eprintln!("snode: invalid --staging-buf-kb {}: {e}", cli.staging_buf_kb);
+                std::process::exit(1);
+            }
             eprintln!(
                 "snode: shared hdd {} flush_policy={flush_policy:?}",
                 p.display()
@@ -1397,6 +1414,7 @@ fn main() {
     #[cfg(feature = "rdma")]
     let rdma_gid_index = cli.rdma_gid_index;
 
+    let cli_rx_buffers = cli.rx_buffers.max(64);
     let (cfg, mtu_override, bearer_kind) = match resolve_cli(cli) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -1478,7 +1496,7 @@ fn main() {
         BearerKind::Udp => {
             let (mut bearer, discovered_mtu) = match BatchIoUring::bind_for_path(
                 local,
-                limits.rx_buffers.max(rx_floor),
+                limits.rx_buffers.max(rx_floor).max(cli_rx_buffers),
                 limits.tx_slots,
                 server_window_bytes,
             ) {

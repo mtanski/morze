@@ -216,6 +216,7 @@ fn deferred_put_records_admit_and_done_on_the_ring() {
         fs,
         trace: Some(ring.clone()),
         fence: Arc::new(cluster_caps::LaneEpochFence::new(0)),
+        seg_scratch: Vec::new(),
     };
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&0x0102030405060708u64.to_le_bytes());
@@ -917,6 +918,7 @@ fn runtime_map_epoch_fencing_handlers() {
         fs: Arc::new(MemFs::new()),
         trace: None,
         fence: Arc::clone(&fence),
+        seg_scratch: Vec::new(),
     };
     let mut install = InstallEpoch { fence };
     let put_body = [0x11u8; 20];

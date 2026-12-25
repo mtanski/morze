@@ -103,8 +103,8 @@ const SYNC_BYTES: u64 = 256 * 1024 * 1024;
 /// High bit marking synthetic op tokens (e.g., durable metadata-only seal
 /// or coalesced staging writes) so they never collide with `BlockDevice` tokens.
 const SYNTHETIC_TOKEN_BIT: u64 = 1u64 << 63;
-/// Per-lane coalesced staging write buffer size (2 MiB).
-const STAGING_BUF_BYTES: usize = 2 * 1024 * 1024;
+/// Default per-lane coalesced staging write buffer size (2 MiB).
+pub const DEFAULT_STAGING_BUF_BYTES: usize = 2 * 1024 * 1024;
 /// Writes up to this size use `ZoneKind::Packed` sequential packing.
 const PACKED_THRESHOLD_BYTES: usize = 64 * 1024;
 
@@ -181,6 +181,7 @@ impl RetiredExtents {
     }
 }
 
+#[derive(Clone)]
 struct PendingWalWrite {
     shard: u16,
     dev_off: u64,
@@ -221,7 +222,9 @@ struct AwaitingSyncOp {
 }
 
 enum MetaIoKind {
-    WalWrite,
+    WalWrite {
+        retry: Option<PendingWalWrite>,
+    },
     PreWalDataSync {
         covered_ops: Vec<AwaitingSyncOp>,
         covered_bytes: u64,
@@ -254,6 +257,8 @@ struct WalBatchInflight {
     covered_bytes: u64,
     covered_retired: RetiredExtents,
     need_post_sync: bool,
+    used_dsync: bool,
+    failed_dsync_writes: Vec<PendingWalWrite>,
     first_err: Option<io::Error>,
 }
 
@@ -935,9 +940,13 @@ pub struct LaneExtentStore {
     unsynced_bytes: u64,
     next_synth_token: u64,
     staging: Option<StagingBatch>,
+    staging_buf_bytes: usize,
     buf_pool_4k: Arc<crate::device::AlignedBufPool>,
     buf_pool_64k: Arc<crate::device::AlignedBufPool>,
     buf_pool_2m: Arc<crate::device::AlignedBufPool>,
+    /// Whether `RWF_DSYNC` is supported for `MZWL` WAL writes on this device/fs.
+    /// Automatically falls back to normal write + `PostWalSync` on `EINVAL`/`EOPNOTSUPP`.
+    wal_write_dsync: bool,
 }
 
 impl LaneExtentStore {
@@ -946,7 +955,67 @@ impl LaneExtentStore {
     }
 
     pub fn set_flush_policy(&mut self, policy: FlushPolicy) {
+        if matches!(policy, FlushPolicy::Durable { .. })
+            && self.staging_buf_bytes > DEFAULT_STAGING_BUF_BYTES
+        {
+            eprintln!(
+                "diskio: lane {} staging_buf_bytes ({} KiB) > {} KiB with FlushPolicy::Durable may increase commit latency and reduce throughput",
+                self.lane,
+                self.staging_buf_bytes / 1024,
+                DEFAULT_STAGING_BUF_BYTES / 1024,
+            );
+        }
         self.flush_policy = policy;
+    }
+
+    pub fn staging_buf_bytes(&self) -> usize {
+        self.staging_buf_bytes
+    }
+
+    pub fn set_staging_buf_bytes(&mut self, bytes: usize) -> io::Result<usize> {
+        if bytes < PACKED_THRESHOLD_BYTES || !bytes.is_multiple_of(ALIGN as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "staging_buf_bytes ({bytes}) must be >= {PACKED_THRESHOLD_BYTES} and a multiple of {ALIGN}"
+                ),
+            ));
+        }
+        if self.staging.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot change staging_buf_bytes while a staging batch is active",
+            ));
+        }
+        let max_bytes =
+            (self.alloc_unit_bytes.min(usize::MAX as u64) as usize) & !(ALIGN as usize - 1);
+        let effective = if max_bytes >= PACKED_THRESHOLD_BYTES && bytes > max_bytes {
+            eprintln!(
+                "diskio: lane {} staging_buf_bytes ({} KiB) exceeds alloc_unit_bytes ({} KiB); clamping to {} KiB",
+                self.lane,
+                bytes / 1024,
+                max_bytes / 1024,
+                max_bytes / 1024,
+            );
+            max_bytes
+        } else {
+            bytes
+        };
+        if effective > DEFAULT_STAGING_BUF_BYTES
+            && matches!(self.flush_policy, FlushPolicy::Durable { .. })
+        {
+            eprintln!(
+                "diskio: lane {} staging_buf_bytes ({} KiB) > {} KiB with FlushPolicy::Durable may increase commit latency and reduce throughput",
+                self.lane,
+                effective / 1024,
+                DEFAULT_STAGING_BUF_BYTES / 1024,
+            );
+        }
+        if effective != self.staging_buf_bytes {
+            self.staging_buf_bytes = effective;
+            self.buf_pool_2m = crate::device::AlignedBufPool::new(effective, 8);
+        }
+        Ok(effective)
     }
 
     pub fn flush_policy(&self) -> FlushPolicy {

@@ -5,7 +5,7 @@
 //!
 //! - `TestFs`: disk-backed (`<dir>/<hex>` per chunk), the integration
 //!   path. One file per 16-byte id, named by the lowercase hex of the id.
-//! - `MemFs`: in-memory, the unit-test path. A `HashMap<[u8; 16], Vec<u8>>`
+//! - `MemFs`: in-memory, the unit-test path. A `diskio::FxHashMap<[u8; 16], Bytes>`
 //!   behind the same trait.
 //! - `ExtentFs` (`extent_fs` module): the sharded fixed-unit MZEX
 //!   extent store (`diskio::LaneExtentStore`).
@@ -23,7 +23,6 @@
 //!   0, else streamed pages. Walk cursors until a short page.
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -711,17 +710,17 @@ impl<T> LaneCell<T> {
     }
 }
 
-/// An in-memory backend for unit tests: a `HashMap<[u8; 16], Bytes>`.
+/// An in-memory backend for unit tests: a `diskio::FxHashMap<[u8; 16], Bytes>`.
 /// Same call shape as `TestFs`, no I/O, no filesystem, no locks: one
 /// lane thread owns the map (see `LaneCell`).
 pub struct MemFs {
-    cells: LaneCell<HashMap<[u8; 16], bytes::Bytes>>,
+    cells: LaneCell<diskio::FxHashMap<[u8; 16], bytes::Bytes>>,
 }
 
 impl MemFs {
     pub fn new() -> Self {
         Self {
-            cells: LaneCell::new(HashMap::new()),
+            cells: LaneCell::new(diskio::FxHashMap::default()),
         }
     }
 }
@@ -845,6 +844,7 @@ struct DeferredPut<B: FsBackend + ?Sized> {
     fs: Arc<B>,
     trace: Option<Arc<TraceRing>>,
     fence: Arc<cluster_caps::LaneEpochFence>,
+    seg_scratch: Vec<bytes::Bytes>,
 }
 
 impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPut<B> {
@@ -878,9 +878,12 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for DeferredPu
             let mut id = [0u8; 16];
             id.copy_from_slice(&segs[0][..16]);
             let payload_len = segs.iter().map(|s| s.len()).sum::<usize>() - 16;
-            let mut body_segs: Vec<bytes::Bytes> = segs.to_vec();
-            body_segs[0] = segs[0].slice(16..);
-            (id, payload_len, self.fs.submit_put_segments(id, &body_segs))
+            self.seg_scratch.clear();
+            self.seg_scratch.push(segs[0].slice(16..));
+            self.seg_scratch.extend_from_slice(&segs[1..]);
+            let r = self.fs.submit_put_segments(id, &self.seg_scratch);
+            self.seg_scratch.clear();
+            (id, payload_len, r)
         } else {
             let body = req.payload;
             if body.len() < 16 {
@@ -1193,6 +1196,7 @@ fn build_server_with_fence<B: FsBackend + ?Sized, T: Bearer>(
         fs: fs.clone(),
         trace: trace.clone(),
         fence: Arc::clone(&fence),
+        seg_scratch: Vec::new(),
     }));
     server.add_handler(Box::new(DeferredGet {
         fs: fs.clone(),

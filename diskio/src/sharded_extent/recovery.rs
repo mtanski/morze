@@ -19,7 +19,7 @@ use crate::FxHashMap;
 use super::{
     clone_io_error, load_superblock, ChunkExtentMeta, ChunkId, CowInflight, ExtentSuperblock,
     LaneExtentStore, MetaIoKind, PendingMetaUpdate, PendingWalWrite, RetiredExtents, ShardHandle,
-    STAGING_BUF_BYTES,
+    DEFAULT_STAGING_BUF_BYTES, PACKED_THRESHOLD_BYTES, ALIGN,
 };
 
 /// Result of `fsck_extent_store`.
@@ -305,6 +305,9 @@ pub fn open_lanes(
             nsid: 1,
             flush_policy: FlushPolicy::Fsync,
         })?;
+        let staging_buf_bytes = DEFAULT_STAGING_BUF_BYTES
+            .min((sb.alloc_unit_bytes.min(usize::MAX as u64) as usize) & !(ALIGN as usize - 1))
+            .max(PACKED_THRESHOLD_BYTES);
         stores.push(LaneExtentStore {
             lane,
             shard_ids,
@@ -337,9 +340,11 @@ pub fn open_lanes(
             unsynced_bytes: 0,
             next_synth_token: 1,
             staging: None,
+            staging_buf_bytes,
             buf_pool_4k: crate::device::AlignedBufPool::new(4096, 512),
             buf_pool_64k: crate::device::AlignedBufPool::new(65536, 256),
-            buf_pool_2m: crate::device::AlignedBufPool::new(STAGING_BUF_BYTES, 8),
+            buf_pool_2m: crate::device::AlignedBufPool::new(staging_buf_bytes, 8),
+            wal_write_dsync: true,
         });
     }
 
@@ -560,7 +565,7 @@ impl LaneExtentStore {
     /// Submit pending WAL frames for all dirty shards onto the lane's async
     /// `io_uring` ring without dropping unsubmitted frames on error.
     /// Returns the number of WAL write SQEs submitted.
-    pub(super) fn submit_pending_wal_writes(&mut self) -> io::Result<usize> {
+    pub(super) fn submit_pending_wal_writes(&mut self, use_dsync: bool) -> io::Result<usize> {
         // First prepare any newly dirty shards into the retained queue so
         // frames are never dropped if `submit_write` fails partway through.
         let sids = self.shard_ids.clone();
@@ -593,12 +598,17 @@ impl LaneExtentStore {
 
         let mut submitted = 0usize;
         while let Some(pw) = self.pending_wal_writes.pop_front() {
-            match self
-                .dev
-                .submit_write(pw.dev_off, Arc::clone(&pw.buf), pw.len)
-            {
+            let submit_res = if use_dsync {
+                self.dev
+                    .submit_write_dsync(pw.dev_off, Arc::clone(&pw.buf), pw.len)
+            } else {
+                self.dev
+                    .submit_write(pw.dev_off, Arc::clone(&pw.buf), pw.len)
+            };
+            match submit_res {
                 Ok(tok) => {
-                    self.meta_ops.insert(tok, MetaIoKind::WalWrite);
+                    let retry = if use_dsync { Some(pw.clone()) } else { None };
+                    self.meta_ops.insert(tok, MetaIoKind::WalWrite { retry });
                     let more_for_shard =
                         self.pending_wal_writes.iter().any(|p| p.shard == pw.shard);
                     if let Some(sh) = self

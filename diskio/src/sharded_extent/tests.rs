@@ -834,3 +834,48 @@ fn async_write_cqe_error_rolls_back_index_and_frees_owned_extents() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn staging_buf_bytes_validation_and_clamping() {
+    let path = temp_path("staging_buf_bytes");
+    let _sb = format_extent_store(&path, &test_fmt()).expect("format");
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open K=1");
+    let store = &mut lanes[0];
+    let unit_bytes = store.superblock().alloc_unit_bytes as usize;
+
+    assert_eq!(
+        store.staging_buf_bytes(),
+        DEFAULT_STAGING_BUF_BYTES
+            .min(unit_bytes)
+            .max(PACKED_THRESHOLD_BYTES)
+    );
+    assert_eq!(
+        store.set_staging_buf_bytes(4096).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        store.set_staging_buf_bytes(65536 + 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    if unit_bytes >= PACKED_THRESHOLD_BYTES {
+        assert_eq!(
+            store.set_staging_buf_bytes(unit_bytes + 65536).unwrap(),
+            unit_bytes
+        );
+    } else {
+        assert_eq!(store.set_staging_buf_bytes(256 * 1024).unwrap(), 256 * 1024);
+    }
+    assert_eq!(store.set_staging_buf_bytes(256 * 1024).unwrap(), 256 * 1024);
+
+    let payload = vec![0x5Au8; 4096];
+    store.put_whole_in_pool(0, 0, 7, &payload).unwrap();
+    assert_eq!(
+        store.read_range_in_pool(0, 0, 7, 0, payload.len()).unwrap(),
+        payload
+    );
+
+    store.quiesce().unwrap();
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
