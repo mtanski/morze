@@ -431,6 +431,7 @@ pub struct ReplyTarget {
     pub peer_key: u64,
     pub request_id: u64,
     pub client_req_id: u64,
+    pub shard_id: FsShardId,
 }
 
 /// One validated metadata mutation awaiting or undergoing WAL group commit.
@@ -1735,6 +1736,7 @@ mod tests {
             peer_key: 1,
             request_id: 1,
             client_req_id: 0,
+            shard_id: 1,
         }
     }
 

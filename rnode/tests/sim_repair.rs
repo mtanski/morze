@@ -250,6 +250,75 @@ fn priority_ordering_and_dynamic_escalation() {
 }
 
 #[test]
+fn completed_job_reopens_on_second_failure() {
+    let mut coord = SimCoord::new(3, 1);
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let job_id = "pg-1-0".to_string();
+
+    // First failure: device 1 fails.
+    enqueue_or_escalate_job(
+        &mut coord,
+        job_id.clone(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![1],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        100,
+    )
+    .unwrap();
+
+    // Claim and complete the job.
+    let claimed = claim_next_job(&mut coord, 10, 10_000, 110, None, false)
+        .unwrap()
+        .expect("should claim job");
+    assert_eq!(claimed.job_id, job_id);
+    assert_eq!(claimed.lease_epoch, 1);
+    complete_job(&mut coord, &job_id, claimed.lease_epoch, 200).unwrap();
+
+    let after_complete = list_jobs_by_priority(&coord).unwrap();
+    assert_eq!(after_complete[0].0.status, RepairStatus::Completed);
+
+    // Second failure on the same PG: device 2 fails.
+    let reopened = enqueue_or_escalate_job(
+        &mut coord,
+        job_id.clone(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![2],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        300,
+    )
+    .unwrap();
+
+    assert_eq!(reopened.status, RepairStatus::Pending);
+    assert_eq!(reopened.assigned_worker, None);
+    assert_eq!(reopened.repaired_chunks, 0);
+    assert_eq!(reopened.last_error, None);
+    assert_eq!(reopened.lease_epoch, 1, "lease_epoch stays monotonic");
+    match reopened.target {
+        RepairTarget::Pg { failed_devices, .. } => assert_eq!(failed_devices, vec![2]),
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    // Verify a worker can claim the reopened job again.
+    let reclaimed = claim_next_job(&mut coord, 11, 10_000, 310, None, false)
+        .unwrap()
+        .expect("reopened job must be claimable");
+    assert_eq!(reclaimed.job_id, job_id);
+    assert_eq!(reclaimed.lease_epoch, 2);
+}
+
+#[test]
 fn three_workers_repair_distinct_jobs_without_double_completion() {
     let mut coord = SimCoord::new(3, 1);
     let mut store = SimStore::new();
