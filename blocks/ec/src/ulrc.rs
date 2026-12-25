@@ -611,4 +611,95 @@ mod tests {
         let c1 = UniformCauchyLrcCodec::new(1, 2, 1).expect("ulrc:1:2:1");
         assert_eq!(c1.group_of(1), 1);
     }
+
+    #[test]
+    fn ulrc_seeded_fuzz_non_multiple_shapes_and_unaligned_offsets() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let shapes = [(4u8, 3u8, 1u8), (1, 2, 1), (5, 2, 2), (7, 3, 2), (10, 3, 2)];
+        let lengths = [17usize, 64, 257, 1024];
+        const PREFIX: usize = 16; // matches post-MZEC header offset
+
+        for &(k, l, g) in &shapes {
+            let codec = UniformCauchyLrcCodec::new(k, l, g).expect("construct ULRC");
+            let n = (k + g + l) as usize;
+            let m = (g + l) as usize;
+
+            for &len in &lengths {
+                for _iter in 0..8 {
+                    let raw_data: Vec<Vec<u8>> = (0..k as usize)
+                        .map(|_| {
+                            let mut buf = vec![0u8; PREFIX + len];
+                            for b in &mut buf[PREFIX..] {
+                                *b = (rng.next() & 0xFF) as u8;
+                            }
+                            buf
+                        })
+                        .collect();
+                    let mut raw_parity: Vec<Vec<u8>> =
+                        (0..m).map(|_| vec![0u8; PREFIX + len]).collect();
+
+                    let data_refs: Vec<&[u8]> =
+                        raw_data.iter().map(|b| &b[PREFIX..]).collect();
+                    let mut parity_refs: Vec<&mut [u8]> =
+                        raw_parity.iter_mut().map(|b| &mut b[PREFIX..]).collect();
+                    codec.encode(&data_refs, &mut parity_refs).expect("encode");
+
+                    let full: Vec<Vec<u8>> = raw_data
+                        .iter()
+                        .chain(raw_parity.iter())
+                        .map(|b| b[PREFIX..].to_vec())
+                        .collect();
+
+                    // 1. Random single-shard local XOR repair.
+                    let victim = (rng.next() as usize) % n;
+                    let mut avail = vec![true; n];
+                    avail[victim] = false;
+                    let plan = codec.plan_repair(victim, &avail).expect("local plan");
+                    assert!(plan
+                        .helper_shards
+                        .iter()
+                        .all(|&h| codec.group_of_shard[h] == codec.group_of_shard[victim]
+                            && h != victim));
+                    let mut shards: Vec<Option<Vec<u8>>> =
+                        full.iter().cloned().map(Some).collect();
+                    shards[victim] = None;
+                    codec.reconstruct(&mut shards).expect("local xor repair");
+                    assert_eq!(shards[victim].as_ref().unwrap(), &full[victim]);
+
+                    // 2. Random `g + 1` erasures full decode.
+                    let erase_cnt = ((g as usize) + 1).min(n);
+                    let mut shards: Vec<Option<Vec<u8>>> =
+                        full.iter().cloned().map(Some).collect();
+                    let mut erased = Vec::with_capacity(erase_cnt);
+                    while erased.len() < erase_cnt {
+                        let idx = (rng.next() as usize) % n;
+                        if shards[idx].is_some() {
+                            shards[idx] = None;
+                            erased.push(idx);
+                        }
+                    }
+                    codec.reconstruct(&mut shards).expect("full decode");
+                    for idx in 0..n {
+                        assert_eq!(
+                            shards[idx].as_ref().unwrap(),
+                            &full[idx],
+                            "shape {k}:{l}:{g} len={len} shard={idx} mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

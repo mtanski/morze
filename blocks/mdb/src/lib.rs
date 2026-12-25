@@ -555,6 +555,23 @@ impl Mdb {
 
         if is_leaf {
             let needs_split = {
+                let page = self.cache.peek(page_id).unwrap();
+                let NodeKind::Leaf { entries } = &page.page.kind else {
+                    unreachable!()
+                };
+                let delta = match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                    Ok(idx) => {
+                        let old = entries[idx].0.len() + entries[idx].1.len();
+                        let new = key.len() + val.len();
+                        new as isize - old as isize
+                    }
+                    Err(_) => (key.len() + val.len() + 4) as isize,
+                };
+                let projected = (Page::leaf_body_bytes(entries) as isize + delta).max(0) as usize;
+                projected > PAGE_BODY_CAPACITY && entries.len() >= 1
+            };
+
+            if !needs_split {
                 let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
                 let NodeKind::Leaf { entries } = &mut page.kind else {
                     unreachable!()
@@ -563,21 +580,28 @@ impl Mdb {
                     Ok(idx) => entries[idx].1 = val.to_vec(),
                     Err(idx) => entries.insert(idx, (key.to_vec(), val.to_vec())),
                 }
-                Page::leaf_body_bytes(entries) > PAGE_BODY_CAPACITY && entries.len() >= 2
-            };
-
-            if !needs_split {
                 return Ok(None);
             }
 
-            // Allocate the right sibling page before splitting the live leaf so
-            // StorageFull never leaves a half-split page in cache.
+            // Allocate the right sibling page (and verify a second page is available
+            // when splitting the root) before mutating or splitting the live leaf so
+            // StorageFull leaves the leaf completely intact.
             let right_id = self.alloc_uncommitted_page()?;
+            if page_id == self.root_page {
+                self.uncommitted_pages.insert(right_id);
+                let root_check = self.alloc_uncommitted_page();
+                self.uncommitted_pages.remove(&right_id);
+                root_check?;
+            }
             let (sep_key, right_entries) = {
                 let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
                 let NodeKind::Leaf { entries } = &mut page.kind else {
                     unreachable!()
                 };
+                match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                    Ok(idx) => entries[idx].1 = val.to_vec(),
+                    Err(idx) => entries.insert(idx, (key.to_vec(), val.to_vec())),
+                }
                 let mid = find_leaf_split_index(entries);
                 let right_entries = entries.split_off(mid);
                 let sep_key = right_entries[0].0.clone();

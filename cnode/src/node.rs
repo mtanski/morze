@@ -2140,4 +2140,152 @@ mod tests {
         assert_eq!(pending, 4096);
         assert_eq!(busy, 104);
     }
+
+    #[test]
+    fn acquire_lease_clamps_client_now_ms_and_rejects_steal() {
+        use crate::map::CnodeCommand;
+        use crate::wire::{Anchor, AnchorPeer};
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind cnode port");
+        let addr = sock.local_addr().expect("local addr");
+        drop(sock);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "morze_cnode_lease_adv_{}_{}",
+            std::process::id(),
+            now
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let anchor = Anchor {
+            cluster_uuid: 0x1060_0001_0002_00aa,
+            peers: vec![AnchorPeer {
+                id: 1,
+                addr: addr.to_string(),
+            }],
+            auth_token: None,
+        };
+        let mut server = super::CnodeServer::spawn(super::CnodeConfig::new(
+            1,
+            anchor.clone(),
+            tmp_dir.join("cnode-1.redb"),
+            addr,
+        ))
+        .expect("spawn CnodeServer");
+
+        let rpc_call = |op: u8, payload: &[u8]| -> Result<Vec<u8>, String> {
+            let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let frame_size = 65_507;
+            let bearer = super::BatchIoUring::bind(local, frame_size)
+                .map_err(|e| e.to_string())?;
+            let mut client = super::Session::client(
+                bearer,
+                super::Budget::new(8, frame_size),
+                addr,
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut req_id: Option<u64> = None;
+            while std::time::Instant::now() < deadline {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                if req_id.is_none() {
+                    if let Ok(id) = client.submit_small(op, 0, 0, payload, 5_000, now_ms, false) {
+                        req_id = Some(id);
+                    }
+                }
+                for ev in client.poll(now_ms) {
+                    match ev {
+                        super::Event::Completed {
+                            request_id, reply, ..
+                        } if Some(request_id) == req_id => match reply {
+                            super::Reply::Ok { body } => return Ok(body.to_vec()),
+                            super::Reply::Err { code, message } => {
+                                return Err(format!("rpc err code={code}: {message}"))
+                            }
+                            _ => return Err("unexpected reply".to_string()),
+                        },
+                        super::Event::TimedOut { request_id, .. }
+                            if Some(request_id) == req_id =>
+                        {
+                            return Err("rpc timeout".to_string());
+                        }
+                        super::Event::HandshakeFailed { reason } => {
+                            return Err(format!("handshake failed: {reason:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err("rpc timeout".to_string())
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut last_err = String::new();
+        loop {
+            let lease_until_ms = now.saturating_add(5_000);
+            let acq = CnodeCommand::AcquireLease {
+                key: "lock/adv".to_string(),
+                owner: 101,
+                lease_until_ms,
+                now_ms: now,
+            };
+            match rpc_call(super::OP_PROPOSE, &acq.to_capnp()) {
+                Ok(_) => break,
+                Err(e) => {
+                    last_err = e;
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "initial AcquireLease failed: {last_err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+
+        // Malicious client sends now_ms = u64::MAX trying to force expiry and steal the lease.
+        let steal = CnodeCommand::AcquireLease {
+            key: "lock/adv".to_string(),
+            owner: 202,
+            lease_until_ms: u64::MAX,
+            now_ms: u64::MAX,
+        };
+        let err = rpc_call(super::OP_PROPOSE, &steal.to_capnp())
+            .expect_err("AcquireLease with now_ms=u64::MAX must not steal active lease");
+        let _ = err;
+
+        server.stop();
+        server.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn kv_compare_lease_epoch_eq_rejects_unowned_lease() {
+        use crate::kv::{KvCompare, KvOp};
+        use crate::map::{CnodeCommand, ClusterMap};
+
+        let mut map = ClusterMap::new(1);
+        let txn = CnodeCommand::KvTxn {
+            compares: vec![KvCompare::LeaseEpochEq {
+                lease_key: "lock/never-acquired".to_string(),
+                epoch: 1,
+            }],
+            ops: vec![KvOp::Put {
+                key: "k1".to_string(),
+                value: b"v1".to_vec(),
+                lease_key: None,
+            }],
+        };
+        let res = map.apply(txn);
+        assert!(
+            res.is_err(),
+            "KvCompare::LeaseEpochEq must reject an unowned lease, got {res:?}"
+        );
+    }
 }

@@ -730,3 +730,252 @@ fn s3fifo_page_cache_is_scan_resistant_and_uses_ghost_readmission() {
         "ghost-readmitted page 42 must survive 10x sequential cold scan"
     );
 }
+
+#[test]
+fn abort_cow_flush_after_concurrent_wal_writes_preserves_seq_and_offset() {
+    let mut disk = MemDisk::new(256 * 1024, (8 * PAGE_SIZE) as u64);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // Commit seq=1 at offset 0 and checkpoint it.
+    mdb.put(b"k1", b"v1").unwrap();
+    let wf1 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf1.seq, 1);
+    assert_eq!(wf1.dev_off, disk.layout.wal_offset);
+    disk.write_at(wf1.dev_off, &wf1.data);
+    mdb.commit_wal_flush(wf1.seq);
+    disk.apply_cow_flush(&mut mdb);
+
+    // Mutate k2=v2 and start a CoW flush (captures pending WAL ops with seq=2).
+    mdb.put(b"k2", b"v2").unwrap();
+    let cf = mdb.prepare_cow_flush().unwrap().unwrap();
+    assert_eq!(cf.new_checkpoint_seq, 2);
+
+    // Concurrent writes while CoW flush is in flight.
+    mdb.put(b"k3", b"v3").unwrap();
+    mdb.put(b"k4", b"v4").unwrap();
+    assert!(mdb.prepare_wal_flush().is_none());
+
+    // Abort the CoW flush; WAL sequence and offset must be preserved.
+    mdb.abort_cow_flush();
+    let wf2 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf2.seq, 2);
+    assert_eq!(wf2.dev_off, disk.layout.wal_offset + PAGE_SIZE as u64);
+    disk.write_at(wf2.dev_off, &wf2.data);
+    mdb.commit_wal_flush(wf2.seq);
+
+    // Next WAL flush advances cleanly to seq=3.
+    mdb.put(b"k5", b"v5").unwrap();
+    let wf3 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf3.seq, 3);
+    assert_eq!(wf3.dev_off, disk.layout.wal_offset + (2 * PAGE_SIZE) as u64);
+    disk.write_at(wf3.dev_off, &wf3.data);
+    mdb.commit_wal_flush(wf3.seq);
+
+    let mut reopened = disk.recover(64).unwrap();
+    for (k, v) in [
+        (b"k1".as_slice(), b"v1".as_slice()),
+        (b"k2", b"v2"),
+        (b"k3", b"v3"),
+        (b"k4", b"v4"),
+        (b"k5", b"v5"),
+    ] {
+        assert_eq!(fetch_get(&mut reopened, &disk, k), Some(v.to_vec()));
+    }
+}
+
+#[test]
+fn enospc_mid_split_leaves_tree_intact_no_lost_keys() {
+    // 2 manifests (8 KiB) + 2 WAL pages (8 KiB) + 2 data pages (8 KiB) = 24 KiB.
+    let mut disk = MemDisk::new((6 * PAGE_SIZE) as u64, (2 * PAGE_SIZE) as u64);
+    let mut mdb = Mdb::new(disk.layout, 16);
+
+    let val_a = vec![b'a'; 1500];
+    let val_b = vec![b'b'; 1500];
+    let val_c = vec![b'c'; 1500];
+
+    mdb.put(b"k1", &val_a).unwrap();
+    disk.apply_cow_flush(&mut mdb);
+    assert_eq!(mdb.committed_page_count(), 1);
+    assert_eq!(mdb.free_page_count(), 1);
+
+    // Force a leaf split: 3 * 1500 B > PAGE_BODY_CAPACITY while only 1 free page exists.
+    mdb.put(b"k2", &val_b).unwrap();
+    let err = mdb.put(b"k3", &val_c).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+
+    // In-memory tree must remain intact with k1 and k2 (k3 rejected cleanly).
+    assert_eq!(fetch_get(&mut mdb, &disk, b"k1"), Some(val_a.clone()));
+    assert_eq!(fetch_get(&mut mdb, &disk, b"k2"), Some(val_b.clone()));
+    assert_eq!(fetch_get(&mut mdb, &disk, b"k3"), None);
+
+    // Pending WAL ops must also survive so reopening after WAL flush loses nothing.
+    let wf = mdb
+        .prepare_wal_flush()
+        .expect("WAL flush must still be possible after StorageFull on split");
+    disk.write_at(wf.dev_off, &wf.data);
+    mdb.commit_wal_flush(wf.seq);
+
+    let mut reopened = disk.recover(16).unwrap();
+    assert_eq!(fetch_get(&mut reopened, &disk, b"k1"), Some(val_a));
+    assert_eq!(fetch_get(&mut reopened, &disk, b"k2"), Some(val_b));
+    assert_eq!(fetch_get(&mut reopened, &disk, b"k3"), None);
+}
+
+#[test]
+fn asymmetric_large_values_split_within_page_body_capacity() {
+    use morze_mdb::page::{MAX_LEAF_ENTRY_BYTES, PAGE_BODY_CAPACITY};
+
+    let mut disk = MemDisk::new(512 * 1024, 64 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    let mut expected = Vec::new();
+    // Many tiny entries on the left side.
+    for i in 0..20u32 {
+        let k = format!("a-{i:02}").into_bytes();
+        let v = vec![b's'; 4];
+        mdb.put(&k, &v).unwrap();
+        expected.push((k, v));
+    }
+    // Two asymmetric large values near MAX_LEAF_ENTRY_BYTES on the right side.
+    for i in 0..3u32 {
+        let k = format!("z-{i:02}").into_bytes();
+        let v = vec![b'L'; MAX_LEAF_ENTRY_BYTES - k.len() - 16];
+        mdb.put(&k, &v).unwrap();
+        expected.push((k, v));
+    }
+
+    disk.apply_cow_flush(&mut mdb);
+    for pid in disk.reachable_pages() {
+        let raw = disk.read_page(pid).unwrap();
+        let page = Page::decode(pid, &raw).unwrap();
+        match &page.kind {
+            NodeKind::Leaf { entries } => {
+                assert!(
+                    Page::leaf_body_bytes(entries) <= PAGE_BODY_CAPACITY,
+                    "leaf page {pid} exceeded PAGE_BODY_CAPACITY"
+                );
+            }
+            NodeKind::Internal { keys, .. } => {
+                assert!(
+                    Page::internal_body_bytes(keys) <= PAGE_BODY_CAPACITY,
+                    "internal page {pid} exceeded PAGE_BODY_CAPACITY"
+                );
+            }
+        }
+    }
+
+    let mut reopened = disk.recover(64).unwrap();
+    for (k, v) in &expected {
+        assert_eq!(fetch_get(&mut reopened, &disk, k), Some(v.clone()));
+    }
+}
+
+#[test]
+fn deterministic_seeded_fuzz_mdb_oracle() {
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut disk = MemDisk::new(4 * 1024 * 1024, 256 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 32);
+    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    let fault_in = |mdb: &mut Mdb, disk: &MemDisk, key: &[u8]| {
+        let mut hops = 0usize;
+        loop {
+            match mdb.get(key) {
+                GetResult::Hit(_) => return,
+                GetResult::NeedPage { page_id, .. } => {
+                    let raw = disk.read_page(page_id).unwrap();
+                    mdb.on_page_loaded(page_id, &raw).unwrap();
+                    hops += 1;
+                    assert!(hops < 64);
+                }
+            }
+        }
+    };
+
+    for step in 0..600u32 {
+        let op = rng.next() % 100;
+        if op < 55 {
+            let key_id = rng.next() % 120;
+            let key = format!("k-{key_id:04}").into_bytes();
+            let vlen = (rng.next() % 200) as usize;
+            let fill = (rng.next() & 0xFF) as u8;
+            let val = vec![fill; vlen];
+            if let Err(e) = mdb.put(&key, &val) {
+                assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                fault_in(&mut mdb, &disk, &key);
+                mdb.put(&key, &val).unwrap();
+            }
+            oracle.insert(key, val);
+        } else if op < 75 {
+            let key_id = rng.next() % 120;
+            let key = format!("k-{key_id:04}").into_bytes();
+            let existed = match mdb.delete(&key) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    fault_in(&mut mdb, &disk, &key);
+                    mdb.delete(&key).unwrap()
+                }
+                Err(e) => panic!("step {step}: unexpected delete error: {e}"),
+            };
+            assert_eq!(existed, oracle.remove(&key).is_some());
+        } else if op < 85 {
+            if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
+                if rng.next() % 3 == 0 {
+                    mdb.abort_cow_flush();
+                } else {
+                    for (off, data) in &cf.page_writes {
+                        disk.write_at(*off, data);
+                    }
+                    disk.write_at(cf.manifest_write.0, &cf.manifest_write.1);
+                    mdb.complete_cow_flush(cf.new_checkpoint_seq);
+                }
+            }
+        } else if op < 95 {
+            if let Some(wf) = mdb.prepare_wal_flush() {
+                if rng.next() % 3 == 0 {
+                    mdb.abort_wal_flush(wf.seq);
+                } else {
+                    disk.write_at(wf.dev_off, &wf.data);
+                    mdb.commit_wal_flush(wf.seq);
+                }
+            }
+        } else {
+            // Flush current state and reopen.
+            disk.apply_cow_flush(&mut mdb);
+            mdb = disk.recover(32).unwrap();
+            for key_id in (0..120u32).step_by(7) {
+                let key = format!("k-{key_id:04}").into_bytes();
+                assert_eq!(
+                    fetch_get(&mut mdb, &disk, &key).as_ref(),
+                    oracle.get(&key),
+                    "step {step}: mismatch on reopened key {key_id}"
+                );
+            }
+        }
+    }
+
+    disk.apply_cow_flush(&mut mdb);
+    let mut final_mdb = disk.recover(32).unwrap();
+    for key_id in 0..120u32 {
+        let key = format!("k-{key_id:04}").into_bytes();
+        assert_eq!(
+            fetch_get(&mut final_mdb, &disk, &key).as_ref(),
+            oracle.get(&key),
+            "final mismatch on key {key_id}"
+        );
+    }
+}

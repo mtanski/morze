@@ -791,3 +791,50 @@ fn clock_eviction_protects_hot_referenced_idle_qp_over_cold_idle_qp() {
     lane.with_backend_mut(|b| client_mr.deregister(b))
         .expect("dereg client mr");
 }
+
+#[test]
+fn oversized_rdma_read_byte_len_returns_code_rdma_failed() {
+    let pool = make_test_pool(2, 4096);
+    let lane = RdmaLane::new(MockRdmaBackend::new(), pool, test_cfg()).expect("RdmaLane::new");
+    let (qp_id, _) = lane.handle_connect(77, &dummy_peer()).expect("connect");
+    let initial_avail = lane.staging_available();
+
+    let mut client_mr = lane
+        .with_backend_mut(|b| MrPool::new(b, 4096, 1, DEFAULT_MR_ACCESS))
+        .expect("client MrPool");
+    let src = client_mr.lease().expect("lease src");
+    let desc = RdmaDesc {
+        remote_addr: src.info.addr,
+        rkey: src.info.rkey,
+        len: 128,
+        qp_id,
+    };
+
+    lane.with_backend_mut(|b| b.inject_next_read_byte_len(8192));
+    let wr_id = lane
+        .submit_put_rdma(OP_POOL_PUT_RDMA, qp_id, 77, 901, &desc)
+        .expect("submit put");
+    lane.record_pending_put(wr_id, 1, [9u8; 16], 0, false);
+
+    let mut completions = Vec::with_capacity(2);
+    assert_eq!(lane.poll_completions_into(&mut completions, 2).unwrap(), 1);
+    let c = completions.pop().expect("completion");
+    assert_eq!(c.byte_len, 8192);
+
+    let fs = snode::MemFs::default();
+    match lane.complete_rdma_op(c, &fs) {
+        shinkansen::rpc::dispatch::HandlerOutcome::Reply(reply) => {
+            assert_eq!(reply.code(), 0x0002, "expected CODE_RDMA_FAILED");
+        }
+        other => panic!("expected error Reply, got {other:?}"),
+    }
+    assert_eq!(
+        lane.staging_available(),
+        initial_avail,
+        "staging slot must be released on oversized RDMA_READ byte_len"
+    );
+
+    client_mr.release(src).unwrap();
+    lane.with_backend_mut(|b| client_mr.deregister(b))
+        .expect("dereg client mr");
+}
