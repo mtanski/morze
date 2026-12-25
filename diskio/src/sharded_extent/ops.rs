@@ -562,7 +562,7 @@ impl LaneExtentStore {
             } else if aligned_len == 65536 {
                 self.buf_pool_64k.acquire(65536)
             } else if head == 0 && total_end == aligned_len {
-                AlignedBuf::uninit(aligned_len)
+                unsafe { AlignedBuf::uninit(aligned_len) }
             } else {
                 AlignedBuf::zeroed(aligned_len)
             };
@@ -1060,7 +1060,7 @@ impl LaneExtentStore {
             } else if ext_aligned_len == 65536 {
                 self.buf_pool_64k.acquire(65536)
             } else {
-                AlignedBuf::uninit(ext_aligned_len)
+                unsafe { AlignedBuf::uninit(ext_aligned_len) }
             };
             let dst = abuf.as_mut_slice();
             let mut filled = 0usize;
@@ -1676,7 +1676,8 @@ impl LaneExtentStore {
         for c in scratch.drain(..) {
             match c {
                 DevCompletion::Read { token, result } => {
-                    let res = result.map(|buf| {
+                    let res = result.map(|mut buf| {
+                        buf.detach_pool();
                         let len = buf.len();
                         bytes::Bytes::from_owner(crate::device::AlignedOwner::new(
                             Arc::new(buf),
@@ -2226,7 +2227,8 @@ impl LaneExtentStore {
         for c in self.dev_scratch.drain(..) {
             match c {
                 crate::device::DevCompletion::Read { token, result } => {
-                    let res = result.map(|buf| {
+                    let res = result.map(|mut buf| {
+                        buf.detach_pool();
                         let len = buf.len();
                         bytes::Bytes::from_owner(crate::device::AlignedOwner::new(
                             Arc::new(buf),

@@ -36,7 +36,6 @@
 //! user closure that could re-enter `Ring` while holding
 //! `&mut RingState`.
 
-#[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -255,7 +254,6 @@ impl Budget {
 /// discipline in the crate docs).
 pub struct Ring {
     state: UnsafeCell<RingState>,
-    #[cfg(debug_assertions)]
     in_with: Cell<bool>,
     /// SQ and CQ entry counts the ring was BUILT for (the values
     /// `new`/`for_budget` were given; on the old-kernel plain-ring
@@ -294,10 +292,8 @@ pub struct Ring {
 // is live.
 unsafe impl Sync for Ring {}
 
-#[cfg(debug_assertions)]
 struct WithGuard<'a>(&'a Cell<bool>);
 
-#[cfg(debug_assertions)]
 impl Drop for WithGuard<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -417,7 +413,6 @@ impl Ring {
                 sq_queued: [0; 2],
                 sq_domains: VecDeque::new(),
             }),
-            #[cfg(debug_assertions)]
             in_with: Cell::new(false),
             sq_entries,
             cq_entries,
@@ -476,9 +471,8 @@ impl Ring {
         // SAFETY: The ring is driven exclusively by its single owning
         // lane thread, so no concurrent access occurs. No method holds
         // `&mut RingState` across a re-entrant call into `self`
-        // (debug builds assert this around `Ring::with`).
-        #[cfg(debug_assertions)]
-        debug_assert!(
+        // (asserted unconditionally around `Ring::with`).
+        assert!(
             !self.in_with.get(),
             "re-entrant access to laneio::Ring while Ring::with closure is active"
         );
@@ -549,10 +543,9 @@ impl Ring {
     /// Short exclusive scope for the ring's owner (the bearer's ring-
     /// level operations: buf-ring registration, the timed wait's
     /// submitter, params reads). `f` must not call back into `self`
-    /// (debug builds assert against re-entry).
+    /// (panics on re-entry).
     pub fn with<R>(&self, f: impl FnOnce(&mut io_uring::IoUring) -> R) -> R {
         let state = self.state_mut();
-        #[cfg(debug_assertions)]
         let _guard = {
             self.in_with.set(true);
             WithGuard(&self.in_with)
@@ -1441,5 +1434,14 @@ mod tests {
         assert_eq!(ring.cq_ready(), 1);
         reap_and_park(&ring);
         assert_eq!(ring.cq_ready(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "re-entrant access to laneio::Ring")]
+    fn ring_with_panics_on_reentry() {
+        let ring = Ring::new(8, 8).unwrap();
+        ring.with(|_| {
+            let _ = ring.sq_len();
+        });
     }
 }
