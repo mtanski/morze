@@ -1,6 +1,6 @@
 //! Topology visualization and overlapping placement simulation for `morze-ctl`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use cnode::map::{
     ClusterMap, DeviceRecord, DeviceState, DriveCaps, FailureDomain, NodeRecord, NodeState,
@@ -312,25 +312,28 @@ pub(crate) fn simulate_placement(
     let range = alloc.alloc_range(args.samples);
     let mut total_violations = 0usize;
     let mut sample_stripe = Vec::new();
-    let mut seen_pgs = BTreeSet::new();
+    let mut pg_memo: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
 
     for (idx, chunk_id) in range.enumerate() {
         let pg_id = chunk_pg(chunk_id, args.pg_count);
-        let selected = rank_candidates(
-            1,
-            pg_id,
-            &candidates,
-            &constraints,
-            anti_affinity.as_ref(),
-            Some(need),
-        );
-        if seen_pgs.insert(pg_id) {
-            let audit = audit_placement(&candidates, &selected, &constraints);
+        let is_new_pg = !pg_memo.contains_key(&pg_id);
+        let selected = pg_memo.entry(pg_id).or_insert_with(|| {
+            rank_candidates(
+                1,
+                pg_id,
+                &candidates,
+                &constraints,
+                anti_affinity.as_ref(),
+                Some(need),
+            )
+        });
+        if is_new_pg {
+            let audit = audit_placement(&candidates, selected, &constraints);
             for d in &audit.dimensions {
                 total_violations += d.violations;
             }
         }
-        for &c_idx in &selected {
+        for &c_idx in selected.iter() {
             counts[c_idx] += 1;
         }
         if idx == 0 {

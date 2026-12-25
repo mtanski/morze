@@ -819,7 +819,7 @@ impl AsyncSnodeClient {
         let keys_len = self.peer_keys_scratch.len();
         for idx in 0..keys_len {
             let addr = self.peer_keys_scratch[idx];
-            self.flush_peer_pending(addr, now_ms);
+            self.flush_peer_pending(addr, now_ms, Some(out));
 
             let mut events = std::mem::take(&mut self.events_scratch);
             events.clear();
@@ -1106,11 +1106,17 @@ impl AsyncSnodeClient {
         let len = self.peer_keys_scratch.len();
         for i in 0..len {
             let addr = self.peer_keys_scratch[i];
-            self.flush_peer_pending(addr, now_ms);
+            self.flush_peer_pending(addr, now_ms, None);
         }
     }
 
-    fn flush_peer_pending(&mut self, addr: SessionKey, now_ms: u64) {
+    fn flush_peer_pending(
+        &mut self,
+        addr: SessionKey,
+        now_ms: u64,
+        out: Option<&mut Vec<AsyncSnodeCompletion>>,
+    ) {
+        let mut failed_ops: Vec<AsyncSnodeOpId> = Vec::new();
         loop {
             let Some((op_id, slot_idx)) = self
                 .peers
@@ -1181,7 +1187,13 @@ impl AsyncSnodeClient {
                     op.remaining = op.remaining.saturating_sub(1);
                     op.degraded = true;
                     op.last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                    failed_ops.push(op_id);
                 }
+            }
+        }
+        if let Some(out) = out {
+            for op_id in failed_ops {
+                self.maybe_finish_op(op_id, now_ms, out);
             }
         }
     }
