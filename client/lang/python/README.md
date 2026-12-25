@@ -20,7 +20,7 @@ from morze import FsClient, rdma_available
 
 with FsClient.open_anchor("/path/to/cnode.anchor") as fs:
     if rdma_available():
-        fs.enable_rdma("mlx5_0", gid_index=-1, threshold_bytes=16384)
+        fs.enable_rdma("mlx5_0", gid_index=-1, threshold_bytes=65536)
     fs.mkdir("/data")
     fs.create("/data/hello.txt")
     fs.write_append("/data/hello.txt", b"hello morze")

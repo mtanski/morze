@@ -9,19 +9,19 @@ use serde::{Deserialize, Serialize};
 
 /// Raft transport step (`raft::eraftpb::Message` encoded with `prost`).
 pub const OP_RAFT_STEP: u8 = 0x30;
-/// Propose a JSON-encoded `CnodeCommand` to the Raft leader.
+/// Propose a Cap'n Proto `CnodeCommand` to the Raft leader.
 pub const OP_PROPOSE: u8 = 0x31;
-/// Fetch the current JSON-encoded `ClusterMap`.
+/// Fetch the current Cap'n Proto `ClusterMap`.
 pub const OP_GET_MAP: u8 = 0x32;
-/// Fetch the current JSON-encoded `CnodeStatus`.
+/// Fetch the current Cap'n Proto `CnodeStatus`.
 pub const OP_STATUS: u8 = 0x33;
-/// Propose a `ConfChangeV2` (`ConfChangeReq` Protobuf) on the leader.
+/// Propose a `ConfChangeV2` (`ConfChangeReq` Cap'n Proto) on the leader.
 pub const OP_CONF_CHANGE: u8 = 0x34;
-/// Fetch a single KV entry by key (`KvGetReq` -> `KvGetResp` Protobuf).
+/// Fetch a single KV entry by key (`KvGetReq` -> `KvGetResp` Cap'n Proto).
 pub const OP_KV_GET: u8 = 0x35;
-/// List KV entries matching a prefix (`KvListReq` -> `KvListResp` Protobuf).
+/// List KV entries matching a prefix (`KvListReq` -> `KvListResp` Cap'n Proto).
 pub const OP_KV_LIST: u8 = 0x36;
-/// Fetch a single lease record by key (`LeaseGetReq` -> `LeaseGetResp` Protobuf).
+/// Fetch a single lease record by key (`LeaseGetReq` -> `LeaseGetResp` Cap'n Proto).
 pub const OP_LEASE_GET: u8 = 0x37;
 /// List lease records matching a prefix (`LeaseListReq` -> `LeaseListResp` Cap'n Proto).
 pub const OP_LEASE_LIST: u8 = 0x38;

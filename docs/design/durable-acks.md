@@ -33,8 +33,7 @@ Under `Delayed`:
 
 All modes enforce strict `data_fsync -> meta_sync` ordering so metadata
 never points to unpersisted data extents. See
-[metadata-store-v2.md](metadata-store-v2.md) section 3 and
-`models/snode/flush.qnt`.
+[blocks-mdb.md](blocks-mdb.md) section 3 and `models/snode/flush.qnt`.
 
 ## 2. The Acked = Durable Contract
 
@@ -138,9 +137,10 @@ Tests verify durability up to the `fdatasync` boundary:
   under `--device-flush durable`, kills the server with `SIGKILL`
   mid-run, reopens read-only, and asserts every acknowledged PUT is
   present verbatim. Unacknowledged PUTs may be present or absent.
-- **Fault-injection tests (`diskio/src/meta/torture.rs`)**: cover
-  `DropAllUnsynced`, `PartialFlush`, `TornSector`, `EIO`, and paired
-  data/meta crash prefixes.
+- **Fault-injection tests (`blocks/mdb/tests/torture.rs`,
+  `diskio/tests/extent_torture.rs`)**: cover `DropAllUnsynced`,
+  `PartialFlush`, `TornSector`, `EIO`, and paired data/meta crash
+  prefixes.
 - **Sync-failure test**: inject a sync SQE failure and assert every
   ticket in the batch receives `Err` without any premature `Ok`.
 
