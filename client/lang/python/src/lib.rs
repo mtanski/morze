@@ -8,98 +8,110 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList};
 
 use cnode::wire::Anchor;
 use lfsnode::model::InodeKind;
+use morze_client_core::{error_kind_from_status, ErrorKind};
 use morze_cnode_client::CnodeClientError;
 use morze_fs_client::{FsClient, FsClientError};
 use morze_snode_client::{SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED};
-
-const CODE_NOT_FOUND: u16 = 0x0ff8;
+use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 
 create_exception!(_native, MorzeError, PyException);
 create_exception!(_native, MorzeNotFoundError, MorzeError);
 create_exception!(_native, MorzeAlreadyExistsError, MorzeError);
 create_exception!(_native, MorzeSealedError, MorzeError);
+create_exception!(_native, MorzeOffsetMismatchError, MorzeError);
 create_exception!(_native, MorzeTimeoutError, MorzeError);
 create_exception!(_native, MorzeIoError, MorzeError);
 
-enum ErrKind {
-    NotFound,
-    AlreadyExists,
-    Sealed,
-    Timeout,
-    Io,
-}
-
-fn kind_from_message(msg: &str) -> ErrKind {
+fn kind_from_message(msg: &str) -> ErrorKind {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("not found") || lower.contains("0xff8") || lower.contains("0x0ff8") {
-        ErrKind::NotFound
+    if lower.contains("not found") {
+        ErrorKind::NotFound
     } else if lower.contains("already exists") {
-        ErrKind::AlreadyExists
+        ErrorKind::AlreadyExists
     } else if lower.contains("sealed") {
-        ErrKind::Sealed
+        ErrorKind::Sealed
     } else if lower.contains("timed out") {
-        ErrKind::Timeout
+        ErrorKind::Timeout
     } else {
-        ErrKind::Io
+        ErrorKind::Io
     }
 }
 
-fn cnode_err_kind(err: &CnodeClientError) -> ErrKind {
+fn cnode_err_kind(err: &CnodeClientError) -> ErrorKind {
     match err {
-        CnodeClientError::Timeout(_) => ErrKind::Timeout,
-        _ => ErrKind::Io,
+        CnodeClientError::Timeout(_) => ErrorKind::Timeout,
+        _ => ErrorKind::Io,
     }
 }
 
-fn snode_err_kind(err: &SnodeClientError) -> ErrKind {
+fn snode_status_kind(code: u16) -> Option<ErrorKind> {
+    if code == CODE_SEALED {
+        Some(ErrorKind::Sealed)
+    } else if code == CODE_OFFSET_MISMATCH {
+        Some(ErrorKind::OffsetMismatch)
+    } else {
+        error_kind_from_status(code)
+    }
+}
+
+fn snode_err_kind(err: &SnodeClientError) -> ErrorKind {
     match err {
-        SnodeClientError::Timeout(_) => ErrKind::Timeout,
+        SnodeClientError::Timeout(_) => ErrorKind::Timeout,
         SnodeClientError::Rpc { code, message } => {
-            if *code == CODE_SEALED {
-                ErrKind::Sealed
-            } else if *code == CODE_OFFSET_MISMATCH {
-                ErrKind::Io
-            } else if *code == CODE_NOT_FOUND {
-                ErrKind::NotFound
-            } else {
-                kind_from_message(message)
-            }
+            snode_status_kind(*code).unwrap_or_else(|| kind_from_message(message))
         }
-        SnodeClientError::AllReplicasFailed { last_error, .. } => kind_from_message(last_error),
+        SnodeClientError::AllReplicasFailed {
+            last_status_code,
+            last_error,
+            ..
+        }
+        | SnodeClientError::QuorumNotReached {
+            acked: 0,
+            last_status_code,
+            last_error,
+            ..
+        } => last_status_code
+            .and_then(snode_status_kind)
+            .unwrap_or_else(|| kind_from_message(last_error)),
         SnodeClientError::Cnode(ce) => cnode_err_kind(ce),
-        _ => ErrKind::Io,
+        _ => ErrorKind::Io,
     }
 }
 
-fn fs_err_kind(err: &FsClientError) -> ErrKind {
+fn fs_err_kind(err: &FsClientError) -> ErrorKind {
     match err {
-        FsClientError::NotFound(_) => ErrKind::NotFound,
-        FsClientError::Timeout(_) => ErrKind::Timeout,
+        FsClientError::NotFound(_) => ErrorKind::NotFound,
+        FsClientError::Timeout(_) => ErrorKind::Timeout,
         FsClientError::Snode(se) => snode_err_kind(se),
         FsClientError::Cnode(ce) => cnode_err_kind(ce),
         FsClientError::Rpc { code, message } => {
-            if *code == CODE_SEALED {
-                ErrKind::Sealed
+            if *code == lfsnode::wire::CODE_FILE_SEALED || *code == CODE_SEALED {
+                ErrorKind::Sealed
             } else if *code == CODE_OFFSET_MISMATCH {
-                ErrKind::Io
-            } else if *code == CODE_NOT_FOUND {
-                ErrKind::NotFound
+                ErrorKind::OffsetMismatch
+            } else if *code == lfsnode::wire::CODE_NOT_FOUND || *code == CODE_NOT_FOUND {
+                ErrorKind::NotFound
+            } else if *code == lfsnode::wire::CODE_ALREADY_EXISTS {
+                ErrorKind::AlreadyExists
+            } else if *code == lfsnode::wire::CODE_INVALID_ARG {
+                ErrorKind::InvalidArg
             } else {
                 kind_from_message(message)
             }
         }
         FsClientError::Fs(msg) => kind_from_message(msg),
-        _ => ErrKind::Io,
+        _ => ErrorKind::Io,
     }
 }
 
-fn to_py_err(kind: ErrKind, msg: String) -> PyErr {
+fn to_py_err(kind: ErrorKind, msg: String) -> PyErr {
     match kind {
-        ErrKind::NotFound => MorzeNotFoundError::new_err(msg),
-        ErrKind::AlreadyExists => MorzeAlreadyExistsError::new_err(msg),
-        ErrKind::Sealed => MorzeSealedError::new_err(msg),
-        ErrKind::Timeout => MorzeTimeoutError::new_err(msg),
-        ErrKind::Io => MorzeIoError::new_err(msg),
+        ErrorKind::NotFound => MorzeNotFoundError::new_err(msg),
+        ErrorKind::AlreadyExists => MorzeAlreadyExistsError::new_err(msg),
+        ErrorKind::Sealed => MorzeSealedError::new_err(msg),
+        ErrorKind::OffsetMismatch => MorzeOffsetMismatchError::new_err(msg),
+        ErrorKind::Timeout => MorzeTimeoutError::new_err(msg),
+        ErrorKind::InvalidArg | ErrorKind::Io | ErrorKind::Internal => MorzeIoError::new_err(msg),
     }
 }
 
@@ -615,8 +627,13 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<MorzeAlreadyExistsError>(),
     )?;
     m.add("MorzeSealedError", py.get_type::<MorzeSealedError>())?;
+    m.add(
+        "MorzeOffsetMismatchError",
+        py.get_type::<MorzeOffsetMismatchError>(),
+    )?;
     m.add("MorzeTimeoutError", py.get_type::<MorzeTimeoutError>())?;
     m.add("MorzeIoError", py.get_type::<MorzeIoError>())?;
+    m.add("CODE_OFFSET_MISMATCH", CODE_OFFSET_MISMATCH)?;
     m.add_function(wrap_pyfunction!(rdma_available, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_rdma_available, m)?)?;
     m.add_class::<NativeFsClient>()?;

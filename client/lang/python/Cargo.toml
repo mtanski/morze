@@ -15,10 +15,12 @@ gpu-rdma = ["rdma", "dep:morze-gpu-rdma"]
 
 [dependencies]
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py312"] }
+morze-client-core = { path = "../../core" }
 morze-fs-client = { path = "../../fs" }
 morze-snode-client = { path = "../../snode" }
 morze-cnode-client = { path = "../../cnode" }
 morze-rdma = { path = "../../../blocks/rdma", optional = true }
 morze-gpu-rdma = { path = "../../gpu-rdma", optional = true }
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
-lfsnode = { path = "../../../lfsnode" }
+lfsnode = { package = "morze-lfs-proto", path = "../../../proto/lfsnode" }
+shinkansen = { path = "../../../shinkansen" }

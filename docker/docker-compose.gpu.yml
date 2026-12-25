@@ -138,7 +138,6 @@ services:
       MORZE_ANCHOR: /cluster/anchor.json
       MORZE_EXPECT_SNODES: "1"
       MORZE_LFSNODE_ADDR: "172.32.0.31:8001"
-      MORZE_FFI_LIB: /usr/local/bin/libmorze_ffi.so
       PYTHONPATH: /opt/morze/python
       LD_LIBRARY_PATH: /usr/local/bin
     volumes:
@@ -152,6 +151,12 @@ services:
       - -c
       - |
         set -eu
+        mkdir -p /tmp/pypath
+        cp -r /opt/morze/python/morze /tmp/pypath/morze
+        if [ -f /usr/local/bin/lib_native.so ] && ! ls /tmp/pypath/morze/_native*.so >/dev/null 2>&1; then
+          ln -s /usr/local/bin/lib_native.so /tmp/pypath/morze/_native.abi3.so
+        fi
+        export PYTHONPATH=/tmp/pypath
         python3 -m pip install --no-cache-dir --quiet pytest
         exec pytest -m gpu -v
     networks:

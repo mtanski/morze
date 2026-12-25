@@ -23,7 +23,7 @@ def _first_ib_device() -> str | None:
 
 
 @pytest.mark.rdma
-def test_rdma_device_and_ffi(cluster_ready: Path) -> None:
+def test_rdma_device_and_native(cluster_ready: Path) -> None:
     uverbs = Path("/dev/infiniband/uverbs0")
     if not uverbs.exists():
         pytest.skip(
@@ -32,8 +32,8 @@ def test_rdma_device_and_ffi(cluster_ready: Path) -> None:
         )
 
     assert rdma_available(), (
-        "libmorze_ffi.so reports rdma_available() == False; "
-        "build morze-ffi with --features rdma"
+        "morze._native reports rdma_available() == False; "
+        "build morze-py with --features rdma"
     )
 
     ib_dev = _first_ib_device()

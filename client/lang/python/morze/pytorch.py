@@ -14,8 +14,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from ._ffi import MORZE_ERR_ALREADY_EXISTS
-from .client import MorzeError, PathLikeStr, _fspath_str
+from .client import MORZE_ERR_ALREADY_EXISTS, MorzeError, PathLikeStr, _fspath_str
 from .gpu import _validate_tensor
 
 FORMAT_V1 = "morze-tensor-ckpt-v1"

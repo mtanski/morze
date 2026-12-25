@@ -1,20 +1,18 @@
-"""Unit tests for the Morze Python client (PyO3 native backend and ctypes fallback)."""
+"""Unit tests for the Morze Python client (PyO3-only native backend)."""
 
-import ctypes
 import os
 import pathlib
 import py_compile
-import tempfile
 import unittest
 from unittest import mock
 
 import morze
-from morze import _ffi
 from morze.client import (
-    _as_u8_ptr,
-    _as_writable_u8_ptr,
-    _encode_path,
+    MORZE_ERR_ALREADY_EXISTS,
+    MORZE_ERR_NOT_FOUND,
+    MORZE_ERR_OFFSET_MISMATCH,
     _fspath_str,
+    _native_error_to_morze,
 )
 from morze.gpu import _resolve_stream, _validate_ptr, _validate_tensor
 from morze.pytorch import FORMAT_V1, load_state_dict, save_state_dict
@@ -168,9 +166,14 @@ class _FakeNativeNotFoundError(_FakeNativeError):
     pass
 
 
+class _FakeNativeOffsetMismatchError(_FakeNativeError):
+    pass
+
+
 class _FakeNativeMod:
     MorzeError = _FakeNativeError
     MorzeNotFoundError = _FakeNativeNotFoundError
+    MorzeOffsetMismatchError = _FakeNativeOffsetMismatchError
 
     class NativeFsClient:
         @staticmethod
@@ -184,21 +187,22 @@ class TestMorzePythonClient(unittest.TestCase):
             "FsClient",
             "MorzeReadFile",
             "MorzeWriteFile",
-            "SnodeClient",
             "GpuFsClient",
             "GpuRdmaMode",
             "MorzeError",
             "rdma_available",
             "gpu_rdma_available",
+            "using_pyo3",
         }
         self.assertTrue(expected.issubset(set(morze.__all__)))
         for name in expected:
             self.assertTrue(hasattr(morze, name), f"missing export: {name}")
+        self.assertFalse(hasattr(morze, "_ffi"))
 
     def test_py_compile_all_sources(self) -> None:
         pkg_root = pathlib.Path(__file__).resolve().parents[1]
         py_files = sorted(pkg_root.rglob("*.py"))
-        self.assertGreaterEqual(len(py_files), 6)
+        self.assertGreaterEqual(len(py_files), 5)
         for path in py_files:
             py_compile.compile(str(path), doraise=True)
 
@@ -211,72 +215,28 @@ class TestMorzePythonClient(unittest.TestCase):
     def test_pathlike_helpers(self) -> None:
         p = pathlib.Path("/tmp/morze/anchor.json")
         self.assertEqual(_fspath_str(p, "anchor_path"), str(p))
-        self.assertEqual(_encode_path(p, "path"), str(p).encode("utf-8"))
-        self.assertEqual(_encode_path("/a/b", "path"), b"/a/b")
         with self.assertRaises(ValueError):
-            _encode_path("/bad\x00path", "path")
+            _fspath_str("/bad\x00path", "path")
         with self.assertRaises(TypeError):
-            _encode_path(_BytesPathLike(), "path")  # type: ignore[arg-type]
+            _fspath_str(_BytesPathLike(), "path")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            _encode_path(123, "path")  # type: ignore[arg-type]
+            _fspath_str(123, "path")  # type: ignore[arg-type]
 
-    def test_buffer_helpers(self) -> None:
-        # bytes with embedded NUL
-        raw_bytes = b"a\x00bc"
-        ptr, length, _keep = _as_u8_ptr(raw_bytes)
-        self.assertEqual(length, 4)
-        self.assertEqual(ctypes.string_at(ptr, length), raw_bytes)
-
-        # writable bytearray zero-copy
-        ba = bytearray(b"hello")
-        ptr, length, keep = _as_u8_ptr(ba)
-        self.assertEqual(length, 5)
-        self.assertEqual(ctypes.string_at(ptr, length), b"hello")
-        ba[0] = ord("H")
-        self.assertEqual(ctypes.string_at(ptr, length), b"Hello")
-        del keep
-
-        # contiguous memoryview
-        mv = memoryview(ba)
-        ptr, length, keep = _as_u8_ptr(mv)
-        self.assertEqual(length, 5)
-        self.assertEqual(ctypes.string_at(ptr, length), b"Hello")
-        del keep
-
-        # non-contiguous memoryview fallback
-        nc = memoryview(bytearray(b"a0b1c2"))[::2]
-        self.assertFalse(nc.c_contiguous)
-        ptr, length, _keep = _as_u8_ptr(nc)
-        self.assertEqual(length, 3)
-        self.assertEqual(ctypes.string_at(ptr, length), b"abc")
-
-        # empty buffer
-        ptr, length, _keep = _as_u8_ptr(b"")
-        self.assertEqual(length, 0)
-        self.assertIsNotNone(ptr)
-
-        # writable buffer helper
-        dst = bytearray(4)
-        wptr, wlen, _wkeep = _as_writable_u8_ptr(dst)
-        self.assertEqual(wlen, 4)
-        ctypes.memmove(wptr, b"WXYZ", 4)
-        self.assertEqual(bytes(dst), b"WXYZ")
-        with self.assertRaises(TypeError):
-            _as_writable_u8_ptr(b"readonly")
-        with self.assertRaises(BufferError):
-            _as_writable_u8_ptr(nc)
+    def test_offset_mismatch_error_mapping(self) -> None:
+        with mock.patch("morze.client._native_mod", _FakeNativeMod):
+            err = _native_error_to_morze(_FakeNativeOffsetMismatchError("offset mismatch"))
+            self.assertEqual(err.code, MORZE_ERR_OFFSET_MISMATCH)
 
     def test_fs_open_rejects_invalid_mode(self) -> None:
-        fs = morze.FsClient(handle=1, lib=_ffi.load_library() if _ffi.library_available() else None)
-        # Prevent __del__ from passing fake handle 1 into morze_fs_close.
-        fs._handle = None
+        fake = _FakeNativeFsClient()
+        fs = morze.FsClient(_native_client=fake)
         with self.assertRaises(ValueError):
             fs.open("/foo", mode="r+")
 
     def test_fs_client_native_backend_operations(self) -> None:
         fake = _FakeNativeFsClient()
         with mock.patch("morze.client._native_mod", _FakeNativeMod):
-            fs = morze.FsClient(0, _native_client=fake)
+            fs = morze.FsClient(_native_client=fake)
             with fs:
                 fs.enable_rdma("mlx5_0", gid_index=3, threshold_bytes=4096)
                 self.assertEqual(fake.rdma_calls, [("mlx5_0", 3, 4096)])
@@ -314,50 +274,28 @@ class TestMorzePythonClient(unittest.TestCase):
                     self.assertEqual(rf.seek(-3, os.SEEK_END), 13)
                     self.assertEqual(rf.read(), b"def")
 
-                # ctypes-only methods raise MorzeError cleanly.
-                with self.assertRaises(morze.MorzeError):
-                    fs.fsck()
-
                 fs.unlink("/dir/a.bin")
                 with self.assertRaises(morze.MorzeError) as ctx:
                     fs.unlink("/dir/a.bin")
-                self.assertEqual(ctx.exception.code, _ffi.MORZE_ERR_NOT_FOUND)
+                self.assertEqual(ctx.exception.code, MORZE_ERR_NOT_FOUND)
                 fs.rmdir("/dir")
 
             self.assertTrue(fake.closed)
             with self.assertRaises(morze.MorzeError):
                 fs.read_file("/dir/a.bin")
 
-    def test_fs_open_anchor_prefers_native(self) -> None:
+    def test_fs_open_anchor_uses_native(self) -> None:
         with mock.patch("morze.client._native_mod", _FakeNativeMod):
             with morze.FsClient.open_anchor("/tmp/fake-anchor.json") as fs:
                 self.assertIsNotNone(fs._native_client)
                 self.assertEqual(fs.listdir("/"), [])
 
-    def test_fs_ctypes_listdir_and_readdir_return_str_list(self) -> None:
-        class _FakeLib:
-            def morze_fs_readdir_json(
-                self, handle: int, path: bytes, out_ptr: object
-            ) -> int:
-                return _ffi.MORZE_OK
-
-        fs = morze.FsClient(handle=1, lib=_FakeLib())  # type: ignore[arg-type]
-        fs._handle = 1
-        try:
-            with mock.patch(
-                "morze.client.take_bytes",
-                return_value=b'[["a.bin", 2], ["b.bin", 3]]',
-            ):
-                self.assertEqual(fs.listdir("/dir"), ["a.bin", "b.bin"])
-                self.assertEqual(fs.readdir("/dir"), ["a.bin", "b.bin"])
-            with mock.patch(
-                "morze.client.take_bytes",
-                return_value=b'["x", "y"]',
-            ):
-                self.assertEqual(fs.listdir("/dir"), ["x", "y"])
-                self.assertEqual(fs.readdir("/dir"), ["x", "y"])
-        finally:
-            fs._handle = None
+    def test_fs_open_anchor_requires_native(self) -> None:
+        with mock.patch("morze.client._native_mod", None):
+            with self.assertRaises(morze.MorzeError):
+                morze.FsClient.open_anchor("/tmp/fake-anchor.json")
+            self.assertFalse(morze.rdma_available())
+            self.assertFalse(morze.gpu_rdma_available())
 
     def test_validate_tensor_valid(self) -> None:
         t = _FakeTensor(ptr=0xDEADBEEF, numel=8, element_size=4, is_cuda=True)
@@ -397,71 +335,14 @@ class TestMorzePythonClient(unittest.TestCase):
         self.assertEqual(_resolve_stream(42), 42)
         self.assertEqual(_resolve_stream(_FakeStream(99)), 99)
 
-    def test_gpu_open_anchor_error_paths(self) -> None:
-        if not _ffi.library_available():
-            self.skipTest("libmorze_ffi.so is not built")
-
-        # Missing anchor file cleanly raises MorzeError.
-        missing = pathlib.Path("/nonexistent/morze_missing_anchor.json")
-        with self.assertRaises(morze.MorzeError):
-            morze.GpuFsClient.open_anchor(missing)
-
-        # Invalid anchor JSON calls morze_gpu_fs_open(json, rdma_dev, mode) and
-        # cleanly raises MorzeError instead of AttributeError or crashing.
-        with tempfile.TemporaryDirectory() as tmp:
-            bad_anchor = pathlib.Path(tmp) / "bad_anchor.json"
-            bad_anchor.write_text("{not valid json", encoding="utf-8")
-            with self.assertRaises(morze.MorzeError):
-                morze.GpuFsClient.open_anchor(
-                    bad_anchor,
-                    rdma_dev=None,
-                    mode=morze.GpuRdmaMode.STRICT,
-                )
-            with self.assertRaises(morze.MorzeError):
-                morze.GpuFsClient.open_anchor(
-                    str(bad_anchor),
-                    rdma_dev="mlx5_0",
-                    mode=morze.GpuRdmaMode.ALLOW_HOST_STAGING,
-                )
-
-    def test_release_lib_exports_all_rdma_and_gpu_symbols(self) -> None:
-        if not _ffi.library_available():
-            self.skipTest("libmorze_ffi.so is not built")
-        lib = _ffi.load_library()
-        required_symbols = (
-            "morze_rdma_available",
-            "morze_gpu_rdma_available",
-            "morze_fs_enable_rdma",
-            "morze_snode_enable_rdma",
-            "morze_gpu_fs_open",
-            "morze_gpu_fs_free",
-            "morze_gpu_fs_read_into_ptr",
-            "morze_gpu_fs_write_from_ptr",
-            "morze_gpu_fs_append_from_ptr",
-        )
-        for sym in required_symbols:
-            self.assertTrue(
-                hasattr(lib, sym),
-                f"libmorze_ffi.so is missing expected symbol: {sym}",
-            )
-
-    def test_ffi_capability_queries_when_library_present(self) -> None:
-        if not _ffi.library_available():
-            self.skipTest("libmorze_ffi.so is not built")
-        lib = _ffi.load_library()
-        self.assertIsInstance(morze.rdma_available(), bool)
-        self.assertIsInstance(morze.gpu_rdma_available(), bool)
-        # Verify morze_last_error is callable and returns a string.
-        self.assertIsInstance(_ffi.last_error(lib), str)
-
     def test_gpu_append_from_tensor_wraps_append_from_ptr(self) -> None:
-        gpu = morze.GpuFsClient(handle=1, lib=object())  # type: ignore[arg-type]
-        gpu._handle = None
+        gpu = morze.GpuFsClient(_native_client=object())
         tensor = _FakeTensor(ptr=0x4000, numel=10, element_size=2, is_cuda=True)
         with mock.patch.object(gpu, "append_from_ptr", return_value=20) as m:
             res = gpu.append_from_tensor("/ckpt/weights.bin", tensor, stream=7)
         self.assertEqual(res, 20)
         m.assert_called_once_with("/ckpt/weights.bin", 0x4000, 20, stream=7)
+        gpu._native_client = None
 
     def test_pytorch_save_and_load_state_dict(self) -> None:
         import json
@@ -476,7 +357,7 @@ class TestMorzePythonClient(unittest.TestCase):
                 self.mkdir_calls.append(path)
                 if path in self.dirs:
                     raise morze.MorzeError(
-                        "already exists", code=_ffi.MORZE_ERR_ALREADY_EXISTS
+                        "already exists", code=MORZE_ERR_ALREADY_EXISTS
                     )
                 self.dirs.add(path)
                 return 1

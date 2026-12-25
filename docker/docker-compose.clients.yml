@@ -8,7 +8,8 @@
 # Host release binaries and client sources are bind-mounted read-only.
 # Build host artifacts first:
 #   cargo build --release -p cnode -p snode -p lfsnode -p morze-ctl
-#   cargo build --release --manifest-path client/lang/ffi/Cargo.toml
+#   cargo build --release -p morze-py
+#   cargo build --release -p morze-ffi   # C++-only FFI library
 
 x-morze-common: &morze-common
   image: morze-cluster:local
@@ -180,6 +181,7 @@ services:
       MORZE_ANCHOR: /cluster/anchor.json
       MORZE_EXPECT_SNODES: "3"
       MORZE_LFSNODE_ADDR: "172.31.0.31:8001"
+      # C++-only FFI library (used by cpp_smoke.cpp; Python uses PyO3 morze._native).
       MORZE_FFI_LIB: /usr/local/bin/libmorze_ffi.so
       PYTHONPATH: /opt/morze/python
       LD_LIBRARY_PATH: /usr/local/bin
@@ -197,7 +199,18 @@ services:
       - snode-2-data:/snode-data/snode-2:ro
       - snode-3-data:/snode-data/snode-3:ro
     working_dir: /tests
-    command: ["pytest", "-m", "clients", "-v"]
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        mkdir -p /tmp/pypath
+        cp -r /opt/morze/python/morze /tmp/pypath/morze
+        if [ -f /usr/local/bin/lib_native.so ] && ! ls /tmp/pypath/morze/_native*.so >/dev/null 2>&1; then
+          ln -s /usr/local/bin/lib_native.so /tmp/pypath/morze/_native.abi3.so
+        fi
+        export PYTHONPATH=/tmp/pypath
+        exec pytest -m clients -v
     networks:
       morze-clients:
         ipv4_address: 172.31.0.50

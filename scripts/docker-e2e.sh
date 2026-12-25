@@ -47,23 +47,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ensure_binary() {
-    local bin="$1"
-    local manifest="$2"
-    if [[ ! -x "$BIN_DIR/$bin" ]]; then
-        log "Building missing release binary: $bin"
+ensure_all_binaries() {
+    local missing=0
+    local bin
+    for bin in cnode snode lfsnode rnode morze-ctl; do
+        if [[ ! -x "$BIN_DIR/$bin" ]]; then
+            missing=1
+            break
+        fi
+    done
+    if (( missing )); then
+        log "Building missing release binaries: cnode, snode, lfsnode, rnode, morze-ctl"
         BINDGEN_EXTRA_CLANG_ARGS="-I/usr/lib/gcc/x86_64-linux-gnu/15/include" \
             CARGO_TARGET_DIR="$ROOT/target" \
-            cargo build --release --manifest-path "$ROOT/$manifest" --bin "$bin"
+            cargo build --release -p cnode -p snode -p lfsnode -p rnode -p morze-ctl
     fi
-}
-
-ensure_all_binaries() {
-    ensure_binary "cnode" "cnode/Cargo.toml"
-    ensure_binary "snode" "snode/Cargo.toml"
-    ensure_binary "lfsnode" "lfsnode/Cargo.toml"
-    ensure_binary "rnode" "rnode/Cargo.toml"
-    ensure_binary "morze-ctl" "client/Cargo.toml"
 }
 
 ctl() {

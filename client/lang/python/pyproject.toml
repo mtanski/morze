@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "morze"
 version = "0.1.0"
-description = "Python client for Morze LFS with native PyO3 extension and ctypes fallback"
+description = "Python client for Morze LFS backed by native PyO3 extension"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

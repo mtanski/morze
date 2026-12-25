@@ -391,7 +391,7 @@ ensure_binaries() {
     [ "$missing" -eq 0 ] && return 0
     echo "build: cargo build --release (snode, snode-bench, snode-fsck)"
     local log="$RUN_DIR/build.log"
-    if ! cargo build --release --manifest-path snode/Cargo.toml \
+    if ! cargo build --release -p snode \
             --bin snode --bin snode-bench --bin snode-fsck \
             >"$log" 2>&1; then
         if grep -q 'os error 122' "$log"; then

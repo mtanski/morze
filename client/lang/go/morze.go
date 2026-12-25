@@ -45,6 +45,22 @@ const (
 	KindFile uint8 = C.MORZE_KIND_FILE
 )
 
+// GPUDirect RDMA modes matching MORZE_GPU_RDMA_*.
+const (
+	GpuRdmaStrict           uint8 = C.MORZE_GPU_RDMA_STRICT
+	GpuRdmaAllowHostStaging uint8 = C.MORZE_GPU_RDMA_ALLOW_HOST_STAGING
+)
+
+// RdmaAvailable reports whether libmorze_ffi was built with RDMA support.
+func RdmaAvailable() bool {
+	return C.morze_rdma_available() != 0
+}
+
+// GpuRdmaAvailable reports whether libmorze_ffi supports GPUDirect RDMA.
+func GpuRdmaAvailable() bool {
+	return C.morze_gpu_rdma_available() != 0
+}
+
 // Error wraps a non-OK status code and the thread-local error message from libmorze_ffi.
 type Error struct {
 	Code    int32
@@ -517,6 +533,129 @@ func (c *FsClient) ReconcileOpenTail(path string) (uint64, error) {
 	return uint64(outSize), nil
 }
 
+// ReadInto reads the file at path into dst and returns the number of bytes read.
+func (c *FsClient) ReadInto(path string, dst []byte) (int, error) {
+	if c == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outLen C.size_t
+	rc := int32(C.morze_fs_read_into(c.ptr, cpath, bytePtr(dst), C.size_t(len(dst)), &outLen))
+	runtime.KeepAlive(dst)
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return int(outLen), nil
+}
+
+// ReadRange reads up to len(dst) bytes from path starting at offset.
+func (c *FsClient) ReadRange(path string, offset uint64, dst []byte) (int, error) {
+	if c == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outRead C.size_t
+	rc := int32(C.morze_fs_read_range(c.ptr, cpath, C.uint64_t(offset), bytePtr(dst), C.size_t(len(dst)), &outRead))
+	runtime.KeepAlive(dst)
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return int(outRead), nil
+}
+
+// LockFile acquires an advisory lease lock on path and returns the lease epoch.
+func (c *FsClient) LockFile(path string, ownerID, ttlMS uint64) (uint64, error) {
+	if c == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outEpoch C.uint64_t
+	rc := int32(C.morze_fs_lock_file(c.ptr, cpath, C.uint64_t(ownerID), C.uint64_t(ttlMS), &outEpoch))
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return uint64(outEpoch), nil
+}
+
+// UnlockFile releases the advisory lease lock on path owned by ownerID.
+func (c *FsClient) UnlockFile(path string, ownerID uint64) error {
+	if c == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_fs_unlock_file(c.ptr, cpath, C.uint64_t(ownerID)))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// EnableRDMA enables RDMA transport for data transfers above thresholdBytes.
+func (c *FsClient) EnableRDMA(devName string, gidIndex int32, thresholdBytes int) error {
+	if c == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	if thresholdBytes < 0 {
+		return &Error{Code: ErrInvalidArg, Message: "thresholdBytes must be non-negative"}
+	}
+	cdev := C.CString(devName)
+	defer C.free(unsafe.Pointer(cdev))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_fs_enable_rdma(c.ptr, cdev, C.int32_t(gidIndex), C.size_t(thresholdBytes)))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
 // Fsck runs a consistency check across metadata shards.
 func (c *FsClient) Fsck() (FsckReport, error) {
 	if c == nil {
@@ -657,6 +796,389 @@ func (h *AppendHandle) Close() error {
 
 	var outOffset C.uint64_t
 	rc := int32(C.morze_append_close(ptr, fsPtr, &outOffset))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// Free releases the native MorzeAppendHandle without flushing or sealing.
+func (h *AppendHandle) Free() {
+	if h == nil || h.fs == nil {
+		return
+	}
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if h.ptr == nil {
+		return
+	}
+	C.morze_append_free(h.ptr)
+	h.ptr = nil
+}
+
+// ReadHandle wraps a zero-lfsnode-RPC MorzeReadHandle.
+type ReadHandle struct {
+	ptr *C.MorzeReadHandle
+	fs  *FsClient
+}
+
+// OpenRead opens a cached read handle for path.
+func (c *FsClient) OpenRead(path string) (*ReadHandle, error) {
+	if c == nil {
+		return nil, &Error{Code: ErrInvalidArg, Message: "FsClient is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	ptr := C.morze_read_open(c.ptr, cpath)
+	if ptr == nil {
+		return nil, lastError(ErrInternal)
+	}
+	return &ReadHandle{ptr: ptr, fs: c}, nil
+}
+
+// Size returns the cached file size in bytes.
+func (h *ReadHandle) Size() uint64 {
+	if h == nil || h.fs == nil {
+		return 0
+	}
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if h.ptr == nil {
+		return 0
+	}
+	return uint64(C.morze_read_size(h.ptr))
+}
+
+// ReadAt reads up to len(dst) bytes starting at offset without lfsnode RPCs.
+func (h *ReadHandle) ReadAt(dst []byte, offset uint64) (int, error) {
+	if h == nil || h.fs == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "ReadHandle is closed"}
+	}
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if h.ptr == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "ReadHandle is closed"}
+	}
+	if err := h.fs.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outRead C.size_t
+	rc := int32(C.morze_read_at(h.ptr, h.fs.ptr, C.uint64_t(offset), bytePtr(dst), C.size_t(len(dst)), &outRead))
+	runtime.KeepAlive(dst)
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return int(outRead), nil
+}
+
+// Close releases the underlying MorzeReadHandle. Safe to call multiple times.
+func (h *ReadHandle) Close() error {
+	if h == nil || h.fs == nil {
+		return nil
+	}
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if h.ptr == nil {
+		return nil
+	}
+	C.morze_read_close(h.ptr)
+	h.ptr = nil
+	return nil
+}
+
+// FsPool wraps a thread-safe MorzeFsPool handle.
+// Operations hold a read lock so they can run concurrently while Close holds a write lock.
+type FsPool struct {
+	mu  sync.RWMutex
+	ptr *C.MorzeFsPool
+}
+
+// OpenPool opens a thread-safe filesystem client pool from an anchor JSON path.
+func OpenPool(anchorPath string, maxClients int) (*FsPool, error) {
+	if maxClients < 0 {
+		return nil, &Error{Code: ErrInvalidArg, Message: "maxClients must be non-negative"}
+	}
+	cpath := C.CString(anchorPath)
+	defer C.free(unsafe.Pointer(cpath))
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var ptr *C.MorzeFsPool
+	rc := int32(C.morze_pool_open(cpath, C.size_t(maxClients), &ptr))
+	if rc != OK {
+		return nil, lastError(rc)
+	}
+	if ptr == nil {
+		return nil, lastError(ErrInternal)
+	}
+	return &FsPool{ptr: ptr}, nil
+}
+
+func (p *FsPool) checkOpenRLocked() error {
+	if p.ptr == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	return nil
+}
+
+// Close releases the underlying MorzeFsPool handle. Safe to call multiple times.
+func (p *FsPool) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ptr == nil {
+		return nil
+	}
+	C.morze_pool_close(p.ptr)
+	p.ptr = nil
+	return nil
+}
+
+// ReadRange reads up to len(dst) bytes from path starting at offset.
+func (p *FsPool) ReadRange(path string, offset uint64, dst []byte) (int, error) {
+	if p == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outRead C.size_t
+	rc := int32(C.morze_pool_read_range(p.ptr, cpath, C.uint64_t(offset), bytePtr(dst), C.size_t(len(dst)), &outRead))
+	runtime.KeepAlive(dst)
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return int(outRead), nil
+}
+
+// PutFile writes data to path using the pool.
+func (p *FsPool) PutFile(path string, data []byte) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_put_file(p.ptr, cpath, bytePtr(data), C.size_t(len(data))))
+	runtime.KeepAlive(data)
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// PutFileEC writes an erasure-coded file to path using the pool.
+func (p *FsPool) PutFileEC(path string, data []byte, k, m uint8, stripeUnit uint32) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_put_file_ec(
+		p.ptr,
+		cpath,
+		bytePtr(data),
+		C.size_t(len(data)),
+		C.uint8_t(k),
+		C.uint8_t(m),
+		C.uint32_t(stripeUnit),
+	))
+	runtime.KeepAlive(data)
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// MkdirP creates path and any missing parent directories.
+func (p *FsPool) MkdirP(path string) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_mkdir_p(p.ptr, cpath))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// Unlink removes the file at path.
+func (p *FsPool) Unlink(path string) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_unlink(p.ptr, cpath))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// Rename renames src to dst.
+func (p *FsPool) Rename(src, dst string) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	csrc := C.CString(src)
+	defer C.free(unsafe.Pointer(csrc))
+	cdst := C.CString(dst)
+	defer C.free(unsafe.Pointer(cdst))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_rename(p.ptr, csrc, cdst))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// Stat returns metadata for path.
+func (p *FsPool) Stat(path string) (Stat, error) {
+	if p == nil {
+		return Stat{}, &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return Stat{}, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var cs C.MorzeStat
+	rc := int32(C.morze_pool_stat(p.ptr, cpath, &cs))
+	if rc != OK {
+		return Stat{}, lastError(rc)
+	}
+	return Stat{
+		Inode:   uint64(cs.inode),
+		Kind:    uint8(cs.kind),
+		UID:     uint32(cs.uid),
+		GID:     uint32(cs.gid),
+		Mode:    uint16(cs.mode),
+		Size:    uint64(cs.size),
+		CtimeMS: uint64(cs.ctime_ms),
+		MtimeMS: uint64(cs.mtime_ms),
+	}, nil
+}
+
+// Readdir lists entries in the directory at path.
+func (p *FsPool) Readdir(path string) ([]DirEntry, error) {
+	if p == nil {
+		return nil, &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return nil, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var out C.MorzeBytes
+	rc := int32(C.morze_pool_readdir(p.ptr, cpath, &out))
+	if rc != OK {
+		return nil, lastError(rc)
+	}
+	raw, err := takeBytes(out)
+	if err != nil {
+		return nil, err
+	}
+	return decodeDirEntries(raw)
+}
+
+// ReencodeFile re-encodes an existing file using erasure coding parameters (k, m, stripeUnit).
+func (p *FsPool) ReencodeFile(path string, k, m uint8, stripeUnit uint32) error {
+	if p == nil {
+		return &Error{Code: ErrInvalidArg, Message: "FsPool is closed"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err := p.checkOpenRLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_pool_reencode_file(p.ptr, cpath, C.uint8_t(k), C.uint8_t(m), C.uint32_t(stripeUnit)))
 	if rc != OK {
 		return lastError(rc)
 	}
@@ -854,4 +1376,183 @@ func (sc *SnodeClient) Delete(poolID uint32, chunkLo, chunkHi uint64, repN, repW
 		return lastError(rc)
 	}
 	return nil
+}
+
+// EnableRDMA enables RDMA transport for chunk transfers above thresholdBytes.
+func (sc *SnodeClient) EnableRDMA(devName string, gidIndex int32, thresholdBytes int) error {
+	if sc == nil {
+		return &Error{Code: ErrInvalidArg, Message: "SnodeClient is closed"}
+	}
+	if thresholdBytes < 0 {
+		return &Error{Code: ErrInvalidArg, Message: "thresholdBytes must be non-negative"}
+	}
+	cdev := C.CString(devName)
+	defer C.free(unsafe.Pointer(cdev))
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if err := sc.checkOpenLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_snode_enable_rdma(sc.ptr, cdev, C.int32_t(gidIndex), C.size_t(thresholdBytes)))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// GpuFsClient wraps a MorzeGpuFsClient handle for GPUDirect RDMA transfers.
+// All methods (including Close) are serialized by mu because libmorze_ffi
+// handles are not thread-safe.
+type GpuFsClient struct {
+	mu  sync.Mutex
+	ptr *C.MorzeGpuFsClient
+}
+
+// OpenGpuFs creates a GpuFsClient from an anchor JSON string.
+// If rdmaDev is empty, NULL is passed to morze_gpu_fs_open.
+func OpenGpuFs(anchorJSON, rdmaDev string, gpuMode uint8) (*GpuFsClient, error) {
+	canchor := C.CString(anchorJSON)
+	defer C.free(unsafe.Pointer(canchor))
+
+	var cdev *C.char
+	if rdmaDev != "" {
+		cdev = C.CString(rdmaDev)
+		defer C.free(unsafe.Pointer(cdev))
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	ptr := C.morze_gpu_fs_open(canchor, cdev, C.uint8_t(gpuMode))
+	if ptr == nil {
+		return nil, lastError(ErrInternal)
+	}
+	return &GpuFsClient{ptr: ptr}, nil
+}
+
+func (g *GpuFsClient) checkOpenLocked() error {
+	if g.ptr == nil {
+		return &Error{Code: ErrInvalidArg, Message: "GpuFsClient is closed"}
+	}
+	return nil
+}
+
+// Close releases the underlying MorzeGpuFsClient handle. Safe to call multiple times.
+func (g *GpuFsClient) Close() error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ptr == nil {
+		return nil
+	}
+	C.morze_gpu_fs_free(g.ptr)
+	g.ptr = nil
+	return nil
+}
+
+// ReadIntoPtr reads up to length bytes from path at offset into gpuDevPtr.
+func (g *GpuFsClient) ReadIntoPtr(path string, offset uint64, length int, gpuDevPtr, cudaStream unsafe.Pointer) (int, error) {
+	if g == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "GpuFsClient is closed"}
+	}
+	if length < 0 {
+		return 0, &Error{Code: ErrInvalidArg, Message: "length must be non-negative"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outRead C.size_t
+	rc := int32(C.morze_gpu_fs_read_into_ptr(
+		g.ptr,
+		cpath,
+		C.uint64_t(offset),
+		C.size_t(length),
+		gpuDevPtr,
+		cudaStream,
+		&outRead,
+	))
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return int(outRead), nil
+}
+
+// WriteFromPtr writes length bytes from gpuDevPtr to path.
+func (g *GpuFsClient) WriteFromPtr(path string, gpuDevPtr unsafe.Pointer, length int, cudaStream unsafe.Pointer) error {
+	if g == nil {
+		return &Error{Code: ErrInvalidArg, Message: "GpuFsClient is closed"}
+	}
+	if length < 0 {
+		return &Error{Code: ErrInvalidArg, Message: "length must be non-negative"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.checkOpenLocked(); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	rc := int32(C.morze_gpu_fs_write_from_ptr(
+		g.ptr,
+		cpath,
+		gpuDevPtr,
+		C.size_t(length),
+		cudaStream,
+	))
+	if rc != OK {
+		return lastError(rc)
+	}
+	return nil
+}
+
+// AppendFromPtr appends length bytes from gpuDevPtr to path and returns the new file size.
+func (g *GpuFsClient) AppendFromPtr(path string, gpuDevPtr unsafe.Pointer, length int, cudaStream unsafe.Pointer) (uint64, error) {
+	if g == nil {
+		return 0, &Error{Code: ErrInvalidArg, Message: "GpuFsClient is closed"}
+	}
+	if length < 0 {
+		return 0, &Error{Code: ErrInvalidArg, Message: "length must be non-negative"}
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var outNewSize C.uint64_t
+	rc := int32(C.morze_gpu_fs_append_from_ptr(
+		g.ptr,
+		cpath,
+		gpuDevPtr,
+		C.size_t(length),
+		cudaStream,
+		&outNewSize,
+	))
+	if rc != OK {
+		return 0, lastError(rc)
+	}
+	return uint64(outNewSize), nil
 }

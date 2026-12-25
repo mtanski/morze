@@ -11,11 +11,11 @@ use cnode::map::ProtectionSpec;
 use cnode::wire::{Anchor, AnchorPeer};
 use cnode::ChunkId;
 use lfsnode::model::{AppendCommitMode, InodeKind};
+use morze_client_core::{error_kind_from_status, ErrorKind};
 use morze_cnode_client::CnodeClientError;
 use morze_fs_client::{AppendHandle, AppendOpts, FsClient, FsClientError, FsClientPool, ReadHandle};
 use morze_snode_client::{SnodeClient, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED};
-
-const CODE_NOT_FOUND: u16 = 0x0ff8; // shinkansen::rpc::dispatch::CODE_NOT_FOUND
+use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 
 pub const MORZE_OK: i32 = 0;
 pub const MORZE_ERR_INVALID_ARG: i32 = 1;
@@ -289,47 +289,71 @@ fn parse_peers_csv(peers_csv: &str) -> Result<Anchor, String> {
     })
 }
 
+fn error_kind_to_code(kind: ErrorKind) -> i32 {
+    match kind {
+        ErrorKind::InvalidArg => MORZE_ERR_INVALID_ARG,
+        ErrorKind::NotFound => MORZE_ERR_NOT_FOUND,
+        ErrorKind::AlreadyExists => MORZE_ERR_ALREADY_EXISTS,
+        ErrorKind::Sealed => MORZE_ERR_SEALED,
+        ErrorKind::OffsetMismatch => MORZE_ERR_OFFSET_MISMATCH,
+        ErrorKind::Timeout => MORZE_ERR_TIMEOUT,
+        ErrorKind::Io => MORZE_ERR_IO,
+        ErrorKind::Internal => MORZE_ERR_INTERNAL,
+    }
+}
+
 fn map_snode_err(err: &SnodeClientError) -> i32 {
     match err {
-        SnodeClientError::Timeout(_) => MORZE_ERR_TIMEOUT,
+        SnodeClientError::Timeout(_) => error_kind_to_code(ErrorKind::Timeout),
         SnodeClientError::Rpc { code, message } => {
             if *code == CODE_SEALED {
-                MORZE_ERR_SEALED
+                error_kind_to_code(ErrorKind::Sealed)
             } else if *code == CODE_OFFSET_MISMATCH {
-                MORZE_ERR_OFFSET_MISMATCH
-            } else if *code == CODE_NOT_FOUND
-                || message.to_ascii_lowercase().contains("not found")
-            {
-                MORZE_ERR_NOT_FOUND
+                error_kind_to_code(ErrorKind::OffsetMismatch)
+            } else if let Some(kind) = error_kind_from_status(*code) {
+                error_kind_to_code(kind)
             } else if message.to_ascii_lowercase().contains("already exists") {
-                MORZE_ERR_ALREADY_EXISTS
+                error_kind_to_code(ErrorKind::AlreadyExists)
             } else {
-                MORZE_ERR_IO
+                error_kind_to_code(ErrorKind::Io)
             }
         }
-        SnodeClientError::AllReplicasFailed { last_error, .. } => {
-            let lower = last_error.to_ascii_lowercase();
-            if lower.contains("not found")
-                || lower.contains("0xff8")
-                || lower.contains("0x0ff8")
-            {
-                MORZE_ERR_NOT_FOUND
-            } else if lower.contains("timed out") {
-                MORZE_ERR_TIMEOUT
+        SnodeClientError::AllReplicasFailed {
+            last_status_code,
+            last_error,
+            ..
+        }
+        | SnodeClientError::QuorumNotReached {
+            acked: 0,
+            last_status_code,
+            last_error,
+            ..
+        } => {
+            if let Some(code) = *last_status_code {
+                if code == CODE_SEALED {
+                    return error_kind_to_code(ErrorKind::Sealed);
+                } else if code == CODE_OFFSET_MISMATCH {
+                    return error_kind_to_code(ErrorKind::OffsetMismatch);
+                } else if let Some(kind) = error_kind_from_status(code) {
+                    return error_kind_to_code(kind);
+                }
+            }
+            if last_error.to_ascii_lowercase().contains("timed out") {
+                error_kind_to_code(ErrorKind::Timeout)
             } else {
-                MORZE_ERR_IO
+                error_kind_to_code(ErrorKind::Io)
             }
         }
         SnodeClientError::Cnode(ce) => map_cnode_err(ce),
         SnodeClientError::Bind { .. }
         | SnodeClientError::Submit(_)
         | SnodeClientError::Handshake(_)
-        | SnodeClientError::QuorumNotReached { .. } => MORZE_ERR_IO,
-        SnodeClientError::InvalidAddr { .. } => MORZE_ERR_INVALID_ARG,
+        | SnodeClientError::QuorumNotReached { .. } => error_kind_to_code(ErrorKind::Io),
+        SnodeClientError::InvalidAddr { .. } => error_kind_to_code(ErrorKind::InvalidArg),
         SnodeClientError::Placement(_)
         | SnodeClientError::Ec(_)
         | SnodeClientError::UnexpectedReply(_)
-        | SnodeClientError::MalformedResponse(_) => MORZE_ERR_INTERNAL,
+        | SnodeClientError::MalformedResponse(_) => error_kind_to_code(ErrorKind::Internal),
     }
 }
 
@@ -357,17 +381,29 @@ fn map_fs_err(err: &FsClientError) -> i32 {
         FsClientError::Snode(se) => map_snode_err(se),
         FsClientError::Cnode(ce) => map_cnode_err(ce),
         FsClientError::Rpc { code, message } => {
-            let lower = message.to_ascii_lowercase();
-            if *code == CODE_SEALED || lower.contains("sealed") {
-                MORZE_ERR_SEALED
-            } else if *code == CODE_OFFSET_MISMATCH || lower.contains("offset mismatch") {
-                MORZE_ERR_OFFSET_MISMATCH
-            } else if lower.contains("not found") {
-                MORZE_ERR_NOT_FOUND
-            } else if lower.contains("already exists") {
-                MORZE_ERR_ALREADY_EXISTS
+            if *code == lfsnode::wire::CODE_FILE_SEALED || *code == CODE_SEALED {
+                error_kind_to_code(ErrorKind::Sealed)
+            } else if *code == CODE_OFFSET_MISMATCH {
+                error_kind_to_code(ErrorKind::OffsetMismatch)
+            } else if *code == lfsnode::wire::CODE_NOT_FOUND || *code == CODE_NOT_FOUND {
+                error_kind_to_code(ErrorKind::NotFound)
+            } else if *code == lfsnode::wire::CODE_ALREADY_EXISTS {
+                error_kind_to_code(ErrorKind::AlreadyExists)
+            } else if *code == lfsnode::wire::CODE_INVALID_ARG {
+                error_kind_to_code(ErrorKind::InvalidArg)
             } else {
-                MORZE_ERR_IO
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("sealed") {
+                    error_kind_to_code(ErrorKind::Sealed)
+                } else if lower.contains("offset mismatch") {
+                    error_kind_to_code(ErrorKind::OffsetMismatch)
+                } else if lower.contains("not found") {
+                    error_kind_to_code(ErrorKind::NotFound)
+                } else if lower.contains("already exists") {
+                    error_kind_to_code(ErrorKind::AlreadyExists)
+                } else {
+                    error_kind_to_code(ErrorKind::Io)
+                }
             }
         }
         FsClientError::Fs(msg) => {

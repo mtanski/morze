@@ -193,7 +193,14 @@ morze-ctl --anchor /cluster/anchor.json fs init --meta-pool 1 || true'
         -v "${vol_snode3}:/snode-data/snode-3:ro" \
         -w /tests \
         "$image" \
-        pytest -o cache_dir=/tmp/pytest_cache -m clients -v || rc=$?
+        sh -c 'set -eu
+mkdir -p /tmp/pypath
+cp -r /opt/morze/python/morze /tmp/pypath/morze
+if [ -f /usr/local/bin/lib_native.so ] && ! ls /tmp/pypath/morze/_native*.so >/dev/null 2>&1; then
+    ln -s /usr/local/bin/lib_native.so /tmp/pypath/morze/_native.abi3.so
+fi
+export PYTHONPATH=/tmp/pypath
+exec pytest -o cache_dir=/tmp/pytest_cache -m clients -v' || rc=$?
 
     if [[ $rc -ne 0 ]]; then
         log "pytest-clients failed (rc=${rc}); dumping service logs"
