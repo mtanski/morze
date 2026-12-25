@@ -19,13 +19,15 @@ use cnode::placement::{
     chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget,
 };
 use cnode::wire::Anchor;
-use morze_client_core::{open_udp_session, poll_call, PollBackoff, RpcCallError};
+use morze_client_core::{
+    bind_mux_bearer, open_mux_session, poll_call, PollBackoff, RpcCallError,
+};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::{
     decode_stripe, encode_stripe, parse_shard_header, reconstruct_missing_shards, EcCodec, EcError,
     RsCodec,
 };
-use shinkansen::bearer::BatchIoUring;
+use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply};
 use thiserror::Error;
@@ -55,7 +57,7 @@ pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 65_507;
 pub(crate) const PLACEMENT_CACHE_CAP: usize = 16_384;
-const MAX_CLIENT_SESSIONS: usize = 256;
+const MAX_CLIENT_SESSIONS: usize = 4096;
 const POLL_CLOCK_STRIDE: usize = 128;
 
 #[derive(Debug, Error)]
@@ -136,7 +138,8 @@ pub(crate) type SessionKey = (SocketAddr, u8);
 pub struct SnodeClient {
     cnode: CnodeClient,
     map: ClusterMap,
-    sessions: HashMap<SessionKey, Session<BatchIoUring>>,
+    mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
+    sessions: HashMap<SessionKey, Session<MuxBearer<BatchIoUring>>>,
     timeout_ms: u64,
     port_per_lane: bool,
     write_seq: u32,
@@ -162,6 +165,7 @@ impl SnodeClient {
         Ok(Self {
             cnode,
             map,
+            mux_bearers: HashMap::new(),
             sessions: HashMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             port_per_lane: false,
@@ -193,6 +197,11 @@ impl SnodeClient {
     pub fn with_port_per_lane(mut self, port_per_lane: bool) -> Self {
         self.port_per_lane = port_per_lane;
         self
+    }
+
+    /// Number of shared `BatchIoUring` bearers currently bound by this client.
+    pub fn shared_bearer_count(&self) -> usize {
+        self.mux_bearers.len()
     }
 
     /// Return the currently cached [`ClusterMap`].
@@ -1591,7 +1600,12 @@ impl SnodeClient {
             };
             self.sessions.remove(&evict);
         }
-        let session = open_session(addr.0, addr.1, self.port_per_lane)?;
+        let session = open_shared_session(
+            &mut self.mux_bearers,
+            addr.0,
+            addr.1,
+            self.port_per_lane,
+        )?;
         self.sessions.insert(addr, session);
         Ok(())
     }
@@ -2211,24 +2225,62 @@ fn route_session_addr(base: SocketAddr, lane_id: u8, port_per_lane: bool) -> Soc
     }
 }
 
-pub(crate) fn open_session(
+pub(crate) fn open_shared_session(
+    mux_bearers: &mut HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
     target: SocketAddr,
     lane_id: u8,
     port_per_lane: bool,
-) -> Result<Session<BatchIoUring>, SnodeClientError> {
+) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
     let dest = route_session_addr(target, lane_id, port_per_lane);
     let bind_addr = morze_client_core::bind_addr_for(dest);
+    let mux = match mux_bearers.entry(bind_addr) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let bearer = bind_mux_bearer(dest, 65_507).map_err(|source| SnodeClientError::Bind {
+                addr: bind_addr,
+                source,
+            })?;
+            e.insert(bearer)
+        }
+    };
     let lane = if port_per_lane {
         None
     } else {
         Some(lane_id as usize)
     };
-    open_udp_session(dest, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, 65_507, lane).map_err(|source| {
-        SnodeClientError::Bind {
-            addr: bind_addr,
-            source,
-        }
-    })
+    Ok(open_mux_session(
+        mux,
+        dest,
+        DEFAULT_MAX_INFLIGHT,
+        DEFAULT_MTU,
+        lane,
+    ))
+}
+
+#[cfg_attr(not(feature = "rdma"), allow(dead_code))]
+pub(crate) fn open_session(
+    target: SocketAddr,
+    lane_id: u8,
+    port_per_lane: bool,
+) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
+    let dest = route_session_addr(target, lane_id, port_per_lane);
+    let bind_addr = morze_client_core::bind_addr_for(dest);
+    let mux = bind_mux_bearer(dest, 65_507).map_err(|source| SnodeClientError::Bind {
+        addr: bind_addr,
+        source,
+    })?;
+    let lane = if port_per_lane {
+        None
+    } else {
+        Some(lane_id as usize)
+    };
+    Ok(open_mux_session(
+        &mux,
+        dest,
+        DEFAULT_MAX_INFLIGHT,
+        DEFAULT_MTU,
+        lane,
+    ))
 }
 
 pub(crate) fn initial_write_seq() -> u32 {
@@ -2549,5 +2601,24 @@ mod tests {
         assert_eq!(first_idx_by_pg.len(), pg_count as usize);
         assert_eq!(client.placement_cache.len(), pg_count as usize);
         assert_eq!(client.placement_cache_index.len(), pg_count as usize);
+    }
+
+    #[test]
+    fn shared_mux_bearer_reuses_one_socket_across_many_peers() {
+        let mut mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>> = HashMap::new();
+        let mut sessions = HashMap::new();
+        for i in 0u16..64 {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 12000 + i).parse().unwrap();
+            let lane = (i % 4) as u8;
+            let session = open_shared_session(&mut mux_bearers, addr, lane, false)
+                .expect("open shared mux session");
+            sessions.insert((addr, lane), session);
+        }
+        assert_eq!(sessions.len(), 64);
+        assert_eq!(
+            mux_bearers.len(),
+            1,
+            "all 64 loopback peers must share a single BatchIoUring socket"
+        );
     }
 }

@@ -26,6 +26,27 @@ pub(super) fn fresh_hello_nonce(peer_key: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A fresh per-boot server `next_session_id` seed matching `lane_id` modulo
+/// `stride` (for `SO_REUSEPORT` cBPF lane steering) and guaranteed non-zero.
+/// Randomizing the starting session id per server incarnation prevents a
+/// restarted server from re-assigning `session_id = 1` and colliding in its
+/// dedup table with stale pre-restart datagrams from a client sharing one
+/// multiplexed UDP socket (`MuxBearer`).
+pub(super) fn fresh_server_session_seed(lane_id: usize, stride: u32) -> u32 {
+    let stride = stride.max(1);
+    let lane_offset = (lane_id as u32) % stride;
+    let mix = ((std::process::id() as u64) << 32) ^ (lane_id as u64);
+    let seed = fresh_hello_nonce(mix) as u32;
+    let max_k = (u32::MAX / stride).max(2);
+    let k = (seed % (max_k - 1)).saturating_add(1);
+    let id = k.wrapping_mul(stride).wrapping_add(lane_offset);
+    if id == 0 {
+        stride.wrapping_add(lane_offset).max(1)
+    } else {
+        id
+    }
+}
+
 /// HELLO resend interval on the poll clock (protocol.md, section
 /// 5): a client that has heard nothing re-offers its nonce this
 /// often until HELLO_ACK lands.

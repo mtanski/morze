@@ -12,11 +12,13 @@
 //! re-HELLOs after a seq wrap keeps its old binding too, so
 //! replies to in-flight requests under the old id still reach it.
 //!
-//! Handshakes serialize through the mux: HELLO_ACK carries no
-//! nonce, so while one slot awaits its ACK, other slots' HELLOs
-//! are swallowed at send (their sessions retry on the 100 ms
-//! handshake clock and pass once the gate clears). The ACK, when
-//! drained, binds its header session id to the awaiting slot.
+//! Handshakes serialize per destination peer through the mux:
+//! HELLO_ACK carries no nonce, so while one slot awaits its ACK
+//! from a given peer, other slots' HELLOs to that same peer are
+//! swallowed at send (their sessions retry on the 100 ms handshake
+//! clock and pass once the gate clears). Handshakes to distinct
+//! peers proceed in parallel. The ACK, when drained, binds its
+//! header session id to the awaiting slot for that source peer.
 //!
 //! Queues are capped (`MUX_QUEUE_CAP` datagrams per slot); overflow
 //! and unroutable datagrams (unknown session, dead slot) are
@@ -72,9 +74,10 @@ struct MuxShared<B: Bearer> {
     /// re-HELLOd slot keeps its old ids so late replies under them
     /// still route (the session matches by full request id).
     by_session: FxHashMap<(B::Peer, u64), usize>,
-    /// The slot whose HELLO is out and whose ACK has not drained
-    /// yet; gates other slots' HELLOs (see module docs).
-    awaiting: Option<usize>,
+    /// Destination peer -> slot whose HELLO is out and whose ACK
+    /// has not drained yet; gates other slots' HELLOs to the same
+    /// peer while allowing distinct peers to handshake in parallel.
+    awaiting: FxHashMap<B::Peer, usize>,
     /// Total queued bytes across slots (the recv-fill signal).
     queued_bytes: usize,
     /// Datagrams dropped: queue overflow, unknown session, dead
@@ -108,7 +111,7 @@ fn route_enqueue<B: Bearer>(
 fn route_datagram<B: Bearer>(
     slots: &mut [Slot<B>],
     by_session: &mut FxHashMap<(B::Peer, u64), usize>,
-    awaiting: &mut Option<usize>,
+    awaiting: &mut FxHashMap<B::Peer, usize>,
     dropped: &mut u64,
     queued_bytes: &mut usize,
     bytes: &[u8],
@@ -120,11 +123,15 @@ fn route_datagram<B: Bearer>(
     }
     let session = datagram_session(bytes);
     if datagram_type(bytes) == FRAME_TYPE_HELLO_ACK {
-        if let Some(slot) = awaiting.take() {
-            by_session.insert((src.clone(), session), slot);
-            route_enqueue(slots, dropped, queued_bytes, slot, bytes, src);
-            return;
+        if crate::rpc::wire::decode_datagram(bytes).is_some() {
+            if let Some(slot) = awaiting.remove(&src) {
+                by_session.insert((src.clone(), session), slot);
+                route_enqueue(slots, dropped, queued_bytes, slot, bytes, src);
+                return;
+            }
         }
+        *dropped += 1;
+        return;
     }
     match by_session.get(&(src.clone(), session)) {
         Some(&slot) => route_enqueue(slots, dropped, queued_bytes, slot, bytes, src),
@@ -142,23 +149,23 @@ impl<B: Bearer> MuxShared<B> {
                 live: true,
             }],
             by_session: FxHashMap::default(),
-            awaiting: None,
+            awaiting: FxHashMap::default(),
             queued_bytes: 0,
             dropped: 0,
         }
     }
 
     /// True when this HELLO must be swallowed: another slot's
-    /// handshake is outstanding.
-    fn hello_gated(&self, from: usize, bytes: &[u8]) -> bool {
+    /// handshake to the same peer is outstanding.
+    fn hello_gated(&self, from: usize, peer: &B::Peer, bytes: &[u8]) -> bool {
         datagram_type(bytes) == FRAME_TYPE_HELLO
-            && matches!(self.awaiting, Some(s) if s != from)
+            && matches!(self.awaiting.get(peer), Some(&s) if s != from)
     }
 
-    /// Record a passing HELLO as the outstanding handshake.
-    fn note_hello(&mut self, from: usize, bytes: &[u8]) {
-        if datagram_type(bytes) == FRAME_TYPE_HELLO && self.awaiting.is_none() {
-            self.awaiting = Some(from);
+    /// Record a passing HELLO as the outstanding handshake for `peer`.
+    fn note_hello(&mut self, from: usize, peer: &B::Peer, bytes: &[u8]) {
+        if datagram_type(bytes) == FRAME_TYPE_HELLO {
+            self.awaiting.entry(peer.clone()).or_insert(from);
         }
     }
 
@@ -264,9 +271,7 @@ impl<B: Bearer> Drop for MuxBearer<B> {
             };
             shared.queued_bytes -= drained;
             shared.by_session.retain(|_, s| *s != self.slot);
-            if shared.awaiting == Some(self.slot) {
-                shared.awaiting = None;
-            }
+            shared.awaiting.retain(|_, s| *s != self.slot);
         }
     }
 }
@@ -276,12 +281,12 @@ impl<B: Bearer> Bearer for MuxBearer<B> {
 
     fn send(&mut self, bytes: &[u8], peer: &Self::Peer) -> io::Result<usize> {
         let mut shared = self.shared.lock().expect("mux lock poisoned");
-        if shared.hello_gated(self.slot, bytes) {
+        if shared.hello_gated(self.slot, peer, bytes) {
             // Swallowed: the owning session retries on its
             // handshake clock once the outstanding ACK lands.
             return Ok(bytes.len());
         }
-        shared.note_hello(self.slot, bytes);
+        shared.note_hello(self.slot, peer, bytes);
         shared.inner.send(bytes, peer)
     }
 
@@ -289,10 +294,10 @@ impl<B: Bearer> Bearer for MuxBearer<B> {
         let mut shared = self.shared.lock().expect("mux lock poisoned");
         let gated = batch
             .iter()
-            .any(|(_, bytes)| shared.hello_gated(self.slot, bytes));
+            .any(|(peer, bytes)| shared.hello_gated(self.slot, peer, bytes));
         if !gated {
-            for (_, bytes) in batch {
-                shared.note_hello(self.slot, bytes);
+            for (peer, bytes) in batch {
+                shared.note_hello(self.slot, peer, bytes);
             }
             return shared.inner.send_batch(batch);
         }
@@ -302,11 +307,11 @@ impl<B: Bearer> Bearer for MuxBearer<B> {
         // session's prefix accounting stays exact.
         let mut n = 0;
         for (peer, bytes) in batch {
-            if shared.hello_gated(self.slot, bytes) {
+            if shared.hello_gated(self.slot, peer, bytes) {
                 n += 1;
                 continue;
             }
-            shared.note_hello(self.slot, bytes);
+            shared.note_hello(self.slot, peer, bytes);
             match shared.inner.send(bytes, peer) {
                 Ok(_) => n += 1,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -478,7 +483,7 @@ mod tests {
     }
 
     fn push_inbound(inner: &FakeInner, type_: u8, session_id: u64) {
-        push_inbound_from(inner, type_, session_id, 99);
+        push_inbound_from(inner, type_, session_id, 7);
     }
 
     fn push_inbound_from(inner: &FakeInner, type_: u8, session_id: u64, src: u32) {
@@ -648,5 +653,36 @@ mod tests {
         let mut buf = [0u8; 65536];
         assert!(b.poll_recv(&mut buf).unwrap().is_none());
         assert_eq!(b.dropped_datagrams(), 1);
+    }
+
+    /// Handshakes to distinct peers proceed in parallel without
+    /// head-of-line blocking each other.
+    #[test]
+    fn handshakes_to_distinct_peers_are_not_gated() {
+        let inner = FakeInner::default();
+        let mut a = MuxBearer::new(inner.clone());
+        let mut b = a.slot();
+        let hello = datagram(FRAME_TYPE_HELLO, 0);
+        let mut buf = [0u8; 65536];
+
+        assert_eq!(a.send(&hello, &10).unwrap(), hello.len());
+        assert_eq!(b.send(&hello, &20).unwrap(), hello.len());
+        assert_eq!(
+            sent_count(&inner),
+            2,
+            "HELLOs to distinct peers must not gate each other"
+        );
+
+        // ACK from peer 20 arrives before peer 10 and binds to slot b.
+        push_inbound_from(&inner, FRAME_TYPE_HELLO_ACK, 5, 20);
+        let (n, src) = b.poll_recv(&mut buf).unwrap().expect("ACK for slot b");
+        assert_eq!(src, 20);
+        assert_eq!(datagram_session(&buf[..n]), 5);
+
+        push_inbound_from(&inner, FRAME_TYPE_HELLO_ACK, 5, 10);
+        let (n, src) = a.poll_recv(&mut buf).unwrap().expect("ACK for slot a");
+        assert_eq!(src, 10);
+        assert_eq!(datagram_session(&buf[..n]), 5);
+        assert_eq!(a.dropped_datagrams(), 0);
     }
 }

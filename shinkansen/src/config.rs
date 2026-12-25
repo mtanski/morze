@@ -423,7 +423,7 @@ impl Default for Limits {
             peer_max_streams: 64,
             peer_max_pending: 64,
             max_outstanding_smalls: 32,
-            max_tracked_peers: 4_096,
+            max_tracked_peers: 16_384,
             pool_bytes: 1 << 30,
             grant_bytes_max: 16 << 20,
             window_bytes_blk: 16 << 20,

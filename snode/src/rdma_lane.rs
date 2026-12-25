@@ -63,6 +63,7 @@ pub struct RdmaLaneConfig {
     pub use_comp_channel: bool,
     pub staging_slot_size: usize,
     pub staging_slot_count: usize,
+    pub max_qps: usize,
     pub transport: RdmaTransport,
     pub qp_cfg: QpInitConfig,
 }
@@ -77,6 +78,7 @@ impl Default for RdmaLaneConfig {
             use_comp_channel: true,
             staging_slot_size: DEFAULT_STAGING_SLOT_SIZE,
             staging_slot_count: DEFAULT_STAGING_SLOT_COUNT,
+            max_qps: MAX_QPS_PER_LANE,
             transport: RdmaTransport::RoceV2,
             qp_cfg: QpInitConfig::default(),
         }
@@ -122,6 +124,8 @@ struct PeerQp {
     handle: QpHandle,
     owner_peer_key: u64,
     _remote: RdmaEndpointInfo,
+    last_activity_seq: u64,
+    in_flight: usize,
 }
 
 struct RdmaLaneState<B: RdmaBackend> {
@@ -136,6 +140,7 @@ struct RdmaLaneState<B: RdmaBackend> {
     qps: FxHashMap<u32, PeerQp>,
     next_qp_id: u32,
     next_wr_id: u64,
+    activity_seq: u64,
     inflight: FxHashMap<u64, InflightRdmaOp>,
     pending_puts: FxHashMap<u64, PendingRdmaPut>,
     wc_scratch: Vec<WorkCompletion>,
@@ -269,6 +274,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 qps: FxHashMap::default(),
                 next_qp_id: 1,
                 next_wr_id: 1,
+                activity_seq: 0,
                 inflight: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
                 pending_puts: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
                 wc_scratch: Vec::with_capacity(cap),
@@ -302,19 +308,25 @@ impl<B: RdmaBackend> RdmaLane<B> {
         peer_info: &RdmaEndpointInfo,
     ) -> Result<(u32, RdmaEndpointInfo), RdmaError> {
         let s = self.state_mut();
-        if s.qps.len() >= MAX_QPS_PER_LANE {
-            // Evict the oldest idle QP (lowest qp_id with no inflight ops).
+        let max_qps = s.cfg.max_qps;
+        if max_qps == 0 {
+            return Err(RdmaError::InvalidArgument(
+                "max_qps must be at least 1".into(),
+            ));
+        }
+        if s.qps.len() >= max_qps {
+            // Evict the least-recently-used idle QP (in_flight == 0).
             let evict_id = s
                 .qps
-                .keys()
-                .copied()
-                .filter(|qp_id| !s.inflight.values().any(|op| op.qp_id == *qp_id))
-                .min();
+                .iter()
+                .filter(|(_, p)| p.in_flight == 0)
+                .min_by_key(|(_, p)| p.last_activity_seq)
+                .map(|(&qp_id, _)| qp_id);
             match evict_id {
                 Some(qp_id) => s.evict_qp(qp_id),
                 None => {
                     return Err(RdmaError::InvalidArgument(format!(
-                        "qp table full (max {MAX_QPS_PER_LANE}) with all QPs active"
+                        "qp table full (max {max_qps}) with all QPs active"
                     )));
                 }
             }
@@ -340,12 +352,16 @@ impl<B: RdmaBackend> RdmaLane<B> {
 
         let qp_id = s.next_qp_id;
         s.next_qp_id = s.next_qp_id.wrapping_add(1).max(1);
+        s.activity_seq = s.activity_seq.wrapping_add(1);
+        let last_activity_seq = s.activity_seq;
         s.qps.insert(
             qp_id,
             PeerQp {
                 handle: qp,
                 owner_peer_key: peer_key,
                 _remote: *peer_info,
+                last_activity_seq,
+                in_flight: 0,
             },
         );
 
@@ -422,6 +438,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
             .post_rdma_write(qp_handle, wr_id, &local_info, local_offset, len, remote, true)
         {
             Ok(()) => {
+                s.activity_seq = s.activity_seq.wrapping_add(1);
+                if let Some(peer) = s.qps.get_mut(&qp_id) {
+                    peer.in_flight = peer.in_flight.saturating_add(1);
+                    peer.last_activity_seq = s.activity_seq;
+                }
                 s.inflight.insert(
                     wr_id,
                     InflightRdmaOp {
@@ -499,6 +520,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 .post_rdma_write(qp_handle, wr_id, &local_info, local_offset, len, remote, true)
             {
                 Ok(()) => {
+                    s.activity_seq = s.activity_seq.wrapping_add(1);
+                    if let Some(peer) = s.qps.get_mut(&qp_id) {
+                        peer.in_flight = peer.in_flight.saturating_add(1);
+                        peer.last_activity_seq = s.activity_seq;
+                    }
                     s.inflight.insert(
                         wr_id,
                         InflightRdmaOp {
@@ -580,6 +606,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
             .post_rdma_write(qp_handle, wr_id, &slot.info, 0, len, remote, true)
         {
             Ok(()) => {
+                s.activity_seq = s.activity_seq.wrapping_add(1);
+                if let Some(peer) = s.qps.get_mut(&qp_id) {
+                    peer.in_flight = peer.in_flight.saturating_add(1);
+                    peer.last_activity_seq = s.activity_seq;
+                }
                 s.inflight.insert(
                     wr_id,
                     InflightRdmaOp {
@@ -646,6 +677,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
             .post_rdma_read(qp_handle, wr_id, &slot.info, 0, len, remote, true)
         {
             Ok(()) => {
+                s.activity_seq = s.activity_seq.wrapping_add(1);
+                if let Some(peer) = s.qps.get_mut(&qp_id) {
+                    peer.in_flight = peer.in_flight.saturating_add(1);
+                    peer.last_activity_seq = s.activity_seq;
+                }
                 s.inflight.insert(
                     wr_id,
                     InflightRdmaOp {
@@ -694,6 +730,11 @@ impl<B: RdmaBackend> RdmaLane<B> {
             let Some(op) = s.inflight.remove(&wc.wr_id) else {
                 continue;
             };
+            if let Some(peer) = s.qps.get_mut(&op.qp_id) {
+                peer.in_flight = peer.in_flight.saturating_sub(1);
+                s.activity_seq = s.activity_seq.wrapping_add(1);
+                peer.last_activity_seq = s.activity_seq;
+            }
             let is_ok = wc.status == WcStatus::Success;
             let is_get = op.opcode == OP_POOL_GET_RDMA || op.opcode == OP_POOL_GET_RANGE_RDMA;
             let staging_slot = if is_ok && !is_get {
@@ -1489,6 +1530,9 @@ mod tests {
                 .handle_connect(i as u64, &test_peer(0x2000 + i as u32))
                 .expect("connect within cap");
             let s = lane.state_mut();
+            if let Some(peer) = s.qps.get_mut(&qp_id) {
+                peer.in_flight = peer.in_flight.saturating_add(1);
+            }
             s.inflight.insert(
                 (i + 1) as u64,
                 InflightRdmaOp {

@@ -629,3 +629,116 @@ fn submit_get_rdma_bytes_outside_read_pool_falls_back_to_staging() {
     lane.with_backend_mut(|b| client_mr.deregister(b))
         .expect("dereg client mr");
 }
+
+#[test]
+fn configurable_max_qps_lru_evicts_idle_and_rejects_when_all_active() {
+    let pool = make_test_pool(2, 4096);
+    let cfg = RdmaLaneConfig {
+        max_qps: 2,
+        ..test_cfg()
+    };
+    let lane = RdmaLane::new(MockRdmaBackend::new(), pool, cfg).expect("RdmaLane::new");
+
+    let (qp1, _) = lane.handle_connect(1, &dummy_peer()).expect("connect qp1");
+    let (qp2, _) = lane.handle_connect(2, &dummy_peer()).expect("connect qp2");
+    assert_eq!(lane.active_qp_count(), 2);
+
+    // Issue and complete a PUT on qp1 so qp2 becomes the LRU idle QP.
+    let mut client_mr = lane
+        .with_backend_mut(|b| MrPool::new(b, 4096, 2, DEFAULT_MR_ACCESS))
+        .expect("client MrPool");
+    let src1 = client_mr.lease().expect("lease src1");
+    let desc1 = RdmaDesc {
+        remote_addr: src1.info.addr,
+        rkey: src1.info.rkey,
+        len: 64,
+        qp_id: qp1,
+    };
+    lane.submit_put_rdma(OP_POOL_PUT_RDMA, qp1, 1, 1, &desc1)
+        .expect("submit on qp1");
+    let mut completions = Vec::with_capacity(4);
+    assert_eq!(lane.poll_completions_into(&mut completions, 4).unwrap(), 1);
+    if let Some(slot) = completions[0].staging_slot.take() {
+        lane.release_staging(slot).unwrap();
+    }
+
+    // Connecting qp3 must evict qp2 (LRU idle), keeping qp1 intact.
+    let (qp3, _) = lane.handle_connect(3, &dummy_peer()).expect("connect qp3");
+    assert_eq!(lane.active_qp_count(), 2);
+    assert!(lane.has_qp(qp1), "recently active qp1 must be kept");
+    assert!(!lane.has_qp(qp2), "LRU idle qp2 must be evicted");
+    assert!(lane.has_qp(qp3), "new qp3 must be admitted");
+
+    // Put in-flight ops on both qp1 and qp3; connecting qp4 must fail cleanly.
+    let src3 = client_mr.lease().expect("lease src3");
+    let desc3 = RdmaDesc {
+        remote_addr: src3.info.addr,
+        rkey: src3.info.rkey,
+        len: 64,
+        qp_id: qp3,
+    };
+    lane.submit_put_rdma(OP_POOL_PUT_RDMA, qp1, 1, 2, &desc1)
+        .expect("submit on qp1");
+    lane.submit_put_rdma(OP_POOL_PUT_RDMA, qp3, 3, 3, &desc3)
+        .expect("submit on qp3");
+    let err = lane
+        .handle_connect(4, &dummy_peer())
+        .expect_err("must reject when all max_qps QPs have active ops");
+    assert!(matches!(err, morze_rdma::RdmaError::InvalidArgument(_)));
+    assert_eq!(lane.active_qp_count(), 2);
+    assert!(lane.has_qp(qp1));
+    assert!(lane.has_qp(qp3));
+
+    completions.clear();
+    assert_eq!(lane.poll_completions_into(&mut completions, 4).unwrap(), 2);
+    for mut c in completions {
+        if let Some(slot) = c.staging_slot.take() {
+            lane.release_staging(slot).unwrap();
+        }
+    }
+    client_mr.release(src1).unwrap();
+    client_mr.release(src3).unwrap();
+    lane.with_backend_mut(|b| client_mr.deregister(b))
+        .expect("dereg client mr");
+}
+
+#[test]
+fn larger_configurable_staging_slot_size_roundtrip() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let pool = make_test_pool(2, 4096);
+    let cfg = RdmaLaneConfig {
+        staging_slot_size: ONE_MIB,
+        staging_slot_count: 2,
+        ..test_cfg()
+    };
+    let lane = RdmaLane::new(MockRdmaBackend::new(), pool, cfg).expect("RdmaLane::new");
+    let (qp_id, _) = lane.handle_connect(42, &dummy_peer()).expect("connect");
+
+    let mut client_mr = lane
+        .with_backend_mut(|b| MrPool::new(b, ONE_MIB, 1, DEFAULT_MR_ACCESS))
+        .expect("client MrPool");
+    let src = client_mr.lease().expect("lease 1 MiB slot");
+    let payload: Vec<u8> = (0..ONE_MIB).map(|i| ((i * 13) ^ 0x3C) as u8).collect();
+    client_mr.slot_slice_mut(&src).copy_from_slice(&payload);
+
+    let desc = RdmaDesc {
+        remote_addr: src.info.addr,
+        rkey: src.info.rkey,
+        len: ONE_MIB as u32,
+        qp_id,
+    };
+    lane.submit_put_rdma(OP_POOL_PUT_RDMA, qp_id, 42, 420, &desc)
+        .expect("submit 1 MiB PUT");
+
+    let mut completions = Vec::with_capacity(2);
+    assert_eq!(lane.poll_completions_into(&mut completions, 2).unwrap(), 1);
+    assert_eq!(completions[0].status, WcStatus::Success);
+    assert_eq!(completions[0].byte_len as usize, ONE_MIB);
+    let slot = completions[0].staging_slot.take().expect("staging slot");
+    assert_eq!(lane.staging_slice(&slot), payload.as_slice());
+    lane.release_staging(slot).unwrap();
+
+    client_mr.release(src).unwrap();
+    lane.with_backend_mut(|b| client_mr.deregister(b))
+        .expect("dereg client mr");
+}
