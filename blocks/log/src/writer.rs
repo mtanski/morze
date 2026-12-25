@@ -25,6 +25,7 @@ pub struct LogWriter {
     active_offset: u64,
     scratch: Vec<u8>,
     repair_hints: Vec<RepairHint>,
+    poisoned: bool,
 }
 
 impl LogWriter {
@@ -144,6 +145,7 @@ impl LogWriter {
             active_offset: 0,
             scratch: Vec::new(),
             repair_hints: Vec::new(),
+            poisoned: false,
         })
     }
 
@@ -169,6 +171,9 @@ impl LogWriter {
     /// segment without modifying writer state. Returns `None` if the frame
     /// exceeds `max_rpc_bytes` or would trigger segment rollover.
     pub fn try_prepare_append(&self, payload: &[u8]) -> Option<PreparedAppend> {
+        if self.poisoned {
+            return None;
+        }
         let active_idx = self.active_segment_index().ok()?;
         let seg = &self.manifest.segments[active_idx];
         let lsn = self.next_lsn;
@@ -221,6 +226,11 @@ impl LogWriter {
         manifest_store: &mut M,
         chunk_store: &mut C,
     ) -> Result<(u64, u64), LogError> {
+        if self.poisoned {
+            return Err(LogError::Io(
+                "log writer is poisoned after a mid-batch append failure".to_owned(),
+            ));
+        }
         if payloads.is_empty() {
             return Err(LogError::InvalidArg(
                 "append_batch requires at least one payload".to_owned(),
@@ -243,12 +253,18 @@ impl LogWriter {
         let mut sent = 0usize;
         while sent < self.scratch.len() {
             let end = (sent + self.cfg.max_rpc_bytes).min(self.scratch.len());
-            let outcome = chunk_store.append_chunk(
+            let outcome = match chunk_store.append_chunk(
                 pool_id,
                 chunk_id,
                 self.active_offset,
                 &self.scratch[sent..end],
-            )?;
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(err);
+                }
+            };
             self.active_offset = outcome.new_len;
             degraded |= outcome.degraded;
             sent = end;
@@ -285,7 +301,10 @@ impl LogWriter {
         let mut kept = Vec::with_capacity(candidate.segments.len());
 
         for seg in candidate.segments {
-            if seg.sealed && seg.end_lsn.is_some_and(|e| e < lsn) {
+            if seg.sealed
+                && (seg.end_lsn.is_some_and(|e| e < lsn)
+                    || (seg.end_lsn.is_none() && seg.start_lsn <= lsn))
+            {
                 removed.push(seg);
             } else {
                 kept.push(seg);
@@ -398,6 +417,7 @@ impl LogWriter {
         manifest_store.cas_manifest(self.epoch, &candidate)?;
         self.manifest = candidate;
         self.active_offset = 0;
+        self.poisoned = false;
 
         if let Some(reason) = degraded_reason {
             self.repair_hints.push(RepairHint {
