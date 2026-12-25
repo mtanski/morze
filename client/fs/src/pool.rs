@@ -215,7 +215,47 @@ impl FsClientPool {
             Ok(bytes) => Ok(bytes),
             Err(FsClientError::Snode(ref err)) if should_refresh_map_on_read_err(err) => {
                 let _ = client.snode_mut().refresh_map();
-                read_cached_range(&mut client, &file, offset, len)
+                let res = read_cached_range(&mut client, &file, offset, len);
+                match res {
+                    Err(FsClientError::NotFound(_))
+                    | Err(FsClientError::Snode(SnodeClientError::AllReplicasFailed { .. })) => {
+                        self.invalidate(path);
+                        let ino = client.stat(path)?;
+                        let entry = Arc::new(CachedFile {
+                            size: ino.meta.size,
+                            extents: ino.extents,
+                        });
+                        if entry.extents.iter().all(|e| e.sealed) {
+                            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                            if cache.len() >= EXTENT_CACHE_CAP && !cache.contains_key(path) {
+                                if let Some(evict_key) = cache.keys().next().cloned() {
+                                    cache.remove(&evict_key);
+                                }
+                            }
+                            cache.insert(path.to_string(), Arc::clone(&entry));
+                        }
+                        read_cached_range(&mut client, &entry, offset, len)
+                    }
+                    other => other,
+                }
+            }
+            Err(FsClientError::NotFound(_)) => {
+                self.invalidate(path);
+                let ino = client.stat(path)?;
+                let entry = Arc::new(CachedFile {
+                    size: ino.meta.size,
+                    extents: ino.extents,
+                });
+                if entry.extents.iter().all(|e| e.sealed) {
+                    let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= EXTENT_CACHE_CAP && !cache.contains_key(path) {
+                        if let Some(evict_key) = cache.keys().next().cloned() {
+                            cache.remove(&evict_key);
+                        }
+                    }
+                    cache.insert(path.to_string(), Arc::clone(&entry));
+                }
+                read_cached_range(&mut client, &entry, offset, len)
             }
             Err(err) => Err(err),
         }

@@ -304,8 +304,20 @@ impl CnodeClient {
                                 "empty cluster map chunk with has_more=true".into(),
                             ));
                         }
+                        if buf.len().saturating_add(data.len()) > total_bytes as usize {
+                            return Err(CnodeClientError::Proto(format!(
+                                "cluster map chunk overflows total_bytes ({total_bytes})"
+                            )));
+                        }
+                        let next_offset = offset
+                            .checked_add(data.len() as u32)
+                            .ok_or_else(|| {
+                                CnodeClientError::Proto(
+                                    "cluster map chunk offset overflow".into(),
+                                )
+                            })?;
                         buf.extend_from_slice(&data);
-                        offset += data.len() as u32;
+                        offset = next_offset;
                         has_more = more;
                     }
                     _ => return Err(CnodeClientError::UnexpectedReply("GetMapResp::Chunk")),
