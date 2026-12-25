@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use cnode::placement::rank_drives;
 use cnode::{
     ClusterMap, CnodeCommand, DeviceId, DeviceState, KvCompare, KvEntry, KvOp, LeaseRecord,
-    MapEpoch, MapError, NodeId, NodeState, PoolId, ProtectionSpec,
+    MapEpoch, MapError, NodeId, NodeState, PgId, PoolId, ProtectionSpec,
 };
+use morze_placement::{DomainConstraint, PlacementCandidate};
 use thiserror::Error;
 
 use crate::model::{RepairJob, RepairJobId, RepairStatus, RepairTarget};
@@ -180,6 +180,64 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     Ok(job)
 }
 
+/// Rank drives for `(pool_id, pg_id)` treating every node as `Up` and every
+/// device as `In`, without cloning `ClusterMap`.
+pub(crate) fn rank_ideal_drives(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    pg_id: PgId,
+) -> Option<Vec<(NodeId, DeviceId)>> {
+    let pool = map.pools.get(&pool_id)?;
+    if let Some(override_devs) = map.acting_overrides.get(&(pool_id, pg_id)) {
+        let mut out = Vec::with_capacity(override_devs.len());
+        for &dev_id in override_devs {
+            let (node, dev) = map
+                .nodes
+                .values()
+                .find_map(|n| n.devices.get(&dev_id).map(|d| (n, d)))?;
+            out.push((node.node_id, dev.device_id));
+        }
+        return Some(out);
+    }
+
+    let mut candidates: Vec<PlacementCandidate> = Vec::new();
+    let mut refs: Vec<(NodeId, DeviceId)> = Vec::new();
+    for node in map.nodes.values() {
+        for dev in node.devices.values() {
+            if let Some(ref required_class) = pool.policy.device_class {
+                if dev.caps.device_class != *required_class {
+                    continue;
+                }
+            }
+            candidates.push(PlacementCandidate {
+                id: dev.device_id,
+                weight: dev.capacity_bytes.max(1) as f64,
+                domains: node.failure_domain.0.clone(),
+                fallback_domain: node.node_id.to_string(),
+            });
+            refs.push((node.node_id, dev.device_id));
+        }
+    }
+
+    let default_constraints;
+    let constraints: &[DomainConstraint] = if pool.policy.domain_constraints.is_empty() {
+        default_constraints = [DomainConstraint::max_one(&pool.policy.failure_domain_level)];
+        &default_constraints
+    } else {
+        &pool.policy.domain_constraints
+    };
+
+    let selected = morze_placement::rank_candidates(
+        u64::from(pool_id),
+        pg_id,
+        &candidates,
+        constraints,
+        None,
+        None,
+    );
+    Some(selected.into_iter().map(|idx| refs[idx]).collect())
+}
+
 /// Scans `ClusterMap` for `Down`/`Draining` nodes and `Out`/`Degraded` devices and
 /// enqueues/escalates PG repair jobs only for PGs whose placement includes a bad device.
 pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
@@ -198,43 +256,32 @@ pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
         return Ok(Vec::new());
     }
 
-    // Build an idealized map with all nodes Up and all devices In so `rank_drives`
-    // computes each PG's target placement set (including failure-domain, device-class,
-    // and acting_override rules).
-    let mut ideal_map = map.clone();
-    for node in ideal_map.nodes.values_mut() {
-        node.state = NodeState::Up;
-        for dev in node.devices.values_mut() {
-            dev.state = DeviceState::In;
-        }
-    }
-
     let mut pending_enqueues = Vec::new();
     for pool in map.pools.values() {
         let spec = pool.policy.default_protection;
         let total = spec.total_shards();
         let is_meta_pool = pool.policy.is_meta || pool.name.contains("meta");
         for pg_id in 0..pool.pg_count {
-            let Ok(mut ideal_drives) = rank_drives(&ideal_map, pool.pool_id, pg_id) else {
+            let Some(mut ideal_drives) = rank_ideal_drives(map, pool.pool_id, pg_id) else {
                 continue;
             };
             ideal_drives.truncate(total);
 
             let mut failed_devices: Vec<DeviceId> = Vec::new();
-            for target in &ideal_drives {
-                let is_bad = match map.nodes.get(&target.node_id) {
+            for &(node_id, device_id) in &ideal_drives {
+                let is_bad = match map.nodes.get(&node_id) {
                     None => true,
                     Some(node) => {
                         matches!(node.state, NodeState::Down | NodeState::Draining)
                             || node
                                 .devices
-                                .get(&target.device_id)
+                                .get(&device_id)
                                 .map(|d| matches!(d.state, DeviceState::Out | DeviceState::Degraded))
                                 .unwrap_or(true)
                     }
                 };
                 if is_bad {
-                    failed_devices.push(target.device_id);
+                    failed_devices.push(device_id);
                 }
             }
             failed_devices.sort_unstable();

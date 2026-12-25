@@ -11,6 +11,8 @@ pub mod sstable;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
+use rustc_hash::FxHashMap;
+
 pub use bloom::{BloomError, BloomFilter, DEFAULT_BITS_PER_KEY};
 pub use cache::{BlockCache, BlockKey};
 pub use manifest::{LsmManifest, ManifestError, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION};
@@ -213,6 +215,9 @@ struct ScanState {
     mem_merged: bool,
 }
 
+/// Maximum number of decoded SSTable metadata entries kept in `LsmEngine.meta_cache`.
+const MAX_CACHED_META: usize = 16_384;
+
 /// Sans-IO LSM storage engine managing MemTables, SSTable metadata/block caches,
 /// point lookups, prefix scans, flushes, and leveled compaction.
 pub struct LsmEngine {
@@ -222,7 +227,8 @@ pub struct LsmEngine {
     active_max_lsn: u64,
     frozen_memtables: VecDeque<MemTable>,
     block_cache: BlockCache,
-    meta_cache: HashMap<u64, CachedSstMeta>,
+    meta_cache: FxHashMap<u64, CachedSstMeta>,
+    meta_order: VecDeque<u64>,
     scan_state: Option<ScanState>,
 }
 
@@ -248,7 +254,8 @@ impl LsmEngine {
             active_max_lsn: 0,
             frozen_memtables: VecDeque::new(),
             block_cache: BlockCache::new(cache_cap),
-            meta_cache: HashMap::new(),
+            meta_cache: FxHashMap::default(),
+            meta_order: VecDeque::new(),
             scan_state: None,
         }
     }
@@ -390,9 +397,23 @@ impl LsmEngine {
         }
         let index = SstIndex::decode(&bytes[idx_rel..idx_end])?;
         let bloom = BloomFilter::decode(&bytes[bloom_rel..bloom_end]).map_err(SstError::Bloom)?;
-        self.meta_cache
-            .insert(sst_id, CachedSstMeta { index, bloom });
+        self.insert_meta(sst_id, CachedSstMeta { index, bloom });
         Ok(())
+    }
+
+    fn insert_meta(&mut self, sst_id: u64, meta: CachedSstMeta) {
+        if self.meta_cache.insert(sst_id, meta).is_none() {
+            self.meta_order.push_back(sst_id);
+        }
+        while self.meta_cache.len() > MAX_CACHED_META {
+            let Some(oldest) = self.meta_order.pop_front() else {
+                break;
+            };
+            self.meta_cache.remove(&oldest);
+        }
+        if self.meta_order.len() > self.meta_cache.len().saturating_mul(2).max(MAX_CACHED_META) {
+            self.meta_order.retain(|id| self.meta_cache.contains_key(id));
+        }
     }
 
     /// Feed a raw data block loaded for `(sst_id, offset)` and verify its CRC32.
@@ -813,7 +834,7 @@ enum SstLookup {
 }
 
 fn lookup_in_sst(
-    meta_cache: &HashMap<u64, CachedSstMeta>,
+    meta_cache: &FxHashMap<u64, CachedSstMeta>,
     block_cache: &mut BlockCache,
     meta: &SstMeta,
     key: &[u8],

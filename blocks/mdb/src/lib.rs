@@ -14,8 +14,9 @@ pub mod manifest;
 pub mod page;
 pub mod wal;
 
-use std::collections::{HashMap, HashSet};
 use std::io;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use cache::PageCache;
 use manifest::{Manifest, ManifestSlot};
@@ -214,8 +215,8 @@ pub struct Mdb {
 
     // Free-page tracking
     committed_pages: BitSet,
-    uncommitted_pages: HashSet<u32>,
-    pending_pages: HashSet<u32>,
+    uncommitted_pages: FxHashSet<u32>,
+    pending_pages: FxHashSet<u32>,
     deferred_reclaim: Vec<u32>,
     alloc_cursor: u32,
 
@@ -240,8 +241,8 @@ impl Mdb {
             wal_checkpoint_off: 0,
             pending_wal_ops: Vec::new(),
             committed_pages: BitSet::new(layout.page_count as usize),
-            uncommitted_pages: HashSet::new(),
-            pending_pages: HashSet::new(),
+            uncommitted_pages: FxHashSet::default(),
+            pending_pages: FxHashSet::default(),
             deferred_reclaim: Vec::new(),
             alloc_cursor: 0,
             inflight_cow: None,
@@ -739,7 +740,7 @@ impl Mdb {
         let new_checkpoint_wal_off = self.wal_write_off;
 
         // Collect reachable dirty pages in post-order (children before parents).
-        let dirty_set: HashSet<u32> = dirty_ids.into_iter().collect();
+        let dirty_set: FxHashSet<u32> = dirty_ids.into_iter().collect();
         let mut order = Vec::with_capacity(dirty_set.len());
         if self.root_page != EMPTY_PAGE {
             self.collect_dirty_postorder(self.root_page, &dirty_set, &mut order);
@@ -747,7 +748,8 @@ impl Mdb {
 
         // Phase 1 (fallible, read-only on `self`): allocate all CoW page IDs.
         let mut alloc_cursor_next = self.alloc_cursor;
-        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        let mut remap: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
         let mut pending_pages = Vec::with_capacity(order.len());
         let mut superseded_pages = Vec::new();
 
@@ -853,7 +855,12 @@ impl Mdb {
         }))
     }
 
-    fn collect_dirty_postorder(&self, page_id: u32, dirty_set: &HashSet<u32>, out: &mut Vec<u32>) {
+    fn collect_dirty_postorder(
+        &self,
+        page_id: u32,
+        dirty_set: &FxHashSet<u32>,
+        out: &mut Vec<u32>,
+    ) {
         if !dirty_set.contains(&page_id) {
             return;
         }

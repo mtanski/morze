@@ -5,11 +5,15 @@ edition = "2021"
 license-file = "../../LICENSE"
 description = "Sans-IO replicated append-only log built on morze pool/chunk primitives"
 
+[features]
+default = ["clients"]
+clients = ["dep:morze-cnode-client", "dep:morze-snode-client"]
+
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 crc32fast = "1"
-morze-cnode-client = { path = "../../client/cnode" }
-morze-snode-client = { path = "../../client/snode" }
+morze-cnode-client = { path = "../../client/cnode", optional = true }
+morze-snode-client = { path = "../../client/snode", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

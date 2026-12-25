@@ -1141,3 +1141,122 @@ fn scanner_uses_pool_policy_is_meta_flag() {
     assert!(!jobs.is_empty());
     assert!(jobs.iter().all(|j| j.is_meta_pool));
 }
+
+struct RecordingStore {
+    inner: SimStore,
+    listed_devices: std::cell::RefCell<Vec<DeviceId>>,
+}
+
+impl RecordingStore {
+    fn new(inner: SimStore) -> Self {
+        Self {
+            inner,
+            listed_devices: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl RepairStore for RecordingStore {
+    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+        self.listed_devices.borrow_mut().push(device_id);
+        self.inner.list_device_chunks(pool_id, device_id)
+    }
+
+    fn get_from_device(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+    ) -> Option<Vec<u8>> {
+        self.inner.get_from_device(pool_id, device_id, chunk_id)
+    }
+
+    fn put_to_device(
+        &mut self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        data: &[u8],
+    ) -> Result<(), RepairError> {
+        self.inner.put_to_device(pool_id, device_id, chunk_id, data)
+    }
+
+    fn verify_chunk(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+        chunk_id: ChunkId,
+        expected: &[u8],
+    ) -> bool {
+        self.inner.verify_chunk(pool_id, device_id, chunk_id, expected)
+    }
+}
+
+#[test]
+fn pg_repair_discovers_chunks_only_on_pg_candidate_devices() {
+    let rep_3_2 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let pg_count = 16u64;
+    let mut coord = SimCoord::new(10, 1);
+    coord.add_pool(1, "data", pg_count, rep_3_2);
+
+    let target_pg = 0u64;
+    let mut ideal = rank_drives(coord.get_map(), 1, target_pg).unwrap();
+    ideal.truncate(3);
+    let healthy_src = ideal[0].device_id;
+    let failed_dev = ideal[2].device_id;
+
+    let cid = (1..1000u128)
+        .find(|&c| chunk_pg(c, pg_count) == target_pg)
+        .unwrap();
+
+    let mut inner = SimStore::new();
+    inner.seed(1, healthy_src, cid, b"pg-payload".to_vec());
+
+    coord
+        .propose(CnodeCommand::SetDeviceState {
+            node_id: failed_dev,
+            device_id: failed_dev,
+            state: DeviceState::Out,
+        })
+        .unwrap();
+
+    let mut live = rank_drives(coord.get_map(), 1, target_pg).unwrap();
+    live.truncate(3);
+
+    let mut expected_candidates: HashSet<DeviceId> = ideal
+        .iter()
+        .chain(live.iter())
+        .map(|t| t.device_id)
+        .filter(|&d| d != failed_dev)
+        .collect();
+    expected_candidates.remove(&failed_dev);
+    assert!(expected_candidates.len() < 10);
+
+    let mut store = RecordingStore::new(inner);
+    enqueue_or_escalate_job(
+        &mut coord,
+        format!("pg-1-{target_pg}"),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: target_pg,
+            failed_devices: vec![failed_dev],
+            protection: rep_3_2,
+        },
+        2,
+        3333,
+        false,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = RepairWorker::new(50).with_pool(1);
+    let done = worker
+        .tick(100, 1000, &mut coord, &mut store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, RepairStatus::Completed);
+    assert_eq!(done.repaired_chunks, 1);
+
+    let listed: HashSet<DeviceId> = store.listed_devices.borrow().iter().copied().collect();
+    assert_eq!(listed, expected_candidates);
+}

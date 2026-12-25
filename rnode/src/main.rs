@@ -10,9 +10,13 @@ use cnode::wire::{Anchor, AnchorPeer};
 use cnode::{CnodeCommand, KvOp};
 use morze_cnode_client::CnodeClient;
 use morze_snode_client::SnodeClient;
-use rnode::{worker_key, CnodeRepairCoord, RepairCoord, RepairWorker, SnodeRepairStore};
+use rnode::{
+    gc_completed_jobs, worker_key, CnodeRepairCoord, RepairCoord, RepairWorker, SnodeRepairStore,
+};
 
 const MAX_BACKOFF_MS: u64 = 30_000;
+const GC_INTERVAL_MS: u64 = 60_000;
+const COMPLETED_JOB_MAX_AGE_MS: u64 = 300_000;
 
 fn register_worker_heartbeat(
     coord: &mut CnodeRepairCoord,
@@ -22,24 +26,28 @@ fn register_worker_heartbeat(
     lease_ttl_ms: u64,
 ) {
     let lease_key = format!("rnode/leases/worker/{worker_id}");
-    let _ = coord.propose(CnodeCommand::AcquireLease {
+    if let Err(e) = coord.propose(CnodeCommand::AcquireLease {
         key: lease_key.clone(),
         owner: worker_id,
         lease_until_ms: now.saturating_add(lease_ttl_ms),
         now_ms: now,
-    });
+    }) {
+        eprintln!("worker {worker_id}: failed to renew worker lease: {e}");
+    }
     let value = format!(
         r#"{{"worker_id":{worker_id},"pool_id":{pool_id},"last_heartbeat_ms":{now}}}"#
     )
     .into_bytes();
-    let _ = coord.propose(CnodeCommand::KvTxn {
+    if let Err(e) = coord.propose(CnodeCommand::KvTxn {
         compares: vec![],
         ops: vec![KvOp::Put {
             key: worker_key(worker_id),
             value,
             lease_key: Some(lease_key),
         }],
-    });
+    }) {
+        eprintln!("worker {worker_id}: failed to update worker heartbeat: {e}");
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -117,12 +125,29 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut store = SnodeRepairStore::new(snode_client, cli.pool);
     let mut worker = RepairWorker::new(cli.id).with_pool(cli.pool).with_ec(true);
     let mut backoff_ms: u64 = 0;
+    let mut last_gc_ms: u64 = 0;
 
     loop {
         let now = now_ms();
-        let _ = coord.refresh();
+        if let Err(e) = coord.refresh() {
+            eprintln!("worker {}: failed to refresh cnode map: {e}", cli.id);
+        }
         store.update_from_map(rnode::RepairCoord::get_map(&coord));
         register_worker_heartbeat(&mut coord, cli.id, cli.pool, now, cli.lease_ttl_ms);
+
+        if now.saturating_sub(last_gc_ms) >= GC_INTERVAL_MS {
+            last_gc_ms = now;
+            match gc_completed_jobs(&mut coord, COMPLETED_JOB_MAX_AGE_MS, now) {
+                Ok(0) => {}
+                Ok(n) => println!(
+                    "worker {}: garbage-collected {} completed repair jobs",
+                    cli.id, n
+                ),
+                Err(e) => {
+                    eprintln!("worker {}: failed to gc completed jobs: {e}", cli.id);
+                }
+            }
+        }
 
         match worker.tick(now, cli.lease_ttl_ms, &mut coord, &mut store) {
             Ok(Some(job)) => {

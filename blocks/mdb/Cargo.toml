@@ -7,3 +7,4 @@ description = "Sans-IO CoW B+Tree + Delta WAL + Periodic Flush metadata engine f
 
 [dependencies]
 crc32fast = "1.5"
+rustc-hash = "2"

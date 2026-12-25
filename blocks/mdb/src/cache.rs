@@ -1,12 +1,13 @@
 //! Bounded LRU RAM page cache.
 //!
 //! Dirty pages are pinned until flushed and never evicted. Clean pages are
-//! tracked in an LRU `BTreeSet` keyed by monotonic access tick so eviction is
-//! O(log N) with zero `unsafe`.
+//! tracked in an O(1) intrusive slab doubly-linked list with zero `unsafe`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::page::Page;
+
+const NONE: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
@@ -14,27 +15,45 @@ pub struct CacheEntry {
     pub dirty: bool,
     pub oldest_wal_seq: u64,
     pub mut_seq: u64,
-    last_used: u64,
+}
+
+#[derive(Debug)]
+struct CacheNode {
+    page_id: u32,
+    entry: Option<CacheEntry>,
+    prev: usize,
+    next: usize,
+    in_lru: bool,
 }
 
 #[derive(Debug)]
 pub struct PageCache {
     max_cached_pages: usize,
-    clock: u64,
     mutation_seq: u64,
-    entries: HashMap<u32, CacheEntry>,
-    /// Ordered set of `(last_used, page_id)` for **clean** pages only.
-    clean_lru: BTreeSet<(u64, u32)>,
+    map: HashMap<u32, usize>,
+    nodes: Vec<CacheNode>,
+    free: Vec<usize>,
+    /// Most recently used **clean** page index.
+    head: usize,
+    /// Least recently used **clean** page index.
+    tail: usize,
+    /// Number of **clean** pages currently linked in the LRU list.
+    clean_len: usize,
 }
 
 impl PageCache {
     pub fn new(max_cached_pages: usize) -> Self {
+        let max_cached_pages = max_cached_pages.max(1);
+        let init_cap = max_cached_pages.min(1024);
         Self {
-            max_cached_pages: max_cached_pages.max(1),
-            clock: 0,
+            max_cached_pages,
             mutation_seq: 0,
-            entries: HashMap::new(),
-            clean_lru: BTreeSet::new(),
+            map: HashMap::with_capacity(init_cap),
+            nodes: Vec::with_capacity(init_cap),
+            free: Vec::new(),
+            head: NONE,
+            tail: NONE,
+            clean_len: 0,
         }
     }
 
@@ -45,19 +64,13 @@ impl PageCache {
     }
 
     #[inline]
-    fn next_tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.map.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.map.is_empty()
     }
 
     #[inline]
@@ -67,41 +80,38 @@ impl PageCache {
 
     #[inline]
     pub fn contains(&self, page_id: u32) -> bool {
-        self.entries.contains_key(&page_id)
+        self.map.contains_key(&page_id)
     }
 
     /// Returns a reference to a cached page and updates its LRU position if clean.
     pub fn get(&mut self, page_id: u32) -> Option<&Page> {
-        let tick = self.next_tick();
-        let entry = self.entries.get_mut(&page_id)?;
-        if !entry.dirty {
-            self.clean_lru.remove(&(entry.last_used, page_id));
-            entry.last_used = tick;
-            self.clean_lru.insert((tick, page_id));
-        } else {
-            entry.last_used = tick;
+        let &idx = self.map.get(&page_id)?;
+        if self.nodes[idx].in_lru {
+            self.move_to_front(idx);
         }
-        Some(&entry.page)
+        self.nodes[idx].entry.as_ref().map(|e| &e.page)
     }
 
     /// Returns a reference without modifying LRU state.
     pub fn peek(&self, page_id: u32) -> Option<&CacheEntry> {
-        self.entries.get(&page_id)
+        let &idx = self.map.get(&page_id)?;
+        self.nodes[idx].entry.as_ref()
     }
 
     /// Returns a mutable reference to a cached page, marking it dirty if not already.
     /// Records `oldest_wal_seq` on the clean -> dirty transition and bumps `mut_seq`.
     pub fn get_mut_dirty(&mut self, page_id: u32, wal_seq: u64) -> Option<&mut Page> {
-        let tick = self.next_tick();
         let mut_seq = self.next_mutation_seq();
-        let entry = self.entries.get_mut(&page_id)?;
+        let &idx = self.map.get(&page_id)?;
+        if self.nodes[idx].in_lru {
+            self.unlink_clean(idx);
+        }
+        let entry = self.nodes[idx].entry.as_mut()?;
         if !entry.dirty {
-            self.clean_lru.remove(&(entry.last_used, page_id));
             entry.dirty = true;
             entry.oldest_wal_seq = wal_seq;
         }
         entry.mut_seq = mut_seq;
-        entry.last_used = tick;
         Some(&mut entry.page)
     }
 
@@ -111,65 +121,79 @@ impl PageCache {
     where
         F: FnOnce(&mut Page),
     {
-        let entry = self.entries.get_mut(&page_id)?;
+        let &idx = self.map.get(&page_id)?;
+        let entry = self.nodes[idx].entry.as_mut()?;
         f(&mut entry.page);
         Some(entry.mut_seq)
     }
 
     /// Inserts a clean page loaded from disk, evicting the oldest clean page(s)
-    /// while total cached pages exceed `max_cached_pages`.
+    /// while total clean cached pages exceed `max_cached_pages`.
     pub fn insert_clean(&mut self, page: Page) {
         let page_id = page.page_id;
-        if let Some(existing) = self.entries.get(&page_id) {
+        if let Some(&idx) = self.map.get(&page_id) {
             // Never overwrite a dirty page with a stale disk read.
-            if existing.dirty {
-                return;
+            if let Some(existing) = self.nodes[idx].entry.as_mut() {
+                if existing.dirty {
+                    return;
+                }
+                existing.page = page;
+                existing.oldest_wal_seq = 0;
+                existing.mut_seq = 0;
             }
-            self.clean_lru.remove(&(existing.last_used, page_id));
+            if self.nodes[idx].in_lru {
+                self.move_to_front(idx);
+            } else {
+                self.push_front_clean(idx);
+            }
+            return;
         }
-        let tick = self.next_tick();
-        self.entries.insert(
+        let idx = self.alloc_node(
             page_id,
             CacheEntry {
                 page,
                 dirty: false,
                 oldest_wal_seq: 0,
                 mut_seq: 0,
-                last_used: tick,
             },
         );
-        self.clean_lru.insert((tick, page_id));
+        self.map.insert(page_id, idx);
+        self.push_front_clean(idx);
         self.evict_if_needed();
     }
 
     /// Inserts a newly allocated dirty page (does not evict dirty pages).
     pub fn insert_dirty(&mut self, page: Page, wal_seq: u64) {
         let page_id = page.page_id;
-        if let Some(existing) = self.entries.get(&page_id) {
-            if !existing.dirty {
-                self.clean_lru.remove(&(existing.last_used, page_id));
-            }
-        }
-        let tick = self.next_tick();
         let mut_seq = self.next_mutation_seq();
-        self.entries.insert(
-            page_id,
-            CacheEntry {
-                page,
-                dirty: true,
-                oldest_wal_seq: wal_seq,
-                mut_seq,
-                last_used: tick,
-            },
-        );
+        let entry = CacheEntry {
+            page,
+            dirty: true,
+            oldest_wal_seq: wal_seq,
+            mut_seq,
+        };
+        if let Some(&idx) = self.map.get(&page_id) {
+            if self.nodes[idx].in_lru {
+                self.unlink_clean(idx);
+            }
+            self.nodes[idx].entry = Some(entry);
+        } else {
+            let idx = self.alloc_node(page_id, entry);
+            self.map.insert(page_id, idx);
+        }
         self.evict_if_needed();
     }
 
     /// Returns all currently dirty page IDs.
     pub fn dirty_page_ids(&self) -> Vec<u32> {
-        self.entries
+        self.map
             .iter()
-            .filter_map(|(&id, e)| e.dirty.then_some(id))
+            .filter_map(|(&id, &idx)| {
+                self.nodes[idx]
+                    .entry
+                    .as_ref()
+                    .and_then(|e| e.dirty.then_some(id))
+            })
             .collect()
     }
 
@@ -178,31 +202,25 @@ impl PageCache {
         if old_id == new_id {
             return;
         }
-        if let Some(evicted) = self.entries.remove(&new_id) {
-            if !evicted.dirty {
-                self.clean_lru.remove(&(evicted.last_used, new_id));
-            }
+        if let Some(evicted_idx) = self.map.remove(&new_id) {
+            self.free_node(evicted_idx);
         }
-        if let Some(mut entry) = self.entries.remove(&old_id) {
-            if !entry.dirty {
-                self.clean_lru.remove(&(entry.last_used, old_id));
+        if let Some(idx) = self.map.remove(&old_id) {
+            self.nodes[idx].page_id = new_id;
+            if let Some(entry) = self.nodes[idx].entry.as_mut() {
+                entry.page.page_id = new_id;
             }
-            entry.page.page_id = new_id;
-            let tick = self.next_tick();
-            entry.last_used = tick;
-            if !entry.dirty {
-                self.clean_lru.insert((tick, new_id));
+            if self.nodes[idx].in_lru {
+                self.move_to_front(idx);
             }
-            self.entries.insert(new_id, entry);
+            self.map.insert(new_id, idx);
         }
     }
 
     /// Removes a page from the cache (used when reclaiming superseded CoW pages).
     pub fn remove(&mut self, page_id: u32) {
-        if let Some(entry) = self.entries.remove(&page_id) {
-            if !entry.dirty {
-                self.clean_lru.remove(&(entry.last_used, page_id));
-            }
+        if let Some(idx) = self.map.remove(&page_id) {
+            self.free_node(idx);
         }
     }
 
@@ -214,26 +232,109 @@ impl PageCache {
         page_gen: u64,
         expected_mut_seq: u64,
     ) {
-        let tick = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(&page_id) {
+        let Some(&idx) = self.map.get(&page_id) else {
+            return;
+        };
+        let transitioned = if let Some(entry) = self.nodes[idx].entry.as_mut() {
             if entry.dirty && entry.mut_seq == expected_mut_seq {
                 entry.dirty = false;
                 entry.oldest_wal_seq = 0;
                 entry.page.page_gen = page_gen;
-                entry.last_used = tick;
-                self.clean_lru.insert((tick, page_id));
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if transitioned && !self.nodes[idx].in_lru {
+            self.push_front_clean(idx);
         }
     }
 
     /// Evicts oldest clean pages until the clean cache fits within `max_cached_pages`.
     /// Dirty pages are pinned until flushed and cannot starve clean lookup pages.
     pub fn evict_if_needed(&mut self) {
-        while self.clean_lru.len() > self.max_cached_pages {
-            let Some((_, victim_id)) = self.clean_lru.pop_first() else {
+        while self.clean_len > self.max_cached_pages {
+            let victim_idx = self.tail;
+            if victim_idx == NONE {
                 break;
-            };
-            self.entries.remove(&victim_id);
+            }
+            let victim_id = self.nodes[victim_idx].page_id;
+            self.map.remove(&victim_id);
+            self.free_node(victim_idx);
         }
+    }
+
+    fn alloc_node(&mut self, page_id: u32, entry: CacheEntry) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = CacheNode {
+                page_id,
+                entry: Some(entry),
+                prev: NONE,
+                next: NONE,
+                in_lru: false,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(CacheNode {
+                page_id,
+                entry: Some(entry),
+                prev: NONE,
+                next: NONE,
+                in_lru: false,
+            });
+            slot
+        }
+    }
+
+    fn free_node(&mut self, idx: usize) {
+        if self.nodes[idx].in_lru {
+            self.unlink_clean(idx);
+        }
+        self.nodes[idx].entry = None;
+        self.free.push(idx);
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink_clean(idx);
+        self.push_front_clean(idx);
+    }
+
+    fn unlink_clean(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != NONE {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = NONE;
+        self.nodes[idx].next = NONE;
+        self.nodes[idx].in_lru = false;
+        self.clean_len -= 1;
+    }
+
+    fn push_front_clean(&mut self, idx: usize) {
+        self.nodes[idx].prev = NONE;
+        self.nodes[idx].next = self.head;
+        if self.head != NONE {
+            self.nodes[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+        self.nodes[idx].in_lru = true;
+        self.clean_len += 1;
     }
 }

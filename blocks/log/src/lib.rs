@@ -7,6 +7,7 @@
 pub mod codec;
 pub mod model;
 pub mod reader;
+#[cfg(feature = "clients")]
 pub mod snode_adapter;
 pub mod traits;
 pub mod writer;
@@ -17,6 +18,7 @@ pub use model::{
     DEFAULT_MAX_RPC_BYTES, DEFAULT_MAX_SEGMENT_BYTES,
 };
 pub use reader::LogReader;
+#[cfg(feature = "clients")]
 pub use snode_adapter::{CnodeManifestStore, SnodeLogStore};
 pub use traits::{LogChunkStore, LogManifestStore};
 pub use writer::{derive_chunk_id, LogWriter, PreparedAppend};

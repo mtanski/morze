@@ -1,13 +1,73 @@
 //! Sans-IO repair worker that claims and executes repair jobs.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use cnode::placement::{chunk_pg, rank_drives};
-use cnode::{ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec};
+use cnode::{
+    ChunkId, ClusterMap, CnodeCommand, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId,
+    ProtectionSpec,
+};
 use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, EcError, RsCodec};
 
 use crate::model::{RepairJob, RepairTarget};
-use crate::queue::{claim_next_job, complete_job, mark_unrecoverable, RepairCoord, RepairError};
+use crate::queue::{
+    claim_next_job, complete_job, job_lease_key, mark_unrecoverable, rank_ideal_drives,
+    RepairCoord, RepairError,
+};
+
+struct LeaseRenewer<'a> {
+    job_id: &'a str,
+    owner: NodeId,
+    lease_epoch: u64,
+    lease_ttl_ms: u64,
+    base_now_ms: u64,
+    last_renew_ms: u64,
+    started: Instant,
+}
+
+impl<'a> LeaseRenewer<'a> {
+    fn new(job: &'a RepairJob, owner: NodeId, now_ms: u64, lease_ttl_ms: u64) -> Self {
+        Self {
+            job_id: &job.job_id,
+            owner,
+            lease_epoch: job.lease_epoch,
+            lease_ttl_ms,
+            base_now_ms: now_ms,
+            last_renew_ms: now_ms,
+            started: Instant::now(),
+        }
+    }
+
+    fn maybe_renew<C: RepairCoord + ?Sized>(&mut self, coord: &mut C) -> Result<(), RepairError> {
+        if self.lease_ttl_ms == 0 {
+            return Ok(());
+        }
+        let now = self
+            .base_now_ms
+            .saturating_add(self.started.elapsed().as_millis() as u64);
+        let renew_every = (self.lease_ttl_ms / 3).max(1);
+        if now.saturating_sub(self.last_renew_ms) < renew_every {
+            return Ok(());
+        }
+        let lkey = job_lease_key(self.job_id);
+        coord.propose(CnodeCommand::AcquireLease {
+            key: lkey.clone(),
+            owner: self.owner,
+            lease_until_ms: now.saturating_add(self.lease_ttl_ms),
+            now_ms: now,
+        })?;
+        let current_epoch = coord.lease_get(&lkey)?.map(|l| l.lease_epoch).unwrap_or(0);
+        if current_epoch != self.lease_epoch {
+            return Err(RepairError::Execution(format!(
+                "repair lease lost for job {}: expected epoch {}, got {}",
+                self.job_id, self.lease_epoch, current_epoch
+            )));
+        }
+        self.last_renew_ms = now;
+        Ok(())
+    }
+}
 
 /// Storage abstraction used by `RepairWorker` (real `snode` RPC or simulator store).
 pub trait RepairStore {
@@ -82,7 +142,8 @@ impl RepairWorker {
             return Ok(None);
         };
 
-        match self.execute_job(&job, coord, store) {
+        let mut renewer = LeaseRenewer::new(&job, self.worker_id, now_ms, lease_ttl_ms);
+        match self.execute_job(&job, &mut renewer, coord, store) {
             Ok(repaired_chunks) => {
                 let completed = complete_job(coord, &job.job_id, job.lease_epoch, repaired_chunks)?;
                 Ok(Some(completed))
@@ -98,30 +159,33 @@ impl RepairWorker {
     fn execute_job<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         &self,
         job: &RepairJob,
-        coord: &C,
+        renewer: &mut LeaseRenewer<'_>,
+        coord: &mut C,
         store: &mut S,
     ) -> Result<u64, RepairError> {
         match *job.target.protection() {
-            ProtectionSpec::Replicate { .. } => self.execute_replicate(&job.target, coord, store),
+            ProtectionSpec::Replicate { .. } => {
+                self.execute_replicate(&job.target, renewer, coord, store)
+            }
             ProtectionSpec::Ec { k, m, .. } => {
-                self.execute_ec(&job.job_id, &job.target, k, m, coord, store)
+                self.execute_ec(&job.job_id, &job.target, k, m, renewer, coord, store)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_ec<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         &self,
         job_id: &str,
         target: &RepairTarget,
         k: u8,
         m: u8,
-        coord: &C,
+        renewer: &mut LeaseRenewer<'_>,
+        coord: &mut C,
         store: &mut S,
     ) -> Result<u64, RepairError> {
         let codec = RsCodec::new(k, m)
             .map_err(|e| RepairError::Execution(format!("invalid EC({k},{m}): {e}")))?;
-        let map = coord.get_map();
-        let (source_devices, live_devices) = collect_devices(map);
 
         match target {
             RepairTarget::Chunk {
@@ -129,34 +193,50 @@ impl RepairWorker {
                 chunk_id,
                 pg_id,
                 ..
-            } => repair_ec_chunk(
-                job_id,
-                &codec,
-                k,
-                m,
-                map,
-                store,
-                *pool_id,
-                *chunk_id,
-                *pg_id,
-                &source_devices,
-                &live_devices,
-            ),
+            } => {
+                let map = coord.get_map();
+                let (source_devices, live_devices) = collect_devices(map);
+                repair_ec_chunk(
+                    job_id,
+                    &codec,
+                    k,
+                    m,
+                    map,
+                    store,
+                    *pool_id,
+                    *chunk_id,
+                    *pg_id,
+                    &source_devices,
+                    &live_devices,
+                )
+            }
             RepairTarget::Pg {
                 pool_id,
                 pg_id,
                 ..
             } => {
-                let pg_count = map
-                    .pools
-                    .get(pool_id)
-                    .ok_or_else(|| {
-                        RepairError::Execution(format!("unknown pool {pool_id} for PG repair"))
-                    })?
-                    .pg_count;
+                let (source_devices, live_devices, pg_count, candidate_devices) = {
+                    let map = coord.get_map();
+                    let (source_devices, live_devices) = collect_devices(map);
+                    let pg_count = map
+                        .pools
+                        .get(pool_id)
+                        .ok_or_else(|| {
+                            RepairError::Execution(format!("unknown pool {pool_id} for PG repair"))
+                        })?
+                        .pg_count;
+                    let candidate_devices = pg_candidate_devices(
+                        map,
+                        *pool_id,
+                        *pg_id,
+                        *target.protection(),
+                        &source_devices,
+                    );
+                    (source_devices, live_devices, pg_count, candidate_devices)
+                };
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
-                for &d in &source_devices {
+                for d in candidate_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
@@ -166,6 +246,8 @@ impl RepairWorker {
 
                 let mut repaired = 0u64;
                 for cid in chunks {
+                    renewer.maybe_renew(coord)?;
+                    let map = coord.get_map();
                     repaired += repair_ec_chunk(
                         job_id,
                         &codec,
@@ -188,12 +270,10 @@ impl RepairWorker {
     fn execute_replicate<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         &self,
         target: &RepairTarget,
-        coord: &C,
+        renewer: &mut LeaseRenewer<'_>,
+        coord: &mut C,
         store: &mut S,
     ) -> Result<u64, RepairError> {
-        let map = coord.get_map();
-        let (source_devices, live_devices) = collect_devices(map);
-
         let read_quorum = match *target.protection() {
             ProtectionSpec::Replicate { w, .. } if w >= 2 => 2,
             _ => 1,
@@ -207,6 +287,8 @@ impl RepairWorker {
                 bad_devices,
                 ..
             } => {
+                let map = coord.get_map();
+                let (source_devices, live_devices) = collect_devices(map);
                 let (data, existing_holders) =
                     read_replicate_quorum(store, *pool_id, *chunk_id, &source_devices, read_quorum);
                 let data = data.ok_or_else(|| {
@@ -241,16 +323,28 @@ impl RepairWorker {
                 failed_devices,
                 ..
             } => {
-                let pg_count = map
-                    .pools
-                    .get(pool_id)
-                    .ok_or_else(|| {
-                        RepairError::Execution(format!("unknown pool {pool_id} for PG repair"))
-                    })?
-                    .pg_count;
+                let (source_devices, live_devices, pg_count, candidate_devices) = {
+                    let map = coord.get_map();
+                    let (source_devices, live_devices) = collect_devices(map);
+                    let pg_count = map
+                        .pools
+                        .get(pool_id)
+                        .ok_or_else(|| {
+                            RepairError::Execution(format!("unknown pool {pool_id} for PG repair"))
+                        })?
+                        .pg_count;
+                    let candidate_devices = pg_candidate_devices(
+                        map,
+                        *pool_id,
+                        *pg_id,
+                        *target.protection(),
+                        &source_devices,
+                    );
+                    (source_devices, live_devices, pg_count, candidate_devices)
+                };
 
                 let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
-                for &d in &source_devices {
+                for d in candidate_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
                         if chunk_pg(cid, pg_count) == *pg_id {
                             chunks.insert(cid);
@@ -259,13 +353,17 @@ impl RepairWorker {
                 }
 
                 let mut repaired = 0u64;
+                let mut unreadable_chunks: Vec<ChunkId> = Vec::new();
                 for cid in chunks {
+                    renewer.maybe_renew(coord)?;
                     let (data, existing_holders) =
                         read_replicate_quorum(store, *pool_id, cid, &source_devices, read_quorum);
                     let Some(data) = data else {
+                        unreadable_chunks.push(cid);
                         continue;
                     };
 
+                    let map = coord.get_map();
                     let targets = select_repair_targets(
                         map,
                         *pool_id,
@@ -286,6 +384,14 @@ impl RepairWorker {
                         }
                         repaired += 1;
                     }
+                }
+
+                if !unreadable_chunks.is_empty() {
+                    return Err(RepairError::Execution(format!(
+                        "unreadable chunks during PG repair for pool {pool_id} pg {pg_id}: {} chunk(s) failed (first={:?})",
+                        unreadable_chunks.len(),
+                        &unreadable_chunks[..unreadable_chunks.len().min(4)]
+                    )));
                 }
                 Ok(repaired)
             }
@@ -312,6 +418,34 @@ fn collect_devices(map: &ClusterMap) -> (Vec<DeviceId>, Vec<DeviceId>) {
     source_devices.sort_unstable();
     live_devices.sort_unstable();
     (source_devices, live_devices)
+}
+
+fn pg_candidate_devices(
+    map: &ClusterMap,
+    pool_id: PoolId,
+    pg_id: PgId,
+    protection: ProtectionSpec,
+    source_devices: &[DeviceId],
+) -> Vec<DeviceId> {
+    let total = protection.total_shards();
+    let (Some(mut ideal_ranked), Ok(mut live_ranked)) = (
+        rank_ideal_drives(map, pool_id, pg_id),
+        rank_drives(map, pool_id, pg_id),
+    ) else {
+        return source_devices.to_vec();
+    };
+    ideal_ranked.truncate(total);
+    live_ranked.truncate(total);
+
+    let mut candidates: Vec<DeviceId> = ideal_ranked
+        .into_iter()
+        .map(|(_, dev_id)| dev_id)
+        .chain(live_ranked.into_iter().map(|t| t.device_id))
+        .filter(|d| source_devices.contains(d))
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -536,4 +670,216 @@ fn select_repair_targets(
         }
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+
+    use cnode::{
+        CnodeState, DeviceRecord, FailureDomain, KvEntry, LeaseRecord, MapEpoch, PoolPolicy,
+    };
+    use diskio::FlushPolicy;
+
+    use crate::model::RepairStatus;
+    use crate::queue::{enqueue_or_escalate_job, job_key};
+
+    struct TestCoord {
+        state: CnodeState,
+    }
+
+    impl TestCoord {
+        fn new(node_count: u64, protection: ProtectionSpec) -> Self {
+            let mut state = CnodeState::new(1);
+            for n in 1..=node_count {
+                let dev = DeviceRecord {
+                    device_id: n,
+                    udp_port: 4000 + n as u16,
+                    caps: serde_json::from_str(
+                        r#"{"device_class":"Nvme","alloc_unit_bytes":4096,"lanes":1}"#,
+                    )
+                    .unwrap(),
+                    shard_count: 1,
+                    capacity_bytes: 1_000_000,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                    rdma: None,
+                };
+                state
+                    .apply(CnodeCommand::RegisterNode {
+                        node_id: n,
+                        addr: format!("127.0.0.1:{}", 5000 + n),
+                        failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{n}"))]),
+                        devices: vec![dev],
+                        lease_until_ms: 100_000,
+                    })
+                    .unwrap();
+            }
+            state
+                .apply(CnodeCommand::CreatePool {
+                    pool_id: 1,
+                    name: "data".to_string(),
+                    pg_count: 1,
+                    policy: PoolPolicy {
+                        device_class: None,
+                        failure_domain_level: "rack".to_string(),
+                        flush_policy: FlushPolicy::Fsync,
+                        default_protection: protection,
+                        allowed_protections: vec![protection],
+                        max_bytes: None,
+                        domain_constraints: Vec::new(),
+                        is_meta: false,
+                    },
+                })
+                .unwrap();
+            Self { state }
+        }
+    }
+
+    impl RepairCoord for TestCoord {
+        fn get_map(&self) -> &ClusterMap {
+            &self.state.map
+        }
+
+        fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
+            Ok(self.state.apply(cmd)?)
+        }
+
+        fn kv_get(&self, key: &str) -> Result<Option<KvEntry>, RepairError> {
+            Ok(self.state.kv.get(key).cloned())
+        }
+
+        fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, RepairError> {
+            Ok(self
+                .state
+                .kv
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+
+        fn lease_get(&self, key: &str) -> Result<Option<LeaseRecord>, RepairError> {
+            Ok(self.state.leases.get(key).cloned())
+        }
+
+        fn lease_list(&self, prefix: &str) -> Result<BTreeMap<String, LeaseRecord>, RepairError> {
+            Ok(self
+                .state
+                .leases
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestStore {
+        devices: BTreeMap<(PoolId, DeviceId), BTreeMap<ChunkId, Vec<u8>>>,
+        unreadable: HashSet<(DeviceId, ChunkId)>,
+    }
+
+    impl RepairStore for TestStore {
+        fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+            self.devices
+                .get(&(pool_id, device_id))
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default()
+        }
+
+        fn get_from_device(
+            &self,
+            pool_id: PoolId,
+            device_id: DeviceId,
+            chunk_id: ChunkId,
+        ) -> Option<Vec<u8>> {
+            if self.unreadable.contains(&(device_id, chunk_id)) {
+                return None;
+            }
+            self.devices
+                .get(&(pool_id, device_id))
+                .and_then(|m| m.get(&chunk_id).cloned())
+        }
+
+        fn put_to_device(
+            &mut self,
+            pool_id: PoolId,
+            device_id: DeviceId,
+            chunk_id: ChunkId,
+            data: &[u8],
+        ) -> Result<(), RepairError> {
+            self.devices
+                .entry((pool_id, device_id))
+                .or_default()
+                .insert(chunk_id, data.to_vec());
+            Ok(())
+        }
+
+        fn verify_chunk(
+            &self,
+            pool_id: PoolId,
+            device_id: DeviceId,
+            chunk_id: ChunkId,
+            expected: &[u8],
+        ) -> bool {
+            self.devices
+                .get(&(pool_id, device_id))
+                .and_then(|m| m.get(&chunk_id))
+                .map(|b| b.as_slice() == expected)
+                .unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn execute_replicate_pg_fails_on_unreadable_chunk() {
+        let rep = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let mut coord = TestCoord::new(3, rep);
+        let mut store = TestStore::default();
+
+        // Chunk 1 is readable on devices 1 and 2; chunk 2 is listed on device 1
+        // but unreadable on all devices.
+        let payload = b"healthy-data".to_vec();
+        store.devices.entry((1, 1)).or_default().insert(1, payload.clone());
+        store.devices.entry((1, 2)).or_default().insert(1, payload.clone());
+        store.devices.entry((1, 1)).or_default().insert(2, b"corrupt".to_vec());
+        store.unreadable.insert((1, 2));
+
+        enqueue_or_escalate_job(
+            &mut coord,
+            "pg-1-0".to_string(),
+            RepairTarget::Pg {
+                pool_id: 1,
+                pg_id: 0,
+                failed_devices: vec![3],
+                protection: rep,
+            },
+            2,
+            3333,
+            false,
+            100,
+        )
+        .unwrap();
+
+        let mut worker = RepairWorker::new(1).with_pool(1);
+        let err = worker
+            .tick(100, 10_000, &mut coord, &mut store)
+            .expect_err("PG repair must fail when any chunk is unreadable");
+        assert!(
+            matches!(err, RepairError::Execution(ref msg) if msg.contains("unreadable chunks")),
+            "unexpected error: {err}"
+        );
+
+        // Readable sibling chunk 1 should still have been repaired onto device 3.
+        assert_eq!(
+            store.devices.get(&(1, 3)).and_then(|m| m.get(&1)),
+            Some(&payload)
+        );
+
+        // Job must NOT be marked Completed.
+        let entry = coord.kv_get(&job_key("pg-1-0")).unwrap().unwrap();
+        let job: RepairJob = serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(job.status, RepairStatus::InProgress);
+    }
 }
