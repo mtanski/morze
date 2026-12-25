@@ -6,7 +6,11 @@ license = "MIT"
 description = "Wire types, opcodes, status codes, and protobuf codecs for morze lfsnode"
 
 [dependencies]
+capnp = "0.28"
 cnode = { package = "morze-cnode-proto", path = "../cnode" }
 prost = "0.11"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+
+[dev-dependencies]
+capnpc = "0.28"

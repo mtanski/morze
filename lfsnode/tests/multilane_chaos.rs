@@ -553,7 +553,8 @@ fn multilane_server_direct_and_forwarded_ops() {
         .kv_get(&shard_table::node_key(1))
         .expect("kv_get node")
         .expect("node registered");
-    let info: LfsNodeInfo = serde_json::from_slice(&node_entry.value).expect("parse LfsNodeInfo");
+    let info: LfsNodeInfo = morze_lfs_proto::disk_codec::decode_node_info_packed(&node_entry.value)
+        .expect("parse LfsNodeInfo");
     assert_eq!(info.lane_addrs.len(), 4);
     assert_eq!(info.addr, lane0.to_string());
 
@@ -1583,7 +1584,7 @@ fn lfsnode_restart_with_changed_lane_count() {
     let mut lfs_2 = LfsServer::spawn(cfg2).expect("spawn 2-lane lfsnode");
     assert_eq!(lfs_2.lane_addrs().len(), 2);
 
-    let info_2: LfsNodeInfo = serde_json::from_slice(
+    let info_2: LfsNodeInfo = morze_lfs_proto::disk_codec::decode_node_info_packed(
         &cnode_client
             .kv_get(&shard_table::node_key(1))
             .expect("kv_get node 1")
@@ -1630,7 +1631,7 @@ fn lfsnode_restart_with_changed_lane_count() {
     assert_eq!(lfs_4.lane_addrs().len(), 4);
 
     // Verify cnode registration updated to 4 lane_addrs.
-    let info_4: LfsNodeInfo = serde_json::from_slice(
+    let info_4: LfsNodeInfo = morze_lfs_proto::disk_codec::decode_node_info_packed(
         &cnode_client
             .kv_get(&shard_table::node_key(1))
             .expect("kv_get node 1 after restart")

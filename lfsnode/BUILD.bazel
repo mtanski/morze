@@ -23,6 +23,7 @@ _LFSNODE_DEPS = [
     "//proto/lfsnode",
     "//reactor",
     "//shinkansen",
+    "@crates//:capnp",
     "@crates//:clap",
     "@crates//:crc32fast",
     "@crates//:libc",

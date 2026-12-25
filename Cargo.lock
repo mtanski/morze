@@ -190,6 +190,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "capnp"
+version = "0.28.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6363aa859da90886a70fd9e37c11e9d444ec7762e936fcae4bed9ad3e2b2324d"
+dependencies = [
+ "embedded-io",
+]
+
+[[package]]
+name = "capnpc"
+version = "0.28.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba8f5505fa5dce43300577f92200faf06a5b65fe98df207678d873d0adec1e3"
+dependencies = [
+ "capnp",
+]
+
+[[package]]
 name = "cassowary"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -496,6 +514,12 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
 
 [[package]]
 name = "equivalent"
@@ -824,7 +848,6 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
- "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -837,6 +860,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "lfsnode"
 version = "0.1.0"
 dependencies = [
+ "capnp",
  "clap",
  "crc32fast",
  "libc",
@@ -1033,14 +1057,16 @@ dependencies = [
 name = "morze-ffi"
 version = "0.1.0"
 dependencies = [
- "lfsnode",
+ "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-fs-client",
  "morze-gpu-rdma",
+ "morze-lfs-proto",
  "morze-rdma",
  "morze-snode-client",
  "serde_json",
+ "shinkansen",
 ]
 
 [[package]]
@@ -1078,6 +1104,8 @@ dependencies = [
 name = "morze-lfs-proto"
 version = "0.1.0"
 dependencies = [
+ "capnp",
+ "capnpc",
  "morze-cnode-proto",
  "prost",
  "serde",
@@ -1105,6 +1133,7 @@ name = "morze-lsm"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -1112,6 +1141,7 @@ name = "morze-mdb"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -1126,14 +1156,16 @@ dependencies = [
 name = "morze-py"
 version = "0.1.0"
 dependencies = [
- "lfsnode",
+ "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-fs-client",
  "morze-gpu-rdma",
+ "morze-lfs-proto",
  "morze-rdma",
  "morze-snode-client",
  "pyo3",
+ "shinkansen",
 ]
 
 [[package]]
@@ -1150,6 +1182,7 @@ version = "0.1.0"
 dependencies = [
  "cnode",
  "diskio",
+ "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
@@ -1661,7 +1694,6 @@ dependencies = [
  "bytes",
  "corosensei",
  "libc",
- "rtrb",
 ]
 
 [[package]]
@@ -1721,6 +1753,7 @@ dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
+ "morze-placement",
  "morze-snode-client",
  "serde",
  "serde_json",
@@ -1848,6 +1881,7 @@ name = "shinkansen"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "capnp",
  "dpdk-stdlib",
  "dpdk-stdlib-sys",
  "etherparse",

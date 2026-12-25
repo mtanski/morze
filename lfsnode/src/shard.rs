@@ -247,8 +247,7 @@ impl ShardEngine {
                 .read_from(standby.applied_lsn, usize::MAX, &chunk_store)
                 .map_err(map_log_err)?;
             for rec in records {
-                let op: WalOp = serde_json::from_slice(&rec.payload)
-                    .map_err(|e| FsError::Corrupt(format!("bad wal op json: {e}")))?;
+                let op: WalOp = crate::disk_codec::decode_wal_op_packed(&rec.payload)?;
                 standby.apply_op(&op)?;
                 standby.applied_lsn = rec.lsn + 1;
             }
@@ -405,8 +404,7 @@ impl ShardEngine {
                 .read_from(start_lsn, usize::MAX, &chunk_store)
                 .map_err(map_log_err)?;
             for rec in records {
-                let op: WalOp = serde_json::from_slice(&rec.payload)
-                    .map_err(|e| FsError::Corrupt(format!("bad wal op json: {e}")))?;
+                let op: WalOp = crate::disk_codec::decode_wal_op_packed(&rec.payload)?;
                 engine.apply_op(&op)?;
                 engine.applied_lsn = rec.lsn + 1;
             }
@@ -424,7 +422,7 @@ impl ShardEngine {
     }
 
     fn commit_wal(&mut self, op: WalOp, store: &dyn ShardStore) -> Result<u64, FsError> {
-        let encoded = serde_json::to_vec(&op).map_err(|e| FsError::Corrupt(e.to_string()))?;
+        let encoded = crate::disk_codec::encode_wal_op_packed(&op)?;
         let writer = self
             .log_writer
             .as_mut()

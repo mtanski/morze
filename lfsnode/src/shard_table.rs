@@ -52,11 +52,11 @@ pub fn node_key(lfsnode_id: NodeId) -> String {
 }
 
 fn encode_record(rec: &FsShardRecord) -> Result<Vec<u8>, FsError> {
-    serde_json::to_vec(rec).map_err(|e| FsError::Corrupt(e.to_string()))
+    crate::disk_codec::encode_shard_record_packed(rec)
 }
 
 fn decode_record(bytes: &[u8]) -> Result<FsShardRecord, FsError> {
-    serde_json::from_slice(bytes).map_err(|e| FsError::Corrupt(e.to_string()))
+    crate::disk_codec::decode_shard_record_packed(bytes)
 }
 
 /// Load all `FsShardRecord` entries from `cnode` KV under `fs/shards/`.

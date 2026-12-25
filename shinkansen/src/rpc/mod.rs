@@ -11,6 +11,7 @@ pub mod op;
 pub mod wire;
 pub mod request;
 pub mod dispatch;
+pub mod capnp;
 pub mod typed;
 pub mod service;
 

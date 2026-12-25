@@ -221,7 +221,7 @@ pub fn load_lsm_wal_state(
     let Some(entry) = coord.kv_get(&key)? else {
         return Ok(None);
     };
-    serde_json::from_slice(&entry.value)
+    crate::disk_codec::decode_lsm_wal_state_packed(&entry.value)
         .map(Some)
         .map_err(|e| FsError::Corrupt(format!("invalid lsm wal state for shard {shard_id}: {e}")))
 }
@@ -235,7 +235,7 @@ pub fn cas_lsm_wal_state(
 ) -> Result<(), FsError> {
     let lkey = shard_table::lease_key(shard_id);
     let wkey = lsm_wal_key(shard_id);
-    let value = serde_json::to_vec(state)
+    let value = crate::disk_codec::encode_lsm_wal_state_packed(state)
         .map_err(|e| FsError::Corrupt(format!("encode lsm wal state: {e}")))?;
     let cmd = CnodeCommand::KvTxn {
         compares: vec![KvCompare::LeaseEpochEq {
@@ -849,7 +849,7 @@ impl LsmMetadataStore {
 
     /// Put an [`Inode`] under key `0x01 | inode_id (8B BE)`.
     pub fn put_inode(&mut self, inode: &Inode, lsn: u64) -> Result<(), FsError> {
-        let val = serde_json::to_vec(inode)
+        let val = morze_lfs_proto::disk_codec::encode_inode_packed(inode)
             .map_err(|e| FsError::Corrupt(format!("encode inode {}: {e}", inode.id)))?;
         self.engine.put(inode_key(inode.id), val, lsn);
         Ok(())
@@ -865,7 +865,7 @@ impl LsmMetadataStore {
         let Some(bytes) = self.get_raw(store, &key)? else {
             return Ok(None);
         };
-        let inode = serde_json::from_slice::<Inode>(&bytes)
+        let inode = morze_lfs_proto::disk_codec::decode_inode_packed(&bytes)
             .map_err(|e| FsError::Corrupt(format!("decode inode {inode_id}: {e}")))?;
         Ok(Some(inode))
     }
@@ -883,7 +883,7 @@ impl LsmMetadataStore {
         entry: &DirEntry,
         lsn: u64,
     ) -> Result<(), FsError> {
-        let val = serde_json::to_vec(entry)
+        let val = morze_lfs_proto::disk_codec::encode_dir_entry_packed(entry)
             .map_err(|e| FsError::Corrupt(format!("encode dirent {parent}/{name}: {e}")))?;
         self.engine.put(dirent_key(parent, name), val, lsn);
         Ok(())
@@ -900,7 +900,7 @@ impl LsmMetadataStore {
         let Some(bytes) = self.get_raw(store, &key)? else {
             return Ok(None);
         };
-        let entry = serde_json::from_slice::<DirEntry>(&bytes)
+        let entry = morze_lfs_proto::disk_codec::decode_dir_entry_packed(&bytes)
             .map_err(|e| FsError::Corrupt(format!("decode dirent {parent}/{name}: {e}")))?;
         Ok(Some(entry))
     }
@@ -949,7 +949,7 @@ impl LsmMetadataStore {
         lsn: u64,
     ) -> Result<(), FsError> {
         let key = inode_key(inode.id);
-        let val = serde_json::to_vec(inode)
+        let val = morze_lfs_proto::disk_codec::encode_inode_packed(inode)
             .map_err(|e| FsError::Corrupt(format!("encode inode {}: {e}", inode.id)))?;
         self.put_raw_durable(store, coord, lease_epoch, key, val, lsn)
     }
@@ -979,7 +979,7 @@ impl LsmMetadataStore {
         lsn: u64,
     ) -> Result<(), FsError> {
         let key = dirent_key(parent, name);
-        let val = serde_json::to_vec(entry)
+        let val = morze_lfs_proto::disk_codec::encode_dir_entry_packed(entry)
             .map_err(|e| FsError::Corrupt(format!("encode dirent {parent}/{name}: {e}")))?;
         self.put_raw_durable(store, coord, lease_epoch, key, val, lsn)
     }
@@ -1015,7 +1015,7 @@ impl LsmMetadataStore {
             if p != parent {
                 continue;
             }
-            let entry = serde_json::from_slice::<DirEntry>(&v)
+            let entry = morze_lfs_proto::disk_codec::decode_dir_entry_packed(&v)
                 .map_err(|e| FsError::Corrupt(format!("decode dirent {parent}/{name}: {e}")))?;
             out.push((name.to_string(), entry));
         }

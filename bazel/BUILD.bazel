@@ -1,8 +1,15 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["patches/raft-proto-include.patch"])
+
+rust_binary(
+    name = "capnpc_rust",
+    srcs = ["capnpc_rust_main.rs"],
+    deps = ["@crates//:capnpc"],
+)
 
 bool_flag(
     name = "rdma",

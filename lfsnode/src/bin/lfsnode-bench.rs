@@ -283,7 +283,7 @@ fn discover_lfsnodes(anchor: &Anchor) -> Result<Vec<LfsNodeInfo>, String> {
         .map_err(|e| format!("kv_list fs/nodes/: {e}"))?;
     let mut nodes = Vec::new();
     for entry in entries.values() {
-        if let Ok(info) = serde_json::from_slice::<LfsNodeInfo>(&entry.value) {
+        if let Ok(info) = morze_lfs_proto::disk_codec::decode_node_info_packed(&entry.value) {
             nodes.push(info);
         }
     }

@@ -113,7 +113,7 @@ pub struct ShardCheckpoint {
 
 impl ShardCheckpoint {
     pub fn encode(&self) -> Result<Vec<u8>, FsError> {
-        let payload = serde_json::to_vec(self).map_err(|e| FsError::Corrupt(e.to_string()))?;
+        let payload = crate::disk_codec::encode_checkpoint_packed(self)?;
         let len = payload.len() as u32;
         let checksum = crc32fast::hash(&payload);
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
@@ -141,6 +141,6 @@ impl ShardCheckpoint {
         if crc32fast::hash(payload) != expected_crc {
             return Err(FsError::Corrupt("checkpoint crc mismatch".into()));
         }
-        serde_json::from_slice(payload).map_err(|e| FsError::Corrupt(e.to_string()))
+        crate::disk_codec::decode_checkpoint_packed(payload)
     }
 }

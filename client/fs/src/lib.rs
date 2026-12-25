@@ -517,7 +517,7 @@ impl FsClient {
         let mut nodes = BTreeMap::new();
         let mut node_lanes = BTreeMap::new();
         for (_key, entry) in entries {
-            if let Ok(info) = serde_json::from_slice::<LfsNodeInfo>(&entry.value) {
+            if let Ok(info) = lfsnode::disk_codec::decode_node_info_packed(&entry.value) {
                 let Ok(addr) = info.addr.parse::<SocketAddr>() else {
                     continue;
                 };
@@ -568,7 +568,7 @@ impl FsClient {
         for (k, entry) in entries {
             if let Some(rest) = k.strip_prefix("fs/shards/") {
                 if rest.parse::<FsShardId>().is_ok() {
-                    if let Ok(rec) = serde_json::from_slice::<FsShardRecord>(&entry.value) {
+                    if let Ok(rec) = lfsnode::disk_codec::decode_shard_record_packed(&entry.value) {
                         out.push(rec);
                     }
                 }
@@ -1565,7 +1565,7 @@ impl FsClient {
                     .kv_get(&skey)
                     .ok()
                     .flatten()
-                    .and_then(|e| serde_json::from_slice::<shard_table::FsShardRecord>(&e.value).ok())
+                    .and_then(|e| lfsnode::disk_codec::decode_shard_record_packed(&e.value).ok())
                     .and_then(|rec| rec.leader_lfsnode)
             });
             if let Some(owner_id) = owner_id {
@@ -1614,7 +1614,7 @@ impl FsClient {
                             .ok()
                             .flatten()
                             .and_then(|e| {
-                                serde_json::from_slice::<shard_table::FsShardRecord>(&e.value).ok()
+                                lfsnode::disk_codec::decode_shard_record_packed(&e.value).ok()
                             })
                             .and_then(|rec| rec.leader_lfsnode)
                     });

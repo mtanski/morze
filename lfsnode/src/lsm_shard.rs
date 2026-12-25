@@ -1409,7 +1409,7 @@ impl LsmShard {
         };
 
         self.heat.record_op(heat_dir, now_ms);
-        let wal_json = serde_json::to_vec(&op).map_err(|e| FsError::Corrupt(e.to_string()))?;
+        let wal_json = crate::disk_codec::encode_wal_op_packed(&op)?;
         apply_op_to_overlay(
             &self.engine,
             &mut self.overlay_inodes,

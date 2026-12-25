@@ -5,6 +5,7 @@
 //! validation harness.
 
 pub mod cnode_coord;
+pub mod disk_codec;
 pub mod fsck;
 pub mod log_bridge;
 pub mod lsm_shard;

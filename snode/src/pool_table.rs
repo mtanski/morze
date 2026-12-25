@@ -250,7 +250,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
                     );
                     shinkansen::rpc::dispatch::HandlerOutcome::Pending
                 }
-                Ok(Submit::Done(Ok(()))) => Reply::ok(b"ok".to_vec()).into(),
+                Ok(Submit::Done(Ok(()))) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
                 Ok(Submit::Done(Err(e))) => {
                     Reply::err_owned(0x0002, format!("pool_put failed: {e}")).into()
                 }
@@ -263,7 +263,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolPut<B>
             Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
         } else {
             match self.table.put(pool_id, chunk_id, body) {
-                Ok(()) => Reply::ok(b"ok".to_vec()).into(),
+                Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
                 Err(()) => Reply::err(CODE_RESOURCE_EXHAUSTED, "ram pool byte cap exceeded").into(),
             }
         }
@@ -496,7 +496,7 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete
             Ok(self.table.delete(pool_id, &chunk_id))
         };
         match res {
-            Ok(true) => Reply::ok(b"ok".to_vec()).into(),
+            Ok(true) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
             Ok(false) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
             Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
         }
