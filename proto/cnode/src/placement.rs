@@ -11,7 +11,7 @@ use crate::map::{
 ///
 /// Mirrors the formula in `snode/src/cluster_caps.rs`.
 pub fn chunk_pg(chunk_id: u128, pg_count: u64) -> PgId {
-    debug_assert!(pg_count.is_power_of_two() && pg_count > 0);
+    assert!(pg_count.is_power_of_two() && pg_count > 0);
     let mut z = (chunk_id as u64) ^ ((chunk_id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -23,6 +23,7 @@ pub fn chunk_pg(chunk_id: u128, pg_count: u64) -> PgId {
 /// Mirrors the formula in `snode/src/cluster_caps.rs`.
 #[inline]
 pub fn chunk_shard(chunk_id: u128, pg_count: u64, shard_count: usize) -> usize {
+    assert!(shard_count > 0, "shard_count must be > 0");
     (chunk_pg(chunk_id, pg_count) as usize) % shard_count
 }
 

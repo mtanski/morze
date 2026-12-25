@@ -24,9 +24,20 @@ use crate::wire::{
 };
 
 pub const DEFAULT_READER_OPTIONS: ReaderOptions = ReaderOptions {
-    traversal_limit_in_words: Some(64 * 1024 * 1024),
+    traversal_limit_in_words: Some(256 * 1024),
     nesting_limit: 64,
 };
+
+const MAX_LIST_LEN: usize = 65_536;
+
+fn checked_reserve<T>(vec: &mut Vec<T>, len: u32, field: &str) -> Result<(), String> {
+    let n = len as usize;
+    if n > MAX_LIST_LEN {
+        return Err(format!("{field} length {n} exceeds max {MAX_LIST_LEN}"));
+    }
+    vec.reserve(n);
+    Ok(())
+}
 
 fn encode_unpacked(msg: &Builder<HeapAllocator>) -> Vec<u8> {
     serialize::write_message_to_words(msg)
@@ -454,7 +465,7 @@ fn read_inode(r: cp::inode::Reader<'_>) -> Result<Inode, String> {
     let mut extents = Vec::new();
     if r.has_extents() {
         let er = r.get_extents().map_err(|e| e.to_string())?;
-        extents.reserve(er.len() as usize);
+        checked_reserve(&mut extents, er.len(), "extents")?;
         for e in er.iter() {
             extents.push(read_file_extent(e)?);
         }
@@ -499,7 +510,7 @@ fn read_snapshot(r: cp::subtree_snapshot::Reader<'_>) -> Result<SubtreeSnapshotW
     let mut inodes = Vec::new();
     if r.has_inodes() {
         let ir = r.get_inodes().map_err(|e| e.to_string())?;
-        inodes.reserve(ir.len() as usize);
+        checked_reserve(&mut inodes, ir.len(), "inodes")?;
         for i in ir.iter() {
             inodes.push(read_inode(i)?);
         }
@@ -507,7 +518,7 @@ fn read_snapshot(r: cp::subtree_snapshot::Reader<'_>) -> Result<SubtreeSnapshotW
     let mut dir_entries = Vec::new();
     if r.has_dir_entries() {
         let dr = r.get_dir_entries().map_err(|e| e.to_string())?;
-        dir_entries.reserve(dr.len() as usize);
+        checked_reserve(&mut dir_entries, dr.len(), "dir_entries")?;
         for d in dr.iter() {
             let parent = d.get_parent();
             let name = d
@@ -526,7 +537,7 @@ fn read_snapshot(r: cp::subtree_snapshot::Reader<'_>) -> Result<SubtreeSnapshotW
     let mut chunks_to_gc = Vec::new();
     if r.has_chunks_to_gc() {
         let cr = r.get_chunks_to_gc().map_err(|e| e.to_string())?;
-        chunks_to_gc.reserve(cr.len() as usize);
+        checked_reserve(&mut chunks_to_gc, cr.len(), "chunks_to_gc")?;
         for c in cr.iter() {
             chunks_to_gc.push(read_chunk_id(c.map_err(|e| e.to_string())?)?);
         }
@@ -575,7 +586,7 @@ impl LfsStatus {
         let mut owned_shards = Vec::new();
         if r.has_owned_shards() {
             let sr = r.get_owned_shards().map_err(|e| e.to_string())?;
-            owned_shards.reserve(sr.len() as usize);
+            checked_reserve(&mut owned_shards, sr.len(), "owned_shards")?;
             for s in sr.iter() {
                 owned_shards.push(s);
             }
@@ -1077,7 +1088,7 @@ impl FsRequest {
                 let mut new_extents = Vec::new();
                 if r.has_new_extents() {
                     let er = r.get_new_extents().map_err(|e| e.to_string())?;
-                    new_extents.reserve(er.len() as usize);
+                    checked_reserve(&mut new_extents, er.len(), "new_extents")?;
                     for e in er.iter() {
                         new_extents.push(read_file_extent(e)?);
                     }
@@ -1249,7 +1260,7 @@ impl FsResponse {
                 let mut out = Vec::new();
                 if r.has_entries() {
                     let lr = r.get_entries().map_err(|e| e.to_string())?;
-                    out.reserve(lr.len() as usize);
+                    checked_reserve(&mut out, lr.len(), "entries")?;
                     for item in lr.iter() {
                         let name = read_text(item.get_name())?;
                         if !item.has_entry() {
@@ -1291,7 +1302,7 @@ impl FsResponse {
                 let mut chunks = Vec::new();
                 if r.has_chunks() {
                     let cr = r.get_chunks().map_err(|e| e.to_string())?;
-                    chunks.reserve(cr.len() as usize);
+                    checked_reserve(&mut chunks, cr.len(), "chunks")?;
                     for c in cr.iter() {
                         chunks.push(read_chunk_id(c.map_err(|e| e.to_string())?)?);
                     }
@@ -1305,7 +1316,7 @@ impl FsResponse {
                 let mut extents = Vec::new();
                 if r.has_extents() {
                     let er = r.get_extents().map_err(|e| e.to_string())?;
-                    extents.reserve(er.len() as usize);
+                    checked_reserve(&mut extents, er.len(), "extents")?;
                     for e in er.iter() {
                         extents.push(read_file_extent(e)?);
                     }
@@ -1322,7 +1333,7 @@ impl FsResponse {
                 let mut extents = Vec::new();
                 if r.has_extents() {
                     let er = r.get_extents().map_err(|e| e.to_string())?;
-                    extents.reserve(er.len() as usize);
+                    checked_reserve(&mut extents, er.len(), "extents")?;
                     for e in er.iter() {
                         extents.push(read_file_extent(e)?);
                     }

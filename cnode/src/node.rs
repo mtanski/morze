@@ -1038,12 +1038,24 @@ impl CnodeServer {
                 continue;
             };
             let payload = msg.encode_to_vec();
-            self.peer_clients.entry(to).or_insert_with(|| {
+            if !self.peer_clients.contains_key(&to) {
                 let local = peer_client_bind_addr(addr);
-                let bearer = BatchIoUring::bind(local, CLIENT_FRAME_SIZE)
-                    .expect("bind peer client bearer");
-                Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr)
-            });
+                match BatchIoUring::bind(local, CLIENT_FRAME_SIZE) {
+                    Ok(bearer) => {
+                        self.peer_clients.insert(
+                            to,
+                            Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "cnode-{}: bind peer client bearer for peer {to} ({addr}) failed: {e}",
+                            self.id
+                        );
+                        continue;
+                    }
+                }
+            }
             let q = self.outbound_queues.entry(to).or_default();
             if payload.len() > RAFT_STEP_DIRECT_MAX_BYTES {
                 let transfer_id = self.next_snap_transfer_id;
