@@ -925,3 +925,211 @@ fn recovered_entries_cleared_after_open_lanes() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn packed_zone_preserved_on_reopen_with_gc_and_no_overwrite() {
+    use crate::extent_alloc::{ZoneKind, EXTENT_BLOCK_SIZE};
+
+    let path = temp_path("packed_reopen_gc");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024, // 64 x 4 KiB blocks
+        unit_count: 8,
+        shard_meta_len: 4 * 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let chunk_bytes = 16 * 1024usize; // 4 x 4 KiB blocks each (packed)
+    let chunk_blocks = (chunk_bytes as u64 / EXTENT_BLOCK_SIZE) as u32;
+    let chunk_count = 6u128; // 24 blocks total in one packed zone
+
+    let submit_packed = |store: &mut LaneExtentStore, cids_and_data: &[(ChunkId, Vec<u8>)]| {
+        for (cid, data) in cids_and_data {
+            match store.submit_put_whole_in_pool(0, 0, *cid, data).unwrap() {
+                ExtentSubmit::Pending(_) | ExtentSubmit::Done(Ok(_)) => {}
+                ExtentSubmit::Done(Err(e)) => panic!("packed put failed: {e}"),
+            }
+        }
+        store.flush_staging().unwrap();
+        let _ = store.quiesce().unwrap();
+        store.sync().unwrap();
+    };
+
+    let packed_uid = {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        lanes[0].drain_standby();
+        let batch: Vec<_> = (0..chunk_count)
+            .map(|i| (100 + i, vec![(i + 1) as u8; chunk_bytes]))
+            .collect();
+        submit_packed(&mut lanes[0], &batch);
+        let meta = lanes[0].index.get(&(0, 0, 100)).unwrap();
+        let uid = lanes[0]
+            .zone_alloc
+            .unit_of_block(meta.block_extents.as_slice()[0].offset_blocks);
+        let z = lanes[0].zone_alloc.zone_state(uid).unwrap();
+        assert_eq!(z.kind, ZoneKind::Packed);
+        assert!(z.bitmap.is_none());
+        drop(lanes);
+        mgr.shutdown();
+        uid
+    };
+
+    // Reopen and verify the zone remains ZoneKind::Packed with zero FreeExtent bitmap.
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("reopen");
+    lanes[0].drain_standby();
+    {
+        let z = lanes[0]
+            .zone_alloc
+            .zone_state(packed_uid)
+            .expect("packed zone must exist after reopen");
+        assert_eq!(
+            z.kind,
+            ZoneKind::Packed,
+            "recovered packed zone must remain ZoneKind::Packed"
+        );
+        assert!(
+            z.bitmap.is_none(),
+            "recovered packed zone must not allocate a FreeExtent bitmap"
+        );
+        assert!(z.sealed, "recovered packed zone should be sealed for GC");
+        assert_eq!(z.cursor_blocks, chunk_blocks * chunk_count as u32);
+        assert_eq!(z.live_blocks, chunk_blocks * chunk_count as u32);
+    }
+
+    // All reads succeed after reopen.
+    for i in 0..chunk_count {
+        let got = lanes[0]
+            .read_range_in_pool(0, 0, 100 + i, 0, chunk_bytes)
+            .unwrap();
+        assert_eq!(got, vec![(i + 1) as u8; chunk_bytes]);
+    }
+
+    // Delete 4 of 6 chunks -> live_blocks drops to 8/64 = 12.5% (< 50%).
+    for i in 0..4u128 {
+        lanes[0].delete_in_pool(0, 0, 100 + i).unwrap();
+    }
+    lanes[0].sync().unwrap();
+    {
+        let z = lanes[0].zone_alloc.zone_state(packed_uid).unwrap();
+        assert_eq!(z.live_blocks, chunk_blocks * 2);
+        assert_eq!(
+            lanes[0].zone_alloc.gc_candidate(0, 50),
+            Some(packed_uid),
+            "gc_candidate must immediately select the recovered packed zone"
+        );
+    }
+
+    // New packed writes after reopen must not overwrite the remaining live chunks.
+    let new_batch: Vec<_> = (0..4u128)
+        .map(|i| (200 + i, vec![(0xA0 + i) as u8; chunk_bytes]))
+        .collect();
+    submit_packed(&mut lanes[0], &new_batch);
+    for i in 4..chunk_count {
+        let got = lanes[0]
+            .read_range_in_pool(0, 0, 100 + i, 0, chunk_bytes)
+            .unwrap();
+        assert_eq!(got, vec![(i + 1) as u8; chunk_bytes]);
+    }
+    for i in 0..4u128 {
+        let got = lanes[0]
+            .read_range_in_pool(0, 0, 200 + i, 0, chunk_bytes)
+            .unwrap();
+        assert_eq!(got, vec![(0xA0 + i) as u8; chunk_bytes]);
+    }
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn mdb_bounded_cache_evicts_and_faults_back_on_put_delete_reopen() {
+    let path = temp_path("mdb_bounded_cache");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024,
+        unit_count: 32,
+        shard_meta_len: 8 * 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let chunk_count = 400u128;
+    let payload = vec![0x5Au8; 4096];
+
+    let drain_store = |store: &mut LaneExtentStore| {
+        let _ = store.flush_staging();
+        let _ = store.quiesce().unwrap();
+    };
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        lanes[0].set_mdb_max_cached_pages(16);
+        assert_eq!(lanes[0].mdb_max_cached_pages(0), Some(16));
+        lanes[0].drain_standby();
+
+        for i in 0..chunk_count {
+            match lanes[0]
+                .submit_put_whole_in_pool(0, 0, 1000 + i, &payload)
+                .unwrap()
+            {
+                ExtentSubmit::Pending(_) | ExtentSubmit::Done(Ok(_)) => {}
+                ExtentSubmit::Done(Err(e)) => panic!("put failed: {e}"),
+            }
+            if i % 32 == 31 {
+                drain_store(&mut lanes[0]);
+                lanes[0].sync().unwrap();
+            }
+        }
+        drain_store(&mut lanes[0]);
+        lanes[0].sync().unwrap();
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    // Reopen, cap cache at 8 pages, delete half, overwrite a quarter, reopen again.
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("reopen");
+        lanes[0].set_mdb_max_cached_pages(8);
+        lanes[0].drain_standby();
+
+        for i in 0..chunk_count {
+            if i % 2 == 0 {
+                lanes[0].delete_in_pool(0, 0, 1000 + i).unwrap();
+            } else if i % 4 == 1 {
+                let updated = vec![0xC3u8; 4096];
+                match lanes[0]
+                    .submit_put_whole_in_pool(0, 0, 1000 + i, &updated)
+                    .unwrap()
+                {
+                    ExtentSubmit::Pending(_) | ExtentSubmit::Done(Ok(_)) => {}
+                    ExtentSubmit::Done(Err(e)) => panic!("overwrite failed: {e}"),
+                }
+            }
+            if i % 32 == 31 {
+                drain_store(&mut lanes[0]);
+                lanes[0].sync().unwrap();
+            }
+        }
+        drain_store(&mut lanes[0]);
+        lanes[0].sync().unwrap();
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    let (mgr, lanes) = open_lanes(&path, 1).expect("reopen-final");
+    for i in 0..chunk_count {
+        let got = lanes[0].read_range_in_pool(0, 0, 1000 + i, 0, 4096);
+        if i % 2 == 0 {
+            assert!(got.is_err());
+        } else if i % 4 == 1 {
+            assert_eq!(got.unwrap(), vec![0xC3u8; 4096]);
+        } else {
+            assert_eq!(got.unwrap(), payload);
+        }
+    }
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}

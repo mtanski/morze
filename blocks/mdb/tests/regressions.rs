@@ -574,3 +574,110 @@ fn empty_leaf_reclamation_and_root_collapse_on_cow_cycles() {
     assert_eq!(fetch_get(&mut reopened, &disk, &k1), Some(val.clone()));
     assert_eq!(fetch_get(&mut reopened, &disk, &k2), Some(val));
 }
+
+#[test]
+fn bounded_page_cache_evicts_clean_pages_pins_root_and_faults_back() {
+    use std::collections::BTreeMap;
+
+    let mut disk = MemDisk::new(4 * 1024 * 1024, 64 * 1024);
+    let mut mdb = Mdb::new(disk.layout, 16);
+    assert_eq!(mdb.max_cached_pages(), 16);
+
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let total_keys = 1500u32;
+
+    // Helper to fault in a key path when `put` or `delete` returns WouldBlock.
+    let fault_in = |mdb: &mut Mdb, disk: &MemDisk, key: &[u8]| {
+        let mut hops = 0usize;
+        loop {
+            match mdb.get(key) {
+                GetResult::Hit(_) => return,
+                GetResult::NeedPage { page_id, .. } => {
+                    let raw = disk.read_page(page_id).unwrap();
+                    mdb.on_page_loaded(page_id, &raw).unwrap();
+                    hops += 1;
+                    assert!(hops < 64);
+                }
+            }
+        }
+    };
+
+    for i in 0..total_keys {
+        let key = format!("k-{i:06}").into_bytes();
+        let val = vec![(i % 251) as u8; 120];
+        if let Err(e) = mdb.put(&key, &val) {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            fault_in(&mut mdb, &disk, &key);
+            mdb.put(&key, &val).unwrap();
+        }
+        model.insert(key, val);
+        if i % 100 == 99 {
+            disk.apply_cow_flush(&mut mdb);
+            assert!(
+                mdb.cached_pages() <= 16,
+                "after CoW checkpoint, cached_pages {} exceeded cap 16",
+                mdb.cached_pages()
+            );
+        }
+    }
+    disk.apply_cow_flush(&mut mdb);
+
+    // Ensure the committed tree has many more pages than the cache cap.
+    assert!(
+        mdb.committed_page_count() > 48,
+        "expected multi-level tree > 48 pages, got {}",
+        mdb.committed_page_count()
+    );
+    assert!(mdb.cached_pages() <= 16);
+
+    // Verify lowering max_cached_pages dynamically evicts immediately while keeping root.
+    mdb.set_max_cached_pages(8);
+    assert_eq!(mdb.max_cached_pages(), 8);
+    assert!(mdb.cached_pages() <= 8);
+
+    // Reopen with a tiny cap of 12 pages and verify every key via NeedPage faulting.
+    let mut reopened = disk.recover(12).unwrap();
+    assert!(reopened.cached_pages() <= 12);
+    for (k, expected) in &model {
+        assert_eq!(fetch_get(&mut reopened, &disk, k).as_ref(), Some(expected));
+        assert!(reopened.cached_pages() <= 12);
+    }
+
+    // Delete every third key under the tiny cache cap and checkpoint.
+    let mut to_delete = Vec::new();
+    for (idx, k) in model.keys().enumerate() {
+        if idx % 3 == 0 {
+            to_delete.push(k.clone());
+        }
+    }
+    for (n, k) in to_delete.iter().enumerate() {
+        let deleted = match reopened.delete(k) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                fault_in(&mut reopened, &disk, k);
+                reopened.delete(k).unwrap()
+            }
+            Err(e) => panic!("unexpected delete error: {e}"),
+        };
+        assert!(deleted);
+        if n % 64 == 63 {
+            disk.apply_cow_flush(&mut reopened);
+            assert!(reopened.cached_pages() <= 12);
+        }
+    }
+    for k in &to_delete {
+        model.remove(k);
+    }
+    disk.apply_cow_flush(&mut reopened);
+    assert!(reopened.cached_pages() <= 12);
+
+    // Final reopen check with cap 8.
+    let mut final_mdb = disk.recover(8).unwrap();
+    assert!(final_mdb.cached_pages() <= 8);
+    for (k, expected) in &model {
+        assert_eq!(fetch_get(&mut final_mdb, &disk, k).as_ref(), Some(expected));
+    }
+    for k in &to_delete {
+        assert_eq!(fetch_get(&mut final_mdb, &disk, k), None);
+    }
+}

@@ -868,6 +868,42 @@ impl ShardHandle {
         Ok(())
     }
 
+    pub(super) fn read_page_sync(&self, page_id: u32) -> io::Result<Vec<u8>> {
+        if page_id >= self.layout.page_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("shard {} page {page_id} out of bounds", self.shard_id),
+            ));
+        }
+        let mut buf = vec![0u8; MDB_PAGE_SIZE];
+        self.file
+            .read_exact_at(&mut buf, self.base_offset + self.layout.page_dev_off(page_id))?;
+        Ok(buf)
+    }
+
+    fn fault_in_key_path(&mut self, key: &[u8]) -> io::Result<()> {
+        let mut hops = 0usize;
+        loop {
+            match self.mdb.get(key) {
+                morze_mdb::GetResult::Hit(_) => return Ok(()),
+                morze_mdb::GetResult::NeedPage { page_id, .. } => {
+                    let buf = self.read_page_sync(page_id)?;
+                    self.mdb.on_page_loaded(page_id, &buf)?;
+                    hops += 1;
+                    if hops >= 128 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "shard {} exceeded max B+tree fault-in depth ({hops})",
+                                self.shard_id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn mdb_put_in_pool(
         &mut self,
         pool_id: u32,
@@ -876,7 +912,14 @@ impl ShardHandle {
     ) -> io::Result<()> {
         let key = encode_chunk_key(pool_id, chunk_id);
         let encoded = encode_extent_meta(meta);
-        self.mdb.put(&key, &encoded)?;
+        match self.mdb.put(&key, &encoded) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.fault_in_key_path(&key)?;
+                self.mdb.put(&key, &encoded)?;
+            }
+            Err(e) => return Err(e),
+        }
         self.wal_dirty = true;
         Ok(())
     }
@@ -887,7 +930,14 @@ impl ShardHandle {
         chunk_id: ChunkId,
     ) -> io::Result<bool> {
         let key = encode_chunk_key(pool_id, chunk_id);
-        let deleted = self.mdb.delete(&key)?;
+        let deleted = match self.mdb.delete(&key) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.fault_in_key_path(&key)?;
+                self.mdb.delete(&key)?
+            }
+            Err(e) => return Err(e),
+        };
         if deleted {
             self.wal_dirty = true;
         }
@@ -987,6 +1037,24 @@ impl LaneExtentStore {
             );
         }
         self.flush_policy = policy;
+    }
+
+    /// Configure the per-shard `morze-mdb` clean page cache cap on this lane.
+    /// Excess clean pages are evicted immediately; dirty pages and each
+    /// shard's root page stay pinned.
+    pub fn set_mdb_max_cached_pages(&mut self, max_cached_pages: usize) {
+        for sh in self.shards.iter_mut().flatten() {
+            sh.mdb.set_max_cached_pages(max_cached_pages);
+        }
+    }
+
+    /// Return the current maximum number of clean cached `morze-mdb` pages
+    /// for `shard`, or `None` if this lane does not own `shard`.
+    pub fn mdb_max_cached_pages(&self, shard: u16) -> Option<usize> {
+        self.shards
+            .get(shard as usize)
+            .and_then(|s| s.as_ref())
+            .map(|sh| sh.mdb.max_cached_pages())
     }
 
     pub fn staging_buf_bytes(&self) -> usize {

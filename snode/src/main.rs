@@ -1037,8 +1037,9 @@ fn main() {
             Option<diskio::UnitManagerHandle>,
             Vec<Arc<dyn snode::FsBackend>>,
             Option<(diskio::DeviceClass, u64, u16, u64)>,
+            Option<Arc<snode::cluster_caps::SharedPoolPgTable>>,
         );
-        let (backend_name, mgr_opt, fses, real_caps): MultiLaneSetup<'_> =
+        let (backend_name, mgr_opt, fses, real_caps, shared_pool_pgs): MultiLaneSetup<'_> =
             if let Some(ref extent_path) = cli.extent_device {
                 let report = match diskio::fsck_extent_store(extent_path) {
                     Ok(r) => r,
@@ -1084,16 +1085,23 @@ fn main() {
                     "snode: extent device {} flush_policy={flush_policy:?}",
                     extent_path.display()
                 );
+                let shared_pool_pgs = Arc::new(snode::cluster_caps::SharedPoolPgTable::new());
                 let fses = stores
                     .into_iter()
-                    .map(|st| Arc::new(snode::extent_fs::ExtentFs::new(st, shard_count)) as Arc<dyn snode::FsBackend>)
+                    .map(|st| {
+                        Arc::new(snode::extent_fs::ExtentFs::with_shared_pool_pgs(
+                            st,
+                            shard_count,
+                            Some(Arc::clone(&shared_pool_pgs)),
+                        )) as Arc<dyn snode::FsBackend>
+                    })
                     .collect();
-                ("extent", Some(mgr), fses, Some(caps))
+                ("extent", Some(mgr), fses, Some(caps), Some(shared_pool_pgs))
             } else {
                 let fses = (0..k)
                     .map(|_| Arc::new(snode::MemFs::new()) as Arc<dyn snode::FsBackend>)
                     .collect();
-                ("mem", None, fses, None)
+                ("mem", None, fses, None, None)
             };
 
         let shared_epoch = Arc::new(std::sync::atomic::AtomicU64::new(cli.map_epoch));
@@ -1276,6 +1284,7 @@ fn main() {
                         real_caps,
                         rdma_caps,
                         Some(shared_epoch),
+                        shared_pool_pgs,
                         ctrl_stop,
                     );
                 });
@@ -1734,6 +1743,7 @@ fn main() {
                     None,
                     single_rdma_caps,
                     None,
+                    None,
                     ctrl_stop,
                 );
             });
@@ -1894,6 +1904,7 @@ fn run_cnode_control_loop(
     real_caps: Option<(diskio::DeviceClass, u64, u16, u64)>,
     rdma_caps: Option<cnode::RdmaCaps>,
     shared_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+    shared_pool_pgs: Option<Arc<snode::cluster_caps::SharedPoolPgTable>>,
     stop: Arc<AtomicBool>,
 ) {
     use cnode::map::{DeviceRecord, DeviceState, DriveCaps, FailureDomain};
@@ -1943,8 +1954,13 @@ fn run_cnode_control_loop(
         ("host".to_string(), node_id.to_string()),
     ]);
     let mut last_installed_epoch = initial_epoch;
-    let publish_epoch = |ep: u64, last: &mut u64| {
+    let publish_epoch = |client: &mut CnodeClient, ep: u64, last: &mut u64| {
         if ep > *last {
+            if let Some(pool_pgs) = &shared_pool_pgs {
+                if let Ok(map) = client.get_map(0) {
+                    pool_pgs.publish_cluster_map(&map);
+                }
+            }
             if let Some(shared) = &shared_epoch {
                 shared.fetch_max(ep, Ordering::Release);
             } else {
@@ -1962,7 +1978,7 @@ fn run_cnode_control_loop(
         now_ms().saturating_add(10_000),
     ) {
         registered = true;
-        publish_epoch(ep, &mut last_installed_epoch);
+        publish_epoch(&mut client, ep, &mut last_installed_epoch);
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -1982,11 +1998,11 @@ fn run_cnode_control_loop(
                 lease_until_ms,
             ) {
                 registered = true;
-                publish_epoch(ep, &mut last_installed_epoch);
+                publish_epoch(&mut client, ep, &mut last_installed_epoch);
             }
         } else {
             match client.heartbeat(node_id, lease_until_ms, Vec::new()) {
-                Ok(ep) => publish_epoch(ep, &mut last_installed_epoch),
+                Ok(ep) => publish_epoch(&mut client, ep, &mut last_installed_epoch),
                 Err(_) => {
                     registered = false;
                     if let Ok(ep) = client.register_node(
@@ -1997,7 +2013,7 @@ fn run_cnode_control_loop(
                         lease_until_ms,
                     ) {
                         registered = true;
-                        publish_epoch(ep, &mut last_installed_epoch);
+                        publish_epoch(&mut client, ep, &mut last_installed_epoch);
                     }
                 }
             }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use diskio::{ChunkId, ExtentCompletion, ExtentSubmit, FxHashMap, LaneExtentStore};
 use shinkansen::rpc::dispatch::HandlerOutcome;
 
-use crate::cluster_caps::{chunk_pg, chunk_shard, DEFAULT_PG_COUNT};
+use crate::cluster_caps::{chunk_pg, PoolPgTable, SharedPoolPgTable};
 use crate::{FsBackend, PendingReply, Submit, TicketOutcome};
 
 /// Cap for the in-lane admission queue absorbing bursts while waiting for
@@ -68,6 +68,8 @@ struct ExtentState {
     next_admission: u64,
     ready: VecDeque<(u64, u64, HandlerOutcome)>,
     op_scratch: Vec<ExtentCompletion>,
+    pool_pgs: PoolPgTable,
+    pool_pg_version: u64,
 }
 
 /// Async pipelined `FsBackend` wrapper for one lane's `LaneExtentStore`.
@@ -79,7 +81,7 @@ pub struct ExtentFs {
     state: UnsafeCell<ExtentState>,
     attached: AtomicBool,
     shard_count: usize,
-    pg_count: u64,
+    shared_pool_pgs: Option<Arc<SharedPoolPgTable>>,
 }
 
 // SAFETY: one ExtentFs per lane, accessed only from that lane's thread
@@ -89,6 +91,14 @@ unsafe impl Sync for ExtentFs {}
 
 impl ExtentFs {
     pub fn new(store: LaneExtentStore, shard_count: usize) -> Self {
+        Self::with_shared_pool_pgs(store, shard_count, None)
+    }
+
+    pub fn with_shared_pool_pgs(
+        store: LaneExtentStore,
+        shard_count: usize,
+        shared_pool_pgs: Option<Arc<SharedPoolPgTable>>,
+    ) -> Self {
         Self {
             state: UnsafeCell::new(ExtentState {
                 store,
@@ -99,10 +109,35 @@ impl ExtentFs {
                 next_admission: 1,
                 ready: VecDeque::new(),
                 op_scratch: Vec::new(),
+                pool_pgs: PoolPgTable::new(),
+                pool_pg_version: 0,
             }),
             attached: AtomicBool::new(false),
             shard_count,
-            pg_count: DEFAULT_PG_COUNT,
+            shared_pool_pgs,
+        }
+    }
+
+    /// Install per-pool `pg_count` values from a `cnode` `ClusterMap` on this lane.
+    pub fn install_map(&self, map: &cnode::map::ClusterMap) {
+        self.state_mut().pool_pgs.update_from_cluster_map(map);
+    }
+
+    /// Override `pg_count` for a single pool on this lane.
+    pub fn set_pool_pg_count(&self, pool_id: u32, pg_count: u64) {
+        self.state_mut().pool_pgs.set_pool(pool_id, pg_count);
+    }
+
+    /// Return the active `pg_count` used to route chunks for `pool_id`.
+    pub fn pg_count_for_pool(&self, pool_id: u32) -> u64 {
+        self.state_mut().pool_pgs.pg_count(pool_id)
+    }
+
+    #[inline]
+    fn sync_pool_pgs(&self) {
+        if let Some(shared) = &self.shared_pool_pgs {
+            let st = self.state_mut();
+            shared.sync_into(&mut st.pool_pg_version, &mut st.pool_pgs);
         }
     }
 
@@ -115,8 +150,16 @@ impl ExtentFs {
 
     #[inline]
     fn shard_for(&self, id: &[u8; 16]) -> (u16, ChunkId) {
+        self.shard_for_pool(0, id)
+    }
+
+    #[inline]
+    fn shard_for_pool(&self, pool_id: u32, id: &[u8; 16]) -> (u16, ChunkId) {
         let cid = u128::from_le_bytes(*id);
-        let shard = chunk_shard(cid, self.pg_count, self.shard_count) as u16;
+        let shard = self
+            .state_mut()
+            .pool_pgs
+            .chunk_shard_for_pool(pool_id, cid, self.shard_count) as u16;
         (shard, cid)
     }
 
@@ -370,7 +413,7 @@ impl FsBackend for ExtentFs {
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_put(pool_id, &id, body)));
         }
-        let (shard, cid) = self.shard_for(&id);
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
         if !st.pending_puts.is_empty() {
             Self::drain_admission_queue(st);
@@ -413,7 +456,7 @@ impl FsBackend for ExtentFs {
                     .map(|o| o.map(bytes::Bytes::from)),
             ));
         }
-        let (shard, cid) = self.shard_for(&id);
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
         let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l,
@@ -453,7 +496,7 @@ impl FsBackend for ExtentFs {
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_append(pool_id, &id, offset, body)));
         }
-        let (shard, cid) = self.shard_for(&id);
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
         st.store.drain_standby();
         if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
@@ -476,7 +519,7 @@ impl FsBackend for ExtentFs {
         if !self.attached.load(Ordering::Acquire) {
             return Ok(Submit::Done(self.pool_seal(pool_id, &id)));
         }
-        let (shard, cid) = self.shard_for(&id);
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
         match st.store.submit_seal_in_pool(shard, pool_id, cid)? {
             ExtentSubmit::Pending(token) => Ok(Submit::Ticket(token)),
@@ -517,7 +560,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_put(&self, pool_id: u32, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         st.store.drain_standby();
         st.store.put_whole_in_pool(shard, pool_id, cid, body)?;
@@ -531,7 +574,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_get(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         let len = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l as usize,
@@ -551,7 +594,7 @@ impl FsBackend for ExtentFs {
         offset: u64,
         len: usize,
     ) -> io::Result<Option<Vec<u8>>> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l,
@@ -569,7 +612,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_delete(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<bool> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         match self.state_mut().store.delete_in_pool(shard, pool_id, cid) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -578,7 +621,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_append(&self, pool_id: u32, id: &[u8; 16], offset: u64, body: &[u8]) -> io::Result<u64> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         st.store.drain_standby();
         if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
@@ -588,7 +631,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn pool_seal(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<u64> {
-        let (shard, cid) = self.shard_for(id);
+        let (shard, cid) = self.shard_for_pool(pool_id, id);
         let st = self.state_mut();
         st.store.seal_in_pool(shard, pool_id, cid)?;
         st.store
@@ -604,6 +647,7 @@ impl FsBackend for ExtentFs {
     }
 
     fn flush(&self) -> io::Result<()> {
+        self.sync_pool_pgs();
         if self.attached.load(Ordering::Acquire) {
             let st = self.state_mut();
             Self::drain_admission_queue(st);
@@ -637,7 +681,7 @@ impl SharedHddFs {
         assert!(!drives.is_empty(), "SharedHddFs requires at least one drive");
         Self {
             drives: UnsafeCell::new(drives),
-            pg_count: DEFAULT_PG_COUNT,
+            pg_count: crate::cluster_caps::DEFAULT_PG_COUNT,
         }
     }
 
