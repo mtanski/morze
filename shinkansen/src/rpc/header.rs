@@ -158,6 +158,29 @@ impl Header {
         out
     }
 
+    /// Serialize the 36-byte header directly into `out` with `length`
+    /// set to `total_len`, computing CRC32C once and stamping bytes
+    /// `32..36` in place.
+    pub fn encode_with_crc(&self, total_len: u32, out: &mut Vec<u8>) {
+        let wire = WireHeader {
+            magic: MAGIC_BYTES,
+            ver: self.ver,
+            type_: self.type_,
+            flags: U16::new(self.flags),
+            length: U32::new(total_len),
+            class: self.class,
+            hlen: self.hlen,
+            reserved: [0; 2],
+            session_id: U64::new(self.session_id),
+            packet_number: U64::new(self.packet_number),
+            header_crc32c: U32::ZERO,
+        };
+        let start = out.len();
+        out.extend_from_slice(wire.as_bytes());
+        let crc = crc32c(&out[start..start + HEADER_LEN]);
+        out[start + CRC_OFFSET..start + HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+    }
+
     /// Parse a 36-byte buffer into a header.
     ///
     /// Returns None when the length is wrong, the magic is wrong or

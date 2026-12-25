@@ -23,6 +23,7 @@ rust_library(
         "//client/core",
         "//proto/cnode",
         "//shinkansen",
+        "@crates//:bytes",
         "@crates//:thiserror",
     ] + select({
         "//bazel:rdma_enabled": ["//blocks/rdma"],

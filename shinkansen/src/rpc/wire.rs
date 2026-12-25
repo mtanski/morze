@@ -14,13 +14,9 @@ use super::header::{Header, HeaderSpec, HEADER_LEN};
 /// recomputes the CRC and serializes.
 pub fn encode_datagram(header: &Header, body: &[u8], out: &mut Vec<u8>) -> usize {
     let total = HEADER_LEN + body.len();
-    let header = Header::new(HeaderSpec {
-        length: total as u32,
-        ..header_spec(header)
-    });
     out.clear();
     out.reserve(total);
-    out.extend_from_slice(&header.to_bytes());
+    header.encode_with_crc(total as u32, out);
     out.extend_from_slice(body);
     out.len()
 }
@@ -38,21 +34,6 @@ pub fn decode_datagram(buf: &[u8]) -> Option<(Header, &[u8])> {
     }
     let body = &buf[HEADER_LEN..];
     Some((header, body))
-}
-
-/// Copy every field off a header into a spec (for re-serialization).
-/// `length` is set by the caller afterwards.
-fn header_spec(header: &Header) -> HeaderSpec {
-    HeaderSpec {
-        ver: header.ver,
-        type_: header.type_,
-        flags: header.flags,
-        length: header.length, // will be overwritten
-        class: header.class,
-        hlen: header.hlen,
-        session_id: header.session_id,
-        packet_number: header.packet_number,
-    }
 }
 
 /// Convenience: build a header for a datagram with a known packet

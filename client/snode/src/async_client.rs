@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use bytes::Bytes;
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
@@ -12,13 +13,13 @@ use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply, CODE_NOT_FOUND};
 
 use crate::{
-    decode_u64_reply, decode_versioned_data, encode_key_payload, encode_put_payload,
+    decode_u64_reply, decode_versioned_offset, encode_key_payload, encode_put_payload,
     full_replica_count, initial_write_seq, open_session, place_chunk_or_degraded, read_quorum,
-    resolve_target_addr, select_highest_version, target_lane, write_append_payload,
-    write_get_range_payload, write_key_payload, write_quorum, write_versioned_put_payload,
-    PlacementCacheKey, SessionKey, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED,
-    CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS, OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET,
-    OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL, PLACEMENT_CACHE_CAP,
+    resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
+    write_key_payload, write_quorum, write_versioned_put_payload, PlacementCacheKey, SessionKey,
+    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS,
+    OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL,
+    PLACEMENT_CACHE_CAP,
 };
 
 const STREAM_THRESHOLD_BYTES: usize = 8192;
@@ -97,8 +98,8 @@ struct OpState {
     last_status_code: Option<u16>,
     priority_rpc_error: Option<(u16, String)>,
     not_found_error: Option<(u16, String)>,
-    versioned_reads: Vec<((u64, u32), Vec<u8>)>,
-    range_best: Option<Vec<u8>>,
+    versioned_reads: Vec<((u64, u32), Bytes)>,
+    range_best: Option<Bytes>,
     ec_shards: Vec<Option<Vec<u8>>>,
 }
 
@@ -180,8 +181,13 @@ impl OpState {
             },
             OpKind::GetReplicated => {
                 let reads = std::mem::take(&mut self.versioned_reads);
-                match select_highest_version(reads) {
-                    Some((_, data)) => AsyncSnodeOutcome::GetOk { data },
+                match reads
+                    .into_iter()
+                    .max_by_key(|((epoch, seq), data)| (*epoch, *seq, data.len()))
+                {
+                    Some((_, data)) => AsyncSnodeOutcome::GetOk {
+                        data: Vec::from(data),
+                    },
                     None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                         chunk_id: self.chunk_id,
                         last_error: self.last_error.clone(),
@@ -190,7 +196,9 @@ impl OpState {
                 }
             }
             OpKind::GetRangeReplicated => match self.range_best.take() {
-                Some(data) => AsyncSnodeOutcome::GetOk { data },
+                Some(data) => AsyncSnodeOutcome::GetOk {
+                    data: Vec::from(data),
+                },
                 None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                     chunk_id: self.chunk_id,
                     last_error: self.last_error.clone(),
@@ -213,9 +221,9 @@ impl OpState {
         }
     }
 
-    fn apply_ok_reply(&mut self, body: &[u8]) {
+    fn apply_ok_reply(&mut self, body: Bytes) {
         match self.kind {
-            OpKind::AppendReplicated | OpKind::SealReplicated => match decode_u64_reply(body) {
+            OpKind::AppendReplicated | OpKind::SealReplicated => match decode_u64_reply(&body) {
                 Ok(len) => {
                     self.max_len = self.max_len.max(len);
                     self.acked += 1;
@@ -232,8 +240,8 @@ impl OpState {
                 self.acked += 1;
             }
             OpKind::GetReplicated => {
-                let (ver, data) = decode_versioned_data(body);
-                self.versioned_reads.push((ver, data.to_vec()));
+                let (ver, offset) = decode_versioned_offset(&body);
+                self.versioned_reads.push((ver, body.slice(offset..)));
                 self.acked += 1;
             }
             OpKind::GetRangeReplicated => {
@@ -243,17 +251,17 @@ impl OpState {
                     .map(|b| body.len() > b.len())
                     .unwrap_or(true);
                 if replace {
-                    self.range_best = Some(body.to_vec());
+                    self.range_best = Some(body);
                 }
                 self.acked += 1;
             }
             OpKind::GetEc { k, m } => {
                 let total = k as usize + m as usize;
-                match parse_shard_header(body) {
+                match parse_shard_header(&body) {
                     Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
                         let idx = hdr.shard_idx as usize;
                         if self.ec_shards[idx].is_none() {
-                            self.ec_shards[idx] = Some(body.to_vec());
+                            self.ec_shards[idx] = Some(Vec::from(body));
                             self.acked += 1;
                         }
                     }
@@ -1044,7 +1052,7 @@ impl AsyncSnodeClient {
                         op.slots[slot_idx].state = SlotState::Done;
                         op.remaining = op.remaining.saturating_sub(1);
                         let body = std::mem::take(&mut op.slots[slot_idx].stream_buf);
-                        op.apply_ok_reply(&body);
+                        op.apply_ok_reply(Bytes::from(body));
                     }
                 }
                 self.maybe_finish_op(op_id, now_ms, out);
@@ -1083,7 +1091,7 @@ impl AsyncSnodeClient {
             op.remaining = op.remaining.saturating_sub(1);
             match reply {
                 Reply::Ok { body } => {
-                    op.apply_ok_reply(&body);
+                    op.apply_ok_reply(body);
                 }
                 Reply::Err { code, message } => {
                     op.record_rpc_error(code, message);

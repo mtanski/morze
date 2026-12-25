@@ -86,6 +86,14 @@ enum TxDatagram {
     },
 }
 
+struct GatherItem {
+    arr: [u8; 64],
+    len: usize,
+    body: bytes::Bytes,
+    handle: FrameHandle,
+    retains: bool,
+}
+
 pub struct Session<B: Bearer> {
     /// Client side: the server-assigned session id (0 until
     /// HELLO_ACK lands; high 32 bits of every minted request id).
@@ -351,6 +359,9 @@ pub struct Session<B: Bearer> {
     /// Staging for flushed datagram buffers between the outbox
     /// drain and the pool push (see `flush_outbox`).
     tx_drain: Vec<Vec<u8>>,
+    /// Reused scratch buffer for gather flush items (avoids per-flush
+    /// Vec allocation in `flush_outbox`).
+    gather_items_scratch: Vec<GatherItem>,
     /// Reusable expiry-key scratch for the server poll's outbox
     /// drain (cleared per poll; capacity kept, so the common
     /// nothing-expired round allocates nothing).
@@ -575,6 +586,7 @@ impl<B: Bearer> Session<B> {
             tx_outbox: Vec::new(),
             tx_pool: Vec::new(),
             tx_drain: Vec::new(),
+            gather_items_scratch: Vec::new(),
             expired_scratch: Vec::new(),
             expiry_sweep_ms: 0,
             expiry_sweeps: 0,

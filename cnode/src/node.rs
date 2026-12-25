@@ -41,7 +41,7 @@ const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const SERVER_FRAME_SIZE: usize = 65_507;
 const CLIENT_FRAME_SIZE: usize = 65_507;
 const RPC_TIMEOUT_MS: u64 = 5_000;
-const SNAPSHOT_INTERVAL: u64 = 256;
+const SNAPSHOT_INTERVAL: u64 = 2048;
 const MAX_LEASE_MS: u64 = 60_000;
 const PROPOSAL_CTX_LEN: usize = 24;
 
