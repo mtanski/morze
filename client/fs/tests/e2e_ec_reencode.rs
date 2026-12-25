@@ -245,3 +245,184 @@ fn e2e_ec_reencode_survives_two_snode_failures() {
     let _ = cnode_handle.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_fs_reencode_rep_to_ulrc_and_read_degraded() {
+    let snode_bin = bin_path("snode");
+    assert!(
+        snode_bin.exists(),
+        "build snode release binary first: {}",
+        snode_bin.display()
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "morze-e2e-fs-ulrc-reencode-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0x0a0b_0c0d_0e0f_1011_u128,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+        }],
+        auth_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    let cnode_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
+    let mut cnode_handle = CnodeServer::spawn(CnodeConfig::new(
+        1,
+        anchor.clone(),
+        tmp_dir.join("cnode-1.redb"),
+        cnode_addr,
+    ))
+    .expect("spawn cnode");
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode did not elect leader");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Spawn 8 independent snodes for ULRC(4, 2, 2) -> N = 8 shards, t_min = g + 1 = 3.
+    let mut snodes = ChildGuard(Vec::new());
+    for i in 1u64..=8 {
+        let port = free_udp_port();
+        let child = Command::new(&snode_bin)
+            .args([
+                "--bind-ip",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--lanes",
+                "1",
+                "--mem",
+                "--cnode-anchor",
+                anchor_path.to_str().unwrap(),
+                "--node-id",
+                &i.to_string(),
+                "--rack",
+                &format!("rack-{i}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn snode");
+        snodes.0.push(child);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 8 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "not all 8 snodes registered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let ulrc422 = ProtectionSpec::UniformLrc {
+        k: 4,
+        l: 2,
+        g: 2,
+        stripe_unit: 4096,
+    };
+    let policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: rep32,
+        allowed_protections: vec![rep32, ulrc422],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(1, "fs-ulrc-pool".to_string(), policy, 64)
+        .expect("create pool 1");
+
+    let lfs1_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
+    let mut lfs1 = LfsServer::spawn(LfsConfig::new(1, anchor.clone(), lfs1_addr))
+        .expect("spawn lfsnode 1");
+
+    let mut fs = FsClient::from_anchor(&anchor).expect("fs client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(nodes) = fs.discover_nodes() {
+            if nodes.len() == 1 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "lfsnode failed to register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    fs.init_root(1).expect("init_root");
+    fs.create("/cold.ulrc", None).expect("create /cold.ulrc");
+    let payload: Vec<u8> = (0..(64 * 1024 + 13))
+        .map(|i| ((i * 29 + 5) & 0xFF) as u8)
+        .collect();
+    assert_eq!(
+        fs.write_append("/cold.ulrc", &payload)
+            .expect("write_append /cold.ulrc"),
+        payload.len() as u64
+    );
+
+    let before = fs.stat("/cold.ulrc").expect("stat before");
+    let old_cid = before.extents[0].chunk_id;
+
+    // Re-encode in-place from rep:3:2 to ULRC(4,2,2) tagged as ChunkKind::ColdPack.
+    fs.reencode_file("/cold.ulrc", ulrc422)
+        .expect("reencode_file /cold.ulrc to ulrc422");
+
+    let after = fs.stat("/cold.ulrc").expect("stat after");
+    assert_eq!(after.extents.len(), 1);
+    assert_eq!(
+        after.extents[0].protection,
+        FsProtectionSpec::UniformLrc {
+            k: 4,
+            l: 2,
+            g: 2,
+            stripe_unit: 4096,
+        }
+    );
+    assert_ne!(after.extents[0].chunk_id, old_cid);
+    assert_eq!(
+        cnode::chunk_kind(after.extents[0].chunk_id),
+        cnode::ChunkKind::ColdPack
+    );
+
+    // Kill 3 snodes (t_min = g + 1 = 3) and verify /cold.ulrc reads back byte-exact.
+    snodes.kill_index(7);
+    snodes.kill_index(6);
+    snodes.kill_index(5);
+    assert_eq!(
+        fs.read_file("/cold.ulrc")
+            .expect("read_file /cold.ulrc with 3 snodes down"),
+        payload
+    );
+
+    let report = fs.fsck().expect("fsck");
+    assert!(report.is_clean(), "fsck reported issues: {report:?}");
+
+    lfs1.join();
+    drop(snodes);
+    cnode_handle.stop();
+    let _ = cnode_handle.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -24,8 +24,9 @@ use morze_client_core::{
 };
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::{
-    decode_stripe, encode_stripe, parse_shard_header, reconstruct_missing_shards, EcCodec, EcError,
-    RsCodec,
+    decode_stripe, encode_stripe, parse_shard_header, reconstruct_missing_shards,
+    reconstruct_ulrc_local_shard, reconstruct_ulrc_local_strip, stripe_range_shard_spans, EcCodec,
+    EcError, RsCodec, UniformCauchyLrcCodec, MZEC_HEADER_LEN,
 };
 use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::Session;
@@ -111,8 +112,21 @@ const VERSION_HEADER_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProtectionKey {
-    Replicate { n: u8, w: u8 },
-    Ec { k: u8, m: u8, stripe_unit: u32 },
+    Replicate {
+        n: u8,
+        w: u8,
+    },
+    Ec {
+        k: u8,
+        m: u8,
+        stripe_unit: u32,
+    },
+    UniformLrc {
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    },
 }
 
 impl From<ProtectionSpec> for ProtectionKey {
@@ -120,6 +134,17 @@ impl From<ProtectionSpec> for ProtectionKey {
         match spec {
             ProtectionSpec::Replicate { n, w } => Self::Replicate { n, w },
             ProtectionSpec::Ec { k, m, stripe_unit } => Self::Ec { k, m, stripe_unit },
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => Self::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            },
         }
     }
 }
@@ -1266,8 +1291,747 @@ impl SnodeClient {
         Ok(repaired)
     }
 
-    /// Dispatch PUT on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`],
-    /// returning `degraded = true` when fewer than `full_n` targets acknowledged.
+    /// Uniform LRC PUT: encodes `data` into `k + g + l` framed `MZEC` shards and
+    /// writes shard `i` to `targets[i]` via `OP_POOL_PUT`. Succeeds once at least
+    /// `k` targets acknowledge. Returns `degraded = true` when `acked < k + g + l`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ulrc_checked(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<bool, SnodeClientError> {
+        let (_acked, degraded) =
+            self.put_ulrc_inner(pool_id, chunk_id, data, k, l, g, stripe_unit)?;
+        Ok(degraded)
+    }
+
+    /// Uniform LRC PUT: encodes `data` into `k + g + l` framed `MZEC` shards and
+    /// writes shard `i` to `targets[i]` via `OP_POOL_PUT`. Succeeds once at least
+    /// `k` targets acknowledge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let (acked, _degraded) =
+            self.put_ulrc_inner(pool_id, chunk_id, data, k, l, g, stripe_unit)?;
+        Ok(acked)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_ulrc_inner(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: &[u8],
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<(usize, bool), SnodeClientError> {
+        let codec = UniformCauchyLrcCodec::new(k, l, g)?;
+        let shards = encode_stripe(&codec, data)?;
+        let protection = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        let need = k as usize;
+        let total = codec.total_shards();
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut acked = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            for (i, addr) in addrs.iter().take(total).enumerate() {
+                write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, &shards[i]);
+                let payload = std::mem::take(&mut self.payload_scratch);
+                let call_res = self.call_addr(*addr, OP_POOL_PUT, epoch, &payload);
+                self.payload_scratch = payload;
+                match call_res {
+                    Ok(_) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            if acked >= need {
+                return Ok((acked, acked < total));
+            }
+            if stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error,
+                last_status_code: None,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_ulrc_slot(
+        &mut self,
+        addrs: &[SessionKey],
+        slot_idx: usize,
+        k: u8,
+        m: u8,
+        total: usize,
+        epoch: u64,
+        key_payload: &[u8; 20],
+        fetched: &mut [bool],
+        shards: &mut [Option<Vec<u8>>],
+        stale: &mut bool,
+        last_error: &mut String,
+    ) {
+        if slot_idx >= addrs.len() || fetched[slot_idx] {
+            return;
+        }
+        fetched[slot_idx] = true;
+        match self.call_addr(addrs[slot_idx], OP_POOL_GET, epoch, key_payload) {
+            Ok(body) => match parse_shard_header(&body) {
+                Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
+                    let idx = hdr.shard_idx as usize;
+                    if shards[idx].is_none() {
+                        shards[idx] = Some(body);
+                    }
+                }
+                Ok(hdr) => {
+                    *last_error = format!(
+                        "unexpected shard geometry ULRC({},{}) idx={}",
+                        hdr.k, hdr.m, hdr.shard_idx
+                    );
+                }
+                Err(e) => {
+                    *last_error = e.to_string();
+                }
+            },
+            Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                *stale = true;
+                *last_error = format!("stale epoch (code={code:#x})");
+            }
+            Err(e) => {
+                *last_error = e.to_string();
+            }
+        }
+    }
+
+    fn call_get_range_addr(
+        &mut self,
+        addr: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        epoch: u64,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let res = self.call_addr(addr, OP_POOL_GET_RANGE, epoch, &payload);
+        self.payload_scratch = payload;
+        res
+    }
+
+    /// Uniform LRC GET with local-group pure-XOR degraded read optimization.
+    ///
+    /// 1. Fetches data shards `0..k`. If all `k` arrive, decodes immediately with 0 parity I/O.
+    /// 2. If any data shard(s) are missing, checks each affected local group; if a group
+    ///    is missing only 1 data shard, fetches only its local-group sibling shards
+    ///    (`<= r_loc` reads) and recovers it in pure XOR via `reconstruct_ulrc_local_shard`.
+    /// 3. Only if a group has `>= 2` missing shards or local recovery fails, fetches
+    ///    remaining shards across `0..total` until `k` linearly independent shards arrive
+    ///    and decodes via `decode_stripe`.
+    pub fn get_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let codec = UniformCauchyLrcCodec::new(k, l, g)?;
+        let m = g + l;
+        let protection = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        let need = k as usize;
+        let total = codec.total_shards();
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+            let mut fetched: Vec<bool> = vec![false; total];
+            let mut stale = false;
+            let mut last_error = String::new();
+
+            // Step 1: fetch systematic data shards 0..k.
+            for slot_idx in 0..need.min(addrs.len()) {
+                self.fetch_ulrc_slot(
+                    &addrs,
+                    slot_idx,
+                    k,
+                    m,
+                    total,
+                    epoch,
+                    &key_payload,
+                    &mut fetched,
+                    &mut shards,
+                    &mut stale,
+                    &mut last_error,
+                );
+            }
+            if shards[..need].iter().all(Option::is_some) {
+                return Ok(decode_stripe(&codec, &shards)?);
+            }
+
+            // Step 2: attempt pure-XOR local-group recovery for every group missing
+            // only 1 data shard (fetching only its missing local siblings).
+            let mut missing_by_group: Vec<Vec<usize>> = vec![Vec::new(); l as usize];
+            for idx in 0..need {
+                if shards[idx].is_none() {
+                    missing_by_group[codec.group_of(idx)].push(idx);
+                }
+            }
+            for grp_missing in &missing_by_group {
+                if grp_missing.len() != 1 {
+                    continue;
+                }
+                let missing_idx = grp_missing[0];
+                let helper_indices = codec.local_helpers_for(missing_idx);
+                for &h in &helper_indices {
+                    if shards[h].is_none() {
+                        self.fetch_ulrc_slot(
+                            &addrs,
+                            h,
+                            k,
+                            m,
+                            total,
+                            epoch,
+                            &key_payload,
+                            &mut fetched,
+                            &mut shards,
+                            &mut stale,
+                            &mut last_error,
+                        );
+                    }
+                }
+                if helper_indices.iter().all(|&h| shards[h].is_some()) {
+                    let helpers: Vec<(usize, &[u8])> = helper_indices
+                        .iter()
+                        .map(|&h| (h, shards[h].as_deref().unwrap()))
+                        .collect();
+                    match reconstruct_ulrc_local_shard(&codec, missing_idx, &helpers) {
+                        Ok(recovered) => shards[missing_idx] = Some(recovered),
+                        Err(e) => last_error = e.to_string(),
+                    }
+                }
+            }
+            if shards[..need].iter().all(Option::is_some) {
+                return Ok(decode_stripe(&codec, &shards)?);
+            }
+
+            // Step 3: global fallback across remaining unfetched shards until all
+            // missing data shards are globally reconstructible.
+            let can_decode = |s: &[Option<Vec<u8>>]| -> bool {
+                let have = s.iter().filter(|x| x.is_some()).count();
+                if have < need {
+                    return false;
+                }
+                let avail: Vec<bool> = s.iter().map(Option::is_some).collect();
+                (0..need).all(|i| avail[i] || codec.plan_repair(i, &avail).is_some())
+            };
+
+            if !can_decode(&shards) {
+                for slot_idx in 0..addrs.len().min(total) {
+                    if can_decode(&shards) {
+                        break;
+                    }
+                    self.fetch_ulrc_slot(
+                        &addrs,
+                        slot_idx,
+                        k,
+                        m,
+                        total,
+                        epoch,
+                        &key_payload,
+                        &mut fetched,
+                        &mut shards,
+                        &mut stale,
+                        &mut last_error,
+                    );
+                }
+            }
+
+            if can_decode(&shards) {
+                return Ok(decode_stripe(&codec, &shards)?);
+            }
+            if stale && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            let have = shards.iter().filter(|x| x.is_some()).count();
+            return Err(SnodeClientError::QuorumNotReached {
+                acked: have,
+                need,
+                last_error,
+                last_status_code: None,
+            });
+        }
+    }
+
+    /// Uniform LRC byte-range GET using `OP_POOL_GET_RANGE` on only the touched
+    /// data shard spans, with local-group pure-XOR strip recovery on single-shard
+    /// failure and full `get_ulrc` fallback on multi-shard failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_range_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        let codec = UniformCauchyLrcCodec::new(k, l, g)?;
+        let m = g + l;
+        let protection = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        let need = k as usize;
+        let total = codec.total_shards();
+        let mut refreshed = false;
+
+        'retry: loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            if addrs.len() < total {
+                break 'retry;
+            }
+            let epoch = self.map.map_epoch;
+
+            // Step 1: read the 16-byte MZEC header from the first responsive shard.
+            let mut orig_len: Option<u64> = None;
+            let mut stale = false;
+            for (probe_idx, &addr) in addrs.iter().take(total).enumerate() {
+                match self.call_get_range_addr(
+                    addr,
+                    pool_id,
+                    chunk_id,
+                    0,
+                    MZEC_HEADER_LEN as u32,
+                    epoch,
+                ) {
+                    Ok(hdr_bytes) => match parse_shard_header(&hdr_bytes) {
+                        Ok(hdr) if hdr.k == k && hdr.m == m => {
+                            if hdr.shard_idx as usize != probe_idx {
+                                break 'retry;
+                            }
+                            orig_len = Some(hdr.orig_len);
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let Some(orig_len) = orig_len else {
+                if stale && !refreshed {
+                    refreshed = true;
+                    self.refresh_map()?;
+                    continue 'retry;
+                }
+                break 'retry;
+            };
+
+            // Step 2: compute touched data-shard byte spans.
+            let spans = stripe_range_shard_spans(orig_len, need, offset, len as usize);
+            if spans.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let total_out: usize = spans.iter().map(|&(_, _, s_len)| s_len).sum();
+            let mut out = Vec::with_capacity(total_out);
+
+            // Step 3 & 4: fetch each touched span; on failure, try local-group pure-XOR recovery.
+            for (shard_idx, payload_off, span_len) in spans {
+                let range_off = (MZEC_HEADER_LEN + payload_off) as u64;
+                let Ok(range_len) = u32::try_from(span_len) else {
+                    break 'retry;
+                };
+                match self.call_get_range_addr(
+                    addrs[shard_idx],
+                    pool_id,
+                    chunk_id,
+                    range_off,
+                    range_len,
+                    epoch,
+                ) {
+                    Ok(bytes) if bytes.len() == span_len => {
+                        out.extend_from_slice(&bytes);
+                        continue;
+                    }
+                    Err(SnodeClientError::Rpc { code, .. })
+                        if code == CODE_STALE_EPOCH && !refreshed =>
+                    {
+                        refreshed = true;
+                        self.refresh_map()?;
+                        continue 'retry;
+                    }
+                    _ => {}
+                }
+
+                // Local-group pure-XOR range recovery using only local siblings.
+                let helper_indices = codec.local_helpers_for(shard_idx);
+                let mut helper_bufs: Vec<Vec<u8>> = Vec::with_capacity(helper_indices.len());
+                let mut local_ok = true;
+                for &h in &helper_indices {
+                    match self.call_get_range_addr(
+                        addrs[h],
+                        pool_id,
+                        chunk_id,
+                        range_off,
+                        range_len,
+                        epoch,
+                    ) {
+                        Ok(buf) if buf.len() == span_len => {
+                            helper_bufs.push(buf);
+                        }
+                        Err(SnodeClientError::Rpc { code, .. })
+                            if code == CODE_STALE_EPOCH && !refreshed =>
+                        {
+                            refreshed = true;
+                            self.refresh_map()?;
+                            continue 'retry;
+                        }
+                        _ => {
+                            local_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if local_ok {
+                    let helper_refs: Vec<&[u8]> =
+                        helper_bufs.iter().map(Vec::as_slice).collect();
+                    let mut recovered = vec![0u8; span_len];
+                    if reconstruct_ulrc_local_strip(&helper_refs, &mut recovered).is_ok() {
+                        out.extend_from_slice(&recovered);
+                        continue;
+                    }
+                }
+
+                // Step 5: >= 2 shards missing in this local group -> fall back to get_ulrc.
+                break 'retry;
+            }
+
+            return Ok(out);
+        }
+
+        let data = self.get_ulrc(pool_id, chunk_id, k, l, g, stripe_unit)?;
+        let start = (offset as usize).min(data.len());
+        let end = start.saturating_add(len as usize).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+
+    /// Uniform LRC DELETE: sends `OP_POOL_DELETE` to all `k + g + l` targets.
+    pub fn delete_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let protection = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        let need = k as usize;
+        let total = k as usize + l as usize + g as usize;
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut acked = 0usize;
+            let mut stale = false;
+            let mut last_error = String::new();
+            let mut last_status_code: Option<u16> = None;
+
+            for &addr in addrs.iter().take(total) {
+                match self.call_addr(addr, OP_POOL_DELETE, epoch, &key_payload) {
+                    Ok(_) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_status_code = Some(code);
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(SnodeClientError::Rpc { code, message }) => {
+                        last_status_code = Some(code);
+                        last_error = SnodeClientError::Rpc { code, message }.to_string();
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            if acked >= need {
+                return Ok(acked);
+            }
+            let is_not_found = last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if (stale || (acked == 0 && !is_not_found)) && !refreshed {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            return Err(SnodeClientError::QuorumNotReached {
+                acked,
+                need,
+                last_error,
+                last_status_code,
+            });
+        }
+    }
+
+    /// Client-side Uniform LRC repair: probes 16-byte `MZEC` headers via
+    /// `OP_POOL_GET_RANGE`, repairs single-missing-per-group shards in pure XOR
+    /// reading ONLY local-group siblings via `reconstruct_ulrc_local_shard`,
+    /// and falls back to global `reconstruct_missing_shards` only when a local
+    /// group has `>= 2` missing shards. Returns the number of shards repaired.
+    pub fn repair_ulrc(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    ) -> Result<usize, SnodeClientError> {
+        let codec = UniformCauchyLrcCodec::new(k, l, g)?;
+        let m = g + l;
+        let protection = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        let need = k as usize;
+        let total = codec.total_shards();
+        let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+        let addrs = self.placement_cache[cache_idx].1.clone();
+        let epoch = self.map.map_epoch;
+
+        // Step 1: lightweight 16-byte header probe across all acting targets.
+        let mut present = vec![false; total];
+        for (slot_idx, &addr) in addrs.iter().take(total).enumerate() {
+            if let Ok(hdr_bytes) = self.call_get_range_addr(
+                addr,
+                pool_id,
+                chunk_id,
+                0,
+                MZEC_HEADER_LEN as u32,
+                epoch,
+            ) {
+                if let Ok(hdr) = parse_shard_header(&hdr_bytes) {
+                    if hdr.k == k && hdr.m == m && hdr.shard_idx as usize == slot_idx {
+                        present[slot_idx] = true;
+                    }
+                }
+            }
+        }
+
+        if present.iter().all(|&ok| ok) {
+            return Ok(0);
+        }
+
+        let key_payload = encode_key_payload(pool_id, chunk_id);
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+        let mut repaired = 0usize;
+        let mut still_missing: Vec<usize> = Vec::new();
+
+        // Step 2: repair single-missing-per-group shards reading ONLY local siblings.
+        for grp in 0..(l as usize) {
+            let local_parity_idx = need + (g as usize) + grp;
+            let grp_members: Vec<usize> = codec.local_group_of(local_parity_idx).to_vec();
+            let grp_missing: Vec<usize> = grp_members
+                .iter()
+                .copied()
+                .filter(|&s| !present[s])
+                .collect();
+            if grp_missing.is_empty() {
+                continue;
+            }
+            if grp_missing.len() == 1 {
+                let target_idx = grp_missing[0];
+                let helper_indices = codec.local_helpers_for(target_idx);
+                let mut helpers_ok = true;
+                for &h in &helper_indices {
+                    if shards[h].is_some() {
+                        continue;
+                    }
+                    let Some(&addr) = addrs.get(h) else {
+                        helpers_ok = false;
+                        break;
+                    };
+                    match self.call_addr(addr, OP_POOL_GET, epoch, &key_payload) {
+                        Ok(body) => match parse_shard_header(&body) {
+                            Ok(hdr) if hdr.k == k && hdr.m == m && hdr.shard_idx as usize == h => {
+                                shards[h] = Some(body);
+                            }
+                            _ => {
+                                present[h] = false;
+                                helpers_ok = false;
+                                break;
+                            }
+                        },
+                        Err(_) => {
+                            present[h] = false;
+                            helpers_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if helpers_ok {
+                    let helpers: Vec<(usize, &[u8])> = helper_indices
+                        .iter()
+                        .map(|&h| (h, shards[h].as_deref().unwrap()))
+                        .collect();
+                    if let Ok(reconstructed) =
+                        reconstruct_ulrc_local_shard(&codec, target_idx, &helpers)
+                    {
+                        if let Some(key) = addrs.get(target_idx) {
+                            self.put_to_device(key.0, pool_id, chunk_id, &reconstructed)?;
+                            repaired += 1;
+                        }
+                        shards[target_idx] = Some(reconstructed);
+                        present[target_idx] = true;
+                        continue;
+                    }
+                }
+                still_missing.push(target_idx);
+            } else {
+                still_missing.extend(grp_missing);
+            }
+        }
+
+        if still_missing.is_empty() {
+            return Ok(repaired);
+        }
+
+        // Step 3: global fallback when >= 2 shards are missing in any local group.
+        for (slot_idx, &addr) in addrs.iter().take(total).enumerate() {
+            if !present[slot_idx] || shards[slot_idx].is_some() {
+                continue;
+            }
+            if let Ok(body) = self.call_addr(addr, OP_POOL_GET, epoch, &key_payload) {
+                if let Ok(hdr) = parse_shard_header(&body) {
+                    let idx = hdr.shard_idx as usize;
+                    if hdr.k == k && hdr.m == m && idx < total && shards[idx].is_none() {
+                        shards[idx] = Some(body);
+                    }
+                }
+            }
+        }
+
+        let available: Vec<bool> = shards.iter().map(Option::is_some).collect();
+        let missing: Vec<usize> = (0..total).filter(|&i| shards[i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(repaired);
+        }
+        for &idx in &missing {
+            if codec.plan_repair(idx, &available).is_none() {
+                return Err(SnodeClientError::Ec(EcError::TooFewShards {
+                    required: need,
+                    available: available.iter().filter(|&&b| b).count(),
+                }));
+            }
+        }
+
+        let reconstructed = reconstruct_missing_shards(&codec, &mut shards)?;
+        for idx in reconstructed {
+            if let (Some(key), Some(shard_bytes)) = (addrs.get(idx), shards[idx].as_deref()) {
+                self.put_to_device(key.0, pool_id, chunk_id, shard_bytes)?;
+                repaired += 1;
+            }
+        }
+        Ok(repaired)
+    }
+
+    /// Dispatch PUT on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
+    /// [`ProtectionSpec::UniformLrc`], returning `degraded = true` when fewer than
+    /// `full_n` targets acknowledged.
     pub fn put_protected_checked(
         &mut self,
         pool_id: PoolId,
@@ -1284,10 +2048,17 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.put_ec_checked(pool_id, chunk_id, data, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.put_ulrc_checked(pool_id, chunk_id, data, k, l, g, stripe_unit),
         }
     }
 
-    /// Dispatch PUT on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    /// Dispatch PUT on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
+    /// [`ProtectionSpec::UniformLrc`].
     pub fn put_protected(
         &mut self,
         pool_id: PoolId,
@@ -1302,10 +2073,17 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.put_ec(pool_id, chunk_id, data, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.put_ulrc(pool_id, chunk_id, data, k, l, g, stripe_unit),
         }
     }
 
-    /// Dispatch GET on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    /// Dispatch GET on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
+    /// [`ProtectionSpec::UniformLrc`].
     pub fn get_protected(
         &mut self,
         pool_id: PoolId,
@@ -1319,10 +2097,17 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.get_ec(pool_id, chunk_id, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.get_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
         }
     }
 
-    /// Dispatch byte-range GET on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    /// Dispatch byte-range GET on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`],
+    /// or [`ProtectionSpec::UniformLrc`].
     pub fn get_range_protected(
         &mut self,
         pool_id: PoolId,
@@ -1338,10 +2123,17 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.get_range_ec(pool_id, chunk_id, offset, len, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.get_range_ulrc(pool_id, chunk_id, offset, len, k, l, g, stripe_unit),
         }
     }
 
-    /// Dispatch DELETE on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    /// Dispatch DELETE on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
+    /// [`ProtectionSpec::UniformLrc`].
     pub fn delete_protected(
         &mut self,
         pool_id: PoolId,
@@ -1355,10 +2147,17 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.delete_ec(pool_id, chunk_id, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.delete_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
         }
     }
 
-    /// Dispatch repair on [`ProtectionSpec::Replicate`] vs [`ProtectionSpec::Ec`].
+    /// Dispatch repair on [`ProtectionSpec::Replicate`], [`ProtectionSpec::Ec`], or
+    /// [`ProtectionSpec::UniformLrc`].
     pub fn repair_protected(
         &mut self,
         pool_id: PoolId,
@@ -1369,6 +2168,12 @@ impl SnodeClient {
             ProtectionSpec::Ec { k, m, stripe_unit } => {
                 self.repair_ec(pool_id, chunk_id, k, m, stripe_unit)
             }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => self.repair_ulrc(pool_id, chunk_id, k, l, g, stripe_unit),
             ProtectionSpec::Replicate { .. } => {
                 let need = read_quorum(protection);
                 let cache_idx =
@@ -1495,6 +2300,23 @@ impl SnodeClient {
         let payload = encode_key_payload(pool_id, chunk_id);
         let lane = self.lane_for_addr(addr, pool_id, chunk_id);
         self.call_addr((addr, lane), OP_POOL_GET, self.map.map_epoch, &payload)
+    }
+
+    /// Fetch a byte range `[offset, offset + len)` of a chunk directly from a single `snode` device.
+    pub fn get_range_from_device(
+        &mut self,
+        addr: SocketAddr,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let lane = self.lane_for_addr(addr, pool_id, chunk_id);
+        let res = self.call_addr((addr, lane), OP_POOL_GET_RANGE, self.map.map_epoch, &payload);
+        self.payload_scratch = payload;
+        res
     }
 
     /// Write raw chunk bytes directly to a single `snode` device.
@@ -2065,6 +2887,7 @@ pub(crate) fn full_replica_count(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { n, .. } => n as usize,
         ProtectionSpec::Ec { k, m, .. } => k as usize + m as usize,
+        ProtectionSpec::UniformLrc { k, l, g, .. } => k as usize + l as usize + g as usize,
     }
 }
 
@@ -2072,6 +2895,7 @@ pub(crate) fn write_quorum(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { w, .. } => w as usize,
         ProtectionSpec::Ec { k, .. } => k as usize,
+        ProtectionSpec::UniformLrc { k, .. } => k as usize,
     }
 }
 
@@ -2079,6 +2903,7 @@ pub(crate) fn read_quorum(protection: &ProtectionSpec) -> usize {
     match *protection {
         ProtectionSpec::Replicate { n, w } => (n.saturating_sub(w)).saturating_add(1) as usize,
         ProtectionSpec::Ec { k, .. } => k as usize,
+        ProtectionSpec::UniformLrc { k, .. } => k as usize,
     }
 }
 
@@ -2606,6 +3431,24 @@ mod tests {
             stripe_unit: 65536,
         };
         assert_eq!(full_replica_count(&ec42), 6);
+        let ulrc = ProtectionSpec::UniformLrc {
+            k: 16,
+            l: 2,
+            g: 3,
+            stripe_unit: 4096,
+        };
+        assert_eq!(full_replica_count(&ulrc), 21);
+        assert_eq!(write_quorum(&ulrc), 16);
+        assert_eq!(read_quorum(&ulrc), 16);
+        assert_eq!(
+            ProtectionKey::from(ulrc),
+            ProtectionKey::UniformLrc {
+                k: 16,
+                l: 2,
+                g: 3,
+                stripe_unit: 4096,
+            }
+        );
     }
 
     #[test]

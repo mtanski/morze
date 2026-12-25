@@ -345,6 +345,12 @@ fn format_protection(spec: &ProtectionSpec) -> String {
     match *spec {
         ProtectionSpec::Replicate { n, w } => format!("rep {n}/{w}"),
         ProtectionSpec::Ec { k, m, stripe_unit } => format!("ec {k}+{m} ({stripe_unit}B)"),
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => format!("ulrc:{k}:{l}:{g}:{stripe_unit}"),
     }
 }
 

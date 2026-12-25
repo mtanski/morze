@@ -503,6 +503,16 @@ impl FsClient {
         self.chunk_alloc.alloc()
     }
 
+    fn next_cold_pack_chunk_id(&mut self) -> ChunkId {
+        let id = self.chunk_alloc.alloc();
+        cnode::encode_chunk_id(
+            ChunkKind::ColdPack,
+            cnode::chunk_placement_set_hint(id),
+            cnode::chunk_instance_id(id),
+            cnode::chunk_seq(id),
+        )
+    }
+
     /// Reserve a contiguous bulk batch of [`ChunkId`]s in O(1) time with zero RPCs.
     pub fn alloc_chunk_range(&mut self, count: u64) -> ChunkIdRange {
         self.chunk_alloc.alloc_range(count)
@@ -987,7 +997,7 @@ impl FsClient {
                         .append_replicated(pool_id, chunk_id, 0, data, &prot)?;
                     self.snode.seal_replicated(pool_id, chunk_id, &prot)?;
                 }
-                ProtectionSpec::Ec { .. } => {
+                ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. } => {
                     self.snode.put_protected(pool_id, chunk_id, data, &prot)?;
                 }
             }
@@ -1437,7 +1447,12 @@ impl FsClient {
             }
         }
 
-        let new_chunk_id = self.next_chunk_id();
+        let new_chunk_id = match target_protection {
+            ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. } => {
+                self.next_cold_pack_chunk_id()
+            }
+            ProtectionSpec::Replicate { .. } => self.next_chunk_id(),
+        };
         let new_extents = if !data.is_empty() {
             self.snode
                 .put_protected(pool_id, new_chunk_id, &data, &target_protection)?;
@@ -1720,6 +1735,17 @@ pub(crate) fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
             m: *m,
             stripe_unit: *stripe_unit,
         },
+        FsProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => ProtectionSpec::UniformLrc {
+            k: *k,
+            l: *l,
+            g: *g,
+            stripe_unit: *stripe_unit,
+        },
         FsProtectionSpec::Compose { tail, .. } => fs_prot_to_snode(tail),
     }
 }
@@ -1730,6 +1756,17 @@ pub(crate) fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
         ProtectionSpec::Ec { k, m, stripe_unit } => FsProtectionSpec::Ec {
             k: *k,
             m: *m,
+            stripe_unit: *stripe_unit,
+        },
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => FsProtectionSpec::UniformLrc {
+            k: *k,
+            l: *l,
+            g: *g,
             stripe_unit: *stripe_unit,
         },
     }
@@ -1869,5 +1906,26 @@ mod tests {
             message: String::new(),
         };
         assert!(!is_not_found_snode_err(&legacy_0x2));
+    }
+
+    #[test]
+    fn ulrc_protection_roundtrip_conversion() {
+        let snode_spec = ProtectionSpec::UniformLrc {
+            k: 24,
+            l: 3,
+            g: 3,
+            stripe_unit: 65536,
+        };
+        let fs_spec = snode_prot_to_fs(&snode_spec);
+        assert_eq!(
+            fs_spec,
+            FsProtectionSpec::UniformLrc {
+                k: 24,
+                l: 3,
+                g: 3,
+                stripe_unit: 65536,
+            }
+        );
+        assert_eq!(fs_prot_to_snode(&fs_spec), snode_spec);
     }
 }

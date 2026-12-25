@@ -267,3 +267,215 @@ fn e2e_1x7_ec_5_2_put_failover_and_repair() {
     cnode.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn e2e_ulrc_put_degraded_local_xor_range_and_repair() {
+    let snode_bin = bin_path("snode");
+    assert!(
+        snode_bin.exists(),
+        "build snode release binary first: {}",
+        snode_bin.display()
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "morze-e2e-ulrc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    // 1. Start a single-node cnode.
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0x0123_4567_89ab_cdef_u128,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+        }],
+        auth_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    let bind_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
+    let db_path = tmp_dir.join("cnode-1.redb");
+    let mut cnode: CnodeHandle = CnodeServer::spawn(cnode_server::node::CnodeConfig::new(
+        1,
+        anchor.clone(),
+        db_path,
+        bind_addr,
+    ))
+    .expect("spawn cnode");
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode did not elect leader");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2. Spawn 10 independent snode daemons for ULRC(6, 2, 2) -> N = 10 shards.
+    let mut snodes = ChildGuard(Vec::new());
+    for i in 1u64..=10 {
+        let port = free_udp_port();
+        let child = spawn_snode(&snode_bin, &anchor_path, i, port);
+        snodes.0.push((i, port, child));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 10 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "not all 10 snodes registered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // 3. Create pool 1 with ULRC(k=6, l=2, g=2), stripe_unit = 4096 (t_min = g + 1 = 3).
+    let ulrc622 = ProtectionSpec::UniformLrc {
+        k: 6,
+        l: 2,
+        g: 2,
+        stripe_unit: 4096,
+    };
+    let policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: ulrc622,
+        allowed_protections: vec![ulrc622],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(1, "ulrc-pool".to_string(), policy, 64)
+        .expect("create ulrc pool 1");
+
+    // 4. Write an unaligned payload spanning 6 data shards via put_protected.
+    let mut snode_client = SnodeClient::from_anchor(&anchor)
+        .expect("snode client")
+        .with_timeout_ms(1_500);
+    snode_client.refresh_map().expect("refresh map");
+
+    let chunk_id: u128 = 0x0102_0304_0506_0708_u128;
+    let payload: Vec<u8> = (0..65_539u32)
+        .map(|i| (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8)
+        .collect();
+    let acks = snode_client
+        .put_protected(1, chunk_id, &payload, &ulrc622)
+        .expect("put_protected ulrc");
+    assert_eq!(acks, 10, "all 10 healthy ULRC targets should ack");
+
+    // Healthy full GET and byte-range GET.
+    assert_eq!(
+        snode_client
+            .get_protected(1, chunk_id, &ulrc622)
+            .expect("get_protected healthy"),
+        payload
+    );
+    assert_eq!(
+        snode_client
+            .get_range_protected(1, chunk_id, 12_345, 7_777, &ulrc622)
+            .expect("get_range_protected healthy"),
+        &payload[12_345..12_345 + 7_777]
+    );
+
+    let targets = place_chunk(snode_client.map(), 1, chunk_id, &ulrc622).expect("place_chunk");
+    assert_eq!(targets.len(), 10);
+
+    // 5. Kill 1 data shard (target 0) -> single-shard pure-XOR local recovery for GET and GET_RANGE.
+    let mut killed_ports: Vec<(u64, u16)> = Vec::new();
+    let kill_node = |nid: u64, snodes: &mut ChildGuard, killed: &mut Vec<(u64, u16)>| {
+        let pos = snodes
+            .0
+            .iter()
+            .position(|(id, _, _)| *id == nid)
+            .expect("node running");
+        let (id, port, mut child) = snodes.0.swap_remove(pos);
+        let _ = child.kill();
+        let _ = child.wait();
+        killed.push((id, port));
+    };
+
+    kill_node(targets[0].node_id, &mut snodes, &mut killed_ports);
+    assert_eq!(
+        snode_client
+            .get_protected(1, chunk_id, &ulrc622)
+            .expect("get_protected with 1 data shard down (local XOR)"),
+        payload
+    );
+    assert_eq!(
+        snode_client
+            .get_range_protected(1, chunk_id, 100, 15_000, &ulrc622)
+            .expect("get_range_protected with 1 data shard down (local XOR range)"),
+        &payload[100..15_100]
+    );
+
+    // 6. Kill 2 more shards (targets 1 and 2, same local group as 0 -> 3 total erasures == t_min = g + 1).
+    // Verify global Cauchy RS fallback reconstructs exact payload and range.
+    kill_node(targets[1].node_id, &mut snodes, &mut killed_ports);
+    kill_node(targets[2].node_id, &mut snodes, &mut killed_ports);
+    assert_eq!(
+        snode_client
+            .get_protected(1, chunk_id, &ulrc622)
+            .expect("get_protected with 3 shards down (global Cauchy RS)"),
+        payload
+    );
+    assert_eq!(
+        snode_client
+            .get_range_protected(1, chunk_id, 2_000, 20_000, &ulrc622)
+            .expect("get_range_protected with 3 shards down (global fallback)"),
+        &payload[2_000..22_000]
+    );
+
+    // 7. Restart the 3 wiped snodes and repair via repair_protected.
+    for (id, port) in killed_ports.drain(..) {
+        let child = spawn_snode(&snode_bin, &anchor_path, id, port);
+        snodes.0.push((id, port, child));
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(repaired) = snode_client.repair_protected(1, chunk_id, &ulrc622) {
+            if repaired == 3 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "repair_protected did not repair 3 wiped ULRC shards in time"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // 8. Kill 3 DIFFERENT shards (targets 3, 4, 5) to prove the 3 repaired shards are valid.
+    for &idx in &[3usize, 4, 5] {
+        kill_node(targets[idx].node_id, &mut snodes, &mut killed_ports);
+    }
+    assert_eq!(
+        snode_client
+            .get_protected(1, chunk_id, &ulrc622)
+            .expect("get_protected after killing 3 different shards post-repair"),
+        payload
+    );
+
+    let deleted = snode_client
+        .delete_protected(1, chunk_id, &ulrc622)
+        .expect("delete_protected ulrc");
+    assert_eq!(deleted, 7);
+
+    drop(snodes);
+    cnode.stop();
+    cnode.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -63,11 +63,14 @@ enum Command {
         #[arg(long)]
         chunk: u128,
         /// Replication spec N/W (e.g. 3/2)
-        #[arg(long, conflicts_with = "ec")]
+        #[arg(long, conflicts_with_all = ["ec", "ulrc"])]
         rep: Option<String>,
         /// Erasure coding spec K+M (e.g. 8+2)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ulrc")]
         ec: Option<String>,
+        /// Uniform LRC spec K:L:G[:STRIPE_UNIT] (e.g. 24:3:3 or ulrc:24:3:3:4096)
+        #[arg(long)]
+        ulrc: Option<String>,
     },
     /// Node management commands
     Node {
@@ -345,7 +348,7 @@ enum FsAction {
     Reencode {
         /// Absolute file path
         path: String,
-        /// Target protection spec (e.g. rep:3:2 or ec:5:2:4096)
+        /// Target protection spec (e.g. rep:3:2, ec:5:2:4096, or ulrc:24:3:3[:4096])
         #[arg(long)]
         protection: String,
     },
@@ -383,15 +386,18 @@ enum PoolAction {
         #[arg(long, default_value = "rack")]
         domain: String,
         /// Replication spec N/W (e.g. 3/2)
-        #[arg(long, conflicts_with = "ec")]
+        #[arg(long, conflicts_with_all = ["ec", "ulrc"])]
         rep: Option<String>,
         /// Erasure coding spec K+M (e.g. 8+2)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ulrc")]
         ec: Option<String>,
-        /// Default protection spec (e.g. rep:3:2 or ec:5:2:4096)
-        #[arg(long, conflicts_with_all = ["rep", "ec"])]
+        /// Uniform LRC spec K:L:G[:STRIPE_UNIT] (e.g. 24:3:3 or ulrc:24:3:3:4096)
+        #[arg(long)]
+        ulrc: Option<String>,
+        /// Default protection spec (e.g. rep:3:2, ec:5:2:4096, or ulrc:24:3:3[:4096])
+        #[arg(long, conflicts_with_all = ["rep", "ec", "ulrc"])]
         default_protection: Option<String>,
-        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096 or 3/2,8+2)
+        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096,ulrc:24:3:3)
         #[arg(long, value_delimiter = ',')]
         allowed: Vec<String>,
         /// Repeatable domain constraint (e.g. power:2, net:2, rack:1)
@@ -410,15 +416,18 @@ enum PoolAction {
         #[arg(long, default_value = "rack")]
         domain: String,
         /// Replication spec N/W (e.g. 3/2)
-        #[arg(long, conflicts_with = "ec")]
+        #[arg(long, conflicts_with_all = ["ec", "ulrc"])]
         rep: Option<String>,
         /// Erasure coding spec K+M (e.g. 8+2)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ulrc")]
         ec: Option<String>,
-        /// Default protection spec (e.g. rep:3:2 or ec:5:2:4096)
-        #[arg(long, conflicts_with_all = ["rep", "ec"])]
+        /// Uniform LRC spec K:L:G[:STRIPE_UNIT] (e.g. 24:3:3 or ulrc:24:3:3:4096)
+        #[arg(long)]
+        ulrc: Option<String>,
+        /// Default protection spec (e.g. rep:3:2, ec:5:2:4096, or ulrc:24:3:3[:4096])
+        #[arg(long, conflicts_with_all = ["rep", "ec", "ulrc"])]
         default_protection: Option<String>,
-        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096 or 3/2,8+2)
+        /// Comma-separated allowed protection specs (e.g. rep:3:2,ec:5:2:4096,ulrc:24:3:3)
         #[arg(long, value_delimiter = ',')]
         allowed: Vec<String>,
         /// Repeatable domain constraint (e.g. power:2, net:2, rack:1)
@@ -490,6 +499,44 @@ fn parse_ec(s: &str) -> Result<ProtectionSpec, String> {
     Ok(spec)
 }
 
+fn parse_ulrc(s: &str) -> Result<ProtectionSpec, String> {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix("ulrc:").unwrap_or(trimmed);
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (k_str, l_str, g_str, su_str) = match parts.as_slice() {
+        [k, l, g] => (*k, *l, *g, None),
+        [k, l, g, su] => (*k, *l, *g, Some(*su)),
+        _ => {
+            return Err(format!(
+                "invalid protection spec '{s}': expected ulrc:<k>:<l>:<g> or ulrc:<k>:<l>:<g>:<stripe_unit>"
+            ));
+        }
+    };
+    let k: u8 = k_str
+        .parse()
+        .map_err(|_| format!("invalid data shards '{k_str}' in '{s}'"))?;
+    let l: u8 = l_str
+        .parse()
+        .map_err(|_| format!("invalid local groups '{l_str}' in '{s}'"))?;
+    let g: u8 = g_str
+        .parse()
+        .map_err(|_| format!("invalid global parities '{g_str}' in '{s}'"))?;
+    let stripe_unit: u32 = match su_str {
+        Some(su) => su
+            .parse()
+            .map_err(|_| format!("invalid stripe_unit '{su}' in '{s}'"))?,
+        None => 4096,
+    };
+    let spec = ProtectionSpec::UniformLrc {
+        k,
+        l,
+        g,
+        stripe_unit,
+    };
+    spec.validate().map_err(|e| e.to_string())?;
+    Ok(spec)
+}
+
 fn parse_protection_spec(s: &str) -> Result<ProtectionSpec, String> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix("rep:") {
@@ -542,6 +589,8 @@ fn parse_protection_spec(s: &str) -> Result<ProtectionSpec, String> {
         let spec = ProtectionSpec::Ec { k, m, stripe_unit };
         spec.validate().map_err(|e| e.to_string())?;
         Ok(spec)
+    } else if s.starts_with("ulrc:") {
+        parse_ulrc(s)
     } else if s.contains('+') {
         parse_ec(s)
     } else {
@@ -549,11 +598,17 @@ fn parse_protection_spec(s: &str) -> Result<ProtectionSpec, String> {
     }
 }
 
-fn parse_protection(rep: &Option<String>, ec: &Option<String>) -> Result<Option<ProtectionSpec>, String> {
+fn parse_protection(
+    rep: &Option<String>,
+    ec: &Option<String>,
+    ulrc: &Option<String>,
+) -> Result<Option<ProtectionSpec>, String> {
     if let Some(ref r) = rep {
         Ok(Some(parse_rep(r)?))
     } else if let Some(ref e) = ec {
         Ok(Some(parse_ec(e)?))
+    } else if let Some(ref u) = ulrc {
+        Ok(Some(parse_ulrc(u)?))
     } else {
         Ok(None)
     }
@@ -581,6 +636,12 @@ fn format_protection(spec: &ProtectionSpec) -> String {
     match *spec {
         ProtectionSpec::Replicate { n, w } => format!("rep {n}/{w}"),
         ProtectionSpec::Ec { k, m, stripe_unit } => format!("ec {k}+{m} ({stripe_unit}B)"),
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => format!("ulrc:{k}:{l}:{g}:{stripe_unit}"),
     }
 }
 
@@ -742,6 +803,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 domain,
                 rep,
                 ec,
+                ulrc,
                 default_protection,
                 allowed,
                 domain_constraints,
@@ -751,7 +813,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let protection = if let Some(ref dp) = default_protection {
                     parse_protection_spec(dp)?
                 } else {
-                    parse_protection(rep, ec)?.unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
+                    parse_protection(rep, ec, ulrc)?
+                        .unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
                 };
                 let mut allowed_protections = Vec::new();
                 for spec_str in allowed {
@@ -859,6 +922,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 domain,
                 rep,
                 ec,
+                ulrc,
                 default_protection,
                 allowed,
                 domain_constraints,
@@ -866,7 +930,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let protection = if let Some(ref dp) = default_protection {
                     parse_protection_spec(dp)?
                 } else {
-                    parse_protection(rep, ec)?.unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
+                    parse_protection(rep, ec, ulrc)?
+                        .unwrap_or(ProtectionSpec::Replicate { n: 3, w: 2 })
                 };
                 let mut allowed_protections = Vec::new();
                 for spec_str in allowed {
@@ -966,9 +1031,10 @@ fn run(cli: Cli) -> Result<(), String> {
             chunk,
             rep,
             ec,
+            ulrc,
         } => {
             let map = client.get_map(0).map_err(|e| format!("get_map failed: {e}"))?;
-            let protection = match parse_protection(rep, ec)? {
+            let protection = match parse_protection(rep, ec, ulrc)? {
                 Some(p) => p,
                 None => map
                     .pools
@@ -1155,6 +1221,17 @@ fn parse_fs_rep(s: &str) -> Result<FsProtectionSpec, String> {
     match spec {
         ProtectionSpec::Replicate { n, w } => Ok(FsProtectionSpec::Replicate { n, w }),
         ProtectionSpec::Ec { k, m, stripe_unit } => Ok(FsProtectionSpec::Ec { k, m, stripe_unit }),
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => Ok(FsProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        }),
     }
 }
 
@@ -2046,5 +2123,48 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_ulrc_specs() {
+        let p1 = parse_protection_spec("ulrc:24:3:3").expect("parse ulrc:24:3:3");
+        assert_eq!(
+            p1,
+            ProtectionSpec::UniformLrc {
+                k: 24,
+                l: 3,
+                g: 3,
+                stripe_unit: 4096,
+            }
+        );
+        assert_eq!(format_protection(&p1), "ulrc:24:3:3:4096");
+
+        let p2 = parse_protection_spec("ulrc:16:2:3:65536").expect("parse ulrc:16:2:3:65536");
+        assert_eq!(
+            p2,
+            ProtectionSpec::UniformLrc {
+                k: 16,
+                l: 2,
+                g: 3,
+                stripe_unit: 65536,
+            }
+        );
+        assert_eq!(format_protection(&p2), "ulrc:16:2:3:65536");
+        assert_eq!(parse_protection_spec(&format_protection(&p2)).unwrap(), p2);
+
+        // --ulrc flag accepts both bare and prefixed forms
+        assert_eq!(parse_ulrc("24:3:3").unwrap(), p1);
+        assert_eq!(parse_ulrc("16:2:3:65536").unwrap(), p2);
+
+        // Invalid ULRC specs are rejected
+        assert!(parse_protection_spec("ulrc:16:1:3").is_err());
+        assert!(parse_protection_spec("ulrc:16:2:0").is_err());
+        assert!(parse_protection_spec("ulrc:16:2:3:3000").is_err());
+        assert!(parse_protection_spec("ulrc:16:2").is_err());
     }
 }

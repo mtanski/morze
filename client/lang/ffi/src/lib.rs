@@ -1180,6 +1180,38 @@ pub unsafe extern "C" fn morze_pool_put_file_ec(
 
 /// # Safety
 /// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string. `data` must be readable
+/// for `len` bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_put_file_ulrc(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+    k: u8,
+    l: u8,
+    g: u8,
+    stripe_unit: u32,
+) -> i32 {
+    run_i32(|| {
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
+        let prot = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        prot.validate()
+            .map_err(|e| (MORZE_ERR_INVALID_ARG, e.to_string()))?;
+        let path = cstr_arg(path, "path")?;
+        let slice = slice_arg(data, len, "data")?;
+        let _ = guard.pool.inner.put_file(path, slice, Some(prot)).map_err(fs_err)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
 /// threads). `path` must be null or a valid, null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn morze_pool_mkdir_p(pool: *mut MorzeFsPool, path: *const c_char) -> i32 {
@@ -1295,6 +1327,34 @@ pub unsafe extern "C" fn morze_pool_reencode_file(
         }
         let path = cstr_arg(path, "path")?;
         let target = ProtectionSpec::Ec { k, m, stripe_unit };
+        guard.pool.inner.reencode_file(path, target).map_err(fs_err)
+    })
+}
+
+/// # Safety
+/// `pool` must be null or a live pointer returned by `morze_pool_open` (safe to share across
+/// threads). `path` must be null or a valid, null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn morze_pool_reencode_file_ulrc(
+    pool: *mut MorzeFsPool,
+    path: *const c_char,
+    k: u8,
+    l: u8,
+    g: u8,
+    stripe_unit: u32,
+) -> i32 {
+    run_i32(|| {
+        let guard = unsafe { PoolGuard::acquire(pool) }?;
+        let target = ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        };
+        target
+            .validate()
+            .map_err(|e| (MORZE_ERR_INVALID_ARG, e.to_string()))?;
+        let path = cstr_arg(path, "path")?;
         guard.pool.inner.reencode_file(path, target).map_err(fs_err)
     })
 }
@@ -1842,6 +1902,23 @@ mod tests {
             );
             assert_eq!(
                 morze_pool_put_file_ec(ptr::null_mut(), ptr::null(), ptr::null(), 0, 5, 2, 4096),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_put_file_ulrc(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    16,
+                    2,
+                    3,
+                    4096
+                ),
+                MORZE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                morze_pool_reencode_file_ulrc(ptr::null_mut(), ptr::null(), 16, 2, 3, 4096),
                 MORZE_ERR_INVALID_ARG
             );
             assert_eq!(
