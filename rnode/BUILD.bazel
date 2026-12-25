@@ -30,13 +30,13 @@ _RNODE_DEPS = [
     "@crates//:capnp",
     "@crates//:clap",
     "@crates//:serde",
-    "@crates//:serde_json",
     "@crates//:thiserror",
 ]
 
 _RNODE_DEV_DEPS = [
     "//cnode:cnode_lib",
     "//diskio",
+    "@crates//:serde_json",
 ]
 
 rust_library(

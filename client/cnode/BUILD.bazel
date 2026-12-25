@@ -16,8 +16,6 @@ rust_library(
         "//client/core",
         "//proto/cnode",
         "//shinkansen",
-        "@crates//:serde",
-        "@crates//:serde_json",
         "@crates//:thiserror",
     ],
 )

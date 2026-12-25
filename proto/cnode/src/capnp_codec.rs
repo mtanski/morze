@@ -1,7 +1,7 @@
 //! Cap'n Proto wire and durable codecs for `cnode`.
 //!
 //! - RPC messages use UNPACKED framing (`to_capnp` / `from_capnp` via
-//!   `capnp::serialize::write_message` and `read_message_from_flat_slice`).
+//!   `capnp::serialize::write_message_to_words` and `read_message_from_flat_slice`).
 //! - Durable Raft snapshots (`CnodeState`) and Raft log entries (`CnodeCommand`)
 //!   use PACKED framing (`to_capnp_packed` / `from_capnp_packed` via
 //!   `capnp::serialize_packed`).
@@ -33,9 +33,7 @@ fn capnp_err(msg: impl Into<String>) -> MapError {
 }
 
 fn encode_unpacked(msg: &Builder<HeapAllocator>) -> Vec<u8> {
-    let mut out = Vec::new();
-    serialize::write_message(&mut out, msg).expect("capnp write_message to Vec cannot fail");
-    out
+    serialize::write_message_to_words(msg)
 }
 
 fn read_unpacked(

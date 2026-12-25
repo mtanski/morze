@@ -27,10 +27,7 @@ rust_library(
         "//shinkansen",
         "@crates//:serde_json",
         "@crates//:thiserror",
-    ] + select({
-        "//bazel:rdma_enabled": ["//blocks/rdma"],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 _FS_TEST_ALIASES = {

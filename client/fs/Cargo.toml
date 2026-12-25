@@ -10,7 +10,6 @@ lfsnode = { path = "../../lfsnode" }
 morze-client-core = { path = "../core" }
 morze-cnode-client = { path = "../cnode" }
 morze-log = { path = "../../blocks/log" }
-morze-rdma = { path = "../../blocks/rdma", optional = true }
 morze-snode-client = { path = "../snode" }
 serde_json = "1"
 shinkansen = { path = "../../shinkansen" }
@@ -18,7 +17,7 @@ thiserror = "2"
 
 [features]
 default = []
-rdma = ["morze-snode-client/rdma", "dep:morze-rdma"]
+rdma = ["morze-snode-client/rdma"]
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../cnode" }

@@ -51,8 +51,6 @@ pub enum CnodeClientError {
     Handshake(String),
     #[error("unexpected reply variant: {0}")]
     UnexpectedReply(&'static str),
-    #[error("json codec error: {0}")]
-    Json(#[from] serde_json::Error),
     #[error("protobuf codec error: {0}")]
     Proto(String),
     #[error("not leader after {attempts} attempts across {peers} peers")]

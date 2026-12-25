@@ -39,11 +39,7 @@ rust_shared_library(
         "@crates//:pyo3",
     ] + select({
         "//bazel:gpu_rdma_enabled": [
-            "//blocks/rdma",
             "//client/gpu-rdma",
-        ],
-        "//bazel:rdma_only_enabled": [
-            "//blocks/rdma",
         ],
         "//conditions:default": [],
     }),
