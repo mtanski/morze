@@ -126,6 +126,8 @@ struct PeerQp {
     _remote: RdmaEndpointInfo,
     last_activity_seq: u64,
     in_flight: usize,
+    /// Second-chance reference bit for amortized O(1) CLOCK eviction.
+    referenced: bool,
 }
 
 struct RdmaLaneState<B: RdmaBackend> {
@@ -138,6 +140,8 @@ struct RdmaLaneState<B: RdmaBackend> {
     staging_pool: MrPool,
     cq: CqHandle,
     qps: FxHashMap<u32, PeerQp>,
+    qp_ring: Vec<u32>,
+    qp_clock_hand: usize,
     next_qp_id: u32,
     next_wr_id: u64,
     activity_seq: u64,
@@ -162,6 +166,12 @@ impl<B: RdmaBackend> RdmaLaneState<B> {
     fn evict_qp_inner(&mut self, qp_id: u32, mut out: Option<&mut Vec<RdmaCompletion>>) {
         if let Some(peer) = self.qps.remove(&qp_id) {
             let _ = self.backend.destroy_qp(peer.handle);
+            if let Some(pos) = self.qp_ring.iter().position(|&id| id == qp_id) {
+                self.qp_ring.swap_remove(pos);
+                if self.qp_clock_hand >= self.qp_ring.len() {
+                    self.qp_clock_hand = 0;
+                }
+            }
         }
         self.evicted_ops_scratch.clear();
         for (&wr_id, op) in &self.inflight {
@@ -196,6 +206,8 @@ impl<B: RdmaBackend> RdmaLaneState<B> {
 impl<B: RdmaBackend> Drop for RdmaLaneState<B> {
     fn drop(&mut self) {
         let qp_handles: Vec<QpHandle> = self.qps.drain().map(|(_, p)| p.handle).collect();
+        self.qp_ring.clear();
+        self.qp_clock_hand = 0;
         for qp in qp_handles {
             let _ = self.backend.destroy_qp(qp);
         }
@@ -272,6 +284,8 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 staging_pool,
                 cq,
                 qps: FxHashMap::default(),
+                qp_ring: Vec::with_capacity(cfg.max_qps.min(64)),
+                qp_clock_hand: 0,
                 next_qp_id: 1,
                 next_wr_id: 1,
                 activity_seq: 0,
@@ -315,13 +329,35 @@ impl<B: RdmaBackend> RdmaLane<B> {
             ));
         }
         if s.qps.len() >= max_qps {
-            // Evict the least-recently-used idle QP (in_flight == 0).
-            let evict_id = s
-                .qps
-                .iter()
-                .filter(|(_, p)| p.in_flight == 0)
-                .min_by_key(|(_, p)| p.last_activity_seq)
-                .map(|(&qp_id, _)| qp_id);
+            // CLOCK (second-chance) eviction: sweep at most 2 passes from
+            // `qp_clock_hand`, skipping active QPs (`in_flight > 0`), clearing
+            // `referenced` on idle hot QPs, and evicting the first idle QP
+            // with `referenced == false`.
+            let len = s.qp_ring.len();
+            let mut evict_id = None;
+            for _ in 0..len.saturating_mul(2) {
+                if s.qp_clock_hand >= len {
+                    s.qp_clock_hand = 0;
+                }
+                let qp_id = s.qp_ring[s.qp_clock_hand];
+                let evict = match s.qps.get_mut(&qp_id) {
+                    None => true,
+                    Some(p) if p.in_flight > 0 => false,
+                    Some(p) if p.referenced => {
+                        p.referenced = false;
+                        false
+                    }
+                    Some(_) => true,
+                };
+                if evict {
+                    evict_id = Some(qp_id);
+                    break;
+                }
+                s.qp_clock_hand += 1;
+                if s.qp_clock_hand >= len {
+                    s.qp_clock_hand = 0;
+                }
+            }
             match evict_id {
                 Some(qp_id) => s.evict_qp(qp_id),
                 None => {
@@ -362,8 +398,10 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 _remote: *peer_info,
                 last_activity_seq,
                 in_flight: 0,
+                referenced: false,
             },
         );
+        s.qp_ring.push(qp_id);
 
         let local_info = RdmaEndpointInfo {
             qpn: qp.qpn,
@@ -442,6 +480,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 if let Some(peer) = s.qps.get_mut(&qp_id) {
                     peer.in_flight = peer.in_flight.saturating_add(1);
                     peer.last_activity_seq = s.activity_seq;
+                    peer.referenced = true;
                 }
                 s.inflight.insert(
                     wr_id,
@@ -610,6 +649,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 if let Some(peer) = s.qps.get_mut(&qp_id) {
                     peer.in_flight = peer.in_flight.saturating_add(1);
                     peer.last_activity_seq = s.activity_seq;
+                    peer.referenced = true;
                 }
                 s.inflight.insert(
                     wr_id,
@@ -681,6 +721,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 if let Some(peer) = s.qps.get_mut(&qp_id) {
                     peer.in_flight = peer.in_flight.saturating_add(1);
                     peer.last_activity_seq = s.activity_seq;
+                    peer.referenced = true;
                 }
                 s.inflight.insert(
                     wr_id,
@@ -734,6 +775,7 @@ impl<B: RdmaBackend> RdmaLane<B> {
                 peer.in_flight = peer.in_flight.saturating_sub(1);
                 s.activity_seq = s.activity_seq.wrapping_add(1);
                 peer.last_activity_seq = s.activity_seq;
+                peer.referenced = true;
             }
             let is_ok = wc.status == WcStatus::Success;
             let is_get = op.opcode == OP_POOL_GET_RDMA || op.opcode == OP_POOL_GET_RANGE_RDMA;

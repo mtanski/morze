@@ -12,8 +12,9 @@ use reactor_core::trace;
 use reactor_core::trace::Ev;
 
 impl<B: Bearer> Session<B> {
-    /// Admit a datagram from `source`, evicting the least recently active
-    /// idle peer if `max_tracked_peers` is reached so the table stays bounded.
+    /// Admit a datagram from `source`, evicting an idle unreferenced peer
+    /// via amortized O(1) CLOCK (second-chance) if `max_tracked_peers` is
+    /// reached so the table stays bounded.
     pub(crate) fn admit_datagram(&mut self, source: &B::Peer, now_ms: u64) -> bool {
         if !self.peers.contains_key(source) && self.peers.len() >= self.limits.max_tracked_peers
         {
@@ -21,24 +22,57 @@ impl<B: Bearer> Session<B> {
                 self.dropped += 1;
                 return false;
             }
-            // Evict the least recently active peer that holds nothing
-            // (no frames, no pending, no outbox, no assembling, no
-            // blackhole). None to evict: remember `now_ms` and drop.
-            let evictable = self
-                .peers
-                .iter()
-                .filter(|(p, st)| {
-                    now_ms >= st.blackhole_until_ms
-                        && st.bulk_bytes == 0
-                        && st.pending == 0
-                        && self.outbox.peer_count(*p) == 0
-                        && st.assembling == 0
-                })
-                .min_by_key(|(_, st)| st.last_seen_ms)
-                .map(|(p, _)| p.clone());
-            match evictable {
-                Some(p) => {
+            if self.peer_ring.len() != self.peers.len() {
+                self.peer_ring.clear();
+                self.peer_ring.extend(self.peers.keys().cloned());
+                self.peer_clock_hand = 0;
+            }
+            // CLOCK (second-chance) sweep: find an idle peer (no frames, no
+            // pending, no outbox, no assembling, no blackhole) with
+            // `referenced == false`. Idle peers with `referenced == true`
+            // get one second chance (bit cleared). At most 2 passes.
+            let len = self.peer_ring.len();
+            let mut evicted_idx: Option<usize> = None;
+            for _ in 0..len.saturating_mul(2) {
+                if self.peer_clock_hand >= len {
+                    self.peer_clock_hand = 0;
+                }
+                let idx = self.peer_clock_hand;
+                let p = &self.peer_ring[idx];
+                let evict = match self.peers.get_mut(p) {
+                    None => true,
+                    Some(st) => {
+                        let idle = now_ms >= st.blackhole_until_ms
+                            && st.bulk_bytes == 0
+                            && st.pending == 0
+                            && self.outbox.peer_count(p) == 0
+                            && st.assembling == 0;
+                        if !idle {
+                            false
+                        } else if st.referenced {
+                            st.referenced = false;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if evict {
+                    evicted_idx = Some(idx);
+                    break;
+                }
+                self.peer_clock_hand += 1;
+                if self.peer_clock_hand >= len {
+                    self.peer_clock_hand = 0;
+                }
+            }
+            match evicted_idx {
+                Some(idx) => {
+                    let p = self.peer_ring.swap_remove(idx);
                     self.peers.remove(&p);
+                    if self.peer_clock_hand >= self.peer_ring.len() {
+                        self.peer_clock_hand = 0;
+                    }
                 }
                 None => {
                     self.evict_empty_at_ms = Some(now_ms);
@@ -47,11 +81,20 @@ impl<B: Bearer> Session<B> {
                 }
             }
         }
-        let st = self.peers.entry(source.clone()).or_insert_with(|| PeerState {
-            window_start_ms: now_ms,
-            ..PeerState::default()
+        let mut inserted = false;
+        let st = self.peers.entry(source.clone()).or_insert_with(|| {
+            inserted = true;
+            PeerState {
+                window_start_ms: now_ms,
+                referenced: true,
+                ..PeerState::default()
+            }
         });
+        if inserted {
+            self.peer_ring.push(source.clone());
+        }
         st.last_seen_ms = now_ms;
+        st.referenced = true;
         if now_ms < st.blackhole_until_ms {
             self.dropped += 1;
             return false;
@@ -272,6 +315,8 @@ pub(crate) const BLACKHOLE_MAX_MS: u64 = 60_000;
 pub(crate) struct PeerState {
     /// Last datagram arrival (eviction LRU).
     last_seen_ms: u64,
+    /// Second-chance reference bit for amortized O(1) CLOCK eviction.
+    referenced: bool,
     /// A one-second window of the peer's datagrams.
     window_start_ms: u64,
     received_in_window: u64,

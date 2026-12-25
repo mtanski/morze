@@ -248,6 +248,10 @@ pub struct Session<B: Bearer> {
     /// blackhole (design.md, N17). Bounded by
     /// `limits.max_tracked_peers`.
     peers: FxHashMap<B::Peer, PeerState>,
+    /// Ring order of tracked peers for amortized O(1) CLOCK eviction.
+    peer_ring: Vec<B::Peer>,
+    /// Current CLOCK sweep cursor into `peer_ring`.
+    peer_clock_hand: usize,
     /// Datagrams dropped at the door (blackholed peer, or the peer
     /// table is full).
     dropped: usize,
@@ -554,6 +558,8 @@ impl<B: Bearer> Session<B> {
             send_errors: 0,
             replays_resumed: 0,
             peers: FxHashMap::default(),
+            peer_ring: Vec::new(),
+            peer_clock_hand: 0,
             dropped: 0,
             sent: 0,
             received: 0,
