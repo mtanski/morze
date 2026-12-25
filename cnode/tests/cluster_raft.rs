@@ -548,7 +548,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     assert_eq!(lease.owner, Some(101));
     assert_eq!(lease.lease_epoch, 1);
 
-    // 6. ExpireLeases on the new leader.
+    // 6. External ExpireLeases must be rejected as internal-only.
     let expire = CnodeCommand::ExpireLeases {
         now_ms: lease_until_ms,
     };
@@ -558,12 +558,23 @@ fn three_node_raft_kv_lease_and_txn_failover() {
         &expire.to_capnp(),
         Duration::from_secs(5),
     );
-    assert!(res.is_ok(), "ExpireLeases failed: {res:?}");
+    assert!(
+        matches!(res, Err((17, _))),
+        "external ExpireLeases must be rejected, got {res:?}"
+    );
 
-    let lease =
-        lease_get(new_leader_addr, "lock/alpha").expect("lease record should remain after expiry");
-    assert_eq!(lease.owner, None);
-    assert_eq!(lease.lease_epoch, 1, "lease_epoch must stay monotonic on expiry");
+    // Wait for lease to expire naturally via the leader's timer, or take over after expiry.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(l) = lease_get(new_leader_addr, "lock/alpha") {
+            if l.owner.is_none() {
+                assert_eq!(l.lease_epoch, 1, "lease_epoch must stay monotonic on expiry");
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "lease did not expire naturally");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // 7. Take over the lease on the new leader as owner 102.
     let takeover = CnodeCommand::AcquireLease {

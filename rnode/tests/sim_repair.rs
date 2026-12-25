@@ -135,11 +135,16 @@ impl SimStore {
 }
 
 impl RepairStore for SimStore {
-    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
-        self.devices
+    fn list_device_chunks(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+    ) -> Result<Vec<ChunkId>, RepairError> {
+        Ok(self
+            .devices
             .get(&(pool_id, device_id))
             .map(|m| m.keys().copied().collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     fn get_from_device(
@@ -1231,7 +1236,11 @@ impl RecordingStore {
 }
 
 impl RepairStore for RecordingStore {
-    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+    fn list_device_chunks(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+    ) -> Result<Vec<ChunkId>, RepairError> {
         self.listed_devices.borrow_mut().push(device_id);
         self.inner.list_device_chunks(pool_id, device_id)
     }
@@ -1501,7 +1510,11 @@ impl CountingUlrcStore {
 }
 
 impl RepairStore for CountingUlrcStore {
-    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+    fn list_device_chunks(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+    ) -> Result<Vec<ChunkId>, RepairError> {
         self.inner.list_device_chunks(pool_id, device_id)
     }
 
