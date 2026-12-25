@@ -702,6 +702,18 @@ impl CnodeServer {
                     };
                     let max_lease = now_ms.saturating_add(MAX_LEASE_MS);
                     match &mut cmd {
+                        CnodeCommand::ExpireLeases { .. } => {
+                            self.complete(
+                                peer_key,
+                                request_id,
+                                Reply::err_owned(
+                                    CODE_INVALID_REQ,
+                                    "ExpireLeases is internal-only".to_string(),
+                                ),
+                                now_ms,
+                            );
+                            continue;
+                        }
                         CnodeCommand::RegisterNode { lease_until_ms, .. }
                         | CnodeCommand::Heartbeat { lease_until_ms, .. } => {
                             if *lease_until_ms > max_lease {
@@ -769,6 +781,18 @@ impl CnodeServer {
                     let mut cc = ConfChangeV2::default();
                     let (change_type, node_id, peer_addr_opt) = match req {
                         ConfChangeReq::AddVoter { id, addr } => {
+                            if let Err(e) = addr.parse::<SocketAddr>() {
+                                self.complete(
+                                    peer_key,
+                                    request_id,
+                                    Reply::err_owned(
+                                        CODE_INVALID_REQ,
+                                        format!("invalid voter addr {addr:?}: {e}"),
+                                    ),
+                                    now_ms,
+                                );
+                                continue;
+                            }
                             (ConfChangeType::AddNode, id, Some(addr))
                         }
                         ConfChangeReq::RemoveVoter { id } => (ConfChangeType::RemoveNode, id, None),
@@ -1475,6 +1499,7 @@ impl RaftSnapReassembler {
             || total_bytes > RAFT_SNAP_MAX_BYTES
             || total_chunks == 0
             || total_chunks > RAFT_SNAP_MAX_CHUNKS
+            || total_chunks as usize != total_bytes.div_ceil(RAFT_SNAP_CHUNK_BYTES)
             || chunk_idx >= total_chunks
             || data.len() != chunk_len
             || data.len() > RAFT_SNAP_CHUNK_BYTES
@@ -1482,6 +1507,14 @@ impl RaftSnapReassembler {
             return None;
         }
         let offset = (chunk_idx as usize).checked_mul(RAFT_SNAP_CHUNK_BYTES)?;
+        let expected_len = if chunk_idx + 1 == total_chunks {
+            total_bytes.checked_sub(offset)?
+        } else {
+            RAFT_SNAP_CHUNK_BYTES
+        };
+        if chunk_len != expected_len {
+            return None;
+        }
         let end = offset.checked_add(chunk_len)?;
         if end > total_bytes {
             return None;
@@ -2059,8 +2092,8 @@ mod tests {
     #[test]
     fn raft_snap_reassembler_rejects_unknown_and_oversized() {
         use super::{
-            RaftSnapReassembler, RAFT_SNAP_CHUNK_HEADER_LEN, RAFT_SNAP_MAX_BYTES,
-            RAFT_SNAP_MAX_CHUNKS,
+            RaftSnapReassembler, RAFT_SNAP_CHUNK_BYTES, RAFT_SNAP_CHUNK_HEADER_LEN,
+            RAFT_SNAP_MAX_BYTES, RAFT_SNAP_MAX_CHUNKS,
         };
 
         let make_frame = |from_id: u64, transfer_id: u64, total_chunks: u32, total_bytes: u32| {
@@ -2075,8 +2108,15 @@ mod tests {
         };
 
         let mut reassembler = RaftSnapReassembler::new();
-        // Seed one legitimate transfer.
-        let legit = make_frame(1, 100, 2, 16);
+        // Seed one legitimate transfer (chunk 0 of 2, full RAFT_SNAP_CHUNK_BYTES).
+        let legit_total = (RAFT_SNAP_CHUNK_BYTES + 4) as u32;
+        let mut legit = vec![0u8; RAFT_SNAP_CHUNK_HEADER_LEN + RAFT_SNAP_CHUNK_BYTES];
+        legit[0..8].copy_from_slice(&1u64.to_le_bytes());
+        legit[8..16].copy_from_slice(&100u64.to_le_bytes());
+        legit[16..20].copy_from_slice(&0u32.to_le_bytes());
+        legit[20..24].copy_from_slice(&2u32.to_le_bytes());
+        legit[24..28].copy_from_slice(&legit_total.to_le_bytes());
+        legit[28..32].copy_from_slice(&(RAFT_SNAP_CHUNK_BYTES as u32).to_le_bytes());
         assert!(reassembler.ingest(&legit, 1000, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
 

@@ -478,18 +478,30 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
         }
         let lease_epoch = lease.lease_epoch;
 
+        let jkey = job_key(&job.job_id);
+        let Some(entry) = coord.kv_get(&jkey)? else {
+            continue;
+        };
+        let version = entry.version;
+
         job.status = RepairStatus::InProgress;
         job.assigned_worker = Some(worker_id);
         job.lease_epoch = lease_epoch;
 
         let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
         match coord.propose(CnodeCommand::KvTxn {
-            compares: vec![KvCompare::LeaseEpochEq {
-                lease_key: lkey.clone(),
-                epoch: lease_epoch,
-            }],
+            compares: vec![
+                KvCompare::LeaseEpochEq {
+                    lease_key: lkey.clone(),
+                    epoch: lease_epoch,
+                },
+                KvCompare::VersionEq {
+                    key: jkey.clone(),
+                    version,
+                },
+            ],
             ops: vec![KvOp::Put {
-                key: job_key(&job.job_id),
+                key: jkey,
                 value,
                 lease_key: Some(lkey),
             }],
@@ -510,22 +522,29 @@ pub fn complete_job<C: RepairCoord + ?Sized>(
     lease_epoch: u64,
     repaired_chunks: u64,
 ) -> Result<RepairJob, RepairError> {
-    let (mut job, _) = load_job(coord, job_id)?
+    let (mut job, version) = load_job(coord, job_id)?
         .ok_or_else(|| RepairError::JobNotFound(job_id.to_string()))?;
 
     job.status = RepairStatus::Completed;
     job.repaired_chunks = repaired_chunks;
     job.last_error = None;
 
+    let jkey = job_key(job_id);
     let lkey = job_lease_key(job_id);
     let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
     coord.propose(CnodeCommand::KvTxn {
-        compares: vec![KvCompare::LeaseEpochEq {
-            lease_key: lkey.clone(),
-            epoch: lease_epoch,
-        }],
+        compares: vec![
+            KvCompare::LeaseEpochEq {
+                lease_key: lkey.clone(),
+                epoch: lease_epoch,
+            },
+            KvCompare::VersionEq {
+                key: jkey.clone(),
+                version,
+            },
+        ],
         ops: vec![KvOp::Put {
-            key: job_key(job_id),
+            key: jkey,
             value,
             lease_key: Some(lkey.clone()),
         }],
@@ -549,21 +568,28 @@ pub fn mark_unrecoverable<C: RepairCoord + ?Sized>(
     lease_epoch: u64,
     reason: String,
 ) -> Result<RepairJob, RepairError> {
-    let (mut job, _) = load_job(coord, job_id)?
+    let (mut job, version) = load_job(coord, job_id)?
         .ok_or_else(|| RepairError::JobNotFound(job_id.to_string()))?;
 
     job.status = RepairStatus::Unrecoverable;
     job.last_error = Some(reason);
 
+    let jkey = job_key(job_id);
     let lkey = job_lease_key(job_id);
     let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
     coord.propose(CnodeCommand::KvTxn {
-        compares: vec![KvCompare::LeaseEpochEq {
-            lease_key: lkey.clone(),
-            epoch: lease_epoch,
-        }],
+        compares: vec![
+            KvCompare::LeaseEpochEq {
+                lease_key: lkey.clone(),
+                epoch: lease_epoch,
+            },
+            KvCompare::VersionEq {
+                key: jkey.clone(),
+                version,
+            },
+        ],
         ops: vec![KvOp::Put {
-            key: job_key(job_id),
+            key: jkey,
             value,
             lease_key: Some(lkey.clone()),
         }],

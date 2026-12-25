@@ -157,29 +157,40 @@ impl SnodeRepairStore {
 }
 
 impl RepairStore for SnodeRepairStore {
-    fn list_device_chunks(&self, pool_id: PoolId, device_id: DeviceId) -> Vec<ChunkId> {
+    fn list_device_chunks(
+        &self,
+        pool_id: PoolId,
+        device_id: DeviceId,
+    ) -> Result<Vec<ChunkId>, RepairError> {
         let Some(&addr) = self.device_addrs.get(&device_id) else {
-            return Vec::new();
+            return Err(RepairError::Execution(format!(
+                "unknown device {device_id} for pool {pool_id}"
+            )));
         };
         let mut out = Vec::new();
         let mut cursor: ChunkId = 0;
-        while let Ok(batch) = self
-            .client
-            .borrow_mut()
-            .list_device_chunks(addr, pool_id, cursor, DEFAULT_LIST_LIMIT)
-        {
+        loop {
+            let batch = self
+                .client
+                .borrow_mut()
+                .list_device_chunks(addr, pool_id, cursor, DEFAULT_LIST_LIMIT)
+                .map_err(|e| {
+                    RepairError::Execution(format!(
+                        "list_device_chunks failed on device {device_id} ({addr}) pool {pool_id}: {e}"
+                    ))
+                })?;
             if batch.is_empty() {
                 break;
             }
             let last = *batch.last().expect("non-empty batch");
             let count = batch.len();
             out.extend(batch);
-            if count < DEFAULT_LIST_LIMIT as usize {
+            if count < DEFAULT_LIST_LIMIT as usize || last == u128::MAX {
                 break;
             }
-            cursor = last.saturating_add(1);
+            cursor = last + 1;
         }
-        out
+        Ok(out)
     }
 
     fn get_from_device(
