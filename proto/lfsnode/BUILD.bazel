@@ -1,0 +1,26 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "lfsnode",
+    crate_name = "morze_lfs_proto",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    deps = [
+        "//proto/cnode",
+        "@crates//:prost",
+        "@crates//:serde",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morze_lfs_proto_unit_test",
+    crate = ":lfsnode",
+)

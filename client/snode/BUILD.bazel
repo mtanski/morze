@@ -1,0 +1,83 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "snode",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_features = select({
+        "//bazel:rdma_enabled": ["rdma"],
+        "//conditions:default": [],
+    }),
+    crate_name = "morze_snode_client",
+    edition = "2021",
+    deps = [
+        "//blocks/ec",
+        "//client/cnode",
+        "//client/core",
+        "//proto/cnode",
+        "//shinkansen",
+        "@crates//:thiserror",
+    ] + select({
+        "//bazel:rdma_enabled": ["//blocks/rdma"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "snode_unit_test",
+    crate = ":snode",
+)
+
+_SNODE_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_SNODE_TEST_DEPS = [
+    ":snode",
+    "//client/cnode",
+    "//cnode:cnode_lib",
+    "//diskio",
+    "//proto/cnode",
+    "//shinkansen",
+    "@crates//:serde_json",
+]
+
+morze_integration_test(
+    name = "async_client",
+    srcs = ["tests/async_client.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_ec",
+    srcs = ["tests/e2e_ec.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_extent_durable",
+    srcs = ["tests/e2e_extent_durable.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_replicated",
+    srcs = ["tests/e2e_replicated.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _SNODE_TEST_DEPS,
+)

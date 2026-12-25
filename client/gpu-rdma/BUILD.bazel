@@ -1,0 +1,73 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "gpu-rdma",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_name = "morze_gpu_rdma",
+    edition = "2021",
+    target_compatible_with = select({
+        "//bazel:rdma_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+        "@crates//:libloading",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "gpu_rdma_unit_test",
+    crate = ":gpu-rdma",
+    target_compatible_with = select({
+        "//bazel:rdma_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+morze_integration_test(
+    name = "gpu_rdma_tests",
+    srcs = ["tests/gpu_rdma_tests.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    deps = [
+        ":gpu-rdma",
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+    ],
+)
+
+morze_integration_test(
+    name = "gpu_cluster_e2e",
+    srcs = ["tests/gpu_cluster_e2e.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    tags = [
+        "gpu",
+        "rdma",
+    ],
+    deps = [
+        ":gpu-rdma",
+        "//blocks/rdma",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+    ],
+)

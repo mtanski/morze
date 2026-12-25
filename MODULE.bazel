@@ -1,0 +1,85 @@
+module(
+    name = "morze",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.31")
+bazel_dep(name = "rules_rust", version = "0.67.0")
+bazel_dep(name = "rules_go", version = "0.66.0")
+bazel_dep(name = "rules_python", version = "1.7.0")
+bazel_dep(name = "gazelle", version = "0.51.3")
+bazel_dep(name = "gazelle_rust", version = "0.1.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2021",
+    versions = ["1.100.1"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.annotation(
+    crate = "protobuf-build",
+    additive_build_file_content = """
+exports_files(["include/rustproto.proto"])
+
+filegroup(
+    name = "protobuf_build_include",
+    srcs = glob(["include/**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+)
+crate.annotation(
+    crate = "raft-proto",
+    patches = ["//bazel:patches/raft-proto-include.patch"],
+    patch_args = ["-p1"],
+    build_script_data = ["@crates__protobuf-build-0.14.1//:include/rustproto.proto"],
+    build_script_env = {"RUSTPROTO_FILE": "$(execpath @crates__protobuf-build-0.14.1//:include/rustproto.proto)"},
+)
+crate.from_cargo(
+    name = "crates",
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = [
+        "//:Cargo.toml",
+        "//blocks/ec:Cargo.toml",
+        "//blocks/log:Cargo.toml",
+        "//blocks/lsm:Cargo.toml",
+        "//blocks/mdb:Cargo.toml",
+        "//blocks/placement:Cargo.toml",
+        "//blocks/rdma:Cargo.toml",
+        "//client/cnode:Cargo.toml",
+        "//client/core:Cargo.toml",
+        "//client/fs:Cargo.toml",
+        "//client/gpu-rdma:Cargo.toml",
+        "//client/lang/ffi:Cargo.toml",
+        "//client/lang/python:Cargo.toml",
+        "//client/morze-ctl:Cargo.toml",
+        "//client/snode:Cargo.toml",
+        "//client/tikv-adapter:Cargo.toml",
+        "//cnode:Cargo.toml",
+        "//diskio:Cargo.toml",
+        "//laneio:Cargo.toml",
+        "//lfsnode:Cargo.toml",
+        "//proto/cnode:Cargo.toml",
+        "//proto/lfsnode:Cargo.toml",
+        "//reactor:Cargo.toml",
+        "//rnode:Cargo.toml",
+        "//shinkansen:Cargo.toml",
+        "//snode:Cargo.toml",
+    ],
+)
+use_repo(crate, "crates")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.26.8")
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(
+    is_default = True,
+    python_version = "3.12",
+)

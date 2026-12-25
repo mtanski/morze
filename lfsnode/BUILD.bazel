@@ -1,0 +1,120 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_LFSNODE_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_LFSNODE_FEATURES = select({
+    "//bazel:rdma_enabled": ["rdma"],
+    "//conditions:default": [],
+})
+
+_LFSNODE_DEPS = [
+    "//blocks/log",
+    "//blocks/lsm",
+    "//client/cnode",
+    "//client/snode",
+    "//proto/cnode",
+    "//proto/lfsnode",
+    "//reactor",
+    "//shinkansen",
+    "@crates//:clap",
+    "@crates//:crc32fast",
+    "@crates//:libc",
+    "@crates//:prost",
+    "@crates//:rtrb",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:thiserror",
+] + select({
+    "//bazel:rdma_enabled": ["//blocks/rdma"],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "lfsnode_lib",
+    crate_name = "lfsnode",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/bin/**",
+        ],
+    ),
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    edition = "2021",
+    deps = _LFSNODE_DEPS,
+)
+
+rust_binary(
+    name = "lfsnode",
+    srcs = ["src/main.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+rust_binary(
+    name = "lfsnode-bench",
+    srcs = ["src/bin/lfsnode-bench.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    data = [
+        "//cnode:cnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+rust_test(
+    name = "lfsnode_unit_test",
+    crate = ":lfsnode_lib",
+)
+
+morze_integration_test(
+    name = "battle_sim_test",
+    srcs = ["tests/battle_sim.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "lsm_store_tests",
+    srcs = ["tests/lsm_store_tests.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "multilane_chaos_test",
+    srcs = ["tests/multilane_chaos.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    data = [
+        "//cnode:cnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)
+
+morze_integration_test(
+    name = "sim_harness_test",
+    srcs = ["tests/sim_harness.rs"],
+    aliases = _LFSNODE_ALIASES,
+    crate_features = _LFSNODE_FEATURES,
+    edition = "2021",
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+)

@@ -1,0 +1,35 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "morze_cpp",
+    hdrs = ["include/morze.hpp"],
+    includes = ["include"],
+    deps = ["//client/lang/ffi:morze_ffi_cc"],
+)
+
+cc_binary(
+    name = "append_bench",
+    srcs = ["bench/append_bench.cpp"],
+    copts = [
+        "-std=c++20",
+        "-O3",
+        "-fno-exceptions",
+    ],
+    deps = [":morze_cpp"],
+)
+
+cc_test(
+    name = "e2e_cpp",
+    srcs = ["tests/e2e_cpp.cpp"],
+    copts = [
+        "-std=c++20",
+        "-fno-exceptions",
+    ],
+    tags = [
+        "integration",
+        "manual",
+    ],
+    deps = [":morze_cpp"],
+)

@@ -1,0 +1,69 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "tikv-adapter",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_name = "morze_tikv_adapter",
+    edition = "2021",
+    deps = [
+        "//client/fs",
+        "//lfsnode:lfsnode_lib",
+        "//proto/cnode",
+        "@crates//:raft-engine",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "tikv_adapter_unit_test",
+    crate = ":tikv-adapter",
+)
+
+_TIKV_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_TIKV_TEST_DEPS = [
+    ":tikv-adapter",
+    "//client/cnode",
+    "//client/fs",
+    "//cnode:cnode_lib",
+    "//diskio",
+    "//lfsnode:lfsnode_lib",
+    "//proto/cnode",
+    "@crates//:protobuf",
+    "@crates//:raft-engine",
+]
+
+morze_integration_test(
+    name = "crash_safety",
+    srcs = ["tests/crash_safety.rs"],
+    aliases = _TIKV_TEST_ALIASES,
+    edition = "2021",
+    deps = _TIKV_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_raft_engine",
+    srcs = ["tests/e2e_raft_engine.rs"],
+    aliases = _TIKV_TEST_ALIASES,
+    edition = "2021",
+    deps = _TIKV_TEST_DEPS,
+)
+
+rust_binary(
+    name = "raft_engine_bench",
+    srcs = ["examples/raft_engine_bench.rs"],
+    aliases = _TIKV_TEST_ALIASES,
+    edition = "2021",
+    deps = _TIKV_TEST_DEPS,
+)

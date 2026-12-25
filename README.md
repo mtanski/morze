@@ -22,7 +22,7 @@ workloads, and general object/file storage.
 - **Client ecosystem**:
   - Rust: `morze-snode-client`, `morze-fs-client`, `morze-gpu-rdma`, `morze-cnode-client`.
   - C / C++: `morze.h` (`morze-ffi`) and header-only RAII `morze.hpp` with optional `rdma` and `gpu-rdma` features.
-  - Python & Go: native PyO3 (`abi3-py39`) extension (`morze._native`) with `ctypes` fallback (`client/lang/python/`) and `morze.pytorch` checkpointing helpers; Go bindings (`client/lang/go/`).
+  - Python & Go: native PyO3 (`abi3-py312`, Python 3.12+) extension (`morze._native`) (`client/lang/python/`) and `morze.pytorch` checkpointing helpers; Go bindings (`client/lang/go/`).
   - Database integration: `client/tikv-adapter/` bridging TiKV/TiDB directly onto `lfsnode` + `snode`.
 
 ## Performance
@@ -73,7 +73,7 @@ One storage engine (`ExtentFs` + `morze-mdb` + `UnitManager`) adapts to every me
 
 ## Documentation
 
-- **Development & Build Guide**: [docs/development.md](docs/development.md) (architecture diagrams, repository layout, build/test commands, RDMA/Python/C++ builds)
+- **Development & Build Guide**: [docs/development.md](docs/development.md) (architecture diagrams, repository layout, Bazel/Gazelle and Cargo build/test commands, RDMA/Python/C++ builds)
 - **Full Design Index**: [docs/README.md](docs/README.md)
 - **RDMA & GPUDirect RDMA Design**: [docs/design/rdma.md](docs/design/rdma.md)
 - **Multi-Lane Storage Design**: [docs/design/multi-lane-storage.md](docs/design/multi-lane-storage.md)

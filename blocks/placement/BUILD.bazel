@@ -1,0 +1,26 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "placement",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_placement",
+    deps = [
+        "@crates//:serde",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morze_placement_unit_test",
+    crate = ":placement",
+)
+
+rust_test(
+    name = "sim_placement",
+    srcs = ["tests/sim_placement.rs"],
+    deps = [":placement"],
+)

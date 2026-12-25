@@ -1,0 +1,18 @@
+--- a/build.rs
++++ b/build.rs
+@@ -5,8 +5,14 @@
+ fn main() {
+     let base = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
++    let mut includes = vec![format!("{}/include", base), format!("{}/proto", base)];
++    if let Ok(rp) = std::env::var("RUSTPROTO_FILE") {
++        if let Some(dir) = std::path::Path::new(&rp).parent() {
++            includes.push(dir.to_string_lossy().into_owned());
++        }
++    }
+     Builder::new()
+         .search_dir_for_protos(&format!("{}/proto", base))
+-        .includes(&[format!("{}/include", base), format!("{}/proto", base)])
++        .includes(&includes)
+         .include_google_protos()
+         .generate()
+ }

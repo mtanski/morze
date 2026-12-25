@@ -1,0 +1,43 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "ec",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_name = "morze_ec",
+    deps = [
+        "//proto/cnode",
+        "@crates//:erasure-isa-l-sys",
+        "@crates//:serde",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morze_ec_unit_test",
+    crate = ":ec",
+)
+
+rust_test(
+    name = "sim_ec",
+    srcs = ["tests/sim_ec.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    deps = [
+        ":ec",
+        "//proto/cnode",
+    ],
+)
+
+rust_binary(
+    name = "ec_bench",
+    srcs = ["examples/ec_bench.rs"],
+    deps = [":ec"],
+)

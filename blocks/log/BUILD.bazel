@@ -1,0 +1,74 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "log",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_features = ["clients"],
+    crate_name = "morze_log",
+    deps = [
+        "//client/cnode",
+        "//client/snode",
+        "//proto/cnode",
+        "@crates//:crc32fast",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morze_log_unit_test",
+    crate = ":log",
+)
+
+rust_test(
+    name = "sim_log",
+    srcs = ["tests/sim_log.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    deps = [
+        ":log",
+        "//proto/cnode",
+    ],
+)
+
+morze_integration_test(
+    name = "e2e_log",
+    srcs = ["tests/e2e_log.rs"],
+    aliases = {
+        "//cnode:cnode_lib": "cnode_server",
+        "//proto/cnode": "cnode",
+    },
+    deps = [
+        ":log",
+        "//client/cnode",
+        "//cnode:cnode_lib",
+        "//diskio",
+        "//proto/cnode",
+    ],
+)
+
+rust_binary(
+    name = "log_bench",
+    srcs = ["examples/log_bench.rs"],
+    aliases = {
+        "//cnode:cnode_lib": "cnode_server",
+        "//proto/cnode": "cnode",
+    },
+    deps = [
+        ":log",
+        "//client/cnode",
+        "//cnode:cnode_lib",
+        "//diskio",
+        "//proto/cnode",
+    ],
+)

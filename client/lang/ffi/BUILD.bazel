@@ -1,0 +1,97 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load(
+    "@rules_rust//rust:defs.bzl",
+    "rust_library",
+    "rust_shared_library",
+    "rust_static_library",
+    "rust_test",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "include/morze.h",
+])
+
+_FFI_ALIASES = {
+    "//proto/cnode": "cnode",
+    "//proto/lfsnode": "lfsnode",
+}
+
+_FFI_CRATE_FEATURES = select({
+    "//bazel:gpu_rdma_enabled": [
+        "rdma",
+        "gpu-rdma",
+    ],
+    "//bazel:rdma_only_enabled": ["rdma"],
+    "//conditions:default": [],
+})
+
+_FFI_DEPS = [
+    "//client/cnode",
+    "//client/core",
+    "//client/fs",
+    "//client/snode",
+    "//proto/cnode",
+    "//proto/lfsnode",
+    "//shinkansen",
+    "@crates//:serde_json",
+] + select({
+    "//bazel:gpu_rdma_enabled": [
+        "//blocks/rdma",
+        "//client/gpu-rdma",
+    ],
+    "//bazel:rdma_only_enabled": [
+        "//blocks/rdma",
+    ],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "morze_ffi_rlib",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _FFI_ALIASES,
+    crate_features = _FFI_CRATE_FEATURES,
+    crate_name = "morze_ffi",
+    edition = "2021",
+    deps = _FFI_DEPS,
+)
+
+rust_static_library(
+    name = "morze_ffi_static",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _FFI_ALIASES,
+    crate_features = _FFI_CRATE_FEATURES,
+    crate_name = "morze_ffi",
+    edition = "2021",
+    deps = _FFI_DEPS,
+)
+
+rust_shared_library(
+    name = "morze_ffi_shared",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _FFI_ALIASES,
+    crate_features = _FFI_CRATE_FEATURES,
+    crate_name = "morze_ffi",
+    edition = "2021",
+    deps = _FFI_DEPS,
+)
+
+rust_test(
+    name = "morze_ffi_unit_test",
+    crate = ":morze_ffi_rlib",
+)
+
+cc_library(
+    name = "morze_ffi_cc",
+    hdrs = ["include/morze.h"],
+    includes = ["include"],
+    linkopts = [
+        "-lisal",
+        "-lpthread",
+        "-ldl",
+        "-lm",
+    ],
+    deps = [":morze_ffi_static"],
+)

@@ -1,0 +1,19 @@
+# Morze Bazel configuration (Bzlmod)
+common --enable_bzlmod
+
+# Avoid WSL2 OOM during parallel builds
+build --local_resources=memory=HOST_RAM*.6
+
+# Default test behavior: fast unit tests across all languages
+test --test_output=errors
+test --test_tag_filters=-manual,-integration,-rdma,-gpu
+
+# Feature configs
+build:rdma --//bazel:rdma=true
+build:gpu-rdma --//bazel:rdma=true --//bazel:gpu_rdma=true
+build:release -c opt --@rules_rust//rust/settings:lto=thin
+
+# Opt-in test suites
+test:integration --test_tag_filters=integration
+test:rdma-tests --config=rdma --test_tag_filters=rdma
+test:gpu-tests --config=gpu-rdma --test_tag_filters=gpu

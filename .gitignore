@@ -1,6 +1,7 @@
 # Build artifacts and local installs
 # The shared cargo target dir (`CARGO_TARGET_DIR`, see the justfile).
 /target/
+/bazel-*
 # Per-crate dirs from runs without the target override.
 /shinkansen/target/
 /snode/target/

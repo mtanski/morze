@@ -1,0 +1,92 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "fs",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    crate_features = select({
+        "//bazel:rdma_enabled": ["rdma"],
+        "//conditions:default": [],
+    }),
+    crate_name = "morze_fs_client",
+    edition = "2021",
+    deps = [
+        "//blocks/log",
+        "//client/cnode",
+        "//client/core",
+        "//client/snode",
+        "//lfsnode:lfsnode_lib",
+        "//proto/cnode",
+        "//shinkansen",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+    ] + select({
+        "//bazel:rdma_enabled": ["//blocks/rdma"],
+        "//conditions:default": [],
+    }),
+)
+
+_FS_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_FS_TEST_DEPS = [
+    ":fs",
+    "//blocks/log",
+    "//client/cnode",
+    "//client/snode",
+    "//cnode:cnode_lib",
+    "//diskio",
+    "//lfsnode:lfsnode_lib",
+    "//proto/cnode",
+    "//shinkansen",
+    "//snode:snode_lib",
+    "@crates//:serde_json",
+]
+
+rust_test(
+    name = "fs_unit_test",
+    aliases = _FS_TEST_ALIASES,
+    crate = ":fs",
+    deps = _FS_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "battle_e2e",
+    srcs = ["tests/battle_e2e.rs"],
+    aliases = _FS_TEST_ALIASES,
+    edition = "2021",
+    deps = _FS_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_ec_reencode",
+    srcs = ["tests/e2e_ec_reencode.rs"],
+    aliases = _FS_TEST_ALIASES,
+    edition = "2021",
+    deps = _FS_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_fs",
+    srcs = ["tests/e2e_fs.rs"],
+    aliases = _FS_TEST_ALIASES,
+    edition = "2021",
+    deps = _FS_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_log_layer2",
+    srcs = ["tests/e2e_log_layer2.rs"],
+    aliases = _FS_TEST_ALIASES,
+    edition = "2021",
+    deps = _FS_TEST_DEPS,
+)

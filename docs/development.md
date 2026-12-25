@@ -65,10 +65,12 @@ Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
 | `blocks/rdma/` | Opt-in `libibverbs` (`rdma-core`) wrapper (`morze-rdma`): IB, RoCEv2, `rdma_rxe`, `MockRdmaBackend` |
 | `shinkansen/` | Network engine crate (bearers, transport, RPC, client library) |
 | `proto/cnode/` | ClusterMap, pool policies, `RdmaCaps`, placement, and wire types |
+| `proto/lfsnode/` | `lfsnode` wire types, shared model enums (`InodeKind`, `AppendCommitMode`), and Protobuf codecs |
 | `cnode/` | Raft-backed control plane daemon (`raft-rs` + `redb`) |
 | `snode/` | `snode` daemon, `snode-bench`, and `snode-fsck` |
 | `lfsnode/` | LSM-backed distributed filesystem metadata server |
 | `rnode/` | Stateless repair worker fleet for degraded replica and EC healing |
+| `client/core/` | Shared `shinkansen` session, poll backoff, and typed `ErrorKind` helpers |
 | `client/cnode/` | Control-plane client library |
 | `client/snode/` | Storage data-plane client (multi-lane steering, optional `--features rdma`) |
 | `client/fs/` | High-level LFS client (`ReadHandle`, `AppendHandle`, optional `--features rdma`) |
@@ -78,15 +80,43 @@ Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
 | `client/lang/ffi/` | Pure C ABI bindings (`morze-ffi`, `include/morze.h`, optional `rdma`/`gpu-rdma`) |
 | `client/lang/cpp/` | Header-only C++ RAII wrappers (`include/morze.hpp`) |
 | `client/lang/go/` | Go client bindings |
-| `client/lang/python/` | Native PyO3 (`abi3-py39`) Python extension (`morze._native`) with `ctypes` fallback and `morze.pytorch` helpers |
+| `client/lang/python/` | Native PyO3 (`abi3-py312`, Python 3.12+) extension (`morze._native`) and `morze.pytorch` helpers |
+| `bazel/` | Bzlmod flags (`rdma`, `gpu_rdma`), macros, and external crate patches (`MODULE.bazel`, `.bazelrc`) |
 | `models/shinkansen/` | Transport Quint specs and `validate.sh` |
 | `models/snode/` | Storage Quint specs (`flush.qnt`, `diskstore.qnt`, `extent_store.qnt`) |
+| `models/lfs_multilane/` | Multi-lane `lfsnode` group commit, fencing, and warm follower Quint spec |
 | `models/rdma_rendezvous/` | RDMA rendezvous, MR slot conservation, and durable-ack Quint spec |
 | `docs/` | Design docs; start at [docs/README.md](README.md) |
 | `scripts/` | Memory cap (`capped.sh`), syscall gate, veth/AF_XDP setup, integration harness |
 | `justfile` | Command runner (`just --list`) |
 
 ## Build and Test
+
+### Bazel (Polyglot Build, Recommended)
+
+The repository uses Bzlmod (`MODULE.bazel`, `.bazelrc`, pinned via `.bazelversion`) to build all 25 Rust crates plus the C++, Go (CGo), and Python (PyO3) clients, with Gazelle (`gazelle_rust` + Go) for keeping `BUILD.bazel` files in sync:
+
+```sh
+# Build all default targets (Rust, C++, Go, Python PyO3)
+bazel build //...
+
+# Fast default unit tests across all languages
+bazel test //...
+
+# Optimized release binaries (-c opt + thin LTO)
+bazel build --config=release //:snode //:snode-bench //:cnode //:lfsnode //:rnode //:morze-ctl
+
+# Opt-in tagged test suites
+bazel test --config=integration //cnode:cluster_raft_test //lfsnode:lsm_store_tests //rnode:sim_repair_test
+bazel test --config=rdma-tests //snode:rdma_lane_tests
+bazel test --config=gpu-tests //client/gpu-rdma:gpu_cluster_e2e
+
+# Sync or diff BUILD.bazel files with Gazelle
+bazel run //:gazelle
+bazel run //:gazelle -- -mode=diff
+```
+
+### Cargo (Rust Workspace)
 
 Always run project test binaries, benchmarks, and daemons under `scripts/capped.sh` so a runaway process cannot OOM the host:
 
@@ -97,27 +127,30 @@ export CARGO_TARGET_DIR="$PWD/target"
 just validate
 
 # Targeted crate tests
-./scripts/capped.sh -m 4G -- cargo test --manifest-path blocks/mdb/Cargo.toml
-./scripts/capped.sh -m 4G -- cargo test --manifest-path blocks/lsm/Cargo.toml
-./scripts/capped.sh -m 4G -- cargo test --manifest-path blocks/rdma/Cargo.toml
-./scripts/capped.sh -m 4G -- cargo test --manifest-path snode/Cargo.toml --lib
-./scripts/capped.sh -m 4G -- cargo test --manifest-path lfsnode/Cargo.toml
+./scripts/capped.sh -m 4G -- cargo test -p morze-mdb
+./scripts/capped.sh -m 4G -- cargo test -p morze-lsm
+./scripts/capped.sh -m 4G -- cargo test -p morze-rdma
+./scripts/capped.sh -m 4G -- cargo test -p snode --lib
+./scripts/capped.sh -m 4G -- cargo test -p lfsnode --lib
 ```
 
 ### Opt-in RDMA and GPUDirect RDMA Builds
 
-Default Cargo features are empty so non-RDMA builds stay dependency-light. No `libibverbs-dev` headers or CUDA Toolkit headers are required at compile time (`libibverbs.so.1` and `libcuda.so.1` are loaded dynamically via `libloading`):
+Default features are empty so non-RDMA builds stay dependency-light. No `libibverbs-dev` headers or CUDA Toolkit headers are required at compile time (`libibverbs.so.1` and `libcuda.so.1` are loaded dynamically via `libloading`):
 
 ```sh
-# Storage server, clients, and LFS with RDMA
-cargo build --release --manifest-path snode/Cargo.toml --features rdma
-cargo build --release --manifest-path lfsnode/Cargo.toml --features rdma
-./scripts/capped.sh -m 4G -- cargo test --manifest-path snode/Cargo.toml --features rdma --test rdma_lane_tests
-./scripts/capped.sh -m 4G -- cargo test --manifest-path client/snode/Cargo.toml --lib --features rdma
-./scripts/capped.sh -m 4G -- cargo test --manifest-path client/fs/Cargo.toml --lib --features rdma
+# Bazel
+bazel build --config=rdma //snode //lfsnode //client/lang/ffi:all //client/lang/python:all
+bazel build --config=gpu-rdma //client/lang/ffi:all //client/lang/python:all
 
-# GPUDirect RDMA client crate
-./scripts/capped.sh -m 4G -- cargo test --manifest-path client/gpu-rdma/Cargo.toml
+# Cargo
+cargo build --release -p snode --features rdma
+cargo build --release -p lfsnode --features rdma
+./scripts/capped.sh -m 4G -- cargo test -p snode --features rdma --test rdma_lane_tests
+./scripts/capped.sh -m 4G -- cargo test -p morze-snode-client --lib --features rdma
+./scripts/capped.sh -m 4G -- cargo test -p morze-fs-client --lib --features rdma
+./scripts/capped.sh -m 4G -- cargo test -p morze-gpu-rdma
+```
 
 # C/C++ shared library with RDMA + GPUDirect RDMA
 cargo build --release --manifest-path client/lang/ffi/Cargo.toml --features gpu-rdma

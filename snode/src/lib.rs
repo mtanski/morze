@@ -475,7 +475,7 @@ pub enum PendingReply {
         op: u8,
         peer_key: u64,
         request_id: u64,
-        desc: morze_rdma::RdmaDesc,
+        desc: morze_rdma::wire::RdmaDesc,
     },
 }
 

@@ -1,0 +1,33 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_binary(
+    name = "morze-ctl",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    deps = [
+        "//blocks/ec",
+        "//client/cnode",
+        "//client/fs",
+        "//client/snode",
+        "//diskio",
+        "//lfsnode:lfsnode_lib",
+        "//proto/cnode",
+        "//rnode:rnode_lib",
+        "@crates//:clap",
+        "@crates//:crossterm",
+        "@crates//:ratatui",
+        "@crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "morze_ctl_unit_test",
+    crate = ":morze-ctl",
+)

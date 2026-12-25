@@ -1,0 +1,67 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "pyproject.toml",
+])
+
+rust_shared_library(
+    name = "_native",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//proto/cnode": "cnode",
+        "//proto/lfsnode": "lfsnode",
+    },
+    crate_features = [
+        "pyo3/extension-module",
+        "pyo3/abi3-py312",
+    ] + select({
+        "//bazel:gpu_rdma_enabled": [
+            "rdma",
+            "gpu-rdma",
+        ],
+        "//bazel:rdma_only_enabled": ["rdma"],
+        "//conditions:default": [],
+    }),
+    crate_name = "_native",
+    edition = "2021",
+    deps = [
+        "//client/cnode",
+        "//client/core",
+        "//client/fs",
+        "//client/snode",
+        "//proto/cnode",
+        "//proto/lfsnode",
+        "//shinkansen",
+        "@crates//:pyo3",
+    ] + select({
+        "//bazel:gpu_rdma_enabled": [
+            "//blocks/rdma",
+            "//client/gpu-rdma",
+        ],
+        "//bazel:rdma_only_enabled": [
+            "//blocks/rdma",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+py_library(
+    name = "morze",
+    srcs = glob(["morze/*.py"]),
+    data = [":_native"],
+    imports = ["."],
+)
+
+py_test(
+    name = "test_morze",
+    srcs = ["tests/test_morze.py"],
+    tags = [
+        "integration",
+        "manual",
+    ],
+    deps = [":morze"],
+)

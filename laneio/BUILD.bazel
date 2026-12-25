@@ -1,0 +1,19 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "laneio",
+    srcs = glob(["src/**/*.rs"]),
+    deps = [
+        "@crates//:io-uring",
+        "@crates//:libc",
+    ],
+)
+
+rust_test(
+    name = "laneio_unit_test",
+    crate = ":laneio",
+)

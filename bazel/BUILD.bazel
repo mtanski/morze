@@ -1,0 +1,33 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["patches/raft-proto-include.patch"])
+
+bool_flag(
+    name = "rdma",
+    build_setting_default = False,
+)
+
+bool_flag(
+    name = "gpu_rdma",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "rdma_enabled",
+    flag_values = {":rdma": "true"},
+)
+
+config_setting(
+    name = "rdma_only_enabled",
+    flag_values = {
+        ":rdma": "true",
+        ":gpu_rdma": "false",
+    },
+)
+
+config_setting(
+    name = "gpu_rdma_enabled",
+    flag_values = {":gpu_rdma": "true"},
+)

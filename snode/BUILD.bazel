@@ -1,0 +1,166 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SNODE_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_SNODE_FEATURES = select({
+    "//bazel:rdma_enabled": ["rdma"],
+    "//conditions:default": [],
+})
+
+_SNODE_DEPS = [
+    "//client/cnode",
+    "//diskio",
+    "//laneio",
+    "//proto/cnode",
+    "//shinkansen",
+    "@crates//:bytes",
+    "@crates//:clap",
+    "@crates//:hdrhistogram",
+    "@crates//:libc",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:tikv-jemallocator",
+] + select({
+    "//bazel:rdma_enabled": ["//blocks/rdma"],
+    "//conditions:default": [],
+})
+
+_SNODE_DEV_DEPS = [
+    "@crates//:io-uring",
+]
+
+rust_library(
+    name = "snode_lib",
+    crate_name = "snode",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/bin/**",
+        ],
+    ),
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode",
+    srcs = ["src/main.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode-bench",
+    srcs = ["src/bin/snode-bench.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_binary(
+    name = "snode-fsck",
+    srcs = ["src/bin/snode-fsck.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS,
+)
+
+rust_test(
+    name = "snode_unit_test",
+    crate = ":snode_lib",
+    deps = _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "durable_acks_test",
+    srcs = ["tests/durable_acks.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "multi_core_test",
+    srcs = ["tests/multi_core.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "path_mtu_test",
+    srcs = ["tests/path_mtu.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "rdma_lane_tests",
+    srcs = ["tests/rdma_lane_tests.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    tags = ["rdma"],
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "shutdown_test",
+    srcs = ["tests/shutdown.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "toy_snode_test",
+    srcs = ["tests/toy_snode.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    edition = "2021",
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
+    name = "trace_test",
+    srcs = ["tests/trace.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)

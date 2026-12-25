@@ -1,0 +1,128 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "shinkansen",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//reactor": "reactor_core",
+    },
+    deps = [
+        "//laneio",
+        "//reactor",
+        "@crates//:bytes",
+        "@crates//:etherparse",
+        "@crates//:io-uring",
+        "@crates//:libc",
+        "@crates//:rustc-hash",
+        "@crates//:slotmap",
+        "@crates//:socket2",
+        "@crates//:thiserror",
+        "@crates//:zerocopy",
+    ],
+)
+
+rust_test(
+    name = "shinkansen_unit_test",
+    compile_data = ["//:docs/network/config.md"],
+    crate = ":shinkansen",
+)
+
+# Examples (excluding dpdk_pingpong, which requires the optional `dpdk` feature).
+[
+    rust_binary(
+        name = ex,
+        srcs = ["examples/%s.rs" % ex],
+        aliases = {
+            "//reactor": "reactor_core",
+        },
+        deps = [
+            ":shinkansen",
+            "//laneio",
+            "//reactor",
+            "@crates//:bytes",
+            "@crates//:libc",
+        ],
+    )
+    for ex in [
+        "bench_rpc",
+        "bench_stream",
+        "pingpong",
+        "serving",
+    ]
+]
+
+# Integration/unit test targets sharing tests/support/.
+_TEST_SUPPORT = glob(["tests/support/**/*.rs"])
+
+_TEST_DEPS = [
+    ":shinkansen",
+    "//laneio",
+    "//reactor",
+    "@crates//:bytes",
+    "@crates//:libc",
+]
+
+_TEST_ALIASES = {
+    "//reactor": "reactor_core",
+}
+
+# `docs` scans repository-wide markdown files via CARGO_MANIFEST_DIR.
+morze_integration_test(
+    name = "docs",
+    srcs = ["tests/docs.rs"],
+    crate_root = "tests/docs.rs",
+    deps = [":shinkansen"],
+)
+
+[
+    morze_integration_test(
+        name = t,
+        srcs = ["tests/%s.rs" % t] + _TEST_SUPPORT,
+        aliases = _TEST_ALIASES,
+        crate_root = "tests/%s.rs" % t,
+        deps = _TEST_DEPS,
+    )
+    for t in [
+        "alloc",
+        "fiber_client",
+        "grants",
+        "hot_alloc",
+        "io_exchange",
+        "iouring_batch",
+        "isolation",
+        "lane_trace",
+        "limits",
+        "loss_recovery",
+        "lossy_bearer",
+        "mtu1500_4k_stall",
+        "multi_frame",
+        "negotiation",
+        "path_mtu",
+        "probes",
+        "r16_1mib_stall",
+        "r16_deep_queue",
+        "r2_guards",
+        "r2_loss_wedge",
+        "reactor_session",
+        "recovery_exchange",
+        "regression",
+        "reuseport_steering",
+        "ring_invariant",
+        "session_exchange",
+        "shared_ring",
+        "sim_net",
+        "stall_repro",
+        "stream_exchange",
+        "tx_batch",
+        "typed_exchange",
+        "unified_submit",
+        "units",
+        "window",
+        "wrapper_parity",
+    ]
+]

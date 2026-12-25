@@ -1,0 +1,78 @@
+load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# gazelle:prefix morze
+# gazelle:exclude target
+# gazelle:exclude tmp
+# gazelle:exclude docker
+# gazelle:exclude models
+# gazelle:rust_mode generate_from_cargo
+# gazelle:rust_cargo_lockfile Cargo.lock
+
+gazelle_binary(
+    name = "gazelle_bin",
+    languages = [
+        "@gazelle//language/go",
+        "@gazelle_rust//rust_language",
+    ],
+)
+
+gazelle(
+    name = "gazelle",
+    gazelle = ":gazelle_bin",
+)
+
+gazelle(
+    name = "gazelle_check",
+    command = "fix",
+    extra_args = ["-mode=diff"],
+    gazelle = ":gazelle_bin",
+)
+
+exports_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "docs/network/config.md",
+])
+
+alias(
+    name = "snode",
+    actual = "//snode:snode",
+)
+
+alias(
+    name = "snode-bench",
+    actual = "//snode:snode-bench",
+)
+
+alias(
+    name = "snode-fsck",
+    actual = "//snode:snode-fsck",
+)
+
+alias(
+    name = "cnode",
+    actual = "//cnode:cnode",
+)
+
+alias(
+    name = "lfsnode",
+    actual = "//lfsnode:lfsnode",
+)
+
+alias(
+    name = "lfsnode-bench",
+    actual = "//lfsnode:lfsnode-bench",
+)
+
+alias(
+    name = "rnode",
+    actual = "//rnode:rnode",
+)
+
+alias(
+    name = "morze-ctl",
+    actual = "//client/morze-ctl:morze-ctl",
+)

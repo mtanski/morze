@@ -1,0 +1,25 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+package(default_visibility = ["//visibility:public"])
+
+go_library(
+    name = "morze",
+    srcs = [
+        "cgo_cargo.go",
+        "morze.go",
+    ],
+    cdeps = ["//client/lang/ffi:morze_ffi_cc"],
+    cgo = True,
+    importpath = "morze",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "morze_test",
+    srcs = ["morze_test.go"],
+    embed = [":morze"],
+    tags = [
+        "integration",
+        "manual",
+    ],
+)
