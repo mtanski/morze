@@ -31,6 +31,7 @@ struct FsProtectionSpec {
     replicate @0 :Replicate;
     ec @1 :Ec;
     compose @2 :Compose;
+    uniformLrc @3 :UniformLrc;
   }
 
   struct Replicate {
@@ -47,6 +48,13 @@ struct FsProtectionSpec {
   struct Compose {
     tail @0 :FsProtectionSpec;
     body @1 :FsProtectionSpec;
+  }
+
+  struct UniformLrc {
+    k @0 :UInt8;
+    l @1 :UInt8;
+    g @2 :UInt8;
+    stripeUnit @3 :UInt32;
   }
 }
 

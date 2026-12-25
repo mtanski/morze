@@ -560,6 +560,18 @@ fn write_protection(p: ProtectionSpec, b: cp::protection_spec::Builder<'_>) {
             e.set_m(m);
             e.set_stripe_unit(stripe_unit);
         }
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => {
+            let mut u = b.init_uniform_lrc();
+            u.set_k(k);
+            u.set_l(l);
+            u.set_g(g);
+            u.set_stripe_unit(stripe_unit);
+        }
     }
 }
 
@@ -573,6 +585,12 @@ fn read_protection(r: cp::protection_spec::Reader<'_>) -> Result<ProtectionSpec,
             k: ec.get_k(),
             m: ec.get_m(),
             stripe_unit: ec.get_stripe_unit(),
+        }),
+        cp::protection_spec::UniformLrc(u) => Ok(ProtectionSpec::UniformLrc {
+            k: u.get_k(),
+            l: u.get_l(),
+            g: u.get_g(),
+            stripe_unit: u.get_stripe_unit(),
         }),
     }
 }

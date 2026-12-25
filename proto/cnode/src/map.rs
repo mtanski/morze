@@ -136,6 +136,12 @@ pub struct NodeRecord {
 pub enum ProtectionSpec {
     Replicate { n: u8, w: u8 },
     Ec { k: u8, m: u8, stripe_unit: u32 },
+    UniformLrc {
+        k: u8,
+        l: u8,
+        g: u8,
+        stripe_unit: u32,
+    },
 }
 
 impl ProtectionSpec {
@@ -143,6 +149,24 @@ impl ProtectionSpec {
         match *self {
             ProtectionSpec::Replicate { n, .. } => n as usize,
             ProtectionSpec::Ec { k, m, .. } => (k as usize) + (m as usize),
+            ProtectionSpec::UniformLrc { k, l, g, .. } => {
+                (k as usize) + (l as usize) + (g as usize)
+            }
+        }
+    }
+
+    /// Guaranteed minimum simultaneous shard erasures tolerated.
+    pub fn guaranteed_tolerance(&self) -> usize {
+        match *self {
+            ProtectionSpec::Replicate { n, w } => n.saturating_sub(w) as usize,
+            ProtectionSpec::Ec { m, .. } => m as usize,
+            ProtectionSpec::UniformLrc { l, g, .. } => {
+                if l >= 2 {
+                    (g as usize) + 1
+                } else {
+                    g as usize
+                }
+            }
         }
     }
 
@@ -162,9 +186,47 @@ impl ProtectionSpec {
                         "ec requires k >= 1 and m >= 1 (got k={k}, m={m})"
                     )));
                 }
+                if (k as u16) + (m as u16) > 255 {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ec k + m exceeds GF(2^8) limit 255 (got k={k}, m={m})"
+                    )));
+                }
                 if stripe_unit == 0 || !stripe_unit.is_power_of_two() {
                     return Err(MapError::InvalidProtection(format!(
                         "ec stripe_unit must be a non-zero power of two (got {stripe_unit})"
+                    )));
+                }
+                Ok(())
+            }
+            ProtectionSpec::UniformLrc {
+                k,
+                l,
+                g,
+                stripe_unit,
+            } => {
+                if k == 0 || g == 0 {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ulrc requires k >= 1 and g >= 1 (got k={k}, l={l}, g={g})"
+                    )));
+                }
+                if l < 2 {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ulrc requires l >= 2 local groups (got k={k}, l={l}, g={g})"
+                    )));
+                }
+                if (k as u16) + (l as u16) + (g as u16) > 255 {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ulrc k + l + g exceeds GF(2^8) limit 255 (got k={k}, l={l}, g={g})"
+                    )));
+                }
+                if (k as u16) + (g as u16) < (l as u16) {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ulrc requires k + g >= l (got k={k}, l={l}, g={g})"
+                    )));
+                }
+                if stripe_unit == 0 || !stripe_unit.is_power_of_two() {
+                    return Err(MapError::InvalidProtection(format!(
+                        "ulrc stripe_unit must be a non-zero power of two (got {stripe_unit})"
                     )));
                 }
                 Ok(())

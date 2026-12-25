@@ -92,6 +92,12 @@ struct ProtectionSpec {
       m @3 :UInt8;
       stripeUnit @4 :UInt32;
     }
+    uniformLrc :group {
+      k @5 :UInt8;
+      l @6 :UInt8;
+      g @7 :UInt8;
+      stripeUnit @8 :UInt32;
+    }
   }
 }
 

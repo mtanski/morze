@@ -210,6 +210,21 @@ impl UniformCauchyLrcCodec {
         &self.group_members[self.group_of_shard[shard_idx]]
     }
 
+    /// Return the local group index (`0..l`) containing `shard_idx`.
+    pub fn group_of(&self, shard_idx: usize) -> usize {
+        self.group_of_shard[shard_idx]
+    }
+
+    /// Return all local-group sibling shard indices needed to repair `shard_idx`
+    /// in pure XOR (every member of `local_group_of(shard_idx)` except `shard_idx`).
+    pub fn local_helpers_for(&self, shard_idx: usize) -> Vec<usize> {
+        self.local_group_of(shard_idx)
+            .iter()
+            .copied()
+            .filter(|&s| s != shard_idx)
+            .collect()
+    }
+
     /// Number of local repair groups (`l`).
     pub fn num_groups(&self) -> usize {
         self.l

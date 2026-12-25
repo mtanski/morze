@@ -236,16 +236,28 @@ fn format_protection_short(p: &ProtectionSpec) -> String {
     match p {
         ProtectionSpec::Replicate { n, w } => format!("rep:{n}:{w}"),
         ProtectionSpec::Ec { k, m, stripe_unit } => format!("ec:{k}:{m}:{stripe_unit}"),
+        ProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => format!("ulrc:{k}:{l}:{g}:{stripe_unit}"),
     }
 }
 
 fn recommended_scheme_for_slots(slots: usize, eligible_drives: usize) -> String {
-    if slots >= 200 && eligible_drives >= 2_000 {
-        "cold wide LRC(150,10,4) or ec:10:4:4096 (hot: rep:3:2 or ec:8:3:4096)".to_string()
+    if slots >= 140 && eligible_drives >= 2_000 {
+        "warm: ulrc:48:6:5:4096 or ulrc:32:4:4:4096; cold streaming: ulrc:80:5:6:4096 or ulrc:120:8:8:4096 (hot: rep:3:2)".to_string()
+    } else if slots >= 64 {
+        "ulrc:48:6:5:4096 or ulrc:32:4:4:4096 (1.23-1.25x, ~9x pure-XOR repair, spike-safe)".to_string()
+    } else if slots >= 44 {
+        "ulrc:32:4:4:4096 (1.25x, 9x pure-XOR repair, full rebuild headroom)".to_string()
+    } else if slots >= 25 {
+        "ulrc:16:2:3:4096 or ulrc:24:3:3:4096 (1.25-1.31x, ~9-10x pure-XOR repair)".to_string()
     } else if slots >= 18 {
-        "ec:10:4:4096 or ec:8:3:4096 (full parity rebuild headroom + 2.5% spike safe)".to_string()
+        "ec:10:4:4096 or ec:12:4:4096 (1.33-1.40x, full parity rebuild headroom + 2.5% spike safe)".to_string()
     } else if slots >= 12 {
-        "ec:8:2:4096 (rebuildable through 2 domain losses; graduate to ec:8:3 or ec:10:4 as cluster grows)".to_string()
+        "ec:8:3:4096 or ec:6:3:4096 (1.38-1.50x; graduate to ec:10:4 or ulrc:16:2:3 as cluster grows)".to_string()
     } else if slots >= 8 {
         "ec:4:2:4096 (1.5x overhead, full 2-domain rebuild headroom)".to_string()
     } else if slots >= 7 {
@@ -356,10 +368,7 @@ pub fn assess_pool_feasibility(
     let mut checks = Vec::with_capacity(specs.len());
     for p in specs {
         let total_shards = p.total_shards();
-        let parity_shards = match p {
-            ProtectionSpec::Replicate { n, w } => n.saturating_sub(w) as usize,
-            ProtectionSpec::Ec { m, .. } => m as usize,
-        };
+        let parity_shards = p.guaranteed_tolerance();
         let min_slots_to_place = total_shards;
         let min_slots_to_rebuild_one = total_shards + 1;
         let min_slots_to_rebuild_full = total_shards + parity_shards;
@@ -391,17 +400,50 @@ pub fn assess_pool_feasibility(
         }
 
         if severity != FeasibilitySeverity::Error {
-            if let ProtectionSpec::Ec { k, m, .. } = p {
-                let width = (k as usize) + (m as usize);
-                if eligible_drives >= 200 && m <= 2 && (width as f64) * 0.025 >= 0.20 {
-                    if severity < FeasibilitySeverity::Warning {
-                        severity = FeasibilitySeverity::Warning;
+            match p {
+                ProtectionSpec::Ec { k, m, .. } => {
+                    let width = (k as usize) + (m as usize);
+                    if eligible_drives >= 200 && m <= 2 && (width as f64) * 0.025 >= 0.20 {
+                        if severity < FeasibilitySeverity::Warning {
+                            severity = FeasibilitySeverity::Warning;
+                        }
+                        messages.push(format!(
+                            "{label} has elevated 2.5% outage-spike risk on a {eligible_drives}-drive cluster (expected {:.2} dead shards/stripe at 2.5% simultaneous loss with m={m}); consider graduating to m >= 3 (e.g. ec:8:3 or ec:10:4) or ulrc",
+                            (width as f64) * 0.025
+                        ));
                     }
-                    messages.push(format!(
-                        "{label} has elevated 2.5% outage-spike risk on a {eligible_drives}-drive cluster (expected {:.2} dead shards/stripe at 2.5% simultaneous loss with m={m}); consider graduating to m >= 3 (e.g. ec:8:3 or ec:10:4) or wide LRC",
-                        (width as f64) * 0.025
-                    ));
+                    if k > 12 {
+                        if severity < FeasibilitySeverity::Warning {
+                            severity = FeasibilitySeverity::Warning;
+                        }
+                        messages.push(format!(
+                            "{label} has wide plain RS k={k} > 12 (high {k}x single-shard repair amplification); prefer ulrc (e.g. ulrc:16:2:3, ulrc:32:4:4, or ulrc:48:6:5) for lower repair traffic"
+                        ));
+                    }
                 }
+                ProtectionSpec::UniformLrc { k, l, g, .. } => {
+                    let width = (k as usize) + (l as usize) + (g as usize);
+                    let r_loc = ((k as usize) + (g as usize)).div_ceil(l as usize);
+                    let t_min = (g as usize) + 1;
+                    if eligible_drives >= 200 && t_min <= 3 && (width as f64) * 0.025 >= 0.30 {
+                        if severity < FeasibilitySeverity::Warning {
+                            severity = FeasibilitySeverity::Warning;
+                        }
+                        messages.push(format!(
+                            "{label} has elevated 2.5% outage-spike risk (expected {:.2} dead shards/stripe with t_min={t_min}); consider increasing global parities g >= 3",
+                            (width as f64) * 0.025
+                        ));
+                    }
+                    if r_loc >= 14 {
+                        if severity < FeasibilitySeverity::Warning {
+                            severity = FeasibilitySeverity::Warning;
+                        }
+                        messages.push(format!(
+                            "{label} has wide local group r_loc={r_loc} >= 14 (2.5%-spike random point-read amp > 2x); use strictly for cold sequential / full-stripe streaming tiers and verify >= 48 permanent fw cohorts"
+                        ));
+                    }
+                }
+                ProtectionSpec::Replicate { .. } => {}
             }
         }
 

@@ -3,7 +3,8 @@
 //! Each framed shard begins with a 16-byte little-endian header:
 //! `[magic: b"MZEC" (4B)][version: u8 = 1][shard_idx: u8][k: u8][m: u8][orig_len: u64 LE]`.
 
-use crate::codec::{EcCodec, EcError};
+use crate::codec::{xor_parity, EcCodec, EcError};
+use crate::ulrc::UniformCauchyLrcCodec;
 
 /// Magic bytes identifying an `MZEC` framed shard.
 pub const MZEC_MAGIC: [u8; 4] = *b"MZEC";
@@ -351,4 +352,150 @@ pub fn unpack_stripe(raw: &[u8]) -> Result<Vec<Vec<u8>>, EcError> {
         offset = end;
     }
     Ok(shards)
+}
+
+/// Reconstruct a single missing framed `MZEC` shard of a [`UniformCauchyLrcCodec`]
+/// stripe using ONLY its `r_loc` local-group sibling shards via pure XOR (`xor_parity`).
+///
+/// Works identically for missing data shards, global parity shards, and local parity shards
+/// with zero reads from outside the target's local group.
+pub fn reconstruct_ulrc_local_shard(
+    codec: &UniformCauchyLrcCodec,
+    target_shard: usize,
+    helpers: &[(usize, &[u8])],
+) -> Result<Vec<u8>, EcError> {
+    let k = codec.data_shards();
+    let m = codec.parity_shards();
+    let total = k + m;
+    if target_shard >= total {
+        return Err(EcError::ShardCountMismatch {
+            expected: total,
+            got: target_shard + 1,
+        });
+    }
+    let required = codec.local_helpers_for(target_shard);
+    let mut orig_len: Option<u64> = None;
+    let mut payload_len = 0usize;
+    let mut payload_refs: Vec<&[u8]> = Vec::with_capacity(required.len());
+
+    for &need_idx in &required {
+        let Some(&(_, raw)) = helpers.iter().find(|&&(idx, _)| idx == need_idx) else {
+            return Err(EcError::TooFewShards {
+                required: required.len(),
+                available: payload_refs.len(),
+            });
+        };
+        let hdr = parse_shard_header(raw)?;
+        if hdr.k as usize != k || hdr.m as usize != m {
+            return Err(EcError::HeaderMismatch {
+                expected: format!("ULRC({k},{m})"),
+                got: format!("MZEC({},{})", hdr.k, hdr.m),
+            });
+        }
+        if hdr.shard_idx as usize != need_idx {
+            return Err(EcError::HeaderMismatch {
+                expected: format!("shard_idx={need_idx}"),
+                got: format!("shard_idx={}", hdr.shard_idx),
+            });
+        }
+        match orig_len {
+            None => orig_len = Some(hdr.orig_len),
+            Some(prev) if prev != hdr.orig_len => {
+                return Err(EcError::HeaderMismatch {
+                    expected: format!("orig_len={prev}"),
+                    got: format!("orig_len={}", hdr.orig_len),
+                });
+            }
+            Some(_) => {}
+        }
+        let expected_payload = hdr.payload_len()?;
+        let payload = &raw[MZEC_HEADER_LEN..];
+        if payload.len() != expected_payload {
+            return Err(EcError::ShardLenMismatch {
+                expected: expected_payload,
+                got: payload.len(),
+            });
+        }
+        payload_len = expected_payload;
+        payload_refs.push(payload);
+    }
+
+    let orig_len = orig_len.ok_or(EcError::TooFewShards {
+        required: required.len(),
+        available: 0,
+    })?;
+    let header = ShardHeader {
+        version: MZEC_VERSION,
+        shard_idx: target_shard as u8,
+        k: k as u8,
+        m: m as u8,
+        orig_len,
+    };
+    let mut framed = vec![0u8; MZEC_HEADER_LEN + payload_len];
+    framed[..MZEC_HEADER_LEN].copy_from_slice(&header.to_bytes());
+    if payload_len > 0 {
+        xor_parity(&payload_refs, &mut framed[MZEC_HEADER_LEN..]);
+    }
+    Ok(framed)
+}
+
+/// Zero-allocation pure-XOR reconstruction of one aligned byte strip from its
+/// local-group sibling strips. Used by strip-streamed `rnode` repair and local
+/// byte-range recovery.
+pub fn reconstruct_ulrc_local_strip(
+    helper_strips: &[&[u8]],
+    out_strip: &mut [u8],
+) -> Result<(), EcError> {
+    if helper_strips.is_empty() {
+        return Err(EcError::TooFewShards {
+            required: 1,
+            available: 0,
+        });
+    }
+    let expected = out_strip.len();
+    for s in helper_strips {
+        if s.len() != expected {
+            return Err(EcError::ShardLenMismatch {
+                expected,
+                got: s.len(),
+            });
+        }
+    }
+    if expected > 0 {
+        xor_parity(helper_strips, out_strip);
+    }
+    Ok(())
+}
+
+/// Compute the `(data_shard_idx, payload_offset, byte_len)` spans covering the
+/// logical byte range `[offset, offset + len)` of a striped chunk with `orig_len`
+/// bytes across `k` data shards.
+pub fn stripe_range_shard_spans(
+    orig_len: u64,
+    k: usize,
+    offset: u64,
+    len: usize,
+) -> Vec<(usize, usize, usize)> {
+    if k == 0 || len == 0 || offset >= orig_len {
+        return Vec::new();
+    }
+    let shard_len = orig_len.div_ceil(k as u64);
+    if shard_len == 0 {
+        return Vec::new();
+    }
+    let end = offset.saturating_add(len as u64).min(orig_len);
+    let mut cur = offset;
+    let mut spans = Vec::new();
+    while cur < end {
+        let shard_idx = (cur / shard_len) as usize;
+        if shard_idx >= k {
+            break;
+        }
+        let shard_start = cur % shard_len;
+        let shard_avail = shard_len - shard_start;
+        let take = (end - cur).min(shard_avail) as usize;
+        spans.push((shard_idx, shard_start as usize, take));
+        cur += take as u64;
+    }
+    spans
 }
