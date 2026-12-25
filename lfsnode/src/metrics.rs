@@ -24,6 +24,7 @@ pub struct LaneMetrics {
     pub snode_retries: AtomicU64,
     pub overloaded_total: AtomicU64,
     pub splits_completed: AtomicU64,
+    pub lsm_mirror_errors: AtomicU64,
 }
 
 impl LaneMetrics {
@@ -74,6 +75,11 @@ impl LaneMetrics {
     #[inline]
     pub fn inc_splits_completed(&self) {
         self.splits_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_lsm_mirror_errors(&self) {
+        self.lsm_mirror_errors.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -154,6 +160,12 @@ impl MetricsRegistry {
             "lfsnode_splits_completed",
             "Total shard subtree splits completed.",
             |m| m.splits_completed.load(Ordering::Relaxed),
+        );
+        self.write_counter(
+            &mut out,
+            "lfsnode_lsm_mirror_errors",
+            "Total LSM mirror errors encountered during WAL commit.",
+            |m| m.lsm_mirror_errors.load(Ordering::Relaxed),
         );
         out
     }
