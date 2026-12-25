@@ -453,7 +453,7 @@ pub struct PendingMutation {
     pub op: WalOp,
     pub target: ReplyTarget,
     pub response: FsResponse,
-    pub wal_json: Vec<u8>,
+    pub wal_bytes: Vec<u8>,
 }
 
 /// Active WAL group-commit batch currently in flight on `AsyncSnodeClient`.
@@ -1425,7 +1425,7 @@ impl LsmShard {
         };
 
         self.heat.record_op(heat_dir, now_ms);
-        let wal_json = crate::disk_codec::encode_wal_op_packed(&op)?;
+        let wal_bytes = crate::disk_codec::encode_wal_op_packed(&op)?;
         apply_op_to_overlay(
             &self.engine,
             &mut self.overlay_inodes,
@@ -1436,7 +1436,7 @@ impl LsmShard {
             op,
             target,
             response,
-            wal_json,
+            wal_bytes,
         });
         Ok(())
     }
@@ -1472,7 +1472,7 @@ impl LsmShard {
         for (idx, m) in self.next_batch.iter().enumerate() {
             let before = self.frame_buf.len();
             if let Err(err) =
-                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json)
+                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_bytes)
             {
                 self.frame_buf.clear();
                 return Err(SnodeClientError::Submit(format!(
@@ -1559,7 +1559,7 @@ impl LsmShard {
         self.frame_buf.clear();
         for (idx, m) in batch.mutations.iter().enumerate() {
             if let Err(err) =
-                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_json)
+                encode_into(&mut self.frame_buf, epoch, base_lsn + idx as u64, &m.wal_bytes)
             {
                 self.frame_buf.clear();
                 self.prepend_next_batch(batch.mutations);

@@ -14,8 +14,6 @@ _CNODE_DEPS = [
     "@crates//:prost",
     "@crates//:raft",
     "@crates//:redb",
-    "@crates//:serde",
-    "@crates//:serde_json",
     "@crates//:slog",
     "@crates//:thiserror",
 ]

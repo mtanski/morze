@@ -39,11 +39,7 @@ _FFI_DEPS = [
     "@crates//:serde_json",
 ] + select({
     "//bazel:gpu_rdma_enabled": [
-        "//blocks/rdma",
         "//client/gpu-rdma",
-    ],
-    "//bazel:rdma_only_enabled": [
-        "//blocks/rdma",
     ],
     "//conditions:default": [],
 })

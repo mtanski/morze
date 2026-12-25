@@ -14,12 +14,12 @@ morze-ec = { path = "../blocks/ec" }
 morze-placement = { path = "../blocks/placement" }
 morze-snode-client = { path = "../client/snode" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../cnode" }
 diskio = { path = "../diskio" }
+serde_json = "1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }

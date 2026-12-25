@@ -1,15 +1,14 @@
 //! Storage-only multi-lane benchmark on a raw device or file.
 //! Measures K = 1, 2, 4 lane scaling using `BlockDevice` (`io_uring`,
-//! `O_DIRECT`, `ReadFixed`), `LaneZoneAllocator`, coalesced `Staging`
-//! write batches, and framed `wal` metadata writes — zero network.
+//! `O_DIRECT`, `ReadFixed`), `LaneZoneAllocator`, and coalesced `Staging`
+//! write batches -- zero network.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use diskio::device::{AlignedBuf, AlignedBufPool, BlockDevice, DevCompletion, DeviceConfig, FlushPolicy, IoMode};
+use diskio::device::{AlignedBufPool, BlockDevice, DevCompletion, DeviceConfig, FlushPolicy, IoMode};
 use diskio::extent_alloc::{ExtentList, LaneZoneAllocator};
 use diskio::unit_manager::{DeviceClass, OsDiscarder, UnitManagerConfig, UnitManagerHandle};
-use diskio::wal::{encode_wal_batch, WalRecord};
 use std::os::unix::io::AsRawFd;
 
 fn main() {
@@ -71,11 +70,6 @@ fn main() {
             let mut comps = Vec::with_capacity(128);
             let mut inflight = 0usize;
             let max_inflight = 64usize;
-            let wal_base = lane as u64 * 16 * 1024 * 1024;
-            let mut wal_off = 0u64;
-            let mut wal_seq = 0u64;
-            let mut wal_buf = Vec::with_capacity(4096);
-            let mut wal_recs = Vec::with_capacity(batch_size);
             let blocks_per_op = (block_size / 4096) as u32;
             let blocks_per_batch = blocks_per_op * batch_size as u32;
             let lane_base_off = data_offset + (lane as u64 * (total_zones as u64 / lanes as u64)) * zone_bytes;
@@ -83,7 +77,6 @@ fn main() {
             let mut read_cursor = 0u64;
             let mut ops = 0u64;
             let mut bytes = 0u64;
-            let mut chunk_id = 0u128;
 
             b.wait();
             let start = Instant::now();
@@ -111,28 +104,6 @@ fn main() {
                             break;
                         }
                         alloc.free_extents(&ExtentList::Single(ext), &mut cache);
-                        if batch_size > 1 {
-                            wal_recs.clear();
-                            for _ in 0..batch_size {
-                                chunk_id += 1;
-                                wal_recs.push(WalRecord::Put {
-                                    pool_id: 0,
-                                    chunk_id,
-                                    len: block_size as u64,
-                                    sealed: true,
-                                    crc: 0,
-                                    extents: ExtentList::Single(ext),
-                                });
-                            }
-                            wal_seq += 1;
-                            wal_buf.clear();
-                            let wlen = encode_wal_batch(wal_seq, &wal_recs, &mut wal_buf);
-                            let mut wabuf = AlignedBuf::uninit(wlen);
-                            wabuf.as_mut_slice()[..wlen].copy_from_slice(&wal_buf[..wlen]);
-                            let _ = dev.submit_write(wal_base + wal_off, Arc::new(wabuf), wlen);
-                            wal_off = (wal_off + wlen as u64) % (16 * 1024 * 1024 - wlen as u64);
-                            inflight += 1;
-                        }
                         inflight += 1;
                     }
                     cache.drain_grants();

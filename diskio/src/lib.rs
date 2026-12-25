@@ -113,7 +113,6 @@ pub mod device;
 pub mod extent_alloc;
 pub mod sharded_extent;
 pub mod unit_manager;
-pub mod wal;
 
 pub use device::{BatchWrite, BlockDevice, DeviceConfig, FlushPolicy, IoMode};
 pub use sharded_extent::{
