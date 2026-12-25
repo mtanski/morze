@@ -1919,11 +1919,25 @@ fn run_cnode_control_loop(
             return;
         }
     };
-    let mut client = match CnodeClient::from_anchor(&anchor) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("snode-cnode-ctrl: failed to connect to cnode: {e}");
-            return;
+    let mut backoff_ms: u64 = 100;
+    let mut client = loop {
+        match CnodeClient::from_anchor(&anchor) {
+            Ok(c) => break c,
+            Err(e) => {
+                eprintln!(
+                    "snode-cnode-ctrl: failed to connect to cnode: {e}; retrying in {backoff_ms}ms"
+                );
+                let mut waited = 0u64;
+                while waited < backoff_ms {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let step = (backoff_ms - waited).min(100);
+                    std::thread::sleep(std::time::Duration::from_millis(step));
+                    waited += step;
+                }
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
+            }
         }
     };
 

@@ -64,6 +64,8 @@ struct ExtentState {
     /// for ops that passed through `pending_puts`.
     token_alias: FxHashMap<u64, u64>,
     pending_puts: VecDeque<QueuedPut>,
+    /// Refcount of `(pool_id, cid)` keys currently queued in `pending_puts`.
+    pending_put_keys: FxHashMap<(u32, ChunkId), usize>,
     pending_put_bytes: usize,
     next_admission: u64,
     ready: VecDeque<(u64, u64, HandlerOutcome)>,
@@ -105,6 +107,7 @@ impl ExtentFs {
                 registry: FxHashMap::default(),
                 token_alias: FxHashMap::default(),
                 pending_puts: VecDeque::new(),
+                pending_put_keys: FxHashMap::default(),
                 pending_put_bytes: 0,
                 next_admission: 1,
                 ready: VecDeque::new(),
@@ -185,6 +188,7 @@ impl ExtentFs {
         }
         let tok = Self::alloc_admission_token(st);
         st.pending_put_bytes = st.pending_put_bytes.saturating_add(body_len);
+        *st.pending_put_keys.entry((pool_id, cid)).or_insert(0) += 1;
         st.pending_puts.push_back(QueuedPut {
             admission_token: tok,
             shard,
@@ -193,6 +197,18 @@ impl ExtentFs {
             body,
         });
         Submit::Ticket(tok)
+    }
+
+    #[inline]
+    fn dec_pending_put_key(st: &mut ExtentState, pool_id: u32, cid: ChunkId) {
+        let key = (pool_id, cid);
+        if let Some(cnt) = st.pending_put_keys.get_mut(&key) {
+            if *cnt <= 1 {
+                st.pending_put_keys.remove(&key);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn drain_admission_queue(st: &mut ExtentState) {
@@ -212,11 +228,13 @@ impl ExtentFs {
             match res {
                 Ok(ExtentSubmit::Pending(store_tok)) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     st.token_alias.insert(store_tok, qp.admission_token);
                 }
                 Ok(ExtentSubmit::Done(outcome)) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {
                         st.ready
@@ -228,6 +246,7 @@ impl ExtentFs {
                 }
                 Err(e) => {
                     let qp = st.pending_puts.pop_front().unwrap();
+                    Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {
                         st.ready
@@ -470,6 +489,9 @@ impl FsBackend for ExtentFs {
         }
         let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED));
+        }
         let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l,
             None => return Ok(Submit::Done(Ok(None))),
@@ -510,6 +532,9 @@ impl FsBackend for ExtentFs {
         }
         let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED));
+        }
         st.store.drain_standby();
         if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
             st.store.create_in_pool(shard, pool_id, cid)?;
@@ -533,6 +558,9 @@ impl FsBackend for ExtentFs {
         }
         let (shard, cid) = self.shard_for_pool(pool_id, &id);
         let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED));
+        }
         match st.store.submit_seal_in_pool(shard, pool_id, cid)? {
             ExtentSubmit::Pending(token) => Ok(Submit::Ticket(token)),
             ExtentSubmit::Done(res) => Ok(Submit::Done(res)),
@@ -625,7 +653,14 @@ impl FsBackend for ExtentFs {
 
     fn pool_delete(&self, pool_id: u32, id: &[u8; 16]) -> io::Result<bool> {
         let (shard, cid) = self.shard_for_pool(pool_id, id);
-        match self.state_mut().store.delete_in_pool(shard, pool_id, cid) {
+        let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot delete chunk with pending queued put",
+            ));
+        }
+        match st.store.delete_in_pool(shard, pool_id, cid) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -733,7 +768,7 @@ impl FsBackend for SharedHddFs {
         for (_mgr, st) in drives.iter() {
             out.extend(st.list_all().into_iter().map(u128::to_le_bytes));
         }
-        out.sort_unstable();
+        out.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
         Ok(out)
     }
 
