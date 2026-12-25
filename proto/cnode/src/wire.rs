@@ -23,8 +23,10 @@ pub const OP_KV_GET: u8 = 0x35;
 pub const OP_KV_LIST: u8 = 0x36;
 /// Fetch a single lease record by key (`LeaseGetReq` -> `LeaseGetResp` Protobuf).
 pub const OP_LEASE_GET: u8 = 0x37;
-/// List lease records matching a prefix (`LeaseListReq` -> `LeaseListResp` Protobuf).
+/// List lease records matching a prefix (`LeaseListReq` -> `LeaseListResp` Cap'n Proto).
 pub const OP_LEASE_LIST: u8 = 0x38;
+/// Chunked Raft transport step for messages exceeding `shinkansen::UNIT_BYTES`.
+pub const OP_RAFT_SNAP_CHUNK: u8 = 0x39;
 
 /// Wire protocol version shared across morze services and clients.
 pub const MORZE_PROTOCOL_VERSION: u32 = 1;

@@ -17,8 +17,8 @@ use morze_placement::DomainConstraint;
 use crate::cnode_capnp as cp;
 use crate::kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 use crate::map::{
-    ClusterMap, CnodeCommand, DeviceRecord, DeviceState, DriveCaps, FailureDomain, MapError,
-    NodeRecord, NodeState, Pool, PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
+    ClusterMap, CnodeCommand, DeviceRecord, DeviceState, DriveCaps, FailureDomain, MapDelta,
+    MapError, NodeRecord, NodeState, Pool, PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
 };
 use crate::state::CnodeState;
 use crate::wire::{CnodeStatus, ConfChangeReq, MORZE_PROTOCOL_VERSION};
@@ -73,9 +73,12 @@ fn read_text(res: Result<capnp::text::Reader<'_>, capnp::Error>) -> Result<Strin
 // Wire RPC messages (public)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GetMapReq {
     pub since_epoch: u64,
+    pub chunk_offset: u32,
+    pub max_chunk_bytes: u32,
+    pub expected_epoch: u64,
 }
 
 impl GetMapReq {
@@ -83,6 +86,9 @@ impl GetMapReq {
         let mut msg = Builder::new_default();
         let mut root = msg.init_root::<cp::get_map_req::Builder<'_>>();
         root.set_since_epoch(self.since_epoch);
+        root.set_chunk_offset(self.chunk_offset);
+        root.set_max_chunk_bytes(self.max_chunk_bytes);
+        root.set_expected_epoch(self.expected_epoch);
         encode_unpacked(&msg)
     }
 
@@ -93,7 +99,90 @@ impl GetMapReq {
             .map_err(|e| capnp_err(e.to_string()))?;
         Ok(Self {
             since_epoch: root.get_since_epoch(),
+            chunk_offset: root.get_chunk_offset(),
+            max_chunk_bytes: root.get_max_chunk_bytes(),
+            expected_epoch: root.get_expected_epoch(),
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GetMapBody {
+    Unchanged,
+    Deltas(Vec<MapDelta>),
+    Chunk {
+        offset: u32,
+        total_bytes: u32,
+        has_more: bool,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GetMapResp {
+    pub map_epoch: u64,
+    pub body: GetMapBody,
+}
+
+impl GetMapResp {
+    pub fn to_capnp(&self) -> Vec<u8> {
+        let mut msg = Builder::new_default();
+        let mut root = msg.init_root::<cp::get_map_resp::Builder<'_>>();
+        root.set_map_epoch(self.map_epoch);
+        match &self.body {
+            GetMapBody::Unchanged => root.set_unchanged(()),
+            GetMapBody::Deltas(deltas) => {
+                let mut list = root.init_deltas(deltas.len() as u32);
+                for (i, d) in deltas.iter().enumerate() {
+                    write_map_delta(d, list.reborrow().get(i as u32));
+                }
+            }
+            GetMapBody::Chunk {
+                offset,
+                total_bytes,
+                has_more,
+                data,
+            } => {
+                let mut chunk = root.init_chunk();
+                chunk.set_offset(*offset);
+                chunk.set_total_bytes(*total_bytes);
+                chunk.set_has_more(*has_more);
+                chunk.set_data(data.as_slice());
+            }
+        }
+        encode_unpacked(&msg)
+    }
+
+    pub fn from_capnp(bytes: &[u8]) -> Result<Self, MapError> {
+        let reader = read_unpacked(bytes)?;
+        let root = reader
+            .get_root::<cp::get_map_resp::Reader<'_>>()
+            .map_err(|e| capnp_err(e.to_string()))?;
+        let map_epoch = root.get_map_epoch();
+        let body = match root.which().map_err(|e| capnp_err(e.to_string()))? {
+            cp::get_map_resp::Unchanged(()) => GetMapBody::Unchanged,
+            cp::get_map_resp::Deltas(list) => {
+                let list = list.map_err(|e| capnp_err(e.to_string()))?;
+                let mut deltas = Vec::with_capacity(list.len() as usize);
+                for d in list.iter() {
+                    deltas.push(read_map_delta(d)?);
+                }
+                GetMapBody::Deltas(deltas)
+            }
+            cp::get_map_resp::Chunk(c) => {
+                let data = c
+                    .get_data()
+                    .map_err(|e| capnp_err(e.to_string()))?
+                    .to_vec();
+                GetMapBody::Chunk {
+                    offset: c.get_offset(),
+                    total_bytes: c.get_total_bytes(),
+                    has_more: c.get_has_more(),
+                    data,
+                }
+            }
+        };
+        Ok(Self { map_epoch, body })
     }
 }
 
@@ -154,9 +243,11 @@ impl KvGetResp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KvListReq {
     pub prefix: String,
+    pub cursor: String,
+    pub limit: u32,
 }
 
 impl KvListReq {
@@ -164,6 +255,8 @@ impl KvListReq {
         let mut msg = Builder::new_default();
         let mut root = msg.init_root::<cp::kv_list_req::Builder<'_>>();
         root.set_prefix(self.prefix.as_str());
+        root.set_cursor(self.cursor.as_str());
+        root.set_limit(self.limit);
         encode_unpacked(&msg)
     }
 
@@ -174,19 +267,25 @@ impl KvListReq {
             .map_err(|e| capnp_err(e.to_string()))?;
         Ok(Self {
             prefix: read_text(root.get_prefix())?,
+            cursor: read_text(root.get_cursor())?,
+            limit: root.get_limit(),
         })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KvListResp {
     pub entries: Vec<(String, KvEntry)>,
+    pub has_more: bool,
+    pub next_cursor: String,
 }
 
 impl KvListResp {
     pub fn to_capnp(&self) -> Vec<u8> {
         let mut msg = Builder::new_default();
-        let root = msg.init_root::<cp::kv_list_resp::Builder<'_>>();
+        let mut root = msg.init_root::<cp::kv_list_resp::Builder<'_>>();
+        root.set_has_more(self.has_more);
+        root.set_next_cursor(self.next_cursor.as_str());
         let mut list = root.init_entries(self.entries.len() as u32);
         for (i, (k, e)) in self.entries.iter().enumerate() {
             write_kv_entry(k, e, list.reborrow().get(i as u32));
@@ -199,12 +298,18 @@ impl KvListResp {
         let root = reader
             .get_root::<cp::kv_list_resp::Reader<'_>>()
             .map_err(|e| capnp_err(e.to_string()))?;
+        let has_more = root.get_has_more();
+        let next_cursor = read_text(root.get_next_cursor())?;
         let list = root.get_entries().map_err(|e| capnp_err(e.to_string()))?;
         let mut entries = Vec::with_capacity(list.len() as usize);
         for e in list.iter() {
             entries.push(read_kv_entry(e)?);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            has_more,
+            next_cursor,
+        })
     }
 }
 
@@ -265,9 +370,11 @@ impl LeaseGetResp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeaseListReq {
     pub prefix: String,
+    pub cursor: String,
+    pub limit: u32,
 }
 
 impl LeaseListReq {
@@ -275,6 +382,8 @@ impl LeaseListReq {
         let mut msg = Builder::new_default();
         let mut root = msg.init_root::<cp::lease_list_req::Builder<'_>>();
         root.set_prefix(self.prefix.as_str());
+        root.set_cursor(self.cursor.as_str());
+        root.set_limit(self.limit);
         encode_unpacked(&msg)
     }
 
@@ -285,19 +394,25 @@ impl LeaseListReq {
             .map_err(|e| capnp_err(e.to_string()))?;
         Ok(Self {
             prefix: read_text(root.get_prefix())?,
+            cursor: read_text(root.get_cursor())?,
+            limit: root.get_limit(),
         })
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeaseListResp {
     pub records: Vec<LeaseRecord>,
+    pub has_more: bool,
+    pub next_cursor: String,
 }
 
 impl LeaseListResp {
     pub fn to_capnp(&self) -> Vec<u8> {
         let mut msg = Builder::new_default();
-        let root = msg.init_root::<cp::lease_list_resp::Builder<'_>>();
+        let mut root = msg.init_root::<cp::lease_list_resp::Builder<'_>>();
+        root.set_has_more(self.has_more);
+        root.set_next_cursor(self.next_cursor.as_str());
         let mut list = root.init_records(self.records.len() as u32);
         for (i, r) in self.records.iter().enumerate() {
             write_lease_record(r, list.reborrow().get(i as u32));
@@ -310,12 +425,18 @@ impl LeaseListResp {
         let root = reader
             .get_root::<cp::lease_list_resp::Reader<'_>>()
             .map_err(|e| capnp_err(e.to_string()))?;
+        let has_more = root.get_has_more();
+        let next_cursor = read_text(root.get_next_cursor())?;
         let list = root.get_records().map_err(|e| capnp_err(e.to_string()))?;
         let mut records = Vec::with_capacity(list.len() as usize);
         for r in list.iter() {
             records.push(read_lease_record(r)?);
         }
-        Ok(Self { records })
+        Ok(Self {
+            records,
+            has_more,
+            next_cursor,
+        })
     }
 }
 
@@ -665,6 +786,174 @@ fn read_lease_record(r: cp::lease_record::Reader<'_>) -> Result<LeaseRecord, Map
     })
 }
 
+fn write_node_record(n: &NodeRecord, mut nb: cp::node_record::Builder<'_>) {
+    nb.set_node_id(n.node_id);
+    nb.set_addr(n.addr.as_str());
+    write_failure_domain(
+        &n.failure_domain,
+        nb.reborrow()
+            .init_failure_domain(n.failure_domain.0.len() as u32),
+    );
+    nb.set_state(node_state_to_cp(n.state));
+    nb.set_lease_until_ms(n.lease_until_ms);
+    let mut devs = nb.init_devices(n.devices.len() as u32);
+    for (j, d) in n.devices.values().enumerate() {
+        write_device(d, devs.reborrow().get(j as u32));
+    }
+}
+
+fn read_node_record(nr: cp::node_record::Reader<'_>) -> Result<NodeRecord, MapError> {
+    let fd = read_failure_domain(
+        nr.get_failure_domain()
+            .map_err(|e| capnp_err(e.to_string()))?,
+    )?;
+    let state = node_state_from_cp(nr.get_state().map_err(|e| capnp_err(e.to_string()))?);
+    let mut devices = BTreeMap::new();
+    for dr in nr
+        .get_devices()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        let dev = read_device(dr)?;
+        devices.insert(dev.device_id, dev);
+    }
+    Ok(NodeRecord {
+        node_id: nr.get_node_id(),
+        addr: read_text(nr.get_addr())?,
+        failure_domain: fd,
+        state,
+        lease_until_ms: nr.get_lease_until_ms(),
+        devices,
+    })
+}
+
+fn write_pool(p: &Pool, mut pb: cp::pool::Builder<'_>) {
+    pb.set_pool_id(p.pool_id);
+    pb.set_name(p.name.as_str());
+    write_policy(&p.policy, pb.reborrow().init_policy());
+    pb.set_pg_count(p.pg_count);
+}
+
+fn read_pool(pr: cp::pool::Reader<'_>) -> Result<Pool, MapError> {
+    Ok(Pool {
+        pool_id: pr.get_pool_id(),
+        name: read_text(pr.get_name())?,
+        policy: read_policy(pr.get_policy().map_err(|e| capnp_err(e.to_string()))?)?,
+        pg_count: pr.get_pg_count(),
+    })
+}
+
+fn write_map_delta(d: &MapDelta, mut b: cp::map_delta::Builder<'_>) {
+    b.set_from_epoch(d.from_epoch);
+    b.set_to_epoch(d.to_epoch);
+
+    let mut un = b.reborrow().init_upsert_nodes(d.upsert_nodes.len() as u32);
+    for (i, n) in d.upsert_nodes.iter().enumerate() {
+        write_node_record(n, un.reborrow().get(i as u32));
+    }
+
+    let mut rn = b.reborrow().init_remove_nodes(d.remove_nodes.len() as u32);
+    for (i, &id) in d.remove_nodes.iter().enumerate() {
+        rn.set(i as u32, id);
+    }
+
+    let mut up = b.reborrow().init_upsert_pools(d.upsert_pools.len() as u32);
+    for (i, p) in d.upsert_pools.iter().enumerate() {
+        write_pool(p, up.reborrow().get(i as u32));
+    }
+
+    let mut rp = b.reborrow().init_remove_pools(d.remove_pools.len() as u32);
+    for (i, &id) in d.remove_pools.iter().enumerate() {
+        rp.set(i as u32, id);
+    }
+
+    let mut uo = b
+        .reborrow()
+        .init_upsert_acting_overrides(d.upsert_acting_overrides.len() as u32);
+    for (i, (pool_id, pg_id, devs)) in d.upsert_acting_overrides.iter().enumerate() {
+        let mut ob = uo.reborrow().get(i as u32);
+        ob.set_pool_id(*pool_id);
+        ob.set_pg_id(*pg_id);
+        let mut dlist = ob.init_devices(devs.len() as u32);
+        for (j, &did) in devs.iter().enumerate() {
+            dlist.set(j as u32, did);
+        }
+    }
+
+    let mut ro = b.init_remove_acting_overrides(d.remove_acting_overrides.len() as u32);
+    for (i, (pool_id, pg_id)) in d.remove_acting_overrides.iter().enumerate() {
+        let mut kb = ro.reborrow().get(i as u32);
+        kb.set_pool_id(*pool_id);
+        kb.set_pg_id(*pg_id);
+    }
+}
+
+fn read_map_delta(r: cp::map_delta::Reader<'_>) -> Result<MapDelta, MapError> {
+    let mut upsert_nodes = Vec::new();
+    for nr in r
+        .get_upsert_nodes()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        upsert_nodes.push(read_node_record(nr)?);
+    }
+    let mut remove_nodes = Vec::new();
+    for id in r
+        .get_remove_nodes()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        remove_nodes.push(id);
+    }
+    let mut upsert_pools = Vec::new();
+    for pr in r
+        .get_upsert_pools()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        upsert_pools.push(read_pool(pr)?);
+    }
+    let mut remove_pools = Vec::new();
+    for id in r
+        .get_remove_pools()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        remove_pools.push(id);
+    }
+    let mut upsert_acting_overrides = Vec::new();
+    for ov in r
+        .get_upsert_acting_overrides()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        let dlist = ov.get_devices().map_err(|e| capnp_err(e.to_string()))?;
+        let mut devs = Vec::with_capacity(dlist.len() as usize);
+        for d in dlist.iter() {
+            devs.push(d);
+        }
+        upsert_acting_overrides.push((ov.get_pool_id(), ov.get_pg_id(), devs));
+    }
+    let mut remove_acting_overrides = Vec::new();
+    for k in r
+        .get_remove_acting_overrides()
+        .map_err(|e| capnp_err(e.to_string()))?
+        .iter()
+    {
+        remove_acting_overrides.push((k.get_pool_id(), k.get_pg_id()));
+    }
+    Ok(MapDelta {
+        from_epoch: r.get_from_epoch(),
+        to_epoch: r.get_to_epoch(),
+        upsert_nodes,
+        remove_nodes,
+        upsert_pools,
+        remove_pools,
+        upsert_acting_overrides,
+        remove_acting_overrides,
+    })
+}
+
 fn write_cluster_map(map: &ClusterMap, mut b: cp::cluster_map::Builder<'_>) {
     let uuid_bytes = map.cluster_uuid.to_le_bytes();
     b.set_cluster_uuid(&uuid_bytes);
@@ -672,29 +961,12 @@ fn write_cluster_map(map: &ClusterMap, mut b: cp::cluster_map::Builder<'_>) {
 
     let mut nodes = b.reborrow().init_nodes(map.nodes.len() as u32);
     for (i, n) in map.nodes.values().enumerate() {
-        let mut nb = nodes.reborrow().get(i as u32);
-        nb.set_node_id(n.node_id);
-        nb.set_addr(n.addr.as_str());
-        write_failure_domain(
-            &n.failure_domain,
-            nb.reborrow()
-                .init_failure_domain(n.failure_domain.0.len() as u32),
-        );
-        nb.set_state(node_state_to_cp(n.state));
-        nb.set_lease_until_ms(n.lease_until_ms);
-        let mut devs = nb.init_devices(n.devices.len() as u32);
-        for (j, d) in n.devices.values().enumerate() {
-            write_device(d, devs.reborrow().get(j as u32));
-        }
+        write_node_record(n, nodes.reborrow().get(i as u32));
     }
 
     let mut pools = b.reborrow().init_pools(map.pools.len() as u32);
     for (i, p) in map.pools.values().enumerate() {
-        let mut pb = pools.reborrow().get(i as u32);
-        pb.set_pool_id(p.pool_id);
-        pb.set_name(p.name.as_str());
-        write_policy(&p.policy, pb.reborrow().init_policy());
-        pb.set_pg_count(p.pg_count);
+        write_pool(p, pools.reborrow().get(i as u32));
     }
 
     let mut overrides = b
@@ -724,32 +996,8 @@ fn read_cluster_map(r: cp::cluster_map::Reader<'_>) -> Result<ClusterMap, MapErr
         .map_err(|e| capnp_err(e.to_string()))?
         .iter()
     {
-        let fd = read_failure_domain(
-            nr.get_failure_domain()
-                .map_err(|e| capnp_err(e.to_string()))?,
-        )?;
-        let state = node_state_from_cp(nr.get_state().map_err(|e| capnp_err(e.to_string()))?);
-        let mut devices = BTreeMap::new();
-        for dr in nr
-            .get_devices()
-            .map_err(|e| capnp_err(e.to_string()))?
-            .iter()
-        {
-            let dev = read_device(dr)?;
-            devices.insert(dev.device_id, dev);
-        }
-        let node_id = nr.get_node_id();
-        nodes.insert(
-            node_id,
-            NodeRecord {
-                node_id,
-                addr: read_text(nr.get_addr())?,
-                failure_domain: fd,
-                state,
-                lease_until_ms: nr.get_lease_until_ms(),
-                devices,
-            },
-        );
+        let node = read_node_record(nr)?;
+        nodes.insert(node.node_id, node);
     }
 
     let mut pools = BTreeMap::new();
@@ -758,17 +1006,8 @@ fn read_cluster_map(r: cp::cluster_map::Reader<'_>) -> Result<ClusterMap, MapErr
         .map_err(|e| capnp_err(e.to_string()))?
         .iter()
     {
-        let pool_id = pr.get_pool_id();
-        let policy = read_policy(pr.get_policy().map_err(|e| capnp_err(e.to_string()))?)?;
-        pools.insert(
-            pool_id,
-            Pool {
-                pool_id,
-                name: read_text(pr.get_name())?,
-                policy,
-                pg_count: pr.get_pg_count(),
-            },
-        );
+        let pool = read_pool(pr)?;
+        pools.insert(pool.pool_id, pool);
     }
 
     let mut acting_overrides = BTreeMap::new();
@@ -1486,8 +1725,83 @@ mod tests {
             cc_rm
         );
 
-        let gm = GetMapReq { since_epoch: 42 };
+        let gm = GetMapReq {
+            since_epoch: 42,
+            chunk_offset: 1024,
+            max_chunk_bytes: 512 * 1024,
+            expected_epoch: 43,
+        };
         assert_eq!(GetMapReq::from_capnp(&gm.to_capnp()).unwrap(), gm);
+
+        let gmr_unchanged = GetMapResp {
+            map_epoch: 42,
+            body: GetMapBody::Unchanged,
+        };
+        assert_eq!(
+            GetMapResp::from_capnp(&gmr_unchanged.to_capnp()).unwrap(),
+            gmr_unchanged
+        );
+
+        let gmr_chunk = GetMapResp {
+            map_epoch: 43,
+            body: GetMapBody::Chunk {
+                offset: 512,
+                total_bytes: 2048,
+                has_more: true,
+                data: vec![7, 8, 9, 10],
+            },
+        };
+        assert_eq!(
+            GetMapResp::from_capnp(&gmr_chunk.to_capnp()).unwrap(),
+            gmr_chunk
+        );
+
+        let mut delta_st = CnodeState::new(99);
+        let (_, d1) = delta_st
+            .apply_with_delta(CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "10.0.0.1:8000".to_string(),
+                failure_domain: FailureDomain(vec![("rack".to_string(), "r1".to_string())]),
+                devices: vec![DeviceRecord {
+                    device_id: 10,
+                    udp_port: 9010,
+                    caps: DriveCaps {
+                        device_class: DeviceClass::Nvme,
+                        alloc_unit_bytes: 4 * 1024 * 1024,
+                        lanes: 4,
+                    },
+                    shard_count: 8,
+                    capacity_bytes: 1024 * 1024 * 1024,
+                    used_bytes: 0,
+                    state: DeviceState::In,
+                    rdma: None,
+                }],
+                lease_until_ms: 5000,
+            })
+            .unwrap();
+        let d1 = d1.expect("register node produces delta");
+        let base_map = delta_st.map.clone();
+        let (_, d2) = delta_st
+            .apply_with_delta(CnodeCommand::SetDeviceState {
+                node_id: 1,
+                device_id: 10,
+                state: DeviceState::Out,
+            })
+            .unwrap();
+        let d2 = d2.expect("set device state produces delta");
+        let gmr_deltas = GetMapResp {
+            map_epoch: delta_st.map.map_epoch,
+            body: GetMapBody::Deltas(vec![d1.clone(), d2.clone()]),
+        };
+        let dec_deltas = GetMapResp::from_capnp(&gmr_deltas.to_capnp()).unwrap();
+        assert_eq!(dec_deltas, gmr_deltas);
+
+        let mut rebuilt = ClusterMap::new(99);
+        rebuilt.apply_delta(&d1).unwrap();
+        assert_eq!(rebuilt, base_map);
+        rebuilt.apply_delta(&d2).unwrap();
+        assert_eq!(rebuilt, delta_st.map);
+        assert!(rebuilt.apply_delta(&d1).is_err());
 
         let kg = KvGetReq {
             key: "k/1".to_string(),
@@ -1511,10 +1825,14 @@ mod tests {
 
         let kl = KvListReq {
             prefix: "k/".to_string(),
+            cursor: "k/0".to_string(),
+            limit: 128,
         };
         assert_eq!(KvListReq::from_capnp(&kl.to_capnp()).unwrap(), kl);
         let klr = KvListResp {
             entries: vec![kv_entry],
+            has_more: true,
+            next_cursor: "k/1".to_string(),
         };
         assert_eq!(KvListResp::from_capnp(&klr.to_capnp()).unwrap(), klr);
 
@@ -1543,10 +1861,14 @@ mod tests {
 
         let ll = LeaseListReq {
             prefix: "l/".to_string(),
+            cursor: "l/0".to_string(),
+            limit: 64,
         };
         assert_eq!(LeaseListReq::from_capnp(&ll.to_capnp()).unwrap(), ll);
         let llr = LeaseListResp {
             records: vec![lease_rec],
+            has_more: true,
+            next_cursor: "l/1".to_string(),
         };
         assert_eq!(LeaseListResp::from_capnp(&llr.to_capnp()).unwrap(), llr);
     }

@@ -250,6 +250,39 @@ struct CnodeCommand {
 
 struct GetMapReq {
   sinceEpoch @0 :UInt64;
+  chunkOffset @1 :UInt32;
+  maxChunkBytes @2 :UInt32;
+  expectedEpoch @3 :UInt64;
+}
+
+struct ActingOverrideKey {
+  poolId @0 :UInt32;
+  pgId @1 :UInt64;
+}
+
+struct MapDelta {
+  fromEpoch @0 :UInt64;
+  toEpoch @1 :UInt64;
+  upsertNodes @2 :List(NodeRecord);
+  removeNodes @3 :List(UInt64);
+  upsertPools @4 :List(Pool);
+  removePools @5 :List(UInt32);
+  upsertActingOverrides @6 :List(ActingOverride);
+  removeActingOverrides @7 :List(ActingOverrideKey);
+}
+
+struct GetMapResp {
+  mapEpoch @0 :UInt64;
+  union {
+    unchanged @1 :Void;
+    deltas @2 :List(MapDelta);
+    chunk :group {
+      offset @3 :UInt32;
+      totalBytes @4 :UInt32;
+      hasMore @5 :Bool;
+      data @6 :Data;
+    }
+  }
 }
 
 struct KvGetReq {
@@ -263,10 +296,14 @@ struct KvGetResp {
 
 struct KvListReq {
   prefix @0 :Text;
+  cursor @1 :Text;
+  limit @2 :UInt32;
 }
 
 struct KvListResp {
   entries @0 :List(KvEntry);
+  hasMore @1 :Bool;
+  nextCursor @2 :Text;
 }
 
 struct LeaseGetReq {
@@ -280,10 +317,14 @@ struct LeaseGetResp {
 
 struct LeaseListReq {
   prefix @0 :Text;
+  cursor @1 :Text;
+  limit @2 :UInt32;
 }
 
 struct LeaseListResp {
   records @0 :List(LeaseRecord);
+  hasMore @1 :Bool;
+  nextCursor @2 :Text;
 }
 
 struct CnodeStatus {

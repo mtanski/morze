@@ -240,6 +240,20 @@ pub struct ClusterMap {
     pub acting_overrides: BTreeMap<(PoolId, PgId), Vec<DeviceId>>,
 }
 
+/// Incremental topology diff transitioning a `ClusterMap` from `from_epoch`
+/// to `to_epoch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapDelta {
+    pub from_epoch: MapEpoch,
+    pub to_epoch: MapEpoch,
+    pub upsert_nodes: Vec<NodeRecord>,
+    pub remove_nodes: Vec<NodeId>,
+    pub upsert_pools: Vec<Pool>,
+    pub remove_pools: Vec<PoolId>,
+    pub upsert_acting_overrides: Vec<(PoolId, PgId, Vec<DeviceId>)>,
+    pub remove_acting_overrides: Vec<(PoolId, PgId)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CnodeCommand {
     RegisterNode {
@@ -369,6 +383,37 @@ impl ClusterMap {
         let res = state.apply(cmd);
         *self = state.map;
         res
+    }
+
+    /// Apply a `MapDelta` in place, verifying `delta.from_epoch == self.map_epoch`.
+    pub fn apply_delta(&mut self, delta: &MapDelta) -> Result<(), MapError> {
+        if delta.from_epoch != self.map_epoch {
+            return Err(MapError::ProtoDecode(format!(
+                "map delta epoch mismatch: have {}, delta expects {}",
+                self.map_epoch, delta.from_epoch
+            )));
+        }
+        for id in &delta.remove_nodes {
+            self.nodes.remove(id);
+        }
+        for node in &delta.upsert_nodes {
+            self.nodes.insert(node.node_id, node.clone());
+        }
+        for pool_id in &delta.remove_pools {
+            self.pools.remove(pool_id);
+        }
+        for pool in &delta.upsert_pools {
+            self.pools.insert(pool.pool_id, pool.clone());
+        }
+        for key in &delta.remove_acting_overrides {
+            self.acting_overrides.remove(key);
+        }
+        for (pool_id, pg_id, devices) in &delta.upsert_acting_overrides {
+            self.acting_overrides
+                .insert((*pool_id, *pg_id), devices.clone());
+        }
+        self.map_epoch = delta.to_epoch;
+        Ok(())
     }
 }
 

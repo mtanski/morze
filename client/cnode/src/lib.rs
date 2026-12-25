@@ -9,8 +9,8 @@ use cnode::map::{
     NodeState, PgId, PoolId, PoolPolicy,
 };
 use cnode::capnp_codec::{
-    GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
-    LeaseListReq, LeaseListResp,
+    GetMapBody, GetMapReq, GetMapResp, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq,
+    LeaseGetResp, LeaseListReq, LeaseListResp,
 };
 use cnode::wire::{
     Anchor, CnodeStatus, ConfChangeReq, CODE_NOT_LEADER, CODE_VERSION_MISMATCH,
@@ -125,11 +125,175 @@ impl CnodeClient {
         Ok(status)
     }
 
-    /// Fetch the cluster topology map from the leader.
-    pub fn get_map(&mut self, since_epoch: u64) -> Result<ClusterMap, CnodeClientError> {
-        let payload = GetMapReq { since_epoch }.to_capnp();
+    /// Fetch the full cluster topology map from the leader, transparently
+    /// reassembling chunked responses when the map exceeds `UNIT_BYTES`.
+    pub fn get_map(&mut self, _since_epoch: u64) -> Result<ClusterMap, CnodeClientError> {
+        self.fetch_full_map(None)
+    }
+
+    /// Incrementally synchronize `current` with the leader using `Unchanged`,
+    /// multi-epoch `Deltas`, or chunked full-map sync when needed.
+    ///
+    /// Returns `Ok(true)` if `current` was updated, or `Ok(false)` if unchanged.
+    pub fn sync_map(&mut self, current: &mut Option<ClusterMap>) -> Result<bool, CnodeClientError> {
+        let Some(cached) = current.as_mut() else {
+            let map = self.fetch_full_map(None)?;
+            *current = Some(map);
+            return Ok(true);
+        };
+        let req = GetMapReq {
+            since_epoch: cached.map_epoch,
+            chunk_offset: 0,
+            max_chunk_bytes: 0,
+            expected_epoch: 0,
+        };
+        let payload = req.to_capnp();
         let body = self.call_leader(OP_GET_MAP, &payload)?;
-        ClusterMap::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+        let resp =
+            GetMapResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        match resp.body {
+            GetMapBody::Unchanged => Ok(false),
+            GetMapBody::Deltas(deltas) => {
+                let mut patched = cached.clone();
+                let mut ok = true;
+                for d in &deltas {
+                    if patched.apply_delta(d).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && patched.map_epoch == resp.map_epoch {
+                    *cached = patched;
+                    Ok(true)
+                } else {
+                    let full = self.fetch_full_map(None)?;
+                    *cached = full;
+                    Ok(true)
+                }
+            }
+            GetMapBody::Chunk {
+                offset,
+                total_bytes,
+                has_more,
+                data,
+            } => {
+                let full =
+                    self.fetch_full_map(Some((resp.map_epoch, offset, total_bytes, has_more, data)))?;
+                *cached = full;
+                Ok(true)
+            }
+        }
+    }
+
+    fn fetch_full_map(
+        &mut self,
+        initial: Option<(u64, u32, u32, bool, Vec<u8>)>,
+    ) -> Result<ClusterMap, CnodeClientError> {
+        const MAX_EPOCH_RETRIES: usize = 5;
+        let mut first = initial;
+        for _ in 0..MAX_EPOCH_RETRIES {
+            let (pinned_epoch, mut offset, total_bytes, mut has_more, mut buf) =
+                if let Some((epoch, off, total, more, data)) = first.take() {
+                    if off != 0 {
+                        let req = GetMapReq {
+                            since_epoch: 0,
+                            chunk_offset: 0,
+                            max_chunk_bytes: 0,
+                            expected_epoch: 0,
+                        };
+                        let body = self.call_leader(OP_GET_MAP, &req.to_capnp())?;
+                        let resp = GetMapResp::from_capnp(&body)
+                            .map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+                        match resp.body {
+                            GetMapBody::Chunk {
+                                offset: o,
+                                total_bytes: t,
+                                has_more: m,
+                                data: d,
+                            } => (resp.map_epoch, o, t, m, d),
+                            _ => {
+                                return Err(CnodeClientError::UnexpectedReply("GetMapResp::Chunk"));
+                            }
+                        }
+                    } else {
+                        let mut b = Vec::with_capacity(total as usize);
+                        b.extend_from_slice(&data);
+                        (epoch, data.len() as u32, total, more, b)
+                    }
+                } else {
+                    let req = GetMapReq {
+                        since_epoch: 0,
+                        chunk_offset: 0,
+                        max_chunk_bytes: 0,
+                        expected_epoch: 0,
+                    };
+                    let body = self.call_leader(OP_GET_MAP, &req.to_capnp())?;
+                    let resp = GetMapResp::from_capnp(&body)
+                        .map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+                    match resp.body {
+                        GetMapBody::Chunk {
+                            offset: o,
+                            total_bytes: t,
+                            has_more: m,
+                            data: d,
+                        } => {
+                            if o != 0 {
+                                continue;
+                            }
+                            let mut b = Vec::with_capacity(t as usize);
+                            b.extend_from_slice(&d);
+                            (resp.map_epoch, d.len() as u32, t, m, b)
+                        }
+                        _ => return Err(CnodeClientError::UnexpectedReply("GetMapResp::Chunk")),
+                    }
+                };
+
+            let mut restarted = false;
+            while has_more {
+                let req = GetMapReq {
+                    since_epoch: 0,
+                    chunk_offset: offset,
+                    max_chunk_bytes: 0,
+                    expected_epoch: pinned_epoch,
+                };
+                let body = self.call_leader(OP_GET_MAP, &req.to_capnp())?;
+                let resp = GetMapResp::from_capnp(&body)
+                    .map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+                match resp.body {
+                    GetMapBody::Chunk {
+                        offset: got_off,
+                        total_bytes: got_total,
+                        has_more: more,
+                        data,
+                    } => {
+                        if resp.map_epoch != pinned_epoch || got_off == 0 {
+                            // Map epoch advanced mid-fetch; restart cleanly from chunk 0.
+                            first = Some((resp.map_epoch, got_off, got_total, more, data));
+                            restarted = true;
+                            break;
+                        }
+                        if got_off != offset || got_total != total_bytes {
+                            restarted = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&data);
+                        offset += data.len() as u32;
+                        has_more = more;
+                    }
+                    _ => return Err(CnodeClientError::UnexpectedReply("GetMapResp::Chunk")),
+                }
+            }
+
+            if restarted {
+                continue;
+            }
+            return ClusterMap::from_capnp(&buf)
+                .map_err(|e| CnodeClientError::Proto(e.to_string()));
+        }
+
+        Err(CnodeClientError::Proto(format!(
+            "cluster map epoch changed repeatedly during chunked sync ({MAX_EPOCH_RETRIES} retries)"
+        )))
     }
 
     /// Fetch a single KV entry by key.
@@ -144,16 +308,40 @@ impl CnodeClient {
         Ok(resp.entry.map(|(_, e)| e))
     }
 
-    /// List KV entries whose keys start with `prefix`.
-    pub fn kv_list(&mut self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, CnodeClientError> {
+    /// Fetch a single page of KV entries matching `prefix` with exclusive `cursor`
+    /// and maximum entry count `limit` (0 = server default).
+    pub fn kv_list_page(
+        &mut self,
+        prefix: &str,
+        cursor: &str,
+        limit: u32,
+    ) -> Result<KvListResp, CnodeClientError> {
         let payload = KvListReq {
             prefix: prefix.to_string(),
+            cursor: cursor.to_string(),
+            limit,
         }
         .to_capnp();
         let body = self.call_leader(OP_KV_LIST, &payload)?;
-        let resp =
-            KvListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
-        Ok(resp.entries.into_iter().collect())
+        KvListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+    }
+
+    /// List all KV entries whose keys start with `prefix`, auto-paginating
+    /// transparently across multiple RPC pages.
+    pub fn kv_list(&mut self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, CnodeClientError> {
+        let mut out = BTreeMap::new();
+        let mut cursor = String::new();
+        loop {
+            let page = self.kv_list_page(prefix, &cursor, 0)?;
+            for (k, v) in page.entries {
+                out.insert(k, v);
+            }
+            if !page.has_more || page.next_cursor.is_empty() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        Ok(out)
     }
 
     /// Fetch a single lease record by key.
@@ -168,23 +356,43 @@ impl CnodeClient {
         Ok(resp.record)
     }
 
-    /// List lease records whose keys start with `prefix`.
+    /// Fetch a single page of lease records matching `prefix` with exclusive
+    /// `cursor` and maximum entry count `limit` (0 = server default).
+    pub fn lease_list_page(
+        &mut self,
+        prefix: &str,
+        cursor: &str,
+        limit: u32,
+    ) -> Result<LeaseListResp, CnodeClientError> {
+        let payload = LeaseListReq {
+            prefix: prefix.to_string(),
+            cursor: cursor.to_string(),
+            limit,
+        }
+        .to_capnp();
+        let body = self.call_leader(OP_LEASE_LIST, &payload)?;
+        LeaseListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+    }
+
+    /// List all lease records whose keys start with `prefix`, auto-paginating
+    /// transparently across multiple RPC pages.
     pub fn lease_list(
         &mut self,
         prefix: &str,
     ) -> Result<BTreeMap<String, LeaseRecord>, CnodeClientError> {
-        let payload = LeaseListReq {
-            prefix: prefix.to_string(),
+        let mut out = BTreeMap::new();
+        let mut cursor = String::new();
+        loop {
+            let page = self.lease_list_page(prefix, &cursor, 0)?;
+            for rec in page.records {
+                out.insert(rec.key.clone(), rec);
+            }
+            if !page.has_more || page.next_cursor.is_empty() {
+                break;
+            }
+            cursor = page.next_cursor;
         }
-        .to_capnp();
-        let body = self.call_leader(OP_LEASE_LIST, &payload)?;
-        let resp =
-            LeaseListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
-        Ok(resp
-            .records
-            .into_iter()
-            .map(|rec| (rec.key.clone(), rec))
-            .collect())
+        Ok(out)
     }
 
     /// Release a lease explicitly without bumping `map_epoch`.
