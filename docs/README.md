@@ -33,6 +33,7 @@ Section numbers are checked automatically by `shinkansen --test docs` so code co
 | [design/blocks-lsm.md](design/blocks-lsm.md) | `blocks/lsm`: sans-IO `MZST` SSTables, `MZMF` manifest CAS, pure compaction, `MLWL` memtable WAL, bounded SST/WAL ID windows, and `fsck` checks | 1-5 |
 | [design/blocks-ec.md](design/blocks-ec.md) | `blocks/ec`: `EcCodec`/`RsCodec` GF(2^8) Cauchy RS(k, m), `MZEC` 16-byte shard framing, `plan_repair`, in-place re-encoding, and dual repair paths | 1-6 |
 | [design/blocks-placement.md](design/blocks-placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, LRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
+| [design/placement-and-codes.md](design/placement-and-codes.md) | Structured 128-bit `ChunkId`, bulk allocation, overlapping failure-domain feasibility law, Tamo-Barg LRC, and `morze-ctl` visualizers | 1-5 |
 | [design/rdma.md](design/rdma.md) | RDMA and GPUDirect RDMA design: Shinkansen control + one-sided data plane, SW/HW `libibverbs`, `dmabuf`/`peermem`, `Strict` vs `AllowHostStaging` | 1-8 |
 | [design/coroutines.md](design/coroutines.md) | Two coroutine tiers: stackless `PollTask` vs fibers and layering rules | |
 | [perf.md](perf.md) | Measured performance baseline, harness usage, device ceilings, and caveats | |

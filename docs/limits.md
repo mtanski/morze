@@ -295,3 +295,7 @@ All Tier B ceilings and pool feasibility guards are landed and verified (`35/35`
   - Introduce per-host `mnode` aggregating local `snode` heartbeats/SMART/`usedBytes` uplink and fanning out `ClusterMap` deltas downlink (24-36x control-plane reduction).
   - Move heartbeats and `usedBytes` telemetry off Raft into soft-state health tracking with `Down` -> `down_out_grace_ms` -> `Out` separation (immediate `Out` on confirmed `mnode` hardware failure).
   - Add `P0`-`P3` priority-tiered `rnode` scheduling sharded by `PlacementSet` + per-lane `snode` repair QoS budgets; optionally partition `cnode` KV/leases across internal Raft groups behind one `cnode` API; async `io_uring` `Mdb` page fault-in and `FsShardId` > 24-bit widening when needed.
+
+## 10. References
+
+See [design/placement-and-codes.md](design/placement-and-codes.md) for the full chunk allocation, overlapping failure-domain, and erasure-coding architecture and bibliography, including Tamo-Barg optimal LRC ([arXiv:1311.3284](https://arxiv.org/abs/1311.3284)), Windows Azure LRC ([USENIX ATC 2012](https://www.usenix.org/conference/atc12/technical-sessions/presentation/huang)), Copysets ([USENIX ATC 2013](https://www.usenix.org/conference/atc13/technical-sessions/presentation/cidon)), Tectonic ([USENIX FAST 2021](https://www.usenix.org/conference/fast21/presentation/pan)), and S3-FIFO ([doi:10.1145/3600006.3613147](https://doi.org/10.1145/3600006.3613147)).
