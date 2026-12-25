@@ -228,6 +228,8 @@ pub struct BatchIoUring {
     /// lane, one thread), returned by `recycle_owned`: freed and
     /// republished together by the drain, in the same step.
     recycle: VecDeque<reactor_core::buf::Buf>,
+    /// Reusable scratch buffer for draining `drop_queue` without allocating per call.
+    recycle_scratch: Vec<reactor_core::buf::Buf>,
     /// Drop-recycle queue for client frame owners (`Bytes` views
     /// over handles): the WHOLE buffer handle is queued at frame
     /// drop, on the dropping thread, and is freed and republished
@@ -784,6 +786,7 @@ impl BatchIoUring {
             tail,
             ready: VecDeque::new(),
             recycle: VecDeque::new(),
+            recycle_scratch: Vec::new(),
             drop_queue: Arc::new(Mutex::new(VecDeque::new())),
             recv_msghdr,
             recv_name,
@@ -1116,15 +1119,17 @@ impl BatchIoUring {
         // same return, drained under the queue lock. A lock not
         // taken skips this pass (counted): the handles stay queued
         // for the next pass -- forever, if the lock is poisoned.
-        let returned = if let Ok(mut q) = self.drop_queue.try_lock() {
-            q.drain(..).collect::<Vec<_>>()
+        self.recycle_scratch.clear();
+        if let Ok(mut q) = self.drop_queue.try_lock() {
+            self.recycle_scratch.extend(q.drain(..));
         } else {
             self.recycle_lock_missed += 1;
-            Vec::new()
-        };
-        for buf in returned {
+        }
+        let mut scratch = std::mem::take(&mut self.recycle_scratch);
+        for buf in scratch.drain(..) {
             self.return_buf(buf);
         }
+        self.recycle_scratch = scratch;
     }
 
     /// Return one buffer to the ring: free it and publish it in a

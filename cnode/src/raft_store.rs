@@ -371,15 +371,24 @@ impl Storage for RedbRaftStorage {
             return Ok(Vec::new());
         }
 
+        let max_size = max_size.into();
         let entries_tbl = txn.open_table(ENTRIES).map_err(store_err)?;
         let mut ents = Vec::with_capacity((high - low) as usize);
+        let mut total_size: u64 = 0;
         for item in entries_tbl.range(low..high).map_err(store_err)? {
             let (_, val) = item.map_err(store_err)?;
             let entry = Entry::decode(val.value()).map_err(store_err)?;
+            if let Some(limit) = max_size {
+                let entry_size = entry.encoded_len() as u64;
+                if !ents.is_empty() && total_size.saturating_add(entry_size) > limit {
+                    break;
+                }
+                total_size = total_size.saturating_add(entry_size);
+            }
             ents.push(entry);
         }
 
-        raft::util::limit_size(&mut ents, max_size.into());
+        raft::util::limit_size(&mut ents, max_size);
         Ok(ents)
     }
 
