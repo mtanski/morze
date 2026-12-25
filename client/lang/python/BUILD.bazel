@@ -1,0 +1,109 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "examples/pytorch_gpu_rdma.py",
+    "pyproject.toml",
+    "tests/test_morze.py",
+    "tests/test_pytorch_cluster_e2e.py",
+])
+
+rust_shared_library(
+    name = "_native",
+    srcs = [
+        "src/gpu.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//proto/cnode": "cnode",
+        "//proto/lfsnode": "lfsnode",
+    },
+    crate_features = [
+        "pyo3/extension-module",
+        "pyo3/abi3-py312",
+    ],
+    crate_name = "_native",
+    edition = "2021",
+    deps = [
+        "//client/cnode",
+        "//client/core",
+        "//client/fs",
+        "//client/gpu-rdma",
+        "//client/snode",
+        "//proto/cnode",
+        "//proto/lfsnode",
+        "//shinkansen",
+        "@crates//:pyo3",
+    ],
+)
+
+genrule(
+    name = "native_so",
+    srcs = [":_native"],
+    outs = ["morze/_native.so"],
+    cmd = "cp $< $@",
+)
+
+py_library(
+    name = "morze",
+    srcs = glob(["morze/*.py"]),
+    data = [":native_so"],
+    imports = ["."],
+)
+
+py_test(
+    name = "test_morze",
+    srcs = ["tests/test_morze.py"],
+    tags = [
+        "integration",
+    ],
+    deps = [":morze"],
+)
+
+py_test(
+    name = "test_cluster_e2e",
+    srcs = ["tests/test_cluster_e2e.py"],
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = [
+        "integration",
+    ],
+    deps = [":morze"],
+)
+
+py_test(
+    name = "test_pytorch_cluster_e2e",
+    srcs = ["tests/test_pytorch_cluster_e2e.py"],
+    data = [
+        "examples/pytorch_gpu_rdma.py",
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = [
+        "gpu",
+        "manual",
+        "rdma",
+    ],
+    deps = [":morze"],
+)

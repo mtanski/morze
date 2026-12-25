@@ -1,0 +1,46 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+package(default_visibility = ["//visibility:public"])
+
+go_library(
+    name = "morze",
+    srcs = [
+        "cgo_cargo.go",
+        "fs.go",
+        "gpu.go",
+        "handles.go",
+        "morze.go",
+        "pool.go",
+        "snode.go",
+    ],
+    cdeps = ["//client/lang/ffi:morze_ffi_cc"],
+    cgo = True,
+    importpath = "morze/client/lang/go",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "morze_test",
+    srcs = [
+        "cluster_helper_test.go",
+        "morze_test.go",
+    ],
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+        "//snode:snode-fsck",
+    ],
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+        "MORZE_SNODE_FSCK_BIN": "$(rootpath //snode:snode-fsck)",
+    },
+    tags = [
+        "integration",
+    ],
+    deps = [":morze"],
+)

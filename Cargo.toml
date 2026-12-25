@@ -17,6 +17,7 @@ members = [
     "client/fs",
     "client/gpu-rdma",
     "client/lang/ffi",
+    "client/lang/python",
     "client/morze-ctl",
     "client/snode",
     "cnode",

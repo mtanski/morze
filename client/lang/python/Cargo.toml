@@ -1,0 +1,20 @@
+[package]
+name = "morze-py"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py312"] }
+morze-client-core = { path = "../../core" }
+morze-fs-client = { path = "../../fs" }
+morze-snode-client = { path = "../../snode" }
+morze-cnode-client = { path = "../../cnode" }
+morze-gpu-rdma = { path = "../../gpu-rdma" }
+cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
+lfsnode = { package = "morze-lfs-proto", path = "../../../proto/lfsnode" }
+shinkansen = { path = "../../../shinkansen" }
