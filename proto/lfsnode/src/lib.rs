@@ -1,13 +1,24 @@
-//! Protocol, wire types, data model, and protobuf codecs for `lfsnode`.
+//! Protocol, wire types, data model, and Cap'n Proto codecs for `lfsnode`.
 
+#[cfg(bazel)]
+pub use lfs_disk_capnp;
+#[cfg(not(bazel))]
 #[allow(dead_code, unused_parens, clippy::all)]
 pub mod lfs_disk_capnp {
     include!("gen/lfs_disk_capnp.rs");
 }
 
+#[cfg(bazel)]
+pub use lfs_rpc_capnp;
+#[cfg(not(bazel))]
+#[allow(dead_code, unused_parens, clippy::all)]
+pub mod lfs_rpc_capnp {
+    include!("gen/lfs_rpc_capnp.rs");
+}
+
 pub mod disk_codec;
 pub mod model;
-pub mod pb;
+pub mod rpc_codec;
 pub mod wire;
 
 pub use model::{

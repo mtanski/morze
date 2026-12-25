@@ -1608,7 +1608,7 @@ impl LsmShard {
                     self.engine.shard_id, lsn
                 );
             }
-            replies.push((m.target, Reply::ok(m.response.to_proto())));
+            replies.push((m.target, Reply::ok(m.response.to_capnp())));
         }
         self.engine.applied_lsn = batch.prepared.lsn + 1;
         if let Some(writer) = self.engine.log_writer.as_mut() {

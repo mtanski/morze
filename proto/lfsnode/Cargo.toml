@@ -3,14 +3,16 @@ name = "morze-lfs-proto"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Wire types, opcodes, status codes, and protobuf codecs for morze lfsnode"
+description = "Wire types, opcodes, status codes, and Cap'n Proto codecs for morze lfsnode"
 
 [dependencies]
 capnp = "0.28"
 cnode = { package = "morze-cnode-proto", path = "../cnode" }
-prost = "0.11"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
 capnpc = "0.28"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }

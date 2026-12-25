@@ -297,7 +297,7 @@ impl RpcHandler for QueueHandler {
             });
             HandlerOutcome::Pending
         } else {
-            match FsRequest::from_proto(self.op, req.payload) {
+            match FsRequest::from_capnp(self.op, req.payload) {
                 Ok(parsed) => {
                     self.queue.push(IncomingReq::Fs {
                         peer_key: req.peer_key,
@@ -824,7 +824,7 @@ impl LaneState {
                         peer_key,
                         request_id,
                     },
-                    Reply::ok(status.to_proto()),
+                    Reply::ok(status.to_capnp()),
                     now,
                 );
             }
@@ -1060,7 +1060,7 @@ impl LaneState {
                 } else {
                     self.metrics.inc_hot_cache_misses();
                 }
-                self.send_reply(target, Reply::ok(FsResponse::Lookup(entry).to_proto()), now);
+                self.send_reply(target, Reply::ok(FsResponse::Lookup(entry).to_capnp()), now);
             }
             FsRequest::Stat { inode, .. } => {
                 self.metrics.inc_reads();
@@ -1072,7 +1072,7 @@ impl LaneState {
                     self.metrics.inc_hot_cache_misses();
                 }
                 let reply = match res {
-                    Ok(ino) => Reply::ok(FsResponse::Stat(ino).to_proto()),
+                    Ok(ino) => Reply::ok(FsResponse::Stat(ino).to_capnp()),
                     Err(e) => Self::err_to_reply(e),
                 };
                 self.send_reply(target, reply, now);
@@ -1081,7 +1081,7 @@ impl LaneState {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
                 let reply = match shard.readdir_cached(dir, now) {
-                    Ok(entries) => Reply::ok(FsResponse::Readdir(entries).to_proto()),
+                    Ok(entries) => Reply::ok(FsResponse::Readdir(entries).to_capnp()),
                     Err(e) => Self::err_to_reply(e),
                 };
                 self.send_reply(target, reply, now);
@@ -1090,7 +1090,7 @@ impl LaneState {
                 self.metrics.inc_reads();
                 let shard = self.shards.get_mut(&shard_id).expect("shard present");
                 let reply = match shard.get_dir_settings_cached(dir, now) {
-                    Ok(s) => Reply::ok(FsResponse::GetDirSettings(s).to_proto()),
+                    Ok(s) => Reply::ok(FsResponse::GetDirSettings(s).to_capnp()),
                     Err(e) => Self::err_to_reply(e),
                 };
                 self.send_reply(target, reply, now);
@@ -1186,7 +1186,7 @@ impl LaneState {
                         .engine
                         .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)
                     {
-                        Ok(()) => Reply::ok(FsResponse::Checkpoint(ckpt_chunk).to_proto()),
+                        Ok(()) => Reply::ok(FsResponse::Checkpoint(ckpt_chunk).to_capnp()),
                         Err(e) => Self::err_to_reply(e),
                     },
                     None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
@@ -1213,7 +1213,7 @@ impl LaneState {
                             Ok(_) => {
                                 shard.hot_cache.clear();
                                 self.metrics.inc_splits_completed();
-                                Reply::ok(FsResponse::SplitSubtree.to_proto())
+                                Reply::ok(FsResponse::SplitSubtree.to_capnp())
                             }
                             Err(e) => Self::err_to_reply(e),
                         }
@@ -1227,7 +1227,7 @@ impl LaneState {
             } => {
                 let reply = match self.shards.get_mut(&shard_id) {
                     Some(shard) => match shard.engine.prepare_merge(parent_shard_id, &self.coord) {
-                        Ok(snap) => Reply::ok(FsResponse::PrepareMerge(snap.into()).to_proto()),
+                        Ok(snap) => Reply::ok(FsResponse::PrepareMerge(snap.into()).to_capnp()),
                         Err(e) => Self::err_to_reply(e),
                     },
                     None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
@@ -1251,7 +1251,7 @@ impl LaneState {
                         ) {
                             Ok(()) => {
                                 shard.hot_cache.clear();
-                                Reply::ok(FsResponse::CompleteMerge.to_proto())
+                                Reply::ok(FsResponse::CompleteMerge.to_capnp())
                             }
                             Err(e) => Self::err_to_reply(e),
                         }

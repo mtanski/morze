@@ -173,7 +173,7 @@ impl BenchClient {
 
     fn call(&mut self, req: &FsRequest) -> Result<FsResponse, RpcError> {
         let op = req.op();
-        let payload = req.to_proto();
+        let payload = req.to_capnp();
         let start_ms = now_ms();
         let deadline_ms = start_ms.saturating_add(self.timeout_ms);
         let mut req_id: Option<u64> = None;
@@ -195,7 +195,7 @@ impl BenchClient {
                 match event {
                     Event::Completed { request_id, reply } if Some(request_id) == req_id => {
                         return match reply {
-                            Reply::Ok { body } => FsResponse::from_proto(op, &body)
+                            Reply::Ok { body } => FsResponse::from_capnp(op, &body)
                                 .map_err(|_| RpcError::Failed),
                             Reply::Err { code, .. } => {
                                 if code == CODE_NOT_OWNER {

@@ -110,9 +110,9 @@ fn call_lfs(
 
 fn call_fs(addr: SocketAddr, req: FsRequest) -> Result<FsResponse, String> {
     let op = req.op();
-    let payload = req.to_proto();
+    let payload = req.to_capnp();
     let body = call_lfs(addr, op, &payload, 5_000)?;
-    FsResponse::from_proto(op, &body)
+    FsResponse::from_capnp(op, &body)
 }
 
 #[test]
@@ -623,8 +623,8 @@ fn multilane_server_direct_and_forwarded_ops() {
     }
 
     // Verify lane ownership via OP_LFS_STATUS.
-    let st0 = LfsStatus::from_proto(&call_lfs(lane0, OP_LFS_STATUS, &[], 5_000).unwrap()).unwrap();
-    let st1 = LfsStatus::from_proto(&call_lfs(lane1, OP_LFS_STATUS, &[], 5_000).unwrap()).unwrap();
+    let st0 = LfsStatus::from_capnp(&call_lfs(lane0, OP_LFS_STATUS, &[], 5_000).unwrap()).unwrap();
+    let st1 = LfsStatus::from_capnp(&call_lfs(lane1, OP_LFS_STATUS, &[], 5_000).unwrap()).unwrap();
     assert!(st0.owned_shards.contains(&0));
     assert!(!st0.owned_shards.contains(&1));
     assert!(st1.owned_shards.contains(&1));
@@ -996,7 +996,7 @@ fn two_lfsnodes_four_lanes_eight_shards_concurrent_and_failover() {
     // Verify all 4 lanes on both lfsnodes own their expected shard.
     for lane in 0..4usize {
         let st1 =
-            LfsStatus::from_proto(&call_lfs(lfs1_addrs[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
+            LfsStatus::from_capnp(&call_lfs(lfs1_addrs[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
                 .unwrap();
         assert!(
             st1.owned_shards.contains(&(lane as u64)),
@@ -1004,7 +1004,7 @@ fn two_lfsnodes_four_lanes_eight_shards_concurrent_and_failover() {
             st1.owned_shards
         );
         let st2 =
-            LfsStatus::from_proto(&call_lfs(lfs2_addrs[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
+            LfsStatus::from_capnp(&call_lfs(lfs2_addrs[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
                 .unwrap();
         assert!(
             st2.owned_shards.contains(&((lane + 4) as u64)),
@@ -1440,7 +1440,7 @@ fn bidirectional_cross_lane_forward_no_deadlock() {
                     shard_id: 1,
                     inode: sub_root,
                 };
-                (r.op(), r.to_proto())
+                (r.op(), r.to_capnp())
             })
             .collect();
         handles.push(thread::spawn(move || {
@@ -1455,7 +1455,7 @@ fn bidirectional_cross_lane_forward_no_deadlock() {
                     shard_id: 0,
                     inode: 1,
                 };
-                (r.op(), r.to_proto())
+                (r.op(), r.to_capnp())
             })
             .collect();
         handles.push(thread::spawn(move || {
@@ -1697,7 +1697,7 @@ fn lfsnode_restart_with_changed_lane_count() {
 
     // Verify each of the 4 lanes owns its expected shard.
     for lane in 0..4usize {
-        let st = LfsStatus::from_proto(&call_lfs(addrs_4[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
+        let st = LfsStatus::from_capnp(&call_lfs(addrs_4[lane], OP_LFS_STATUS, &[], 5_000).unwrap())
             .unwrap();
         assert!(
             st.owned_shards.contains(&(lane as u64)),

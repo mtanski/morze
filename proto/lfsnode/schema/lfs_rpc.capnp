@@ -1,0 +1,301 @@
+@0xb1c2d3e4f5a60718;
+
+# Unpacked Cap'n Proto schema for lfsnode per-op RPC wire payloads.
+# Append-only field numbering (@0, @1, ...) guarantees forward and backward compatibility.
+
+enum InodeKind {
+  dir @0;
+  file @1;
+}
+
+enum AppendCommitMode {
+  perFlush @0;
+  onSealOrRollover @1;
+}
+
+enum CompressionMode {
+  none @0;
+  lz4 @1;
+  zstd @2;
+}
+
+struct WriteMode {
+  union {
+    rollingAppend @0 :UInt64; # target_chunk_bytes
+    tailAppend @1 :UInt64;    # max_chunk_bytes
+  }
+}
+
+struct FsProtectionSpec {
+  union {
+    replicate @0 :Replicate;
+    ec @1 :Ec;
+    compose @2 :Compose;
+  }
+
+  struct Replicate {
+    n @0 :UInt8;
+    w @1 :UInt8;
+  }
+
+  struct Ec {
+    k @0 :UInt8;
+    m @1 :UInt8;
+    stripeUnit @2 :UInt32;
+  }
+
+  struct Compose {
+    tail @0 :FsProtectionSpec;
+    body @1 :FsProtectionSpec;
+  }
+}
+
+struct DirSettings {
+  hasPoolId @0 :Bool;
+  poolId @1 :UInt32;
+  defaultProtection @2 :FsProtectionSpec;
+  defaultWriteMode @3 :WriteMode;
+  hasCommitMode @4 :Bool;
+  commitMode @5 :AppendCommitMode;
+  hasCompression @6 :Bool;
+  compression @7 :CompressionMode;
+  hasSplitThreshold @8 :Bool;
+  splitThreshold @9 :UInt64;
+  hasMergeThreshold @10 :Bool;
+  mergeThreshold @11 :UInt64;
+}
+
+struct ResolvedDirSettings {
+  hasPoolId @0 :Bool;
+  poolId @1 :UInt32;
+  defaultProtection @2 :FsProtectionSpec;
+  defaultWriteMode @3 :WriteMode;
+  commitMode @4 :AppendCommitMode;
+  compression @5 :CompressionMode;
+  hasSplitThreshold @6 :Bool;
+  splitThreshold @7 :UInt64;
+  hasMergeThreshold @8 :Bool;
+  mergeThreshold @9 :UInt64;
+}
+
+struct XattrEntry {
+  key @0 :Text;
+  value @1 :Data;
+}
+
+struct InodeMeta {
+  uid @0 :UInt32;
+  gid @1 :UInt32;
+  mode @2 :UInt16;
+  size @3 :UInt64;
+  ctimeMs @4 :UInt64;
+  mtimeMs @5 :UInt64;
+  xattrs @6 :List(XattrEntry);
+}
+
+struct FileExtent {
+  fileOffset @0 :UInt64;
+  len @1 :UInt64;
+  poolId @2 :UInt32;
+  chunkId @3 :Data; # 16 bytes
+  chunkOffset @4 :UInt64;
+  protection @5 :FsProtectionSpec;
+  sealed @6 :Bool;
+}
+
+struct DirEntry {
+  union {
+    inode @0 :UInt64;
+    delegation @1 :Delegation;
+  }
+
+  struct Delegation {
+    childShard @0 :UInt64;
+    childRootInode @1 :UInt64;
+  }
+}
+
+struct NamedDirEntry {
+  name @0 :Text;
+  entry @1 :DirEntry;
+}
+
+struct SubtreeDirEntry {
+  parent @0 :UInt64;
+  name @1 :Text;
+  entry @2 :DirEntry;
+}
+
+struct Inode {
+  id @0 :UInt64;
+  hasParent @1 :Bool;
+  parent @2 :UInt64;
+  kind @3 :InodeKind;
+  meta @4 :InodeMeta;
+  settings @5 :DirSettings;
+  extents @6 :List(FileExtent);
+}
+
+struct SubtreeSnapshot {
+  childShard @0 :UInt64;
+  childRootInode @1 :UInt64;
+  inodes @2 :List(Inode);
+  dirEntries @3 :List(SubtreeDirEntry);
+  chunksToGc @4 :List(Data);
+}
+
+struct LfsStatus {
+  nodeId @0 :UInt64;
+  addr @1 :Text;
+  ownedShards @2 :List(UInt64);
+  protocolVersion @3 :UInt32;
+}
+
+# ---------------------------------------------------------------------------
+# Per-op request messages
+# ---------------------------------------------------------------------------
+
+struct LookupReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+}
+
+struct StatReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+}
+
+struct ReaddirReq {
+  shardId @0 :UInt64;
+  dir @1 :UInt64;
+}
+
+struct MkdirReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+  meta @3 :InodeMeta;
+  settings @4 :DirSettings;
+}
+
+struct CreateReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+  meta @3 :InodeMeta;
+  nowMs @4 :UInt64;
+}
+
+struct NameReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+}
+
+struct RenameReq {
+  shardId @0 :UInt64;
+  oldParent @1 :UInt64;
+  oldName @2 :Text;
+  newParent @3 :UInt64;
+  newName @4 :Text;
+}
+
+struct SetPermsReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+  uid @2 :UInt32;
+  gid @3 :UInt32;
+  mode @4 :UInt32;
+  mtimeMs @5 :UInt64;
+}
+
+struct SetDirSettingsReq {
+  shardId @0 :UInt64;
+  dir @1 :UInt64;
+  settings @2 :DirSettings;
+}
+
+struct GetDirSettingsReq {
+  shardId @0 :UInt64;
+  dir @1 :UInt64;
+}
+
+struct CommitRollingReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+  extent @2 :FileExtent;
+  mtimeMs @3 :UInt64;
+}
+
+struct CommitTailReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+  newSize @2 :UInt64;
+  mtimeMs @3 :UInt64;
+}
+
+struct SealFileReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+  mtimeMs @2 :UInt64;
+}
+
+struct ReplaceExtentsReq {
+  shardId @0 :UInt64;
+  inode @1 :UInt64;
+  expectedExtentsLen @2 :UInt64;
+  newExtents @3 :List(FileExtent);
+  nowMs @4 :UInt64;
+}
+
+struct CheckpointReq {
+  shardId @0 :UInt64;
+}
+
+struct SplitSubtreeReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+  childShardId @3 :UInt64;
+}
+
+struct PrepareMergeReq {
+  shardId @0 :UInt64;
+  parentShardId @1 :UInt64;
+}
+
+struct CompleteMergeReq {
+  shardId @0 :UInt64;
+  parent @1 :UInt64;
+  name @2 :Text;
+  snapshot @3 :SubtreeSnapshot;
+}
+
+# ---------------------------------------------------------------------------
+# Per-op response messages
+# ---------------------------------------------------------------------------
+
+struct LookupResp {
+  entry @0 :DirEntry;
+}
+
+struct ReaddirResp {
+  entries @0 :List(NamedDirEntry);
+}
+
+struct InodeIdResp {
+  inode @0 :UInt64;
+}
+
+struct ChunkListResp {
+  chunks @0 :List(Data);
+}
+
+struct ExtentListResp {
+  extents @0 :List(FileExtent);
+}
+
+struct CheckpointResp {
+  chunkId @0 :Data;
+}

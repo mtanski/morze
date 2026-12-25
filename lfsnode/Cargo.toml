@@ -16,7 +16,6 @@ morze-lfs-proto = { path = "../proto/lfsnode" }
 morze-log = { path = "../blocks/log" }
 morze-lsm = { path = "../blocks/lsm" }
 morze-snode-client = { path = "../client/snode" }
-prost = "0.11"
 reactor = { path = "../reactor" }
 rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
