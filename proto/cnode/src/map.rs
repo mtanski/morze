@@ -185,6 +185,8 @@ pub struct PoolPolicy {
     pub max_bytes: Option<u64>,
     #[serde(default)]
     pub domain_constraints: Vec<DomainConstraint>,
+    #[serde(default)]
+    pub is_meta: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,17 +197,47 @@ pub struct Pool {
     pub pg_count: u64,
 }
 
+mod acting_overrides_serde {
+    use super::{DeviceId, PgId, PoolId};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        value: &BTreeMap<(PoolId, PgId), Vec<DeviceId>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let items: Vec<(PoolId, PgId, &Vec<DeviceId>)> = value
+            .iter()
+            .map(|((pool_id, pg_id), devs)| (*pool_id, *pg_id, devs))
+            .collect();
+        items.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(PoolId, PgId), Vec<DeviceId>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let items = Vec::<(PoolId, PgId, Vec<DeviceId>)>::deserialize(deserializer)?;
+        Ok(items
+            .into_iter()
+            .map(|(pool_id, pg_id, devs)| ((pool_id, pg_id), devs))
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMap {
     pub cluster_uuid: u128,
     pub map_epoch: MapEpoch,
     pub nodes: BTreeMap<NodeId, NodeRecord>,
     pub pools: BTreeMap<PoolId, Pool>,
+    #[serde(default, with = "acting_overrides_serde")]
     pub acting_overrides: BTreeMap<(PoolId, PgId), Vec<DeviceId>>,
-    #[serde(default)]
-    pub kv: BTreeMap<String, crate::kv::KvEntry>,
-    #[serde(default)]
-    pub leases: BTreeMap<String, crate::kv::LeaseRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +287,11 @@ pub enum CnodeCommand {
         lease_until_ms: u64,
         now_ms: u64,
     },
+    ReleaseLease {
+        key: String,
+        owner: NodeId,
+        lease_epoch: u64,
+    },
     KvTxn {
         compares: Vec<crate::kv::KvCompare>,
         ops: Vec<crate::kv::KvOp>,
@@ -293,6 +330,27 @@ pub enum MapError {
     TxnFailed(String),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("protobuf decode error: {0}")]
+    ProtoDecode(String),
+}
+
+impl MapError {
+    /// Map this error to a structured `cnode` wire status code.
+    pub fn wire_code(&self) -> u16 {
+        match self {
+            MapError::NodeNotFound(_) => crate::wire::CODE_NODE_NOT_FOUND,
+            MapError::DeviceNotFound { .. } => crate::wire::CODE_DEVICE_NOT_FOUND,
+            MapError::PoolExists(_) => crate::wire::CODE_POOL_EXISTS,
+            MapError::PoolNotFound(_) => crate::wire::CODE_POOL_NOT_FOUND,
+            MapError::InvalidPgCount(_)
+            | MapError::InvalidProtection(_)
+            | MapError::DefaultProtectionNotAllowed
+            | MapError::InvalidDomainConstraint(_) => crate::wire::CODE_INVALID_ARG,
+            MapError::LeaseHeld { .. } => crate::wire::CODE_LEASE_HELD,
+            MapError::TxnFailed(_) => crate::wire::CODE_TXN_FAILED,
+            MapError::Serde(_) | MapError::ProtoDecode(_) => crate::wire::CODE_INVALID_REQ,
+        }
+    }
 }
 
 impl ClusterMap {
@@ -303,215 +361,14 @@ impl ClusterMap {
             nodes: BTreeMap::new(),
             pools: BTreeMap::new(),
             acting_overrides: BTreeMap::new(),
-            kv: BTreeMap::new(),
-            leases: BTreeMap::new(),
         }
     }
 
     pub fn apply(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, MapError> {
-        let mut changed = false;
-
-        match cmd {
-            CnodeCommand::RegisterNode {
-                node_id,
-                addr,
-                failure_domain,
-                devices,
-                lease_until_ms,
-            } => {
-                if let Some(existing) = self.nodes.get_mut(&node_id) {
-                    if existing.addr != addr {
-                        existing.addr = addr;
-                        changed = true;
-                    }
-                    if existing.failure_domain != failure_domain {
-                        existing.failure_domain = failure_domain;
-                        changed = true;
-                    }
-                    if existing.state == NodeState::Down {
-                        existing.state = NodeState::Up;
-                        changed = true;
-                    }
-                    existing.lease_until_ms = lease_until_ms;
-
-                    let mut merged_devices = BTreeMap::new();
-                    for mut dev in devices {
-                        if let Some(prev) = existing.devices.get(&dev.device_id) {
-                            if matches!(prev.state, DeviceState::Out | DeviceState::Degraded) {
-                                dev.state = prev.state;
-                            }
-                            dev.used_bytes = prev.used_bytes;
-                            if *prev != dev {
-                                changed = true;
-                            }
-                        } else {
-                            changed = true;
-                        }
-                        merged_devices.insert(dev.device_id, dev);
-                    }
-                    if merged_devices.len() != existing.devices.len() {
-                        changed = true;
-                    }
-                    existing.devices = merged_devices;
-                } else {
-                    let device_map = devices
-                        .into_iter()
-                        .map(|d| (d.device_id, d))
-                        .collect::<BTreeMap<_, _>>();
-                    let record = NodeRecord {
-                        node_id,
-                        addr,
-                        failure_domain,
-                        state: NodeState::Up,
-                        lease_until_ms,
-                        devices: device_map,
-                    };
-                    self.nodes.insert(node_id, record);
-                    changed = true;
-                }
-            }
-            CnodeCommand::Heartbeat {
-                node_id,
-                lease_until_ms,
-                device_used,
-            } => {
-                let node = self
-                    .nodes
-                    .get_mut(&node_id)
-                    .ok_or(MapError::NodeNotFound(node_id))?;
-                if node.state == NodeState::Down {
-                    node.state = NodeState::Up;
-                    changed = true;
-                }
-                node.lease_until_ms = lease_until_ms;
-                for (device_id, used_bytes) in device_used {
-                    if let Some(dev) = node.devices.get_mut(&device_id) {
-                        dev.used_bytes = used_bytes;
-                    }
-                }
-                // Routine heartbeats do NOT bump map_epoch unless state flipped Down -> Up.
-            }
-            CnodeCommand::ExpireLeases { now_ms } => {
-                for node in self.nodes.values_mut() {
-                    if node.state == NodeState::Up && node.lease_until_ms <= now_ms {
-                        node.state = NodeState::Down;
-                        changed = true;
-                    }
-                }
-                if crate::kv::expire_leases(&mut self.leases, now_ms) {
-                    changed = true;
-                }
-            }
-            CnodeCommand::SetNodeState { node_id, state } => {
-                let node = self
-                    .nodes
-                    .get_mut(&node_id)
-                    .ok_or(MapError::NodeNotFound(node_id))?;
-                if node.state != state {
-                    node.state = state;
-                    changed = true;
-                }
-            }
-            CnodeCommand::SetDeviceState {
-                node_id,
-                device_id,
-                state,
-            } => {
-                let node = self
-                    .nodes
-                    .get_mut(&node_id)
-                    .ok_or(MapError::NodeNotFound(node_id))?;
-                let dev = node
-                    .devices
-                    .get_mut(&device_id)
-                    .ok_or(MapError::DeviceNotFound { node_id, device_id })?;
-                if dev.state != state {
-                    dev.state = state;
-                    changed = true;
-                }
-            }
-            CnodeCommand::CreatePool {
-                pool_id,
-                name,
-                policy,
-                pg_count,
-            } => {
-                if self.pools.contains_key(&pool_id) {
-                    return Err(MapError::PoolExists(pool_id));
-                }
-                if pg_count == 0 || !pg_count.is_power_of_two() {
-                    return Err(MapError::InvalidPgCount(pg_count));
-                }
-                policy.default_protection.validate()?;
-                for spec in &policy.allowed_protections {
-                    spec.validate()?;
-                }
-                for constraint in &policy.domain_constraints {
-                    constraint
-                        .validate()
-                        .map_err(|e| MapError::InvalidDomainConstraint(e.to_string()))?;
-                }
-                if !policy.allowed_protections.is_empty()
-                    && !policy
-                        .allowed_protections
-                        .contains(&policy.default_protection)
-                {
-                    return Err(MapError::DefaultProtectionNotAllowed);
-                }
-                self.pools.insert(
-                    pool_id,
-                    Pool {
-                        pool_id,
-                        name,
-                        policy,
-                        pg_count,
-                    },
-                );
-                changed = true;
-            }
-            CnodeCommand::SetActingOverride {
-                pool_id,
-                pg_id,
-                devices,
-            } => {
-                if !self.pools.contains_key(&pool_id) {
-                    return Err(MapError::PoolNotFound(pool_id));
-                }
-                self.acting_overrides.insert((pool_id, pg_id), devices);
-                changed = true;
-            }
-            CnodeCommand::ClearActingOverride { pool_id, pg_id } => {
-                if self.acting_overrides.remove(&(pool_id, pg_id)).is_some() {
-                    changed = true;
-                }
-            }
-            CnodeCommand::AcquireLease {
-                key,
-                owner,
-                lease_until_ms,
-                now_ms,
-            } => {
-                // Leases and KV transactions do not alter cluster topology or
-                // placement, so they must not bump map_epoch (which fences
-                // in-flight snode writes).
-                let _ = crate::kv::acquire_lease(
-                    &mut self.leases,
-                    key,
-                    owner,
-                    lease_until_ms,
-                    now_ms,
-                )?;
-            }
-            CnodeCommand::KvTxn { compares, ops } => {
-                let _ = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
-            }
-            CnodeCommand::NoOp => {}
-        }
-
-        if changed {
-            self.map_epoch += 1;
-        }
-        Ok(self.map_epoch)
+        let mut state = crate::state::CnodeState::from_map(std::mem::replace(self, Self::new(0)));
+        let res = state.apply(cmd);
+        *self = state.map;
+        res
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>, MapError> {
@@ -560,6 +417,7 @@ mod tests {
             ],
             max_bytes: None,
             domain_constraints: Vec::new(),
+            is_meta: false,
         }
     }
 
@@ -710,10 +568,17 @@ mod tests {
             pg_count: 16,
         })
         .unwrap();
+        map.apply(CnodeCommand::SetActingOverride {
+            pool_id: 1,
+            pg_id: 2,
+            devices: vec![10, 11],
+        })
+        .unwrap();
 
         let bytes = map.to_json().unwrap();
         let decoded = ClusterMap::from_json(&bytes).unwrap();
         assert_eq!(decoded, map);
+        assert_eq!(decoded.acting_overrides[&(1, 2)], vec![10, 11]);
     }
 
     #[test]

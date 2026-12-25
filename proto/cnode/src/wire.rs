@@ -15,8 +15,21 @@ pub const OP_PROPOSE: u8 = 0x31;
 pub const OP_GET_MAP: u8 = 0x32;
 /// Fetch the current JSON-encoded `CnodeStatus`.
 pub const OP_STATUS: u8 = 0x33;
-/// Propose a `ConfChangeV2` (`ConfChangeReq` JSON) on the leader.
+/// Propose a `ConfChangeV2` (`ConfChangeReq` Protobuf) on the leader.
 pub const OP_CONF_CHANGE: u8 = 0x34;
+/// Fetch a single KV entry by key (`KvGetReq` -> `KvGetResp` Protobuf).
+pub const OP_KV_GET: u8 = 0x35;
+/// List KV entries matching a prefix (`KvListReq` -> `KvListResp` Protobuf).
+pub const OP_KV_LIST: u8 = 0x36;
+/// Fetch a single lease record by key (`LeaseGetReq` -> `LeaseGetResp` Protobuf).
+pub const OP_LEASE_GET: u8 = 0x37;
+/// List lease records matching a prefix (`LeaseListReq` -> `LeaseListResp` Protobuf).
+pub const OP_LEASE_LIST: u8 = 0x38;
+
+/// Wire protocol version shared across morze services and clients.
+pub const MORZE_PROTOCOL_VERSION: u32 = 1;
+/// Error code returned when a peer's protocol version does not match.
+pub const CODE_VERSION_MISMATCH: u16 = 0x000F;
 
 /// Error code returned when a mutating RPC hits a follower or candidate.
 /// The error message carries the leader address if known (empty string otherwise).
@@ -25,6 +38,15 @@ pub const CODE_NOT_LEADER: u16 = 0x0010;
 pub const CODE_INVALID_REQ: u16 = 0x0011;
 /// Error code returned when Raft or state-machine application fails.
 pub const CODE_RAFT_ERR: u16 = 0x0012;
+
+/// Structured state-machine error codes.
+pub const CODE_NODE_NOT_FOUND: u16 = 0x0020;
+pub const CODE_DEVICE_NOT_FOUND: u16 = 0x0021;
+pub const CODE_POOL_EXISTS: u16 = 0x0022;
+pub const CODE_POOL_NOT_FOUND: u16 = 0x0023;
+pub const CODE_INVALID_ARG: u16 = 0x0024;
+pub const CODE_LEASE_HELD: u16 = 0x0025;
+pub const CODE_TXN_FAILED: u16 = 0x0026;
 
 /// One peer entry in a cluster `Anchor` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +87,10 @@ impl Anchor {
     }
 }
 
+fn default_protocol_version() -> u32 {
+    MORZE_PROTOCOL_VERSION
+}
+
 /// Status snapshot returned by `OP_STATUS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CnodeStatus {
@@ -78,6 +104,8 @@ pub struct CnodeStatus {
     pub map_epoch: u64,
     pub nodes: usize,
     pub pools: usize,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 /// JSON request payload for `OP_CONF_CHANGE`.

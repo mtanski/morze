@@ -1,0 +1,264 @@
+//! Combined Raft-replicated control-plane state (`ClusterMap` + KV + leases).
+//!
+//! `ClusterMap` holds only cluster topology (nodes, devices, pools, acting
+//! overrides) and is served on `OP_GET_MAP`. `CnodeState` adds the generic KV
+//! store and lease table for Raft state-machine execution and snapshots.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::kv::{KvEntry, LeaseRecord};
+use crate::map::{
+    ClusterMap, CnodeCommand, DeviceState, MapEpoch, MapError, NodeRecord, NodeState, Pool,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CnodeState {
+    pub map: ClusterMap,
+    #[serde(default)]
+    pub kv: BTreeMap<String, KvEntry>,
+    #[serde(default)]
+    pub leases: BTreeMap<String, LeaseRecord>,
+}
+
+impl CnodeState {
+    pub fn new(cluster_uuid: u128) -> Self {
+        Self {
+            map: ClusterMap::new(cluster_uuid),
+            kv: BTreeMap::new(),
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_map(map: ClusterMap) -> Self {
+        Self {
+            map,
+            kv: BTreeMap::new(),
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn apply(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, MapError> {
+        let mut topology_changed = false;
+
+        match cmd {
+            CnodeCommand::RegisterNode {
+                node_id,
+                addr,
+                failure_domain,
+                devices,
+                lease_until_ms,
+            } => {
+                if let Some(existing) = self.map.nodes.get_mut(&node_id) {
+                    if existing.addr != addr {
+                        existing.addr = addr;
+                        topology_changed = true;
+                    }
+                    if existing.failure_domain != failure_domain {
+                        existing.failure_domain = failure_domain;
+                        topology_changed = true;
+                    }
+                    if existing.state == NodeState::Down {
+                        existing.state = NodeState::Up;
+                        topology_changed = true;
+                    }
+                    existing.lease_until_ms = lease_until_ms;
+
+                    let mut merged_devices = BTreeMap::new();
+                    for mut dev in devices {
+                        if let Some(prev) = existing.devices.get(&dev.device_id) {
+                            if matches!(prev.state, DeviceState::Out | DeviceState::Degraded) {
+                                dev.state = prev.state;
+                            }
+                            dev.used_bytes = prev.used_bytes;
+                            if *prev != dev {
+                                topology_changed = true;
+                            }
+                        } else {
+                            topology_changed = true;
+                        }
+                        merged_devices.insert(dev.device_id, dev);
+                    }
+                    if merged_devices.len() != existing.devices.len() {
+                        topology_changed = true;
+                    }
+                    existing.devices = merged_devices;
+                } else {
+                    let device_map = devices
+                        .into_iter()
+                        .map(|d| (d.device_id, d))
+                        .collect::<BTreeMap<_, _>>();
+                    let record = NodeRecord {
+                        node_id,
+                        addr,
+                        failure_domain,
+                        state: NodeState::Up,
+                        lease_until_ms,
+                        devices: device_map,
+                    };
+                    self.map.nodes.insert(node_id, record);
+                    topology_changed = true;
+                }
+            }
+            CnodeCommand::Heartbeat {
+                node_id,
+                lease_until_ms,
+                device_used,
+            } => {
+                let node = self
+                    .map
+                    .nodes
+                    .get_mut(&node_id)
+                    .ok_or(MapError::NodeNotFound(node_id))?;
+                if node.state == NodeState::Down {
+                    node.state = NodeState::Up;
+                    topology_changed = true;
+                }
+                node.lease_until_ms = lease_until_ms;
+                for (device_id, used_bytes) in device_used {
+                    if let Some(dev) = node.devices.get_mut(&device_id) {
+                        dev.used_bytes = used_bytes;
+                    }
+                }
+                // Routine heartbeats do NOT bump map_epoch unless state flipped Down -> Up.
+            }
+            CnodeCommand::ExpireLeases { now_ms } => {
+                for node in self.map.nodes.values_mut() {
+                    if node.state == NodeState::Up && node.lease_until_ms <= now_ms {
+                        node.state = NodeState::Down;
+                        topology_changed = true;
+                    }
+                }
+                // KV lease expiry does NOT alter cluster topology or placement,
+                // so it must NOT bump map_epoch (which fences in-flight snode writes).
+                let _ = crate::kv::expire_leases(&mut self.leases, now_ms);
+            }
+            CnodeCommand::SetNodeState { node_id, state } => {
+                let node = self
+                    .map
+                    .nodes
+                    .get_mut(&node_id)
+                    .ok_or(MapError::NodeNotFound(node_id))?;
+                if node.state != state {
+                    node.state = state;
+                    topology_changed = true;
+                }
+            }
+            CnodeCommand::SetDeviceState {
+                node_id,
+                device_id,
+                state,
+            } => {
+                let node = self
+                    .map
+                    .nodes
+                    .get_mut(&node_id)
+                    .ok_or(MapError::NodeNotFound(node_id))?;
+                let dev = node
+                    .devices
+                    .get_mut(&device_id)
+                    .ok_or(MapError::DeviceNotFound { node_id, device_id })?;
+                if dev.state != state {
+                    dev.state = state;
+                    topology_changed = true;
+                }
+            }
+            CnodeCommand::CreatePool {
+                pool_id,
+                name,
+                policy,
+                pg_count,
+            } => {
+                if self.map.pools.contains_key(&pool_id) {
+                    return Err(MapError::PoolExists(pool_id));
+                }
+                if pg_count == 0 || !pg_count.is_power_of_two() {
+                    return Err(MapError::InvalidPgCount(pg_count));
+                }
+                policy.default_protection.validate()?;
+                for spec in &policy.allowed_protections {
+                    spec.validate()?;
+                }
+                for constraint in &policy.domain_constraints {
+                    constraint
+                        .validate()
+                        .map_err(|e| MapError::InvalidDomainConstraint(e.to_string()))?;
+                }
+                if !policy.allowed_protections.is_empty()
+                    && !policy
+                        .allowed_protections
+                        .contains(&policy.default_protection)
+                {
+                    return Err(MapError::DefaultProtectionNotAllowed);
+                }
+                self.map.pools.insert(
+                    pool_id,
+                    Pool {
+                        pool_id,
+                        name,
+                        policy,
+                        pg_count,
+                    },
+                );
+                topology_changed = true;
+            }
+            CnodeCommand::SetActingOverride {
+                pool_id,
+                pg_id,
+                devices,
+            } => {
+                if !self.map.pools.contains_key(&pool_id) {
+                    return Err(MapError::PoolNotFound(pool_id));
+                }
+                self.map.acting_overrides.insert((pool_id, pg_id), devices);
+                topology_changed = true;
+            }
+            CnodeCommand::ClearActingOverride { pool_id, pg_id } => {
+                if self.map.acting_overrides.remove(&(pool_id, pg_id)).is_some() {
+                    topology_changed = true;
+                }
+            }
+            CnodeCommand::AcquireLease {
+                key,
+                owner,
+                lease_until_ms,
+                now_ms,
+            } => {
+                // Leases and KV transactions do not alter cluster topology or
+                // placement, so they must not bump map_epoch.
+                let _ = crate::kv::acquire_lease(
+                    &mut self.leases,
+                    key,
+                    owner,
+                    lease_until_ms,
+                    now_ms,
+                )?;
+            }
+            CnodeCommand::ReleaseLease {
+                key,
+                owner,
+                lease_epoch,
+            } => {
+                let _ = crate::kv::release_lease(&mut self.leases, &key, owner, lease_epoch);
+            }
+            CnodeCommand::KvTxn { compares, ops } => {
+                let _ = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
+            }
+            CnodeCommand::NoOp => {}
+        }
+
+        if topology_changed {
+            self.map.map_epoch += 1;
+        }
+        Ok(self.map.map_epoch)
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, MapError> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, MapError> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+}

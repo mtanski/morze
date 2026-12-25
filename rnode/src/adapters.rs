@@ -4,9 +4,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use cnode::wire::Anchor;
-use cnode::{ChunkId, ClusterMap, CnodeCommand, DeviceId, MapEpoch, PoolId};
-use morze_cnode_client::CnodeClient;
+use cnode::wire::{Anchor, CODE_LEASE_HELD, CODE_TXN_FAILED};
+use cnode::{
+    ChunkId, ClusterMap, CnodeCommand, DeviceId, KvEntry, LeaseRecord, MapEpoch, MapError, PoolId,
+};
+use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_snode_client::SnodeClient;
 
 use crate::queue::{RepairCoord, RepairError};
@@ -61,14 +63,56 @@ impl RepairCoord for CnodeRepairCoord {
             .client
             .borrow_mut()
             .propose(&cmd)
-            .map_err(|e| RepairError::Execution(format!("cnode propose failed: {e}")))?;
-        // Refresh cached ClusterMap so subsequent lease epoch reads and KV compares see committed state.
+            .map_err(|e| match e {
+                CnodeClientError::Rpc {
+                    code: CODE_LEASE_HELD,
+                    ..
+                } => RepairError::Map(MapError::LeaseHeld {
+                    key: String::new(),
+                    holder: 0,
+                    until_ms: 0,
+                }),
+                CnodeClientError::Rpc {
+                    code: CODE_TXN_FAILED,
+                    message,
+                } => RepairError::Map(MapError::TxnFailed(message)),
+                other => RepairError::Execution(format!("cnode propose failed: {other}")),
+            })?;
+        // Refresh cached ClusterMap so subsequent topology reads see committed state.
         self.map = self
             .client
             .borrow_mut()
             .get_map(0)
             .map_err(|e| RepairError::Execution(format!("cnode get_map after propose failed: {e}")))?;
         Ok(epoch)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<KvEntry>, RepairError> {
+        self.client
+            .borrow_mut()
+            .kv_get(key)
+            .map_err(|e| RepairError::Execution(format!("cnode kv_get failed: {e}")))
+    }
+
+    fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, RepairError> {
+        self.client
+            .borrow_mut()
+            .kv_list(prefix)
+            .map_err(|e| RepairError::Execution(format!("cnode kv_list failed: {e}")))
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<LeaseRecord>, RepairError> {
+        self.client
+            .borrow_mut()
+            .lease_get(key)
+            .map_err(|e| RepairError::Execution(format!("cnode lease_get failed: {e}")))
+    }
+
+    fn lease_list(&self, prefix: &str) -> Result<BTreeMap<String, LeaseRecord>, RepairError> {
+        self.client
+            .borrow_mut()
+            .lease_list(prefix)
+            .map_err(|e| RepairError::Execution(format!("cnode lease_list failed: {e}")))
     }
 }
 

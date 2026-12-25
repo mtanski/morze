@@ -16,12 +16,12 @@ use rnode::{
 };
 
 struct SimCoord {
-    map: ClusterMap,
+    state: cnode::CnodeState,
 }
 
 impl SimCoord {
     fn new(node_count: u64, devices_per_node: u64) -> Self {
-        let mut map = ClusterMap::new(1);
+        let mut state = cnode::CnodeState::new(1);
         let mut dev_id = 1u64;
         for n in 1..=node_count {
             let mut devices = Vec::new();
@@ -41,19 +41,20 @@ impl SimCoord {
                 });
                 dev_id += 1;
             }
-            map.apply(CnodeCommand::RegisterNode {
-                node_id: n,
-                addr: format!("127.0.0.1:{}", 5000 + n),
-                failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{n}"))]),
-                devices,
-                lease_until_ms: 100_000,
-            })
-            .unwrap();
+            state
+                .apply(CnodeCommand::RegisterNode {
+                    node_id: n,
+                    addr: format!("127.0.0.1:{}", 5000 + n),
+                    failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{n}"))]),
+                    devices,
+                    lease_until_ms: 100_000,
+                })
+                .unwrap();
         }
-        Self { map }
+        Self { state }
     }
     fn add_pool(&mut self, pool_id: PoolId, name: &str, pg_count: u64, protection: ProtectionSpec) {
-        self.map
+        self.state
             .apply(CnodeCommand::CreatePool {
                 pool_id,
                 name: name.to_string(),
@@ -66,6 +67,7 @@ impl SimCoord {
                     allowed_protections: vec![protection],
                     max_bytes: None,
                     domain_constraints: Vec::new(),
+                    is_meta: false,
                 },
             })
             .unwrap();
@@ -74,11 +76,39 @@ impl SimCoord {
 
 impl RepairCoord for SimCoord {
     fn get_map(&self) -> &ClusterMap {
-        &self.map
+        &self.state.map
     }
 
     fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
-        Ok(self.map.apply(cmd)?)
+        Ok(self.state.apply(cmd)?)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, RepairError> {
+        Ok(self.state.kv.get(key).cloned())
+    }
+
+    fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, cnode::KvEntry>, RepairError> {
+        Ok(self
+            .state
+            .kv
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, RepairError> {
+        Ok(self.state.leases.get(key).cloned())
+    }
+
+    fn lease_list(&self, prefix: &str) -> Result<BTreeMap<String, cnode::LeaseRecord>, RepairError> {
+        Ok(self
+            .state
+            .leases
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -192,7 +222,7 @@ fn priority_ordering_and_dynamic_escalation() {
     )
     .unwrap();
 
-    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    let ordered = list_jobs_by_priority(&coord).unwrap();
     assert_eq!(ordered[0].0.job_id, "rep-job");
     assert_eq!(ordered[1].0.job_id, "ec-job");
 
@@ -213,7 +243,7 @@ fn priority_ordering_and_dynamic_escalation() {
     )
     .unwrap();
 
-    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    let ordered = list_jobs_by_priority(&coord).unwrap();
     assert_eq!(ordered[0].0.job_id, "ec-job");
     assert_eq!(ordered[0].0.surviving_shards, 8);
     assert_eq!(ordered[1].0.job_id, "rep-job");
@@ -337,9 +367,8 @@ fn worker_crash_lease_expiry_takeover_and_zombie_fencing() {
     assert_eq!(done.assigned_worker, Some(20));
     assert_eq!(done.lease_epoch, 2);
     let lease = coord
-        .get_map()
-        .leases
-        .get(&job_lease_key("job-1"))
+        .lease_get(&job_lease_key("job-1"))
+        .unwrap()
         .unwrap();
     assert!(lease.owner.is_none());
 }
@@ -380,7 +409,7 @@ fn unrecoverable_job_is_quarantined_without_spin_looping() {
         .unwrap()
         .is_none());
 
-    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    let ordered = list_jobs_by_priority(&coord).unwrap();
     assert_eq!(ordered.len(), 1);
     assert_eq!(ordered[0].0.job_id, "lost-ec");
     assert!(ordered[0].1.is_none());
@@ -571,7 +600,7 @@ fn multi_pool_isolation_filters_claims_and_store_ops() {
         .is_none());
 
     // Pool-2 job remains Pending until a pool-2 worker claims it.
-    let ordered = list_jobs_by_priority(coord.get_map()).unwrap();
+    let ordered = list_jobs_by_priority(&coord).unwrap();
     let p2 = ordered.iter().find(|(j, _)| j.job_id == "job-pool-2").unwrap();
     assert_eq!(p2.0.status, RepairStatus::Pending);
 }
@@ -1005,4 +1034,110 @@ fn ec_repair_places_reconstructed_shard_at_placement_position() {
             spare.device_id
         );
     }
+}
+
+#[test]
+fn gc_completed_jobs_removes_only_expired_completed() {
+    let mut coord = SimCoord::new(3, 1);
+    let rep3 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    coord.add_pool(1, "data", 4, rep3);
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "old-done".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 0,
+            failed_devices: vec![1],
+            protection: rep3,
+        },
+        2,
+        100,
+        false,
+        100,
+    )
+    .unwrap();
+    let j = claim_next_job(&mut coord, 10, 100, 500, None, false)
+        .unwrap()
+        .unwrap();
+    complete_job(&mut coord, &j.job_id, j.lease_epoch, 1).unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "recent-done".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 1,
+            failed_devices: vec![1],
+            protection: rep3,
+        },
+        2,
+        100,
+        false,
+        900,
+    )
+    .unwrap();
+    let j2 = claim_next_job(&mut coord, 10, 900, 500, None, false)
+        .unwrap()
+        .unwrap();
+    complete_job(&mut coord, &j2.job_id, j2.lease_epoch, 1).unwrap();
+
+    enqueue_or_escalate_job(
+        &mut coord,
+        "old-pending".to_string(),
+        RepairTarget::Pg {
+            pool_id: 1,
+            pg_id: 2,
+            failed_devices: vec![1],
+            protection: rep3,
+        },
+        2,
+        100,
+        false,
+        50,
+    )
+    .unwrap();
+
+    let removed = rnode::gc_completed_jobs(&mut coord, 500, 1000).unwrap();
+    assert_eq!(removed, 1);
+    let remaining: Vec<String> = list_jobs_by_priority(&coord)
+        .unwrap()
+        .into_iter()
+        .map(|(j, _)| j.job_id)
+        .collect();
+    assert!(!remaining.contains(&"old-done".to_string()));
+    assert!(remaining.contains(&"recent-done".to_string()));
+    assert!(remaining.contains(&"old-pending".to_string()));
+}
+
+#[test]
+fn scanner_uses_pool_policy_is_meta_flag() {
+    let mut coord = SimCoord::new(3, 1);
+    let rep3 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    coord
+        .propose(CnodeCommand::CreatePool {
+            pool_id: 7,
+            name: "control-index".to_string(),
+            pg_count: 4,
+            policy: PoolPolicy {
+                device_class: None,
+                failure_domain_level: "rack".to_string(),
+                flush_policy: FlushPolicy::Fsync,
+                default_protection: rep3,
+                allowed_protections: vec![rep3],
+                max_bytes: None,
+                domain_constraints: Vec::new(),
+                is_meta: true,
+            },
+        })
+        .unwrap();
+    coord
+        .propose(CnodeCommand::SetNodeState {
+            node_id: 1,
+            state: NodeState::Down,
+        })
+        .unwrap();
+    let jobs = scan_cluster_map_for_degraded_pgs(&mut coord, 1000).unwrap();
+    assert!(!jobs.is_empty());
+    assert!(jobs.iter().all(|j| j.is_meta_pool));
 }

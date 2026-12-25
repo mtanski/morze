@@ -8,6 +8,7 @@ description = "Wire types, ClusterMap, placement, and KV definitions for morze c
 [dependencies]
 diskio = { path = "../../diskio" }
 morze-placement = { path = "../../blocks/placement" }
+prost = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -1,5 +1,7 @@
 //! Sans-IO repair worker that claims and executes repair jobs.
 
+use std::collections::BTreeSet;
+
 use cnode::placement::{chunk_pg, rank_drives};
 use cnode::{ChunkId, ClusterMap, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec};
 use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, EcError, RsCodec};
@@ -153,15 +155,14 @@ impl RepairWorker {
                     })?
                     .pg_count;
 
-                let mut chunks: Vec<ChunkId> = Vec::new();
+                let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
                 for &d in &source_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
-                        if chunk_pg(cid, pg_count) == *pg_id && !chunks.contains(&cid) {
-                            chunks.push(cid);
+                        if chunk_pg(cid, pg_count) == *pg_id {
+                            chunks.insert(cid);
                         }
                     }
                 }
-                chunks.sort_unstable();
 
                 let mut repaired = 0u64;
                 for cid in chunks {
@@ -248,15 +249,14 @@ impl RepairWorker {
                     })?
                     .pg_count;
 
-                let mut chunks: Vec<ChunkId> = Vec::new();
+                let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
                 for &d in &source_devices {
                     for cid in store.list_device_chunks(*pool_id, d) {
-                        if chunk_pg(cid, pg_count) == *pg_id && !chunks.contains(&cid) {
-                            chunks.push(cid);
+                        if chunk_pg(cid, pg_count) == *pg_id {
+                            chunks.insert(cid);
                         }
                     }
                 }
-                chunks.sort_unstable();
 
                 let mut repaired = 0u64;
                 for cid in chunks {
@@ -332,7 +332,11 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
     let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
     let mut existing_holders: Vec<DeviceId> = Vec::new();
 
+    let mut have_shards = 0usize;
     for &d in source_devices {
+        if have_shards >= total {
+            break;
+        }
         if let Some(bytes) = store.get_from_device(pool_id, d, chunk_id) {
             if let Ok(hdr) = parse_shard_header(&bytes) {
                 let idx = hdr.shard_idx as usize;
@@ -340,6 +344,7 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
                     existing_holders.push(d);
                     if shards[idx].is_none() {
                         shards[idx] = Some(bytes);
+                        have_shards += 1;
                     }
                 }
             }

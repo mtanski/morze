@@ -1,15 +1,22 @@
 //! Client library for communicating with the `cnode` cluster control plane.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cnode::kv::{KvEntry, LeaseRecord};
 use cnode::map::{
     ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, FailureDomain, MapEpoch, NodeId,
     NodeState, PgId, PoolId, PoolPolicy,
 };
+use cnode::pb::{
+    GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
+    LeaseListReq, LeaseListResp,
+};
 use cnode::wire::{
-    Anchor, CnodeStatus, ConfChangeReq, CODE_NOT_LEADER, OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE,
-    OP_STATUS,
+    Anchor, CnodeStatus, ConfChangeReq, CODE_NOT_LEADER, CODE_VERSION_MISMATCH,
+    MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
+    OP_LEASE_LIST, OP_PROPOSE, OP_STATUS,
 };
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
@@ -47,6 +54,8 @@ pub enum CnodeClientError {
     UnexpectedReply(&'static str),
     #[error("json codec error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("protobuf codec error: {0}")]
+    Proto(String),
     #[error("not leader after {attempts} attempts across {peers} peers")]
     NotLeader { attempts: usize, peers: usize },
 }
@@ -104,25 +113,96 @@ impl CnodeClient {
     /// Query status from the current leader (or next responsive peer).
     pub fn status(&mut self) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_leader(OP_STATUS, &[])?;
-        Ok(serde_json::from_slice(&body)?)
+        CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
     }
 
     /// Query status directly from a specific `cnode` address.
     pub fn status_at(&mut self, addr: SocketAddr) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_addr(addr, OP_STATUS, &[])?;
-        Ok(serde_json::from_slice(&body)?)
+        CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
     }
 
-    /// Fetch the cluster map from the leader.
+    /// Fetch the cluster topology map from the leader.
     pub fn get_map(&mut self, since_epoch: u64) -> Result<ClusterMap, CnodeClientError> {
-        let payload = serde_json::to_vec(&since_epoch)?;
+        let payload = GetMapReq { since_epoch }.to_proto();
         let body = self.call_leader(OP_GET_MAP, &payload)?;
-        Ok(serde_json::from_slice(&body)?)
+        ClusterMap::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+    }
+
+    /// Fetch a single KV entry by key.
+    pub fn kv_get(&mut self, key: &str) -> Result<Option<KvEntry>, CnodeClientError> {
+        let payload = KvGetReq {
+            key: key.to_string(),
+        }
+        .to_proto();
+        let body = self.call_leader(OP_KV_GET, &payload)?;
+        let resp = KvGetResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.entry.map(|e| e.into_kv().1))
+    }
+
+    /// List KV entries whose keys start with `prefix`.
+    pub fn kv_list(&mut self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, CnodeClientError> {
+        let payload = KvListReq {
+            prefix: prefix.to_string(),
+        }
+        .to_proto();
+        let body = self.call_leader(OP_KV_LIST, &payload)?;
+        let resp =
+            KvListResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.entries.into_iter().map(|e| e.into_kv()).collect())
+    }
+
+    /// Fetch a single lease record by key.
+    pub fn lease_get(&mut self, key: &str) -> Result<Option<LeaseRecord>, CnodeClientError> {
+        let payload = LeaseGetReq {
+            key: key.to_string(),
+        }
+        .to_proto();
+        let body = self.call_leader(OP_LEASE_GET, &payload)?;
+        let resp =
+            LeaseGetResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.record.map(|r| r.into_record()))
+    }
+
+    /// List lease records whose keys start with `prefix`.
+    pub fn lease_list(
+        &mut self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, LeaseRecord>, CnodeClientError> {
+        let payload = LeaseListReq {
+            prefix: prefix.to_string(),
+        }
+        .to_proto();
+        let body = self.call_leader(OP_LEASE_LIST, &payload)?;
+        let resp =
+            LeaseListResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp
+            .records
+            .into_iter()
+            .map(|r| {
+                let rec = r.into_record();
+                (rec.key.clone(), rec)
+            })
+            .collect())
+    }
+
+    /// Release a lease explicitly without bumping `map_epoch`.
+    pub fn release_lease(
+        &mut self,
+        key: String,
+        owner: NodeId,
+        lease_epoch: u64,
+    ) -> Result<MapEpoch, CnodeClientError> {
+        self.propose(&CnodeCommand::ReleaseLease {
+            key,
+            owner,
+            lease_epoch,
+        })
     }
 
     /// Propose a [`CnodeCommand`] to the Raft leader and return the new map epoch.
     pub fn propose(&mut self, cmd: &CnodeCommand) -> Result<MapEpoch, CnodeClientError> {
-        let payload = serde_json::to_vec(cmd)?;
+        let payload = cmd.to_proto();
         let body = self.call_leader(OP_PROPOSE, &payload)?;
         if body.len() == 8 {
             Ok(u64::from_le_bytes(body[..8].try_into().unwrap()))
@@ -214,7 +294,7 @@ impl CnodeClient {
 
     /// Submit a Raft configuration change request to the leader.
     pub fn conf_change(&mut self, req: &ConfChangeReq) -> Result<Vec<u8>, CnodeClientError> {
-        let payload = serde_json::to_vec(req)?;
+        let payload = req.to_proto();
         self.call_leader(OP_CONF_CHANGE, &payload)
     }
 
@@ -380,4 +460,18 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Verify that a peer's reported `protocol_version` matches [`MORZE_PROTOCOL_VERSION`].
+pub fn check_protocol_version(peer_version: u32) -> Result<(), CnodeClientError> {
+    if peer_version == MORZE_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(CnodeClientError::Rpc {
+            code: CODE_VERSION_MISMATCH,
+            message: format!(
+                "protocol version mismatch: local={MORZE_PROTOCOL_VERSION}, peer={peer_version}"
+            ),
+        })
+    }
 }

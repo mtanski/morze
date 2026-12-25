@@ -4,7 +4,9 @@
 
 pub mod kv;
 pub mod map;
+pub mod pb;
 pub mod placement;
+pub mod state;
 pub mod wire;
 
 pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
@@ -15,8 +17,16 @@ pub use map::{
     PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
 };
 pub use morze_placement::DomainConstraint;
+pub use pb::{
+    GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
+    LeaseListReq, LeaseListResp,
+};
 pub use placement::{chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget};
+pub use state::CnodeState;
 pub use wire::{
-    Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER,
-    CODE_RAFT_ERR, OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
+    Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_DEVICE_NOT_FOUND, CODE_INVALID_ARG,
+    CODE_INVALID_REQ, CODE_LEASE_HELD, CODE_NODE_NOT_FOUND, CODE_NOT_LEADER, CODE_POOL_EXISTS,
+    CODE_POOL_NOT_FOUND, CODE_RAFT_ERR, CODE_TXN_FAILED, CODE_VERSION_MISMATCH,
+    MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
+    OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
 };

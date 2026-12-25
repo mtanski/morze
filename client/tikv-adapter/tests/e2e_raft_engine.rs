@@ -292,6 +292,7 @@ fn e2e_raft_engine_cold_reopen_16_regions() {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "raft-pool".to_string(), policy, 64)

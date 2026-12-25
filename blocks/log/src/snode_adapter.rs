@@ -167,23 +167,22 @@ impl LogManifestStore for CnodeManifestStore {
         };
         let mut client = self.client.borrow_mut();
         client.propose(&cmd).map_err(map_cnode_lease_err)?;
-        let map = client
-            .get_map(0)
+        let lease = client
+            .lease_get(&lease_key)
             .map_err(|e| LogError::Io(e.to_string()))?;
-        map.leases
-            .get(&lease_key)
+        lease
             .map(|rec| rec.lease_epoch)
             .ok_or_else(|| LogError::Corrupt(format!("missing lease record for {lease_key}")))
     }
 
     fn load_manifest(&self, log_name: &str) -> Result<Option<LogManifest>, LogError> {
         let manifest_key = Self::manifest_key(log_name);
-        let map = self
+        let entry = self
             .client
             .borrow_mut()
-            .get_map(0)
+            .kv_get(&manifest_key)
             .map_err(|e| LogError::Io(e.to_string()))?;
-        let Some(entry) = map.kv.get(&manifest_key) else {
+        let Some(entry) = entry else {
             return Ok(None);
         };
         let manifest = serde_json::from_slice::<LogManifest>(&entry.value)
@@ -220,9 +219,10 @@ impl LogManifestStore for CnodeManifestStore {
                 if is_txn_failed_msg(&message) =>
             {
                 let actual = client
-                    .get_map(0)
+                    .lease_get(&lease_key)
                     .ok()
-                    .and_then(|m| m.leases.get(&lease_key).map(|l| l.lease_epoch))
+                    .flatten()
+                    .map(|l| l.lease_epoch)
                     .unwrap_or(0);
                 Err(LogError::StaleEpoch {
                     expected: expected_epoch,

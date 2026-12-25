@@ -164,6 +164,7 @@ fn spawn_cluster(tag: &str) -> TestCluster {
         allowed_protections: vec![rep32, rep33],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "log-pool".to_string(), policy, 64)

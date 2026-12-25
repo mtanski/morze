@@ -165,6 +165,7 @@ fn start_cluster(prefix: &str) -> TestCluster {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "raft-pool".to_string(), policy, 64)

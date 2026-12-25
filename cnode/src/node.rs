@@ -1,7 +1,7 @@
 //! Single-threaded `cnode` consensus server running `raft::RawNode<RedbRaftStorage>`
 //! + `ClusterMap` + `shinkansen::Session<BatchIoUring>` with no Tokio runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -23,11 +23,17 @@ use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandle
 use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
-use crate::map::{ClusterMap, CnodeCommand, NodeState};
+use crate::map::{CnodeCommand, NodeState};
+use crate::pb::{
+    KvEntryPb, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
+    LeaseListReq, LeaseListResp, LeaseRecordPb,
+};
 use crate::raft_store::RedbRaftStorage;
+use crate::state::CnodeState;
 use crate::wire::{
     Anchor, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER, CODE_RAFT_ERR,
-    OP_CONF_CHANGE, OP_GET_MAP, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
+    MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
+    OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -124,6 +130,26 @@ enum IncomingReq {
         request_id: u64,
         payload: Vec<u8>,
     },
+    KvGet {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
+    KvList {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
+    LeaseGet {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
+    LeaseList {
+        peer_key: u64,
+        request_id: u64,
+        payload: Vec<u8>,
+    },
 }
 
 struct QueueHandler {
@@ -179,6 +205,38 @@ impl RpcHandler for QueueHandler {
                 });
                 HandlerOutcome::Pending
             }
+            OP_KV_GET => {
+                let _ = self.tx.send(IncomingReq::KvGet {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
+            OP_KV_LIST => {
+                let _ = self.tx.send(IncomingReq::KvList {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
+            OP_LEASE_GET => {
+                let _ = self.tx.send(IncomingReq::LeaseGet {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
+            OP_LEASE_LIST => {
+                let _ = self.tx.send(IncomingReq::LeaseList {
+                    peer_key: req.peer_key,
+                    request_id: req.request_id,
+                    payload: req.payload.to_vec(),
+                });
+                HandlerOutcome::Pending
+            }
             _ => HandlerOutcome::Reply(Reply::err(CODE_INVALID_REQ, "unknown op")),
         }
     }
@@ -188,7 +246,7 @@ impl RpcHandler for QueueHandler {
 pub struct CnodeServer {
     id: u64,
     raw_node: RawNode<RedbRaftStorage>,
-    map: ClusterMap,
+    state: CnodeState,
     server: Session<BatchIoUring>,
     local_addr: SocketAddr,
     incoming_rx: mpsc::Receiver<IncomingReq>,
@@ -216,7 +274,7 @@ impl CnodeServer {
         let initial = storage
             .initial_state()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-        let mut map = ClusterMap::new(config.anchor.cluster_uuid);
+        let mut state = CnodeState::new(config.anchor.cluster_uuid);
         let mut initial_applied = 0u64;
         if initial.conf_state.voters.is_empty() && !config.anchor.peers.is_empty() {
             let voters: Vec<u64> = config.anchor.peers.iter().map(|p| p.id).collect();
@@ -238,8 +296,8 @@ impl CnodeServer {
             }
             if let Ok(snap) = storage.snapshot(0, 0) {
                 if !snap.data.is_empty() {
-                    if let Ok(restored) = ClusterMap::from_json(&snap.data) {
-                        map = restored;
+                    if let Ok(restored) = CnodeState::from_proto(&snap.data) {
+                        state = restored;
                     }
                 }
             }
@@ -274,6 +332,10 @@ impl CnodeServer {
             (OP_GET_MAP, "get_map"),
             (OP_STATUS, "status"),
             (OP_CONF_CHANGE, "conf_change"),
+            (OP_KV_GET, "kv_get"),
+            (OP_KV_LIST, "kv_list"),
+            (OP_LEASE_GET, "lease_get"),
+            (OP_LEASE_LIST, "lease_list"),
         ] {
             server.add_handler(Box::new(QueueHandler {
                 op,
@@ -294,7 +356,7 @@ impl CnodeServer {
         Ok(Self {
             id: config.id,
             raw_node,
-            map,
+            state,
             server,
             local_addr,
             incoming_rx,
@@ -351,60 +413,83 @@ impl CnodeServer {
     /// Run the event loop until `stop` is set to `true` or a fatal error occurs.
     pub fn run(&mut self, stop: Arc<AtomicBool>) {
         while !stop.load(Ordering::Relaxed) && !self.fatal_err {
-            self.step_once();
-            thread::sleep(Duration::from_millis(2));
+            if !self.step_once() {
+                thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 
     /// Perform one non-blocking iteration of the `cnode` event loop.
-    pub fn step_once(&mut self) {
+    /// Returns `true` if any work/progress was made.
+    pub fn step_once(&mut self) -> bool {
         let now = Instant::now();
         let now_ms = unix_now_ms();
+        let mut progressed = false;
 
         // 1. Poll server session to accept new RPCs and drive retransmits.
-        let _ = self.server.poll(now_ms);
+        if !self.server.poll(now_ms).is_empty() {
+            progressed = true;
+        }
 
         // 2. Drain queued incoming RPCs.
-        self.handle_incoming(now_ms);
+        if self.handle_incoming(now_ms) {
+            progressed = true;
+        }
 
         // 3. Poll outbound peer client sessions and flush queued Raft messages.
-        self.flush_outbound(now_ms);
+        if self.flush_outbound(now_ms) {
+            progressed = true;
+        }
 
         // 4. Advance Raft tick every 50 ms.
         if now.duration_since(self.last_tick) >= TICK_INTERVAL {
             self.last_tick = now;
             self.raw_node.tick();
+            progressed = true;
         }
 
-        // 5. On the leader, periodically propose lease expiry only when a node is actually expired.
+        // 5. On the leader, periodically propose lease expiry when a node or KV lease is expired.
         if self.raw_node.raft.state == StateRole::Leader
             && now.duration_since(self.last_lease_check) >= LEASE_CHECK_INTERVAL
         {
             self.last_lease_check = now;
-            let has_expired = self
+            let has_expired_node = self
+                .state
                 .map
                 .nodes
                 .values()
                 .any(|n| n.state == NodeState::Up && n.lease_until_ms <= now_ms);
-            if has_expired {
+            let has_expired_kv_lease = self
+                .state
+                .leases
+                .values()
+                .any(|l| l.owner.is_some() && l.lease_until_ms <= now_ms);
+            if has_expired_node || has_expired_kv_lease {
                 let cmd = CnodeCommand::ExpireLeases { now_ms };
-                if let Ok(data) = serde_json::to_vec(&cmd) {
-                    let _ = self.raw_node.propose(Vec::new(), data);
-                }
+                let data = cmd.to_proto();
+                let _ = self.raw_node.propose(Vec::new(), data);
+                progressed = true;
             }
         }
 
         // 6. Drive Raft Ready/Advance cycle.
-        self.process_ready(now_ms);
+        if self.process_ready(now_ms) {
+            progressed = true;
+        }
 
         // 7. Fail any pending proposals immediately if we are no longer leader.
         if self.raw_node.raft.state != StateRole::Leader && !self.pending_proposals.is_empty() {
             self.fail_pending_proposals(now_ms);
+            progressed = true;
         }
+
+        progressed
     }
 
-    fn handle_incoming(&mut self, now_ms: u64) {
+    fn handle_incoming(&mut self, now_ms: u64) -> bool {
+        let mut handled = false;
         while let Ok(req) = self.incoming_rx.try_recv() {
+            handled = true;
 
             match req {
                 IncomingReq::RaftStep { payload } => {
@@ -423,10 +508,7 @@ impl CnodeServer {
                     peer_key,
                     request_id,
                 } => {
-                    let reply = match serde_json::to_vec(&self.map) {
-                        Ok(body) => Reply::ok(body),
-                        Err(e) => Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
-                    };
+                    let reply = Reply::ok(self.state.map.to_proto());
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
                 IncomingReq::Status {
@@ -434,9 +516,74 @@ impl CnodeServer {
                     request_id,
                 } => {
                     let status = self.status();
-                    let reply = match serde_json::to_vec(&status) {
-                        Ok(body) => Reply::ok(body),
-                        Err(e) => Reply::err_owned(CODE_RAFT_ERR, e.to_string()),
+                    let reply = Reply::ok(status.to_proto());
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::KvGet {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    let reply = match KvGetReq::from_proto(&payload) {
+                        Ok(req) => {
+                            let entry = self
+                                .state
+                                .kv
+                                .get(&req.key)
+                                .map(|e| KvEntryPb::from_entry(req.key, e));
+                            Reply::ok(KvGetResp { entry }.to_proto())
+                        }
+                        Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                    };
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::KvList {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    let reply = match KvListReq::from_proto(&payload) {
+                        Ok(req) => {
+                            let entries = prefix_range(&self.state.kv, &req.prefix)
+                                .map(|(k, v)| KvEntryPb::from_entry(k.clone(), v))
+                                .collect();
+                            Reply::ok(KvListResp { entries }.to_proto())
+                        }
+                        Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                    };
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::LeaseGet {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    let reply = match LeaseGetReq::from_proto(&payload) {
+                        Ok(req) => {
+                            let record = self
+                                .state
+                                .leases
+                                .get(&req.key)
+                                .map(LeaseRecordPb::from_record);
+                            Reply::ok(LeaseGetResp { record }.to_proto())
+                        }
+                        Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
+                    };
+                    self.complete(peer_key, request_id, reply, now_ms);
+                }
+                IncomingReq::LeaseList {
+                    peer_key,
+                    request_id,
+                    payload,
+                } => {
+                    let reply = match LeaseListReq::from_proto(&payload) {
+                        Ok(req) => {
+                            let records = prefix_range(&self.state.leases, &req.prefix)
+                                .map(|(_, v)| LeaseRecordPb::from_record(v))
+                                .collect();
+                            Reply::ok(LeaseListResp { records }.to_proto())
+                        }
+                        Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
@@ -455,8 +602,8 @@ impl CnodeServer {
                         );
                         continue;
                     }
-                    // Validate JSON payload before proposing and clamp lease_until_ms.
-                    let mut cmd: CnodeCommand = match serde_json::from_slice(&payload) {
+                    // Validate Protobuf payload before proposing and clamp lease_until_ms.
+                    let mut cmd: CnodeCommand = match CnodeCommand::from_proto(&payload) {
                         Ok(c) => c,
                         Err(e) => {
                             self.complete(
@@ -475,18 +622,7 @@ impl CnodeServer {
                             if *lease_until_ms > max_lease =>
                         {
                             *lease_until_ms = max_lease;
-                            match serde_json::to_vec(&cmd) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    self.complete(
-                                        peer_key,
-                                        request_id,
-                                        Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
-                                        now_ms,
-                                    );
-                                    continue;
-                                }
-                            }
+                            cmd.to_proto()
                         }
                         _ => payload,
                     };
@@ -523,7 +659,7 @@ impl CnodeServer {
                         );
                         continue;
                     }
-                    let req: ConfChangeReq = match serde_json::from_slice(&payload) {
+                    let req: ConfChangeReq = match ConfChangeReq::from_proto(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             self.complete(
@@ -570,11 +706,12 @@ impl CnodeServer {
                 }
             }
         }
+        handled
     }
 
-    fn process_ready(&mut self, now_ms: u64) {
+    fn process_ready(&mut self, now_ms: u64) -> bool {
         if !self.raw_node.has_ready() {
-            return;
+            return false;
         }
         let mut ready = self.raw_node.ready();
 
@@ -599,16 +736,16 @@ impl CnodeServer {
             {
                 eprintln!("cnode-{}: fatal persist_ready error: {e}", self.id);
                 self.fatal_err = true;
-                return;
+                return true;
             }
         }
 
-        // 2b. Apply snapshot to ClusterMap if delivered.
+        // 2b. Apply snapshot to CnodeState if delivered.
         if let Some(ref s) = snap {
             if !s.data.is_empty() {
-                match ClusterMap::from_json(&s.data) {
+                match CnodeState::from_proto(&s.data) {
                     Ok(restored) => {
-                        self.map = restored;
+                        self.state = restored;
                         let snap_idx = s.get_metadata().index;
                         self.applied_index = self.applied_index.max(snap_idx);
                         self.last_snapshot_index = self.last_snapshot_index.max(snap_idx);
@@ -619,7 +756,7 @@ impl CnodeServer {
                             self.id
                         );
                         self.fatal_err = true;
-                        return;
+                        return true;
                     }
                 }
             }
@@ -641,7 +778,7 @@ impl CnodeServer {
             if let Err(e) = self.raw_node.mut_store().persist_ready(Some(&hs), &[], None) {
                 eprintln!("cnode-{}: fatal persist_ready (commit) error: {e}", self.id);
                 self.fatal_err = true;
-                return;
+                return true;
             }
         }
         self.send_raft_messages(light_rd.take_messages(), now_ms);
@@ -658,25 +795,25 @@ impl CnodeServer {
                     .initial_state()
                     .map(|s| s.conf_state)
                     .unwrap_or_default();
-                if let Ok(data) = self.map.to_json() {
-                    match self
-                        .raw_node
-                        .mut_store()
-                        .create_snapshot(snap_idx, term, conf_state, data)
-                    {
-                        Ok(()) => {
-                            self.last_snapshot_index = snap_idx;
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "cnode-{}: failed to create snapshot at {snap_idx}: {e}",
-                                self.id
-                            );
-                        }
+                let data = self.state.to_proto();
+                match self
+                    .raw_node
+                    .mut_store()
+                    .create_snapshot(snap_idx, term, conf_state, data)
+                {
+                    Ok(()) => {
+                        self.last_snapshot_index = snap_idx;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "cnode-{}: failed to create snapshot at {snap_idx}: {e}",
+                            self.id
+                        );
                     }
                 }
             }
         }
+        true
     }
 
     fn apply_entries(&mut self, entries: Vec<Entry>, now_ms: u64) {
@@ -689,10 +826,10 @@ impl CnodeServer {
                     if entry.data.is_empty() {
                         None
                     } else {
-                        match serde_json::from_slice::<CnodeCommand>(&entry.data) {
-                            Ok(cmd) => match self.map.apply(cmd) {
+                        match CnodeCommand::from_proto(&entry.data) {
+                            Ok(cmd) => match self.state.apply(cmd) {
                                 Ok(epoch) => Some(Reply::ok(epoch.to_le_bytes().to_vec())),
-                                Err(e) => Some(Reply::err_owned(CODE_RAFT_ERR, e.to_string())),
+                                Err(e) => Some(Reply::err_owned(e.wire_code(), e.to_string())),
                             },
                             Err(e) => Some(Reply::err_owned(CODE_INVALID_REQ, e.to_string())),
                         }
@@ -713,7 +850,7 @@ impl CnodeServer {
                             }
                         }
                         match self.raw_node.apply_conf_change(&cc) {
-                            Ok(_cs) => Some(Reply::ok(self.map.map_epoch.to_le_bytes().to_vec())),
+                            Ok(_cs) => Some(Reply::ok(self.state.map.map_epoch.to_le_bytes().to_vec())),
                             Err(e) => Some(Reply::err_owned(CODE_RAFT_ERR, e.to_string())),
                         }
                     }
@@ -761,9 +898,12 @@ impl CnodeServer {
         self.flush_outbound(now_ms);
     }
 
-    fn flush_outbound(&mut self, now_ms: u64) {
+    fn flush_outbound(&mut self, now_ms: u64) -> bool {
+        let mut progressed = false;
         for (&to, client) in self.peer_clients.iter_mut() {
-            let _ = client.poll(now_ms);
+            if !client.poll(now_ms).is_empty() {
+                progressed = true;
+            }
             if let Some(queue) = self.outbound_queues.get_mut(&to) {
                 let mut sent = 0;
                 for payload in queue.iter() {
@@ -804,9 +944,11 @@ impl CnodeServer {
                 }
                 if sent > 0 {
                     queue.drain(..sent);
+                    progressed = true;
                 }
             }
         }
+        progressed
     }
 
     fn complete(&mut self, peer_key: u64, request_id: u64, reply: Reply, now_ms: u64) {
@@ -843,9 +985,10 @@ impl CnodeServer {
             term: self.raw_node.raft.term,
             commit_index: self.raw_node.raft.raft_log.committed,
             applied_index: self.applied_index,
-            map_epoch: self.map.map_epoch,
-            nodes: self.map.nodes.len(),
-            pools: self.map.pools.len(),
+            map_epoch: self.state.map.map_epoch,
+            nodes: self.state.map.nodes.len(),
+            pools: self.state.map.pools.len(),
+            protocol_version: MORZE_PROTOCOL_VERSION,
         }
     }
 }
@@ -877,9 +1020,66 @@ fn parse_proposal_key(ctx: &[u8]) -> Option<ProposalKey> {
     Some((node_id, term, pid))
 }
 
+/// Iterate over entries in `map` whose keys start with `prefix` using
+/// `BTreeMap::range`, avoiding a full linear scan.
+fn prefix_range<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> {
+    map.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+        .take_while(move |(k, _)| k.starts_with(prefix))
+}
+
 fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_range;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn prefix_range_matches_only_prefix_subset() {
+        let mut map = BTreeMap::new();
+        for (k, v) in [
+            ("a/1", 1),
+            ("a/2", 2),
+            ("rnode/jobs", 10),
+            ("rnode/jobs/1", 11),
+            ("rnode/jobs/2", 12),
+            ("rnode/leases/1", 20),
+            ("z/last", 99),
+        ] {
+            map.insert(k.to_string(), v);
+        }
+
+        let got: Vec<(&str, i32)> = prefix_range(&map, "rnode/jobs/")
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        assert_eq!(got, vec![("rnode/jobs/1", 11), ("rnode/jobs/2", 12)]);
+
+        let exact_and_children: Vec<(&str, i32)> = prefix_range(&map, "rnode/jobs")
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        assert_eq!(
+            exact_and_children,
+            vec![
+                ("rnode/jobs", 10),
+                ("rnode/jobs/1", 11),
+                ("rnode/jobs/2", 12)
+            ]
+        );
+
+        let none: Vec<(&str, i32)> = prefix_range(&map, "rnode/missing/")
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        assert!(none.is_empty());
+
+        let all_count = prefix_range(&map, "").count();
+        assert_eq!(all_count, map.len());
+    }
 }

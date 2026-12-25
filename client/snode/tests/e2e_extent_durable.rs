@@ -191,6 +191,7 @@ fn e2e_3x3_extent_device_durable_across_full_snode_restart() {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "nvme-durable".to_string(), policy, 64)

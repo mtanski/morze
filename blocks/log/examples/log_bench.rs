@@ -152,6 +152,7 @@ fn main() {
         allowed_protections: vec![rep32.clone(), rep33.clone()],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "bench-pool".to_string(), policy, 64)

@@ -177,14 +177,33 @@ pub fn expire_leases(leases: &mut BTreeMap<String, LeaseRecord>, now_ms: u64) ->
     changed
 }
 
+/// Explicitly release a lease if it is currently held by `owner` at `lease_epoch`.
+/// Preserves monotonic `lease_epoch` and is idempotent.
+pub fn release_lease(
+    leases: &mut BTreeMap<String, LeaseRecord>,
+    key: &str,
+    owner: NodeId,
+    lease_epoch: u64,
+) -> bool {
+    if let Some(rec) = leases.get_mut(key) {
+        if rec.owner == Some(owner) && rec.lease_epoch == lease_epoch {
+            rec.owner = None;
+            rec.lease_until_ms = 0;
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{ClusterMap, CnodeCommand};
+    use crate::map::CnodeCommand;
+    use crate::state::CnodeState;
 
     #[test]
     fn lease_acquire_renew_expire_takeover_and_monotonic_epoch() {
-        let mut map = ClusterMap::new(42);
+        let mut map = CnodeState::new(42);
 
         // Node 10 acquires lease -> lease_epoch 1; map_epoch stays 0.
         let e1 = map
@@ -230,11 +249,11 @@ mod tests {
         assert_eq!(map.leases["shard/0"].lease_epoch, 1);
         assert_eq!(map.leases["shard/0"].lease_until_ms, 1500);
 
-        // Expire lease: owner becomes None, lease_epoch stays 1.
+        // Expire lease: owner becomes None, lease_epoch stays 1, map_epoch stays 0.
         let e_exp = map
             .apply(CnodeCommand::ExpireLeases { now_ms: 1500 })
             .unwrap();
-        assert_eq!(e_exp, 1);
+        assert_eq!(e_exp, 0);
         assert_eq!(map.leases["shard/0"].owner, None);
         assert_eq!(map.leases["shard/0"].lease_epoch, 1);
 
@@ -242,7 +261,7 @@ mod tests {
         let e_exp2 = map
             .apply(CnodeCommand::ExpireLeases { now_ms: 2000 })
             .unwrap();
-        assert_eq!(e_exp2, 1);
+        assert_eq!(e_exp2, 0);
 
         // Node 20 takes over -> lease_epoch increments monotonically to 2.
         let e_take = map
@@ -253,14 +272,27 @@ mod tests {
                 now_ms: 2000,
             })
             .unwrap();
-        assert_eq!(e_take, 1);
+        assert_eq!(e_take, 0);
         assert_eq!(map.leases["shard/0"].owner, Some(20));
         assert_eq!(map.leases["shard/0"].lease_epoch, 2);
+
+        // ReleaseLease clears owner, preserves lease_epoch, and does not bump map_epoch.
+        let e_rel = map
+            .apply(CnodeCommand::ReleaseLease {
+                key: "shard/0".to_string(),
+                owner: 20,
+                lease_epoch: 2,
+            })
+            .unwrap();
+        assert_eq!(e_rel, 0);
+        assert_eq!(map.leases["shard/0"].owner, None);
+        assert_eq!(map.leases["shard/0"].lease_epoch, 2);
+        assert_eq!(map.leases["shard/0"].lease_until_ms, 0);
     }
 
     #[test]
     fn zombie_cas_rejected_by_lease_epoch_eq() {
-        let mut map = ClusterMap::new(7);
+        let mut map = CnodeState::new(7);
         map.apply(CnodeCommand::AcquireLease {
             key: "lock/a".to_string(),
             owner: 1,
@@ -315,7 +347,7 @@ mod tests {
 
     #[test]
     fn multi_key_atomic_kv_txn() {
-        let mut map = ClusterMap::new(99);
+        let mut map = CnodeState::new(99);
 
         // Initial multi-key put guarded by NotExists.
         map.apply(CnodeCommand::KvTxn {
@@ -396,15 +428,17 @@ mod tests {
     #[test]
     fn json_backwards_compat_defaults_kv_and_leases() {
         let legacy_json = br#"{
-            "cluster_uuid": 123,
-            "map_epoch": 5,
-            "nodes": {},
-            "pools": {},
-            "acting_overrides": {}
+            "map": {
+                "cluster_uuid": 123,
+                "map_epoch": 5,
+                "nodes": {},
+                "pools": {},
+                "acting_overrides": []
+            }
         }"#;
-        let decoded = ClusterMap::from_json(legacy_json).unwrap();
-        assert_eq!(decoded.cluster_uuid, 123);
-        assert_eq!(decoded.map_epoch, 5);
+        let decoded = CnodeState::from_json(legacy_json).unwrap();
+        assert_eq!(decoded.map.cluster_uuid, 123);
+        assert_eq!(decoded.map.map_epoch, 5);
         assert!(decoded.kv.is_empty());
         assert!(decoded.leases.is_empty());
     }

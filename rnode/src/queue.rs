@@ -1,9 +1,11 @@
 //! Generic-`cnode` KV repair queue with lease-fenced state transitions.
 
+use std::collections::BTreeMap;
+
 use cnode::placement::rank_drives;
 use cnode::{
-    ClusterMap, CnodeCommand, DeviceId, DeviceState, KvCompare, KvOp, MapEpoch, MapError, NodeId,
-    NodeState, PoolId, ProtectionSpec,
+    ClusterMap, CnodeCommand, DeviceId, DeviceState, KvCompare, KvEntry, KvOp, LeaseRecord,
+    MapEpoch, MapError, NodeId, NodeState, PoolId, ProtectionSpec,
 };
 use thiserror::Error;
 
@@ -44,11 +46,18 @@ pub enum RepairError {
 pub trait RepairCoord {
     fn get_map(&self) -> &ClusterMap;
     fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError>;
+    fn kv_get(&self, key: &str) -> Result<Option<KvEntry>, RepairError>;
+    fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, RepairError>;
+    fn lease_get(&self, key: &str) -> Result<Option<LeaseRecord>, RepairError>;
+    fn lease_list(&self, prefix: &str) -> Result<BTreeMap<String, LeaseRecord>, RepairError>;
 }
 
-fn load_job(map: &ClusterMap, job_id: &str) -> Result<Option<(RepairJob, u64)>, RepairError> {
+fn load_job<C: RepairCoord + ?Sized>(
+    coord: &C,
+    job_id: &str,
+) -> Result<Option<(RepairJob, u64)>, RepairError> {
     let key = job_key(job_id);
-    match map.kv.get(&key) {
+    match coord.kv_get(&key)? {
         Some(entry) => {
             let job: RepairJob = serde_json::from_slice(&entry.value)?;
             Ok(Some((job, entry.version)))
@@ -71,7 +80,7 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     is_meta_pool: bool,
     now_ms: u64,
 ) -> Result<RepairJob, RepairError> {
-    let existing = load_job(coord.get_map(), &job_id)?;
+    let existing = load_job(coord, &job_id)?;
     let (mut job, compare) = match existing {
         Some((prev, version)) => {
             if prev.status == RepairStatus::Completed {
@@ -204,7 +213,7 @@ pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
     for pool in map.pools.values() {
         let spec = pool.policy.default_protection;
         let total = spec.total_shards();
-        let is_meta_pool = pool.name.contains("meta");
+        let is_meta_pool = pool.policy.is_meta || pool.name.contains("meta");
         for pg_id in 0..pool.pg_count {
             let Ok(mut ideal_drives) = rank_drives(&ideal_map, pool.pool_id, pg_id) else {
                 continue;
@@ -261,14 +270,13 @@ pub fn scan_cluster_map_for_degraded_pgs<C: RepairCoord + ?Sized>(
 }
 
 /// Lists all jobs sorted highest urgency first; `Unrecoverable` jobs are placed at the end.
-pub fn list_jobs_by_priority(map: &ClusterMap) -> Result<Vec<(RepairJob, Option<RepairPriority>)>, RepairError> {
+pub fn list_jobs_by_priority<C: RepairCoord + ?Sized>(
+    coord: &C,
+) -> Result<Vec<(RepairJob, Option<RepairPriority>)>, RepairError> {
     let mut recoverable: Vec<(RepairJob, RepairPriority)> = Vec::new();
     let mut unrecoverable: Vec<RepairJob> = Vec::new();
 
-    for (key, entry) in &map.kv {
-        if !key.starts_with(JOB_KEY_PREFIX) {
-            continue;
-        }
+    for (_key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
         let job: RepairJob = serde_json::from_slice(&entry.value)?;
         if job.status == RepairStatus::Unrecoverable {
             unrecoverable.push(job);
@@ -311,7 +319,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
     pool_filter: Option<PoolId>,
     supports_ec: bool,
 ) -> Result<Option<RepairJob>, RepairError> {
-    let ordered = list_jobs_by_priority(coord.get_map())?;
+    let ordered = list_jobs_by_priority(coord)?;
     let candidates: Vec<RepairJob> = ordered
         .into_iter()
         .filter_map(|(job, prio)| {
@@ -329,9 +337,9 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
                 RepairStatus::InProgress => {
                     let lkey = job_lease_key(&job.job_id);
                     let expired = coord
-                        .get_map()
-                        .leases
-                        .get(&lkey)
+                        .lease_get(&lkey)
+                        .ok()
+                        .flatten()
                         .map(|l| l.owner.is_none() || l.lease_until_ms <= now_ms)
                         .unwrap_or(true);
                     if expired { Some(job) } else { None }
@@ -356,9 +364,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
         }
 
         let lease_epoch = coord
-            .get_map()
-            .leases
-            .get(&lkey)
+            .lease_get(&lkey)?
             .map(|l| l.lease_epoch)
             .unwrap_or(0);
 
@@ -394,7 +400,7 @@ pub fn complete_job<C: RepairCoord + ?Sized>(
     lease_epoch: u64,
     repaired_chunks: u64,
 ) -> Result<RepairJob, RepairError> {
-    let (mut job, _) = load_job(coord.get_map(), job_id)?
+    let (mut job, _) = load_job(coord, job_id)?
         .ok_or_else(|| RepairError::JobNotFound(job_id.to_string()))?;
 
     job.status = RepairStatus::Completed;
@@ -415,24 +421,13 @@ pub fn complete_job<C: RepairCoord + ?Sized>(
         }],
     })?;
 
-    // Release the job lease cleanly so it does not linger until TTL expiry.
+    // Release the job lease cleanly via ReleaseLease without bumping map_epoch.
     if let Some(owner) = job.assigned_worker {
-        let should_release = coord
-            .get_map()
-            .leases
-            .get(&lkey)
-            .is_some_and(|l| {
-                l.lease_epoch == lease_epoch && l.owner == Some(owner) && l.lease_until_ms > 0
-            });
-        if should_release {
-            let _ = coord.propose(CnodeCommand::AcquireLease {
-                key: lkey,
-                owner,
-                lease_until_ms: 0,
-                now_ms: 0,
-            });
-            let _ = coord.propose(CnodeCommand::ExpireLeases { now_ms: 1 });
-        }
+        let _ = coord.propose(CnodeCommand::ReleaseLease {
+            key: lkey,
+            owner,
+            lease_epoch,
+        });
     }
     Ok(job)
 }
@@ -444,7 +439,7 @@ pub fn mark_unrecoverable<C: RepairCoord + ?Sized>(
     lease_epoch: u64,
     reason: String,
 ) -> Result<RepairJob, RepairError> {
-    let (mut job, _) = load_job(coord.get_map(), job_id)?
+    let (mut job, _) = load_job(coord, job_id)?
         .ok_or_else(|| RepairError::JobNotFound(job_id.to_string()))?;
 
     job.status = RepairStatus::Unrecoverable;
@@ -464,24 +459,43 @@ pub fn mark_unrecoverable<C: RepairCoord + ?Sized>(
         }],
     })?;
 
-    // Release the job lease cleanly so it does not linger until TTL expiry.
+    // Release the job lease cleanly via ReleaseLease without bumping map_epoch.
     if let Some(owner) = job.assigned_worker {
-        let should_release = coord
-            .get_map()
-            .leases
-            .get(&lkey)
-            .is_some_and(|l| {
-                l.lease_epoch == lease_epoch && l.owner == Some(owner) && l.lease_until_ms > 0
-            });
-        if should_release {
-            let _ = coord.propose(CnodeCommand::AcquireLease {
-                key: lkey,
-                owner,
-                lease_until_ms: 0,
-                now_ms: 0,
-            });
-            let _ = coord.propose(CnodeCommand::ExpireLeases { now_ms: 1 });
-        }
+        let _ = coord.propose(CnodeCommand::ReleaseLease {
+            key: lkey,
+            owner,
+            lease_epoch,
+        });
     }
     Ok(job)
+}
+
+/// Garbage-collects `Completed` repair jobs older than `max_age_ms`.
+pub fn gc_completed_jobs<C: RepairCoord + ?Sized>(
+    coord: &mut C,
+    max_age_ms: u64,
+    now_ms: u64,
+) -> Result<usize, RepairError> {
+    let mut ops = Vec::new();
+    let mut compares = Vec::new();
+    for (key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
+        let Ok(job) = serde_json::from_slice::<RepairJob>(&entry.value) else {
+            continue;
+        };
+        if job.status == RepairStatus::Completed
+            && now_ms.saturating_sub(job.created_at_ms) >= max_age_ms
+        {
+            compares.push(KvCompare::VersionEq {
+                key: key.clone(),
+                version: entry.version,
+            });
+            ops.push(KvOp::Delete { key });
+        }
+    }
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    let count = ops.len();
+    coord.propose(CnodeCommand::KvTxn { compares, ops })?;
+    Ok(count)
 }

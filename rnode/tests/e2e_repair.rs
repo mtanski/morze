@@ -144,6 +144,7 @@ fn e2e_repair_restores_deleted_chunk_on_snode() {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(pool_id, "repair-pool".to_string(), policy, pg_count)
@@ -367,6 +368,7 @@ fn e2e_rnode_repairs_ec_5_2_after_two_snode_failures() {
         allowed_protections: vec![ec52],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(pool_id, "ec52-repair-pool".to_string(), policy, pg_count)

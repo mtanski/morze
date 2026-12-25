@@ -251,6 +251,7 @@ mod tests {
                     allowed_protections: vec![REP3, EC82],
                     max_bytes: None,
                     domain_constraints: Vec::new(),
+                    is_meta: false,
                 },
             },
         );
@@ -446,6 +447,7 @@ mod tests {
                         DomainConstraint::parse("power:2").unwrap(),
                         DomainConstraint::parse("net:2").unwrap(),
                     ],
+                    is_meta: false,
                 },
             },
         );
