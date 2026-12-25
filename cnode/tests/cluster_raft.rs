@@ -8,7 +8,7 @@ use cnode::map::{
     ProtectionSpec,
 };
 use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
-use cnode::pb::{KvGetReq, KvGetResp, LeaseGetReq, LeaseGetResp};
+use cnode::capnp_codec::{KvGetReq, KvGetResp, LeaseGetReq, LeaseGetResp};
 use cnode::wire::{
     Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET,
     OP_LEASE_GET, OP_PROPOSE, OP_STATUS,
@@ -18,25 +18,24 @@ fn kv_get(addr: SocketAddr, key: &str) -> Option<cnode::kv::KvEntry> {
     let payload = KvGetReq {
         key: key.to_string(),
     }
-    .to_proto();
+    .to_capnp();
     let bytes = rpc_call(addr, OP_KV_GET, &payload, Duration::from_secs(5)).expect("OP_KV_GET");
-    KvGetResp::from_proto(&bytes)
+    KvGetResp::from_capnp(&bytes)
         .expect("decode KvGetResp")
         .entry
-        .map(|e| e.into_kv().1)
+        .map(|(_, e)| e)
 }
 
 fn lease_get(addr: SocketAddr, key: &str) -> Option<cnode::kv::LeaseRecord> {
     let payload = LeaseGetReq {
         key: key.to_string(),
     }
-    .to_proto();
+    .to_capnp();
     let bytes =
         rpc_call(addr, OP_LEASE_GET, &payload, Duration::from_secs(5)).expect("OP_LEASE_GET");
-    LeaseGetResp::from_proto(&bytes)
+    LeaseGetResp::from_capnp(&bytes)
         .expect("decode LeaseGetResp")
         .record
-        .map(|r| r.into_record())
 }
 use diskio::{DeviceClass, FlushPolicy};
 use shinkansen::bearer::BatchIoUring;
@@ -142,7 +141,7 @@ fn wait_for_leader(nodes: &[(u64, SocketAddr)], timeout: Duration) -> (u64, Sock
             let res = rpc_call(addr, OP_STATUS, &[], Duration::from_millis(500));
             match res {
                 Ok(body) => {
-                    if let Ok(st) = CnodeStatus::from_proto(&body) {
+                    if let Ok(st) = CnodeStatus::from_capnp(&body) {
                         if st.role == "leader" {
                             return (id, addr);
                         }
@@ -216,7 +215,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
         policy,
         pg_count: 16,
     };
-    let payload = create_pool.to_proto();
+    let payload = create_pool.to_capnp();
     let res = rpc_call(leader_addr, OP_PROPOSE, &payload, Duration::from_secs(5));
     assert!(res.is_ok(), "CreatePool failed: {res:?}");
 
@@ -245,14 +244,14 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
         }],
         lease_until_ms: now_ms + 60_000,
     };
-    let payload = reg_node.to_proto();
+    let payload = reg_node.to_capnp();
     let res = rpc_call(leader_addr, OP_PROPOSE, &payload, Duration::from_secs(5));
     assert!(res.is_ok(), "RegisterNode failed: {res:?}");
 
     // 4. Verify OP_GET_MAP on leader contains pool + node.
     let map_bytes = rpc_call(leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
         .expect("OP_GET_MAP on leader");
-    let map = ClusterMap::from_proto(&map_bytes).expect("decode ClusterMap");
+    let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
     assert!(map.pools.contains_key(&1), "pool 1 missing from map");
     assert!(map.nodes.contains_key(&101), "node 101 missing from map");
 
@@ -273,7 +272,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
     // 7. Verify state survived failover on the new leader.
     let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
         .expect("OP_GET_MAP on new leader");
-    let map = ClusterMap::from_proto(&map_bytes).expect("decode ClusterMap");
+    let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
     assert!(
         map.pools.contains_key(&1),
         "pool 1 lost after leader failover"
@@ -340,7 +339,7 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
         devices,
         lease_until_ms: unix_now_ms() + 60_000,
     };
-    let payload = reg_node.to_proto();
+    let payload = reg_node.to_capnp();
     assert!(
         payload.len() > 8192,
         "expected RegisterNode payload > 8192 bytes, got {}",
@@ -356,7 +355,7 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
         loop {
             let map_bytes = rpc_call(addr, OP_GET_MAP, &[], Duration::from_secs(5))
                 .expect("OP_GET_MAP");
-            let map = ClusterMap::from_proto(&map_bytes).expect("decode ClusterMap");
+            let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
             if let Some(n) = map.nodes.get(&202) {
                 assert_eq!(n.devices.len(), 400);
                 break;
@@ -374,12 +373,12 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
         id: 4,
         addr: "127.0.0.1:9994".to_string(),
     };
-    let add_payload = add_req.to_proto();
+    let add_payload = add_req.to_capnp();
     let res = rpc_call(leader_addr, OP_CONF_CHANGE, &add_payload, Duration::from_secs(5));
     assert!(res.is_ok(), "OP_CONF_CHANGE AddVoter failed: {res:?}");
 
     let rm_req = ConfChangeReq::RemoveVoter { id: 4 };
-    let rm_payload = rm_req.to_proto();
+    let rm_payload = rm_req.to_capnp();
     let res = rpc_call(leader_addr, OP_CONF_CHANGE, &rm_payload, Duration::from_secs(5));
     assert!(res.is_ok(), "OP_CONF_CHANGE RemoveVoter failed: {res:?}");
 
@@ -428,7 +427,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         leader_addr,
         OP_PROPOSE,
-        &acq.to_proto(),
+        &acq.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "AcquireLease failed: {res:?}");
@@ -443,7 +442,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         leader_addr,
         OP_PROPOSE,
-        &steal.to_proto(),
+        &steal.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_err(), "active lease should reject steal: {res:?}");
@@ -474,7 +473,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         leader_addr,
         OP_PROPOSE,
-        &txn1.to_proto(),
+        &txn1.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "initial multi-key KvTxn failed: {res:?}");
@@ -500,7 +499,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         leader_addr,
         OP_PROPOSE,
-        &txn2.to_proto(),
+        &txn2.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "VersionEq KvTxn failed: {res:?}");
@@ -520,7 +519,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         leader_addr,
         OP_PROPOSE,
-        &zombie_txn.to_proto(),
+        &zombie_txn.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_err(), "zombie LeaseEpochEq must be rejected");
@@ -556,7 +555,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         new_leader_addr,
         OP_PROPOSE,
-        &expire.to_proto(),
+        &expire.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "ExpireLeases failed: {res:?}");
@@ -576,7 +575,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         new_leader_addr,
         OP_PROPOSE,
-        &takeover.to_proto(),
+        &takeover.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "lease takeover failed: {res:?}");
@@ -600,7 +599,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         new_leader_addr,
         OP_PROPOSE,
-        &fenced_txn.to_proto(),
+        &fenced_txn.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_err(), "old epoch 1 must be fenced after takeover");
@@ -620,7 +619,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
     let res = rpc_call(
         new_leader_addr,
         OP_PROPOSE,
-        &fresh_txn.to_proto(),
+        &fresh_txn.to_capnp(),
         Duration::from_secs(5),
     );
     assert!(res.is_ok(), "new epoch 2 KvTxn failed: {res:?}");

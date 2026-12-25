@@ -370,14 +370,6 @@ impl ClusterMap {
         *self = state.map;
         res
     }
-
-    pub fn to_json(&self) -> Result<Vec<u8>, MapError> {
-        Ok(serde_json::to_vec(self)?)
-    }
-
-    pub fn from_json(bytes: &[u8]) -> Result<Self, MapError> {
-        Ok(serde_json::from_slice(bytes)?)
-    }
 }
 
 #[cfg(test)]
@@ -575,8 +567,8 @@ mod tests {
         })
         .unwrap();
 
-        let bytes = map.to_json().unwrap();
-        let decoded = ClusterMap::from_json(&bytes).unwrap();
+        let bytes = serde_json::to_vec(&map).unwrap();
+        let decoded: ClusterMap = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded, map);
         assert_eq!(decoded.acting_overrides[&(1, 2)], vec![10, 11]);
     }

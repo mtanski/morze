@@ -2,13 +2,25 @@
 //!
 //! See `docs/design/cnode.md` for architecture, hierarchies, and phased rollout.
 
+#[cfg(bazel)]
+pub use cnode_capnp;
+#[cfg(not(bazel))]
+#[allow(dead_code, unused_parens, clippy::all)]
+pub mod cnode_capnp {
+    include!("gen/cnode_capnp.rs");
+}
+
+pub mod capnp_codec;
 pub mod kv;
 pub mod map;
-pub mod pb;
 pub mod placement;
 pub mod state;
 pub mod wire;
 
+pub use capnp_codec::{
+    GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
+    LeaseListReq, LeaseListResp,
+};
 pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 
 pub use map::{
@@ -17,10 +29,6 @@ pub use map::{
     PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport,
 };
 pub use morze_placement::DomainConstraint;
-pub use pb::{
-    GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
-    LeaseListReq, LeaseListResp,
-};
 pub use placement::{chunk_pg, chunk_shard, place_chunk, rank_drives, PlacementError, PlacementTarget};
 pub use state::CnodeState;
 pub use wire::{

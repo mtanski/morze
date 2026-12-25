@@ -8,7 +8,7 @@ use cnode::map::{
     ClusterMap, CnodeCommand, DeviceId, DeviceRecord, DeviceState, FailureDomain, MapEpoch, NodeId,
     NodeState, PgId, PoolId, PoolPolicy,
 };
-use cnode::pb::{
+use cnode::capnp_codec::{
     GetMapReq, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
     LeaseListReq, LeaseListResp,
 };
@@ -113,7 +113,7 @@ impl CnodeClient {
     pub fn status(&mut self) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_leader(OP_STATUS, &[])?;
         let status =
-            CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+            CnodeStatus::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
         check_protocol_version(status.protocol_version)?;
         Ok(status)
     }
@@ -122,16 +122,16 @@ impl CnodeClient {
     pub fn status_at(&mut self, addr: SocketAddr) -> Result<CnodeStatus, CnodeClientError> {
         let body = self.call_addr(addr, OP_STATUS, &[])?;
         let status =
-            CnodeStatus::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+            CnodeStatus::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
         check_protocol_version(status.protocol_version)?;
         Ok(status)
     }
 
     /// Fetch the cluster topology map from the leader.
     pub fn get_map(&mut self, since_epoch: u64) -> Result<ClusterMap, CnodeClientError> {
-        let payload = GetMapReq { since_epoch }.to_proto();
+        let payload = GetMapReq { since_epoch }.to_capnp();
         let body = self.call_leader(OP_GET_MAP, &payload)?;
-        ClusterMap::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
+        ClusterMap::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))
     }
 
     /// Fetch a single KV entry by key.
@@ -139,10 +139,11 @@ impl CnodeClient {
         let payload = KvGetReq {
             key: key.to_string(),
         }
-        .to_proto();
+        .to_capnp();
         let body = self.call_leader(OP_KV_GET, &payload)?;
-        let resp = KvGetResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
-        Ok(resp.entry.map(|e| e.into_kv().1))
+        let resp =
+            KvGetResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.entry.map(|(_, e)| e))
     }
 
     /// List KV entries whose keys start with `prefix`.
@@ -150,11 +151,11 @@ impl CnodeClient {
         let payload = KvListReq {
             prefix: prefix.to_string(),
         }
-        .to_proto();
+        .to_capnp();
         let body = self.call_leader(OP_KV_LIST, &payload)?;
         let resp =
-            KvListResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
-        Ok(resp.entries.into_iter().map(|e| e.into_kv()).collect())
+            KvListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.entries.into_iter().collect())
     }
 
     /// Fetch a single lease record by key.
@@ -162,11 +163,11 @@ impl CnodeClient {
         let payload = LeaseGetReq {
             key: key.to_string(),
         }
-        .to_proto();
+        .to_capnp();
         let body = self.call_leader(OP_LEASE_GET, &payload)?;
         let resp =
-            LeaseGetResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
-        Ok(resp.record.map(|r| r.into_record()))
+            LeaseGetResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+        Ok(resp.record)
     }
 
     /// List lease records whose keys start with `prefix`.
@@ -177,17 +178,14 @@ impl CnodeClient {
         let payload = LeaseListReq {
             prefix: prefix.to_string(),
         }
-        .to_proto();
+        .to_capnp();
         let body = self.call_leader(OP_LEASE_LIST, &payload)?;
         let resp =
-            LeaseListResp::from_proto(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
+            LeaseListResp::from_capnp(&body).map_err(|e| CnodeClientError::Proto(e.to_string()))?;
         Ok(resp
             .records
             .into_iter()
-            .map(|r| {
-                let rec = r.into_record();
-                (rec.key.clone(), rec)
-            })
+            .map(|rec| (rec.key.clone(), rec))
             .collect())
     }
 
@@ -207,7 +205,7 @@ impl CnodeClient {
 
     /// Propose a [`CnodeCommand`] to the Raft leader and return the new map epoch.
     pub fn propose(&mut self, cmd: &CnodeCommand) -> Result<MapEpoch, CnodeClientError> {
-        let payload = cmd.to_proto();
+        let payload = cmd.to_capnp();
         let body = self.call_leader(OP_PROPOSE, &payload)?;
         if body.len() == 8 {
             Ok(u64::from_le_bytes(body[..8].try_into().unwrap()))
@@ -302,7 +300,7 @@ impl CnodeClient {
 
     /// Submit a Raft configuration change request to the leader.
     pub fn conf_change(&mut self, req: &ConfChangeReq) -> Result<Vec<u8>, CnodeClientError> {
-        let payload = req.to_proto();
+        let payload = req.to_capnp();
         self.call_leader(OP_CONF_CHANGE, &payload)
     }
 

@@ -24,9 +24,9 @@ use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
 use crate::map::{CnodeCommand, NodeState};
-use crate::pb::{
-    KvEntryPb, KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp,
-    LeaseListReq, LeaseListResp, LeaseRecordPb,
+use crate::capnp_codec::{
+    KvGetReq, KvGetResp, KvListReq, KvListResp, LeaseGetReq, LeaseGetResp, LeaseListReq,
+    LeaseListResp,
 };
 use crate::raft_store::RedbRaftStorage;
 use crate::state::CnodeState;
@@ -296,7 +296,7 @@ impl CnodeServer {
             }
             if let Ok(snap) = storage.snapshot(0, 0) {
                 if !snap.data.is_empty() {
-                    if let Ok(restored) = CnodeState::from_proto(&snap.data) {
+                    if let Ok(restored) = CnodeState::from_capnp_packed(&snap.data) {
                         state = restored;
                     }
                 }
@@ -466,7 +466,7 @@ impl CnodeServer {
                 .any(|l| l.owner.is_some() && l.lease_until_ms <= now_ms);
             if has_expired_node || has_expired_kv_lease {
                 let cmd = CnodeCommand::ExpireLeases { now_ms };
-                let data = cmd.to_proto();
+                let data = cmd.to_capnp_packed();
                 let _ = self.raw_node.propose(Vec::new(), data);
                 progressed = true;
             }
@@ -508,7 +508,7 @@ impl CnodeServer {
                     peer_key,
                     request_id,
                 } => {
-                    let reply = Reply::ok(self.state.map.to_proto());
+                    let reply = Reply::ok(self.state.map.to_capnp());
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
                 IncomingReq::Status {
@@ -516,7 +516,7 @@ impl CnodeServer {
                     request_id,
                 } => {
                     let status = self.status();
-                    let reply = Reply::ok(status.to_proto());
+                    let reply = Reply::ok(status.to_capnp());
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
                 IncomingReq::KvGet {
@@ -524,14 +524,14 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
-                    let reply = match KvGetReq::from_proto(&payload) {
+                    let reply = match KvGetReq::from_capnp(&payload) {
                         Ok(req) => {
                             let entry = self
                                 .state
                                 .kv
                                 .get(&req.key)
-                                .map(|e| KvEntryPb::from_entry(req.key, e));
-                            Reply::ok(KvGetResp { entry }.to_proto())
+                                .map(|e| (req.key, e.clone()));
+                            Reply::ok(KvGetResp { entry }.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -542,12 +542,12 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
-                    let reply = match KvListReq::from_proto(&payload) {
+                    let reply = match KvListReq::from_capnp(&payload) {
                         Ok(req) => {
                             let entries = prefix_range(&self.state.kv, &req.prefix)
-                                .map(|(k, v)| KvEntryPb::from_entry(k.clone(), v))
+                                .map(|(k, v)| (k.clone(), v.clone()))
                                 .collect();
-                            Reply::ok(KvListResp { entries }.to_proto())
+                            Reply::ok(KvListResp { entries }.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -558,14 +558,10 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
-                    let reply = match LeaseGetReq::from_proto(&payload) {
+                    let reply = match LeaseGetReq::from_capnp(&payload) {
                         Ok(req) => {
-                            let record = self
-                                .state
-                                .leases
-                                .get(&req.key)
-                                .map(LeaseRecordPb::from_record);
-                            Reply::ok(LeaseGetResp { record }.to_proto())
+                            let record = self.state.leases.get(&req.key).cloned();
+                            Reply::ok(LeaseGetResp { record }.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -576,12 +572,12 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
-                    let reply = match LeaseListReq::from_proto(&payload) {
+                    let reply = match LeaseListReq::from_capnp(&payload) {
                         Ok(req) => {
                             let records = prefix_range(&self.state.leases, &req.prefix)
-                                .map(|(_, v)| LeaseRecordPb::from_record(v))
+                                .map(|(_, v)| v.clone())
                                 .collect();
-                            Reply::ok(LeaseListResp { records }.to_proto())
+                            Reply::ok(LeaseListResp { records }.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
@@ -602,8 +598,9 @@ impl CnodeServer {
                         );
                         continue;
                     }
-                    // Validate Protobuf payload before proposing and clamp lease_until_ms.
-                    let mut cmd: CnodeCommand = match CnodeCommand::from_proto(&payload) {
+                    // Validate Cap'n Proto payload before proposing, clamp lease_until_ms,
+                    // and store packed Cap'n Proto in the Raft log.
+                    let mut cmd: CnodeCommand = match CnodeCommand::from_capnp(&payload) {
                         Ok(c) => c,
                         Err(e) => {
                             self.complete(
@@ -616,21 +613,21 @@ impl CnodeServer {
                         }
                     };
                     let max_lease = now_ms.saturating_add(MAX_LEASE_MS);
-                    let clamped_payload = match &mut cmd {
+                    match &mut cmd {
                         CnodeCommand::RegisterNode { lease_until_ms, .. }
                         | CnodeCommand::Heartbeat { lease_until_ms, .. }
                             if *lease_until_ms > max_lease =>
                         {
                             *lease_until_ms = max_lease;
-                            cmd.to_proto()
                         }
-                        _ => payload,
-                    };
+                        _ => {}
+                    }
+                    let packed_payload = cmd.to_capnp_packed();
                     let pid = self.next_proposal_id;
                     self.next_proposal_id += 1;
                     let key = (self.id, self.raw_node.raft.term, pid);
                     let ctx = encode_proposal_key(key);
-                    match self.raw_node.propose(ctx, clamped_payload) {
+                    match self.raw_node.propose(ctx, packed_payload) {
                         Ok(()) => {
                             self.pending_proposals.insert(key, (peer_key, request_id));
                         }
@@ -659,7 +656,7 @@ impl CnodeServer {
                         );
                         continue;
                     }
-                    let req: ConfChangeReq = match ConfChangeReq::from_proto(&payload) {
+                    let req: ConfChangeReq = match ConfChangeReq::from_capnp(&payload) {
                         Ok(r) => r,
                         Err(e) => {
                             self.complete(
@@ -743,7 +740,7 @@ impl CnodeServer {
         // 2b. Apply snapshot to CnodeState if delivered.
         if let Some(ref s) = snap {
             if !s.data.is_empty() {
-                match CnodeState::from_proto(&s.data) {
+                match CnodeState::from_capnp_packed(&s.data) {
                     Ok(restored) => {
                         self.state = restored;
                         let snap_idx = s.get_metadata().index;
@@ -795,7 +792,7 @@ impl CnodeServer {
                     .initial_state()
                     .map(|s| s.conf_state)
                     .unwrap_or_default();
-                let data = self.state.to_proto();
+                let data = self.state.to_capnp_packed();
                 match self
                     .raw_node
                     .mut_store()
@@ -826,7 +823,7 @@ impl CnodeServer {
                     if entry.data.is_empty() {
                         None
                     } else {
-                        match CnodeCommand::from_proto(&entry.data) {
+                        match CnodeCommand::from_capnp_packed(&entry.data) {
                             Ok(cmd) => match self.state.apply(cmd) {
                                 Ok(epoch) => Some(Reply::ok(epoch.to_le_bytes().to_vec())),
                                 Err(e) => Some(Reply::err_owned(e.wire_code(), e.to_string())),
