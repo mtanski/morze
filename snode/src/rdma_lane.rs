@@ -81,7 +81,7 @@ impl Default for RdmaLaneConfig {
 }
 
 /// Completed RDMA data-plane operation returned by `poll_completions_into`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RdmaCompletion {
     pub wr_id: u64,
     pub qp_id: u32,

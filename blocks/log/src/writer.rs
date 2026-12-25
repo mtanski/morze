@@ -167,7 +167,7 @@ impl LogWriter {
         let seg = &self.manifest.segments[active_idx];
         let lsn = self.next_lsn;
         let mut frame = Vec::with_capacity(payload.len() + 32);
-        encode_into(&mut frame, self.epoch, lsn, payload);
+        encode_into(&mut frame, self.epoch, lsn, payload).ok()?;
         if frame.len() > self.cfg.max_rpc_bytes {
             return None;
         }
@@ -225,7 +225,7 @@ impl LogWriter {
         self.scratch.clear();
         for (idx, payload) in payloads.iter().enumerate() {
             let lsn = first_lsn + idx as u64;
-            encode_into(&mut self.scratch, self.epoch, lsn, payload);
+            encode_into(&mut self.scratch, self.epoch, lsn, payload)?;
         }
         let last_lsn = first_lsn + (payloads.len() as u64) - 1;
 

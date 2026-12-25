@@ -210,14 +210,14 @@ fn rdma_read_put_and_append_completions() {
     assert_eq!(completions[0].wr_id, wr_put);
     assert_eq!(completions[0].opcode, OP_POOL_PUT_RDMA);
     assert_eq!(completions[0].status, WcStatus::Success);
-    let slot0 = completions[0].staging_slot.expect("put staging slot");
+    let slot0 = completions[0].staging_slot.take().expect("put staging slot");
     assert_eq!(&lane.staging_slice(&slot0)[..512], &put_bytes[..]);
     lane.release_staging(slot0).expect("release slot0");
 
     assert_eq!(completions[1].wr_id, wr_append);
     assert_eq!(completions[1].opcode, OP_POOL_APPEND_RDMA);
     assert_eq!(completions[1].status, WcStatus::Success);
-    let slot1 = completions[1].staging_slot.expect("append staging slot");
+    let slot1 = completions[1].staging_slot.take().expect("append staging slot");
     assert_eq!(&lane.staging_slice(&slot1)[..128], &append_bytes[..]);
     lane.release_staging(slot1).expect("release slot1");
 

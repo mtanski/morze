@@ -10,7 +10,7 @@ use capnp::serialize_packed;
 use cnode::ChunkId;
 
 use crate::log_manifest_capnp as cp;
-use crate::model::{LogManifest, SegmentMeta};
+use crate::model::{LogError, LogManifest, SegmentMeta};
 
 pub const MAGIC: [u8; 4] = *b"MZLG";
 pub const HEADER_LEN: usize = 4 + 4 + 4 + 8 + 8;
@@ -117,8 +117,9 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Append a single framed record into `buf`, reusing caller-owned capacity.
-pub fn encode_into(buf: &mut Vec<u8>, epoch: u64, lsn: u64, payload: &[u8]) {
-    let payload_len = u32::try_from(payload.len()).expect("log record payload exceeds u32::MAX");
+pub fn encode_into(buf: &mut Vec<u8>, epoch: u64, lsn: u64, payload: &[u8]) -> Result<(), LogError> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| LogError::Corrupt("log record payload exceeds u32::MAX".to_owned()))?;
     let epoch_bytes = epoch.to_le_bytes();
     let lsn_bytes = lsn.to_le_bytes();
 
@@ -135,6 +136,7 @@ pub fn encode_into(buf: &mut Vec<u8>, epoch: u64, lsn: u64, payload: &[u8]) {
     buf.extend_from_slice(&epoch_bytes);
     buf.extend_from_slice(&lsn_bytes);
     buf.extend_from_slice(payload);
+    Ok(())
 }
 
 /// Decode all valid consecutive framed records from the prefix of `buf`.
@@ -214,9 +216,9 @@ mod tests {
     #[test]
     fn roundtrip_and_torn_tail() {
         let mut buf = Vec::new();
-        encode_into(&mut buf, 7, 10, b"alpha");
+        encode_into(&mut buf, 7, 10, b"alpha").unwrap();
         let after_first = buf.len();
-        encode_into(&mut buf, 7, 11, b"beta-payload");
+        encode_into(&mut buf, 7, 11, b"beta-payload").unwrap();
 
         let (recs, valid) = decode_stream(&buf);
         assert_eq!(valid, buf.len());
