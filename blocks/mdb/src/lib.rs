@@ -284,6 +284,18 @@ impl Mdb {
         self.cache.len()
     }
 
+    /// Returns the configured maximum number of clean pages kept in RAM.
+    pub fn max_cached_pages(&self) -> usize {
+        self.cache.max_cached_pages()
+    }
+
+    /// Updates the maximum number of clean pages kept in RAM and immediately
+    /// evicts excess clean pages (never evicting dirty pages or `root_page`).
+    pub fn set_max_cached_pages(&mut self, max_cached_pages: usize) {
+        self.cache.set_max_cached_pages(max_cached_pages);
+        self.cache.evict_if_needed_except(self.root_page);
+    }
+
     /// Returns the number of committed on-disk pages tracked as allocated.
     pub fn committed_page_count(&self) -> usize {
         let mut count = 0usize;
@@ -353,7 +365,7 @@ impl Mdb {
                         }
                     }
                     mdb.committed_pages.insert(pid);
-                    mdb.cache.insert_clean(decoded);
+                    mdb.cache.insert_clean_except(decoded, mdb.root_page);
                 }
             }
         }
@@ -439,7 +451,7 @@ impl Mdb {
     /// Feeds a 4 KiB page loaded from disk into the RAM cache.
     pub fn on_page_loaded(&mut self, page_id: u32, page_bytes: &[u8]) -> io::Result<()> {
         let page = Page::decode(page_id, page_bytes)?;
-        self.cache.insert_clean(page);
+        self.cache.insert_clean_except(page, self.root_page);
         Ok(())
     }
 
@@ -1048,7 +1060,7 @@ impl Mdb {
         self.committed_root_page = cow.new_root_page;
         self.wal_checkpoint_seq = cow.new_checkpoint_seq;
         self.wal_checkpoint_off = cow.new_checkpoint_wal_off;
-        self.cache.evict_if_needed();
+        self.cache.evict_if_needed_except(self.root_page);
     }
 
     /// Aborts an in-flight CoW flush on I/O error before the manifest is committed.

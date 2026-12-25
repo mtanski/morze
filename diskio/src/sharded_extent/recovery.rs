@@ -263,12 +263,18 @@ pub fn open_lanes(
     }
 
     let zone_blocks = (sb.alloc_unit_bytes / EXTENT_BLOCK_SIZE) as u32;
+    let packed_threshold_blocks = (PACKED_THRESHOLD_BYTES as u64 / EXTENT_BLOCK_SIZE) as u32;
     let mut stores = Vec::with_capacity(lane_count);
     for (lane, (shard_ids, mut shards)) in per_lane.into_iter().enumerate() {
+        struct RecoveredZone {
+            owner_shard: u16,
+            all_packed: bool,
+            cursor_blocks: u32,
+            live_blocks: u32,
+        }
         let mut index = FxHashMap::default();
         let mut zone_alloc = LaneZoneAllocator::new(sb.alloc_unit_bytes);
-        let mut restored_zones: FxHashMap<UnitId, (u16, HierarchicalBitmap)> =
-            FxHashMap::default();
+        let mut restored_zones: FxHashMap<UnitId, RecoveredZone> = FxHashMap::default();
         for sh in shards.iter_mut().flatten() {
             let sid = sh.shard_id;
             for (pool_id, cid, meta) in sh.recovered_entries.drain(..) {
@@ -281,10 +287,17 @@ pub fn open_lanes(
                         let part_end = end.min(zbase + zone_blocks as u64);
                         let rel = (cur - zbase) as u32;
                         let part_len = (part_end - cur) as u32;
-                        let (_, bm) = restored_zones
-                            .entry(uid)
-                            .or_insert_with(|| (sid, HierarchicalBitmap::new_all_free(zone_blocks)));
-                        bm.mark_used(rel, part_len);
+                        let rz = restored_zones.entry(uid).or_insert(RecoveredZone {
+                            owner_shard: sid,
+                            all_packed: true,
+                            cursor_blocks: 0,
+                            live_blocks: 0,
+                        });
+                        if part_len > packed_threshold_blocks {
+                            rz.all_packed = false;
+                        }
+                        rz.cursor_blocks = rz.cursor_blocks.max(rel + part_len);
+                        rz.live_blocks = rz.live_blocks.saturating_add(part_len);
                         cur = part_end;
                     }
                 }
@@ -293,7 +306,50 @@ pub fn open_lanes(
             sh.recovered_entries.clear();
             sh.recovered_entries.shrink_to_fit();
         }
-        for (uid, (owner_shard, bm)) in restored_zones {
+        let mut free_extent_bitmaps: FxHashMap<UnitId, (u16, HierarchicalBitmap)> =
+            FxHashMap::default();
+        let mut packed_zones: Vec<(UnitId, RecoveredZone)> = Vec::new();
+        for (uid, rz) in restored_zones {
+            if rz.all_packed {
+                packed_zones.push((uid, rz));
+            } else {
+                free_extent_bitmaps.insert(
+                    uid,
+                    (rz.owner_shard, HierarchicalBitmap::new_all_free(zone_blocks)),
+                );
+            }
+        }
+        if !free_extent_bitmaps.is_empty() {
+            for meta in index.values() {
+                for ext in meta.block_extents.as_slice() {
+                    let mut cur = ext.offset_blocks;
+                    let end = ext.end_blocks();
+                    while cur < end {
+                        let uid = (cur / zone_blocks as u64) as UnitId;
+                        let zbase = uid as u64 * zone_blocks as u64;
+                        let part_end = end.min(zbase + zone_blocks as u64);
+                        if let Some((_, bm)) = free_extent_bitmaps.get_mut(&uid) {
+                            let rel = (cur - zbase) as u32;
+                            let part_len = (part_end - cur) as u32;
+                            bm.mark_used(rel, part_len);
+                        }
+                        cur = part_end;
+                    }
+                }
+            }
+        }
+        for (uid, rz) in packed_zones {
+            zone_alloc.restore_zone(ZoneState {
+                unit_id: uid,
+                owner_shard: rz.owner_shard,
+                kind: ZoneKind::Packed,
+                cursor_blocks: rz.cursor_blocks,
+                live_blocks: rz.live_blocks,
+                sealed: true,
+                bitmap: None,
+            });
+        }
+        for (uid, (owner_shard, bm)) in free_extent_bitmaps {
             zone_alloc.restore_zone(ZoneState {
                 unit_id: uid,
                 owner_shard,

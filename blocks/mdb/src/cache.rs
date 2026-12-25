@@ -79,6 +79,11 @@ impl PageCache {
     }
 
     #[inline]
+    pub fn set_max_cached_pages(&mut self, max_cached_pages: usize) {
+        self.max_cached_pages = max_cached_pages.max(1);
+    }
+
+    #[inline]
     pub fn contains(&self, page_id: u32) -> bool {
         self.map.contains_key(&page_id)
     }
@@ -130,6 +135,13 @@ impl PageCache {
     /// Inserts a clean page loaded from disk, evicting the oldest clean page(s)
     /// while total clean cached pages exceed `max_cached_pages`.
     pub fn insert_clean(&mut self, page: Page) {
+        self.insert_clean_except(page, u32::MAX);
+    }
+
+    /// Inserts a clean page loaded from disk, evicting the oldest clean page(s)
+    /// while total clean cached pages exceed `max_cached_pages`, never evicting
+    /// `pinned_root` or any dirty page.
+    pub fn insert_clean_except(&mut self, page: Page, pinned_root: u32) {
         let page_id = page.page_id;
         if let Some(&idx) = self.map.get(&page_id) {
             // Never overwrite a dirty page with a stale disk read.
@@ -159,7 +171,7 @@ impl PageCache {
         );
         self.map.insert(page_id, idx);
         self.push_front_clean(idx);
-        self.evict_if_needed();
+        self.evict_if_needed_except(pinned_root);
     }
 
     /// Inserts a newly allocated dirty page (does not evict dirty pages).
@@ -255,12 +267,24 @@ impl PageCache {
     /// Evicts oldest clean pages until the clean cache fits within `max_cached_pages`.
     /// Dirty pages are pinned until flushed and cannot starve clean lookup pages.
     pub fn evict_if_needed(&mut self) {
-        while self.clean_len > self.max_cached_pages {
+        self.evict_if_needed_except(u32::MAX);
+    }
+
+    /// Evicts oldest clean pages until the clean cache fits within `max_cached_pages`,
+    /// never evicting `pinned_root` or any dirty page.
+    pub fn evict_if_needed_except(&mut self, pinned_root: u32) {
+        let mut skipped = 0usize;
+        while self.clean_len > self.max_cached_pages && skipped < self.clean_len {
             let victim_idx = self.tail;
             if victim_idx == NONE {
                 break;
             }
             let victim_id = self.nodes[victim_idx].page_id;
+            if victim_id == pinned_root {
+                self.move_to_front(victim_idx);
+                skipped += 1;
+                continue;
+            }
             self.map.remove(&victim_id);
             self.free_node(victim_idx);
         }
