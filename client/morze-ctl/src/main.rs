@@ -282,6 +282,8 @@ enum FsAction {
     },
     /// List filesystem shards
     Shards,
+    /// List registered lfsnode servers
+    Nodes,
     /// Re-encode a sealed file in-place under a target protection spec
     Reencode {
         /// Absolute file path
@@ -298,6 +300,12 @@ enum FsAction {
         /// Grace period in milliseconds before the second fsck confirmation pass
         #[arg(long, default_value_t = 5000)]
         gc_grace_ms: u64,
+    },
+    /// Run cluster-wide filesystem consistency check and optionally repair orphan data chunks
+    Fsck {
+        /// Delete orphan/leaked data chunks reported by fsck
+        #[arg(long)]
+        repair: bool,
     },
 }
 
@@ -670,6 +678,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     allowed_protections,
                     max_bytes: None,
                     domain_constraints: parsed_constraints,
+                    is_meta: false,
                 };
                 let epoch = client
                     .create_pool(*id, name.clone(), policy, *pg_count)
@@ -1151,19 +1160,59 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
             let shards = fs_client
                 .list_shards()
                 .map_err(|e| format!("fs shards failed: {e}"))?;
+            let nodes = fs_client.discover_nodes().unwrap_or_default();
+            let node_map: std::collections::BTreeMap<u64, &lfsnode::wire::LfsNodeInfo> =
+                nodes.iter().map(|n| (n.node_id, n)).collect();
+            let mut shard_counts: std::collections::BTreeMap<u64, usize> =
+                std::collections::BTreeMap::new();
+            let shard_rows: Vec<(serde_json::Value, Option<usize>, String)> = shards
+                .iter()
+                .map(|s| {
+                    let (lane, lane_addr) = match s.leader_lfsnode.and_then(|id| node_map.get(&id)) {
+                        Some(info) => {
+                            *shard_counts.entry(info.node_id).or_default() += 1;
+                            let n = info.lane_addrs.len().max(1);
+                            let l = s.shard_id as usize % n;
+                            let addr = info
+                                .lane_addrs
+                                .get(l)
+                                .cloned()
+                                .unwrap_or_else(|| info.addr.clone());
+                            (Some(l), addr)
+                        }
+                        None => (None, "-".to_string()),
+                    };
+                    let mut val = serde_json::to_value(s).unwrap_or(serde_json::Value::Null);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("lane".to_string(), serde_json::json!(lane));
+                        obj.insert("lane_addr".to_string(), serde_json::json!(lane_addr));
+                    }
+                    (val, lane, lane_addr)
+                })
+                .collect();
             if json {
+                let payload = serde_json::json!({
+                    "shards": shard_rows.into_iter().map(|(v, _, _)| v).collect::<Vec<_>>(),
+                    "nodes": nodes.iter().map(|n| serde_json::json!({
+                        "node_id": n.node_id,
+                        "addr": n.addr,
+                        "lanes": n.lane_addrs.len().max(1),
+                        "lane_addrs": n.lane_addrs,
+                        "shards": shard_counts.get(&n.node_id).copied().unwrap_or(0),
+                    })).collect::<Vec<_>>(),
+                });
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&shards).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
                 );
             } else {
                 println!(
-                    "{:<8} {:<10} {:<10} {:<10} {:<12} {}",
-                    "SHARD", "PARENT", "ROOT_INO", "META_POOL", "STATE", "LEADER"
+                    "{:<8} {:<10} {:<10} {:<10} {:<12} {:<8} {:<6} {}",
+                    "SHARD", "PARENT", "ROOT_INO", "META_POOL", "STATE", "LEADER", "LANE", "LANE_ADDR"
                 );
-                for s in shards {
+                for (s, (_, lane, lane_addr)) in shards.iter().zip(shard_rows.iter()) {
                     println!(
-                        "{:<8} {:<10} {:<10} {:<10} {:<12} {:?}",
+                        "{:<8} {:<10} {:<10} {:<10} {:<12} {:<8} {:<6} {}",
                         s.shard_id,
                         s.parent_shard
                             .map(|p| p.to_string())
@@ -1172,6 +1221,97 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                         s.meta_pool_id,
                         format!("{:?}", s.state),
                         s.leader_lfsnode
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        lane.map(|l| l.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        lane_addr
+                    );
+                }
+                if !nodes.is_empty() {
+                    println!();
+                    println!(
+                        "{:<8} {:<8} {:<8} {}",
+                        "NODE", "LANES", "SHARDS", "ADDR"
+                    );
+                    for n in &nodes {
+                        println!(
+                            "{:<8} {:<8} {:<8} {}",
+                            n.node_id,
+                            n.lane_addrs.len().max(1),
+                            shard_counts.get(&n.node_id).copied().unwrap_or(0),
+                            n.addr
+                        );
+                    }
+                }
+            }
+        }
+        FsAction::Nodes => {
+            let nodes = fs_client
+                .discover_nodes()
+                .map_err(|e| format!("fs nodes failed: {e}"))?;
+            let shards = fs_client.list_shards().unwrap_or_default();
+            let mut shard_counts: std::collections::BTreeMap<u64, usize> =
+                std::collections::BTreeMap::new();
+            for s in &shards {
+                if let Some(id) = s.leader_lfsnode {
+                    *shard_counts.entry(id).or_default() += 1;
+                }
+            }
+            let mut rows = Vec::with_capacity(nodes.len());
+            for n in &nodes {
+                let status = n
+                    .addr
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .and_then(|addr| fs_client.node_status(addr).ok());
+                let proto_ver = status.as_ref().map(|st| st.protocol_version);
+                let shard_count = status
+                    .as_ref()
+                    .map(|st| st.owned_shards.len())
+                    .unwrap_or_else(|| shard_counts.get(&n.node_id).copied().unwrap_or(0));
+                rows.push((n, proto_ver, shard_count));
+            }
+            if json {
+                let payload: Vec<_> = rows
+                    .iter()
+                    .map(|(n, proto_ver, shard_count)| {
+                        serde_json::json!({
+                            "node_id": n.node_id,
+                            "lanes": n.lane_addrs.len().max(1),
+                            "proto_ver": proto_ver,
+                            "shards": shard_count,
+                            "addr": n.addr,
+                            "lane_addrs": n.lane_addrs,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{:<8} {:<8} {:<10} {:<8} {:<24} {}",
+                    "NODE", "LANES", "PROTO_VER", "SHARDS", "ADDR", "LANE_ADDRS"
+                );
+                for (n, proto_ver, shard_count) in &rows {
+                    let pv = proto_ver
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    let lanes = if n.lane_addrs.is_empty() {
+                        "-".to_string()
+                    } else {
+                        n.lane_addrs.join(",")
+                    };
+                    println!(
+                        "{:<8} {:<8} {:<10} {:<8} {:<24} {}",
+                        n.node_id,
+                        n.lane_addrs.len().max(1),
+                        pv,
+                        shard_count,
+                        n.addr,
+                        lanes
                     );
                 }
             }
@@ -1237,6 +1377,50 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 return Err(format!("fs check found {} issue(s)", report.issues.len()));
             }
         }
+        FsAction::Fsck { repair } => {
+            let report = fs_client
+                .fsck()
+                .map_err(|e| format!("fs fsck failed: {e}"))?;
+            let deleted = if *repair {
+                fs_client
+                    .fsck_repair(&report)
+                    .map_err(|e| format!("fs fsck repair failed: {e}"))?
+            } else {
+                0
+            };
+            let clean = report.is_clean();
+            if json {
+                let issues: Vec<String> = report.issues.iter().map(|i| format!("{i:?}")).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "clean": clean,
+                        "shards_checked": report.shards_checked,
+                        "inodes_checked": report.inodes_checked,
+                        "issues": issues,
+                        "deleted_chunks": deleted,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "fsck: {} (shards_checked={}, inodes_checked={}, issues={})",
+                    if clean { "CLEAN" } else { "ISSUES FOUND" },
+                    report.shards_checked,
+                    report.inodes_checked,
+                    report.issues.len()
+                );
+                for issue in &report.issues {
+                    println!("  - {issue:?}");
+                }
+                if *repair {
+                    println!("deleted {deleted} orphan data chunk(s)");
+                }
+            }
+            if !clean && !*repair {
+                return Err(format!("fs fsck found {} issue(s)", report.issues.len()));
+            }
+        }
     }
     Ok(())
 }
@@ -1253,7 +1437,7 @@ fn run_repair(
 
     match action {
         RepairAction::Queue => {
-            let jobs = list_jobs_by_priority(rnode::RepairCoord::get_map(coord))
+            let jobs = list_jobs_by_priority(coord)
                 .map_err(|e| format!("repair queue failed: {e}"))?;
             if json {
                 let out: Vec<_> = jobs
@@ -1322,7 +1506,7 @@ fn run_repair(
                 .ok_or_else(|| format!("pool {pool} not found"))?;
             let protection = pool_rec.policy.default_protection;
             let pg_id = cnode::placement::chunk_pg(*chunk, pool_rec.pg_count);
-            let is_meta_pool = pool_rec.name.contains("meta");
+            let is_meta_pool = pool_rec.policy.is_meta;
             let total = protection.total_shards() as u8;
             let surviving_shards = surviving.unwrap_or_else(|| total.saturating_sub(1));
             let target = RepairTarget::Chunk {

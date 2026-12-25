@@ -146,6 +146,7 @@ fn e2e_ec_reencode_survives_two_snode_failures() {
         allowed_protections: vec![rep32, ec52],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "fs-ec-pool".to_string(), policy, 64)

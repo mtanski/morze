@@ -118,26 +118,62 @@ impl ShardStore for MemShardStore {
 }
 
 struct MemCoordClient {
-    map: RefCell<ClusterMap>,
+    map: RefCell<cnode::CnodeState>,
 }
 
 impl MemCoordClient {
     fn new() -> Self {
         Self {
-            map: RefCell::new(ClusterMap::new(1)),
+            map: RefCell::new(cnode::CnodeState::new(1)),
         }
     }
 }
 
 impl CoordClient for MemCoordClient {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
-        Ok(self.map.borrow().clone())
+        Ok(self.map.borrow().map.clone())
     }
 
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {
         let mut map = self.map.borrow_mut();
         map.apply(cmd)?;
-        Ok(map.map_epoch)
+        Ok(map.map.map_epoch)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+        Ok(self.map.borrow().kv.get(key).cloned())
+    }
+
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::KvEntry>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .kv
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+        Ok(self.map.borrow().leases.get(key).cloned())
+    }
+
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .leases
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 

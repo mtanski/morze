@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use cnode::{ChunkId, ClusterMap, CnodeCommand, KvCompare, KvOp, PoolId, ProtectionSpec};
+use cnode::{ChunkId, CnodeCommand, KvCompare, KvOp, PoolId, ProtectionSpec};
 use crc32fast::Hasher as Crc32Hasher;
 use morze_lsm::{
     BlockCache, CompactionJob, LsmConfig, LsmEngine, LsmGet, LsmManifest, LsmScan, SstMeta,
@@ -212,13 +212,13 @@ pub fn decode_wal_records(bytes: &[u8]) -> Result<Vec<LsmWalRecord>, FsError> {
     Ok(records)
 }
 
-/// Load a shard's active [`LsmWalState`] from a `ClusterMap` snapshot (or `None` if unset).
-pub fn load_lsm_wal_state_from_map(
-    map: &ClusterMap,
+/// Load a shard's active [`LsmWalState`] from `cnode` KV (or `None` if unset).
+pub fn load_lsm_wal_state(
+    coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LsmWalState>, FsError> {
     let key = lsm_wal_key(shard_id);
-    let Some(entry) = map.kv.get(&key) else {
+    let Some(entry) = coord.kv_get(&key)? else {
         return Ok(None);
     };
     serde_json::from_slice(&entry.value)
@@ -358,13 +358,13 @@ pub fn decode_lsm_manifest(bytes: &[u8]) -> Result<LsmManifest, FsError> {
     LsmManifest::decode(bytes).map_err(|e| FsError::Corrupt(format!("invalid lsm manifest: {e}")))
 }
 
-/// Load a shard's [`LsmManifest`] from a `ClusterMap` snapshot (or `None` if unset).
-pub fn load_lsm_manifest_from_map(
-    map: &ClusterMap,
+/// Load a shard's [`LsmManifest`] from `cnode` KV (or `None` if unset).
+pub fn load_lsm_manifest(
+    coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LsmManifest>, FsError> {
     let key = lsm_manifest_key(shard_id);
-    let Some(entry) = map.kv.get(&key) else {
+    let Some(entry) = coord.kv_get(&key)? else {
         return Ok(None);
     };
     decode_lsm_manifest(&entry.value).map(Some)
@@ -520,9 +520,9 @@ impl LsmMetadataStore {
         coord: &dyn CoordClient,
     ) -> Result<Self, FsError> {
         config.validate()?;
-        let map = coord.get_map()?;
-        let manifest = load_lsm_manifest_from_map(&map, config.shard_id)?;
-        let active_wal = load_lsm_wal_state_from_map(&map, config.shard_id)?;
+        let _map = coord.get_map()?;
+        let manifest = load_lsm_manifest(coord, config.shard_id)?;
+        let active_wal = load_lsm_wal_state(coord, config.shard_id)?;
         let engine = match manifest {
             Some(m) => LsmEngine::open(config.lsm.clone(), m),
             None => LsmEngine::new(config.lsm.clone()),

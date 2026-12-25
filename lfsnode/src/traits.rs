@@ -91,8 +91,18 @@ pub trait ShardStore {
 }
 
 /// `cnode` coordination abstraction (backed by `client/cnode` in production or
-/// an in-memory `ClusterMap` in simulation).
+/// an in-memory `CnodeState` in simulation).
 pub trait CoordClient {
     fn get_map(&self) -> Result<ClusterMap, CoordError>;
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError>;
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError>;
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::KvEntry>, CoordError>;
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError>;
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::LeaseRecord>, CoordError>;
 }

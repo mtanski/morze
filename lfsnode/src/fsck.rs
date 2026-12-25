@@ -15,12 +15,12 @@ use cnode::{ChunkId, PoolId, ProtectionSpec};
 use morze_log::model::LogManifest;
 use morze_lsm::{LsmManifest, SstFooter, SstIndex, SST_FOOTER_SIZE};
 
-use crate::log_bridge::load_manifest_from_map;
-use crate::lsm_store::{load_lsm_manifest_from_map, load_lsm_wal_state_from_map};
-use crate::model::{DirEntry, FsProtectionSpec, InodeKind};
+use crate::log_bridge::load_manifest_from_coord;
+use crate::lsm_store::{load_lsm_manifest, load_lsm_wal_state};
+use crate::model::{DirEntry, FsError, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
 use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
-use crate::traits::{CoordClient, ShardStore};
+use crate::traits::{CoordClient, ShardStore, StoreError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FsckIssue {
@@ -329,7 +329,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
         }
     };
 
-    let shards = load_shard_table(&map);
+    let shards = load_shard_table(coord);
     if !shards.contains_key(&0) {
         report.issues.push(FsckIssue::MissingRootShard);
         return report;
@@ -341,24 +341,23 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     let mut referenced_data: BTreeMap<PoolId, BTreeSet<ChunkId>> = BTreeMap::new();
 
     // Protect Layer-2 log manifests stored under `fs/logs/{log_name}`.
-    for (key, entry) in &map.kv {
-        if !key.starts_with("fs/logs/") {
-            continue;
-        }
-        match serde_json::from_slice::<LogManifest>(&entry.value) {
-            Ok(log_manifest) => {
-                for seg in log_manifest.segments {
-                    referenced_meta
-                        .entry(seg.pool_id)
-                        .or_default()
-                        .insert(seg.chunk_id);
+    if let Ok(entries) = coord.kv_list("fs/logs/") {
+        for (key, entry) in entries {
+            match serde_json::from_slice::<LogManifest>(&entry.value) {
+                Ok(log_manifest) => {
+                    for seg in log_manifest.segments {
+                        referenced_meta
+                            .entry(seg.pool_id)
+                            .or_default()
+                            .insert(seg.chunk_id);
+                    }
                 }
-            }
-            Err(e) => {
-                report.issues.push(FsckIssue::ReplayFailed {
-                    shard_id: 0,
-                    err: format!("invalid log manifest {key}: {e}"),
-                });
+                Err(e) => {
+                    report.issues.push(FsckIssue::ReplayFailed {
+                        shard_id: 0,
+                        err: format!("invalid log manifest {key}: {e}"),
+                    });
+                }
             }
         }
     }
@@ -372,7 +371,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
         if let Some(c) = rec.checkpoint_chunk {
             meta_set.insert(c);
         }
-        let manifest = match load_manifest_from_map(&map, shard_id) {
+        let manifest = match load_manifest_from_coord(coord, shard_id) {
             Ok(m) => m,
             Err(e) => {
                 report.issues.push(FsckIssue::ReplayFailed {
@@ -390,7 +389,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                     .insert(seg.chunk_id);
             }
         }
-        match load_lsm_wal_state_from_map(&map, shard_id) {
+        match load_lsm_wal_state(coord, shard_id) {
             Ok(Some(wal_state)) => {
                 referenced_meta
                     .entry(rec.meta_pool_id)
@@ -405,7 +404,7 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
                 });
             }
         }
-        match load_lsm_manifest_from_map(&map, shard_id) {
+        match load_lsm_manifest(coord, shard_id) {
             Ok(Some(lsm_manifest)) => {
                 let sst_prot = map
                     .pools
@@ -590,4 +589,22 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     }
 
     report
+}
+
+/// Safely delete every orphan/leaked data chunk reported in `report`.
+///
+/// Ignores `StoreError::NotFound` so repeated repairs are idempotent.
+/// Returns the number of chunks actually deleted.
+pub fn gc_orphan_chunks(store: &dyn ShardStore, report: &FsckReport) -> Result<usize, FsError> {
+    let mut deleted = 0usize;
+    for issue in &report.issues {
+        if let FsckIssue::LeakedDataChunk { pool_id, chunk_id } = *issue {
+            match store.delete_chunk(pool_id, chunk_id) {
+                Ok(()) => deleted += 1,
+                Err(StoreError::NotFound { .. }) => {}
+                Err(e) => return Err(FsError::Store(e)),
+            }
+        }
+    }
+    Ok(deleted)
 }

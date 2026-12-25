@@ -1,0 +1,21 @@
+//! Protocol, wire types, data model, and protobuf codecs for `lfsnode`.
+
+pub mod model;
+pub mod pb;
+pub mod wire;
+
+pub use model::{
+    AppendCommitMode, CompressionMode, DirEntry, DirSettings, FileExtent, FsProtectionSpec,
+    FsShardId, Inode, InodeId, InodeKind, InodeMeta, ResolvedDirSettings, WriteMode,
+};
+pub use wire::{
+    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, SubtreeSnapshotWire, ALL_LFS_FS_OPS,
+    CODE_ALREADY_EXISTS, CODE_CONFLICT, CODE_FILE_SEALED, CODE_FS_ERR, CODE_INVALID_ARG,
+    CODE_IS_A_DIR, CODE_NOT_A_DIR, CODE_NOT_EMPTY, CODE_NOT_FOUND, CODE_NOT_OWNER,
+    CODE_VERSION_MISMATCH, MORZE_PROTOCOL_VERSION, OP_LFS_CHECKPOINT,
+    OP_LFS_COMMIT_ROLLING_APPEND, OP_LFS_COMMIT_TAIL_APPEND, OP_LFS_COMPLETE_MERGE,
+    OP_LFS_CREATE, OP_LFS_GET_DIR_SETTINGS, OP_LFS_LOOKUP, OP_LFS_MKDIR, OP_LFS_PREPARE_MERGE,
+    OP_LFS_READDIR, OP_LFS_RENAME, OP_LFS_REPLACE_EXTENTS, OP_LFS_RMDIR, OP_LFS_SEAL_FILE,
+    OP_LFS_SET_DIR_SETTINGS, OP_LFS_SET_PERMS, OP_LFS_SPLIT_SUBTREE, OP_LFS_STAT, OP_LFS_STATUS,
+    OP_LFS_UNLINK,
+};

@@ -42,4 +42,38 @@ impl CoordClient for CnodeCoordClient {
             .propose(&cmd)
             .map_err(|e| CoordError::Unavailable(e.to_string()))
     }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+        self.inner
+            .borrow_mut()
+            .kv_get(key)
+            .map_err(|e| CoordError::Unavailable(e.to_string()))
+    }
+
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::KvEntry>, CoordError> {
+        self.inner
+            .borrow_mut()
+            .kv_list(prefix)
+            .map_err(|e| CoordError::Unavailable(e.to_string()))
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+        self.inner
+            .borrow_mut()
+            .lease_get(key)
+            .map_err(|e| CoordError::Unavailable(e.to_string()))
+    }
+
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+        self.inner
+            .borrow_mut()
+            .lease_list(prefix)
+            .map_err(|e| CoordError::Unavailable(e.to_string()))
+    }
 }

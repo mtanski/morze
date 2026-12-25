@@ -21,13 +21,13 @@ pub fn shard_log_name(shard_id: FsShardId) -> String {
     format!("fs-shard-{shard_id}")
 }
 
-/// Load a shard's `LogManifest` from a `ClusterMap` snapshot (or `None` if unset).
-pub fn load_manifest_from_map(
-    map: &cnode::ClusterMap,
+/// Load a shard's `LogManifest` from `cnode` KV (or `None` if unset).
+pub fn load_manifest_from_coord(
+    coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LogManifest>, LogError> {
     let key = wal_manifest_key(shard_id);
-    let Some(entry) = map.kv.get(&key) else {
+    let Some(entry) = coord.kv_get(&key).map_err(|e| LogError::Io(e.to_string()))? else {
         return Ok(None);
     };
     let manifest = serde_json::from_slice::<LogManifest>(&entry.value)
@@ -131,8 +131,7 @@ impl LogManifestStore for ShardLogManifestStore<'_> {
     }
 
     fn load_manifest(&self, _log_name: &str) -> Result<Option<LogManifest>, LogError> {
-        let map = self.coord.get_map().map_err(|e| LogError::Io(e.to_string()))?;
-        load_manifest_from_map(&map, self.shard_id)
+        load_manifest_from_coord(self.coord, self.shard_id)
     }
 
     fn cas_manifest(
@@ -162,9 +161,10 @@ impl LogManifestStore for ShardLogManifestStore<'_> {
                 if is_stale_epoch_msg(&msg) {
                     let actual = self
                         .coord
-                        .get_map()
+                        .lease_get(&lkey)
                         .ok()
-                        .and_then(|m| m.leases.get(&lkey).map(|l| l.lease_epoch))
+                        .flatten()
+                        .map(|l| l.lease_epoch)
                         .unwrap_or(0);
                     Err(LogError::StaleEpoch {
                         expected: expected_epoch,

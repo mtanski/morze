@@ -1,0 +1,12 @@
+[package]
+name = "morze-lfs-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Wire types, opcodes, status codes, and protobuf codecs for morze lfsnode"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../cnode" }
+prost = "0.11"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

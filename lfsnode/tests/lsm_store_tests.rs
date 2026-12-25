@@ -11,6 +11,7 @@ use lfsnode::{
     DirEntry, FsError, FsckIssue, FsckReport, Inode, InodeMeta, LsmMetadataStore, LsmStoreConfig,
     ShardStore, StoreError, KEY_PREFIX_DIRENT, KEY_PREFIX_INODE,
 };
+use lfsnode::fsck::gc_orphan_chunks;
 use lfsnode::lsm_store::{
     decode_wal_records, lsm_wal_key, SST_ID_WINDOW_LIMIT,
 };
@@ -206,13 +207,13 @@ impl ShardStore for RecordingShardStore {
 }
 
 struct SimCoord {
-    map: RefCell<ClusterMap>,
+    map: RefCell<cnode::CnodeState>,
 }
 
 impl Default for SimCoord {
     fn default() -> Self {
         Self {
-            map: RefCell::new(ClusterMap::new(1)),
+            map: RefCell::new(cnode::CnodeState::new(1)),
         }
     }
 }
@@ -238,13 +239,49 @@ impl SimCoord {
 
 impl CoordClient for SimCoord {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
-        Ok(self.map.borrow().clone())
+        Ok(self.map.borrow().map.clone())
     }
 
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {
         let mut map = self.map.borrow_mut();
         map.apply(cmd)?;
-        Ok(map.map_epoch)
+        Ok(map.map.map_epoch)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+        Ok(self.map.borrow().kv.get(key).cloned())
+    }
+
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::KvEntry>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .kv
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+        Ok(self.map.borrow().leases.get(key).cloned())
+    }
+
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .leases
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -428,13 +465,11 @@ fn ec_5_2_4096_flush_reopen_compaction_and_obsolete_sst_cleanup() {
     assert_eq!(lsm.manifest().levels[0].len(), 5);
 
     // Verify manifest binary roundtrip in cnode KV.
-    let map = coord.get_map().unwrap();
-    let raw_manifest = map
-        .kv
-        .get(&lsm_manifest_key(shard_id))
+    let raw_manifest = coord
+        .kv_get(&lsm_manifest_key(shard_id))
+        .unwrap()
         .expect("manifest persisted")
-        .value
-        .clone();
+        .value;
     let decoded = decode_lsm_manifest(&raw_manifest).expect("decode MZMF");
     assert_eq!(encode_lsm_manifest(&decoded), raw_manifest);
     assert_eq!(decoded.levels[0].len(), 5);
@@ -579,6 +614,28 @@ impl CoordClient for AmbiguousFailCoord {
         }
         self.inner.propose(cmd)
     }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+        self.inner.kv_get(key)
+    }
+
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::KvEntry>, CoordError> {
+        self.inner.kv_list(prefix)
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+        self.inner.lease_get(key)
+    }
+
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+        self.inner.lease_list(prefix)
+    }
 }
 
 #[test]
@@ -676,7 +733,7 @@ fn lsm_memtable_wal_survives_restart_and_rotates_on_flush() {
 
     let old_wal = lsm.active_wal().expect("active wal registered").clone();
     assert_eq!(old_wal.seq, 0);
-    assert!(coord.get_map().unwrap().kv.contains_key(&lsm_wal_key(shard_id)));
+    assert!(coord.kv_get(&lsm_wal_key(shard_id)).unwrap().is_some());
     assert_eq!(store.chunk_count(META_POOL), 1);
 
     // Simulate torn tail bytes appended after the last valid MLWL frame.
@@ -861,5 +918,119 @@ fn fsck_deep_sst_checks_and_layer2_log_protection() {
             .any(|i| matches!(i, FsckIssue::InvalidLsmManifest { err, .. } if err.contains("corrupt footer"))),
         "corrupted footer byte must be caught: {:?}",
         footer_report.issues
+    );
+}
+
+#[test]
+fn gc_orphan_chunks_removes_only_unreferenced_data_chunks() {
+    let coord = SimCoord::default();
+    let store = RecordingShardStore::default();
+    const DATA_POOL: PoolId = 9;
+    let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+
+    // Initialize root shard on META_POOL.
+    init_fs_root(&coord, META_POOL, 1).expect("init_fs_root");
+
+    // Register DATA_POOL in the cluster map.
+    let policy: cnode::PoolPolicy = serde_json::from_value(serde_json::json!({
+        "device_class": null,
+        "failure_domain_level": "rack",
+        "flush_policy": "Fsync",
+        "default_protection": { "Replicate": { "n": 3, "w": 2 } },
+        "allowed_protections": [{ "Replicate": { "n": 3, "w": 2 } }],
+        "max_bytes": null,
+        "domain_constraints": [],
+        "is_meta": false
+    }))
+    .expect("construct PoolPolicy");
+    coord
+        .propose(CnodeCommand::CreatePool {
+            pool_id: DATA_POOL,
+            name: "data".into(),
+            policy,
+            pg_count: 64,
+        })
+        .expect("create data pool");
+
+    // Create a live file with a referenced extent chunk on DATA_POOL.
+    let live_chunk: ChunkId = 0xAAAA_0001;
+    let orphan_chunk: ChunkId = 0xBBBB_0002;
+    let missing_orphan_chunk: ChunkId = 0xCCCC_0003;
+    store
+        .put_chunk_protected(DATA_POOL, live_chunk, b"live-data", &prot)
+        .unwrap();
+    store
+        .put_chunk_protected(DATA_POOL, orphan_chunk, b"orphan-data", &prot)
+        .unwrap();
+
+    // Open shard 0 and create a file referencing `live_chunk`.
+    let mut engine =
+        lfsnode::ShardEngine::open_from_store(0, 1, 60_000, 1_000, &coord, &store)
+            .expect("open shard 0");
+    let file_ino = engine
+        .create(1, "keep.bin", 0, 0, 0o644, None, 1_000, &store)
+        .expect("create");
+    engine
+        .commit_rolling_append(
+            file_ino,
+            lfsnode::FileExtent {
+                file_offset: 0,
+                len: 9,
+                pool_id: DATA_POOL,
+                chunk_id: live_chunk,
+                chunk_offset: 0,
+                protection: lfsnode::FsProtectionSpec::Replicate { n: 3, w: 2 },
+                sealed: true,
+            },
+            1_001,
+            &store,
+        )
+        .expect("attach extent");
+
+    let mut report = check_cluster(&coord, &store);
+    assert!(
+        report.issues.iter().any(|i| matches!(
+            i,
+            FsckIssue::LeakedDataChunk { pool_id, chunk_id }
+                if *pool_id == DATA_POOL && *chunk_id == orphan_chunk
+        )),
+        "expected orphan_chunk flagged as LeakedDataChunk: {:?}",
+        report.issues
+    );
+    assert!(
+        !report.issues.iter().any(|i| matches!(
+            i,
+            FsckIssue::LeakedDataChunk { pool_id, chunk_id }
+                if *pool_id == DATA_POOL && *chunk_id == live_chunk
+        )),
+        "live_chunk must NOT be flagged as leaked: {:?}",
+        report.issues
+    );
+
+    // Also include an already-deleted chunk ID to verify NotFound is ignored.
+    report.issues.push(FsckIssue::LeakedDataChunk {
+        pool_id: DATA_POOL,
+        chunk_id: missing_orphan_chunk,
+    });
+
+    let deleted = gc_orphan_chunks(&store, &report).expect("gc_orphan_chunks");
+    assert_eq!(deleted, 1, "only the existing orphan_chunk should be deleted");
+    assert!(
+        store.chunk_len(DATA_POOL, live_chunk).is_ok(),
+        "live_chunk must be preserved"
+    );
+    assert!(
+        matches!(
+            store.chunk_len(DATA_POOL, orphan_chunk),
+            Err(StoreError::NotFound { .. })
+        ),
+        "orphan_chunk must be deleted"
+    );
+
+    let after = check_cluster(&coord, &store);
+    assert!(
+        after.is_clean(),
+        "expected clean fsck after gc_orphan_chunks, got {:?}",
+        after.issues
     );
 }

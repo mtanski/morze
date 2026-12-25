@@ -166,13 +166,13 @@ impl ShardStore for SimShardStore {
 }
 
 struct SimCoord {
-    map: RefCell<ClusterMap>,
+    map: RefCell<cnode::CnodeState>,
 }
 
 impl SimCoord {
     fn new() -> Self {
         let coord = Self {
-            map: RefCell::new(ClusterMap::new(7)),
+            map: RefCell::new(cnode::CnodeState::new(7)),
         };
         init_fs_root(&coord, META_POOL, 1).unwrap();
         coord
@@ -181,11 +181,47 @@ impl SimCoord {
 
 impl CoordClient for SimCoord {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
-        Ok(self.map.borrow().clone())
+        Ok(self.map.borrow().map.clone())
     }
 
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {
         self.map.borrow_mut().apply(cmd).map_err(CoordError::Map)
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+        Ok(self.map.borrow().kv.get(key).cloned())
+    }
+
+    fn kv_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::KvEntry>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .kv
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+        Ok(self.map.borrow().leases.get(key).cloned())
+    }
+
+    fn lease_list(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+        Ok(self
+            .map
+            .borrow()
+            .leases
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -1307,11 +1343,10 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
     let err = lfsnode::acquire_shard_lease(&coord, 999, 1, 10_000, 0).unwrap_err();
     assert!(matches!(err, FsError::InvalidState(_)));
     assert!(
-        !coord
-            .get_map()
+        coord
+            .lease_get(&lfsnode::lease_key(999))
             .unwrap()
-            .leases
-            .contains_key(&lfsnode::lease_key(999)),
+            .is_none(),
         "must not mint lease for nonexistent shard"
     );
 
@@ -1327,8 +1362,8 @@ fn replay_propagates_io_error_and_guards_split_merge_and_lease() {
     lfsnode::begin_split(&coord, 0, root.lease_epoch, 1, sub).unwrap();
     drop(root);
     let reopened = ShardEngine::open_from_store(0, 1, 15_000, 500, &coord, &store).unwrap();
-    let map = coord.get_map().unwrap();
-    let rec = lfsnode::load_shard_table(&map)[&0].clone();
+    let _map = coord.get_map().unwrap();
+    let rec = lfsnode::load_shard_table(&coord)[&0].clone();
     assert_eq!(rec.state, lfsnode::ShardState::Active);
 
     // #7: begin_merge rejects Splitting and Dissolved child shards.
@@ -1460,9 +1495,9 @@ fn merge_crash_after_import_self_heals_on_reopen() {
     assert_eq!(reopened.lookup(1, "sub").unwrap(), sub);
     assert_eq!(reopened.lookup(sub, "g").unwrap(), g);
 
-    let map = coord.get_map().unwrap();
+    let _map = coord.get_map().unwrap();
     assert_eq!(
-        lfsnode::load_shard_table(&map)[&1].state,
+        lfsnode::load_shard_table(&coord)[&1].state,
         lfsnode::ShardState::Dissolved
     );
     for c in child_chunks_to_gc {

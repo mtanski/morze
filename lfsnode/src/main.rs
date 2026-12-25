@@ -3,12 +3,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use cnode::wire::{Anchor, AnchorPeer};
 use lfsnode::{LfsConfig, LfsServer};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "lfsnode", about = "Distributed filesystem metadata shard server")]
@@ -32,6 +37,22 @@ struct Cli {
     /// Shard lease TTL in milliseconds.
     #[arg(long, default_value_t = 10_000)]
     lease_ttl_ms: u64,
+
+    /// Number of thread-per-core lane threads.
+    #[arg(long, default_value_t = 1)]
+    lanes: usize,
+
+    /// Periodically track remote active shards as warm standbys.
+    #[arg(long, default_value_t = false)]
+    follow: bool,
+
+    /// Automatically split hot subdirectories based on HeatTracker signals.
+    #[arg(long, default_value_t = false)]
+    auto_split: bool,
+
+    /// Optional HTTP bind address for Prometheus `/metrics`.
+    #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
 
     /// Optional RDMA device name for snode data-plane operations (requires `--features rdma`).
     #[arg(long)]
@@ -89,9 +110,26 @@ fn main() {
         anchor,
         bind: cli.bind,
         lease_ttl_ms: cli.lease_ttl_ms,
+        lanes: cli.lanes.max(1),
+        follow_shards: cli.follow,
+        use_lsm: true,
+        auto_split: cli.auto_split,
+        wal_checkpoint_bytes: lfsnode::server::DEFAULT_WAL_CHECKPOINT_BYTES,
+        metrics_bind: cli.metrics_bind,
         #[cfg(feature = "rdma")]
         rdma_dev: cli.rdma_dev,
     };
+
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
 
     let mut handle = match LfsServer::spawn(config) {
         Ok(h) => h,
@@ -101,11 +139,19 @@ fn main() {
         }
     };
 
-    eprintln!("lfsnode {} listening on {}", cli.id, handle.addr());
+    eprintln!(
+        "lfsnode {} listening on {} ({} lane(s): {:?})",
+        cli.id,
+        handle.addr(),
+        handle.lane_addrs().len(),
+        handle.lane_addrs()
+    );
+    if let Some(maddr) = handle.metrics_addr() {
+        eprintln!("lfsnode {} metrics listening on http://{maddr}/metrics", cli.id);
+    }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(200));
+    while !STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
     }
     handle.join();
 }

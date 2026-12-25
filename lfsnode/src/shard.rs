@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 
 use cnode::{ChunkId, NodeId, PoolId, ProtectionSpec};
 use morze_log::{
-    LogConfig, LogError, LogManifest, LogManifestStore, LogReader, LogWriter,
-    DEFAULT_MAX_RPC_BYTES,
+    AppendOutcome, LogChunkStore, LogConfig, LogError, LogManifest, LogManifestStore, LogReader,
+    LogWriter, DEFAULT_MAX_RPC_BYTES,
 };
 
 use crate::log_bridge::{
-    load_manifest_from_map, shard_log_name, ShardLogChunkStore, ShardLogManifestStore,
+    load_manifest_from_coord, shard_log_name, ShardLogChunkStore, ShardLogManifestStore,
 };
 use crate::model::{
     DirEntry, DirSettings, FileExtent, FsError, Inode, InodeKind, InodeMeta, ResolvedDirSettings,
@@ -164,14 +164,131 @@ impl ShardEngine {
         engine.leader_lfsnode = lfsnode_id;
         engine.lease_epoch = rec.lease_epoch;
         engine.log_writer = Some(log_writer);
+        Self::finish_open_self_heal(&mut engine, coord, store)?;
+        Ok(engine)
+    }
 
+    /// Open a read-only standby `ShardEngine` from `cnode` + `snode` without
+    /// acquiring the shard lease.
+    pub fn open_standby_readonly(
+        shard_id: FsShardId,
+        coord: &dyn CoordClient,
+        store: &dyn ShardStore,
+    ) -> Result<Self, FsError> {
+        let _map = coord.get_map()?;
+        let shards = shard_table::load_shard_table(coord);
+        let Some(rec) = shards.get(&shard_id) else {
+            return Err(FsError::InvalidState(format!("shard {shard_id} missing")));
+        };
+        if rec.state == ShardState::Dissolved {
+            return Err(FsError::InvalidState(format!(
+                "shard {shard_id} is dissolved"
+            )));
+        }
+        let manifest = load_manifest_from_coord(coord, shard_id).map_err(map_log_err)?;
+        Self::replay_readonly_manifest(
+            rec.shard_id,
+            rec.root_inode,
+            rec.meta_pool_id,
+            rec.checkpoint_chunk,
+            manifest.as_ref(),
+            rec.next_inode_lo,
+            rec.next_inode_hi,
+            store,
+        )
+    }
+
+    /// Promote a warm standby `ShardEngine` to active leader by acquiring the
+    /// shard lease, opening the `LogWriter`, and delta-replaying any WAL
+    /// records written after `standby.applied_lsn`.
+    pub fn promote_standby(
+        mut standby: Self,
+        lfsnode_id: NodeId,
+        lease_until_ms: u64,
+        now_ms: u64,
+        coord: &dyn CoordClient,
+        store: &dyn ShardStore,
+    ) -> Result<Self, FsError> {
+        let shard_id = standby.shard_id;
+        let rec = shard_table::acquire_shard_lease(
+            coord,
+            shard_id,
+            lfsnode_id,
+            lease_until_ms,
+            now_ms,
+        )?;
+        if rec.state == ShardState::Splitting {
+            shard_table::abort_split(coord, shard_id, rec.lease_epoch)?;
+        }
+
+        let log_name = shard_log_name(shard_id);
+        let cfg = LogConfig::new(rec.meta_pool_id, ProtectionSpec::Replicate { n: 3, w: 2 });
+        let mut manifest_store = ShardLogManifestStore::new(coord, shard_id, rec.lease_epoch);
+        let mut chunk_store = ShardLogChunkStore(store);
+        let ttl_ms = lease_until_ms.saturating_sub(now_ms);
+        let log_writer = LogWriter::open(
+            &log_name,
+            lfsnode_id,
+            cfg,
+            ttl_ms,
+            now_ms,
+            &mut manifest_store,
+            &mut chunk_store,
+        )
+        .map_err(map_log_err)?;
+
+        let manifest = log_writer.manifest();
+        if standby.applied_lsn >= manifest.trimmed_lsn {
+            let static_manifest = StaticManifestStore(manifest);
+            let reader = LogReader::open(&manifest.log_name, DEFAULT_MAX_RPC_BYTES, &static_manifest)
+                .map_err(map_log_err)?;
+            let chunk_store = ShardLogChunkStore(store);
+            let records = reader
+                .read_from(standby.applied_lsn, usize::MAX, &chunk_store)
+                .map_err(map_log_err)?;
+            for rec in records {
+                let op: WalOp = serde_json::from_slice(&rec.payload)
+                    .map_err(|e| FsError::Corrupt(format!("bad wal op json: {e}")))?;
+                standby.apply_op(&op)?;
+                standby.applied_lsn = rec.lsn + 1;
+            }
+            standby.leader_lfsnode = lfsnode_id;
+            standby.lease_epoch = rec.lease_epoch;
+            standby.log_writer = Some(log_writer);
+            Self::finish_open_self_heal(&mut standby, coord, store)?;
+            return Ok(standby);
+        }
+
+        let mut engine = Self::replay_readonly_manifest(
+            rec.shard_id,
+            rec.root_inode,
+            rec.meta_pool_id,
+            rec.checkpoint_chunk,
+            Some(manifest),
+            rec.next_inode_lo,
+            rec.next_inode_hi,
+            store,
+        )?;
+        engine.leader_lfsnode = lfsnode_id;
+        engine.lease_epoch = rec.lease_epoch;
+        engine.log_writer = Some(log_writer);
+        Self::finish_open_self_heal(&mut engine, coord, store)?;
+        Ok(engine)
+    }
+
+    fn finish_open_self_heal(
+        engine: &mut Self,
+        coord: &dyn CoordClient,
+        store: &dyn ShardStore,
+    ) -> Result<(), FsError> {
+        let shard_id = engine.shard_id;
         // Self-heal split/merge crash windows for children owned by this parent:
         // 1. Split window: `commit_split` created an Active child shard, but parent
         //    crashed before committing `InstallDelegation`. Finish installing it.
         // 2. Merge window: parent committed `RemoveDelegationAndImport`, but crashed
         //    before `commit_merge` marked the child `Dissolved`. Finish committing it.
-        let post_map = coord.get_map()?;
-        let all_shards = shard_table::load_shard_table(&post_map);
+        let _post_map = coord.get_map()?;
+        let all_shards = shard_table::load_shard_table(coord);
         for child_rec in all_shards.values() {
             if child_rec.parent_shard != Some(shard_id) {
                 continue;
@@ -205,7 +322,7 @@ impl ShardEngine {
             {
                 let mut chunks_to_gc = Vec::new();
                 if let Ok(Some(child_manifest)) =
-                    load_manifest_from_map(&post_map, child_rec.shard_id)
+                    load_manifest_from_coord(coord, child_rec.shard_id)
                 {
                     for seg in child_manifest.segments {
                         chunks_to_gc.push(seg.chunk_id);
@@ -225,7 +342,7 @@ impl ShardEngine {
                 }
             }
         }
-        Ok(engine)
+        Ok(())
     }
 
     /// Replay a shard's checkpoint + `morze-log` manifest read-only (used by
@@ -915,6 +1032,74 @@ impl ShardEngine {
         Ok(old_extents)
     }
 
+    /// Seal the active WAL segment (best-effort when rolling away from a
+    /// degraded segment whose quorum is unavailable) and roll to a new segment
+    /// in `cnode` KV.
+    pub fn seal_and_roll_wal(
+        &mut self,
+        coord: &dyn CoordClient,
+        store: &dyn ShardStore,
+    ) -> Result<(), FsError> {
+        struct BestEffortSealChunkStore<'a> {
+            inner: ShardLogChunkStore<'a>,
+            fallback_len: u64,
+        }
+
+        impl LogChunkStore for BestEffortSealChunkStore<'_> {
+            fn append_chunk(
+                &mut self,
+                pool_id: PoolId,
+                chunk_id: ChunkId,
+                expected_offset: u64,
+                data: &[u8],
+            ) -> Result<AppendOutcome, LogError> {
+                self.inner
+                    .append_chunk(pool_id, chunk_id, expected_offset, data)
+            }
+
+            fn seal_chunk(
+                &mut self,
+                pool_id: PoolId,
+                chunk_id: ChunkId,
+                epoch: u64,
+            ) -> Result<u64, LogError> {
+                match self.inner.seal_chunk(pool_id, chunk_id, epoch) {
+                    Ok(len) => Ok(len),
+                    Err(_) => Ok(self.fallback_len),
+                }
+            }
+
+            fn get_range(
+                &self,
+                pool_id: PoolId,
+                chunk_id: ChunkId,
+                offset: u64,
+                len: usize,
+            ) -> Result<Vec<u8>, LogError> {
+                self.inner.get_range(pool_id, chunk_id, offset, len)
+            }
+
+            fn delete_chunk(&mut self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), LogError> {
+                self.inner.delete_chunk(pool_id, chunk_id)
+            }
+        }
+
+        let fallback_len = self.active_wal_offset();
+        let Some(writer) = self.log_writer.as_mut() else {
+            return Err(FsError::InvalidState("shard log_writer is not open".into()));
+        };
+        let mut manifest_store =
+            ShardLogManifestStore::new(coord, self.shard_id, self.lease_epoch);
+        let mut chunk_store = BestEffortSealChunkStore {
+            inner: ShardLogChunkStore(store),
+            fallback_len,
+        };
+        writer
+            .seal_and_roll(&mut manifest_store, &mut chunk_store)
+            .map_err(map_log_err)?;
+        Ok(())
+    }
+
     /// Write an immutable checkpoint chunk, update `cnode` (fenced by `lease_epoch`),
     /// trim obsolete WAL segments via `morze-log`, and delete the previous checkpoint.
     pub fn checkpoint_and_gc(
@@ -923,8 +1108,8 @@ impl ShardEngine {
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<(), FsError> {
-        let map_before = coord.get_map()?;
-        let shards_before = shard_table::load_shard_table(&map_before);
+        let _map_before = coord.get_map()?;
+        let shards_before = shard_table::load_shard_table(coord);
         let rec_before = shards_before
             .get(&self.shard_id)
             .ok_or_else(|| FsError::InvalidState(format!("shard {} missing", self.shard_id)))?;
@@ -1077,13 +1262,13 @@ impl ShardEngine {
         coord: &dyn CoordClient,
     ) -> Result<SubtreeSnapshot, FsError> {
         shard_table::begin_merge(coord, self.shard_id, self.lease_epoch, parent_shard)?;
-        let map = coord.get_map()?;
-        let shards = shard_table::load_shard_table(&map);
+        let _map = coord.get_map()?;
+        let shards = shard_table::load_shard_table(coord);
         let rec = shards
             .get(&self.shard_id)
             .ok_or_else(|| FsError::InvalidState(format!("shard {} missing", self.shard_id)))?;
         let mut chunks_to_gc = Vec::new();
-        if let Ok(Some(manifest)) = load_manifest_from_map(&map, self.shard_id) {
+        if let Ok(Some(manifest)) = load_manifest_from_coord(coord, self.shard_id) {
             for seg in manifest.segments {
                 chunks_to_gc.push(seg.chunk_id);
             }
@@ -1111,8 +1296,8 @@ impl ShardEngine {
         coord: &dyn CoordClient,
         store: &dyn ShardStore,
     ) -> Result<(), FsError> {
-        let map = coord.get_map()?;
-        let shards = shard_table::load_shard_table(&map);
+        let _map = coord.get_map()?;
+        let shards = shard_table::load_shard_table(coord);
         let child_rec = shards
             .get(&snapshot.child_shard)
             .ok_or_else(|| FsError::InvalidState("child shard missing".into()))?;

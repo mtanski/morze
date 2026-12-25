@@ -18,7 +18,7 @@ use lfsnode::model::{
 };
 use lfsnode::shard_table::{self, FsShardId, FsShardRecord, InodeId};
 use lfsnode::wire::{
-    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_REQ, OP_LFS_STATUS,
+    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_STATUS,
 };
 use lfsnode::{check_cluster, CnodeCoordClient, FsckIssue, FsckReport, SnodeShardStore};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
@@ -436,6 +436,7 @@ pub struct FsClient {
     cnode: CnodeClient,
     snode: SnodeClient,
     nodes: BTreeMap<u64, SocketAddr>,
+    node_lanes: BTreeMap<u64, Vec<SocketAddr>>,
     shard_owners: BTreeMap<FsShardId, SocketAddr>,
     sessions: BTreeMap<SocketAddr, Session<BatchIoUring>>,
     timeout_ms: u64,
@@ -472,6 +473,7 @@ impl FsClient {
             cnode,
             snode,
             nodes: BTreeMap::new(),
+            node_lanes: BTreeMap::new(),
             shard_owners: BTreeMap::new(),
             sessions: BTreeMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -511,28 +513,45 @@ impl FsClient {
 
     /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
     pub fn discover_nodes(&mut self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
-        let map = self.cnode.get_map(0)?;
+        let entries = self.cnode.kv_list(FS_NODES_PREFIX)?;
         let mut found = Vec::new();
         let mut nodes = BTreeMap::new();
-        for (key, entry) in &map.kv {
-            if key.starts_with(FS_NODES_PREFIX) {
-                if let Ok(info) = serde_json::from_slice::<LfsNodeInfo>(&entry.value) {
-                    let Ok(addr) = info.addr.parse::<SocketAddr>() else {
-                        continue;
-                    };
-                    nodes.insert(info.node_id, addr);
-                    found.push(info);
+        let mut node_lanes = BTreeMap::new();
+        for (_key, entry) in entries {
+            if let Ok(info) = serde_json::from_slice::<LfsNodeInfo>(&entry.value) {
+                let Ok(addr) = info.addr.parse::<SocketAddr>() else {
+                    continue;
+                };
+                let parsed_lanes: Vec<SocketAddr> = info
+                    .lane_addrs
+                    .iter()
+                    .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    .collect();
+                if !parsed_lanes.is_empty() {
+                    node_lanes.insert(info.node_id, parsed_lanes);
                 }
+                nodes.insert(info.node_id, addr);
+                found.push(info);
             }
         }
         self.nodes = nodes;
+        self.node_lanes = node_lanes;
         Ok(found)
+    }
+
+    fn owner_addr(&self, node_id: u64, shard_id: FsShardId) -> Option<SocketAddr> {
+        if let Some(lanes) = self.node_lanes.get(&node_id) {
+            if !lanes.is_empty() {
+                return Some(lanes[(shard_id as usize) % lanes.len()]);
+            }
+        }
+        self.nodes.get(&node_id).copied()
     }
 
     /// Query `OP_LFS_STATUS` from a specific `lfsnode` address.
     pub fn node_status(&mut self, addr: SocketAddr) -> Result<LfsStatus, FsClientError> {
         let body = self.call_addr(addr, OP_LFS_STATUS, &[])?;
-        Ok(serde_json::from_slice(&body)?)
+        LfsStatus::from_proto(&body).map_err(FsClientError::Fs)
     }
 
     /// Initialize the root filesystem shard (`shard 0`, inode `1`) in `cnode` KV.
@@ -545,8 +564,18 @@ impl FsClient {
 
     /// List all shards from `cnode` KV.
     pub fn list_shards(&mut self) -> Result<Vec<FsShardRecord>, FsClientError> {
-        let map = self.cnode.get_map(0)?;
-        Ok(shard_table::load_shard_table(&map).into_values().collect())
+        let entries = self.cnode.kv_list("fs/shards/")?;
+        let mut out = Vec::new();
+        for (k, entry) in entries {
+            if let Some(rest) = k.strip_prefix("fs/shards/") {
+                if rest.parse::<FsShardId>().is_ok() {
+                    if let Ok(rec) = serde_json::from_slice::<FsShardRecord>(&entry.value) {
+                        out.push(rec);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run cluster-wide filesystem consistency check (`fsck`).
@@ -554,6 +583,13 @@ impl FsClient {
         let coord = CnodeCoordClient::from_anchor(&self.anchor)?;
         let store = SnodeShardStore::from_anchor(&self.anchor)?;
         Ok(check_cluster(&coord, &store))
+    }
+
+    /// Delete orphan/leaked data chunks reported by `fsck` via `gc_orphan_chunks`.
+    pub fn fsck_repair(&mut self, report: &FsckReport) -> Result<usize, FsClientError> {
+        let store = SnodeShardStore::from_anchor(&self.anchor)?;
+        lfsnode::fsck::gc_orphan_chunks(&store, report)
+            .map_err(|e| FsClientError::Fs(e.to_string()))
     }
 
     /// Reclaim leaked metadata and data chunks confirmed by two `fsck` passes.
@@ -1220,8 +1256,8 @@ impl FsClient {
             lease_until_ms: now.saturating_add(ttl_ms),
             now_ms: now,
         })?;
-        let map = self.cnode.get_map(0)?;
-        Ok(map.leases.get(&key).map(|l| l.lease_epoch).unwrap_or(0))
+        let lease = self.cnode.lease_get(&key)?;
+        Ok(lease.map(|l| l.lease_epoch).unwrap_or(0))
     }
 
     /// Put a key/value entry into `cnode` KV.
@@ -1495,12 +1531,13 @@ impl FsClient {
             return Err(FsClientError::NoNodes);
         }
 
-        let payload = serde_json::to_vec(&req)?;
+        let op = req.op();
+        let payload = req.to_proto();
 
         // Try cached owner first.
         if let Some(&owner_addr) = self.shard_owners.get(&shard_id) {
-            match self.call_addr(owner_addr, OP_LFS_REQ, &payload) {
-                Ok(body) => return Ok(serde_json::from_slice(&body)?),
+            match self.call_addr(owner_addr, op, &payload) {
+                Ok(body) => return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs),
                 Err(FsClientError::Rpc { code, message })
                     if code == CODE_NOT_OWNER || message.contains("held by node") =>
                 {
@@ -1514,23 +1551,30 @@ impl FsClient {
             }
         }
 
-        // Refresh map to prefer the live cnode lease owner over potentially stale shard metadata.
-        if let Ok(map) = self.cnode.get_map(0) {
-            let lease_owner = map
-                .leases
-                .get(&shard_table::lease_key(shard_id))
+        // Prefer the live cnode lease owner over potentially stale shard metadata.
+        {
+            let lkey = shard_table::lease_key(shard_id);
+            let lease_owner = self
+                .cnode
+                .lease_get(&lkey)
+                .ok()
+                .flatten()
                 .and_then(|l| l.owner);
             let owner_id = lease_owner.or_else(|| {
-                shard_table::load_shard_table(&map)
-                    .get(&shard_id)
+                let skey = shard_table::shard_key(shard_id);
+                self.cnode
+                    .kv_get(&skey)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| serde_json::from_slice::<shard_table::FsShardRecord>(&e.value).ok())
                     .and_then(|rec| rec.leader_lfsnode)
             });
             if let Some(owner_id) = owner_id {
-                if let Some(&addr) = self.nodes.get(&owner_id) {
-                    match self.call_addr(addr, OP_LFS_REQ, &payload) {
+                if let Some(addr) = self.owner_addr(owner_id, shard_id) {
+                    match self.call_addr(addr, op, &payload) {
                         Ok(body) => {
                             self.shard_owners.insert(shard_id, addr);
-                            return Ok(serde_json::from_slice(&body)?);
+                            return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs);
                         }
                         Err(FsClientError::Rpc { code, message })
                             if code == CODE_NOT_OWNER || message.contains("held by node") => {}
@@ -1548,34 +1592,42 @@ impl FsClient {
         let addrs: Vec<SocketAddr> = self.nodes.values().copied().collect();
         let mut last_err = FsClientError::NoNodes;
         for addr in addrs {
-            match self.call_addr(addr, OP_LFS_REQ, &payload) {
+            match self.call_addr(addr, op, &payload) {
                 Ok(body) => {
                     self.shard_owners.insert(shard_id, addr);
-                    return Ok(serde_json::from_slice(&body)?);
+                    return FsResponse::from_proto(op, &body).map_err(FsClientError::Fs);
                 }
                 Err(FsClientError::Rpc { code, message })
                     if code == CODE_NOT_OWNER || message.contains("held by node") =>
                 {
                     let _ = self.discover_nodes();
-                    if let Ok(map) = self.cnode.get_map(0) {
-                        let lease_owner = map
-                            .leases
-                            .get(&shard_table::lease_key(shard_id))
-                            .and_then(|l| l.owner);
-                        let owner_id = lease_owner.or_else(|| {
-                            shard_table::load_shard_table(&map)
-                                .get(&shard_id)
-                                .and_then(|rec| rec.leader_lfsnode)
-                        });
-                        if let Some(owner_id) = owner_id {
-                            if let Some(&owner_addr) = self.nodes.get(&owner_id) {
-                                if owner_addr != addr {
-                                    if let Ok(body) =
-                                        self.call_addr(owner_addr, OP_LFS_REQ, &payload)
-                                    {
-                                        self.shard_owners.insert(shard_id, owner_addr);
-                                        return Ok(serde_json::from_slice(&body)?);
-                                    }
+                    let lkey = shard_table::lease_key(shard_id);
+                    let lease_owner = self
+                        .cnode
+                        .lease_get(&lkey)
+                        .ok()
+                        .flatten()
+                        .and_then(|l| l.owner);
+                    let owner_id = lease_owner.or_else(|| {
+                        let skey = shard_table::shard_key(shard_id);
+                        self.cnode
+                            .kv_get(&skey)
+                            .ok()
+                            .flatten()
+                            .and_then(|e| {
+                                serde_json::from_slice::<shard_table::FsShardRecord>(&e.value).ok()
+                            })
+                            .and_then(|rec| rec.leader_lfsnode)
+                    });
+                    if let Some(owner_id) = owner_id {
+                        if let Some(owner_addr) = self.owner_addr(owner_id, shard_id) {
+                            if owner_addr != addr {
+                                if let Ok(body) =
+                                    self.call_addr(owner_addr, op, &payload)
+                                {
+                                    self.shard_owners.insert(shard_id, owner_addr);
+                                    return FsResponse::from_proto(op, &body)
+                                        .map_err(FsClientError::Fs);
                                 }
                             }
                         }
@@ -1723,11 +1775,11 @@ fn is_not_found_snode_err(err: &SnodeClientError) -> bool {
             last_error,
             ..
         } => {
-            last_error.contains("not found")
-                || last_error.contains("NotFound")
-                || last_error.contains("0x2")
+            last_error.contains("not found") || last_error.contains("NotFound")
         }
-        SnodeClientError::Rpc { code, .. } => *code == 0x2,
+        SnodeClientError::Rpc { code, .. } => {
+            *code == shinkansen::rpc::dispatch::CODE_NOT_FOUND
+        }
         _ => false,
     }
 }
@@ -1844,5 +1896,20 @@ mod tests {
         cnode.stop();
         cnode.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn is_not_found_checks_shinkansen_code_not_found() {
+        let not_found = SnodeClientError::Rpc {
+            code: shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+            message: String::new(),
+        };
+        assert!(is_not_found_snode_err(&not_found));
+
+        let legacy_0x2 = SnodeClientError::Rpc {
+            code: 0x2,
+            message: String::new(),
+        };
+        assert!(!is_not_found_snode_err(&legacy_0x2));
     }
 }

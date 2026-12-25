@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use cnode::{ChunkId, ClusterMap, CnodeCommand, KvCompare, KvOp, NodeId, PoolId};
+use cnode::{ChunkId, CnodeCommand, KvCompare, KvOp, NodeId, PoolId};
 use serde::{Deserialize, Serialize};
 
 use crate::model::FsError;
@@ -59,10 +59,13 @@ fn decode_record(bytes: &[u8]) -> Result<FsShardRecord, FsError> {
     serde_json::from_slice(bytes).map_err(|e| FsError::Corrupt(e.to_string()))
 }
 
-/// Load all `FsShardRecord` entries from `map.kv`.
-pub fn load_shard_table(map: &ClusterMap) -> BTreeMap<FsShardId, FsShardRecord> {
+/// Load all `FsShardRecord` entries from `cnode` KV under `fs/shards/`.
+pub fn load_shard_table(coord: &dyn CoordClient) -> BTreeMap<FsShardId, FsShardRecord> {
     let mut table = BTreeMap::new();
-    for (k, entry) in &map.kv {
+    let Ok(entries) = coord.kv_list("fs/shards/") else {
+        return table;
+    };
+    for (k, entry) in entries {
         if let Some(rest) = k.strip_prefix("fs/shards/") {
             if let Ok(shard_id) = rest.parse::<FsShardId>() {
                 if let Ok(rec) = decode_record(&entry.value) {
@@ -74,11 +77,10 @@ pub fn load_shard_table(map: &ClusterMap) -> BTreeMap<FsShardId, FsShardRecord> 
     table
 }
 
-fn get_shard_record(map: &ClusterMap, shard_id: FsShardId) -> Result<FsShardRecord, FsError> {
+fn get_shard_record(coord: &dyn CoordClient, shard_id: FsShardId) -> Result<FsShardRecord, FsError> {
     let key = shard_key(shard_id);
-    let entry = map
-        .kv
-        .get(&key)
+    let entry = coord
+        .kv_get(&key)?
         .ok_or_else(|| FsError::InvalidState(format!("shard {shard_id} missing")))?;
     decode_record(&entry.value)
 }
@@ -129,8 +131,7 @@ pub fn acquire_shard_lease(
     lease_until_ms: u64,
     now_ms: u64,
 ) -> Result<FsShardRecord, FsError> {
-    let pre_map = coord.get_map()?;
-    let pre_rec = get_shard_record(&pre_map, shard_id)?;
+    let pre_rec = get_shard_record(coord, shard_id)?;
     if pre_rec.state == ShardState::Dissolved {
         return Err(FsError::InvalidState(format!(
             "shard {shard_id} is dissolved"
@@ -145,12 +146,10 @@ pub fn acquire_shard_lease(
         now_ms,
     })?;
 
-    let map = coord.get_map()?;
-    let lease = map
-        .leases
-        .get(&lkey)
+    let lease = coord
+        .lease_get(&lkey)?
         .ok_or_else(|| FsError::InvalidState(format!("lease {lkey} missing after acquire")))?;
-    let mut rec = get_shard_record(&map, shard_id)?;
+    let mut rec = get_shard_record(coord, shard_id)?;
     let skey = shard_key(shard_id);
 
     if lease.lease_epoch > rec.lease_epoch {
@@ -194,8 +193,8 @@ pub fn update_shard_checkpoint(
     checkpoint_chunk: ChunkId,
     applied_lsn: u64,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut rec = get_shard_record(&map, shard_id)?;
+    let _map = coord.get_map()?;
+    let mut rec = get_shard_record(coord, shard_id)?;
     rec.checkpoint_chunk = Some(checkpoint_chunk);
     rec.applied_lsn = applied_lsn;
 
@@ -222,8 +221,8 @@ pub fn begin_split(
     _child_shard: FsShardId,
     _child_root_inode: InodeId,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut parent = get_shard_record(&map, parent_shard)?;
+    let _map = coord.get_map()?;
+    let mut parent = get_shard_record(coord, parent_shard)?;
     if parent.state != ShardState::Active {
         return Err(FsError::InvalidState(format!(
             "parent shard {parent_shard} not Active: {:?}",
@@ -253,8 +252,8 @@ pub fn abort_split(
     parent_shard: FsShardId,
     lease_epoch: u64,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut parent = get_shard_record(&map, parent_shard)?;
+    let _map = coord.get_map()?;
+    let mut parent = get_shard_record(coord, parent_shard)?;
     if parent.state != ShardState::Splitting {
         return Ok(());
     }
@@ -287,8 +286,8 @@ pub fn commit_split(
     child_inode_lo: InodeId,
     child_inode_hi: InodeId,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut parent = get_shard_record(&map, parent_shard)?;
+    let _map = coord.get_map()?;
+    let mut parent = get_shard_record(coord, parent_shard)?;
     let meta_pool_id = parent.meta_pool_id;
     parent.state = ShardState::Active;
 
@@ -341,8 +340,8 @@ pub fn begin_merge(
     child_lease_epoch: u64,
     parent_shard: FsShardId,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut child = get_shard_record(&map, child_shard)?;
+    let _map = coord.get_map()?;
+    let mut child = get_shard_record(coord, child_shard)?;
     if child.parent_shard != Some(parent_shard) {
         return Err(FsError::InvalidState(format!(
             "child shard {child_shard} parent mismatch: {:?}",
@@ -378,8 +377,8 @@ pub fn commit_merge(
     parent_shard: FsShardId,
     parent_lease_epoch: u64,
 ) -> Result<(), FsError> {
-    let map = coord.get_map()?;
-    let mut child = get_shard_record(&map, child_shard)?;
+    let _map = coord.get_map()?;
+    let mut child = get_shard_record(coord, child_shard)?;
     if child.state != ShardState::Merging {
         return Err(FsError::InvalidState(format!(
             "child shard {child_shard} expected Merging, got {:?}",

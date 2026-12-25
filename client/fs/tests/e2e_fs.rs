@@ -132,6 +132,7 @@ fn e2e_fs_lifecycle_split_merge_and_fsck() {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "fs-pool".to_string(), policy, 64)
@@ -329,6 +330,7 @@ fn e2e_fsck_gc_reclaims_stranded_chunks() {
         allowed_protections: vec![rep32.clone()],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "fs-gc-pool".to_string(), policy, 64)
@@ -507,6 +509,7 @@ fn e2e_fs_client_pool_concurrent_cached_reads() {
         allowed_protections: vec![rep32],
         max_bytes: None,
         domain_constraints: Vec::new(),
+        is_meta: false,
     };
     cnode_client
         .create_pool(1, "fs-pool-cache".to_string(), policy, 64)

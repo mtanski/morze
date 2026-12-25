@@ -1,37 +1,66 @@
-//! Single-threaded `lfsnode` metadata server running `ShardEngine` instances
-//! + `shinkansen::Session<BatchIoUring>` with no Tokio runtime.
+//! Thread-per-core multi-lane `lfsnode` metadata server.
+//!
+//! Each lane thread (`lfsnode-lane-{0..N-1}`) exclusively owns its own
+//! `shinkansen::Session<BatchIoUring>`, `AsyncSnodeClient`, and
+//! `BTreeMap<FsShardId, LsmShard>` where `shard_id % N == lane_id`.
+//! Cross-lane requests forward over an `N x N` lock-free `rtrb` SPSC mesh.
+//! One background `lfsnode-{id}-ctrl` thread handles `cnode` registration,
+//! cluster map refreshes, and 2s shard lease renewals.
 
-use std::collections::BTreeMap;
+use std::cell::UnsafeCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cnode::map::ClusterMap;
 use cnode::wire::Anchor;
 use cnode::{ChunkId, CnodeCommand, KvOp};
+use morze_snode_client::{
+    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
+    CODE_SEALED, CODE_STALE_EPOCH,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
-use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
+use shinkansen::rpc::dispatch::{
+    Event, HandlerOutcome, Reply, Request, RpcHandler, CODE_OVERLOADED,
+};
 use shinkansen::transport::Budget;
 
 use crate::cnode_coord::CnodeCoordClient;
-use crate::model::{DirEntry, FsError};
+use crate::lsm_shard::{
+    request_shard_id, select_child_shard_for_least_loaded_lane, LsmShard, ReplyTarget,
+};
+use crate::lsm_store::{LsmMetadataStore, LsmStoreConfig};
+use crate::metrics::{spawn_metrics_http, LaneMetrics, MetricsRegistry};
+use crate::model::FsError;
 use crate::shard::ShardEngine;
-use crate::shard_table::{self, FsShardId};
+use crate::shard_table::{self, FsShardId, InodeId};
 use crate::snode_store::SnodeShardStore;
 use crate::traits::CoordClient;
 use crate::wire::{
-    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_FS_ERR, CODE_NOT_OWNER, OP_LFS_REQ,
-    OP_LFS_STATUS,
+    FsRequest, FsResponse, LfsNodeInfo, LfsStatus, ALL_LFS_FS_OPS, CODE_FS_ERR, CODE_NOT_OWNER,
+    MORZE_PROTOCOL_VERSION, OP_LFS_STATUS,
 };
 
 const SERVER_FRAME_SIZE: usize = 65_507;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 4096;
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(2);
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
+const FWD_RING_CAP: usize = 1024;
+const CTRL_RING_CAP: usize = 256;
+const LOAD_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_PENDING_FWD_OUT: usize = 4096;
+const MAX_NEXT_BATCH: usize = 1024;
+const MAX_SNODE_INFLIGHT: usize = 512;
+
+/// Default active WAL segment size threshold that triggers an automatic checkpoint.
+pub const DEFAULT_WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for spawning an [`LfsServer`].
 #[derive(Debug, Clone)]
@@ -40,6 +69,12 @@ pub struct LfsConfig {
     pub anchor: Anchor,
     pub bind: SocketAddr,
     pub lease_ttl_ms: u64,
+    pub lanes: usize,
+    pub follow_shards: bool,
+    pub use_lsm: bool,
+    pub auto_split: bool,
+    pub wal_checkpoint_bytes: u64,
+    pub metrics_bind: Option<SocketAddr>,
     #[cfg(feature = "rdma")]
     pub rdma_dev: Option<String>,
 }
@@ -51,22 +86,78 @@ impl LfsConfig {
             anchor,
             bind,
             lease_ttl_ms: 10_000,
+            lanes: 1,
+            follow_shards: false,
+            use_lsm: true,
+            auto_split: false,
+            wal_checkpoint_bytes: DEFAULT_WAL_CHECKPOINT_BYTES,
+            metrics_bind: None,
             #[cfg(feature = "rdma")]
             rdma_dev: None,
         }
     }
+
+    pub fn with_lanes(mut self, lanes: usize) -> Self {
+        self.lanes = lanes.max(1);
+        self
+    }
+
+    pub fn with_follow_shards(mut self, follow: bool) -> Self {
+        self.follow_shards = follow;
+        self
+    }
+
+    pub fn with_use_lsm(mut self, use_lsm: bool) -> Self {
+        self.use_lsm = use_lsm;
+        self
+    }
+
+    pub fn with_auto_split(mut self, auto_split: bool) -> Self {
+        self.auto_split = auto_split;
+        self
+    }
+
+    pub fn with_wal_checkpoint_bytes(mut self, bytes: u64) -> Self {
+        self.wal_checkpoint_bytes = bytes;
+        self
+    }
+
+    pub fn with_metrics_bind(mut self, addr: SocketAddr) -> Self {
+        self.metrics_bind = Some(addr);
+        self
+    }
 }
 
-/// Handle to a running background [`LfsServer`] thread.
+/// Handle to a running multi-lane [`LfsServer`].
 pub struct LfsHandle {
-    addr: SocketAddr,
+    lane_addrs: Vec<SocketAddr>,
+    metrics_addr: Option<SocketAddr>,
+    metrics: Arc<MetricsRegistry>,
     stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    joins: Vec<JoinHandle<()>>,
+    ctrl_join: Option<JoinHandle<()>>,
+    metrics_join: Option<JoinHandle<()>>,
 }
 
 impl LfsHandle {
+    /// Primary UDP address (lane 0).
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.lane_addrs[0]
+    }
+
+    /// All lane UDP addresses in lane-index order (`0..lanes`).
+    pub fn lane_addrs(&self) -> &[SocketAddr] {
+        &self.lane_addrs
+    }
+
+    /// Optional Prometheus `/metrics` HTTP bind address.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    /// Shared lock-free metrics registry.
+    pub fn metrics(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
     }
 
     pub fn stop(&self) {
@@ -75,8 +166,14 @@ impl LfsHandle {
 
     pub fn join(&mut self) {
         self.stop();
-        if let Some(handle) = self.join.take() {
+        for handle in self.joins.drain(..) {
             let _ = handle.join();
+        }
+        if let Some(ctrl) = self.ctrl_join.take() {
+            let _ = ctrl.join();
+        }
+        if let Some(metrics) = self.metrics_join.take() {
+            let _ = metrics.join();
         }
     }
 }
@@ -87,8 +184,54 @@ impl Drop for LfsHandle {
     }
 }
 
+enum ControlCmd {
+    TrackShard {
+        lane_id: usize,
+        shard_id: FsShardId,
+        lease_epoch: u64,
+    },
+    UntrackShard {
+        shard_id: FsShardId,
+    },
+    ReleaseAll(usize),
+    LaneLoad {
+        lane_id: usize,
+        ops_total: u64,
+    },
+    Shutdown,
+}
+
+enum ControlEvent {
+    LeaseLost(FsShardId),
+    LeaseRenewed {
+        shard_id: FsShardId,
+        lease_epoch: u64,
+    },
+    StandbyUpdate {
+        shard_id: FsShardId,
+        engine: ShardEngine,
+    },
+    ClusterMap(ClusterMap),
+    LaneLoads(Vec<u64>),
+}
+
+enum ForwardedMsg {
+    Request {
+        from_lane: usize,
+        req: FsRequest,
+        peer_key: u64,
+        request_id: u64,
+    },
+    Reply {
+        peer_key: u64,
+        request_id: u64,
+        reply: Reply,
+    },
+}
+
 enum IncomingReq {
     Fs {
+        op: u8,
         peer_key: u64,
         request_id: u64,
         payload: Vec<u8>,
@@ -99,10 +242,43 @@ enum IncomingReq {
     },
 }
 
+/// Single-threaded request queue shared between `QueueHandler`s and a lane loop.
+/// Zero locks or atomics; `Session::poll` and the lane drain loop execute on the
+/// exact same OS thread.
+struct LocalQueue(UnsafeCell<Vec<IncomingReq>>);
+
+// SAFETY: A lane exclusively owns both its `Session` (all `QueueHandler`s) and
+// its drain loop; once spawned, both are only ever accessed from that lane thread.
+unsafe impl Send for LocalQueue {}
+unsafe impl Sync for LocalQueue {}
+
+impl LocalQueue {
+    fn new() -> Self {
+        Self(UnsafeCell::new(Vec::new()))
+    }
+
+    #[inline]
+    fn push(&self, req: IncomingReq) {
+        // SAFETY: single-threaded access only.
+        unsafe { (*self.0.get()).push(req) };
+    }
+
+    #[inline]
+    fn swap_into(&self, dst: &mut Vec<IncomingReq>) {
+        // SAFETY: single-threaded access only.
+        unsafe {
+            let q = &mut *self.0.get();
+            if !q.is_empty() {
+                std::mem::swap(q, dst);
+            }
+        }
+    }
+}
+
 struct QueueHandler {
     op: u8,
     name: &'static str,
-    tx: mpsc::Sender<IncomingReq>,
+    queue: Arc<LocalQueue>,
 }
 
 impl RpcHandler for QueueHandler {
@@ -115,98 +291,1037 @@ impl RpcHandler for QueueHandler {
     }
 
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
-        match self.op {
-            OP_LFS_REQ => {
-                let _ = self.tx.send(IncomingReq::Fs {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Pending
-            }
-            OP_LFS_STATUS => {
-                let _ = self.tx.send(IncomingReq::Status {
-                    peer_key: req.peer_key,
-                    request_id: req.request_id,
-                });
-                HandlerOutcome::Pending
-            }
-            _ => HandlerOutcome::Reply(Reply::err(CODE_FS_ERR, "unknown op")),
+        if self.op == OP_LFS_STATUS {
+            self.queue.push(IncomingReq::Status {
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+            });
+            HandlerOutcome::Pending
+        } else {
+            self.queue.push(IncomingReq::Fs {
+                op: self.op,
+                peer_key: req.peer_key,
+                request_id: req.request_id,
+                payload: req.payload.to_vec(),
+            });
+            HandlerOutcome::Pending
         }
     }
 }
 
-/// Single-threaded `lfsnode` metadata server.
-pub struct LfsServer {
+struct LaneState {
     id: u64,
+    lane_id: usize,
+    num_lanes: usize,
     lease_ttl_ms: u64,
+    use_lsm: bool,
+    auto_split: bool,
+    wal_checkpoint_bytes: u64,
     local_addr: SocketAddr,
     session: Session<BatchIoUring>,
-    incoming_rx: mpsc::Receiver<IncomingReq>,
+    incoming: Arc<LocalQueue>,
+    drain_buf: Vec<IncomingReq>,
     coord: CnodeCoordClient,
     store: SnodeShardStore,
-    shards: BTreeMap<FsShardId, ShardEngine>,
+    snode_async: AsyncSnodeClient,
+    snode_completions: Vec<AsyncSnodeCompletion>,
+    shards: BTreeMap<FsShardId, LsmShard>,
+    standby_shards: BTreeMap<FsShardId, ShardEngine>,
+    inflight_ops: HashMap<AsyncSnodeOpId, FsShardId>,
+    fwd_tx: Vec<Option<Producer<ForwardedMsg>>>,
+    fwd_rx: Vec<Option<Consumer<ForwardedMsg>>>,
+    pending_fwd_out: Vec<VecDeque<ForwardedMsg>>,
+    pending_ctrl_cmds: VecDeque<ControlCmd>,
+    pending_admin: VecDeque<(FsShardId, FsRequest, ReplyTarget, u64)>,
+    ctrl_tx: Producer<ControlCmd>,
+    ctrl_rx: Consumer<ControlEvent>,
+    lane_loads: Vec<u64>,
+    metrics: Arc<LaneMetrics>,
+    ops_total: u64,
+    last_load_report: Instant,
     chunk_seq: u64,
     seed_ms: u64,
-    last_lease_renew: Instant,
-    registered: bool,
-    last_register_attempt: Instant,
     events: Vec<Event>,
 }
 
-impl LfsServer {
-    /// Construct a new `LfsServer`, binding its `shinkansen` UDP bearer and
-    /// registering `fs/nodes/{id}` in `cnode` KV.
-    pub fn new(config: LfsConfig) -> io::Result<Self> {
-        let bearer = BatchIoUring::bind(config.bind, SERVER_FRAME_SIZE)?;
-        let local_addr = bearer.local_addr();
-
-        let (tx, rx) = mpsc::channel();
-        let mut session = Session::server(bearer, Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU));
-        session.add_handler(Box::new(QueueHandler {
-            op: OP_LFS_REQ,
-            name: "lfs_req",
-            tx: tx.clone(),
-        }));
-        session.add_handler(Box::new(QueueHandler {
-            op: OP_LFS_STATUS,
-            name: "lfs_status",
-            tx,
-        }));
-
-        let coord = CnodeCoordClient::from_anchor(&config.anchor)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let store = SnodeShardStore::from_anchor(&config.anchor)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        #[cfg(feature = "rdma")]
-        if let Some(dev) = config.rdma_dev {
-            store.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev));
-        }
-
-        let registered = Self::try_register(&coord, config.id, local_addr);
-
-        Ok(Self {
-            id: config.id,
-            lease_ttl_ms: config.lease_ttl_ms,
-            local_addr,
-            session,
-            incoming_rx: rx,
-            coord,
-            store,
-            shards: BTreeMap::new(),
-            chunk_seq: 1,
-            seed_ms: now_ms(),
-            last_lease_renew: Instant::now(),
-            registered,
-            last_register_attempt: Instant::now(),
-            events: Vec::new(),
-        })
+impl LaneState {
+    #[inline]
+    fn owner_lane(&self, shard_id: FsShardId) -> usize {
+        (shard_id as usize) % self.num_lanes
     }
 
-    fn try_register(coord: &CnodeCoordClient, id: u64, local_addr: SocketAddr) -> bool {
+    fn next_chunk_id(&mut self) -> ChunkId {
+        let seq = self.chunk_seq;
+        self.chunk_seq = self.chunk_seq.wrapping_add(1);
+        ((self.id as ChunkId) << 96)
+            | ((self.lane_id as ChunkId) << 80)
+            | ((self.seed_ms as ChunkId) << 32)
+            | (seq as ChunkId)
+    }
+
+    fn enqueue_fwd(&mut self, dst_lane: usize, msg: ForwardedMsg) -> bool {
+        if let Some(q) = self.pending_fwd_out.get_mut(dst_lane) {
+            if q.is_empty() {
+                if let Some(Some(tx)) = self.fwd_tx.get_mut(dst_lane) {
+                    if let Err(rtrb::PushError::Full(returned)) = tx.push(msg) {
+                        if q.len() >= MAX_PENDING_FWD_OUT {
+                            return false;
+                        }
+                        q.push_back(returned);
+                    }
+                    return true;
+                }
+            } else {
+                if q.len() >= MAX_PENDING_FWD_OUT {
+                    return false;
+                }
+                q.push_back(msg);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_ctrl_cmd(&mut self, cmd: ControlCmd, critical: bool) {
+        if !critical {
+            if self.pending_ctrl_cmds.is_empty() {
+                if self.ctrl_tx.push(cmd).is_err() {
+                    self.metrics.inc_overloaded();
+                    eprintln!(
+                        "lfsnode lane {}: control cmd ring full; dropping non-critical cmd",
+                        self.lane_id
+                    );
+                }
+            }
+            return;
+        }
+        if self.pending_ctrl_cmds.is_empty() {
+            if let Err(rtrb::PushError::Full(returned)) = self.ctrl_tx.push(cmd) {
+                self.metrics.inc_overloaded();
+                eprintln!(
+                    "lfsnode lane {}: control cmd ring full; buffering critical cmd",
+                    self.lane_id
+                );
+                self.pending_ctrl_cmds.push_back(returned);
+            }
+        } else {
+            self.pending_ctrl_cmds.push_back(cmd);
+        }
+    }
+
+    fn flush_ctrl_cmds(&mut self) -> bool {
+        let mut pushed_any = false;
+        while let Some(cmd) = self.pending_ctrl_cmds.pop_front() {
+            match self.ctrl_tx.push(cmd) {
+                Ok(()) => pushed_any = true,
+                Err(rtrb::PushError::Full(returned)) => {
+                    self.pending_ctrl_cmds.push_front(returned);
+                    break;
+                }
+            }
+        }
+        pushed_any
+    }
+
+    fn push_ctrl_cmd_blocking(&mut self, mut cmd: ControlCmd) {
+        self.flush_ctrl_cmds();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.ctrl_tx.push(cmd) {
+                Ok(()) => return,
+                Err(rtrb::PushError::Full(returned)) => {
+                    cmd = returned;
+                    if Instant::now() >= deadline {
+                        eprintln!(
+                            "lfsnode lane {}: timed out pushing shutdown ctrl cmd",
+                            self.lane_id
+                        );
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    fn flush_fwd_out(&mut self) -> bool {
+        let mut pushed_any = false;
+        for dst_lane in 0..self.fwd_tx.len() {
+            let Some(tx) = self.fwd_tx[dst_lane].as_mut() else {
+                continue;
+            };
+            let q = &mut self.pending_fwd_out[dst_lane];
+            while let Some(msg) = q.pop_front() {
+                match tx.push(msg) {
+                    Ok(()) => pushed_any = true,
+                    Err(rtrb::PushError::Full(returned)) => {
+                        q.push_front(returned);
+                        break;
+                    }
+                }
+            }
+        }
+        pushed_any
+    }
+
+    fn send_reply(&mut self, target: ReplyTarget, reply: Reply, now: u64) {
+        if let Some(from_lane) = target.from_lane {
+            if self.fwd_tx.get(from_lane).is_some_and(Option::is_some) {
+                if self.pending_fwd_out[from_lane].len() >= MAX_PENDING_FWD_OUT {
+                    self.metrics.inc_overloaded();
+                    eprintln!(
+                        "lfsnode lane {}: pending_fwd_out full for lane {from_lane}; returning CODE_OVERLOADED",
+                        self.lane_id
+                    );
+                    if let Some(Some(tx)) = self.fwd_tx.get_mut(from_lane) {
+                        let _ = tx.push(ForwardedMsg::Reply {
+                            peer_key: target.peer_key,
+                            request_id: target.request_id,
+                            reply: Reply::err(CODE_OVERLOADED, "overloaded"),
+                        });
+                    }
+                    return;
+                }
+                if !self.enqueue_fwd(
+                    from_lane,
+                    ForwardedMsg::Reply {
+                        peer_key: target.peer_key,
+                        request_id: target.request_id,
+                        reply,
+                    },
+                ) {
+                    self.metrics.inc_overloaded();
+                }
+                return;
+            }
+        }
+        self.events.clear();
+        let _ = self.session.complete_by_key(
+            target.peer_key,
+            target.request_id,
+            HandlerOutcome::Reply(reply),
+            now,
+            &mut self.events,
+        );
+    }
+
+    fn run(&mut self, stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            let now = now_ms();
+            let mut did_work = false;
+
+            self.events.clear();
+            let polled = self.session.poll(now);
+            if !polled.is_empty() {
+                did_work = true;
+                self.events.extend(polled);
+            }
+
+            // Drain incoming UDP requests.
+            self.incoming.swap_into(&mut self.drain_buf);
+            if !self.drain_buf.is_empty() {
+                did_work = true;
+                let mut drained = std::mem::take(&mut self.drain_buf);
+                for req in drained.drain(..) {
+                    self.handle_incoming(req, now);
+                }
+                self.drain_buf = drained;
+            }
+
+            // Flush queued cross-lane outbound forwards before polling/draining.
+            if self.flush_fwd_out() {
+                did_work = true;
+            }
+
+            // Drain cross-lane SPSC forwarding mesh.
+            for src_lane in 0..self.fwd_rx.len() {
+                loop {
+                    let msg = match self.fwd_rx[src_lane].as_mut() {
+                        Some(rx) => match rx.pop() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        },
+                        None => break,
+                    };
+                    did_work = true;
+                    match msg {
+                        ForwardedMsg::Request {
+                            from_lane,
+                            req,
+                            peer_key,
+                            request_id,
+                        } => {
+                            let target = ReplyTarget {
+                                from_lane: Some(from_lane),
+                                peer_key,
+                                request_id,
+                            };
+                            self.dispatch_local_fs(req, target, now);
+                        }
+                        ForwardedMsg::Reply {
+                            peer_key,
+                            request_id,
+                            reply,
+                        } => {
+                            self.events.clear();
+                            let _ = self.session.complete_by_key(
+                                peer_key,
+                                request_id,
+                                HandlerOutcome::Reply(reply),
+                                now,
+                                &mut self.events,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Poll non-blocking AsyncSnodeClient completions (zero sleep).
+            if self.snode_async.in_flight() > 0 {
+                self.snode_completions.clear();
+                self.snode_async.poll(now, &mut self.snode_completions);
+                if !self.snode_completions.is_empty() {
+                    did_work = true;
+                    let mut completions = std::mem::take(&mut self.snode_completions);
+                    for comp in completions.drain(..) {
+                        self.handle_snode_completion(comp, now);
+                    }
+                    self.snode_completions = completions;
+                }
+            }
+
+            // Drain background control-thread events.
+            while let Ok(evt) = self.ctrl_rx.pop() {
+                did_work = true;
+                match evt {
+                    ControlEvent::LeaseRenewed {
+                        shard_id,
+                        lease_epoch,
+                    } => {
+                        if let Some(shard) = self.shards.get_mut(&shard_id) {
+                            shard.engine.lease_epoch = lease_epoch;
+                        }
+                    }
+                    ControlEvent::LeaseLost(shard_id) => {
+                        if let Some(mut shard) = self.shards.remove(&shard_id) {
+                            if let Some(op_id) = shard.in_flight_op_id() {
+                                self.inflight_ops.remove(&op_id);
+                            }
+                            let failed = shard.fail_all_pending(
+                                CODE_NOT_OWNER,
+                                &format!("lease lost for shard {shard_id}"),
+                            );
+                            for (target, reply) in failed {
+                                self.send_reply(target, reply, now);
+                            }
+                        }
+                    }
+                    ControlEvent::ClusterMap(map) => {
+                        self.snode_async.update_map(map);
+                    }
+                    ControlEvent::StandbyUpdate { shard_id, engine } => {
+                        if !self.shards.contains_key(&shard_id) {
+                            let accept = match self.standby_shards.get(&shard_id) {
+                                None => true,
+                                Some(cur) => {
+                                    engine.lease_epoch > cur.lease_epoch
+                                        || (engine.lease_epoch == cur.lease_epoch
+                                            && engine.applied_lsn >= cur.applied_lsn)
+                                }
+                            };
+                            if accept {
+                                self.standby_shards.insert(shard_id, engine);
+                            }
+                        }
+                    }
+                    ControlEvent::LaneLoads(loads) => {
+                        self.lane_loads = loads;
+                    }
+                }
+            }
+
+            if self.flush_ctrl_cmds() {
+                did_work = true;
+            }
+
+            if self.last_load_report.elapsed() >= LOAD_REPORT_INTERVAL {
+                self.push_ctrl_cmd(
+                    ControlCmd::LaneLoad {
+                        lane_id: self.lane_id,
+                        ops_total: self.ops_total,
+                    },
+                    false,
+                );
+                self.last_load_report = Instant::now();
+            }
+
+            // Flush any cross-lane forwards/replies generated during this tick.
+            if self.flush_fwd_out() {
+                did_work = true;
+            }
+
+            if !did_work {
+                thread::sleep(Duration::from_micros(50));
+            }
+        }
+        // Graceful shutdown: drain pending WAL batches and release all leases.
+        let owned_sids: Vec<FsShardId> = self.shards.keys().copied().collect();
+        for sid in owned_sids {
+            self.drain_shard_wal(sid);
+        }
+        self.push_ctrl_cmd_blocking(ControlCmd::ReleaseAll(self.lane_id));
+        self.push_ctrl_cmd_blocking(ControlCmd::Shutdown);
+    }
+
+    fn handle_snode_completion(&mut self, comp: AsyncSnodeCompletion, now: u64) {
+        let Some(shard_id) = self.inflight_ops.remove(&comp.op_id) else {
+            return;
+        };
+        let Some(shard) = self.shards.get_mut(&shard_id) else {
+            return;
+        };
+        let mut outcome = match comp.outcome {
+            AsyncSnodeOutcome::AppendOk { new_len, .. } => shard.complete_pending_ok(new_len),
+            AsyncSnodeOutcome::Error(err) => {
+                let recoverable = !matches!(
+                    &err,
+                    SnodeClientError::Rpc { code, .. }
+                        if *code == CODE_SEALED || *code == CODE_STALE_EPOCH
+                );
+                if recoverable && shard.pending_can_retry() {
+                    if let Ok(()) = shard.engine.seal_and_roll_wal(&self.coord, &self.store) {
+                        let retry_now = now_ms();
+                        if let Ok(Some(new_op_id)) =
+                            shard.retry_pending_on_new_segment(&mut self.snode_async, retry_now)
+                        {
+                            self.metrics.inc_snode_retries();
+                            self.inflight_ops.insert(new_op_id, shard_id);
+                            return;
+                        }
+                    }
+                }
+                shard.complete_pending_err(&err)
+            }
+            other => {
+                let msg = format!("unexpected async snode outcome for WAL append: {other:?}");
+                shard.complete_pending_err(&SnodeClientError::Rpc {
+                    code: CODE_FS_ERR,
+                    message: msg,
+                })
+            }
+        };
+
+        let mut replies = std::mem::take(&mut outcome.replies);
+        for (target, reply) in replies.drain(..) {
+            self.send_reply(target, reply, now);
+        }
+
+        if outcome.evict_shard {
+            self.shards.remove(&shard_id);
+            self.push_ctrl_cmd(ControlCmd::UntrackShard { shard_id }, true);
+            self.drain_pending_admin(shard_id, now);
+            return;
+        }
+
+        if let Some(shard) = self.shards.get_mut(&shard_id) {
+            shard.reclaim_replies(replies);
+            if shard.lsm_should_flush() {
+                let _ = shard.flush_lsm_if_needed(&self.store, &self.coord);
+            }
+        }
+
+        let need_ckpt = self.wal_checkpoint_bytes > 0
+            && self
+                .shards
+                .get(&shard_id)
+                .is_some_and(|s| s.engine.active_wal_offset() >= self.wal_checkpoint_bytes);
+        if need_ckpt {
+            let ckpt_chunk = self.next_chunk_id();
+            if let Some(shard) = self.shards.get_mut(&shard_id) {
+                let _ = shard
+                    .engine
+                    .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store);
+                let _ = shard.flush_lsm_if_needed(&self.store, &self.coord);
+            }
+        }
+
+        self.try_flush_shard(shard_id, now);
+        self.drain_pending_admin(shard_id, now);
+    }
+
+    fn try_flush_shard(&mut self, shard_id: FsShardId, mut now: u64) {
+        let mut rolled = false;
+        loop {
+            let Some(shard) = self.shards.get_mut(&shard_id) else {
+                return;
+            };
+            if !shard.has_pending_work() || shard.pending_batch.is_some() {
+                return;
+            }
+            match shard.try_flush_next_batch(&mut self.snode_async, now) {
+                Ok(Some(op_id)) => {
+                    self.metrics.inc_group_commit_batches();
+                    self.inflight_ops.insert(op_id, shard_id);
+                    return;
+                }
+                Ok(None) => {
+                    if !rolled && shard.engine.log_writer.is_some() {
+                        rolled = true;
+                        if shard
+                            .engine
+                            .seal_and_roll_wal(&self.coord, &self.store)
+                            .is_ok()
+                        {
+                            now = now_ms();
+                            continue;
+                        }
+                    }
+                    let failed = shard.fail_all_pending(
+                        CODE_FS_ERR,
+                        "WAL segment full; checkpoint required before append",
+                    );
+                    for (target, reply) in failed {
+                        self.send_reply(target, reply, now);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if let Some(mut shard) = self.shards.remove(&shard_id) {
+                        let failed = shard.fail_all_pending(CODE_FS_ERR, &err.to_string());
+                        for (target, reply) in failed {
+                            self.send_reply(target, reply, now);
+                        }
+                    }
+                    self.push_ctrl_cmd(ControlCmd::UntrackShard { shard_id }, true);
+                    self.drain_pending_admin(shard_id, now);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_incoming(&mut self, req: IncomingReq, now: u64) {
+        match req {
+            IncomingReq::Status {
+                peer_key,
+                request_id,
+            } => {
+                let status = LfsStatus {
+                    node_id: self.id,
+                    addr: self.local_addr.to_string(),
+                    owned_shards: self.shards.keys().copied().collect(),
+                    protocol_version: MORZE_PROTOCOL_VERSION,
+                };
+                self.send_reply(
+                    ReplyTarget {
+                        from_lane: None,
+                        peer_key,
+                        request_id,
+                    },
+                    Reply::ok(status.to_proto()),
+                    now,
+                );
+            }
+            IncomingReq::Fs {
+                op,
+                peer_key,
+                request_id,
+                payload,
+            } => {
+                let parsed: FsRequest = match FsRequest::from_proto(op, &payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.send_reply(
+                            ReplyTarget {
+                                from_lane: None,
+                                peer_key,
+                                request_id,
+                            },
+                            Reply::err_owned(CODE_FS_ERR, format!("bad request proto: {e}")),
+                            now,
+                        );
+                        return;
+                    }
+                };
+                let shard_id = request_shard_id(&parsed);
+                let target_lane = self.owner_lane(shard_id);
+                if target_lane != self.lane_id {
+                    if self.fwd_tx.get(target_lane).is_some_and(Option::is_some) {
+                        if self.pending_fwd_out[target_lane].len() >= MAX_PENDING_FWD_OUT {
+                            self.metrics.inc_overloaded();
+                            self.send_reply(
+                                ReplyTarget {
+                                    from_lane: None,
+                                    peer_key,
+                                    request_id,
+                                },
+                                Reply::err(CODE_OVERLOADED, "overloaded"),
+                                now,
+                            );
+                            return;
+                        }
+                        self.enqueue_fwd(
+                            target_lane,
+                            ForwardedMsg::Request {
+                                from_lane: self.lane_id,
+                                req: parsed,
+                                peer_key,
+                                request_id,
+                            },
+                        );
+                        return;
+                    }
+                    self.send_reply(
+                        ReplyTarget {
+                            from_lane: None,
+                            peer_key,
+                            request_id,
+                        },
+                        Reply::err_owned(
+                            CODE_FS_ERR,
+                            format!("lane forwarding unavailable for lane {target_lane}"),
+                        ),
+                        now,
+                    );
+                    return;
+                }
+                let target = ReplyTarget {
+                    from_lane: None,
+                    peer_key,
+                    request_id,
+                };
+                self.dispatch_local_fs(parsed, target, now);
+            }
+        }
+    }
+
+    fn ensure_shard(&mut self, shard_id: FsShardId, now: u64) -> Result<(), FsError> {
+        if !self.shards.contains_key(&shard_id) {
+            let map = self.coord.get_map()?;
+            self.snode_async.update_map(map);
+            let shards = shard_table::load_shard_table(&self.coord);
+            let Some(rec) = shards.get(&shard_id) else {
+                return Err(FsError::InvalidState(format!("shard {shard_id} missing")));
+            };
+            if rec.state == shard_table::ShardState::Dissolved {
+                return Err(FsError::InvalidState(format!(
+                    "shard {shard_id} is dissolved"
+                )));
+            }
+            let lease_until = now.saturating_add(self.lease_ttl_ms);
+            let engine = if let Some(standby) = self.standby_shards.remove(&shard_id) {
+                match ShardEngine::promote_standby(
+                    standby,
+                    self.id,
+                    lease_until,
+                    now,
+                    &self.coord,
+                    &self.store,
+                ) {
+                    Ok(promoted) => promoted,
+                    Err(e) => {
+                        if let Ok(refreshed) =
+                            ShardEngine::open_standby_readonly(shard_id, &self.coord, &self.store)
+                        {
+                            self.standby_shards.insert(shard_id, refreshed);
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                ShardEngine::open_from_store(
+                    shard_id,
+                    self.id,
+                    lease_until,
+                    now,
+                    &self.coord,
+                    &self.store,
+                )?
+            };
+            let lease_epoch = engine.lease_epoch;
+            let meta_pool_id = engine.meta_pool_id;
+            let mut lsm_shard = LsmShard::new(engine);
+            if self.use_lsm {
+                let lsm_cfg = LsmStoreConfig::new(shard_id, meta_pool_id);
+                let lsm = LsmMetadataStore::open_from_coord(lsm_cfg, &self.coord)?;
+                lsm_shard = lsm_shard.with_lsm(lsm);
+            }
+            self.shards.insert(shard_id, lsm_shard);
+            self.push_ctrl_cmd(
+                ControlCmd::TrackShard {
+                    lane_id: self.lane_id,
+                    shard_id,
+                    lease_epoch,
+                },
+                true,
+            );
+        }
+        Ok(())
+    }
+
+    fn maybe_auto_split(&mut self, shard_id: FsShardId, dir_inode: InodeId, now: u64) {
+        if !self.auto_split {
+            return;
+        }
+        let candidate = {
+            let Some(shard) = self.shards.get_mut(&shard_id) else {
+                return;
+            };
+            if dir_inode == shard.engine.root_inode {
+                return;
+            }
+            let Some(dir_node) = shard.engine.inodes.get(&dir_inode) else {
+                return;
+            };
+            if dir_node.kind != crate::model::InodeKind::Dir || dir_node.parent.is_none() {
+                return;
+            }
+            let threshold = dir_node.settings.as_ref().and_then(|s| s.split_threshold);
+            if shard.heat.should_split(dir_inode, threshold, now).is_none() {
+                return;
+            }
+            let Some((parent_id, dir_name)) = shard
+                .engine
+                .dir_entries
+                .iter()
+                .find_map(|((p, name), entry)| match entry {
+                    crate::model::DirEntry::Inode(id) if *id == dir_inode => {
+                        Some((*p, name.clone()))
+                    }
+                    _ => None,
+                })
+            else {
+                return;
+            };
+            shard.heat.mark_split_started(now);
+            (parent_id, dir_name)
+        };
+
+        let (parent_id, dir_name) = candidate;
+        self.drain_shard_wal(shard_id);
+        let table = shard_table::load_shard_table(&self.coord);
+        let min_child_id = table.keys().copied().max().map(|m| m + 1).unwrap_or(1);
+        let (_target_lane, child_shard_id) =
+            select_child_shard_for_least_loaded_lane(min_child_id, self.num_lanes, &self.lane_loads);
+        let child_ckpt = self.next_chunk_id();
+
+        if let Some(shard) = self.shards.get_mut(&shard_id) {
+            match shard.engine.split_subtree(
+                parent_id,
+                &dir_name,
+                child_shard_id,
+                child_ckpt,
+                &self.coord,
+                &self.store,
+            ) {
+                Ok(_) => {
+                    shard.hot_cache.clear();
+                    self.metrics.inc_splits_completed();
+                }
+                Err(_) => {}
+            }
+            shard.heat.mark_split_finished();
+        }
+    }
+
+    fn err_to_reply(err: FsError) -> Reply {
+        let code = err.wire_code();
+        let msg = err.to_string();
+        if code == CODE_FS_ERR && msg.contains("held by node") {
+            Reply::err_owned(CODE_NOT_OWNER, msg)
+        } else {
+            Reply::err_owned(code, msg)
+        }
+    }
+
+    fn dispatch_local_fs(&mut self, req: FsRequest, target: ReplyTarget, now: u64) {
+        self.ops_total = self.ops_total.wrapping_add(1);
+        self.metrics.inc_ops();
+        let shard_id = request_shard_id(&req);
+        if let Err(err) = self.ensure_shard(shard_id, now) {
+            self.send_reply(target, Self::err_to_reply(err), now);
+            return;
+        }
+        let heat_dir = if self.auto_split {
+            match &req {
+                FsRequest::Lookup { parent, .. }
+                | FsRequest::Mkdir { parent, .. }
+                | FsRequest::Create { parent, .. }
+                | FsRequest::Unlink { parent, .. }
+                | FsRequest::Rmdir { parent, .. } => Some(*parent),
+                FsRequest::Readdir { dir, .. }
+                | FsRequest::GetDirSettings { dir, .. }
+                | FsRequest::SetDirSettings { dir, .. } => Some(*dir),
+                FsRequest::Rename { new_parent, .. } => Some(*new_parent),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        match req {
+            // Lock-free, zero-I/O hot-cache reads execute immediately even while WAL is in flight.
+            FsRequest::Lookup { parent, name, .. } => {
+                self.metrics.inc_reads();
+                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let (entry, hit) = shard.lookup_cached_hit(parent, &name, now);
+                if hit {
+                    self.metrics.inc_hot_cache_hits();
+                } else {
+                    self.metrics.inc_hot_cache_misses();
+                }
+                self.send_reply(target, Reply::ok(FsResponse::Lookup(entry).to_proto()), now);
+            }
+            FsRequest::Stat { inode, .. } => {
+                self.metrics.inc_reads();
+                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let (res, hit) = shard.stat_cached_hit(inode, now);
+                if hit {
+                    self.metrics.inc_hot_cache_hits();
+                } else {
+                    self.metrics.inc_hot_cache_misses();
+                }
+                let reply = match res {
+                    Ok(ino) => Reply::ok(FsResponse::Stat(ino).to_proto()),
+                    Err(e) => Self::err_to_reply(e),
+                };
+                self.send_reply(target, reply, now);
+            }
+            FsRequest::Readdir { dir, .. } => {
+                self.metrics.inc_reads();
+                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let reply = match shard.readdir_cached(dir, now) {
+                    Ok(entries) => Reply::ok(FsResponse::Readdir(entries).to_proto()),
+                    Err(e) => Self::err_to_reply(e),
+                };
+                self.send_reply(target, reply, now);
+            }
+            FsRequest::GetDirSettings { dir, .. } => {
+                self.metrics.inc_reads();
+                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let reply = match shard.get_dir_settings_cached(dir, now) {
+                    Ok(s) => Reply::ok(FsResponse::GetDirSettings(s).to_proto()),
+                    Err(e) => Self::err_to_reply(e),
+                };
+                self.send_reply(target, reply, now);
+            }
+            // Hot-path WAL mutations: validate, enqueue into next_batch, double-buffered flush.
+            FsRequest::Mkdir { .. }
+            | FsRequest::Create { .. }
+            | FsRequest::Unlink { .. }
+            | FsRequest::Rmdir { .. }
+            | FsRequest::Rename { .. }
+            | FsRequest::SetPerms { .. }
+            | FsRequest::SetDirSettings { .. }
+            | FsRequest::CommitRollingAppend { .. }
+            | FsRequest::CommitTailAppend { .. }
+            | FsRequest::SealFile { .. }
+            | FsRequest::ReplaceExtents { .. } => {
+                let overloaded = self
+                    .shards
+                    .get(&shard_id)
+                    .is_some_and(|s| s.next_batch.len() >= MAX_NEXT_BATCH)
+                    || self.snode_async.in_flight() >= MAX_SNODE_INFLIGHT;
+                if overloaded {
+                    self.metrics.inc_overloaded();
+                    self.send_reply(target, Reply::err(CODE_OVERLOADED, "overloaded"), now);
+                    return;
+                }
+                let enqueue_res = {
+                    let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                    shard.enqueue_mutation(req, target, now)
+                };
+                if let Err(err) = enqueue_res {
+                    self.send_reply(target, Self::err_to_reply(err), now);
+                    return;
+                }
+                self.metrics.inc_writes();
+                self.try_flush_shard(shard_id, now);
+            }
+            // Rare admin/lifecycle ops: wait asynchronously if a WAL batch is in flight.
+            FsRequest::Checkpoint { .. }
+            | FsRequest::SplitSubtree { .. }
+            | FsRequest::PrepareMerge { .. }
+            | FsRequest::CompleteMerge { .. } => {
+                let has_pending = self
+                    .shards
+                    .get(&shard_id)
+                    .is_some_and(|s| s.has_pending_work());
+                if has_pending {
+                    self.pending_admin.push_back((shard_id, req, target, now));
+                    return;
+                }
+                self.execute_admin_op(shard_id, req, target, now);
+            }
+        }
+        if let Some(dir) = heat_dir {
+            self.maybe_auto_split(shard_id, dir, now);
+        }
+    }
+
+    fn drain_pending_admin(&mut self, shard_id: FsShardId, now: u64) {
+        let has_pending = self
+            .shards
+            .get(&shard_id)
+            .is_some_and(|s| s.has_pending_work());
+        if has_pending {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending_admin.len() {
+            if self.pending_admin[i].0 == shard_id {
+                ready.push(self.pending_admin.remove(i).expect("index valid"));
+            } else {
+                i += 1;
+            }
+        }
+        for (sid, req, target, _) in ready {
+            self.execute_admin_op(sid, req, target, now);
+        }
+    }
+
+    fn execute_admin_op(
+        &mut self,
+        shard_id: FsShardId,
+        req: FsRequest,
+        target: ReplyTarget,
+        now: u64,
+    ) {
+        match req {
+            FsRequest::Checkpoint { .. } => {
+                let ckpt_chunk = self.next_chunk_id();
+                let reply = match self.shards.get_mut(&shard_id) {
+                    Some(shard) => match shard
+                        .engine
+                        .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)
+                    {
+                        Ok(()) => Reply::ok(FsResponse::Checkpoint(ckpt_chunk).to_proto()),
+                        Err(e) => Self::err_to_reply(e),
+                    },
+                    None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
+                };
+                self.send_reply(target, reply, now);
+            }
+            FsRequest::SplitSubtree {
+                parent,
+                name,
+                child_shard_id,
+                ..
+            } => {
+                let child_ckpt = self.next_chunk_id();
+                let reply = match self.shards.get_mut(&shard_id) {
+                    Some(shard) => {
+                        match shard.engine.split_subtree(
+                            parent,
+                            &name,
+                            child_shard_id,
+                            child_ckpt,
+                            &self.coord,
+                            &self.store,
+                        ) {
+                            Ok(_) => {
+                                shard.hot_cache.clear();
+                                self.metrics.inc_splits_completed();
+                                Reply::ok(FsResponse::SplitSubtree.to_proto())
+                            }
+                            Err(e) => Self::err_to_reply(e),
+                        }
+                    }
+                    None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
+                };
+                self.send_reply(target, reply, now);
+            }
+            FsRequest::PrepareMerge {
+                parent_shard_id, ..
+            } => {
+                let reply = match self.shards.get_mut(&shard_id) {
+                    Some(shard) => match shard.engine.prepare_merge(parent_shard_id, &self.coord) {
+                        Ok(snap) => Reply::ok(FsResponse::PrepareMerge(snap.into()).to_proto()),
+                        Err(e) => Self::err_to_reply(e),
+                    },
+                    None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
+                };
+                self.send_reply(target, reply, now);
+            }
+            FsRequest::CompleteMerge {
+                parent,
+                name,
+                snapshot,
+                ..
+            } => {
+                let reply = match self.shards.get_mut(&shard_id) {
+                    Some(shard) => {
+                        match shard.engine.complete_merge(
+                            parent,
+                            &name,
+                            snapshot.into(),
+                            &self.coord,
+                            &self.store,
+                        ) {
+                            Ok(()) => {
+                                shard.hot_cache.clear();
+                                Reply::ok(FsResponse::CompleteMerge.to_proto())
+                            }
+                            Err(e) => Self::err_to_reply(e),
+                        }
+                    }
+                    None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
+                };
+                self.send_reply(target, reply, now);
+            }
+            _ => unreachable!("non-admin request passed to execute_admin_op"),
+        }
+    }
+
+    fn drain_shard_wal(&mut self, shard_id: FsShardId) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let pending = self
+                .shards
+                .get(&shard_id)
+                .map(|s| s.has_pending_work())
+                .unwrap_or(false);
+            if !pending {
+                break;
+            }
+            let now = now_ms();
+            self.try_flush_shard(shard_id, now);
+            if self.snode_async.in_flight() > 0 {
+                self.snode_completions.clear();
+                self.snode_async.poll(now, &mut self.snode_completions);
+                if !self.snode_completions.is_empty() {
+                    let mut completions = std::mem::take(&mut self.snode_completions);
+                    for comp in completions.drain(..) {
+                        self.handle_snode_completion(comp, now);
+                    }
+                    self.snode_completions = completions;
+                    continue;
+                }
+            }
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+}
+
+/// Multi-lane `lfsnode` metadata server builder/runner.
+pub struct LfsServer {
+    config: LfsConfig,
+}
+
+impl LfsServer {
+    /// Construct a single-lane [`LfsServer`] handle descriptor (call [`LfsServer::spawn`]
+    /// to launch all lane threads and the background control thread).
+    pub fn new(config: LfsConfig) -> io::Result<Self> {
+        Ok(Self { config })
+    }
+
+    fn try_register(coord: &CnodeCoordClient, id: u64, lane_addrs: &[SocketAddr]) -> bool {
+        let addrs: Vec<String> = lane_addrs.iter().map(|a| a.to_string()).collect();
         let info = LfsNodeInfo {
             node_id: id,
-            addr: local_addr.to_string(),
+            addr: addrs[0].clone(),
+            lane_addrs: addrs,
         };
         let Ok(value) = serde_json::to_vec(&info) else {
             return false;
@@ -223,428 +1338,411 @@ impl LfsServer {
             .is_ok()
     }
 
-    /// Spawn the server on a dedicated background thread.
+    /// Spawn `config.lanes` lane threads (`lfsnode-lane-{0..N-1}`), an `N x N`
+    /// lock-free `rtrb` SPSC forwarding mesh, and one background control thread
+    /// (`lfsnode-{id}-ctrl`).
     pub fn spawn(config: LfsConfig) -> io::Result<LfsHandle> {
-        let mut server = Self::new(config)?;
-        let addr = server.local_addr;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop.clone();
+        let num_lanes = config.lanes.max(1);
+        let mut sessions = Vec::with_capacity(num_lanes);
+        let mut queues = Vec::with_capacity(num_lanes);
+        let mut lane_addrs = Vec::with_capacity(num_lanes);
 
-        let join = thread::Builder::new()
-            .name(format!("lfsnode-{}", server.id))
-            .spawn(move || server.run(&stop_clone))?;
+        for lane_id in 0..num_lanes {
+            let bind_addr = if lane_id == 0 {
+                config.bind
+            } else {
+                SocketAddr::new(config.bind.ip(), 0)
+            };
+            let bearer = BatchIoUring::bind(bind_addr, SERVER_FRAME_SIZE)?;
+            let local_addr = bearer.local_addr();
+            lane_addrs.push(local_addr);
+
+            let incoming = Arc::new(LocalQueue::new());
+            let mut session =
+                Session::server(bearer, Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU));
+            session.add_handler(Box::new(QueueHandler {
+                op: OP_LFS_STATUS,
+                name: "lfs_status",
+                queue: Arc::clone(&incoming),
+            }));
+            for &(op, name) in ALL_LFS_FS_OPS {
+                session.add_handler(Box::new(QueueHandler {
+                    op,
+                    name,
+                    queue: Arc::clone(&incoming),
+                }));
+            }
+            sessions.push(session);
+            queues.push(incoming);
+        }
+
+        // Build N x N lock-free rtrb SPSC forwarding mesh.
+        let mut all_fwd_tx: Vec<Vec<Option<Producer<ForwardedMsg>>>> = (0..num_lanes)
+            .map(|_| (0..num_lanes).map(|_| None).collect())
+            .collect();
+        let mut all_fwd_rx: Vec<Vec<Option<Consumer<ForwardedMsg>>>> = (0..num_lanes)
+            .map(|_| (0..num_lanes).map(|_| None).collect())
+            .collect();
+        for src in 0..num_lanes {
+            for dst in 0..num_lanes {
+                if src != dst {
+                    let (tx, rx) = RingBuffer::<ForwardedMsg>::new(FWD_RING_CAP);
+                    all_fwd_tx[src][dst] = Some(tx);
+                    all_fwd_rx[dst][src] = Some(rx);
+                }
+            }
+        }
+
+        // Per-lane SPSC rings to the single background control thread.
+        let mut ctrl_cmd_txs = Vec::with_capacity(num_lanes);
+        let mut ctrl_cmd_rxs = Vec::with_capacity(num_lanes);
+        let mut ctrl_evt_txs = Vec::with_capacity(num_lanes);
+        let mut ctrl_evt_rxs = Vec::with_capacity(num_lanes);
+        for _ in 0..num_lanes {
+            let (cmd_tx, cmd_rx) = RingBuffer::<ControlCmd>::new(CTRL_RING_CAP);
+            let (evt_tx, evt_rx) = RingBuffer::<ControlEvent>::new(CTRL_RING_CAP);
+            ctrl_cmd_txs.push(cmd_tx);
+            ctrl_cmd_rxs.push(cmd_rx);
+            ctrl_evt_txs.push(evt_tx);
+            ctrl_evt_rxs.push(evt_rx);
+        }
+
+        let ctrl_coord = CnodeCoordClient::from_anchor(&config.anchor)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let registered = Self::try_register(&ctrl_coord, config.id, &lane_addrs);
+        let initial_map = ctrl_coord.get_map().ok();
+        let last_epoch_init = initial_map.as_ref().map(|m| m.map_epoch).unwrap_or(0);
+
+        let node_id = config.id;
+        let lease_ttl_ms = config.lease_ttl_ms;
+        let follow_shards = config.follow_shards;
+        let ctrl_store = if follow_shards {
+            Some(
+                SnodeShardStore::from_anchor(&config.anchor)
+                    .map_err(|e| io::Error::other(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let ctrl_lane_addrs = lane_addrs.clone();
+        let ctrl_join = thread::Builder::new()
+            .name(format!("lfsnode-{node_id}-ctrl"))
+            .spawn(move || {
+                let mut registered = registered;
+                let mut last_reg = Instant::now();
+                let mut last_renew = Instant::now();
+                let mut last_follow = Instant::now();
+                let mut last_epoch = last_epoch_init;
+                let mut tracked: Vec<(usize, FsShardId, u64)> = Vec::new();
+                let mut lane_loads = vec![0u64; num_lanes];
+                let mut shutdown_count = 0usize;
+                let mut pending_evts: Vec<VecDeque<ControlEvent>> =
+                    (0..num_lanes).map(|_| VecDeque::new()).collect();
+
+                loop {
+                    for (lane_idx, tx) in ctrl_evt_txs.iter_mut().enumerate() {
+                        let q = &mut pending_evts[lane_idx];
+                        while let Some(evt) = q.pop_front() {
+                            match tx.push(evt) {
+                                Ok(()) => {}
+                                Err(rtrb::PushError::Full(returned)) => {
+                                    q.push_front(returned);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut loads_changed = false;
+                    for rx in &mut ctrl_cmd_rxs {
+                        while let Ok(cmd) = rx.pop() {
+                            match cmd {
+                                ControlCmd::TrackShard {
+                                    lane_id,
+                                    shard_id,
+                                    lease_epoch,
+                                } => {
+                                    if let Some(entry) =
+                                        tracked.iter_mut().find(|(_, sid, _)| *sid == shard_id)
+                                    {
+                                        entry.0 = lane_id;
+                                        entry.2 = lease_epoch;
+                                    } else {
+                                        tracked.push((lane_id, shard_id, lease_epoch));
+                                    }
+                                }
+                                ControlCmd::UntrackShard { shard_id } => {
+                                    tracked.retain(|&(_, sid, _)| sid != shard_id);
+                                }
+                                ControlCmd::ReleaseAll(lane_id) => {
+                                    let mut i = 0;
+                                    while i < tracked.len() {
+                                        if tracked[i].0 != lane_id {
+                                            i += 1;
+                                            continue;
+                                        }
+                                        let (_, sid, mut epoch) = tracked.swap_remove(i);
+                                        let key = shard_table::lease_key(sid);
+                                        if epoch == 0 {
+                                            if let Ok(Some(lease)) = ctrl_coord.lease_get(&key) {
+                                                epoch = lease.lease_epoch;
+                                            }
+                                        }
+                                        if epoch > 0 {
+                                            let _ = ctrl_coord.propose(CnodeCommand::ReleaseLease {
+                                                key,
+                                                owner: node_id,
+                                                lease_epoch: epoch,
+                                            });
+                                        }
+                                    }
+                                }
+                                ControlCmd::LaneLoad { lane_id, ops_total } => {
+                                    if lane_id < lane_loads.len()
+                                        && lane_loads[lane_id] != ops_total
+                                    {
+                                        lane_loads[lane_id] = ops_total;
+                                        loads_changed = true;
+                                    }
+                                }
+                                ControlCmd::Shutdown => {
+                                    shutdown_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    if shutdown_count >= num_lanes {
+                        return;
+                    }
+                    if loads_changed {
+                        for (lane_idx, tx) in ctrl_evt_txs.iter_mut().enumerate() {
+                            if tx
+                                .push(ControlEvent::LaneLoads(lane_loads.clone()))
+                                .is_err()
+                            {
+                                eprintln!(
+                                    "lfsnode-{node_id}-ctrl: lane {lane_idx} evt ring full; skipping LaneLoads"
+                                );
+                            }
+                        }
+                    }
+                    if !registered && last_reg.elapsed() >= Duration::from_millis(250) {
+                        registered = Self::try_register(&ctrl_coord, node_id, &ctrl_lane_addrs);
+                        last_reg = Instant::now();
+                    }
+                    if follow_shards && last_follow.elapsed() >= FOLLOW_INTERVAL {
+                        if let Some(ref store) = ctrl_store {
+                            let table = shard_table::load_shard_table(&ctrl_coord);
+                            for (&sid, rec) in &table {
+                                if rec.state == shard_table::ShardState::Dissolved {
+                                    continue;
+                                }
+                                if tracked.iter().any(|&(_, owned, _)| owned == sid) {
+                                    continue;
+                                }
+                                if let Ok(engine) =
+                                    ShardEngine::open_standby_readonly(sid, &ctrl_coord, store)
+                                {
+                                    let owner_lane = (sid as usize) % num_lanes;
+                                    if let Some(tx) = ctrl_evt_txs.get_mut(owner_lane) {
+                                        if tx
+                                            .push(ControlEvent::StandbyUpdate {
+                                                shard_id: sid,
+                                                engine,
+                                            })
+                                            .is_err()
+                                        {
+                                            eprintln!(
+                                                "lfsnode-{node_id}-ctrl: lane {owner_lane} evt ring full; skipping StandbyUpdate for shard {sid}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        last_follow = Instant::now();
+                    }
+                    if last_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+                        if let Ok(map) = ctrl_coord.get_map() {
+                            if map.map_epoch != last_epoch {
+                                last_epoch = map.map_epoch;
+                                for (lane_idx, tx) in ctrl_evt_txs.iter_mut().enumerate() {
+                                    let evt = ControlEvent::ClusterMap(map.clone());
+                                    if pending_evts[lane_idx].is_empty() {
+                                        if let Err(rtrb::PushError::Full(returned)) = tx.push(evt) {
+                                            eprintln!(
+                                                "lfsnode-{node_id}-ctrl: lane {lane_idx} evt ring full; buffering ClusterMap"
+                                            );
+                                            pending_evts[lane_idx].push_back(returned);
+                                        }
+                                    } else {
+                                        pending_evts[lane_idx].push_back(evt);
+                                    }
+                                }
+                            }
+                        }
+                        let now = now_ms();
+                        let lease_until = now.saturating_add(lease_ttl_ms);
+                        let mut i = 0;
+                        while i < tracked.len() {
+                            let (lane_id, sid, _) = tracked[i];
+                            match shard_table::acquire_shard_lease(
+                                &ctrl_coord,
+                                sid,
+                                node_id,
+                                lease_until,
+                                now,
+                            ) {
+                                Ok(rec) => {
+                                    tracked[i].2 = rec.lease_epoch;
+                                    if let Some(tx) = ctrl_evt_txs.get_mut(lane_id) {
+                                        let evt = ControlEvent::LeaseRenewed {
+                                            shard_id: sid,
+                                            lease_epoch: rec.lease_epoch,
+                                        };
+                                        if pending_evts[lane_id].is_empty() {
+                                            if let Err(rtrb::PushError::Full(returned)) =
+                                                tx.push(evt)
+                                            {
+                                                eprintln!(
+                                                    "lfsnode-{node_id}-ctrl: lane {lane_id} evt ring full; buffering LeaseRenewed for shard {sid}"
+                                                );
+                                                pending_evts[lane_id].push_back(returned);
+                                            }
+                                        } else {
+                                            pending_evts[lane_id].push_back(evt);
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                                Err(_) => {
+                                    let pushed = if let Some(tx) = ctrl_evt_txs.get_mut(lane_id) {
+                                        let ok = tx.push(ControlEvent::LeaseLost(sid)).is_ok();
+                                        if !ok {
+                                            eprintln!(
+                                                "lfsnode-{node_id}-ctrl: lane {lane_id} evt ring full; retrying LeaseLost for shard {sid}"
+                                            );
+                                        }
+                                        ok
+                                    } else {
+                                        true
+                                    };
+                                    if pushed {
+                                        tracked.swap_remove(i);
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                            }
+                        }
+                        last_renew = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(MetricsRegistry::new(num_lanes));
+        let (metrics_addr, metrics_join) = if let Some(bind) = config.metrics_bind {
+            let (addr, jh) = spawn_metrics_http(bind, Arc::clone(&metrics), Arc::clone(&stop))?;
+            (Some(addr), Some(jh))
+        } else {
+            (None, None)
+        };
+        let mut joins = Vec::with_capacity(num_lanes);
+        let seed_ms = now_ms();
+
+        // Drain vectors in reverse order so indices stay aligned without cloning.
+        let mut fwd_tx_iter = all_fwd_tx.into_iter();
+        let mut fwd_rx_iter = all_fwd_rx.into_iter();
+        let mut cmd_tx_iter = ctrl_cmd_txs.into_iter();
+        let mut evt_rx_iter = ctrl_evt_rxs.into_iter();
+        let mut sess_iter = sessions.into_iter();
+        let mut queue_iter = queues.into_iter();
+
+        for lane_id in 0..num_lanes {
+            let local_addr = lane_addrs[lane_id];
+            let session = sess_iter.next().expect("session present");
+            let incoming = queue_iter.next().expect("queue present");
+            let fwd_tx = fwd_tx_iter.next().expect("fwd_tx present");
+            let fwd_rx = fwd_rx_iter.next().expect("fwd_rx present");
+            let ctrl_tx = cmd_tx_iter.next().expect("ctrl_tx present");
+            let ctrl_rx = evt_rx_iter.next().expect("ctrl_rx present");
+
+            let coord = CnodeCoordClient::from_anchor(&config.anchor)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let store = SnodeShardStore::from_anchor(&config.anchor)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            #[cfg(feature = "rdma")]
+            if let Some(ref dev) = config.rdma_dev {
+                store.enable_rdma(morze_snode_client::RdmaClientConfig::new(dev.clone()));
+            }
+            let snode_async = match initial_map.clone() {
+                Some(m) => AsyncSnodeClient::from_map(m),
+                None => AsyncSnodeClient::from_anchor(&config.anchor)
+                    .map_err(|e| io::Error::other(e.to_string()))?,
+            }
+            .with_timeout_ms(1_500);
+
+            let stop_clone = Arc::clone(&stop);
+            let mut lane = LaneState {
+                id: config.id,
+                lane_id,
+                num_lanes,
+                lease_ttl_ms: config.lease_ttl_ms,
+                use_lsm: config.use_lsm,
+                auto_split: config.auto_split,
+                wal_checkpoint_bytes: config.wal_checkpoint_bytes,
+                local_addr,
+                session,
+                incoming,
+                drain_buf: Vec::new(),
+                coord,
+                store,
+                snode_async,
+                snode_completions: Vec::new(),
+                shards: BTreeMap::new(),
+                standby_shards: BTreeMap::new(),
+                inflight_ops: HashMap::new(),
+                fwd_tx,
+                fwd_rx,
+                pending_fwd_out: (0..num_lanes).map(|_| VecDeque::new()).collect(),
+                pending_ctrl_cmds: VecDeque::new(),
+                pending_admin: VecDeque::new(),
+                ctrl_tx,
+                ctrl_rx,
+                lane_loads: vec![0u64; num_lanes],
+                metrics: metrics.lane(lane_id),
+                ops_total: 0,
+                last_load_report: Instant::now(),
+                chunk_seq: 1,
+                seed_ms,
+                events: Vec::new(),
+            };
+
+            let join = thread::Builder::new()
+                .name(format!("lfsnode-lane-{lane_id}"))
+                .spawn(move || {
+                    reactor::pin_next_thread();
+                    lane.run(&stop_clone);
+                })?;
+            joins.push(join);
+        }
 
         Ok(LfsHandle {
-            addr,
+            lane_addrs,
+            metrics_addr,
+            metrics,
             stop,
-            join: Some(join),
+            joins,
+            ctrl_join: Some(ctrl_join),
+            metrics_join,
         })
     }
 
-    fn next_chunk_id(&mut self) -> ChunkId {
-        let seq = self.chunk_seq;
-        self.chunk_seq = self.chunk_seq.wrapping_add(1);
-        ((self.id as ChunkId) << 96) | ((self.seed_ms as ChunkId) << 32) | (seq as ChunkId)
-    }
-
-    fn run(&mut self, stop: &AtomicBool) {
-        while !stop.load(Ordering::Relaxed) {
-            let now = now_ms();
-            self.events.clear();
-            let polled = self.session.poll(now);
-            self.events.extend(polled);
-
-            while let Ok(req) = self.incoming_rx.try_recv() {
-                self.handle_incoming(req, now);
-            }
-
-            if !self.registered && self.last_register_attempt.elapsed() >= Duration::from_millis(250)
-            {
-                self.registered = Self::try_register(&self.coord, self.id, self.local_addr);
-                self.last_register_attempt = Instant::now();
-            }
-
-            if self.last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
-                self.renew_leases(now);
-                self.last_lease_renew = Instant::now();
-            }
-
-            std::thread::sleep(Duration::from_micros(50));
-        }
-    }
-
-    fn renew_leases(&mut self, now: u64) {
-        let shard_ids: Vec<FsShardId> = self.shards.keys().copied().collect();
-        for shard_id in shard_ids {
-            let lease_until = now.saturating_add(self.lease_ttl_ms);
-            match shard_table::acquire_shard_lease(
-                &self.coord,
-                shard_id,
-                self.id,
-                lease_until,
-                now,
-            ) {
-                Ok(rec) => {
-                    if let Some(engine) = self.shards.get_mut(&shard_id) {
-                        engine.lease_epoch = rec.lease_epoch;
-                    }
-                }
-                Err(_) => {
-                    self.shards.remove(&shard_id);
-                }
-            }
-        }
-    }
-
-    fn ensure_shard(&mut self, shard_id: FsShardId, now: u64) -> Result<(), FsError> {
-        if !self.shards.contains_key(&shard_id) {
-            let map = self.coord.get_map()?;
-            let shards = shard_table::load_shard_table(&map);
-            let Some(rec) = shards.get(&shard_id) else {
-                return Err(FsError::InvalidState(format!("shard {shard_id} missing")));
-            };
-            if rec.state == shard_table::ShardState::Dissolved {
-                return Err(FsError::InvalidState(format!(
-                    "shard {shard_id} is dissolved"
-                )));
-            }
-            let lease_until = now.saturating_add(self.lease_ttl_ms);
-            let engine = ShardEngine::open_from_store(
-                shard_id,
-                self.id,
-                lease_until,
-                now,
-                &self.coord,
-                &self.store,
-            )?;
-            self.shards.insert(shard_id, engine);
-        }
-        Ok(())
-    }
-
-    fn complete(&mut self, peer_key: u64, request_id: u64, reply: Reply, now: u64) {
-        self.events.clear();
-        let _ = self.session.complete_by_key(
-            peer_key,
-            request_id,
-            HandlerOutcome::Reply(reply),
-            now,
-            &mut self.events,
-        );
-    }
-
-    fn handle_incoming(&mut self, req: IncomingReq, now: u64) {
-        match req {
-            IncomingReq::Status {
-                peer_key,
-                request_id,
-            } => {
-                let status = LfsStatus {
-                    node_id: self.id,
-                    addr: self.local_addr.to_string(),
-                    owned_shards: self.shards.keys().copied().collect(),
-                };
-                match serde_json::to_vec(&status) {
-                    Ok(body) => self.complete(peer_key, request_id, Reply::ok(body), now),
-                    Err(e) => self.complete(
-                        peer_key,
-                        request_id,
-                        Reply::err_owned(CODE_FS_ERR, e.to_string()),
-                        now,
-                    ),
-                }
-            }
-            IncomingReq::Fs {
-                peer_key,
-                request_id,
-                payload,
-            } => {
-                let parsed: FsRequest = match serde_json::from_slice(&payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.complete(
-                            peer_key,
-                            request_id,
-                            Reply::err_owned(CODE_FS_ERR, format!("bad request json: {e}")),
-                            now,
-                        );
-                        return;
-                    }
-                };
-                let reply = match self.dispatch_fs(parsed, now) {
-                    Ok(resp) => match serde_json::to_vec(&resp) {
-                        Ok(body) => Reply::ok(body),
-                        Err(e) => Reply::err_owned(CODE_FS_ERR, e.to_string()),
-                    },
-                    Err(e @ FsError::Map(cnode::MapError::LeaseHeld { .. }))
-                    | Err(
-                        e @ FsError::Coord(crate::traits::CoordError::Map(
-                            cnode::MapError::LeaseHeld { .. },
-                        )),
-                    ) => Reply::err_owned(CODE_NOT_OWNER, e.to_string()),
-                    Err(e @ FsError::StaleLease(_)) => {
-                        Reply::err_owned(CODE_NOT_OWNER, e.to_string())
-                    }
-                    Err(FsError::InvalidState(msg)) if msg.contains("lease") => {
-                        Reply::err_owned(CODE_NOT_OWNER, msg)
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("held by node") || msg.contains("code=0x12") {
-                            Reply::err_owned(CODE_NOT_OWNER, msg)
-                        } else {
-                            Reply::err_owned(CODE_FS_ERR, msg)
-                        }
-                    }
-                };
-                self.complete(peer_key, request_id, reply, now);
-            }
-        }
-    }
-
-    fn dispatch_fs(&mut self, req: FsRequest, now: u64) -> Result<FsResponse, FsError> {
-        match req {
-            FsRequest::Lookup {
-                shard_id,
-                parent,
-                name,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get(&shard_id).expect("shard present");
-                let entry: Option<DirEntry> = engine.dir_entries.get(&(parent, name)).cloned();
-                Ok(FsResponse::Lookup(entry))
-            }
-            FsRequest::Stat { shard_id, inode } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get(&shard_id).expect("shard present");
-                Ok(FsResponse::Stat(engine.stat(inode)?.clone()))
-            }
-            FsRequest::Readdir { shard_id, dir } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get(&shard_id).expect("shard present");
-                Ok(FsResponse::Readdir(engine.readdir(dir)?))
-            }
-            FsRequest::Mkdir {
-                shard_id,
-                parent,
-                name,
-                meta,
-                settings,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let id = engine.mkdir(
-                    parent,
-                    &name,
-                    meta.uid,
-                    meta.gid,
-                    meta.mode,
-                    settings,
-                    now,
-                    &self.store,
-                )?;
-                Ok(FsResponse::Mkdir(id))
-            }
-            FsRequest::Create {
-                shard_id,
-                parent,
-                name,
-                meta,
-                now_ms: req_now,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let id = engine.create(
-                    parent,
-                    &name,
-                    meta.uid,
-                    meta.gid,
-                    meta.mode,
-                    None,
-                    req_now,
-                    &self.store,
-                )?;
-                Ok(FsResponse::Create(id))
-            }
-            FsRequest::Unlink {
-                shard_id,
-                parent,
-                name,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let inode = engine.lookup(parent, &name)?;
-                let chunks = engine
-                    .stat(inode)?
-                    .extents
-                    .iter()
-                    .map(|e| e.chunk_id)
-                    .collect();
-                let _ = engine.unlink(parent, &name, &self.store)?;
-                Ok(FsResponse::Unlink(chunks))
-            }
-            FsRequest::Rmdir {
-                shard_id,
-                parent,
-                name,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let _ = engine.rmdir(parent, &name, &self.store)?;
-                Ok(FsResponse::Rmdir)
-            }
-            FsRequest::Rename {
-                shard_id,
-                old_parent,
-                old_name,
-                new_parent,
-                new_name,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let replaced_extents = engine.rename(
-                    old_parent,
-                    &old_name,
-                    new_parent,
-                    &new_name,
-                    now,
-                    &self.store,
-                )?;
-                Ok(FsResponse::Rename(replaced_extents))
-            }
-            FsRequest::SetPerms {
-                shard_id,
-                inode,
-                uid,
-                gid,
-                mode,
-                mtime_ms,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.set_perms(inode, uid, gid, mode as u16, mtime_ms, &self.store)?;
-                Ok(FsResponse::SetPerms)
-            }
-            FsRequest::SetDirSettings {
-                shard_id,
-                dir,
-                settings,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.set_dir_settings(dir, settings, now, &self.store)?;
-                Ok(FsResponse::SetDirSettings)
-            }
-            FsRequest::GetDirSettings { shard_id, dir } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get(&shard_id).expect("shard present");
-                Ok(FsResponse::GetDirSettings(engine.get_dir_settings(dir)?))
-            }
-            FsRequest::CommitRollingAppend {
-                shard_id,
-                inode,
-                extent,
-                mtime_ms,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let _ = engine.commit_rolling_append(inode, extent, mtime_ms, &self.store)?;
-                Ok(FsResponse::CommitRollingAppend)
-            }
-            FsRequest::CommitTailAppend {
-                shard_id,
-                inode,
-                new_size,
-                mtime_ms,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let cur = engine.stat(inode)?.meta.size;
-                let added = new_size.saturating_sub(cur);
-                let _ = engine.commit_tail_append(inode, cur, added, mtime_ms, &self.store)?;
-                Ok(FsResponse::CommitTailAppend)
-            }
-            FsRequest::SealFile {
-                shard_id,
-                inode,
-                mtime_ms,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.seal_file(inode, mtime_ms, &self.store)?;
-                Ok(FsResponse::SealFile)
-            }
-            FsRequest::ReplaceExtents {
-                shard_id,
-                inode,
-                expected_extents_len,
-                new_extents,
-                now_ms: req_now,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let old_extents = engine.replace_extents(
-                    inode,
-                    expected_extents_len,
-                    new_extents,
-                    req_now,
-                    &self.store,
-                )?;
-                Ok(FsResponse::ReplaceExtents(old_extents))
-            }
-            FsRequest::Checkpoint { shard_id } => {
-                let ckpt_chunk = self.next_chunk_id();
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)?;
-                Ok(FsResponse::Checkpoint(ckpt_chunk))
-            }
-            FsRequest::SplitSubtree {
-                shard_id,
-                parent,
-                name,
-                child_shard_id,
-            } => {
-                let child_ckpt = self.next_chunk_id();
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let _ = engine.split_subtree(
-                    parent,
-                    &name,
-                    child_shard_id,
-                    child_ckpt,
-                    &self.coord,
-                    &self.store,
-                )?;
-                Ok(FsResponse::SplitSubtree)
-            }
-            FsRequest::PrepareMerge {
-                shard_id,
-                parent_shard_id,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                let snap = engine.prepare_merge(parent_shard_id, &self.coord)?;
-                Ok(FsResponse::PrepareMerge(snap.into()))
-            }
-            FsRequest::CompleteMerge {
-                shard_id,
-                parent,
-                name,
-                snapshot,
-            } => {
-                self.ensure_shard(shard_id, now)?;
-                let engine = self.shards.get_mut(&shard_id).expect("shard present");
-                engine.complete_merge(
-                    parent,
-                    &name,
-                    snapshot.into(),
-                    &self.coord,
-                    &self.store,
-                )?;
-                Ok(FsResponse::CompleteMerge)
-            }
-        }
+    /// Spawn a server from an already-constructed `LfsServer`.
+    pub fn start(self) -> io::Result<LfsHandle> {
+        Self::spawn(self.config)
     }
 }
 

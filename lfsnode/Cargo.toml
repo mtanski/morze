@@ -9,10 +9,15 @@ description = "Sans-IO low-level distributed filesystem metadata shard engine fo
 clap = { version = "4", features = ["derive"] }
 cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 crc32fast = "1"
+libc = "0.2"
 morze-cnode-client = { path = "../client/cnode" }
+morze-lfs-proto = { path = "../proto/lfsnode" }
 morze-log = { path = "../blocks/log" }
 morze-lsm = { path = "../blocks/lsm" }
 morze-snode-client = { path = "../client/snode" }
+prost = "0.11"
+reactor = { path = "../reactor" }
+rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shinkansen = { path = "../shinkansen" }
