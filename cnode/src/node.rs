@@ -721,13 +721,42 @@ impl CnodeServer {
                             }
                         }
                         CnodeCommand::AcquireLease {
+                            key,
                             lease_until_ms,
                             now_ms: cmd_now_ms,
                             ..
                         } => {
+                            if key.is_empty() {
+                                self.complete(
+                                    peer_key,
+                                    request_id,
+                                    Reply::err_owned(
+                                        CODE_INVALID_REQ,
+                                        "lease key must not be empty".to_string(),
+                                    ),
+                                    now_ms,
+                                );
+                                continue;
+                            }
                             *cmd_now_ms = now_ms;
                             if *lease_until_ms > max_lease {
                                 *lease_until_ms = max_lease;
+                            }
+                        }
+                        CnodeCommand::KvTxn { ops, .. } => {
+                            if ops.iter().any(|op| {
+                                matches!(op, morze_cnode_proto::KvOp::Put { key, .. } if key.is_empty())
+                            }) {
+                                self.complete(
+                                    peer_key,
+                                    request_id,
+                                    Reply::err_owned(
+                                        CODE_INVALID_REQ,
+                                        "kv key must not be empty".to_string(),
+                                    ),
+                                    now_ms,
+                                );
+                                continue;
                             }
                         }
                         _ => {}

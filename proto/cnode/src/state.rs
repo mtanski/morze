@@ -232,8 +232,26 @@ impl CnodeState {
                 pg_id,
                 devices,
             } => {
-                if !self.map.pools.contains_key(&pool_id) {
-                    return Err(MapError::PoolNotFound(pool_id));
+                let pool = self
+                    .map
+                    .pools
+                    .get(&pool_id)
+                    .ok_or(MapError::PoolNotFound(pool_id))?;
+                if pg_id >= pool.pg_count {
+                    return Err(MapError::InvalidPgCount(pg_id));
+                }
+                for &dev_id in &devices {
+                    if !self
+                        .map
+                        .nodes
+                        .values()
+                        .any(|n| n.devices.contains_key(&dev_id))
+                    {
+                        return Err(MapError::DeviceNotFound {
+                            node_id: 0,
+                            device_id: dev_id,
+                        });
+                    }
                 }
                 delta
                     .upsert_acting_overrides
