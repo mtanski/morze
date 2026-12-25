@@ -49,6 +49,7 @@ impl MemDisk {
             assert_eq!(wf.dev_off % PAGE_SIZE as u64, 0);
             assert_eq!(wf.data.len() % PAGE_SIZE, 0);
             self.write_at(wf.dev_off, &wf.data);
+            mdb.commit_wal_flush(wf.seq);
         }
     }
 
@@ -235,6 +236,7 @@ fn crash_torn_wal_tail_ignored() {
     // Corrupt a byte inside the payload.
     torn[30] ^= 0xFF;
     disk.write_at(wf3.dev_off, &torn);
+    mdb.commit_wal_flush(wf3.seq);
 
     let mut recovered = disk.recover(64).unwrap();
     assert_eq!(fetch_get(&mut recovered, &disk, b"a"), Some(b"1".to_vec()));

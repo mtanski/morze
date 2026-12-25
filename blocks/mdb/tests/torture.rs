@@ -189,11 +189,13 @@ fn torture_50k_differential_fuzz_with_flushes_reopens_and_invariants() {
         if step % 250 == 249 {
             if let Some(wf) = mdb.prepare_wal_flush() {
                 disk.write_at(wf.dev_off, &wf.data);
+                mdb.commit_wal_flush(wf.seq);
             }
         }
         if step % 1_000 == 999 {
             if let Some(wf) = mdb.prepare_wal_flush() {
                 disk.write_at(wf.dev_off, &wf.data);
+                mdb.commit_wal_flush(wf.seq);
             }
             if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
                 for (off, data) in &cf.page_writes {
@@ -213,6 +215,7 @@ fn torture_50k_differential_fuzz_with_flushes_reopens_and_invariants() {
     // Final flush + reopen + exhaustive verification of the whole key space.
     if let Some(wf) = mdb.prepare_wal_flush() {
         disk.write_at(wf.dev_off, &wf.data);
+        mdb.commit_wal_flush(wf.seq);
     }
     if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
         for (off, data) in &cf.page_writes {
@@ -253,6 +256,7 @@ fn torture_random_torn_wal_partial_cow_and_bitflip_detection() {
         }
         if let Some(wf) = mdb.prepare_wal_flush() {
             disk.write_at(wf.dev_off, &wf.data);
+            mdb.commit_wal_flush(wf.seq);
         }
         if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
             for (off, data) in &cf.page_writes {
@@ -272,6 +276,7 @@ fn torture_random_torn_wal_partial_cow_and_bitflip_detection() {
         }
         if let Some(wf) = mdb.prepare_wal_flush() {
             disk.write_at(wf.dev_off, &wf.data);
+            mdb.commit_wal_flush(wf.seq);
         }
 
         // Torn WAL batch at an arbitrary byte offset inside the frame.
@@ -281,6 +286,7 @@ fn torture_random_torn_wal_partial_cow_and_bitflip_detection() {
         let cut = (rng.range((torn_buf.len() - 1) as u64) + 1) as usize;
         torn_buf[cut] ^= 0x5A;
         disk.write_at(torn_wf.dev_off, &torn_buf);
+        mdb.commit_wal_flush(torn_wf.seq);
 
         // Partial CoW flush: write only a subset of pages, never flip manifest.
         let mut snapshot = disk.buf.clone();
@@ -341,6 +347,7 @@ fn torture_tight_cache_eviction_mixed_workload() {
     }
     if let Some(wf) = mdb.prepare_wal_flush() {
         disk.write_at(wf.dev_off, &wf.data);
+        mdb.commit_wal_flush(wf.seq);
     }
     if let Some(cf) = mdb.prepare_cow_flush().unwrap() {
         for (off, data) in &cf.page_writes {
@@ -372,6 +379,7 @@ fn torture_tight_cache_eviction_mixed_workload() {
         if step % 150 == 149 {
             if let Some(wf) = tight.prepare_wal_flush() {
                 disk.write_at(wf.dev_off, &wf.data);
+                tight.commit_wal_flush(wf.seq);
             }
             if let Some(cf) = tight.prepare_cow_flush().unwrap() {
                 for (off, data) in &cf.page_writes {

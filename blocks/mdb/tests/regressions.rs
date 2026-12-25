@@ -220,6 +220,7 @@ fn p0_08_prepare_wal_flush_rejects_oversized_and_uncheckpointed_overlap() {
     let wf1 = mdb.prepare_wal_flush().unwrap();
     assert_eq!(wf1.dev_off, disk.layout.wal_offset);
     disk.write_at(wf1.dev_off, &wf1.data);
+    mdb.commit_wal_flush(wf1.seq);
     disk.apply_cow_flush(&mut mdb);
 
     // Flush frames 2 (at 4 KiB), 3 (at 8 KiB), 4 (wraps to 0).
@@ -232,6 +233,7 @@ fn p0_08_prepare_wal_flush_rejects_oversized_and_uncheckpointed_overlap() {
         let wf = mdb.prepare_wal_flush().expect("ring should have room");
         assert_eq!(wf.dev_off, disk.layout.wal_offset + exp_off);
         disk.write_at(wf.dev_off, &wf.data);
+        mdb.commit_wal_flush(wf.seq);
     }
 
     // Frame 5 MUST be refused because ring is full of un-checkpointed frames.
@@ -256,6 +258,7 @@ fn p0_08_prepare_wal_flush_rejects_oversized_and_uncheckpointed_overlap() {
         .prepare_wal_flush()
         .expect("checkpoint should free WAL ring space");
     disk.write_at(wf6.dev_off, &wf6.data);
+    mdb.commit_wal_flush(wf6.seq);
 
     let mut rec2 = disk.recover(64).unwrap();
     assert_eq!(fetch_get(&mut rec2, &disk, b"w5"), Some(b"5".to_vec()));
@@ -329,6 +332,7 @@ fn p0_11_prepare_cow_flush_is_atomic_on_storage_full() {
         .prepare_wal_flush()
         .expect("pending_wal_ops must remain intact after failed prepare_cow_flush");
     disk.write_at(wf.dev_off, &wf.data);
+    mdb.commit_wal_flush(wf.seq);
 
     let mut recovered = disk.recover(16).unwrap();
     assert_eq!(fetch_get(&mut recovered, &disk, b"k1"), Some(b"v2".to_vec()));
@@ -399,4 +403,54 @@ fn p1_16_cow_alloc_skips_pages_present_in_cache() {
             "CoW flush must not allocate a page ID still present in cache"
         );
     }
+}
+
+#[test]
+fn p1_01_aborted_wal_flush_retries_without_sequence_gap() {
+    let mut disk = MemDisk::new(256 * 1024, (8 * PAGE_SIZE) as u64);
+    let mut mdb = Mdb::new(disk.layout, 64);
+
+    // Apply op 1 and commit it durably so we have seq=1 on disk.
+    mdb.put(b"k1", b"v1").unwrap();
+    let wf1 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf1.seq, 1);
+    disk.write_at(wf1.dev_off, &wf1.data);
+    mdb.commit_wal_flush(wf1.seq);
+
+    // Apply op 2, prepare WAL flush (seq=2), then simulate a write failure.
+    mdb.put(b"k2", b"v2").unwrap();
+    let wf2_fail = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf2_fail.seq, 2);
+    // While in flight, a second prepare_wal_flush must return None.
+    mdb.put(b"k3", b"v3").unwrap();
+    assert!(mdb.prepare_wal_flush().is_none());
+
+    // Abort wf2_fail; seq=2 ops (k2=v2) must be restored ahead of k3=v3.
+    mdb.abort_wal_flush(wf2_fail.seq);
+
+    // Apply another op (k4=v4), then prepare, write, and commit.
+    mdb.put(b"k4", b"v4").unwrap();
+    let wf2_retry = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(
+        wf2_retry.seq, 2,
+        "aborted WAL flush must retry with the exact same seq (no gap)"
+    );
+    assert_eq!(wf2_retry.dev_off, wf2_fail.dev_off);
+    disk.write_at(wf2_retry.dev_off, &wf2_retry.data);
+    mdb.commit_wal_flush(wf2_retry.seq);
+
+    // Next flush must use seq=3.
+    mdb.put(b"k5", b"v5").unwrap();
+    let wf3 = mdb.prepare_wal_flush().unwrap();
+    assert_eq!(wf3.seq, 3);
+    disk.write_at(wf3.dev_off, &wf3.data);
+    mdb.commit_wal_flush(wf3.seq);
+
+    // Recover and verify ALL ops survive without truncation.
+    let mut recovered = disk.recover(64).unwrap();
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k3"), Some(b"v3".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k4"), Some(b"v4".to_vec()));
+    assert_eq!(fetch_get(&mut recovered, &disk, b"k5"), Some(b"v5".to_vec()));
 }

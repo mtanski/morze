@@ -192,6 +192,12 @@ impl BitSet {
     }
 }
 
+struct InflightWal {
+    seq: u64,
+    new_write_off: u32,
+    ops: Vec<WalOp>,
+}
+
 /// Sans-IO CoW B+Tree + Delta WAL + Periodic Flush metadata engine.
 pub struct Mdb {
     layout: ShardLayout,
@@ -212,6 +218,7 @@ pub struct Mdb {
     wal_write_off: u32,
     wal_checkpoint_off: u32,
     pending_wal_ops: Vec<WalOp>,
+    inflight_wal: Option<InflightWal>,
 
     // Free-page tracking
     committed_pages: BitSet,
@@ -240,6 +247,7 @@ impl Mdb {
             wal_write_off: 0,
             wal_checkpoint_off: 0,
             pending_wal_ops: Vec::new(),
+            inflight_wal: None,
             committed_pages: BitSet::new(layout.page_count as usize),
             uncommitted_pages: FxHashSet::default(),
             pending_pages: FxHashSet::default(),
@@ -654,12 +662,16 @@ impl Mdb {
 
     /// Drains pending delta operations into a 4 KiB-aligned `MZWL` WAL write descriptor.
     ///
-    /// Returns `None` if there are no pending ops, if the encoded frame exceeds
-    /// `layout.wal_len`, or if writing the frame would overwrite un-checkpointed
-    /// WAL frames. In the refusal cases `pending_wal_ops` and sequence state are
-    /// left untouched.
+    /// Returns `None` if a WAL flush is already in flight, if there are no
+    /// pending ops, if the encoded frame exceeds `layout.wal_len`, or if
+    /// writing the frame would overwrite un-checkpointed WAL frames. In the
+    /// refusal cases `pending_wal_ops` and sequence state are left untouched.
+    ///
+    /// Two-phase: callers MUST follow up with either [`Self::commit_wal_flush`]
+    /// once the frame is durable on disk, or [`Self::abort_wal_flush`] on
+    /// write/sync failure.
     pub fn prepare_wal_flush(&mut self) -> Option<WalFlush> {
-        if self.pending_wal_ops.is_empty() {
+        if self.inflight_wal.is_some() || self.pending_wal_ops.is_empty() {
             return None;
         }
         let seq = self.next_wal_seq;
@@ -700,13 +712,48 @@ impl Mdb {
             return None;
         };
 
-        self.next_wal_seq = seq.saturating_add(1);
-        self.last_flushed_wal_seq = seq;
-        self.pending_wal_ops.clear();
-        self.wal_write_off = ((target_off + frame_len) % wal_len) as u32;
+        let new_write_off = ((target_off + frame_len) % wal_len) as u32;
+        let ops = std::mem::take(&mut self.pending_wal_ops);
+        self.inflight_wal = Some(InflightWal {
+            seq,
+            new_write_off,
+            ops,
+        });
 
         let dev_off = self.layout.wal_offset + target_off;
         Some(WalFlush { dev_off, data, seq })
+    }
+
+    /// Commits an in-flight WAL flush after its frame is durable on disk.
+    pub fn commit_wal_flush(&mut self, seq: u64) {
+        let Some(inflight) = self.inflight_wal.take() else {
+            return;
+        };
+        if inflight.seq != seq {
+            debug_assert_eq!(inflight.seq, seq);
+            self.inflight_wal = Some(inflight);
+            return;
+        }
+        self.next_wal_seq = seq.saturating_add(1);
+        self.last_flushed_wal_seq = seq;
+        self.wal_write_off = inflight.new_write_off;
+    }
+
+    /// Aborts an in-flight WAL flush on write/sync failure.
+    /// Restores the in-flight ops ahead of any newly appended `pending_wal_ops`
+    /// and leaves sequence/offset state unchanged so the next flush retries
+    /// with the exact same `seq` (zero sequence gap).
+    pub fn abort_wal_flush(&mut self, seq: u64) {
+        let Some(mut inflight) = self.inflight_wal.take() else {
+            return;
+        };
+        if inflight.seq != seq {
+            debug_assert_eq!(inflight.seq, seq);
+            self.inflight_wal = Some(inflight);
+            return;
+        }
+        inflight.ops.append(&mut self.pending_wal_ops);
+        self.pending_wal_ops = inflight.ops;
     }
 
     /// Prepares a CoW checkpoint flush.
