@@ -615,7 +615,7 @@ impl LaneExtentStore {
         } else if data.len() == 65536 {
             self.buf_pool_64k.acquire(65536)
         } else {
-            AlignedBuf::uninit(data.len())
+            unsafe { AlignedBuf::uninit(data.len()) }
         };
         abuf.as_mut_slice()[..data.len()].copy_from_slice(data);
         Arc::new(abuf)
@@ -666,7 +666,7 @@ impl LaneExtentStore {
                 } else if len == 65536 {
                     self.buf_pool_64k.acquire(65536)
                 } else {
-                    AlignedBuf::uninit(len)
+                    unsafe { AlignedBuf::uninit(len) }
                 };
                 abuf.as_mut_slice()[..len].copy_from_slice(&wf.data);
                 sh.wal_dirty = true;

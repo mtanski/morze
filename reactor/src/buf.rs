@@ -12,8 +12,9 @@
 //! only by the owning lane thread by reactor discipline, hence the
 //! `Send`/`Sync` impls below; no `Mutex` on the hot path.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::io;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -21,6 +22,8 @@ const RETURN_EMPTY: u32 = u32::MAX;
 
 pub struct BufArena {
     inner: Arc<Inner>,
+    /// Confines `&BufArena` to its owning lane thread (`Send + !Sync`).
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 struct Inner {
@@ -272,6 +275,7 @@ impl BufArena {
                 return_head: AtomicU32::new(RETURN_EMPTY),
                 return_next,
             }),
+            _not_sync: PhantomData,
         })
     }
 
@@ -403,7 +407,7 @@ impl Buf {
 
     /// The only way the read view shrinks or grows; never clears.
     pub fn set_len(&mut self, used: usize) {
-        debug_assert!(used <= self.cap);
+        assert!(used <= self.cap, "Buf::set_len out of bounds: {used} > {}", self.cap);
         self.used = used;
     }
 
@@ -490,6 +494,14 @@ mod tests {
         assert_eq!(b.as_slice().len(), 16);
         assert_eq!(b.as_mut_slice().len(), BUF_LEN);
         assert_eq!(b.cap(), BUF_LEN);
+    }
+
+    #[test]
+    #[should_panic(expected = "Buf::set_len out of bounds")]
+    fn set_len_panics_on_oob() {
+        let arena = BufArena::new(PREFIX_LEN, N_BUFS, BUF_LEN).unwrap();
+        let mut b = arena.alloc().unwrap();
+        b.set_len(BUF_LEN + 1);
     }
 
     #[test]

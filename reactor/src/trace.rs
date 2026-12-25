@@ -16,7 +16,6 @@
 //! LIVE process: `level` turns classes on, `scope_mask`/`scope_val`
 //! narrow recording to one request id (`(rid & mask) == val`).
 
-use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Event classes, ordered so that "level N" enables classes 0..=N.
@@ -76,7 +75,7 @@ pub struct Rec {
 /// only lets a `&TraceRing` reach a dumper thread (or another
 /// session-side site) without a lock.
 pub struct TraceRing {
-    buf: UnsafeCell<Box<[Rec]>>,
+    buf: Box<[[AtomicU64; 4]]>,
     mask: u64,
     cap: u64,
     /// Sequence counter; index = cursor & mask. Monotonic, never
@@ -93,33 +92,14 @@ pub struct TraceRing {
     pub scope_val: AtomicU64,
 }
 
-// SAFETY: one lane thread owns the ring by reactor discipline (the
-// session and its bearer are driven from exactly one thread; cursor
-// and the record slots are written only there), the same discipline
-// `BufArena::Inner` documents in `buf`. Sync lets a dump thread call
-// `iter` racing the writer (torn records acceptable, documented on
-// the struct); `level`/`scope_*` are atomics. No impl grants a
-// second writer.
-unsafe impl Sync for TraceRing {}
-
 impl TraceRing {
     pub fn new(lane: u8, capacity_pow2: u32) -> Self {
         let cap = 1u64 << capacity_pow2;
         Self {
-            buf: UnsafeCell::new(
-                vec![
-                    Rec {
-                        ev: 0,
-                        lane: 0,
-                        _r: [0; 2],
-                        rid: 0,
-                        a: 0,
-                        b: 0,
-                    };
-                    cap as usize
-                ]
+            buf: (0..cap as usize)
+                .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+                .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            ),
             mask: cap - 1,
             cap,
             cursor: AtomicU64::new(0),
@@ -170,33 +150,41 @@ impl TraceRing {
             return;
         }
         let cur = self.cursor.load(Ordering::Relaxed);
-        // SAFETY: the owning lane thread is the only writer (struct
-        // comment); cur & mask indexes inside the ring.
-        unsafe {
-            (*self.buf.get())[(cur & self.mask) as usize] = Rec {
-                ev: ev as u8,
-                lane: self.lane,
-                _r: [0; 2],
-                rid,
-                a,
-                b,
-            };
-        }
+        let slot = &self.buf[(cur & self.mask) as usize];
+        let head = (ev as u64) | ((self.lane as u64) << 8);
+        slot[0].store(head, Ordering::Relaxed);
+        slot[1].store(rid, Ordering::Relaxed);
+        slot[2].store(a, Ordering::Relaxed);
+        slot[3].store(b, Ordering::Relaxed);
         self.cursor.store(cur.wrapping_add(1), Ordering::Release);
     }
 
     /// Oldest live record to newest, as (absolute sequence, record),
-    /// insertion order. RACES the lane's plain stores (struct
-    /// comment): a record under the writer's pen may be torn.
+    /// insertion order. Atomic relaxed loads make cross-thread reads
+    /// race-free (a record under the writer's pen may still be torn
+    /// across its four words, which is acceptable for diagnostics).
     pub fn iter(&self) -> impl Iterator<Item = (u64, Rec)> + '_ {
         let cur = self.cursor.load(Ordering::Acquire);
         let start = cur - self.cap.min(cur);
-        let buf = self.buf.get();
+        let buf = &self.buf;
         let mask = self.mask;
         (start..cur).map(move |seq| {
-            // SAFETY: read-only racing the lane's plain stores, as
-            // documented on the struct.
-            (seq, unsafe { (*buf)[(seq & mask) as usize] })
+            let slot = &buf[(seq & mask) as usize];
+            let head = slot[0].load(Ordering::Relaxed);
+            let rid = slot[1].load(Ordering::Relaxed);
+            let a = slot[2].load(Ordering::Relaxed);
+            let b = slot[3].load(Ordering::Relaxed);
+            (
+                seq,
+                Rec {
+                    ev: head as u8,
+                    lane: (head >> 8) as u8,
+                    _r: [0; 2],
+                    rid,
+                    a,
+                    b,
+                },
+            )
         })
     }
 

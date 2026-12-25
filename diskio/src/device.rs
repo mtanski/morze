@@ -231,7 +231,8 @@ impl AlignedBufPool {
                 return buf;
             }
         }
-        let mut buf = AlignedBuf::uninit(len);
+        // SAFETY: callers fill the buffer (e.g. via O_DIRECT read) before reading.
+        let mut buf = unsafe { AlignedBuf::uninit(len) };
         if len == self.slot_size {
             buf.pool = Some(Arc::clone(self));
         }
@@ -271,7 +272,11 @@ impl AlignedBuf {
     /// kernel fills every byte before the completion is handed
     /// out (and completion length-checks first), so the memset
     /// pass of `zeroed` is pure waste on the read path.
-    pub fn uninit(len: usize) -> Self {
+    ///
+    /// # Safety
+    /// The caller must initialize every byte that is subsequently read
+    /// (for example, via a successful `O_DIRECT` read covering that range).
+    pub unsafe fn uninit(len: usize) -> Self {
         let layout =
             std::alloc::Layout::from_size_align(len.max(1), ALIGN as usize).expect("aligned layout");
         // SAFETY: allocation only; contents are written by the
@@ -279,6 +284,13 @@ impl AlignedBuf {
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null(), "aligned allocation failed");
         Self { ptr, layout, pool: None }
+    }
+
+    /// Detach this buffer from any lane-local `AlignedBufPool` so that
+    /// dropping it on another thread frees it directly instead of touching
+    /// the pool's `UnsafeCell<Vec>`.
+    pub fn detach_pool(&mut self) {
+        self.pool = None;
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -338,6 +350,10 @@ pub struct AlignedOwner {
 
 impl AlignedOwner {
     pub fn new(buf: std::sync::Arc<AlignedBuf>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(
+            buf.pool.is_none(),
+            "AlignedBuf must be detached from its lane-local AlignedBufPool before wrapping in AlignedOwner"
+        );
         Self { buf, range }
     }
 }
@@ -1580,10 +1596,11 @@ impl DirectDev {
                 laneio::enters::global_count(laneio::enters::G_OWNED_SYNC, true);
                 state.ring.submit_and_wait(1)
             };
-            if waited.is_ok() {
-                state.pending_submit = false;
+            match waited {
+                Ok(_) => state.pending_submit = false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            waited?;
             Self::harvest_locked(state);
         }
     }
@@ -1596,16 +1613,22 @@ impl DirectDev {
         self.refuse_if_attached()?;
         let state = self.state_mut();
         if state.live != 0 {
-            let waited = {
-                // Standalone synchronous wait: counted in the
-                // global table (see `wait_for`).
-                laneio::enters::global_count(laneio::enters::G_OWNED_SYNC, true);
-                state.ring.submit_and_wait(1)
-            };
-            if waited.is_ok() {
-                state.pending_submit = false;
+            loop {
+                let waited = {
+                    // Standalone synchronous wait: counted in the
+                    // global table (see `wait_for`).
+                    laneio::enters::global_count(laneio::enters::G_OWNED_SYNC, true);
+                    state.ring.submit_and_wait(1)
+                };
+                match waited {
+                    Ok(_) => {
+                        state.pending_submit = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            waited?;
         }
         Self::harvest_locked(state);
         Ok(())
@@ -1875,6 +1898,7 @@ impl DirectDev {
         }
         let mut tokens = Vec::with_capacity(writes.len());
         let mut idx = 0;
+        let mut first_err: Option<io::Error> = None;
         while idx < writes.len() {
             let w = &writes[idx];
             debug_assert_eq!(w.offset % ALIGN, 0, "batch offset must be aligned");
@@ -1903,16 +1927,36 @@ impl DirectDev {
                     idx += 1;
                 }
                 Err((e, _)) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.harvest_more()?;
+                    if let Err(he) = self.harvest_more() {
+                        first_err = Some(he);
+                        break;
+                    }
                 }
-                Err((e, _)) => return Err(e),
+                Err((e, _)) => {
+                    first_err = Some(e);
+                    break;
+                }
             }
         }
         for t in tokens {
-            match self.wait_for(t)? {
-                DevCompletion::Write { result, .. } => result?,
-                _ => unreachable!("wait_for returns the token's own completion"),
+            match self.wait_for(t) {
+                Ok(DevCompletion::Write { result, .. }) => {
+                    if let Err(e) = result {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(_) => unreachable!("wait_for returns the token's own completion"),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         if matches!(
             self.flush_policy,
@@ -2727,7 +2771,7 @@ mod tests {
 
         // Queue one read and submit it once via the first poll boundary.
         let _tok = dev
-            .submit_read(0, AlignedBuf::uninit(4096))
+            .submit_read(0, unsafe { AlignedBuf::uninit(4096) })
             .map_err(|(e, _)| e)
             .unwrap();
         assert!(dev.poll_completions().is_empty());
@@ -2769,7 +2813,7 @@ mod tests {
         // WITHOUT consuming it (simulating SegReader having a completed read
         // sitting in `state.done` while `read_exact_at` runs).
         let token_a = direct
-            .submit_read(0, AlignedBuf::uninit(4096))
+            .submit_read(0, unsafe { AlignedBuf::uninit(4096) })
             .map_err(|(e, _)| e)
             .unwrap();
         direct.harvest_more().unwrap();
@@ -2780,7 +2824,7 @@ mod tests {
         // and `wait_for(token_b)` would return op A's 4K buffer instead of
         // op B's 8K buffer.
         let token_b = direct
-            .submit_read(4096, AlignedBuf::uninit(8192))
+            .submit_read(4096, unsafe { AlignedBuf::uninit(8192) })
             .map_err(|(e, _)| e)
             .unwrap();
         assert_ne!(token_a, token_b, "reused slab slot must carry a new generation");
@@ -3146,5 +3190,24 @@ mod tests {
 
         // Misaligned partition relative to 4 KiB LBS is rejected.
         assert!(PartitionBounds::parse_sysfs_values("1\n", "16384\n", "4096\n").is_err());
+    }
+
+    #[test]
+    fn aligned_owner_off_lane_drop_does_not_touch_pool() {
+        let pool = AlignedBufPool::new(4096, 4);
+        let mut buf = pool.acquire(4096);
+        buf.as_mut_slice().fill(0x5A);
+        buf.detach_pool();
+        let bytes = bytes::Bytes::from_owner(AlignedOwner::new(Arc::new(buf), 0..16));
+        std::thread::spawn(move || {
+            assert!(bytes.iter().all(|&b| b == 0x5A));
+            drop(bytes);
+        })
+        .join()
+        .unwrap();
+        // Because the buffer was detached before wrapping in AlignedOwner,
+        // dropping it on another thread freed it directly instead of pushing
+        // onto the lane-local freelist.
+        assert_eq!(unsafe { (*pool.free.get()).len() }, 0);
     }
 }

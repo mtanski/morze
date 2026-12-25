@@ -160,10 +160,9 @@ impl FixedReadPool {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid fixed read pool layout")
         })?;
 
-        // SAFETY: `total > 0` and `PAGE_ALIGN` is a power of two. Contents are
-        // uninitialized until filled by `O_DIRECT` reads; `register_buffers`
-        // pins the pages once at registration time.
-        let ptr = unsafe { alloc::alloc(layout) };
+        // SAFETY: `total > 0` and `PAGE_ALIGN` is a power of two. Zeroed so
+        // no uninitialized memory is ever exposed before `O_DIRECT` fills it.
+        let ptr = unsafe { alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
@@ -219,10 +218,9 @@ impl FixedReadPool {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid fixed read pool layout")
         })?;
 
-        // SAFETY: `total > 0` and `PAGE_ALIGN` is a power of two. Contents are
-        // uninitialized until filled by `O_DIRECT` reads; `register_buffers`
-        // pins the pages once at registration time.
-        let ptr = unsafe { alloc::alloc(layout) };
+        // SAFETY: `total > 0` and `PAGE_ALIGN` is a power of two. Zeroed so
+        // no uninitialized memory is ever exposed before `O_DIRECT` fills it.
+        let ptr = unsafe { alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
