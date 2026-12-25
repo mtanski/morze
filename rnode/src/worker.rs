@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use cnode::placement::{chunk_pg, rank_drives};
 use cnode::{
-    ChunkId, ClusterMap, CnodeCommand, DeviceId, DeviceState, NodeId, NodeState, PgId, PoolId,
-    ProtectionSpec,
+    ChunkId, ChunkIdAllocator, ChunkIdRange, ChunkKind, ClusterMap, CnodeCommand, DeviceId,
+    DeviceState, NodeId, NodeState, PgId, PoolId, ProtectionSpec,
 };
 use morze_ec::{parse_shard_header, reconstruct_missing_shards, EcCodec, EcError, RsCodec};
 
@@ -100,6 +100,7 @@ pub struct RepairWorker {
     pub worker_id: NodeId,
     pub pool_filter: Option<PoolId>,
     pub supports_ec: bool,
+    pub chunk_alloc: ChunkIdAllocator,
 }
 
 impl RepairWorker {
@@ -108,6 +109,7 @@ impl RepairWorker {
             worker_id,
             pool_filter: None,
             supports_ec: false,
+            chunk_alloc: ChunkIdAllocator::new(ChunkKind::RepairStaging),
         }
     }
 
@@ -119,6 +121,23 @@ impl RepairWorker {
     pub fn with_ec(mut self, supports_ec: bool) -> Self {
         self.supports_ec = supports_ec;
         self
+    }
+
+    /// Override the worker's [`ChunkIdAllocator`] (e.g., for `ColdPack` super-blocks
+    /// or deterministic tests).
+    pub fn with_chunk_alloc(mut self, chunk_alloc: ChunkIdAllocator) -> Self {
+        self.chunk_alloc = chunk_alloc;
+        self
+    }
+
+    /// Allocate a single tagged [`ChunkId`] in O(1) time with zero RPCs.
+    pub fn alloc_chunk_id(&mut self) -> ChunkId {
+        self.chunk_alloc.alloc()
+    }
+
+    /// Reserve a contiguous bulk batch of tagged [`ChunkId`]s in O(1) time with zero RPCs.
+    pub fn alloc_chunk_range(&mut self, count: u64) -> ChunkIdRange {
+        self.chunk_alloc.alloc_range(count)
     }
 
     /// Runs a single repair step: claims the top priority job, repairs it, verifies,
@@ -889,5 +908,35 @@ mod tests {
         let entry = coord.kv_get(&job_key("pg-1-0")).unwrap().unwrap();
         let job: RepairJob = crate::codec::decode_repair_job(&entry.value).unwrap();
         assert_eq!(job.status, RepairStatus::InProgress);
+    }
+
+    #[test]
+    fn worker_allocates_tagged_collision_free_bulk_chunk_ranges() {
+        let mut w1 = RepairWorker::new(1);
+        let mut w2 = RepairWorker::new(2).with_chunk_alloc(
+            ChunkIdAllocator::new(ChunkKind::ColdPack).with_placement_set(9),
+        );
+
+        let single = w1.alloc_chunk_id();
+        assert_eq!(cnode::chunk_kind(single), ChunkKind::RepairStaging);
+        assert_eq!(cnode::chunk_placement_set_hint(single), 0);
+
+        let r1: Vec<ChunkId> = w1.alloc_chunk_range(512).collect();
+        let r2: Vec<ChunkId> = w2.alloc_chunk_range(512).collect();
+        assert_eq!(r1.len(), 512);
+        assert_eq!(r2.len(), 512);
+
+        let mut seen = HashSet::new();
+        assert!(seen.insert(single));
+        for id in r1 {
+            assert_eq!(cnode::chunk_kind(id), ChunkKind::RepairStaging);
+            assert!(seen.insert(id));
+        }
+        for id in r2 {
+            assert_eq!(cnode::chunk_kind(id), ChunkKind::ColdPack);
+            assert_eq!(cnode::chunk_placement_set_hint(id), 9);
+            assert!(seen.insert(id));
+        }
+        assert_eq!(seen.len(), 1 + 512 + 512);
     }
 }

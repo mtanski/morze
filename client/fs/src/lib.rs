@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{CnodeCommand, PoolId, ProtectionSpec};
 use cnode::wire::Anchor;
-use cnode::{ChunkId, KvOp};
+use cnode::{ChunkId, ChunkIdAllocator, ChunkIdRange, ChunkKind, KvOp};
 use lfsnode::model::{
     AppendCommitMode, DirEntry, DirSettings, FileExtent, FsProtectionSpec, Inode, InodeMeta,
     ResolvedDirSettings, WriteMode,
@@ -443,8 +443,7 @@ pub struct FsClient {
     shard_owners: BTreeMap<FsShardId, SocketAddr>,
     sessions: BTreeMap<SocketAddr, Session<BatchIoUring>>,
     timeout_ms: u64,
-    chunk_seq: u64,
-    chunk_prefix: u128,
+    chunk_alloc: ChunkIdAllocator,
     next_req_id: u64,
 }
 
@@ -456,24 +455,6 @@ fn seed_next_req_id() -> u64 {
     let pid = std::process::id() as u64;
     let id = (nanos << 16) ^ pid;
     if id == 0 { 1 } else { id }
-}
-
-fn random_chunk_prefix() -> u128 {
-    let mut buf = [0u8; 10];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = std::io::Read::read_exact(&mut f, &mut buf);
-    }
-    if buf.iter().all(|&b| b == 0) {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(1);
-        let fallback = (nanos.max(1)) ^ ((std::process::id() as u128) << 64);
-        buf.copy_from_slice(&fallback.to_le_bytes()[..10]);
-    }
-    let mut wide = [0u8; 16];
-    wide[6..16].copy_from_slice(&buf);
-    u128::from_le_bytes(wide)
 }
 
 impl FsClient {
@@ -490,8 +471,7 @@ impl FsClient {
             shard_owners: BTreeMap::new(),
             sessions: BTreeMap::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
-            chunk_seq: 1,
-            chunk_prefix: random_chunk_prefix(),
+            chunk_alloc: ChunkIdAllocator::new(ChunkKind::DataExtent),
             next_req_id: seed_next_req_id(),
         };
         let _ = client.discover_nodes();
@@ -520,9 +500,12 @@ impl FsClient {
     }
 
     fn next_chunk_id(&mut self) -> ChunkId {
-        let seq = self.chunk_seq;
-        self.chunk_seq = self.chunk_seq.wrapping_add(1);
-        self.chunk_prefix | ((seq as u128) & 0xFFFF_FFFF_FFFF)
+        self.chunk_alloc.alloc()
+    }
+
+    /// Reserve a contiguous bulk batch of [`ChunkId`]s in O(1) time with zero RPCs.
+    pub fn alloc_chunk_range(&mut self, count: u64) -> ChunkIdRange {
+        self.chunk_alloc.alloc_range(count)
     }
 
     fn next_req_id(&mut self) -> u64 {
