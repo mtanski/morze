@@ -211,12 +211,13 @@ fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
     };
 
     // Writer 1 opens at t=1_000 with TTL=5_000 (expires at t=6_000).
+    let t0 = now_ms();
     let mut w1 = LogWriter::open(
         "wal-main",
         101,
         cfg.clone(),
-        5_000,
-        1_000,
+        500,
+        t0,
         &mut manifest_store,
         &mut chunk_store,
     )
@@ -271,7 +272,8 @@ fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
         assert_eq!(rec.payload, expected[i]);
     }
 
-    // Writer 2 takes over after lease expiry (t=10_000 > 6_000), sealing writer 1's active segment.
+    // Writer 2 takes over after lease expiry, sealing writer 1's active segment.
+    std::thread::sleep(Duration::from_millis(650));
     let mut w2_manifest =
         CnodeManifestStore::from_anchor(&cluster.anchor).expect("w2 manifest store");
     let mut w2_chunks =
@@ -281,7 +283,7 @@ fn e2e_layer1_cnode_snode_log_fencing_and_trim() {
         202,
         cfg,
         5_000,
-        10_000,
+        now_ms(),
         &mut w2_manifest,
         &mut w2_chunks,
     )
