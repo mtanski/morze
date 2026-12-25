@@ -470,10 +470,13 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
             Err(e) => return Err(e),
         }
 
-        let lease_epoch = coord
-            .lease_get(&lkey)?
-            .map(|l| l.lease_epoch)
-            .unwrap_or(0);
+        let Some(lease) = coord.lease_get(&lkey)? else {
+            continue;
+        };
+        if lease.owner != Some(worker_id) {
+            continue;
+        }
+        let lease_epoch = lease.lease_epoch;
 
         job.status = RepairStatus::InProgress;
         job.assigned_worker = Some(worker_id);
