@@ -71,7 +71,9 @@ morze_integration_test(
     name = "e2e_ec_reencode",
     srcs = ["tests/e2e_ec_reencode.rs"],
     aliases = _FS_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _FS_TEST_DEPS,
 )
 
@@ -79,7 +81,9 @@ morze_integration_test(
     name = "e2e_fs",
     srcs = ["tests/e2e_fs.rs"],
     aliases = _FS_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _FS_TEST_DEPS,
 )
 
@@ -87,6 +91,8 @@ morze_integration_test(
     name = "e2e_log_layer2",
     srcs = ["tests/e2e_log_layer2.rs"],
     aliases = _FS_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _FS_TEST_DEPS,
 )

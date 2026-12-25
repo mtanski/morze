@@ -10,16 +10,28 @@ go_library(
     ],
     cdeps = ["//client/lang/ffi:morze_ffi_cc"],
     cgo = True,
-    importpath = "morze",
+    importpath = "morze/client/lang/go",
     visibility = ["//visibility:public"],
 )
 
 go_test(
     name = "morze_test",
     srcs = ["morze_test.go"],
-    embed = [":morze"],
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     tags = [
         "integration",
         "manual",
     ],
+    deps = [":morze"],
 )

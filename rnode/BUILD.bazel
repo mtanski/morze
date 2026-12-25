@@ -48,7 +48,7 @@ rust_library(
     ),
     aliases = _RNODE_ALIASES,
     edition = "2021",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
     deps = _RNODE_DEPS,
 )
 
@@ -64,7 +64,7 @@ rust_test(
     name = "rnode_unit_test",
     aliases = _RNODE_TEST_ALIASES,
     crate = ":rnode_lib",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
     deps = _RNODE_DEV_DEPS,
 )
 
@@ -74,6 +74,7 @@ morze_integration_test(
     aliases = _RNODE_TEST_ALIASES,
     data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = [":rnode_lib"] + _RNODE_DEPS + _RNODE_DEV_DEPS,
 )
 

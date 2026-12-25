@@ -22,7 +22,7 @@ rust_library(
     },
     crate_features = ["clients"],
     crate_name = "morze_log",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
     deps = [
         ":log_manifest_capnp",
         "//client/cnode",
@@ -38,7 +38,7 @@ rust_library(
 rust_test(
     name = "morze_log_unit_test",
     crate = ":log",
-    rustc_flags = ["--cfg=bazel", "--check-cfg=cfg(bazel)"],
+    rustc_flags = ["--cfg=bazel"],
 )
 
 rust_test(
@@ -60,6 +60,8 @@ morze_integration_test(
         "//cnode:cnode_lib": "cnode_server",
         "//proto/cnode": "cnode",
     },
+    data = ["//snode:snode"],
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = [
         ":log",
         "//client/cnode",

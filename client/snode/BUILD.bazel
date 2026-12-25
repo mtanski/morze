@@ -55,7 +55,9 @@ morze_integration_test(
     name = "async_client",
     srcs = ["tests/async_client.rs"],
     aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _SNODE_TEST_DEPS,
 )
 
@@ -63,7 +65,9 @@ morze_integration_test(
     name = "e2e_ec",
     srcs = ["tests/e2e_ec.rs"],
     aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _SNODE_TEST_DEPS,
 )
 
@@ -71,7 +75,9 @@ morze_integration_test(
     name = "e2e_extent_durable",
     srcs = ["tests/e2e_extent_durable.rs"],
     aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
     edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
     deps = _SNODE_TEST_DEPS,
 )
 
@@ -79,6 +85,14 @@ morze_integration_test(
     name = "e2e_replicated",
     srcs = ["tests/e2e_replicated.rs"],
     aliases = _SNODE_TEST_ALIASES,
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//snode:snode",
+    ],
     edition = "2021",
+    env = {
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     deps = _SNODE_TEST_DEPS,
 )

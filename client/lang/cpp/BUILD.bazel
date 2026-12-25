@@ -27,6 +27,18 @@ cc_test(
         "-std=c++20",
         "-fno-exceptions",
     ],
+    data = [
+        "//client/morze-ctl:morze-ctl",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_CTL_BIN": "$(rootpath //client/morze-ctl:morze-ctl)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     tags = [
         "integration",
         "manual",
