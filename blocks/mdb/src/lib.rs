@@ -565,7 +565,7 @@ impl Mdb {
                         let new = key.len() + val.len();
                         new as isize - old as isize
                     }
-                    Err(_) => (key.len() + val.len() + 4) as isize,
+                    Err(_) => (key.len() + val.len() + 6) as isize,
                 };
                 let projected = (Page::leaf_body_bytes(entries) as isize + delta).max(0) as usize;
                 projected > PAGE_BODY_CAPACITY && entries.len() >= 1

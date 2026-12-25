@@ -979,3 +979,33 @@ fn deterministic_seeded_fuzz_mdb_oracle() {
         );
     }
 }
+
+#[test]
+fn leaf_split_boundary_4073_4074_bytes_prepares_cow_flush_cleanly() {
+    // PAGE_BODY_CAPACITY is 4072. An insert that would bring leaf_body_bytes to
+    // 4073 or 4074 must split (with the 6-byte klen+vlen header per entry) so
+    // prepare_cow_flush never fails with "leaf page overflow".
+    for target_total in [4073usize, 4074usize] {
+        let layout = ShardLayout::from_region(128 * 4096, 64 * 4096).unwrap();
+        let mut mdb = Mdb::new(layout, 32);
+
+        // Entry 1: 6 + 1 + 2000 = 2007 bytes
+        mdb.put(b"a", &vec![1u8; 2000]).unwrap();
+        // Entry 2: 6 + 1 + 2000 = 2007 bytes -> total 4014 bytes
+        mdb.put(b"b", &vec![2u8; 2000]).unwrap();
+        // Entry 3: 6 + 1 + val_len = target_total - 4014
+        let val_len = target_total - 4014 - 7;
+        mdb.put(b"c", &vec![3u8; val_len]).unwrap();
+
+        let cf = mdb
+            .prepare_cow_flush()
+            .unwrap_or_else(|e| panic!("target_total={target_total}: prepare_cow_flush failed: {e}"));
+        assert!(cf.is_some(), "target_total={target_total}: expected dirty flush");
+        let cf = cf.unwrap();
+        mdb.complete_cow_flush(cf.new_checkpoint_seq);
+
+        assert!(matches!(mdb.get(b"a"), GetResult::Hit(Some(v)) if v.len() == 2000));
+        assert!(matches!(mdb.get(b"b"), GetResult::Hit(Some(v)) if v.len() == 2000));
+        assert!(matches!(mdb.get(b"c"), GetResult::Hit(Some(v)) if v.len() == val_len));
+    }
+}

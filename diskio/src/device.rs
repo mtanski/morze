@@ -205,17 +205,21 @@ pub struct BatchWrite<'a> {
 /// Safety: shared-nothing lane-owned state; `acquire` and `recycle` must
 /// run on the owning lane thread.
 pub struct AlignedBufPool {
+    owner: std::thread::ThreadId,
     slot_size: usize,
     max_cached: usize,
     free: std::cell::UnsafeCell<Vec<AlignedBuf>>,
 }
 
 // SAFETY: one pool instance is owned per lane thread and only accessed there.
+// `recycle` checks `owner` before touching `free`, so cross-thread drops
+// deallocate directly without accessing the `UnsafeCell`.
 unsafe impl Sync for AlignedBufPool {}
 
 impl AlignedBufPool {
     pub fn new(slot_size: usize, max_cached: usize) -> Arc<Self> {
         Arc::new(Self {
+            owner: std::thread::current().id(),
             slot_size,
             max_cached,
             free: std::cell::UnsafeCell::new(Vec::with_capacity(max_cached.min(64))),
@@ -231,8 +235,9 @@ impl AlignedBufPool {
                 return buf;
             }
         }
-        // SAFETY: callers fill the buffer (e.g. via O_DIRECT read) before reading.
-        let mut buf = unsafe { AlignedBuf::uninit(len) };
+        // Zero on cold-miss so `&mut [u8]` over a pooled `AlignedBuf` is never
+        // uninitialized UB; warm hits reuse already-zeroed/written pages.
+        let mut buf = AlignedBuf::zeroed(len);
         if len == self.slot_size {
             buf.pool = Some(Arc::clone(self));
         }
@@ -241,10 +246,10 @@ impl AlignedBufPool {
 
     fn recycle(&self, mut buf: AlignedBuf) {
         buf.pool = None;
-        if buf.layout.size() != self.slot_size {
+        if buf.layout.size() != self.slot_size || std::thread::current().id() != self.owner {
             return;
         }
-        // SAFETY: lane-local freelist; single-threaded access per lane.
+        // SAFETY: verified current thread is `self.owner`.
         let free = unsafe { &mut *self.free.get() };
         if free.len() < self.max_cached {
             free.push(buf);
@@ -350,7 +355,7 @@ pub struct AlignedOwner {
 
 impl AlignedOwner {
     pub fn new(buf: std::sync::Arc<AlignedBuf>, range: std::ops::Range<usize>) -> Self {
-        debug_assert!(
+        assert!(
             buf.pool.is_none(),
             "AlignedBuf must be detached from its lane-local AlignedBufPool before wrapping in AlignedOwner"
         );
@@ -565,6 +570,26 @@ struct DevState {
     /// fell back to `opcode::Read` (no pool registered, `want >
     /// slot_size`, or pool exhausted).
     read_fixed_fallback_ops: u64,
+}
+
+impl Drop for DevState {
+    fn drop(&mut self) {
+        // In attached mode, the shared lane ring outlives this device.
+        // If ops are still in flight when DevState is dropped, leak their
+        // buffers rather than freeing memory under active kernel DMA.
+        if self.source.is_some() && self.live > 0 {
+            for slot in self.inflight.drain(..) {
+                if let Some((_, inflight)) = slot {
+                    match inflight {
+                        Inflight::Write { _buf, .. } => std::mem::forget(_buf),
+                        Inflight::Read { buf, .. } => std::mem::forget(buf),
+                        Inflight::ReadFixed { lease, .. } => std::mem::forget(lease),
+                        Inflight::WriteBorrowed { .. } | Inflight::Sync => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Inflight {
@@ -1842,6 +1867,40 @@ impl DirectDev {
         }
     }
 
+    /// Best-effort `AsyncCancel` + drain for standalone `WriteBorrowed` tokens
+    /// so we never return (and drop the caller's buffer) while kernel DMA is active.
+    fn cancel_and_drain_tokens(&self, tokens: &[u64]) {
+        let state = self.state_mut();
+        if state.source.is_some() || state.live == 0 {
+            return;
+        }
+        for &tok in tokens {
+            let still_done = state.done.iter().any(|c| c.token() == tok);
+            if still_done {
+                continue;
+            }
+            let cancel = opcode::AsyncCancel::new(tok).build().user_data(0);
+            unsafe {
+                let _ = state.ring.submission().push(&cancel);
+            }
+        }
+        let _ = state.ring.submit();
+        Self::harvest_locked(state);
+        for &tok in tokens {
+            while !state.done.iter().any(|c| c.token() == tok) && state.live > 0 {
+                match state.ring.submit_and_wait(1) {
+                    Ok(_) => {
+                        state.pending_submit = false;
+                        Self::harvest_locked(state);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        state.done.retain(|c| !tokens.contains(&c.token()));
+    }
+
     fn write_all_sync(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         // Attached mode refusal first (see `read_exact_at`).
         self.refuse_if_attached()?;
@@ -1877,7 +1936,14 @@ impl DirectDev {
                 Err((e, _)) => return Err(e),
             }
         };
-        match self.wait_for(token)? {
+        let comp = match self.wait_for(token) {
+            Ok(c) => c,
+            Err(e) => {
+                self.cancel_and_drain_tokens(&[token]);
+                return Err(e);
+            }
+        };
+        match comp {
             DevCompletion::Write { result, .. } => result?,
             _ => unreachable!("wait_for returns the token's own completion"),
         }
@@ -1938,6 +2004,7 @@ impl DirectDev {
                 }
             }
         }
+        let mut pending_cancel: Vec<u64> = Vec::new();
         for t in tokens {
             match self.wait_for(t) {
                 Ok(DevCompletion::Write { result, .. }) => {
@@ -1949,11 +2016,15 @@ impl DirectDev {
                 }
                 Ok(_) => unreachable!("wait_for returns the token's own completion"),
                 Err(e) => {
+                    pending_cancel.push(t);
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
             }
+        }
+        if !pending_cancel.is_empty() {
+            self.cancel_and_drain_tokens(&pending_cancel);
         }
         if let Some(e) = first_err {
             return Err(e);
