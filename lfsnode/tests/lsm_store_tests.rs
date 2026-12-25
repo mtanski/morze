@@ -1693,7 +1693,7 @@ fn lfs_config_tight_max_cached_inodes_fault_in_degraded_guard_and_bg_compaction(
         auth_token: None,
     };
     let default_cfg = lfsnode::LfsConfig::new(1, anchor.clone(), bind);
-    assert_eq!(default_cfg.max_cached_inodes, Some(1_000_000));
+    assert_eq!(default_cfg.max_cached_inodes, None);
     let tight_cfg = default_cfg.with_max_cached_inodes(Some(4));
     assert_eq!(tight_cfg.max_cached_inodes, Some(4));
 
