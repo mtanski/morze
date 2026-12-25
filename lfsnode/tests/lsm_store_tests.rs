@@ -841,7 +841,7 @@ fn fsck_deep_sst_checks_and_layer2_log_protection() {
             compares: vec![],
             ops: vec![cnode::KvOp::Put {
                 key: "fs/logs/audit".into(),
-                value: lfsnode::disk_codec::encode_log_manifest_packed(&log_manifest).unwrap(),
+                value: morze_log::codec::encode_manifest(&log_manifest).unwrap(),
                 lease_key: None,
             }],
         })
