@@ -872,7 +872,7 @@ fn process_batch(
             true
         }
     } else {
-        true
+        false
     };
 
     let n = batch.len() as u64;

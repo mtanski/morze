@@ -708,8 +708,19 @@ impl Drop for FiberHttpServer {
             }
         }
 
-        // All in-flight Recv/Send ops have been canceled and reaped; it is now
-        // safe to close remaining fds and let `self.conns` drop the fibers.
+        // Any remaining `pending_tokens` timed out before cancel completions arrived;
+        // leak those fibers so their stacks are never returned to PooledStack
+        // while an in-flight kernel SQE could still write into them.
+        if !pending_tokens.is_empty() {
+            for token in pending_tokens {
+                if let Some(slot) = self.conns.remove(&token) {
+                    std::mem::forget(slot.fiber);
+                }
+            }
+        }
+
+        // All reaped Recv/Send ops are done; close remaining fds and let
+        // `self.conns` drop the remaining fibers.
         for fd in close_fds {
             // SAFETY: `fd` is owned by this server and no in-flight SQE
             // references it (either reaped above or never submitted).
@@ -728,7 +739,6 @@ mod tests {
     use laneio::Ring;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -747,7 +757,6 @@ mod tests {
             .expect("set timeout");
         let (server_stream, _) = listener.accept().expect("accept");
         let server_fd: OwnedFd = server_stream.into();
-        let raw_fd = server_fd.as_raw_fd();
 
         let listen_owned: OwnedFd = listener.into();
         let mut srv =
@@ -767,10 +776,5 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = client.read(&mut buf).expect("peer read after server drop");
         assert_eq!(n, 0, "expected EOF after FiberHttpServer drop");
-
-        // The raw fd should no longer be open (wait: avoid racing fd reuse in
-        // parallel tests by checking only that `drop` returned cleanly and peer
-        // got EOF, and if we check fcntl keep it soft).
-        let _ = raw_fd;
     }
 }

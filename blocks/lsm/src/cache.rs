@@ -327,7 +327,7 @@ impl<K: Copy + Eq + Hash> GenericBlockCache<K> {
             node.block = Some(block);
             node.bytes = block_bytes;
             node.freq = node.freq.saturating_add(1).min(MAX_FREQ);
-            while self.needs_eviction(0) {
+            while self.needs_eviction(0, 0) {
                 if !self.evict_one() {
                     break;
                 }
@@ -339,7 +339,7 @@ impl<K: Copy + Eq + Hash> GenericBlockCache<K> {
             return;
         }
 
-        while self.needs_eviction(block_bytes) {
+        while self.needs_eviction(1, block_bytes) {
             if !self.evict_one() {
                 break;
             }
@@ -379,12 +379,8 @@ impl<K: Copy + Eq + Hash> GenericBlockCache<K> {
     }
 
     #[inline]
-    fn needs_eviction(&self, incoming_bytes: usize) -> bool {
-        let over_blocks = if incoming_bytes > 0 {
-            self.map.len() >= self.max_blocks
-        } else {
-            self.map.len() > self.max_blocks
-        };
+    fn needs_eviction(&self, incoming_blocks: usize, incoming_bytes: usize) -> bool {
+        let over_blocks = self.map.len().saturating_add(incoming_blocks) > self.max_blocks;
         let over_bytes = self.max_bytes > 0
             && self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes;
         (over_blocks || over_bytes) && (self.small_len > 0 || self.main_len > 0)
@@ -898,5 +894,20 @@ mod tests {
         assert!(mc.get(3).is_none());
         assert!(mc.get(4).is_some());
         assert!(mc.current_bytes() <= 300);
+    }
+
+    #[test]
+    fn block_limit_enforced_with_zero_incoming_bytes() {
+        let max_blocks = 4;
+        let mut cache = BlockCache::new(max_blocks);
+        for i in 0..max_blocks as u64 {
+            cache.insert((1, i * 4096), dummy_block(i));
+        }
+        assert_eq!(cache.len(), max_blocks);
+        assert!(cache.needs_eviction(1, 0));
+        assert!(!cache.needs_eviction(0, 0));
+
+        cache.insert((1, max_blocks as u64 * 4096), dummy_block(max_blocks as u64));
+        assert_eq!(cache.len(), max_blocks);
     }
 }

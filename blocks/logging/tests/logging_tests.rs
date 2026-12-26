@@ -169,7 +169,8 @@ fn burst_drop_is_non_blocking() {
     assert_eq!(sys.dropped_count(), dropped_local);
 
     sys.shutdown();
-    assert_eq!(sys.written_count() + sys.dropped_count(), 1000);
+    assert_eq!(sys.drained_count() + sys.dropped_count(), 1000);
+    assert_eq!(sys.written_count(), 0);
 }
 
 #[test]
