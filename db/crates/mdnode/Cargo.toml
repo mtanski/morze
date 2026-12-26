@@ -31,4 +31,5 @@ thiserror.workspace = true
 rtrb.workspace = true
 
 [dev-dependencies]
+morzedb-client = { path = "../client" }
 morzedb-fsck = { path = "../fsck" }

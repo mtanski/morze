@@ -377,7 +377,7 @@ fn split_crash_matrix_recovery() {
     // Case B: crash AFTER apply_split -> children + shared ref_count = 2 authoritative,
     // zero lost or duplicate keys.
     {
-        let s0 = ShardZero::new();
+        let s0 = ShardZero::load_or_new(&store).expect("load shard 0");
         s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 1);
         let shared_sst = 888u128;
         store.put_chunk(shared_sst, b"shared-sst-bytes".to_vec()).unwrap();

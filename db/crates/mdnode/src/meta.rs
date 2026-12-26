@@ -123,6 +123,8 @@ struct ShardZeroState {
     sys_shared_sst_refs: BTreeMap<u128, SharedSstRefRecord>,
     sys_ddl_history: Vec<DdlHistoryRecord>,
     log_manifests: BTreeMap<u64, LogManifestPointer>,
+    #[serde(skip)]
+    last_persisted_ptr: Option<Vec<u8>>,
 }
 
 /// Shared handle to `Shard 0` (`metadb_meta`) state.
@@ -182,8 +184,9 @@ impl ShardZero {
         let Some(data) = store.get_chunk(chunk_id)? else {
             return Err(format!("missing shard 0 snapshot chunk {chunk_id}"));
         };
-        let state: ShardZeroState =
+        let mut state: ShardZeroState =
             serde_json::from_slice(&data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
+        state.last_persisted_ptr = Some(ptr_bytes);
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
             route_gen: Arc::new(AtomicU64::new(1)),
@@ -193,16 +196,16 @@ impl ShardZero {
 
     /// Persist a snapshot of `Shard 0` into `ClusterMetaStore` and update `metadb/root_meta_shard`.
     pub fn save_snapshot(&self, store: &dyn ClusterMetaStore) -> Result<u128, String> {
-        let expected = store.get_root_meta_pointer()?;
-        let (bytes, next_gen, chunk_id) = {
+        let (expected, bytes, next_gen, chunk_id) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
+            let expected = st.last_persisted_ptr.clone();
             let next_gen = st.snapshot_gen.saturating_add(1);
             let mut copy = st.clone();
             copy.snapshot_gen = next_gen;
             let chunk_id = next_snapshot_chunk_id(self.snapshot_salt, next_gen);
             let bytes =
                 serde_json::to_vec(&copy).map_err(|e| format!("encode shard 0 snapshot: {e}"))?;
-            (bytes, next_gen, chunk_id)
+            (expected, bytes, next_gen, chunk_id)
         };
         store.put_chunk(chunk_id, bytes)?;
         let ptr = chunk_id.to_le_bytes();
@@ -220,8 +223,44 @@ impl ShardZero {
         {
             let mut st = self.inner.write().expect("shard 0 lock poisoned");
             st.snapshot_gen = st.snapshot_gen.max(next_gen);
+            st.last_persisted_ptr = Some(ptr.to_vec());
         }
         Ok(chunk_id)
+    }
+
+    /// Refresh `Shard 0` from `ClusterMetaStore` if a newer snapshot has been committed.
+    ///
+    /// Returns `Ok(true)` when the local in-memory state was replaced with a newer
+    /// remote snapshot, `Ok(false)` when no root pointer exists or the remote snapshot
+    /// is not newer than the local copy.
+    pub fn reload_from_store(&self, store: &dyn ClusterMetaStore) -> Result<bool, String> {
+        let Some(ptr_bytes) = store.get_root_meta_pointer()? else {
+            return Ok(false);
+        };
+        if ptr_bytes.len() < 16 {
+            return Err(format!(
+                "invalid shard 0 root pointer length: {} bytes (expected >= 16)",
+                ptr_bytes.len()
+            ));
+        }
+        let chunk_id = u128::from_le_bytes(ptr_bytes[..16].try_into().unwrap());
+        let Some(data) = store.get_chunk(chunk_id)? else {
+            return Err(format!("missing shard 0 snapshot chunk {chunk_id}"));
+        };
+        let mut remote: ShardZeroState =
+            serde_json::from_slice(&data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
+        let mut local = self.inner.write().expect("shard 0 lock poisoned");
+        if remote.snapshot_gen > local.snapshot_gen
+            || (remote.snapshot_gen == local.snapshot_gen
+                && remote.latest_route_epoch > local.latest_route_epoch)
+        {
+            remote.last_persisted_ptr = Some(ptr_bytes);
+            *local = remote;
+            drop(local);
+            self.route_gen.fetch_add(1, Ordering::Release);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Return `(routes, latest_route_epoch, has_more)` ordered by `(route_epoch, shard_id)` ascending.
@@ -695,9 +734,9 @@ impl ShardZeroLogManifestStore {
         store: &dyn ClusterMetaStore,
     ) -> Result<u128, String> {
         let updated_at_ms = now_ms();
-        let expected = store.get_root_meta_pointer()?;
-        let (bytes, next_gen, snap_chunk_id) = {
+        let (expected, bytes, next_gen, snap_chunk_id) = {
             let st = self.shard_zero.inner.read().expect("shard 0 lock poisoned");
+            let expected = st.last_persisted_ptr.clone();
             let next_gen = st.snapshot_gen.saturating_add(1);
             let mut copy = st.clone();
             copy.snapshot_gen = next_gen;
@@ -717,7 +756,7 @@ impl ShardZeroLogManifestStore {
                 next_snapshot_chunk_id(self.shard_zero.snapshot_salt, next_gen);
             let bytes =
                 serde_json::to_vec(&copy).map_err(|e| format!("encode shard 0 snapshot: {e}"))?;
-            (bytes, next_gen, snap_chunk_id)
+            (expected, bytes, next_gen, snap_chunk_id)
         };
         store.put_chunk(snap_chunk_id, bytes)?;
         let ptr = snap_chunk_id.to_le_bytes();
@@ -735,6 +774,7 @@ impl ShardZeroLogManifestStore {
         {
             let mut st = self.shard_zero.inner.write().expect("shard 0 lock poisoned");
             st.snapshot_gen = st.snapshot_gen.max(next_gen);
+            st.last_persisted_ptr = Some(ptr.to_vec());
             st.log_manifests.insert(
                 shard_id,
                 LogManifestPointer {

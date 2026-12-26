@@ -173,14 +173,19 @@ impl MdnodeServer {
 
         // Load or initialize Shard 0 metadata.
         let shard_zero = ShardZero::load_or_new(cluster_store.as_ref())?.with_node_id(cfg.node_id);
-        shard_zero.ensure_shard(
-            1,
-            1,
-            cfg.node_id,
-            &local_addr.to_string(),
-            lease_status.epoch(),
-        );
-        shard_zero.set_owner_lane(1, (1usize % cfg.lanes.max(1)) as u16);
+        if shard_zero.get_shard(1).is_none() {
+            shard_zero.ensure_shard(
+                1,
+                1,
+                cfg.node_id,
+                &local_addr.to_string(),
+                lease_status.epoch(),
+            );
+            shard_zero.set_owner_lane(1, (1usize % cfg.lanes.max(1)) as u16);
+            if shard_zero.save_snapshot(cluster_store.as_ref()).is_err() {
+                let _ = shard_zero.reload_from_store(cluster_store.as_ref());
+            }
+        }
 
         let stopping = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
@@ -278,6 +283,7 @@ impl MdnodeServer {
                 let mut pending_gc = PendingManifestGc::new(bg_grace_ms);
                 let mut temp_pins = initial_temp_pins;
                 let mut pins_dirty = false;
+                let mut shard_zero_dirty = false;
                 let mut last_failover_check = Instant::now();
 
                 while !bg_stop.load(Ordering::Acquire) {
@@ -285,6 +291,9 @@ impl MdnodeServer {
                     let ts_us = bg_start.elapsed().as_micros() as u64;
                     for cons in &mut bg_consumers {
                         while let Ok(job) = cons.pop() {
+                            if matches!(job, BgJob::ShardFlushed { .. }) {
+                                shard_zero_dirty = true;
+                            }
                             process_bg_job(
                                 bg_node_id,
                                 bg_pins_chunk_id,
@@ -298,6 +307,13 @@ impl MdnodeServer {
                             );
                             bg_count.fetch_add(1, Ordering::Relaxed);
                             did_work = true;
+                        }
+                    }
+                    if shard_zero_dirty {
+                        if bg_s0.save_snapshot(bg_store.as_ref()).is_ok() {
+                            shard_zero_dirty = false;
+                        } else if matches!(bg_s0.reload_from_store(bg_store.as_ref()), Ok(true)) {
+                            shard_zero_dirty = false;
                         }
                     }
                     if pins_dirty {
@@ -626,6 +642,7 @@ fn reconcile_dead_leases_with(
     if !lease_status.is_valid() {
         return Err("cannot reconcile dead leases: local host lease invalid".to_string());
     }
+    shard_zero.reload_from_store(cluster_store)?;
     let now = now_ms();
     let active_leases = cluster_store.list_leases(now)?;
     let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
@@ -710,6 +727,9 @@ fn reconcile_dead_leases_with(
             rec.owner_lane = owner_lane;
             claimed_all.push(rec);
         }
+    }
+    if !claimed_all.is_empty() {
+        shard_zero.save_snapshot(cluster_store)?;
     }
     Ok(claimed_all)
 }
