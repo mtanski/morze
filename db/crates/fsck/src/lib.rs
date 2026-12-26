@@ -11,9 +11,9 @@ use serde_json::Value;
 /// Consistency issue discovered while auditing a `morzedb` cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FsckIssue {
-    /// `metadb/root_meta_shard` pointer is absent in `ClusterMetaStore`.
+    /// `morzedb/<tenant_id>/root_meta_shard` pointer is absent in `ClusterMetaStore`.
     MissingRootMetaPointer,
-    /// `metadb/root_meta_shard` pointer or referenced `Shard 0` snapshot is invalid.
+    /// `morzedb/<tenant_id>/root_meta_shard` pointer or referenced `Shard 0` snapshot is invalid.
     CorruptRootMeta { err: String },
     /// Two active shards in the same table group have overlapping key ranges.
     OverlappingShards {
@@ -26,6 +26,13 @@ pub enum FsckIssue {
         group_id: u64,
         expected_low: Vec<u8>,
         actual_low: Vec<u8>,
+    },
+    /// Active shards in a table group do not cover the unbounded `-inf` or `+inf` boundary.
+    ShardRangeGap {
+        group_id: u64,
+        boundary: String,
+        shard_id: u64,
+        actual_key: Vec<u8>,
     },
     /// A shard points to a manifest chunk that does not exist in `ClusterMetaStore`.
     MissingManifestChunk { shard_id: u64, chunk_id: u128 },
@@ -510,6 +517,26 @@ fn audit_cluster_internal(
     // 3. Check contiguous non-overlapping [low_key, high_key) coverage per group_id.
     for (group_id, mut shards) in by_group {
         shards.sort_by(|a, b| a.low_key.cmp(&b.low_key).then(a.shard_id.cmp(&b.shard_id)));
+        if let Some(first) = shards.first() {
+            if !first.low_key.is_empty() {
+                report.issues.push(FsckIssue::ShardRangeGap {
+                    group_id,
+                    boundary: "-inf".to_string(),
+                    shard_id: first.shard_id,
+                    actual_key: first.low_key.clone(),
+                });
+            }
+        }
+        if let Some(last) = shards.last() {
+            if !last.high_key.is_empty() {
+                report.issues.push(FsckIssue::ShardRangeGap {
+                    group_id,
+                    boundary: "+inf".to_string(),
+                    shard_id: last.shard_id,
+                    actual_key: last.high_key.clone(),
+                });
+            }
+        }
         for pair in shards.windows(2) {
             let prev = &pair[0];
             let curr = &pair[1];

@@ -32,8 +32,28 @@ use crate::lane::{
 use crate::meta::{ShardRecord, ShardZero};
 use crate::outbox::TempPinTable;
 
-/// Reserved chunk ID storing the persisted `TempPinTable` (`MTP1`) for GC safety across restarts.
+/// Reserved chunk ID base tag for persisted `TempPinTable` (`MTP2`).
 pub const TEMP_PINS_CHUNK_ID: u128 = 0x4000_0000_0000_0000_0000_0000_0000_0001;
+
+/// Compute a deterministic, tenant- and node-namespaced chunk ID for the
+/// persisted `TempPinTable` (`MTP2`) so multiple `mdnode`s never collide.
+pub fn temp_pins_chunk_id(tenant_id: &str, node_id: u64) -> u128 {
+    // FNV-1a 64-bit hash over tenant_id bytes.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in tenant_id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    0x4000_0000_0000_0000_0000_0000_0000_0000u128
+        | (((h & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64)
+        | (node_id as u128)
+}
+
+#[derive(serde::Deserialize)]
+struct ShardSnapshotWalIds {
+    #[serde(default)]
+    wal_frame_chunk_ids: Vec<u128>,
+}
 
 struct ConnGuard(Arc<AtomicUsize>);
 
@@ -80,7 +100,7 @@ impl MdnodeServer {
         cluster_store: Arc<dyn ClusterMetaStore>,
         auth: LaneAuth,
     ) -> Result<Self, String> {
-        let cfg = cfg.normalized();
+        cfg.validate()?;
         let listener = TcpListener::bind(cfg.bind_addr)
             .map_err(|e| format!("failed to bind {}: {e}", cfg.bind_addr))?;
         let local_addr = listener
@@ -235,17 +255,18 @@ impl MdnodeServer {
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
         let bg_store = Arc::clone(&cluster_store);
-        let bg_s0 = shard_zero.clone();
         let bg_grace_ms = cfg.manifest_gc_grace_ms;
         let bg_node_id = cfg.node_id;
+        let bg_pins_chunk_id = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
         let mut bg_logger = lane_loggers.remove(0);
+        let initial_temp_pins = load_persisted_pins(bg_store.as_ref(), bg_pins_chunk_id)?;
 
         let bg_handle = thread::Builder::new()
             .name(format!("mdnode-bg-{}", cfg.node_id))
             .spawn(move || {
                 let bg_start = Instant::now();
                 let mut pending_gc = PendingManifestGc::new(bg_grace_ms);
-                let mut temp_pins = load_persisted_pins(bg_store.as_ref());
+                let mut temp_pins = initial_temp_pins;
                 let mut pins_dirty = false;
 
                 while !bg_stop.load(Ordering::Acquire) {
@@ -255,10 +276,10 @@ impl MdnodeServer {
                         while let Ok(job) = cons.pop() {
                             process_bg_job(
                                 bg_node_id,
+                                bg_pins_chunk_id,
                                 job,
                                 &mut pending_gc,
                                 bg_store.as_ref(),
-                                &bg_s0,
                                 &mut temp_pins,
                                 &mut pins_dirty,
                                 &mut bg_logger,
@@ -269,7 +290,7 @@ impl MdnodeServer {
                         }
                     }
                     if pins_dirty {
-                        if persist_pins(bg_store.as_ref(), &temp_pins).is_ok() {
+                        if persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins).is_ok() {
                             pins_dirty = false;
                         }
                     }
@@ -292,10 +313,10 @@ impl MdnodeServer {
                     while let Ok(job) = cons.pop() {
                         process_bg_job(
                             bg_node_id,
+                            bg_pins_chunk_id,
                             job,
                             &mut pending_gc,
                             bg_store.as_ref(),
-                            &bg_s0,
                             &mut temp_pins,
                             &mut pins_dirty,
                             &mut bg_logger,
@@ -305,7 +326,7 @@ impl MdnodeServer {
                     }
                 }
                 if pins_dirty {
-                    let _ = persist_pins(bg_store.as_ref(), &temp_pins);
+                    let _ = persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins);
                 }
                 drain_gc_with_pins(
                     &mut pending_gc,
@@ -477,30 +498,31 @@ impl MdnodeServer {
         let my_epoch = self.lease_status.epoch();
         let lane_count = self.cfg.lanes.max(1);
 
+        let all_shards: Vec<ShardRecord> = self
+            .shard_zero
+            .all_shard_ids()
+            .into_iter()
+            .filter_map(|sid| self.shard_zero.get_shard(sid))
+            .collect();
+
         let mut dead_nodes = BTreeSet::new();
-        for sid in self.shard_zero.all_shard_ids() {
-            if let Some(rec) = self.shard_zero.get_shard(sid) {
-                if rec.state != "split"
-                    && rec.owner_node_id != my_id
-                    && !live_nodes.contains(&rec.owner_node_id)
-                {
-                    dead_nodes.insert(rec.owner_node_id);
-                }
+        for rec in &all_shards {
+            if rec.state != "split"
+                && rec.owner_node_id != my_id
+                && !live_nodes.contains(&rec.owner_node_id)
+            {
+                dead_nodes.insert(rec.owner_node_id);
             }
         }
 
         let mut claimed_all = Vec::new();
         for dead_id in dead_nodes {
-            // Fence stale writers by sealing all active manifest/log chunks of the
-            // dead owner's shards BEFORE claiming ownership and serving writes.
-            let orphan_recs: Vec<ShardRecord> = self
-                .shard_zero
-                .all_shard_ids()
-                .into_iter()
-                .filter_map(|sid| self.shard_zero.get_shard(sid))
-                .filter(|rec| rec.state != "split" && rec.owner_node_id == dead_id)
-                .collect();
-            for rec in &orphan_recs {
+            // Fence stale writers by sealing all active manifest, log, and WAL
+            // frame chunks of the dead owner's shards BEFORE claiming ownership.
+            for rec in all_shards
+                .iter()
+                .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
+            {
                 for &cid in &[rec.manifest_chunk_id, rec.log_manifest_chunk_id] {
                     if cid == 0 {
                         continue;
@@ -514,6 +536,31 @@ impl MdnodeServer {
                         }
                     }
                 }
+                if rec.manifest_chunk_id != 0 {
+                    if let Ok(Some(bytes)) = self.cluster_store.get_chunk(rec.manifest_chunk_id) {
+                        if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
+                            for wal_cid in snap.wal_frame_chunk_ids {
+                                if wal_cid == 0 {
+                                    continue;
+                                }
+                                if let Err(e) = self.cluster_store.seal_chunk(wal_cid, my_epoch) {
+                                    if !e.to_ascii_lowercase().contains("not found") {
+                                        return Err(format!(
+                                            "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
+                                            rec.shard_id
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !self.lease_status.is_valid() {
+                return Err(
+                    "cannot claim orphaned shards: local host lease lost during seal".to_string(),
+                );
             }
 
             let claimed = self.shard_zero.claim_orphaned_shards(
@@ -571,15 +618,24 @@ impl Drop for MdnodeServer {
     }
 }
 
-fn load_persisted_pins(store: &dyn ClusterMetaStore) -> TempPinTable {
-    match store.get_chunk(TEMP_PINS_CHUNK_ID) {
-        Ok(Some(bytes)) => TempPinTable::deserialize(&bytes).unwrap_or_else(|_| TempPinTable::new()),
-        _ => TempPinTable::new(),
+fn load_persisted_pins(
+    store: &dyn ClusterMetaStore,
+    pins_chunk_id: u128,
+) -> Result<TempPinTable, String> {
+    match store.get_chunk(pins_chunk_id)? {
+        Some(bytes) => TempPinTable::deserialize(&bytes).map_err(|e| {
+            format!("corrupt persisted temp pin table at chunk {pins_chunk_id:#x}: {e}")
+        }),
+        None => Ok(TempPinTable::new()),
     }
 }
 
-fn persist_pins(store: &dyn ClusterMetaStore, pins: &TempPinTable) -> Result<(), String> {
-    store.put_chunk(TEMP_PINS_CHUNK_ID, pins.serialize())
+fn persist_pins(
+    store: &dyn ClusterMetaStore,
+    pins_chunk_id: u128,
+    pins: &TempPinTable,
+) -> Result<(), String> {
+    store.put_chunk(pins_chunk_id, pins.serialize())
 }
 
 fn drain_gc_with_pins(
@@ -619,10 +675,10 @@ fn drain_gc_with_pins(
 #[allow(clippy::too_many_arguments)]
 fn process_bg_job(
     _node_id: u64,
+    pins_chunk_id: u128,
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
     store: &dyn ClusterMetaStore,
-    shard_zero: &ShardZero,
     temp_pins: &mut TempPinTable,
     pins_dirty: &mut bool,
     logger: &mut morze_logging::LaneLogger,
@@ -673,10 +729,9 @@ fn process_bg_job(
         }
         BgJob::ShardFlushed {
             shard_id,
-            manifest_chunk_id,
+            manifest_chunk_id: _,
             size_bytes,
         } => {
-            shard_zero.update_shard_manifest(shard_id, manifest_chunk_id, size_bytes);
             logger.debug(
                 ts_us,
                 TAG_SEAL,
@@ -699,16 +754,16 @@ fn process_bg_job(
         }
         BgJob::TempPin {
             target_hash,
-            ttl_ms,
-            expires_at_ms: _,
+            ttl_ms: _,
+            expires_at_ms,
         } => {
             let now = now_ms();
-            if let Err(e) = temp_pins.pin(target_hash, ttl_ms, now) {
+            if let Err(e) = temp_pins.pin_until(target_hash, expires_at_ms, now) {
                 logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::Overloaded as i64, 0, &e);
                 return;
             }
             *pins_dirty = true;
-            if let Err(e) = persist_pins(store, temp_pins) {
+            if let Err(e) = persist_pins(store, pins_chunk_id, temp_pins) {
                 logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::IoError as i64, 0, &e);
             } else {
                 *pins_dirty = false;

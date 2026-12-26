@@ -337,10 +337,12 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
             };
         }
         // Index cursor: rowid is the last column in the index record.
-        if let Some(rec) = self.cached_record.as_ref() {
-            let vals = rec.get_values()?;
-            if let Some(ValueRef::Numeric(turso_core::Numeric::Integer(id))) = vals.last() {
-                return Ok(IOResult::Done(Some(*id)));
+        if self.binding.is_index {
+            if let Some(rec) = self.cached_record.as_ref() {
+                let vals = rec.get_values()?;
+                if let Some(ValueRef::Numeric(turso_core::Numeric::Integer(id))) = vals.last() {
+                    return Ok(IOResult::Done(Some(*id)));
+                }
             }
         }
         Ok(IOResult::Done(None))

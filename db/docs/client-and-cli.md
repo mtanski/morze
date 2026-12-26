@@ -27,7 +27,7 @@ via `syncRoutes`, automatically populating the router from `table_groups`.
 - `params![]` and `try_params![]` encode values implementing `ToSql`.
 - Supported `ToSql` types include `SqlValue`, `i64`, `i32`, `i16`, `u32`, `u64`
   (checked into `i64`), `f64`, `bool`, `&str`, `String`, `&[u8]`, `Vec<u8>`,
-  `[u8; 16]`, and `&[u8; 16]`.
+  `[u8; 16]`, `&[u8; 16]`, and `Option<T>`.
 - Query rows implement `FromSql` / `FromRow` for typed extraction.
 
 ### Single Statements, `exec_batch`, and Transactions
@@ -43,17 +43,20 @@ p.exec("INSERT INTO tenants (tenant_id, name) VALUES (?1, ?2)", params![1_i64, "
 let rows = p.query("SELECT tenant_id, name FROM tenants WHERE tenant_id = ?1", params![1_i64])?;
 
 // Atomic multi-statement batch
+let request_id = 1_u64;
 let batch = p.exec_batch(
-    &[
-        ("INSERT INTO tenants (tenant_id, name) VALUES (?1, ?2)", params![2_i64, "beta"]),
-        ("INSERT INTO tenants (tenant_id, name) VALUES (?1, ?2)", params![3_i64, "gamma"]),
+    vec![
+        ("INSERT INTO tenants (tenant_id, name) VALUES (?1, ?2)".to_string(), params![2_i64, "beta"]),
+        ("INSERT INTO tenants (tenant_id, name) VALUES (?1, ?2)".to_string(), params![3_i64, "gamma"]),
     ],
+    request_id,
 )?;
 
 // Batched tx() helper
-let mut tx = p.tx();
-tx.exec("UPDATE tenants SET name = ?1 WHERE tenant_id = ?2", params!["b2", 2_i64])?;
-tx.commit()?;
+p.tx(|tx| {
+    tx.exec("UPDATE tenants SET name = ?1 WHERE tenant_id = ?2", params!["b2", 2_i64])?;
+    Ok(())
+})?;
 
 // Interactive transaction with savepoints and rollback-on-drop
 let mut itx = p.begin_tx(Duration::from_secs(10))?;

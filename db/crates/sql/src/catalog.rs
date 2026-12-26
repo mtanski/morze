@@ -660,6 +660,14 @@ pub fn validate_split_key_for_group(
         return Ok(());
     }
 
+    let inlined_table_ids: Vec<u16> = tables
+        .iter()
+        .filter_map(|t| match t.placement {
+            TablePlacement::Inlined { table_id, .. } => Some(table_id),
+            TablePlacement::ColocatedCf { .. } => None,
+        })
+        .collect();
+
     for table in tables {
         let all_pk_cols: Vec<String> = table
             .partition_cols
@@ -697,13 +705,21 @@ pub fn validate_split_key_for_group(
         let num_split_cols = if pos == body.len() {
             part_cols_parsed
         } else {
-            // For interleaved tables, account for an optional 2-byte big-endian
-            // `table_id` between `partition_cols` and `clustering_cols`.
-            if matches!(table.placement, TablePlacement::Inlined { .. })
-                && body.len() >= pos + 2
-                && body[pos..pos + 2] == table.table_id.to_be_bytes()
-            {
-                pos += 2;
+            // For groups with interleaved tables, account for a 2-byte
+            // big-endian `table_id` between `partition_cols` and
+            // `clustering_cols` and skip non-matching tables so `ColocatedCf`
+            // and sibling `Inlined` tables do not fail decoding it as a column.
+            if body.len() >= pos + 2 {
+                let candidate_tid = u16::from_be_bytes([body[pos], body[pos + 1]]);
+                if inlined_table_ids.contains(&candidate_tid) {
+                    if !matches!(
+                        table.placement,
+                        TablePlacement::Inlined { table_id, .. } if table_id == candidate_tid
+                    ) {
+                        continue;
+                    }
+                    pos += 2;
+                }
             }
             if pos == body.len() {
                 part_cols_parsed

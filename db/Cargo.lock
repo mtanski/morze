@@ -1240,6 +1240,7 @@ dependencies = [
  "morze-lsm",
  "morze-metrics",
  "morze-snode-client",
+ "morzedb-fsck",
  "morzedb-proto",
  "morzedb-sql",
  "morzedb-turso-lsm",
@@ -1267,7 +1268,6 @@ version = "0.1.0"
 dependencies = [
  "morze-lsm",
  "morzedb-mdnode",
- "morzedb-turso-lsm",
  "thiserror",
 ]
 

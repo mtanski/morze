@@ -385,7 +385,7 @@ impl MdnodeConfig {
                 return Err(format!("duplicate cnode_peers entry: {peer}"));
             }
         }
-        if self.metrics_bind == Some(self.bind_addr) {
+        if self.bind_addr.port() != 0 && self.metrics_bind == Some(self.bind_addr) {
             return Err(format!(
                 "metrics_bind ({}) must not equal bind_addr ({})",
                 self.bind_addr, self.bind_addr

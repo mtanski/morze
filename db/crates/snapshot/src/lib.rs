@@ -68,7 +68,7 @@ pub struct SnapshotShard {
 /// Every manifest chunk and referenced SST chunk is pinned in [`TempPinTable`] at capture
 /// time so compaction and orphan GC cannot delete them until [`Self::release`] is called
 /// (or the pin TTL expires).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SnapshotHandle {
     pub group_id: u64,
     pub shards: Vec<SnapshotShard>,
@@ -184,9 +184,12 @@ impl SnapshotHandle {
     }
 
     /// Release all chunk pins held by this snapshot handle.
-    pub fn release(&self, pin_table: &mut TempPinTable) -> usize {
+    ///
+    /// Drains `self.pinned_chunks` so repeated calls are strictly idempotent
+    /// and can never decrement a live concurrent snapshot's refcount.
+    pub fn release(&mut self, pin_table: &mut TempPinTable) -> usize {
         let mut removed = 0usize;
-        for cid in &self.pinned_chunks {
+        for cid in self.pinned_chunks.drain(..) {
             if pin_table.unpin(&cid.to_le_bytes()) {
                 removed += 1;
             }

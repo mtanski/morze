@@ -19,8 +19,7 @@ use morze_auth::{
     Action, AllowAllAuth, AuthError, Authenticator, Authorizer, LaneAuthCache, Resource,
 };
 use morze_logging::{
-    LaneLogger, TAG_AUTH, TAG_COMPACT, TAG_GC, TAG_LEASE, TAG_OUTBOX, TAG_SEAL, TAG_SLOW_QUERY,
-    TAG_SPLIT,
+    LaneLogger, TAG_AUTH, TAG_COMPACT, TAG_LEASE, TAG_OUTBOX, TAG_SEAL, TAG_SLOW_QUERY, TAG_SPLIT,
 };
 use morze_lsm::{LsmConfig, LsmEngine};
 use morze_metrics::{LaneMetricsWriter, MetricDef};
@@ -903,18 +902,23 @@ impl LaneState {
         let mut drained = 0u32;
         let mut ok = true;
         if !st.lease_status.is_valid() {
-            return (0, true);
+            return (0, false);
         }
         let epoch = st.lease_status.epoch();
         for sid in shard_ids {
+            let mut manifest_cid = 0u128;
             if let Some(rec) = st.shard_zero.get_shard(sid) {
                 if rec.owner_node_id != st.node_id {
                     continue;
                 }
+                manifest_cid = rec.manifest_chunk_id;
             }
             match st.flush_shard(sid) {
                 Ok(()) => {
                     drained = drained.saturating_add(1);
+                    if let Some(rec) = st.shard_zero.get_shard(sid) {
+                        manifest_cid = rec.manifest_chunk_id;
+                    }
                     let wal_cids: Vec<u128> = st
                         .open_shards
                         .shards
@@ -922,6 +926,10 @@ impl LaneState {
                         .map(|s| s.wal_frame_chunk_ids.clone())
                         .unwrap_or_default();
                     let mut sealed_any = false;
+                    if manifest_cid != 0 && st.cluster_store.seal_chunk(manifest_cid, epoch).is_ok()
+                    {
+                        sealed_any = true;
+                    }
                     for wal_cid in wal_cids {
                         if st.cluster_store.seal_chunk(wal_cid, epoch).is_ok() {
                             sealed_any = true;
@@ -1507,10 +1515,11 @@ impl LaneInner {
         }
     }
 
-    fn shard_wal_frame_chunk_id(shard_id: u64, tx_seq: u64) -> u128 {
+    fn shard_wal_frame_chunk_id(shard_id: u64, node_id: u64, tx_seq: u64) -> u128 {
         0x3000_0000_0000_0000_0000_0000_0000_0000u128
-            | (((shard_id & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64)
-            | (tx_seq as u128)
+            | (((shard_id & 0xFFFF_FFFF) as u128) << 88)
+            | (((node_id & 0xFFFF_FFFF) as u128) << 56)
+            | ((tx_seq & 0x00FF_FFFF_FFFF_FFFF) as u128)
     }
 
     fn persist_wal_frame(
@@ -1540,7 +1549,7 @@ impl LaneInner {
             }],
         };
         let frame = encode_batch(&batch).map_err(|e| format!("encode MDBC v2 frame: {e}"))?;
-        let wal_chunk_id = Self::shard_wal_frame_chunk_id(shard_id, tx_seq);
+        let wal_chunk_id = Self::shard_wal_frame_chunk_id(shard_id, self.node_id, tx_seq);
         self.cluster_store.put_chunk(wal_chunk_id, frame)?;
         self.metrics.inc_counter(M_CTR_WAL_COMMITS);
         Ok(wal_chunk_id)
@@ -1557,19 +1566,48 @@ impl LaneInner {
                 serde_json::to_vec(&snap).map_err(|e| format!("encode shard {shard_id}: {e}"))?;
             (bytes, snap.approx_bytes)
         };
-        let next_gen = self
-            .shard_zero
-            .get_shard(shard_id)
+        let shard_meta = self.shard_zero.get_shard(shard_id);
+        if let Some(ref rec) = shard_meta {
+            if rec.owner_node_id != self.node_id {
+                return Err(format!(
+                    "shard {shard_id} flush fenced out: owned by node {}, not {}",
+                    rec.owner_node_id, self.node_id
+                ));
+            }
+        }
+        let next_gen = shard_meta
+            .as_ref()
             .map(|r| r.manifest_gen.saturating_add(1))
             .unwrap_or(1);
+        let expected_epoch = shard_meta.as_ref().map(|r| r.host_lease_epoch);
         let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen);
 
         if std::fs::create_dir_all(&self.data_dir).is_ok() {
             let _ = std::fs::write(self.shard_file_path(shard_id), &bytes);
         }
         self.cluster_store.put_chunk(chunk_id, bytes)?;
-        self.shard_zero
-            .update_shard_manifest(shard_id, chunk_id, size_bytes);
+        if let Some(epoch) = expected_epoch {
+            let updated = match self.shard_zero.update_shard_manifest_fenced(
+                shard_id,
+                self.node_id,
+                epoch,
+                chunk_id,
+                size_bytes,
+            ) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    let _ = self.cluster_store.delete_chunk(chunk_id);
+                    return Err(e);
+                }
+            };
+            if !updated {
+                let _ = self.cluster_store.delete_chunk(chunk_id);
+                return Err(format!(
+                    "shard {shard_id} manifest update fenced out (node {} epoch {epoch})",
+                    self.node_id
+                ));
+            }
+        }
         self.block_cache.record_access(chunk_id, size_bytes as usize);
         if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
             shard.dirty = false;
@@ -2629,13 +2667,15 @@ fn handle_split(
         match materialize_child(right_id, right_kv, &ddl_log, &sql_replay) {
             Ok(v) => v,
             Err(e) => {
+                let _ = st.cluster_store.delete_chunk(left_cid);
+                let _ = std::fs::remove_file(st.shard_file_path(left_id));
                 return rpc_err(
                     ErrorCode::IoError,
                     e,
                     parent_rec.route_epoch,
                     st.node_id,
                     st.owner_addr.clone(),
-                )
+                );
             }
         };
 
@@ -2681,20 +2721,20 @@ fn handle_split(
     ) {
         Ok(ep) => ep,
         Err(e) => {
+            let _ = st.cluster_store.delete_chunk(left_cid);
+            let _ = st.cluster_store.delete_chunk(right_cid);
+            let _ = std::fs::remove_file(st.shard_file_path(left_id));
+            let _ = std::fs::remove_file(st.shard_file_path(right_id));
             return rpc_err(
                 ErrorCode::InvalidArgument,
                 e,
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
-            )
+            );
         }
     };
 
-    st.shard_zero
-        .update_shard_manifest(left_id, left_cid, left_size);
-    st.shard_zero
-        .update_shard_manifest(right_id, right_cid, right_size);
     let cache_gen = st.shard_zero.route_gen();
     st.shard_route_cache.remove(&shard_id);
     if let Some(lr) = st.shard_zero.get_shard(left_id) {
@@ -2795,6 +2835,10 @@ fn handle_compact(
         .map(|r| r.manifest_gen)
         .unwrap_or(0);
     if manifest_gen_now != manifest_gen_before {
+        // Note: `flush_memtable_to_store` already committed `flushed_meta` into
+        // `shard.lsm`'s live L0 manifest, so keep the chunk intact rather than
+        // deleting a referenced SST.
+        st.next_sst_chunk_id = next_chunk_id;
         st.logger.warn(
             st.cached_ts_us,
             TAG_COMPACT,
@@ -2848,24 +2892,6 @@ fn handle_compact(
         cf_id,
         force_rewrite_clamped,
     });
-    if !report.deleted_chunks.is_empty() {
-        let obsolete_at_ms = now_ms();
-        for &cid in &report.deleted_chunks {
-            let _ = st.bg_tx.push(BgJob::GcManifests {
-                obsolete_chunk_id: Some(cid),
-                obsolete_at_ms,
-            });
-        }
-        st.logger.debug(
-            st.cached_ts_us,
-            TAG_GC,
-            0,
-            shard_id,
-            report.deleted_chunks.len() as i64,
-            0,
-            "compaction scheduled manifest gc",
-        );
-    }
     st.logger.info(
         st.cached_ts_us,
         TAG_COMPACT,

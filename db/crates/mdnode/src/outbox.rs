@@ -233,6 +233,43 @@ impl TempPinTable {
         Ok(entry.0)
     }
 
+    /// Pin `target_hash` until the exact `expires_at_ms` timestamp (clamped to
+    /// `now_ms + MAX_TEMP_PIN_TTL_MS`).
+    ///
+    /// Concurrent pins on the same key increment its refcount and extend its
+    /// expiry timestamp to `max(old, expires_at_ms)`. If an existing entry has
+    /// already expired at `now_ms`, its refcount resets to `1`.
+    pub fn pin_until(
+        &mut self,
+        target_hash: Vec<u8>,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let clamped_exp = expires_at_ms.min(now_ms.saturating_add(MAX_TEMP_PIN_TTL_MS));
+        if !self.pins.contains_key(&target_hash) && self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
+            self.reap_expired(now_ms);
+            if self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
+                return Err("temp pin table full of active pins".to_string());
+            }
+        }
+        let entry = self
+            .pins
+            .entry(target_hash)
+            .and_modify(|(exp, rc)| {
+                if *exp <= now_ms || *rc == 0 {
+                    *exp = clamped_exp;
+                    *rc = 1;
+                } else {
+                    if clamped_exp > *exp {
+                        *exp = clamped_exp;
+                    }
+                    *rc = rc.saturating_add(1);
+                }
+            })
+            .or_insert((clamped_exp, 1));
+        Ok(entry.0)
+    }
+
     /// Return `true` if `target_hash` is currently pinned and unexpired at `now_ms`.
     pub fn is_pinned(&self, target_hash: &[u8], now_ms: u64) -> bool {
         self.pins

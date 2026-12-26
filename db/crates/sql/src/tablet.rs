@@ -322,12 +322,21 @@ impl LocalTablet {
             .clone();
         let part_prefix = self.catalog.compute_partition_key(group, part_cols)?;
         let is_inlined = self.catalog.is_cf_inlined(group, meta.cf_id);
+        let strategy = self
+            .catalog
+            .get_group(group)
+            .map(|gm| gm.strategy)
+            .unwrap_or(ShardStrategy::None);
+        let hash_prefix_len = match strategy {
+            ShardStrategy::Hash => 8usize,
+            ShardStrategy::Range | ShardStrategy::None => 0usize,
+        };
         let target_id = meta.table_id;
 
         let mut rows = Vec::new();
         let mut seeks = 0usize;
 
-        let mut probe = if is_inlined {
+        let mut probe = if is_inlined && !part_prefix.is_empty() {
             let mut p = Vec::with_capacity(part_prefix.len() + 2);
             p.extend_from_slice(&part_prefix);
             p.extend_from_slice(&target_id.to_be_bytes());
@@ -350,23 +359,44 @@ impl LocalTablet {
                 break;
             }
             if is_inlined {
-                if k.len() < part_prefix.len() + 2 {
+                let tid_off = if !part_prefix.is_empty() {
+                    part_prefix.len()
+                } else {
+                    if k.len() < hash_prefix_len + 2 {
+                        probe = k;
+                        probe.push(0x00);
+                        continue;
+                    }
+                    let Ok(part_len) =
+                        encoded_key_prefix_len(&k[hash_prefix_len..], meta.partition_cols.len())
+                    else {
+                        probe = k;
+                        probe.push(0x00);
+                        continue;
+                    };
+                    hash_prefix_len + part_len
+                };
+                if k.len() < tid_off + 2 {
                     probe = k;
                     probe.push(0x00);
                     continue;
                 }
-                let found_id =
-                    u16::from_be_bytes([k[part_prefix.len()], k[part_prefix.len() + 1]]);
+                let found_id = u16::from_be_bytes([k[tid_off], k[tid_off + 1]]);
                 if found_id == target_id {
                     probe = k.clone();
                     probe.push(0x00);
                     rows.push((k, v));
                 } else if found_id < target_id {
-                    probe = Vec::with_capacity(part_prefix.len() + 2);
-                    probe.extend_from_slice(&part_prefix);
+                    probe = Vec::with_capacity(tid_off + 2);
+                    probe.extend_from_slice(&k[..tid_off]);
                     probe.extend_from_slice(&target_id.to_be_bytes());
-                } else {
+                } else if !part_prefix.is_empty() {
                     break;
+                } else {
+                    match morze_next_prefix(&k[..tid_off]) {
+                        Some(next) => probe = next,
+                        None => break,
+                    }
                 }
             } else {
                 probe = k.clone();
@@ -481,7 +511,7 @@ impl LocalTablet {
             }
         }
 
-        let left = LocalTablet {
+        let mut left = LocalTablet {
             config: self.config.clone(),
             lsm: LsmEngine::open(self.config.clone(), split.left),
             store: self.store.clone(),
@@ -491,7 +521,7 @@ impl LocalTablet {
             next_chunk_id: self.next_chunk_id.clone(),
             sql_db: None,
         };
-        let right = LocalTablet {
+        let mut right = LocalTablet {
             config: self.config.clone(),
             lsm: LsmEngine::open(self.config.clone(), split.right),
             store: self.store.clone(),
@@ -501,6 +531,10 @@ impl LocalTablet {
             next_chunk_id: self.next_chunk_id.clone(),
             sql_db: None,
         };
+        if self.sql_db.is_some() {
+            left.rehydrate_sql_db()?;
+            right.rehydrate_sql_db()?;
+        }
         Ok((left, right, shared_chunk_ids))
     }
 
@@ -549,16 +583,34 @@ impl LocalTablet {
                     results.push(ExecResult::Ok);
                 }
                 MorzeStmt::DropTable(dt) => {
-                    let mut dropped_chunks = Vec::new();
-                    if let Some((group_name, _)) =
-                        self.catalog.find_table(&dt.name).map(|(g, m)| (g.to_string(), m.cf_id))
-                    {
-                        dropped_chunks = self.drop_table(&group_name, &dt.name)?;
-                    } else if !dt.if_exists {
-                        return Err(SqlError::Catalog(format!(
-                            "unknown table '{}'",
-                            dt.name
-                        )));
+                    let group_name = match self.catalog.find_table(&dt.name) {
+                        Some((g, _)) => Some(g.to_string()),
+                        None if dt.if_exists => None,
+                        None => {
+                            return Err(SqlError::Catalog(format!(
+                                "unknown table '{}'",
+                                dt.name
+                            )));
+                        }
+                    };
+                    if let Some(ref g) = group_name {
+                        if let Some(grp) = self.catalog.get_group(g) {
+                            let tk = dt
+                                .name
+                                .trim()
+                                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+                                .to_ascii_lowercase();
+                            if let Some(child) = grp
+                                .tables
+                                .values()
+                                .find(|t| t.parent.as_deref() == Some(tk.as_str()))
+                            {
+                                return Err(SqlError::Catalog(format!(
+                                    "cannot drop table '{}': child table '{}' is interleaved in it",
+                                    dt.name, child.name
+                                )));
+                            }
+                        }
                     }
                     let quoted_name = quote_ident(&dt.name);
                     let drop_sql = if dt.if_exists {
@@ -569,6 +621,10 @@ impl LocalTablet {
                     let db = self.ensure_sql_db()?;
                     db.execute(&drop_sql)
                         .map_err(|e| SqlError::Engine(e.to_string()))?;
+                    let dropped_chunks = match group_name {
+                        Some(g) => self.drop_table(&g, &dt.name)?,
+                        None => Vec::new(),
+                    };
                     results.push(ExecResult::DroppedChunks(dropped_chunks));
                 }
                 MorzeStmt::TruncateTable(tt) => {
@@ -712,6 +768,21 @@ impl LocalTablet {
             self.sql_db = Some(db);
         }
         Ok(self.sql_db.as_ref().expect("initialized"))
+    }
+
+    fn rehydrate_sql_db(&mut self) -> Result<(), SqlError> {
+        let ddls: Vec<String> = self
+            .catalog
+            .groups()
+            .flat_map(|g| g.tables.values().map(|t| t.normalized_ddl.clone()))
+            .filter(|ddl| !ddl.trim().is_empty())
+            .collect();
+        let db = self.ensure_sql_db()?;
+        for ddl in ddls {
+            db.execute(&ddl)
+                .map_err(|e| SqlError::Engine(e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn alloc_lsn(&self) -> u64 {

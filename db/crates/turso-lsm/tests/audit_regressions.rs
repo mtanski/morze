@@ -392,11 +392,14 @@ fn lane_row_engine_panics_on_reentrant_access() {
     let sink = Arc::new(ReentrantWalSink {
         engine: Mutex::new(None),
     });
-    let engine = Arc::new(LaneRowEngine::new(
-        LsmConfig::default(),
-        Arc::new(InMemoryChunkStore::new()),
-        sink.clone(),
-    ));
+    // SAFETY: This test keeps `engine` and `cur` strictly on this thread.
+    let engine = Arc::new(unsafe {
+        LaneRowEngine::new(
+            LsmConfig::default(),
+            Arc::new(InMemoryChunkStore::new()),
+            sink.clone(),
+        )
+    });
     *sink.engine.lock().unwrap() = Some(engine.clone());
 
     let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();

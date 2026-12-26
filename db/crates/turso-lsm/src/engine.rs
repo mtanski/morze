@@ -951,7 +951,7 @@ impl LaneRowEngine {
     /// [`LaneState`] handle derived from it strictly on a single owning lane
     /// thread. Re-entrant borrows on that thread panic immediately via a
     /// non-atomic `in_use` guard.
-    pub fn new(
+    pub unsafe fn new(
         config: LsmConfig,
         store: Arc<dyn SstChunkStore>,
         wal_sink: Arc<dyn WalSink>,
@@ -972,7 +972,7 @@ impl LaneRowEngine {
     /// The caller MUST keep this engine and every cursor, connection, or
     /// [`LaneState`] handle derived from it strictly on a single owning lane
     /// thread.
-    pub fn in_memory() -> Self {
+    pub unsafe fn in_memory() -> Self {
         Self::new(
             LsmConfig::default(),
             Arc::new(InMemoryChunkStore::new()),
@@ -1228,7 +1228,8 @@ mod tests {
     fn lane_row_engine_lock_free_crud_and_dedupe_replay() {
         let store = Arc::new(InMemoryChunkStore::new());
         let wal = Arc::new(InMemoryWalSink::new());
-        let engine = LaneRowEngine::new(LsmConfig::default(), store.clone(), wal.clone());
+        // SAFETY: This test keeps `engine` and `cur` strictly on this thread.
+        let engine = unsafe { LaneRowEngine::new(LsmConfig::default(), store.clone(), wal.clone()) };
         let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
 
         for rowid in 1i64..=128 {
@@ -1262,7 +1263,8 @@ mod tests {
         // Replay WAL into a fresh LaneRowEngine and verify dedupe metadata.
         let frames = wal.snapshot_frames();
         let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-        let replayed = LaneRowEngine::in_memory();
+        // SAFETY: This test keeps `replayed` strictly on this thread.
+        let replayed = unsafe { LaneRowEngine::in_memory() };
         let (summary, dedupe) = replayed.replay_wal_with_dedupe(&refs, 0, true).unwrap();
         assert_eq!(summary.frames_replayed, 1);
         assert_eq!(dedupe.len(), 1);

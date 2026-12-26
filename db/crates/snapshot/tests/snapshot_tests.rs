@@ -123,7 +123,7 @@ fn snapshot_reads_frozen_state_after_live_mutations_and_tombstones() {
     let mut pins = TempPinTable::new();
     let now_ms = 1_000;
     let ttl_ms = 60_000;
-    let snap = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms, ttl_ms)
+    let mut snap = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms, ttl_ms)
         .expect("capture snapshot");
     assert_eq!(snap.shards.len(), 2);
     assert!(pins.is_pinned(&m1_cid.to_le_bytes(), now_ms));
@@ -193,8 +193,10 @@ fn snapshot_reads_frozen_state_after_live_mutations_and_tombstones() {
     assert!(!pins.can_gc_target(&sst1_cid.to_le_bytes(), 0, now_ms + 100, true));
     assert!(!pins.can_gc_target(&m1_cid.to_le_bytes(), 0, now_ms + 100, true));
 
+    let expected_released = snap.pinned_chunks.len();
     let released = snap.release(&mut pins);
-    assert_eq!(released, snap.pinned_chunks.len());
+    assert_eq!(released, expected_released);
+    assert!(snap.pinned_chunks.is_empty());
     assert!(pins.can_gc_target(&sst1_cid.to_le_bytes(), 0, now_ms + 100, true));
     assert!(pins.can_gc_target(&m1_cid.to_le_bytes(), 0, now_ms + 100, true));
 }
@@ -322,18 +324,20 @@ fn concurrent_snapshots_refcount_shared_pins_and_double_release_is_safe() {
 
     let mut pins = TempPinTable::new();
     let now_ms = 1_000;
-    let snap_a = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms, 30_000)
+    let mut snap_a = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms, 30_000)
         .expect("capture snap_a");
-    let snap_b = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms + 10, 60_000)
+    let mut snap_b = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, now_ms + 10, 60_000)
         .expect("capture snap_b");
 
-    // Releasing snap_a must NOT unpin chunks still held by snap_b.
+    // Releasing snap_a TWICE while snap_b is live must NOT decrement snap_b's refcount (rc == 1).
+    assert_eq!(snap_a.release(&mut pins), 0);
     assert_eq!(snap_a.release(&mut pins), 0);
     assert!(pins.is_pinned(&sst_cid.to_le_bytes(), now_ms + 20));
     assert!(pins.is_pinned(&m_cid.to_le_bytes(), now_ms + 20));
 
-    // Releasing snap_b removes the final refcount.
-    assert_eq!(snap_b.release(&mut pins), snap_b.pinned_chunks.len());
+    // Releasing snap_b removes the final refcount (proving snap_b still held rc == 1).
+    let expected_b = snap_b.pinned_chunks.len();
+    assert_eq!(snap_b.release(&mut pins), expected_b);
     assert!(!pins.is_pinned(&sst_cid.to_le_bytes(), now_ms + 20));
     assert!(!pins.is_pinned(&m_cid.to_le_bytes(), now_ms + 20));
 

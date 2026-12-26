@@ -375,6 +375,41 @@ impl ShardZero {
         }
     }
 
+    /// Owner- and lease-epoch-guarded manifest pointer update.
+    ///
+    /// Returns `Ok(true)` if the shard exists and both `owner_node_id` and
+    /// `host_lease_epoch` match, updating the manifest pointer and bumping
+    /// `manifest_gen`. Returns `Ok(false)` if the shard is absent or fenced out
+    /// by a different owner or lease epoch.
+    pub fn update_shard_manifest_fenced(
+        &self,
+        shard_id: u64,
+        expected_owner_node_id: u64,
+        expected_lease_epoch: u64,
+        manifest_chunk_id: u128,
+        size_bytes: u64,
+    ) -> Result<bool, String> {
+        if expected_lease_epoch == 0 {
+            return Err(
+                "update_shard_manifest_fenced rejected: expected_lease_epoch must be > 0"
+                    .to_string(),
+            );
+        }
+        let mut st = self.inner.write().expect("shard 0 lock poisoned");
+        let Some(rec) = st.sys_shards.get_mut(&shard_id) else {
+            return Ok(false);
+        };
+        if rec.owner_node_id != expected_owner_node_id
+            || rec.host_lease_epoch != expected_lease_epoch
+        {
+            return Ok(false);
+        }
+        rec.manifest_chunk_id = manifest_chunk_id;
+        rec.manifest_gen = rec.manifest_gen.saturating_add(1);
+        rec.size_bytes = size_bytes;
+        Ok(true)
+    }
+
     /// Update a shard's owning lane index.
     pub fn set_owner_lane(&self, shard_id: u64, owner_lane: u16) {
         let mut st = self.inner.write().expect("shard 0 lock poisoned");

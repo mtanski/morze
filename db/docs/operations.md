@@ -93,7 +93,7 @@ Workload generator supporting in-process servers or live `--anchor <addr>`
 targets:
 
 ```bash
-../morze/scripts/capped.sh -m 6G -- ./target/release/morzedb-bench \
+./scripts/capped.sh -m 6G -- ./target/release/morzedb-bench \
   --workload oltp-kv --ops 500 --keys 100 --prefixes 16 --json
 ```
 

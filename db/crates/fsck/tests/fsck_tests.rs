@@ -743,3 +743,39 @@ fn split_parent_shard_chunks_are_protected_from_gc() {
     assert!(inv.contains(parent_manifest_cid));
     assert!(inv.contains(parent_log_cid));
 }
+
+#[test]
+fn detects_missing_unbounded_outer_shard_coverage() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("bounded", "range", "CREATE TABLE bounded (id INT)");
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(&store).unwrap();
+
+    // Patch sole active shard to cover ["a", "z"] instead of (-inf, +inf).
+    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shards"]["1"]["low_key"] = serde_json::json!(b"a".to_vec());
+    json["sys_shards"]["1"]["high_key"] = serde_json::json!(b"z".to_vec());
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let sz_bounded = ShardZero::load_or_new(&store).unwrap();
+
+    let report = audit_cluster(&store, &sz_bounded, &[], None, false, 3600);
+    assert!(report.issues.contains(&FsckIssue::ShardRangeGap {
+        group_id: grp.group_id,
+        boundary: "-inf".to_string(),
+        shard_id: 1,
+        actual_key: b"a".to_vec(),
+    }));
+    assert!(report.issues.contains(&FsckIssue::ShardRangeGap {
+        group_id: grp.group_id,
+        boundary: "+inf".to_string(),
+        shard_id: 1,
+        actual_key: b"z".to_vec(),
+    }));
+}
