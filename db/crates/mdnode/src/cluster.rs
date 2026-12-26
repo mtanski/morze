@@ -1,8 +1,10 @@
 //! Cluster metadata store and isolated host-lease renewal thread.
 //!
-//! Only two key families are stored in `cnode` Raft:
-//! - `metadb/root_meta_shard` -- root pointer to `Shard 0`
-//! - `lease/mdnode/<node_id>` -- host session lease
+//! All `cnode` Raft keys are tenant-namespaced:
+//! - `morzedb/<tenant_id>/root_meta_shard` -- root pointer to `Shard 0`
+//! - `morzedb/<tenant_id>/lease/mdnode/<node_id>` -- host session lease
+//! - `morzedb/<tenant_id>/lease/mdnode/<node_id>/addr` -- owner address companion key
+//! - `morzedb/<tenant_id>/lease/shard0` -- `Shard 0` leader lease
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -11,23 +13,42 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use morze_cnode_client::CnodeClient;
+use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_cnode_proto::kv::{KvCompare, KvOp};
 use morze_cnode_proto::map::{CnodeCommand, PoolId, ProtectionSpec};
-use morze_cnode_proto::wire::{Anchor, AnchorPeer};
-use morze_snode_client::SnodeClient;
+use morze_cnode_proto::wire::{Anchor, AnchorPeer, CODE_LEASE_HELD, CODE_TXN_FAILED};
+use morze_snode_client::{SnodeClient, SnodeClientError};
+use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 
-/// `cnode` Raft KV key holding the root pointer to `Shard 0`.
-pub const ROOT_META_KEY: &str = "metadb/root_meta_shard";
+/// Default tenant ID used when none is specified.
+pub const DEFAULT_TENANT_ID: &str = "default";
 
-/// `cnode` Raft lease key for a given `mdnode` host.
-pub fn lease_key(node_id: u64) -> String {
-    format!("lease/mdnode/{node_id}")
+/// Legacy default root pointer key (prefer [`root_meta_key`] with an explicit tenant ID).
+pub const ROOT_META_KEY: &str = "morzedb/default/root_meta_shard";
+
+/// Tenant-namespaced `cnode` Raft KV key holding the root pointer to `Shard 0`.
+pub fn root_meta_key(tenant_id: &str) -> String {
+    format!("morzedb/{tenant_id}/root_meta_shard")
 }
 
-/// Companion KV key storing the owner address for `lease/mdnode/<node_id>`.
-fn lease_addr_key(node_id: u64) -> String {
-    format!("lease/mdnode/{node_id}/addr")
+/// Tenant-namespaced `cnode` Raft lease key for a given `mdnode` host.
+pub fn lease_key(tenant_id: &str, node_id: u64) -> String {
+    format!("morzedb/{tenant_id}/lease/mdnode/{node_id}")
+}
+
+/// Tenant-namespaced companion KV key storing the owner address for `lease_key(tenant_id, node_id)`.
+pub fn lease_addr_key(tenant_id: &str, node_id: u64) -> String {
+    format!("morzedb/{tenant_id}/lease/mdnode/{node_id}/addr")
+}
+
+/// Tenant-namespaced prefix matching all host leases.
+pub fn lease_prefix(tenant_id: &str) -> String {
+    format!("morzedb/{tenant_id}/lease/mdnode/")
+}
+
+/// Tenant-namespaced `cnode` Raft lease key for the `Shard 0` leader.
+pub fn shard0_lease_key(tenant_id: &str) -> String {
+    format!("morzedb/{tenant_id}/lease/shard0")
 }
 
 /// Current wall-clock timestamp in milliseconds since UNIX_EPOCH.
@@ -36,6 +57,32 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_millis() as u64
+}
+
+/// Return `true` if a `CnodeClientError` represents an application-level CAS/lease rejection
+/// rather than a transport or leadership error.
+pub fn is_cnode_cas_rejection(err: &CnodeClientError) -> bool {
+    matches!(
+        err,
+        CnodeClientError::Rpc {
+            code: CODE_TXN_FAILED | CODE_LEASE_HELD,
+            ..
+        }
+    )
+}
+
+/// Return `true` if an `SnodeClientError` represents a typed `CODE_NOT_FOUND` response.
+pub fn is_snode_not_found(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::Rpc { code, .. } => *code == CODE_NOT_FOUND,
+        SnodeClientError::AllReplicasFailed {
+            last_status_code, ..
+        } => *last_status_code == Some(CODE_NOT_FOUND),
+        SnodeClientError::QuorumNotReached {
+            last_status_code, ..
+        } => *last_status_code == Some(CODE_NOT_FOUND),
+        _ => false,
+    }
 }
 
 /// Storage backend for `cnode` root pointer, host leases, and immutable chunks.
@@ -55,10 +102,13 @@ pub trait ClusterMetaStore: Send + Sync {
     /// Read the active (unexpired) lease record as `(owner_addr, lease_epoch, expires_at_ms)`.
     fn get_lease(&self, node_id: u64, now_ms: u64) -> Result<Option<(String, u64, u64)>, String>;
 
-    /// Fetch the root metadata pointer bytes stored at `metadb/root_meta_shard`.
+    /// List all active (unexpired) host leases as `(node_id, owner_addr, lease_epoch, expires_at_ms)`.
+    fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String>;
+
+    /// Fetch the root metadata pointer bytes stored at `root_meta_key(tenant_id)`.
     fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String>;
 
-    /// Atomically compare-and-swap `metadb/root_meta_shard`.
+    /// Atomically compare-and-swap `root_meta_key(tenant_id)`.
     fn cas_root_meta_pointer(
         &self,
         expected: Option<&[u8]>,
@@ -70,6 +120,12 @@ pub trait ClusterMetaStore: Send + Sync {
 
     /// Load an immutable chunk by ID.
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String>;
+
+    /// Read a byte range `[offset, offset + len)` from a chunk (clamped at EOF).
+    fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String>;
+
+    /// Seal a chunk (`OP_POOL_SEAL`) at `epoch` and return its finalized length in bytes.
+    fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String>;
 
     /// Delete an immutable chunk by ID.
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String>;
@@ -87,6 +143,7 @@ struct InMemoryState {
     leases: BTreeMap<u64, MemLease>,
     root_meta: Option<Vec<u8>>,
     chunks: BTreeMap<u128, Vec<u8>>,
+    sealed_chunks: BTreeMap<u128, u64>,
     fault_lease_renew: bool,
 }
 
@@ -117,7 +174,20 @@ impl InMemoryClusterStore {
 
     /// Return the number of live chunks stored in memory.
     pub fn chunk_count(&self) -> usize {
-        self.inner.lock().expect("in-memory store poisoned").chunks.len()
+        self.inner
+            .lock()
+            .expect("in-memory store poisoned")
+            .chunks
+            .len()
+    }
+
+    /// Return `true` if `chunk_id` has been sealed.
+    pub fn is_chunk_sealed(&self, chunk_id: u128) -> bool {
+        self.inner
+            .lock()
+            .expect("in-memory store poisoned")
+            .sealed_chunks
+            .contains_key(&chunk_id)
     }
 }
 
@@ -175,6 +245,17 @@ impl ClusterMetaStore for InMemoryClusterStore {
         Ok(Some((rec.owner_addr.clone(), rec.epoch, rec.expires_at_ms)))
     }
 
+    fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+        let st = self.inner.lock().expect("in-memory store poisoned");
+        let mut out = Vec::new();
+        for (&node_id, rec) in &st.leases {
+            if rec.expires_at_ms > now_ms {
+                out.push((node_id, rec.owner_addr.clone(), rec.epoch, rec.expires_at_ms));
+            }
+        }
+        Ok(out)
+    }
+
     fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
         let st = self.inner.lock().expect("in-memory store poisoned");
         Ok(st.root_meta.clone())
@@ -196,6 +277,9 @@ impl ClusterMetaStore for InMemoryClusterStore {
 
     fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
         let mut st = self.inner.lock().expect("in-memory store poisoned");
+        if st.sealed_chunks.contains_key(&chunk_id) {
+            return Err(format!("chunk {chunk_id} is sealed and immutable"));
+        }
         st.chunks.insert(chunk_id, bytes);
         Ok(())
     }
@@ -205,62 +289,146 @@ impl ClusterMetaStore for InMemoryClusterStore {
         Ok(st.chunks.get(&chunk_id).cloned())
     }
 
+    fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+        let st = self.inner.lock().expect("in-memory store poisoned");
+        let Some(bytes) = st.chunks.get(&chunk_id) else {
+            return Err(format!("chunk {chunk_id} not found"));
+        };
+        let total = bytes.len() as u64;
+        if offset >= total || len == 0 {
+            return Ok(Vec::new());
+        }
+        let start = offset as usize;
+        let end = offset.saturating_add(len as u64).min(total) as usize;
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn seal_chunk(&self, chunk_id: u128, _epoch: u64) -> Result<u64, String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        if let Some(&len) = st.sealed_chunks.get(&chunk_id) {
+            return Ok(len);
+        }
+        let Some(bytes) = st.chunks.get(&chunk_id) else {
+            return Err(format!("chunk {chunk_id} not found"));
+        };
+        let len = bytes.len() as u64;
+        st.sealed_chunks.insert(chunk_id, len);
+        Ok(len)
+    }
+
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
         let mut st = self.inner.lock().expect("in-memory store poisoned");
         st.chunks.remove(&chunk_id);
+        st.sealed_chunks.remove(&chunk_id);
         Ok(())
     }
 }
 
 struct SnodeState {
     client: Option<SnodeClient>,
-    anchor: Anchor,
-    pool_id: PoolId,
 }
 
 /// Real cluster [`ClusterMetaStore`] backed by `morze-cnode-client` and `morze-snode-client`.
 ///
 /// Separate locks keep slow `snode` chunk I/O from stalling `cnode` lease renewals.
-/// Only invoked by the isolated host-lease thread, control-plane operations,
-/// and background workers -- never on lane hot paths.
+/// For per-lane zero-lock reads, call [`Self::clone_snode_handle`] so each lane owns
+/// its own [`SnodeClient`].
 pub struct RealClusterStore {
+    tenant_id: String,
+    pool_id: PoolId,
+    anchor: Anchor,
     cnode: Mutex<CnodeClient>,
     snode: Mutex<SnodeState>,
 }
 
 impl RealClusterStore {
-    /// Connect to a `cnode` cluster for leases and root pointer, using `pool_id` on `snode` for chunks.
-    pub fn connect(peers: Vec<SocketAddr>, pool_id: PoolId) -> Result<Self, String> {
-        let anchor_peers = peers
-            .iter()
-            .enumerate()
-            .map(|(idx, addr)| AnchorPeer {
-                id: (idx as u64) + 1,
-                addr: addr.to_string(),
-            })
-            .collect();
+    /// Connect to a `cnode` cluster with explicit tenant isolation, pool ID,
+    /// cluster UUID, and real `AnchorPeer` node IDs.
+    pub fn connect(
+        tenant_id: String,
+        pool_id: PoolId,
+        cluster_uuid: u128,
+        peers: Vec<AnchorPeer>,
+    ) -> Result<Self, String> {
+        crate::config::validate_tenant_id(&tenant_id)
+            .map_err(|e| format!("RealClusterStore::connect: {e}"))?;
+        if pool_id == 0 {
+            return Err("RealClusterStore::connect: pool_id must be > 0".to_string());
+        }
+        if peers.is_empty() {
+            return Err("RealClusterStore::connect: peers must not be empty".to_string());
+        }
+        let mut addrs = Vec::with_capacity(peers.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for peer in &peers {
+            if peer.id == 0 {
+                return Err("RealClusterStore::connect: AnchorPeer id must be > 0".to_string());
+            }
+            if !seen_ids.insert(peer.id) {
+                return Err(format!(
+                    "RealClusterStore::connect: duplicate AnchorPeer id {}",
+                    peer.id
+                ));
+            }
+            let addr: SocketAddr = peer
+                .addr
+                .parse()
+                .map_err(|e| format!("invalid AnchorPeer addr '{}': {e}", peer.addr))?;
+            addrs.push(addr);
+        }
         let anchor = Anchor {
-            cluster_uuid: 1,
-            peers: anchor_peers,
+            cluster_uuid,
+            peers,
             auth_token: None,
         };
-        let cnode = CnodeClient::from_peers(peers).map_err(|e| e.to_string())?;
+        let cnode = CnodeClient::from_peers(addrs).map_err(|e| e.to_string())?;
         Ok(Self {
+            tenant_id,
+            pool_id,
+            anchor,
             cnode: Mutex::new(cnode),
-            snode: Mutex::new(SnodeState {
-                client: None,
-                anchor,
-                pool_id,
-            }),
+            snode: Mutex::new(SnodeState { client: None }),
         })
     }
 
-    fn ensure_snode(state: &mut SnodeState) -> Result<&mut SnodeClient, String> {
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn pool_id(&self) -> PoolId {
+        self.pool_id
+    }
+
+    pub fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    /// Create an independent per-lane [`SnodeClient`] handle without touching any mutex.
+    ///
+    /// Lanes call this once at startup so hot-path chunk reads do not contend on
+    /// `RealClusterStore`'s internal `snode` mutex.
+    pub fn clone_snode_handle(&self) -> Result<SnodeClient, String> {
+        SnodeClient::from_anchor(&self.anchor).map_err(|e| e.to_string())
+    }
+
+    fn ensure_snode<'a>(
+        state: &'a mut SnodeState,
+        anchor: &Anchor,
+    ) -> Result<&'a mut SnodeClient, String> {
         if state.client.is_none() {
-            let client = SnodeClient::from_anchor(&state.anchor).map_err(|e| e.to_string())?;
+            let client = SnodeClient::from_anchor(anchor).map_err(|e| e.to_string())?;
             state.client = Some(client);
         }
         Ok(state.client.as_mut().expect("snode initialized"))
+    }
+
+    fn protection_for(snode: &SnodeClient, pool_id: PoolId) -> Result<ProtectionSpec, String> {
+        snode
+            .map()
+            .pools
+            .get(&pool_id)
+            .map(|p| p.policy.default_protection)
+            .ok_or_else(|| format!("pool {pool_id} not found in snode cluster map"))
     }
 }
 
@@ -273,8 +441,11 @@ impl ClusterMetaStore for RealClusterStore {
         now_ms: u64,
     ) -> Result<u64, String> {
         let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
-        let lkey = lease_key(node_id);
+        let lkey = lease_key(&self.tenant_id, node_id);
+        let akey = lease_addr_key(&self.tenant_id, node_id);
         let lease_until_ms = now_ms.saturating_add(ttl_ms);
+
+        // Step 1: acquire or extend the Raft lease.
         cnode
             .propose(&CnodeCommand::AcquireLease {
                 key: lkey.clone(),
@@ -282,31 +453,46 @@ impl ClusterMetaStore for RealClusterStore {
                 lease_until_ms,
                 now_ms,
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if is_cnode_cas_rejection(&e) {
+                    format!("lease rejected for node {node_id}: {e}")
+                } else {
+                    format!("lease transport error for node {node_id}: {e}")
+                }
+            })?;
+
         let rec = cnode
             .lease_get(&lkey)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "lease missing after acquire".to_string())?;
-        cnode
-            .propose(&CnodeCommand::KvTxn {
-                compares: vec![KvCompare::LeaseEpochEq {
-                    lease_key: lkey.clone(),
-                    epoch: rec.lease_epoch,
-                }],
-                ops: vec![KvOp::Put {
-                    key: lease_addr_key(node_id),
-                    value: addr.as_bytes().to_vec(),
-                    lease_key: Some(lkey),
-                }],
-            })
-            .map_err(|e| format!("failed to persist lease addr for node {node_id}: {e}"))?;
+            .map_err(|e| format!("lease_get transport error for node {node_id}: {e}"))?
+            .ok_or_else(|| format!("lease missing after acquire for node {node_id}"))?;
+
+        // Step 2: atomically bind the owner address to the acquired lease epoch via KvTxn CAS.
+        if let Err(e) = cnode.propose(&CnodeCommand::KvTxn {
+            compares: vec![KvCompare::LeaseEpochEq {
+                lease_key: lkey.clone(),
+                epoch: rec.lease_epoch,
+            }],
+            ops: vec![KvOp::Put {
+                key: akey,
+                value: addr.as_bytes().to_vec(),
+                lease_key: Some(lkey.clone()),
+            }],
+        }) {
+            let _ = cnode.release_lease(lkey, node_id, rec.lease_epoch);
+            return Err(if is_cnode_cas_rejection(&e) {
+                format!("lease addr CAS rejected for node {node_id}: {e}")
+            } else {
+                format!("lease addr transport error for node {node_id}: {e}")
+            });
+        }
+
         Ok(rec.lease_epoch)
     }
 
     fn release_lease(&self, node_id: u64, epoch: u64) -> Result<(), String> {
         let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
         cnode
-            .release_lease(lease_key(node_id), node_id, epoch)
+            .release_lease(lease_key(&self.tenant_id, node_id), node_id, epoch)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -314,7 +500,7 @@ impl ClusterMetaStore for RealClusterStore {
     fn get_lease(&self, node_id: u64, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
         let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
         let Some(rec) = cnode
-            .lease_get(&lease_key(node_id))
+            .lease_get(&lease_key(&self.tenant_id, node_id))
             .map_err(|e| e.to_string())?
         else {
             return Ok(None);
@@ -323,7 +509,7 @@ impl ClusterMetaStore for RealClusterStore {
             return Ok(None);
         }
         let addr = match cnode
-            .kv_get(&lease_addr_key(node_id))
+            .kv_get(&lease_addr_key(&self.tenant_id, node_id))
             .map_err(|e| e.to_string())?
         {
             Some(e) => String::from_utf8(e.value)
@@ -333,10 +519,40 @@ impl ClusterMetaStore for RealClusterStore {
         Ok(Some((addr, rec.lease_epoch, rec.lease_until_ms)))
     }
 
+    fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let prefix = lease_prefix(&self.tenant_id);
+        let records = cnode.lease_list(&prefix).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (key, rec) in records {
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(node_id) = suffix.parse::<u64>() else {
+                continue;
+            };
+            if rec.owner.is_none() || rec.lease_until_ms <= now_ms {
+                continue;
+            }
+            let addr = match cnode
+                .kv_get(&lease_addr_key(&self.tenant_id, node_id))
+                .map_err(|e| e.to_string())?
+            {
+                Some(e) => String::from_utf8(e.value).map_err(|err| {
+                    format!("invalid UTF-8 lease addr for node {node_id}: {err}")
+                })?,
+                None => String::new(),
+            };
+            out.push((node_id, addr, rec.lease_epoch, rec.lease_until_ms));
+        }
+        Ok(out)
+    }
+
     fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
         let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let key = root_meta_key(&self.tenant_id);
         Ok(cnode
-            .kv_get(ROOT_META_KEY)
+            .kv_get(&key)
             .map_err(|e| e.to_string())?
             .map(|e| e.value))
     }
@@ -347,40 +563,37 @@ impl ClusterMetaStore for RealClusterStore {
         new_val: &[u8],
     ) -> Result<bool, String> {
         let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
-        let current = cnode.kv_get(ROOT_META_KEY).map_err(|e| e.to_string())?;
+        let key = root_meta_key(&self.tenant_id);
+        let current = cnode.kv_get(&key).map_err(|e| e.to_string())?;
         let compares = match (expected, &current) {
-            (None, None) => vec![KvCompare::NotExists(ROOT_META_KEY.to_string())],
+            (None, None) => vec![KvCompare::NotExists(key.clone())],
             (Some(exp), Some(cur)) if cur.value.as_slice() == exp => {
                 vec![KvCompare::VersionEq {
-                    key: ROOT_META_KEY.to_string(),
+                    key: key.clone(),
                     version: cur.version,
                 }]
             }
             _ => return Ok(false),
         };
-        cnode
-            .propose(&CnodeCommand::KvTxn {
-                compares,
-                ops: vec![KvOp::Put {
-                    key: ROOT_META_KEY.to_string(),
-                    value: new_val.to_vec(),
-                    lease_key: None,
-                }],
-            })
-            .map_err(|e| format!("cas_root_meta_pointer propose failed: {e}"))?;
-        Ok(true)
+        match cnode.propose(&CnodeCommand::KvTxn {
+            compares,
+            ops: vec![KvOp::Put {
+                key,
+                value: new_val.to_vec(),
+                lease_key: None,
+            }],
+        }) {
+            Ok(_) => Ok(true),
+            Err(e) if is_cnode_cas_rejection(&e) => Ok(false),
+            Err(e) => Err(format!("cas_root_meta_pointer transport error: {e}")),
+        }
     }
 
     fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
         let mut guard = self.snode.lock().expect("real snode client poisoned");
-        let pool_id = guard.pool_id;
-        let snode = Self::ensure_snode(&mut guard)?;
-        let spec = snode
-            .map()
-            .pools
-            .get(&pool_id)
-            .map(|p| p.policy.default_protection)
-            .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
         snode
             .put_protected(pool_id, chunk_id, &bytes, &spec)
             .map(|_| ())
@@ -389,52 +602,67 @@ impl ClusterMetaStore for RealClusterStore {
 
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
         let mut guard = self.snode.lock().expect("real snode client poisoned");
-        let pool_id = guard.pool_id;
-        let snode = Self::ensure_snode(&mut guard)?;
-        let spec = snode
-            .map()
-            .pools
-            .get(&pool_id)
-            .map(|p| p.policy.default_protection)
-            .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
         match snode.get_protected(pool_id, chunk_id, &spec) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("not found") || msg.contains("ENOENT") {
-                    Ok(None)
-                } else {
-                    Err(msg)
-                }
-            }
+            Err(e) if is_snode_not_found(&e) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
+        match snode.get_range_protected(pool_id, chunk_id, offset, len, &spec) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if is_snode_not_found(&e) => Err(format!("chunk {chunk_id} not found")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn seal_chunk(&self, chunk_id: u128, _epoch: u64) -> Result<u64, String> {
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
+        match spec {
+            ProtectionSpec::Replicate { .. } => snode
+                .seal_replicated(pool_id, chunk_id, &spec)
+                .map_err(|e| e.to_string()),
+            other => Err(format!(
+                "seal_chunk requires replicated protection, got {other:?}"
+            )),
         }
     }
 
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
         let mut guard = self.snode.lock().expect("real snode client poisoned");
-        let pool_id = guard.pool_id;
-        let snode = Self::ensure_snode(&mut guard)?;
-        let spec = snode
-            .map()
-            .pools
-            .get(&pool_id)
-            .map(|p| p.policy.default_protection)
-            .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
-        snode
-            .delete_protected(pool_id, chunk_id, &spec)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
+        match snode.delete_protected(pool_id, chunk_id, &spec) {
+            Ok(_) => Ok(()),
+            Err(e) if is_snode_not_found(&e) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
 /// Shared read-only lease state published by [`HostLeaseManager`] to lanes.
 ///
-/// Lanes read these atomics ONLY at commit/fencing boundaries, never inside
-/// inner scan/cursor loops.
+/// Fencing invariant: once `lease_lost` latches `true` (on renewal failure,
+/// expiry, unexpected epoch change, or explicit invalidation), it NEVER reverts
+/// to `false` and `is_lease_valid` NEVER reverts to `true` on this instance.
+/// Callers must drop and re-claim shards through a fresh [`HostLeaseManager`].
 pub struct LeaseStatus {
     pub host_lease_epoch: AtomicU64,
     pub is_lease_valid: AtomicBool,
     pub lease_expires_at_ms: AtomicU64,
+    pub lease_lost: AtomicBool,
 }
 
 impl LeaseStatus {
@@ -443,6 +671,7 @@ impl LeaseStatus {
             host_lease_epoch: AtomicU64::new(epoch),
             is_lease_valid: AtomicBool::new(valid),
             lease_expires_at_ms: AtomicU64::new(expires_at_ms),
+            lease_lost: AtomicBool::new(!valid),
         }
     }
 
@@ -450,7 +679,15 @@ impl LeaseStatus {
         self.host_lease_epoch.load(Ordering::Acquire)
     }
 
+    /// Return `true` if this lease has permanently lost validity.
+    pub fn was_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::Acquire)
+    }
+
     pub fn is_valid(&self) -> bool {
+        if self.lease_lost.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.is_lease_valid.load(Ordering::Acquire) {
             return false;
         }
@@ -458,13 +695,17 @@ impl LeaseStatus {
         now_ms() < exp
     }
 
-    /// Force lease invalidation (used by shutdown and fault tests).
+    /// Permanently invalidate this lease status. Never reverts.
     pub fn invalidate(&self) {
+        self.lease_lost.store(true, Ordering::Release);
         self.is_lease_valid.store(false, Ordering::Release);
     }
 }
 
-/// Dedicated background thread renewing `lease/mdnode/<node_id>` every `ttl_ms / 3`.
+/// Dedicated background thread renewing `morzedb/<tenant_id>/lease/mdnode/<node_id>` every `ttl_ms / 3`.
+///
+/// Once renewal fails or the lease expires, `status.was_lost()` latches `true`
+/// permanently and the renewal thread exits.
 pub struct HostLeaseManager {
     node_id: u64,
     store: Arc<dyn ClusterMetaStore>,
@@ -481,7 +722,7 @@ impl HostLeaseManager {
         ttl_ms: u64,
         store: Arc<dyn ClusterMetaStore>,
     ) -> Result<Self, String> {
-        let ttl_ms = ttl_ms.max(30);
+        let ttl_ms = ttl_ms.max(100);
         let t0 = now_ms();
         let epoch = store.acquire_or_renew_lease(node_id, &addr, ttl_ms, t0)?;
         let expires_at_ms = t0.saturating_add(ttl_ms);
@@ -498,37 +739,44 @@ impl HostLeaseManager {
         let handle = thread::Builder::new()
             .name(format!("mdnode-lease-{node_id}"))
             .spawn(move || {
+                let initial_epoch = epoch;
                 while !bg_stop.load(Ordering::Acquire) {
                     let sleep_step = Duration::from_millis(10).min(renew_every);
                     let mut slept = Duration::ZERO;
                     while slept < renew_every {
-                        if bg_stop.load(Ordering::Acquire) {
+                        if bg_stop.load(Ordering::Acquire) || bg_status.was_lost() {
                             return;
                         }
                         thread::sleep(sleep_step);
                         slept += sleep_step;
                     }
-                    if bg_stop.load(Ordering::Acquire) {
+                    if bg_stop.load(Ordering::Acquire) || bg_status.was_lost() {
                         return;
                     }
                     let t = now_ms();
                     let prev_exp = bg_status.lease_expires_at_ms.load(Ordering::Acquire);
-                    if t.saturating_add(margin_ms) >= prev_exp {
-                        bg_status.is_lease_valid.store(false, Ordering::Release);
+                    if t >= prev_exp || t.saturating_add(margin_ms) >= prev_exp {
+                        // Lease expired or entered safety margin before renewal completed:
+                        // latch permanent loss and exit so a fresh manager must re-claim.
+                        bg_status.invalidate();
+                        return;
                     }
                     match bg_store.acquire_or_renew_lease(node_id, &addr, ttl_ms, t) {
                         Ok(new_epoch) => {
                             let new_exp = t.saturating_add(ttl_ms);
-                            bg_status
-                                .host_lease_epoch
-                                .store(new_epoch, Ordering::Release);
+                            if new_epoch != initial_epoch || bg_status.was_lost() || now_ms() >= new_exp {
+                                // Epoch jump means another owner took over, lease was lost,
+                                // or the renewal RPC stalled past expiry.
+                                bg_status.invalidate();
+                                return;
+                            }
                             bg_status
                                 .lease_expires_at_ms
                                 .store(new_exp, Ordering::Release);
-                            bg_status.is_lease_valid.store(true, Ordering::Release);
                         }
                         Err(_) => {
-                            bg_status.is_lease_valid.store(false, Ordering::Release);
+                            bg_status.invalidate();
+                            return;
                         }
                     }
                 }
@@ -548,7 +796,7 @@ impl HostLeaseManager {
         &self.status
     }
 
-    /// Stop renewal, invalidate status, release lease, and join thread.
+    /// Stop renewal, permanently invalidate status, release lease, and join thread.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.status.invalidate();

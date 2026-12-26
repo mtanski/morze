@@ -14,10 +14,11 @@ pub use cleanup::{
     DEFAULT_MANIFEST_GC_GRACE_MS,
 };
 pub use cluster::{
-    lease_key, ClusterMetaStore, HostLeaseManager, InMemoryClusterStore, RealClusterStore,
-    ROOT_META_KEY,
+    is_cnode_cas_rejection, is_snode_not_found, lease_addr_key, lease_key, lease_prefix,
+    root_meta_key, shard0_lease_key, ClusterMetaStore, HostLeaseManager, InMemoryClusterStore,
+    LeaseStatus, RealClusterStore, DEFAULT_TENANT_ID, ROOT_META_KEY,
 };
-pub use config::MdnodeConfig;
+pub use config::{default_lsm_config, validate_tenant_id, MdnodeConfig, MAX_TENANT_ID_LEN};
 pub use meta::{
     DdlHistoryRecord, LogManifestPointer, ShardRecord, ShardZero, ShardZeroLogManifestStore,
     SharedSstRefRecord, TableGroupRecord,

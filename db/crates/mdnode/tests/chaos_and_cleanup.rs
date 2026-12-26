@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use morze_log::{LogManifest, SegmentMeta};
 use morze_lsm::{LsmConfig, LsmEngine, LsmGet, SstMeta};
@@ -167,6 +167,7 @@ fn cold_sibling_clamped_rewrite_releases_shared_ref_to_zero() {
         high_key: b"m".to_vec(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9400".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: 0,
@@ -182,6 +183,7 @@ fn cold_sibling_clamped_rewrite_releases_shared_ref_to_zero() {
         high_key: vec![],
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9400".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: 0,
@@ -402,6 +404,7 @@ fn split_crash_matrix_recovery() {
             high_key: split_key.as_bytes().to_vec(),
             owner_node_id: 1,
             owner_addr: "127.0.0.1:9400".to_string(),
+            owner_lane: 0,
             host_lease_epoch: 1,
             log_manifest_chunk_id: 0,
             manifest_chunk_id: 2002,
@@ -417,6 +420,7 @@ fn split_crash_matrix_recovery() {
             high_key: vec![],
             owner_node_id: 1,
             owner_addr: "127.0.0.1:9400".to_string(),
+            owner_lane: 0,
             host_lease_epoch: 1,
             log_manifest_chunk_id: 0,
             manifest_chunk_id: 2003,
@@ -593,7 +597,9 @@ fn temp_pin_blocks_gc_until_ttl_expires() {
     store.put_chunk(chunk_id, b"pinned-manifest".to_vec()).unwrap();
 
     let mut pins = TempPinTable::new();
-    let exp = pins.pin(chunk_id.to_le_bytes().to_vec(), 2_000, 10_000);
+    let exp = pins
+        .pin(chunk_id.to_le_bytes().to_vec(), 2_000, 10_000)
+        .expect("pin should succeed");
     assert_eq!(exp, 12_000);
     assert!(pins.is_pinned(&chunk_id.to_le_bytes(), 11_000));
 
@@ -643,6 +649,9 @@ fn pending_manifest_gc_retains_remaining_entries_on_delete_error() {
         fn get_lease(&self, node_id: u64, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
             self.inner.get_lease(node_id, now_ms)
         }
+        fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+            self.inner.list_leases(now_ms)
+        }
         fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
             self.inner.get_root_meta_pointer()
         }
@@ -658,6 +667,12 @@ fn pending_manifest_gc_retains_remaining_entries_on_delete_error() {
         }
         fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
             self.inner.get_chunk(chunk_id)
+        }
+        fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+            self.inner.get_range(chunk_id, offset, len)
+        }
+        fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String> {
+            self.inner.seal_chunk(chunk_id, epoch)
         }
         fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
             if chunk_id == self.fail_chunk && self.should_fail.swap(false, Ordering::AcqRel) {
@@ -703,13 +718,15 @@ fn temp_pin_table_enforces_max_entries_and_max_ttl() {
     let now = 1_000u64;
 
     // TTL above MAX_TEMP_PIN_TTL_MS must be clamped.
-    let exp = pins.pin(b"huge-ttl".to_vec(), MAX_TEMP_PIN_TTL_MS.saturating_mul(10), now);
+    let exp = pins
+        .pin(b"huge-ttl".to_vec(), MAX_TEMP_PIN_TTL_MS.saturating_mul(10), now)
+        .expect("pin should succeed");
     assert_eq!(exp, now + MAX_TEMP_PIN_TTL_MS);
 
     // Insert beyond MAX_TEMP_PIN_ENTRIES: table length must stay capped.
     for i in 0..(MAX_TEMP_PIN_ENTRIES + 25) {
         let key = format!("pin-{i:05}").into_bytes();
-        pins.pin(key, 60_000, now + (i as u64));
+        let _ = pins.pin(key, 60_000, now + (i as u64));
     }
     assert_eq!(pins.len(), MAX_TEMP_PIN_ENTRIES);
 }
@@ -729,8 +746,30 @@ fn handle_split_populates_shared_sst_refs_from_live_split_manifests() {
     };
     let lease = Arc::new(LeaseStatus::new(1, u64::MAX / 2, true));
     let (bg_tx, _bg_rx) = RingBuffer::new(BG_RING_CAP);
-    let pins = Arc::new(Mutex::new(TempPinTable::new()));
-    let lane = LaneState::new(0, &cfg, store.clone(), s0.clone(), lease, bg_tx, pins);
+    let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {
+        num_lanes: 1,
+        output: morze_logging::LogOutput::None,
+        ..morze_logging::LoggerConfig::default()
+    })
+    .expect("start logger");
+    let metrics_reg = Arc::new(morze_metrics::MetricsRegistry::new(
+        "mdnode",
+        morzedb_mdnode::lane::METRIC_COUNTERS,
+        morzedb_mdnode::lane::METRIC_GAUGES,
+        morzedb_mdnode::lane::METRIC_HISTOGRAMS,
+        1,
+    ));
+    let lane = LaneState::new(
+        0,
+        &cfg,
+        store.clone(),
+        s0.clone(),
+        lease,
+        bg_tx,
+        morzedb_mdnode::lane::LaneAuth::default(),
+        loggers.remove(0),
+        metrics_reg.lane_writer(0),
+    );
 
     // Seed parent shard 1 via OutboxApply with keys spanning split key "m".
     let apply_resp = lane.handle_request(RpcRequest::OutboxApply {
@@ -758,6 +797,7 @@ fn handle_split_populates_shared_sst_refs_from_live_split_manifests() {
         shard_id: 1,
         cf_id: Some(0),
         force_rewrite_clamped: false,
+        major: false,
     });
     match compact_resp {
         RpcResponse::Compact { files_compacted, .. } => assert!(files_compacted >= 1),

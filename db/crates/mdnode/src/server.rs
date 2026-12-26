@@ -1,30 +1,39 @@
 //! `MdnodeServer`: TCP framed RPC server driving shared-nothing lanes.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use morze_logging::{
+    LogControl, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_COMPACT,
+    TAG_FAILOVER, TAG_GC, TAG_LIFECYCLE, TAG_OUTBOX, TAG_SEAL, TAG_SPLIT,
+};
+use morze_metrics::{MetricsRegistry, MetricsServer, MetricsServerConfig};
 use morzedb_proto::{
-    decode_request, encode_response, ErrorCode, RpcErrorPayload, RpcRequest, RpcResponse,
-    MAX_FRAME_BYTES,
+    decode_request_envelope, encode_response, ErrorCode, RpcErrorPayload, RpcRequest, RpcResponse,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use rtrb::{Consumer, RingBuffer};
 
-use crate::cleanup::{PendingManifestGc, DEFAULT_MANIFEST_GC_GRACE_MS};
-use crate::cluster::{now_ms, ClusterMetaStore, HostLeaseManager, InMemoryClusterStore, LeaseStatus};
+use crate::cleanup::PendingManifestGc;
+use crate::cluster::{
+    now_ms, ClusterMetaStore, HostLeaseManager, InMemoryClusterStore, LeaseStatus,
+};
 use crate::config::MdnodeConfig;
-use crate::lane::{BgJob, LaneRequest, LaneState, BG_RING_CAP};
-use crate::meta::ShardZero;
+use crate::lane::{
+    BgJob, LaneAuth, LaneRequest, LaneState, BG_RING_CAP, METRIC_COUNTERS, METRIC_GAUGES,
+    METRIC_HISTOGRAMS,
+};
+use crate::meta::{ShardRecord, ShardZero};
 use crate::outbox::TempPinTable;
 
-/// Maximum concurrent client TCP connections accepted by an `mdnode` server.
-const MAX_CONNECTIONS: usize = 256;
-/// Maximum time a connection thread waits for a lane reply before failing the request.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reserved chunk ID storing the persisted `TempPinTable` (`MTP1`) for GC safety across restarts.
+pub const TEMP_PINS_CHUNK_ID: u128 = 0x4000_0000_0000_0000_0000_0000_0000_0001;
 
 struct ConnGuard(Arc<AtomicUsize>);
 
@@ -38,23 +47,38 @@ impl Drop for ConnGuard {
 pub struct MdnodeServer {
     cfg: MdnodeConfig,
     local_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
     cluster_store: Arc<dyn ClusterMetaStore>,
     shard_zero: ShardZero,
     lease_mgr: Option<HostLeaseManager>,
     lease_status: Arc<LeaseStatus>,
     stopping: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     lane_senders: Vec<SyncSender<LaneRequest>>,
     lane_handles: Vec<JoinHandle<()>>,
     bg_handle: Option<JoinHandle<()>>,
     accept_handle: Option<JoinHandle<()>>,
     bg_jobs_processed: Arc<AtomicU64>,
+    metrics: Arc<MetricsRegistry>,
+    metrics_server: Option<MetricsServer>,
+    logger: Option<LoggerSystem>,
+    log_control: Arc<LogControl>,
 }
 
 impl MdnodeServer {
-    /// Start an `MdnodeServer` backed by the provided [`ClusterMetaStore`].
+    /// Start an `MdnodeServer` backed by `cluster_store` with default permissive auth.
     pub fn start_with_store(
         cfg: MdnodeConfig,
         cluster_store: Arc<dyn ClusterMetaStore>,
+    ) -> Result<Self, String> {
+        Self::start_with_store_and_auth(cfg, cluster_store, LaneAuth::default())
+    }
+
+    /// Start an `MdnodeServer` backed by `cluster_store` and pluggable [`LaneAuth`].
+    pub fn start_with_store_and_auth(
+        cfg: MdnodeConfig,
+        cluster_store: Arc<dyn ClusterMetaStore>,
+        auth: LaneAuth,
     ) -> Result<Self, String> {
         let cfg = cfg.normalized();
         let listener = TcpListener::bind(cfg.bind_addr)
@@ -69,6 +93,53 @@ impl MdnodeServer {
         let mut cfg = cfg;
         cfg.bind_addr = local_addr;
 
+        // Start non-blocking structured logger system.
+        let log_level = LogLevel::parse_level(&cfg.log_level).unwrap_or(LogLevel::Info);
+        let log_output = match &cfg.log_file {
+            Some(path) => LogOutput::File(path.clone()),
+            None => LogOutput::None,
+        };
+        let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
+            num_lanes: cfg.lanes + 1,
+            level: log_level,
+            format: LogFormat::Kv,
+            output: log_output,
+            ..LoggerConfig::default()
+        })
+        .map_err(|e| format!("failed to start logger system: {e}"))?;
+        let log_control = logger_sys.control();
+        let logger_arc = Arc::new(logger_sys);
+
+        // Start shared-nothing metrics registry and optional HTTP scrape/debug server.
+        let metrics = Arc::new(MetricsRegistry::new(
+            "mdnode",
+            METRIC_COUNTERS,
+            METRIC_GAUGES,
+            METRIC_HISTOGRAMS,
+            cfg.lanes,
+        ));
+        let mut metrics_addr = None;
+        let metrics_server = if let Some(bind_addr) = cfg.metrics_bind {
+            let fr_logger = Arc::clone(&logger_arc);
+            let debug_fn = Arc::new(move |limit: usize, fmt: LogFormat| {
+                fr_logger.dump_flight_recorder(limit, fmt)
+            });
+            let srv = MetricsServer::start(
+                Arc::clone(&metrics),
+                MetricsServerConfig {
+                    bind_addr,
+                    default_per_lane: cfg.metrics_per_lane,
+                    log_control: Some(Arc::clone(&log_control)),
+                    debug_logs_fn: Some(debug_fn),
+                },
+            )
+            .map_err(|e| format!("failed to start metrics server on {bind_addr}: {e}"))?;
+            metrics_addr = Some(srv.local_addr());
+            Some(srv)
+        } else {
+            None
+        };
+
         // Acquire initial host lease and launch isolated renewal thread.
         let lease_mgr = HostLeaseManager::start(
             cfg.node_id,
@@ -80,7 +151,6 @@ impl MdnodeServer {
 
         // Load or initialize Shard 0 metadata.
         let shard_zero = ShardZero::load_or_new(cluster_store.as_ref())?.with_node_id(cfg.node_id);
-        // Ensure default shard 1 is registered so initial health/sync_routes see it.
         shard_zero.ensure_shard(
             1,
             1,
@@ -88,10 +158,11 @@ impl MdnodeServer {
             &local_addr.to_string(),
             lease_status.epoch(),
         );
+        shard_zero.set_owner_lane(1, (1usize % cfg.lanes.max(1)) as u16);
 
         let stopping = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
         let bg_jobs_processed = Arc::new(AtomicU64::new(0));
-        let shared_temp_pins = Arc::new(Mutex::new(TempPinTable::new()));
 
         let mut lane_senders = Vec::with_capacity(cfg.lanes);
         let mut lane_handles = Vec::with_capacity(cfg.lanes);
@@ -109,7 +180,9 @@ impl MdnodeServer {
             let lane_s0 = shard_zero.clone();
             let lane_lease = Arc::clone(&lease_status);
             let lane_stop = Arc::clone(&stopping);
-            let lane_pins = Arc::clone(&shared_temp_pins);
+            let lane_auth = auth.clone();
+            let lane_logger = lane_loggers.remove(0);
+            let lane_metrics = metrics.lane_writer(lane_idx);
 
             let handle = thread::Builder::new()
                 .name(format!("mdnode-lane-{}-{lane_idx}", cfg.node_id))
@@ -121,12 +194,18 @@ impl MdnodeServer {
                         lane_s0,
                         lane_lease,
                         bg_tx,
-                        lane_pins,
+                        lane_auth,
+                        lane_logger,
+                        lane_metrics,
                     );
                     while !lane_stop.load(Ordering::Acquire) {
                         match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(req) => {
-                                let resp = state.handle_request(req.req);
+                                let resp = state.handle_request_with_envelope(
+                                    req.req,
+                                    req.deadline_ms,
+                                    &req.auth_token,
+                                );
                                 let _ = req.reply.send(resp);
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -137,7 +216,11 @@ impl MdnodeServer {
                     }
                     // Drain remaining queued requests before flushing on shutdown.
                     while let Ok(req) = rx.try_recv() {
-                        let resp = state.handle_request(req.req);
+                        let resp = state.handle_request_with_envelope(
+                            req.req,
+                            req.deadline_ms,
+                            &req.auth_token,
+                        );
                         let _ = req.reply.send(resp);
                     }
                     state.flush_and_shutdown();
@@ -146,18 +229,28 @@ impl MdnodeServer {
             lane_handles.push(handle);
         }
 
-        // Background worker draining rtrb SPSC rings from all lanes.
+        // Background worker exclusively owning TempPinTable and draining rtrb SPSC rings.
+        // Reuse the extra logger slot on the primary LoggerSystem so bg logs share
+        // `cfg.log_file` and respect runtime `LogControl`.
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
         let bg_store = Arc::clone(&cluster_store);
-        let bg_pins = Arc::clone(&shared_temp_pins);
+        let bg_s0 = shard_zero.clone();
+        let bg_grace_ms = cfg.manifest_gc_grace_ms;
         let bg_node_id = cfg.node_id;
+        let mut bg_logger = lane_loggers.remove(0);
+
         let bg_handle = thread::Builder::new()
             .name(format!("mdnode-bg-{}", cfg.node_id))
             .spawn(move || {
-                let mut pending_gc = PendingManifestGc::new(DEFAULT_MANIFEST_GC_GRACE_MS);
+                let bg_start = Instant::now();
+                let mut pending_gc = PendingManifestGc::new(bg_grace_ms);
+                let mut temp_pins = load_persisted_pins(bg_store.as_ref());
+                let mut pins_dirty = false;
+
                 while !bg_stop.load(Ordering::Acquire) {
                     let mut did_work = false;
+                    let ts_us = bg_start.elapsed().as_micros() as u64;
                     for cons in &mut bg_consumers {
                         while let Ok(job) = cons.pop() {
                             process_bg_job(
@@ -165,19 +258,36 @@ impl MdnodeServer {
                                 job,
                                 &mut pending_gc,
                                 bg_store.as_ref(),
-                                &bg_pins,
+                                &bg_s0,
+                                &mut temp_pins,
+                                &mut pins_dirty,
+                                &mut bg_logger,
+                                ts_us,
                             );
                             bg_count.fetch_add(1, Ordering::Relaxed);
                             did_work = true;
                         }
                     }
+                    if pins_dirty {
+                        if persist_pins(bg_store.as_ref(), &temp_pins).is_ok() {
+                            pins_dirty = false;
+                        }
+                    }
                     if !pending_gc.is_empty() {
-                        drain_gc_with_pins(bg_node_id, &mut pending_gc, bg_store.as_ref(), &bg_pins);
+                        drain_gc_with_pins(
+                            &mut pending_gc,
+                            bg_store.as_ref(),
+                            &mut temp_pins,
+                            &mut pins_dirty,
+                            &mut bg_logger,
+                            ts_us,
+                        );
                     }
                     if !did_work {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
+                let ts_us = bg_start.elapsed().as_micros() as u64;
                 for cons in &mut bg_consumers {
                     while let Ok(job) = cons.pop() {
                         process_bg_job(
@@ -185,21 +295,39 @@ impl MdnodeServer {
                             job,
                             &mut pending_gc,
                             bg_store.as_ref(),
-                            &bg_pins,
+                            &bg_s0,
+                            &mut temp_pins,
+                            &mut pins_dirty,
+                            &mut bg_logger,
+                            ts_us,
                         );
                         bg_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                drain_gc_with_pins(bg_node_id, &mut pending_gc, bg_store.as_ref(), &bg_pins);
+                if pins_dirty {
+                    let _ = persist_pins(bg_store.as_ref(), &temp_pins);
+                }
+                drain_gc_with_pins(
+                    &mut pending_gc,
+                    bg_store.as_ref(),
+                    &mut temp_pins,
+                    &mut pins_dirty,
+                    &mut bg_logger,
+                    ts_us,
+                );
             })
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
 
         // TCP accept loop dispatching bounded per-connection threads.
         let acc_stop = Arc::clone(&stopping);
+        let acc_drain = Arc::clone(&draining);
         let acc_senders = lane_senders.clone();
         let acc_node_id = cfg.node_id;
         let acc_addr = local_addr.to_string();
         let acc_s0 = shard_zero.clone();
+        let acc_metrics = Arc::clone(&metrics);
+        let acc_max_conns = cfg.max_connections.max(1);
+        let acc_reply_timeout = Duration::from_millis(cfg.reply_timeout_ms.max(100));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let accept_handle = thread::Builder::new()
             .name(format!("mdnode-accept-{}", cfg.node_id))
@@ -208,7 +336,7 @@ impl MdnodeServer {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                            if prev >= MAX_CONNECTIONS {
+                            if prev >= acc_max_conns {
                                 active_conns.fetch_sub(1, Ordering::AcqRel);
                                 drop(stream);
                                 continue;
@@ -217,9 +345,11 @@ impl MdnodeServer {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                             let conn_stop = Arc::clone(&acc_stop);
+                            let conn_drain = Arc::clone(&acc_drain);
                             let conn_senders = acc_senders.clone();
                             let conn_addr = acc_addr.clone();
                             let conn_s0 = acc_s0.clone();
+                            let conn_metrics = Arc::clone(&acc_metrics);
                             let conn_guard = ConnGuard(Arc::clone(&active_conns));
                             let _ = thread::Builder::new()
                                 .name(format!("mdnode-conn-{acc_node_id}"))
@@ -228,10 +358,13 @@ impl MdnodeServer {
                                     serve_connection(
                                         stream,
                                         conn_stop,
+                                        conn_drain,
                                         conn_senders,
                                         acc_node_id,
                                         conn_addr,
                                         conn_s0,
+                                        conn_metrics,
+                                        acc_reply_timeout,
                                     );
                                 });
                         }
@@ -249,19 +382,30 @@ impl MdnodeServer {
             })
             .map_err(|e| format!("failed to spawn accept thread: {e}"))?;
 
+        // Mark service ready once listening and leased.
+        metrics.set_ready(true);
+        let _ = TAG_LIFECYCLE;
+
+        let logger_opt = Arc::try_unwrap(logger_arc).ok();
         Ok(Self {
             cfg,
             local_addr,
+            metrics_addr,
             cluster_store,
             shard_zero,
             lease_mgr: Some(lease_mgr),
             lease_status,
             stopping,
+            draining,
             lane_senders,
             lane_handles,
             bg_handle: Some(bg_handle),
             accept_handle: Some(accept_handle),
             bg_jobs_processed,
+            metrics,
+            metrics_server,
+            logger: logger_opt,
+            log_control,
         })
     }
 
@@ -277,6 +421,21 @@ impl MdnodeServer {
         self.local_addr
     }
 
+    /// Bound metrics HTTP socket address if `metrics_bind` was configured.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    /// Shared metrics registry.
+    pub fn metrics_registry(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
+    }
+
+    /// Shared runtime log control block.
+    pub fn log_control(&self) -> &Arc<LogControl> {
+        &self.log_control
+    }
+
     /// Shared handle to `Shard 0` system metadata.
     pub fn shard_zero(&self) -> &ShardZero {
         &self.shard_zero
@@ -285,6 +444,11 @@ impl MdnodeServer {
     /// Shared host-lease status handle (useful for fault/fencing tests).
     pub fn lease_status(&self) -> &Arc<LeaseStatus> {
         &self.lease_status
+    }
+
+    /// Return `true` if a `Drain` RPC has transitioned the server into draining mode.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     /// Number of background `rtrb` jobs processed so far.
@@ -297,15 +461,90 @@ impl MdnodeServer {
         &self.cfg
     }
 
-    /// Gracefully stop ingress, flush lanes, snapshot `Shard 0`, and release host lease.
+    /// Reconcile dead host leases: claim orphaned shards owned by nodes without
+    /// an active lease in `cluster_store`, then seal their manifest/WAL chunks
+    /// (`OP_POOL_SEAL`) before serving writes for those shards.
+    pub fn reconcile_dead_leases(&self) -> Result<Vec<ShardRecord>, String> {
+        if !self.lease_status.is_valid() {
+            return Err("cannot reconcile dead leases: local host lease invalid".to_string());
+        }
+        let now = now_ms();
+        let active_leases = self.cluster_store.list_leases(now)?;
+        let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
+
+        let my_id = self.cfg.node_id;
+        let my_addr = self.local_addr.to_string();
+        let my_epoch = self.lease_status.epoch();
+        let lane_count = self.cfg.lanes.max(1);
+
+        let mut dead_nodes = BTreeSet::new();
+        for sid in self.shard_zero.all_shard_ids() {
+            if let Some(rec) = self.shard_zero.get_shard(sid) {
+                if rec.state != "split"
+                    && rec.owner_node_id != my_id
+                    && !live_nodes.contains(&rec.owner_node_id)
+                {
+                    dead_nodes.insert(rec.owner_node_id);
+                }
+            }
+        }
+
+        let mut claimed_all = Vec::new();
+        for dead_id in dead_nodes {
+            // Fence stale writers by sealing all active manifest/log chunks of the
+            // dead owner's shards BEFORE claiming ownership and serving writes.
+            let orphan_recs: Vec<ShardRecord> = self
+                .shard_zero
+                .all_shard_ids()
+                .into_iter()
+                .filter_map(|sid| self.shard_zero.get_shard(sid))
+                .filter(|rec| rec.state != "split" && rec.owner_node_id == dead_id)
+                .collect();
+            for rec in &orphan_recs {
+                for &cid in &[rec.manifest_chunk_id, rec.log_manifest_chunk_id] {
+                    if cid == 0 {
+                        continue;
+                    }
+                    if let Err(e) = self.cluster_store.seal_chunk(cid, my_epoch) {
+                        if !e.to_ascii_lowercase().contains("not found") {
+                            return Err(format!(
+                                "failed to seal chunk {cid:#x} for dead node {dead_id} shard {}: {e}",
+                                rec.shard_id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let claimed = self.shard_zero.claim_orphaned_shards(
+                dead_id,
+                my_id,
+                &my_addr,
+                0,
+                my_epoch,
+            )?;
+            for mut rec in claimed {
+                let owner_lane = (rec.shard_id as usize % lane_count) as u16;
+                self.shard_zero.set_owner_lane(rec.shard_id, owner_lane);
+                rec.owner_lane = owner_lane;
+                claimed_all.push(rec);
+            }
+        }
+        let _ = TAG_FAILOVER;
+        Ok(claimed_all)
+    }
+
+    /// Gracefully stop ingress, flush lanes, snapshot `Shard 0`, stop metrics/logger,
+    /// and release host lease.
     pub fn shutdown(&mut self) {
+        self.draining.store(true, Ordering::Release);
+        self.metrics.set_ready(false);
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-        // Drop lane senders so lanes wake up and flush.
         self.lane_senders.clear();
         for h in self.lane_handles.drain(..) {
             let _ = h.join();
@@ -313,16 +552,15 @@ impl MdnodeServer {
         if let Some(h) = self.bg_handle.take() {
             let _ = h.join();
         }
-        // Persist Shard 0 snapshot after all lanes have flushed their manifests.
-        if let Err(e) = self.shard_zero.save_snapshot(self.cluster_store.as_ref()) {
-            eprintln!(
-                "mdnode {}: failed to snapshot shard 0 during shutdown: {e}",
-                self.cfg.node_id
-            );
+        if let Some(mut ms) = self.metrics_server.take() {
+            ms.shutdown();
         }
-        // Release host lease and stop renewal thread.
+        let _ = self.shard_zero.save_snapshot(self.cluster_store.as_ref());
         if let Some(mut lm) = self.lease_mgr.take() {
             lm.shutdown();
+        }
+        if let Some(mut log_sys) = self.logger.take() {
+            log_sys.shutdown();
         }
     }
 }
@@ -333,39 +571,122 @@ impl Drop for MdnodeServer {
     }
 }
 
-fn drain_gc_with_pins(
-    node_id: u64,
-    pending_gc: &mut PendingManifestGc,
-    store: &dyn ClusterMetaStore,
-    shared_pins: &Mutex<TempPinTable>,
-) {
-    let now = now_ms();
-    {
-        let mut pins = shared_pins.lock().expect("temp pins lock poisoned");
-        pins.reap_expired(now);
-    }
-    let res = pending_gc.drain_ready_checked(now, store, |chunk_id, ts| {
-        let pins = shared_pins.lock().expect("temp pins lock poisoned");
-        pins.is_pinned(&chunk_id.to_le_bytes(), ts)
-    });
-    if let Err(e) = res {
-        eprintln!("mdnode {node_id}: manifest GC drain error: {e}");
+fn load_persisted_pins(store: &dyn ClusterMetaStore) -> TempPinTable {
+    match store.get_chunk(TEMP_PINS_CHUNK_ID) {
+        Ok(Some(bytes)) => TempPinTable::deserialize(&bytes).unwrap_or_else(|_| TempPinTable::new()),
+        _ => TempPinTable::new(),
     }
 }
 
+fn persist_pins(store: &dyn ClusterMetaStore, pins: &TempPinTable) -> Result<(), String> {
+    store.put_chunk(TEMP_PINS_CHUNK_ID, pins.serialize())
+}
+
+fn drain_gc_with_pins(
+    pending_gc: &mut PendingManifestGc,
+    store: &dyn ClusterMetaStore,
+    temp_pins: &mut TempPinTable,
+    pins_dirty: &mut bool,
+    logger: &mut morze_logging::LaneLogger,
+    ts_us: u64,
+) {
+    let now = now_ms();
+    if temp_pins.reap_expired(now) > 0 {
+        *pins_dirty = true;
+    }
+    match pending_gc.drain_ready_checked(now, store, |chunk_id, ts| {
+        temp_pins.is_pinned(&chunk_id.to_le_bytes(), ts)
+    }) {
+        Ok(deleted) => {
+            if !deleted.is_empty() {
+                logger.debug(
+                    ts_us,
+                    TAG_GC,
+                    0,
+                    0,
+                    deleted.len() as i64,
+                    0,
+                    "gc deleted obsolete manifest chunks",
+                );
+            }
+        }
+        Err(e) => {
+            logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::IoError as i64, 0, &e);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_bg_job(
-    node_id: u64,
+    _node_id: u64,
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
     store: &dyn ClusterMetaStore,
-    shared_pins: &Mutex<TempPinTable>,
+    shard_zero: &ShardZero,
+    temp_pins: &mut TempPinTable,
+    pins_dirty: &mut bool,
+    logger: &mut morze_logging::LaneLogger,
+    ts_us: u64,
 ) {
     match job {
-        BgJob::Compact { .. }
-        | BgJob::AutoSplit { .. }
-        | BgJob::DrainOutbox { .. }
-        | BgJob::ShardFlushed { .. } => {
-            drain_gc_with_pins(node_id, pending_gc, store, shared_pins);
+        BgJob::Compact { shard_id, .. } => {
+            logger.debug(
+                ts_us,
+                TAG_COMPACT,
+                0,
+                shard_id,
+                0,
+                0,
+                "bg compact hint received",
+            );
+            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+        }
+        BgJob::AutoSplit {
+            shard_id,
+            size_bytes,
+        } => {
+            logger.info(
+                ts_us,
+                TAG_SPLIT,
+                0,
+                shard_id,
+                size_bytes as i64,
+                0,
+                "bg auto-split threshold reached",
+            );
+            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+        }
+        BgJob::DrainOutbox {
+            source_shard_id,
+            target_shard_id,
+        } => {
+            logger.debug(
+                ts_us,
+                TAG_OUTBOX,
+                source_shard_id,
+                target_shard_id,
+                0,
+                0,
+                "bg outbox drain notification",
+            );
+            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+        }
+        BgJob::ShardFlushed {
+            shard_id,
+            manifest_chunk_id,
+            size_bytes,
+        } => {
+            shard_zero.update_shard_manifest(shard_id, manifest_chunk_id, size_bytes);
+            logger.debug(
+                ts_us,
+                TAG_SEAL,
+                0,
+                shard_id,
+                size_bytes as i64,
+                0,
+                "bg shard flush recorded",
+            );
+            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
         }
         BgJob::GcManifests {
             obsolete_chunk_id,
@@ -374,7 +695,24 @@ fn process_bg_job(
             if let Some(cid) = obsolete_chunk_id {
                 pending_gc.enqueue(cid, obsolete_at_ms);
             }
-            drain_gc_with_pins(node_id, pending_gc, store, shared_pins);
+            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+        }
+        BgJob::TempPin {
+            target_hash,
+            ttl_ms,
+            expires_at_ms: _,
+        } => {
+            let now = now_ms();
+            if let Err(e) = temp_pins.pin(target_hash, ttl_ms, now) {
+                logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::Overloaded as i64, 0, &e);
+                return;
+            }
+            *pins_dirty = true;
+            if let Err(e) = persist_pins(store, temp_pins) {
+                logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::IoError as i64, 0, &e);
+            } else {
+                *pins_dirty = false;
+            }
         }
     }
 }
@@ -385,6 +723,7 @@ fn target_lane_for_request(req: &RpcRequest, lane_count: usize) -> usize {
     }
     let shard_id = match req {
         RpcRequest::Exec { shard_id, .. }
+        | RpcRequest::ExecBatch { shard_id, .. }
         | RpcRequest::Query { shard_id, .. }
         | RpcRequest::TxBegin { shard_id, .. }
         | RpcRequest::TxStep { shard_id, .. }
@@ -393,25 +732,46 @@ fn target_lane_for_request(req: &RpcRequest, lane_count: usize) -> usize {
         | RpcRequest::Split { shard_id, .. }
         | RpcRequest::Compact { shard_id, .. }
         | RpcRequest::ScanRange { shard_id, .. }
-        | RpcRequest::SkipScanPrefixes { shard_id, .. } => *shard_id,
+        | RpcRequest::SkipScanPrefixes { shard_id, .. }
+        | RpcRequest::QueryOutbox { shard_id, .. } => *shard_id,
         RpcRequest::OutboxApply {
             target_shard_id, ..
         } => *target_shard_id,
         RpcRequest::Ddl { .. } => 1,
         RpcRequest::TempPin { .. }
         | RpcRequest::SyncRoutes { .. }
-        | RpcRequest::Health => 0,
+        | RpcRequest::Health
+        | RpcRequest::Drain { .. } => 0,
     };
     (shard_id as usize) % lane_count
 }
 
+fn is_write_request(req: &RpcRequest) -> bool {
+    matches!(
+        req,
+        RpcRequest::Exec { .. }
+            | RpcRequest::ExecBatch { .. }
+            | RpcRequest::TxBegin { .. }
+            | RpcRequest::TxStep { .. }
+            | RpcRequest::TxCommit { .. }
+            | RpcRequest::Ddl { .. }
+            | RpcRequest::Split { .. }
+            | RpcRequest::OutboxApply { .. }
+            | RpcRequest::TempPin { .. }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve_connection(
     mut stream: TcpStream,
     stopping: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     lane_senders: Vec<SyncSender<LaneRequest>>,
     node_id: u64,
     owner_addr: String,
     shard_zero: ShardZero,
+    metrics: Arc<MetricsRegistry>,
+    reply_timeout: Duration,
 ) {
     let mut len_buf = [0u8; 4];
     while !stopping.load(Ordering::Acquire) {
@@ -421,7 +781,6 @@ fn serve_connection(
             Err(_) => return,
         }
         let frame_len = u32::from_le_bytes(len_buf) as usize;
-        // Validate frame length BEFORE allocating any buffer.
         if frame_len == 0 || frame_len > MAX_FRAME_BYTES {
             let err_resp = RpcResponse::Error(RpcErrorPayload {
                 code: ErrorCode::InvalidArgument,
@@ -439,47 +798,103 @@ fn serve_connection(
             Ok(false) => return,
             Err(_) => return,
         }
-        let resp = match decode_request(&payload) {
-            Ok(req) => {
-                let lane_idx = target_lane_for_request(&req, lane_senders.len());
-                let (reply_tx, reply_rx) = mpsc::channel();
-                match lane_senders[lane_idx].try_send(LaneRequest {
-                    req,
-                    reply: reply_tx,
-                }) {
-                    Ok(()) => match reply_rx.recv_timeout(REPLY_TIMEOUT) {
-                        Ok(r) => r,
-                        Err(mpsc::RecvTimeoutError::Timeout) => RpcResponse::Error(RpcErrorPayload {
-                            code: ErrorCode::IoError,
-                            message: "lane reply timed out".to_string(),
+        let resp = match decode_request_envelope(&payload) {
+            Ok(env) => {
+                if env.protocol_version != 0 && env.protocol_version != PROTOCOL_VERSION {
+                    RpcResponse::Error(RpcErrorPayload {
+                        code: ErrorCode::InvalidArgument,
+                        message: format!(
+                            "unsupported protocol version {} (expected {})",
+                            env.protocol_version, PROTOCOL_VERSION
+                        ),
+                        latest_route_epoch: shard_zero.latest_route_epoch(),
+                        owner_node_id: node_id,
+                        owner_addr: owner_addr.clone(),
+                    })
+                } else if matches!(env.request, RpcRequest::Drain { .. }) {
+                    // Mark draining and unready, then broadcast drain to all lanes.
+                    draining.store(true, Ordering::Release);
+                    metrics.set_ready(false);
+                    let mut total_drained = 0u32;
+                    let mut all_ok = true;
+                    for sender in &lane_senders {
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        match sender.try_send(LaneRequest {
+                            req: env.request.clone(),
+                            deadline_ms: env.deadline_ms,
+                            auth_token: env.auth_token.clone(),
+                            reply: reply_tx,
+                        }) {
+                            Ok(()) => match reply_rx.recv_timeout(reply_timeout) {
+                                Ok(RpcResponse::Drain { drained_shards, ok }) => {
+                                    total_drained = total_drained.saturating_add(drained_shards);
+                                    all_ok &= ok;
+                                }
+                                Ok(_) => {}
+                                Err(_) => all_ok = false,
+                            },
+                            Err(_) => all_ok = false,
+                        }
+                    }
+                    RpcResponse::Drain {
+                        drained_shards: total_drained,
+                        ok: all_ok,
+                    }
+                } else if draining.load(Ordering::Acquire) && is_write_request(&env.request) {
+                    RpcResponse::Error(RpcErrorPayload {
+                        code: ErrorCode::Overloaded,
+                        message: "server is draining".to_string(),
+                        latest_route_epoch: shard_zero.latest_route_epoch(),
+                        owner_node_id: node_id,
+                        owner_addr: owner_addr.clone(),
+                    })
+                } else {
+                    let lane_idx = target_lane_for_request(&env.request, lane_senders.len());
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    match lane_senders[lane_idx].try_send(LaneRequest {
+                        req: env.request,
+                        deadline_ms: env.deadline_ms,
+                        auth_token: env.auth_token,
+                        reply: reply_tx,
+                    }) {
+                        Ok(()) => match reply_rx.recv_timeout(reply_timeout) {
+                            Ok(r) => r,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                RpcResponse::Error(RpcErrorPayload {
+                                    code: ErrorCode::IoError,
+                                    message: "lane reply timed out".to_string(),
+                                    latest_route_epoch: shard_zero.latest_route_epoch(),
+                                    owner_node_id: node_id,
+                                    owner_addr: owner_addr.clone(),
+                                })
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                RpcResponse::Error(RpcErrorPayload {
+                                    code: ErrorCode::IoError,
+                                    message: "lane dropped reply channel".to_string(),
+                                    latest_route_epoch: shard_zero.latest_route_epoch(),
+                                    owner_node_id: node_id,
+                                    owner_addr: owner_addr.clone(),
+                                })
+                            }
+                        },
+                        Err(TrySendError::Full(_)) => RpcResponse::Error(RpcErrorPayload {
+                            code: ErrorCode::Overloaded,
+                            message: "lane ingress channel saturated".to_string(),
                             latest_route_epoch: shard_zero.latest_route_epoch(),
                             owner_node_id: node_id,
                             owner_addr: owner_addr.clone(),
                         }),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(TrySendError::Disconnected(_)) => {
                             RpcResponse::Error(RpcErrorPayload {
                                 code: ErrorCode::IoError,
-                                message: "lane dropped reply channel".to_string(),
+                                message: "lane shutting down".to_string(),
                                 latest_route_epoch: shard_zero.latest_route_epoch(),
                                 owner_node_id: node_id,
                                 owner_addr: owner_addr.clone(),
                             })
                         }
-                    },
-                    Err(TrySendError::Full(_)) => RpcResponse::Error(RpcErrorPayload {
-                        code: ErrorCode::Overloaded,
-                        message: "lane ingress channel saturated".to_string(),
-                        latest_route_epoch: shard_zero.latest_route_epoch(),
-                        owner_node_id: node_id,
-                        owner_addr: owner_addr.clone(),
-                    }),
-                    Err(TrySendError::Disconnected(_)) => RpcResponse::Error(RpcErrorPayload {
-                        code: ErrorCode::IoError,
-                        message: "lane shutting down".to_string(),
-                        latest_route_epoch: shard_zero.latest_route_epoch(),
-                        owner_node_id: node_id,
-                        owner_addr: owner_addr.clone(),
-                    }),
+                    }
                 }
             }
             Err(e) => RpcResponse::Error(RpcErrorPayload {

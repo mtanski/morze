@@ -69,6 +69,7 @@ fn base_config(label: &str) -> MdnodeConfig {
         split_threshold_bytes: 64 * 1024 * 1024,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
+        ..MdnodeConfig::default()
     }
 }
 
@@ -102,6 +103,7 @@ fn round_trip_all_15_rpcs() {
             routes,
             latest_route_epoch,
             has_more,
+            table_groups: _,
         } => {
             assert!(!routes.is_empty());
             assert!(!has_more);
@@ -388,6 +390,7 @@ fn round_trip_all_15_rpcs() {
             shard_id: 1,
             cf_id: Some(0),
             force_rewrite_clamped: true,
+            major: false,
         },
     ) {
         RpcResponse::Compact {

@@ -1,12 +1,14 @@
 //! CLI entrypoint for the `mdnode` metadata server binary.
 
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use morze_cnode_proto::wire::{Anchor, AnchorPeer};
 use morzedb_mdnode::{InMemoryClusterStore, MdnodeConfig, MdnodeServer, RealClusterStore};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -34,24 +36,82 @@ fn install_signal_handlers() {
 #[cfg(not(unix))]
 fn install_signal_handlers() {}
 
-fn parse_args() -> Result<MdnodeConfig, String> {
+struct CliOptions {
+    cfg: MdnodeConfig,
+    cnode_anchor: Option<PathBuf>,
+}
+
+fn load_anchor(path: &Path) -> Result<Anchor, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --cnode-anchor '{}': {e}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse --cnode-anchor '{}': {e}", path.display()))
+}
+
+fn parse_cluster_uuid(raw: &str) -> Result<u128, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x") {
+        u128::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex --cluster-uuid '{raw}': {e}"))
+    } else {
+        trimmed
+            .parse::<u128>()
+            .map_err(|e| format!("invalid --cluster-uuid '{raw}': {e}"))
+    }
+}
+
+fn parse_args() -> Result<CliOptions, String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Pre-scan for --config so subsequent CLI flags override TOML values.
     let mut cfg = MdnodeConfig::default();
-    let mut args = std::env::args().skip(1);
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        if raw_args[i] == "--config" {
+            let path = raw_args
+                .get(i + 1)
+                .ok_or_else(|| "missing value for flag '--config'".to_string())?;
+            cfg = MdnodeConfig::from_toml(Path::new(path))?;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut cnode_anchor: Option<PathBuf> = None;
+    let mut args = raw_args.into_iter();
     while let Some(flag) = args.next() {
         let mut val = || {
             args.next()
                 .ok_or_else(|| format!("missing value for flag '{flag}'"))
         };
         match flag.as_str() {
+            "--config" => {
+                let _ = val()?;
+            }
             "--id" => {
                 cfg.node_id = val()?
                     .parse()
                     .map_err(|e| format!("invalid --id: {e}"))?;
             }
+            "--tenant-id" => {
+                cfg.tenant_id = val()?;
+            }
+            "--pool-id" => {
+                cfg.pool_id = val()?
+                    .parse()
+                    .map_err(|e| format!("invalid --pool-id: {e}"))?;
+            }
+            "--cluster-uuid" => {
+                cfg.cluster_uuid = parse_cluster_uuid(&val()?)?;
+            }
             "--bind" => {
                 cfg.bind_addr = val()?
                     .parse::<SocketAddr>()
                     .map_err(|e| format!("invalid --bind: {e}"))?;
+            }
+            "--cnode-anchor" => {
+                cnode_anchor = Some(PathBuf::from(val()?));
             }
             "--cnode-peers" => {
                 let raw = val()?;
@@ -89,33 +149,94 @@ fn parse_args() -> Result<MdnodeConfig, String> {
                     .parse()
                     .map_err(|e| format!("invalid --split-threshold-bytes: {e}"))?;
             }
+            "--metrics-bind" => {
+                cfg.metrics_bind = Some(
+                    val()?
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --metrics-bind: {e}"))?,
+                );
+            }
+            "--metrics-per-lane" => {
+                cfg.metrics_per_lane = true;
+            }
+            "--log-level" => {
+                cfg.log_level = val()?;
+            }
+            "--log-file" => {
+                cfg.log_file = Some(PathBuf::from(val()?));
+            }
+            "--slow-query-ms" => {
+                cfg.slow_query_ms = val()?
+                    .parse()
+                    .map_err(|e| format!("invalid --slow-query-ms: {e}"))?;
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: mdnode [--id N] [--bind ADDR] [--cnode-peers A,B] [--data-dir PATH] \
-                     [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] [--split-threshold-bytes N]"
+                    "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
+                     [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
+                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
+                     [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
+                     [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
-    Ok(cfg)
+
+    cfg.validate()?;
+    Ok(CliOptions { cfg, cnode_anchor })
 }
 
 fn main() {
-    let cfg = match parse_args() {
-        Ok(c) => c,
+    let opts = match parse_args() {
+        Ok(o) => o,
         Err(e) => {
             eprintln!("mdnode: {e}");
             std::process::exit(2);
         }
     };
+    let mut cfg = opts.cfg;
 
-    let server = if cfg.cnode_peers.is_empty() {
+    let server = if let Some(anchor_path) = opts.cnode_anchor {
+        match load_anchor(&anchor_path) {
+            Ok(anchor) => {
+                if cfg.cluster_uuid == 0 {
+                    cfg.cluster_uuid = anchor.cluster_uuid;
+                }
+                let tenant_id = cfg.tenant_id.clone();
+                let pool_id = cfg.pool_id;
+                let cluster_uuid = cfg.cluster_uuid;
+                match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, anchor.peers) {
+                    Ok(store) => MdnodeServer::start_with_store(cfg, Arc::new(store)),
+                    Err(e) => {
+                        eprintln!("mdnode: failed to connect cluster store: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("mdnode: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else if cfg.cnode_peers.is_empty() {
         let store = Arc::new(InMemoryClusterStore::new());
         MdnodeServer::start_with_store(cfg, store)
     } else {
-        match RealClusterStore::connect(cfg.cnode_peers.clone(), 1) {
+        let peers: Vec<AnchorPeer> = cfg
+            .cnode_peers
+            .iter()
+            .enumerate()
+            .map(|(idx, addr)| AnchorPeer {
+                id: (idx as u64) + 1,
+                addr: addr.to_string(),
+            })
+            .collect();
+        let tenant_id = cfg.tenant_id.clone();
+        let pool_id = cfg.pool_id;
+        let cluster_uuid = cfg.cluster_uuid;
+        match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, peers) {
             Ok(store) => MdnodeServer::start_with_store(cfg, Arc::new(store)),
             Err(e) => {
                 eprintln!("mdnode: failed to connect cluster store: {e}");
@@ -135,7 +256,7 @@ fn main() {
     install_signal_handlers();
     println!("mdnode listening on {}", server.local_addr());
 
-    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !server.is_draining() {
         thread::sleep(Duration::from_millis(250));
         if !server.lease_status().is_valid() {
             break;

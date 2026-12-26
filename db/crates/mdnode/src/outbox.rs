@@ -127,7 +127,8 @@ impl OutboxDrainer {
             q.values().take(limit).cloned().collect()
         };
 
-        let acked_seq = send_fn(source_shard_id, target_shard_id, batch)?;
+        let max_sent_seq = batch.last().map(|item| item.outbox_seq).unwrap_or(0);
+        let acked_seq = send_fn(source_shard_id, target_shard_id, batch)?.min(max_sent_seq);
 
         // Advance watermark and delete ONLY rows <= acked_seq.
         let prev = self.acked_seqs.get(&key).copied().unwrap_or(0);
@@ -200,20 +201,16 @@ impl TempPinTable {
 
     /// Pin `target_hash` until `now_ms + min(ttl_ms, MAX_TEMP_PIN_TTL_MS)`,
     /// returning the expiry timestamp.
-    pub fn pin(&mut self, target_hash: Vec<u8>, ttl_ms: u64, now_ms: u64) -> u64 {
+    ///
+    /// Expired pins are reaped when the table is full; live unexpired pins are
+    /// never evicted.
+    pub fn pin(&mut self, target_hash: Vec<u8>, ttl_ms: u64, now_ms: u64) -> Result<u64, String> {
         let clamped_ttl = ttl_ms.min(MAX_TEMP_PIN_TTL_MS);
         let expires_at_ms = now_ms.saturating_add(clamped_ttl);
         if !self.pins.contains_key(&target_hash) && self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
             self.reap_expired(now_ms);
             if self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
-                if let Some(oldest_key) = self
-                    .pins
-                    .iter()
-                    .min_by_key(|(_, &exp)| exp)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.pins.remove(&oldest_key);
-                }
+                return Err("temp pin table full of active pins".to_string());
             }
         }
         let entry = self
@@ -225,7 +222,7 @@ impl TempPinTable {
                 }
             })
             .or_insert(expires_at_ms);
-        *entry
+        Ok(*entry)
     }
 
     /// Return `true` if `target_hash` is currently pinned and unexpired at `now_ms`.
@@ -248,5 +245,102 @@ impl TempPinTable {
 
     pub fn is_empty(&self) -> bool {
         self.pins.is_empty()
+    }
+
+    /// Global outbox-barrier GC invariant: return `true` only when `ref_count == 0`,
+    /// the global outbox barrier has caught up, and no unexpired pin exists for
+    /// `target_hash` at `now_ms`.
+    pub fn can_gc_target(
+        &self,
+        target_hash: &[u8],
+        ref_count: u64,
+        now_ms: u64,
+        global_outbox_caught_up: bool,
+    ) -> bool {
+        ref_count == 0 && global_outbox_caught_up && !self.is_pinned(target_hash, now_ms)
+    }
+
+    /// Validate and serialize the pin table into a bounded, versioned binary format (`MTP1`).
+    pub fn try_serialize(&self) -> Result<Vec<u8>, String> {
+        let count = self.pins.len();
+        if count > MAX_TEMP_PIN_ENTRIES {
+            return Err(format!(
+                "temp pin table entry count {count} exceeds max {MAX_TEMP_PIN_ENTRIES}"
+            ));
+        }
+        let mut out = Vec::with_capacity(8 + count * 24);
+        out.extend_from_slice(b"MTP1");
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        for (key, &expires_at_ms) in &self.pins {
+            if key.len() > morzedb_proto::MAX_KEY_BYTES {
+                return Err(format!(
+                    "temp pin key length {} exceeds max {}",
+                    key.len(),
+                    morzedb_proto::MAX_KEY_BYTES
+                ));
+            }
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&expires_at_ms.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Serialize the pin table into a bounded, versioned binary format (`MTP1`).
+    /// Panics if bounds are violated; prefer [`Self::try_serialize`] for fallible encoding.
+    pub fn serialize(&self) -> Vec<u8> {
+        self.try_serialize()
+            .expect("temp pin table exceeds serialization bounds")
+    }
+
+    /// Deserialize a pin table from bytes produced by [`Self::serialize`].
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 8 {
+            return Err(format!(
+                "temp pin table too short: {} bytes (min 8)",
+                bytes.len()
+            ));
+        }
+        if &bytes[..4] != b"MTP1" {
+            return Err("invalid temp pin table magic".to_string());
+        }
+        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        if count > MAX_TEMP_PIN_ENTRIES {
+            return Err(format!(
+                "temp pin table entry count {count} exceeds max {MAX_TEMP_PIN_ENTRIES}"
+            ));
+        }
+        let mut off = 8usize;
+        let mut pins = BTreeMap::new();
+        for _ in 0..count {
+            if off.saturating_add(4) > bytes.len() {
+                return Err("truncated temp pin key length".to_string());
+            }
+            let key_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if key_len > morzedb_proto::MAX_KEY_BYTES {
+                return Err(format!(
+                    "temp pin key length {key_len} exceeds max {}",
+                    morzedb_proto::MAX_KEY_BYTES
+                ));
+            }
+            if off.saturating_add(key_len).saturating_add(8) > bytes.len() {
+                return Err("truncated temp pin entry".to_string());
+            }
+            let key = bytes[off..off + key_len].to_vec();
+            off += key_len;
+            let expires_at_ms = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            off += 8;
+            if pins.insert(key, expires_at_ms).is_some() {
+                return Err("duplicate temp pin key".to_string());
+            }
+        }
+        if off != bytes.len() {
+            return Err(format!(
+                "trailing bytes after temp pin table: {} bytes",
+                bytes.len() - off
+            ));
+        }
+        Ok(Self { pins })
     }
 }

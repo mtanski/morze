@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use morzedb_proto::ShardRouteInfo;
+use morzedb_proto::{ShardRouteInfo, TableGroupInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{now_ms, ClusterMetaStore};
@@ -54,6 +54,8 @@ pub struct ShardRecord {
     pub high_key: Vec<u8>,
     pub owner_node_id: u64,
     pub owner_addr: String,
+    #[serde(default)]
+    pub owner_lane: u16,
     pub host_lease_epoch: u64,
     pub log_manifest_chunk_id: u128,
     pub manifest_chunk_id: u128,
@@ -76,6 +78,7 @@ impl ShardRecord {
             route_epoch: self.route_epoch,
             size_bytes: self.size_bytes,
             state: self.state.clone(),
+            owner_lane: self.owner_lane,
         }
     }
 }
@@ -170,11 +173,14 @@ impl ShardZero {
             return Ok(Self::new());
         };
         if ptr_bytes.len() < 16 {
-            return Ok(Self::new());
+            return Err(format!(
+                "invalid shard 0 root pointer length: {} bytes (expected >= 16)",
+                ptr_bytes.len()
+            ));
         }
         let chunk_id = u128::from_le_bytes(ptr_bytes[..16].try_into().unwrap());
         let Some(data) = store.get_chunk(chunk_id)? else {
-            return Ok(Self::new());
+            return Err(format!("missing shard 0 snapshot chunk {chunk_id}"));
         };
         let state: ShardZeroState =
             serde_json::from_slice(&data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
@@ -200,8 +206,15 @@ impl ShardZero {
         };
         store.put_chunk(chunk_id, bytes)?;
         let ptr = chunk_id.to_le_bytes();
-        let won = store.cas_root_meta_pointer(expected.as_deref(), &ptr)?;
+        let won = match store.cas_root_meta_pointer(expected.as_deref(), &ptr) {
+            Ok(won) => won,
+            Err(e) => {
+                let _ = store.delete_chunk(chunk_id);
+                return Err(e);
+            }
+        };
         if !won {
+            let _ = store.delete_chunk(chunk_id);
             return Err("shard 0 snapshot CAS failed: lost root pointer race".to_string());
         }
         {
@@ -301,6 +314,7 @@ impl ShardZero {
             high_key: Vec::new(),
             owner_node_id,
             owner_addr: owner_addr.to_string(),
+            owner_lane: 0,
             host_lease_epoch,
             log_manifest_chunk_id: 0,
             manifest_chunk_id: 0,
@@ -361,6 +375,21 @@ impl ShardZero {
         }
     }
 
+    /// Update a shard's owning lane index.
+    pub fn set_owner_lane(&self, shard_id: u64, owner_lane: u16) {
+        let mut st = self.inner.write().expect("shard 0 lock poisoned");
+        let next_route = st.latest_route_epoch.saturating_add(1);
+        if let Some(rec) = st.sys_shards.get_mut(&shard_id) {
+            if rec.owner_lane != owner_lane {
+                rec.owner_lane = owner_lane;
+                rec.route_epoch = next_route;
+                st.latest_route_epoch = next_route;
+                drop(st);
+                self.route_gen.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
     /// CAS-guarded shard claim for failover and zombie writer fencing.
     pub fn claim_shard(
         &self,
@@ -398,6 +427,57 @@ impl ShardZero {
         Ok(out)
     }
 
+    /// Claim all active shards owned by `dead_node_id` in `Shard 0`.
+    ///
+    /// Performs epoch-guarded reassignment, bumps `route_epoch` and `route_gen`,
+    /// and returns the updated [`ShardRecord`]s.
+    pub fn claim_orphaned_shards(
+        &self,
+        dead_node_id: u64,
+        new_owner_node_id: u64,
+        new_owner_addr: &str,
+        new_owner_lane: u16,
+        new_lease_epoch: u64,
+    ) -> Result<Vec<ShardRecord>, String> {
+        if new_lease_epoch == 0 {
+            return Err("claim_orphaned_shards rejected: new_lease_epoch must be > 0".to_string());
+        }
+        let mut st = self.inner.write().expect("shard 0 lock poisoned");
+        let mut claimed = Vec::new();
+        let mut next_route = st.latest_route_epoch;
+
+        for rec in st.sys_shards.values_mut() {
+            if rec.state == "split" || rec.owner_node_id != dead_node_id {
+                continue;
+            }
+            let fenced_epoch = if new_lease_epoch <= rec.host_lease_epoch {
+                if dead_node_id == new_owner_node_id {
+                    return Err(format!(
+                        "claim_orphaned_shards rejected for shard {}: new_lease_epoch {} must be > {}",
+                        rec.shard_id, new_lease_epoch, rec.host_lease_epoch
+                    ));
+                }
+                rec.host_lease_epoch.saturating_add(1)
+            } else {
+                new_lease_epoch
+            };
+            next_route = next_route.saturating_add(1);
+            rec.owner_node_id = new_owner_node_id;
+            rec.owner_addr = new_owner_addr.to_string();
+            rec.owner_lane = new_owner_lane;
+            rec.host_lease_epoch = fenced_epoch;
+            rec.route_epoch = next_route;
+            claimed.push(rec.clone());
+        }
+
+        if !claimed.is_empty() {
+            st.latest_route_epoch = next_route;
+            drop(st);
+            self.route_gen.fetch_add(1, Ordering::Release);
+        }
+        Ok(claimed)
+    }
+
     /// Atomically transition a parent shard into two child shards and record shared SST refs.
     pub fn apply_split(
         &self,
@@ -407,6 +487,12 @@ impl ShardZero {
         mut right_shard: ShardRecord,
         shared_ssts: &[u128],
     ) -> Result<u64, String> {
+        if left_shard.shard_id == right_shard.shard_id {
+            return Err(format!(
+                "apply_split rejected: left and right shard IDs must differ (both {})",
+                left_shard.shard_id
+            ));
+        }
         let mut st = self.inner.write().expect("shard 0 lock poisoned");
         let parent = st
             .sys_shards
@@ -415,6 +501,16 @@ impl ShardZero {
             .clone();
         if parent.state == "split" {
             return Err(format!("parent shard {parent_shard_id} already split"));
+        }
+        if split_key <= parent.low_key.as_slice() {
+            return Err(format!(
+                "apply_split rejected: split_key must be > parent.low_key for shard {parent_shard_id}"
+            ));
+        }
+        if !parent.high_key.is_empty() && split_key >= parent.high_key.as_slice() {
+            return Err(format!(
+                "apply_split rejected: split_key must be < parent.high_key for shard {parent_shard_id}"
+            ));
         }
         let next_epoch = st.latest_route_epoch.saturating_add(1);
         st.latest_route_epoch = next_epoch;
@@ -506,6 +602,23 @@ impl ShardZero {
             .collect()
     }
 
+    /// Return all registered table groups formatted for wire `syncRoutes` responses.
+    pub fn table_groups_info(&self) -> Vec<TableGroupInfo> {
+        self.inner
+            .read()
+            .expect("shard 0 lock poisoned")
+            .sys_table_groups
+            .values()
+            .map(|g| TableGroupInfo {
+                group_id: g.group_id,
+                group_name: g.group_name.clone(),
+                shard_strategy: g.shard_strategy.clone(),
+                schema_version: g.schema_version,
+                ddl_sql: g.ddl_sql.clone(),
+            })
+            .collect()
+    }
+
     /// Return a `ShardZeroLogManifestStore` view backed by this `Shard 0`.
     pub fn log_manifest_store(&self) -> ShardZeroLogManifestStore {
         ShardZeroLogManifestStore {
@@ -573,8 +686,15 @@ impl ShardZeroLogManifestStore {
         };
         store.put_chunk(snap_chunk_id, bytes)?;
         let ptr = snap_chunk_id.to_le_bytes();
-        let won = store.cas_root_meta_pointer(expected.as_deref(), &ptr)?;
+        let won = match store.cas_root_meta_pointer(expected.as_deref(), &ptr) {
+            Ok(won) => won,
+            Err(e) => {
+                let _ = store.delete_chunk(snap_chunk_id);
+                return Err(e);
+            }
+        };
         if !won {
+            let _ = store.delete_chunk(snap_chunk_id);
             return Err("shard 0 snapshot CAS failed: lost root pointer race".to_string());
         }
         {
@@ -603,6 +723,9 @@ impl ShardZeroLogManifestStore {
 
     pub fn remove(&self, shard_id: u64) -> Option<LogManifestPointer> {
         let mut st = self.shard_zero.inner.write().expect("shard 0 lock poisoned");
+        if let Some(rec) = st.sys_shards.get_mut(&shard_id) {
+            rec.log_manifest_chunk_id = 0;
+        }
         st.log_manifests.remove(&shard_id)
     }
 }

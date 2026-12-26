@@ -22,6 +22,11 @@ morze-log = { path = "../morze/blocks/log", default-features = false }
 morze-cnode-proto = { path = "../morze/proto/cnode" }
 morze-cnode-client = { path = "../morze/client/cnode" }
 morze-snode-client = { path = "../morze/client/snode" }
+morze-logging = { path = "../morze/blocks/logging" }
+morze-metrics = { path = "../morze/blocks/metrics" }
+morze-auth = { path = "../morze/blocks/auth" }
+laneio = { path = "../morze/laneio" }
+shinkansen = { path = "../morze/shinkansen" }
 reactor = { path = "../morze/reactor" }
 turso_core = { version = "0.8.4", default-features = false, features = [
     "fs",
@@ -37,6 +42,7 @@ crc32fast = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 capnp = { version = "0.28", features = ["unaligned"] }
 rtrb = "0.3"

@@ -177,6 +177,31 @@ pub fn run_compaction_cf(
     let Some(job) = job else {
         return Ok(CompactionReport::default());
     };
+    execute_compaction_job(lsm, cf_id, &job, store, shard_zero, next_chunk_id)
+}
+
+/// Execute a major compaction across all SSTables in `cf_id` via `LsmEngine::compact_all_cf`.
+pub fn run_major_compaction_cf(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    next_chunk_id: &mut u128,
+) -> Result<CompactionReport, String> {
+    let Some(job) = lsm.compact_all_cf(cf_id) else {
+        return Ok(CompactionReport::default());
+    };
+    execute_compaction_job(lsm, cf_id, &job, store, shard_zero, next_chunk_id)
+}
+
+fn execute_compaction_job(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    job: &CompactionJob,
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    next_chunk_id: &mut u128,
+) -> Result<CompactionReport, String> {
 
     let mut inputs: HashMap<u64, Vec<u8>> = HashMap::with_capacity(job.input_ssts.len());
     for meta in &job.input_ssts {
@@ -190,7 +215,7 @@ pub fn run_compaction_cf(
     let out_chunk_id = *next_chunk_id;
     *next_chunk_id = next_chunk_id.saturating_add(1);
     let result = lsm
-        .build_compaction_cf(cf_id, &job, &inputs, out_chunk_id)
+        .build_compaction_cf(cf_id, job, &inputs, out_chunk_id)
         .map_err(|e| format!("build_compaction_cf failed: {e}"))?;
 
     let mut report = CompactionReport {
@@ -368,8 +393,30 @@ impl PendingManifestGc {
         &mut self,
         now_ms: u64,
         store: &dyn ClusterMetaStore,
-        mut is_pinned: F,
+        is_pinned: F,
     ) -> Result<Vec<u128>, String>
+    where
+        F: FnMut(u128, u64) -> bool,
+    {
+        let (deleted, err) = self.drain_ready_checked_partial(now_ms, store, is_pinned);
+        match err {
+            None => Ok(deleted),
+            Some(e) if deleted.is_empty() => Err(e),
+            Some(e) => Err(format!("{e} (already deleted chunks: {deleted:?})")),
+        }
+    }
+
+    /// Delete queued manifest chunks whose grace window has elapsed and for which
+    /// `is_pinned(chunk_id, now_ms)` returns `false`, returning both the chunk IDs
+    /// deleted before any error and the first error encountered.
+    ///
+    /// On error, the failing chunk and all remaining chunks stay queued for retry.
+    pub fn drain_ready_checked_partial<F>(
+        &mut self,
+        now_ms: u64,
+        store: &dyn ClusterMetaStore,
+        mut is_pinned: F,
+    ) -> (Vec<u128>, Option<String>)
     where
         F: FnMut(u128, u64) -> bool,
     {
@@ -382,7 +429,7 @@ impl PendingManifestGc {
                     keep.push_back((chunk_id, obsolete_at_ms));
                     keep.append(&mut self.queue);
                     self.queue = keep;
-                    return Err(e);
+                    return (deleted, Some(e));
                 }
                 deleted.push(chunk_id);
             } else {
@@ -390,7 +437,7 @@ impl PendingManifestGc {
             }
         }
         self.queue = keep;
-        Ok(deleted)
+        (deleted, None)
     }
 }
 
