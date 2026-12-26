@@ -411,6 +411,12 @@ impl MdnodeConfig {
         if self.lanes == 0 {
             return Err("lanes must be > 0".to_string());
         }
+        if self.lanes > 253 {
+            return Err(format!(
+                "lanes={} exceeds maximum supported value 253 (lane tags 254..=255 are reserved for background chunk IDs)",
+                self.lanes
+            ));
+        }
         if self.lease_ttl_ms < 100 {
             return Err(format!(
                 "lease_ttl_ms={} is too small: must be >= 100",

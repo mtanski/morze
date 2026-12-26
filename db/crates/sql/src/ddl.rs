@@ -151,13 +151,52 @@ fn split_statements(input: &str) -> Result<Vec<&str>, SqlError> {
     let mut stmts = Vec::new();
     let mut seg_start = 0usize;
     let mut depth = 0usize;
+    let mut stmt_kw_idx = 0usize;
+    let mut saw_create = false;
+    let mut saw_temp = false;
+    let mut is_trigger_stmt = false;
+    let mut begin_depth = 0usize;
+    let mut case_depth = 0usize;
     for tok in &tokens {
+        if stmt_kw_idx == 0 {
+            saw_create = tok.eq_kw("CREATE");
+        } else if stmt_kw_idx == 1 && saw_create {
+            if tok.eq_kw("TRIGGER") {
+                is_trigger_stmt = true;
+            } else if tok.eq_kw("TEMP") || tok.eq_kw("TEMPORARY") {
+                saw_temp = true;
+            }
+        } else if stmt_kw_idx == 2 && saw_create && saw_temp && tok.eq_kw("TRIGGER") {
+            is_trigger_stmt = true;
+        }
+        stmt_kw_idx += 1;
+
+        if is_trigger_stmt && depth == 0 {
+            if tok.eq_kw("BEGIN") {
+                begin_depth += 1;
+            } else if tok.eq_kw("CASE") {
+                case_depth += 1;
+            } else if tok.eq_kw("END") {
+                if case_depth > 0 {
+                    case_depth -= 1;
+                } else {
+                    begin_depth = begin_depth.saturating_sub(1);
+                }
+            }
+        }
+
         match tok.token_type {
             TokenType::TK_LP => depth += 1,
             TokenType::TK_RP => depth = depth.saturating_sub(1),
-            TokenType::TK_SEMI if depth == 0 => {
+            TokenType::TK_SEMI if depth == 0 && begin_depth == 0 => {
                 stmts.push(&input[seg_start..tok.start]);
                 seg_start = tok.end;
+                stmt_kw_idx = 0;
+                saw_create = false;
+                saw_temp = false;
+                is_trigger_stmt = false;
+                begin_depth = 0;
+                case_depth = 0;
             }
             _ => {}
         }
@@ -822,4 +861,48 @@ fn validate_sqlite_sql(sql: &str) -> Result<(), SqlError> {
         return Err(SqlError::Parse("empty SQL statement".to_string()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_statements_preserves_create_trigger_body() {
+        let sql = "\
+            CREATE TABLE log (msg TEXT); \
+            CREATE TRIGGER tr_ins AFTER INSERT ON items BEGIN \
+                INSERT INTO log VALUES (CASE WHEN NEW.id > 0 THEN 'pos' ELSE 'neg' END); \
+                INSERT INTO log VALUES ('done'); \
+            END; \
+            SELECT * FROM log;";
+        let stmts = split_statements(sql).expect("split_statements");
+        let non_empty: Vec<&str> = stmts
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(non_empty.len(), 3, "got statements: {non_empty:?}");
+        assert!(non_empty[0].starts_with("CREATE TABLE log"));
+        assert!(non_empty[1].starts_with("CREATE TRIGGER tr_ins"));
+        assert!(non_empty[1].ends_with("END"));
+        assert_eq!(non_empty[2], "SELECT * FROM log");
+    }
+
+    #[test]
+    fn split_statements_preserves_temp_trigger_body() {
+        let sql = "\
+            CREATE TEMPORARY TRIGGER tr_del AFTER DELETE ON items BEGIN \
+                INSERT INTO log VALUES ('a'); \
+                INSERT INTO log VALUES ('b'); \
+            END;";
+        let stmts = split_statements(sql).expect("split_statements");
+        let non_empty: Vec<&str> = stmts
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(non_empty.len(), 1, "got statements: {non_empty:?}");
+        assert!(non_empty[0].ends_with("END"));
+    }
 }

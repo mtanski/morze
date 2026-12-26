@@ -15,7 +15,7 @@ startup immediately rather than being silently clamped.
 | `bind_addr` | `127.0.0.1:9400` | SocketAddr; must differ from `metrics_bind` |
 | `cnode_peers` | `[]` | Unique list of `SocketAddr` strings |
 | `data_dir` | `./mdnode-data` | Local data directory |
-| `lanes` | `1` | Must be `> 0` |
+| `lanes` | `1` | Must be in `1..=253` (tags `254..=255` reserved for background chunk IDs) |
 | `lease_ttl_ms` | `3000` | Must be `>= 100` |
 | `ingress_channel_cap` | `1024` | Must be `> 0` |
 | `block_cache_bytes` | `67108864` (64 MiB) | Must be `> 0`; propagates to `lsm.max_cached_bytes` if unset |
@@ -30,7 +30,8 @@ startup immediately rather than being silently clamped.
 | `log_file` | unset | Optional structured log output path |
 | `slow_query_ms` | `250` | Slow query logging threshold |
 | `max_vm_steps` | `1000000` | If set, must be `> 0` |
-| `nvme_cache_path` | unset | Optional local cache path |
+| `nvme_cache_path` | unset | Optional off-lane Tier-2 local NVMe CRC32 read cache directory |
+| `nvme_cache_max_bytes` | `268435456` (256 MiB) | Must be `> 0` when `nvme_cache_path` is set |
 | `max_connections` | `256` | Must be `> 0` |
 | `reply_timeout_ms` | `10000` | Must be `> 0` |
 | `dedupe_ring_cap` | `1024` | Must be `> 0` |
@@ -76,17 +77,30 @@ startup immediately rather than being silently clamped.
 ## `morzedb-fsck`
 
 Audits cluster metadata, manifest CRC32 integrity, shard range contiguity,
-shared SST refcounts, and outbox watermarks:
+shared SST refcounts, and outbox watermarks, and supports live barrier-gated
+orphan chunk GC:
 
 ```bash
+# Audit only
 morzedb-fsck --cnode-peers 1=127.0.0.1:7001,2=127.0.0.1:7002 \
   --tenant-id default --pool-id 1 --cluster-uuid 0x1 --json
+
+# Live orphan GC (requires persistent --seen-state; refuses deletion unless
+# --assume-outbox-caught-up is passed and fails closed on missing Down snodes
+# or unreadable TempPinTable state)
+morzedb-fsck --cnode-peers 1=127.0.0.1:7001,2=127.0.0.1:7002 \
+  --tenant-id default --pool-id 1 --cluster-uuid 0x1 \
+  --gc-orphans --seen-state /var/lib/morzedb/fsck-seen.json \
+  --min-age-secs 3600 --assume-outbox-caught-up
 ```
 
-In library code, `gc_orphans_with_barrier` enforces `OutboxBarrier` invariants
-so orphan chunks are only reclaimed when the global outbox is caught up and
-exceeds `min_age_secs`. The standalone CLI currently reports that `--gc-orphans`
-requires a `ChunkInventory` backend.
+`SnodeChunkInventory` lists live chunks across all `Up` and `Draining` snodes
+serving `--pool-id` via `SnodeClient::list_pool_chunks`, failing closed if any
+matching `Down` node exists or any query fails. Unseen chunks record age `0`
+in `--seen-state` (written atomically via `create_new` temp file + `sync_all` +
+rename) and are deleted only after surviving `--min-age-secs` while unpinned
+in the merged cluster `TempPinTable` (covering `shard_zero` owners, active
+leases from `list_leases`, and `--node-id` flags).
 
 ## `morzedb-bench`
 
@@ -130,4 +144,5 @@ for `models/split_and_failover.qnt`, `models/outbox_gc_barrier.qnt`, and
 - Native Rust client and CLI only (no PostgreSQL or MySQL wire protocol).
 - Single-tenant `Principal.tenant_id` check only; no full multi-tenant RBAC,
   mTLS, backup/PITR, or multi-region WAN replication.
-- Standalone `morzedb-fsck --gc-orphans` requires a `ChunkInventory` backend.
+- `vendor/turso_core` remains vendored in-tree until extracted to a pinned git
+  fork.

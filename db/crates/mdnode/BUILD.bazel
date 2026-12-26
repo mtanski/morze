@@ -89,6 +89,7 @@ rust_test(
     name = "multiprocess_cluster_e2e",
     srcs = ["tests/multiprocess_cluster_e2e.rs"],
     edition = "2021",
+    # Manual: spawns multi-process cluster binaries with real sockets/ports.
     tags = [
         "integration",
         "manual",

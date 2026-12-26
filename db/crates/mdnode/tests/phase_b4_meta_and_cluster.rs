@@ -400,3 +400,149 @@ fn shard_zero_concurrent_in_process_persists_serialize_and_remote_cas_fences() {
         "expected remote CAS fencing error, got: {err}"
     );
 }
+
+#[test]
+fn claim_orphaned_shards_durable_preserves_concurrent_in_memory_mutations() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct HookStore {
+        inner: InMemoryClusterStore,
+        fired: AtomicBool,
+        on_cas: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl ClusterMetaStore for HookStore {
+        fn acquire_or_renew_lease(
+            &self,
+            node_id: u64,
+            addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner
+                .acquire_or_renew_lease(node_id, addr, ttl_ms, now_ms)
+        }
+
+        fn release_lease(&self, node_id: u64, epoch: u64) -> Result<(), String> {
+            self.inner.release_lease(node_id, epoch)
+        }
+
+        fn get_lease(
+            &self,
+            node_id: u64,
+            now_ms: u64,
+        ) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_lease(node_id, now_ms)
+        }
+
+        fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+            self.inner.list_leases(now_ms)
+        }
+
+        fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_root_meta_pointer()
+        }
+
+        fn cas_root_meta_pointer(
+            &self,
+            expected: Option<&[u8]>,
+            new_val: &[u8],
+        ) -> Result<bool, String> {
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                (self.on_cas)();
+            }
+            self.inner.cas_root_meta_pointer(expected, new_val)
+        }
+
+        fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
+            self.inner.put_chunk(chunk_id, bytes)
+        }
+
+        fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+            self.inner.append_chunk(chunk_id, offset, bytes)
+        }
+
+        fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_chunk(chunk_id)
+        }
+
+        fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+            self.inner.get_range(chunk_id, offset, len)
+        }
+
+        fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String> {
+            self.inner.seal_chunk(chunk_id, epoch)
+        }
+
+        fn seal_chunk_opt(&self, chunk_id: u128, epoch: u64) -> Result<Option<u64>, String> {
+            self.inner.seal_chunk_opt(chunk_id, epoch)
+        }
+
+        fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+            self.inner.delete_chunk(chunk_id)
+        }
+
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            owner_node_id: u64,
+            owner_addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner
+                .acquire_or_renew_shard0_lease(owner_node_id, owner_addr, ttl_ms, now_ms)
+        }
+
+        fn release_shard0_lease(&self, epoch: u64) -> Result<(), String> {
+            self.inner.release_shard0_lease(epoch)
+        }
+
+        fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_shard0_lease(now_ms)
+        }
+
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            self.inner.next_cluster_epoch()
+        }
+    }
+
+    let base_store = InMemoryClusterStore::new();
+    let sz = Arc::new(ShardZero::new().with_node_id(1));
+    sz.ensure_shard(3, 1, 10, "127.0.0.1:9010", 5);
+    sz.ensure_shard(4, 1, 20, "127.0.0.1:9020", 7);
+    sz.save_snapshot(&base_store).unwrap();
+
+    // Hook fires during persist_state (inside cas_root_meta_pointer) to simulate a
+    // concurrent in-memory ShardZero mutation before claim_orphaned_shards_durable commits.
+    let sz_hook = Arc::clone(&sz);
+    let hook_store = HookStore {
+        inner: base_store,
+        fired: AtomicBool::new(false),
+        on_cas: Box::new(move || {
+            sz_hook.ensure_shard(77, 1, 20, "127.0.0.1:9020", 9);
+            sz_hook.update_shard_manifest(4, 0xABCD_0042, 4096);
+            sz_hook.update_shared_ref(0xEEEE_0001, 3);
+        }),
+    };
+
+    let epoch = hook_store.next_cluster_epoch().unwrap() + 10;
+    let claimed = sz
+        .claim_orphaned_shards_durable(10, 20, "127.0.0.1:9020", 4, epoch, &hook_store)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].shard_id, 3);
+    assert_eq!(sz.get_shard(3).unwrap().owner_node_id, 20);
+    assert_eq!(sz.get_shard(3).unwrap().host_lease_epoch, epoch);
+
+    // Concurrent mutations made during persist_state MUST be preserved.
+    let s77 = sz
+        .get_shard(77)
+        .expect("concurrently added shard 77 must not be clobbered");
+    assert_eq!(s77.owner_node_id, 20);
+    assert_eq!(s77.host_lease_epoch, 9);
+    let s4 = sz.get_shard(4).unwrap();
+    assert_eq!(s4.manifest_chunk_id, 0xABCD_0042);
+    assert_eq!(s4.size_bytes, 4096);
+    assert_eq!(sz.shared_ref_count(0xEEEE_0001), 3);
+}

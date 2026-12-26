@@ -601,3 +601,35 @@ fn mdnode_server_bypasses_nvme_cache_for_mutable_pins_chunk() {
 
     server.shutdown();
 }
+
+#[test]
+fn nvme_cache_replacing_lru_entry_with_larger_payload_respects_max_bytes() {
+    let dir = TempDirGuard::new("lru-replace-larger");
+    let hdr = NVME_CACHE_HEADER_LEN as u64;
+    // Budget fits 3 small entries (hdr + 10 = 46 each -> 138 bytes total).
+    // Replacing the LRU entry (cid=1, 46 bytes) with a larger entry (hdr + 90 = 126 bytes)
+    // must evict cid=1, cid=2, AND cid=3 so final bytes_used == 126 <= 140.
+    // With double-subtraction of `existing`, eviction stopped after popping cid=1 and cid=2
+    // leaving cid=3 (46) + cid=1 (126) = 172 > 140.
+    let max_bytes = (hdr + 10) * 3 + 2;
+    let cache = NvmeReadCache::open(&dir.path, max_bytes).expect("open cache");
+
+    assert!(cache.put(1, &[1u8; 10]).expect("put 1"));
+    assert!(cache.put(2, &[2u8; 10]).expect("put 2"));
+    assert!(cache.put(3, &[3u8; 10]).expect("put 3"));
+    assert_eq!(cache.metrics().bytes_used, (hdr + 10) * 3);
+
+    // Entry 1 is now the LRU entry. Replace it with a much larger payload.
+    assert!(cache.put(1, &[9u8; 90]).expect("replace 1 larger"));
+    let snap = cache.metrics();
+    assert!(
+        snap.bytes_used <= max_bytes,
+        "bytes_used {} exceeded max_bytes {}",
+        snap.bytes_used,
+        max_bytes
+    );
+    assert_eq!(snap.bytes_used, hdr + 90);
+    assert_eq!(cache.get(1).unwrap().as_deref(), Some(&[9u8; 90][..]));
+    assert!(cache.get(2).unwrap().is_none());
+    assert!(cache.get(3).unwrap().is_none());
+}

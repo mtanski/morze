@@ -1,5 +1,7 @@
 //! `MDBC` commit-batch framing (v2) and zero-copy recovery replay into `morze-lsm`.
 
+use std::collections::BTreeMap;
+
 use crc32fast::Hasher;
 use morze_lsm::LsmEngine;
 use thiserror::Error;
@@ -409,6 +411,23 @@ pub fn replay_frames_into_lsm_with_dedupe(
     checkpoint_lsn: u64,
     tolerate_corrupt_tail: bool,
 ) -> Result<(ReplaySummary, Vec<DedupeEntry>), WalError> {
+    let (summary, dedupe, _cf_bytes) = replay_frames_into_lsm_with_dedupe_and_bytes(
+        engine,
+        frames,
+        checkpoint_lsn,
+        tolerate_corrupt_tail,
+    )?;
+    Ok((summary, dedupe))
+}
+
+/// Same as [`replay_frames_into_lsm_with_dedupe`], also returning replayed
+/// byte counts per `cf_id` (excluding checkpoint-skipped frames).
+pub fn replay_frames_into_lsm_with_dedupe_and_bytes(
+    engine: &mut LsmEngine,
+    frames: &[&[u8]],
+    checkpoint_lsn: u64,
+    tolerate_corrupt_tail: bool,
+) -> Result<(ReplaySummary, Vec<DedupeEntry>, BTreeMap<u32, usize>), WalError> {
     let mut summary = ReplaySummary {
         frames_replayed: 0,
         frames_skipped_checkpoint: 0,
@@ -417,6 +436,7 @@ pub fn replay_frames_into_lsm_with_dedupe(
         truncated_tail_ignored: false,
     };
     let mut dedupe = Vec::new();
+    let mut cf_bytes: BTreeMap<u32, usize> = BTreeMap::new();
 
     for (idx, frame) in frames.iter().enumerate() {
         let is_last = idx + 1 == frames.len();
@@ -435,12 +455,17 @@ pub fn replay_frames_into_lsm_with_dedupe(
         for op in batch.ops {
             match op {
                 WalOpRef::Put { cf_id, key, val } => {
+                    let entry = cf_bytes.entry(cf_id).or_insert(0);
+                    *entry = entry.saturating_add(key.len()).saturating_add(val.len());
                     engine.put_cf(cf_id, key.to_vec(), val.to_vec(), batch.tx_seq);
                 }
                 WalOpRef::Delete { cf_id, key } => {
+                    let entry = cf_bytes.entry(cf_id).or_insert(0);
+                    *entry = entry.saturating_add(key.len());
                     engine.delete_cf(cf_id, key.to_vec(), batch.tx_seq);
                 }
                 WalOpRef::DropCf { cf_id } => {
+                    cf_bytes.remove(&cf_id);
                     let _ = engine.drop_cf(cf_id);
                 }
             }
@@ -460,7 +485,7 @@ pub fn replay_frames_into_lsm_with_dedupe(
         }
     }
 
-    Ok((summary, dedupe))
+    Ok((summary, dedupe, cf_bytes))
 }
 
 /// Replay `MDBC` v2 frames into an [`LsmEngine`], skipping frames with

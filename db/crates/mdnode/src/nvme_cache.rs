@@ -133,6 +133,7 @@ pub struct NvmeReadCache {
     corrupt_evictions: AtomicU64,
     bytes_used: AtomicU64,
     write_errors: AtomicU64,
+    invalidation_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for NvmeReadCache {
@@ -286,6 +287,7 @@ impl NvmeReadCache {
             corrupt_evictions: AtomicU64::new(0),
             bytes_used: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
+            invalidation_gen: AtomicU64::new(0),
         };
         cache.rebuild_from_disk()?;
         Ok(cache)
@@ -501,13 +503,13 @@ impl NvmeReadCache {
         // Hold the index mutex across eviction, atomic rename, and index insert so
         // concurrent puts/gets/removes cannot observe a torn eviction or unlink a fresh entry.
         let mut idx = self.index.lock().expect("nvme cache index poisoned");
-        let existing = idx.entries.get(&chunk_id).map_or(0, |e| e.file_bytes);
-        while idx
-            .used_bytes
-            .saturating_sub(existing)
-            .saturating_add(file_bytes)
-            > self.max_bytes
-        {
+        while {
+            let existing = idx.entries.get(&chunk_id).map_or(0, |e| e.file_bytes);
+            idx.used_bytes
+                .saturating_sub(existing)
+                .saturating_add(file_bytes)
+                > self.max_bytes
+        } {
             let Some((evict_id, _)) = idx.pop_lru() else {
                 break;
             };
@@ -530,6 +532,7 @@ impl NvmeReadCache {
 
     /// Remove an entry from the cache index and disk if present.
     pub fn remove(&self, chunk_id: u128) {
+        self.invalidation_gen.fetch_add(1, Ordering::Release);
         let mut idx = self.index.lock().expect("nvme cache index poisoned");
         let had = idx.remove(chunk_id).is_some();
         let used = idx.used_bytes;
@@ -537,6 +540,16 @@ impl NvmeReadCache {
             let _ = fs::remove_file(entry_path(&self.dir, chunk_id));
         }
         self.bytes_used.store(used, Ordering::Relaxed);
+    }
+
+    /// Monotonic counter incremented on cache invalidations (`remove`, `append_chunk`,
+    /// `delete_chunk`) so concurrent read-fills do not repopulate stale data.
+    pub fn invalidation_gen(&self) -> u64 {
+        self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    fn bump_invalidation_gen(&self) {
+        self.invalidation_gen.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -600,6 +613,7 @@ impl ClusterMetaStore for NvmeCachingClusterStore {
     fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
         match self.inner.put_chunk(chunk_id, bytes.clone()) {
             Ok(()) => {
+                self.cache.bump_invalidation_gen();
                 let _ = self.cache.put(chunk_id, &bytes);
                 Ok(())
             }
@@ -611,6 +625,7 @@ impl ClusterMetaStore for NvmeCachingClusterStore {
     }
 
     fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+        self.cache.bump_invalidation_gen();
         self.cache.remove(chunk_id);
         self.inner.append_chunk(chunk_id, offset, bytes)
     }
@@ -619,9 +634,12 @@ impl ClusterMetaStore for NvmeCachingClusterStore {
         if let Ok(Some(hit)) = self.cache.get(chunk_id) {
             return Ok(Some(hit));
         }
+        let gen_before = self.cache.invalidation_gen();
         let res = self.inner.get_chunk(chunk_id)?;
         if let Some(ref bytes) = res {
-            let _ = self.cache.put(chunk_id, bytes);
+            if self.cache.invalidation_gen() == gen_before {
+                let _ = self.cache.put(chunk_id, bytes);
+            }
         }
         Ok(res)
     }
@@ -642,6 +660,7 @@ impl ClusterMetaStore for NvmeCachingClusterStore {
     }
 
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        self.cache.bump_invalidation_gen();
         self.cache.remove(chunk_id);
         self.inner.delete_chunk(chunk_id)
     }

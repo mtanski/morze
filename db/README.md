@@ -35,11 +35,15 @@ A distributed, shared-nothing transactional SQL tablet database built on
     leases (`morzedb/<tenant_id>/...`), and the root pointer to `Shard 0`.
   - `Shard 0` holds table groups, shard bounds/owners/epochs, `LogManifest`
     pointers (`ShardZeroLogManifestStore`), and `sys_shared_sst_refs`.
-  - `mdnode` runs shared-nothing lanes with pooled `reactor::Fiber` handlers,
-    `ExecBatch`/`QueryOutbox`/`Drain` RPCs, lane-local route caches invalidated
-    by generation counter, bounded TCP framing, `(shard_id, request_id)` dedupe,
-    CLOCK idle-shard eviction, short-TTL interactive transactions, and an
-    isolated host-lease renewal thread.
+  - `mdnode` runs shared-nothing `io_uring` lane threads (`laneio::LaneRuntime`,
+    `TcpSource::bind_reuseport`) with an `N x N` lock-free `rtrb` cross-lane
+    steering mesh, multiplexed `reactor::GenericFiber` connections,
+    lane-local `PreparedStmtCache` (cap 128), `ExecBatch`/`QueryOutbox`/`Drain`
+    RPCs, lane-local route caches invalidated by generation counter, bounded
+    TCP framing, `(shard_id, request_id)` dedupe, CLOCK idle-shard eviction,
+    short-TTL interactive transactions, background `Compact`/`AutoSplit`/
+    `DrainOutbox`/`TempPin`/`GcManifests` workers, optional off-lane Tier-2
+    local NVMe CRC32 read cache, and an isolated host-lease renewal thread.
   - Observability and auth via `morze-metrics` (`/metrics`, `/metrics/lanes`,
     `/healthz`, `/readyz`), `morze-logging` (zero-alloc `rtrb` ring,
     `POST /debug/log-level`, `/debug/logs`), and `morze-auth`
@@ -53,17 +57,21 @@ A distributed, shared-nothing transactional SQL tablet database built on
   and `morzedb-snapshot` (`plan_shard_splits` + batched
   `SplitReader::next_kv`).
 - **Clients & tools:**
-  - `morzedb-client`: typed Rust client with `params![]` / `try_params![]`,
-    `ToSql`/`FromSql`/`FromRow`, `exec_batch`, batched `tx()`, interactive
-    `begin_tx()` with savepoints and rollback-on-drop, delta-synced
-    `ShardRouter`, transparent retries, mid-scan-split-safe
-    `scan_range`/`skip_scan_prefixes`, parallel `fan_out_partitions`, and admin
-    APIs.
-  - `morzedb-cli`: interactive REPL and scriptable CLI (`--local` and
-    `--anchor`) with `table|json|csv` output, `\timing`, `\x`, `\i`, and slash
-    commands.
+  - `morzedb-client`: typed Rust client with `--cnode-anchor` discovery
+    (`connect_via_cnode_anchor`), typed `encode_partition_key` /
+    `partition_typed`, `params![]` / `try_params![]`, `ToSql`/`FromSql`/
+    `FromRow`, `exec_batch`, batched `tx()`, read-modify-write `tx_rmw()`,
+    interactive `begin_tx()` with savepoints and rollback-on-drop, delta-synced
+    `ShardRouter`, `(owner_addr, owner_lane)` connection pool grouping,
+    transparent retries, mid-scan-split-safe `scan_range`/`skip_scan_prefixes`,
+    parallel `fan_out_partitions`, and admin APIs.
+  - `morzedb-cli`: interactive REPL and scriptable CLI (`--local`, `--anchor`,
+    and `--cnode-anchor` + `--tenant-id`) with `table|json|csv` output,
+    `MORZEDB_AUTH_TOKEN` fallback, `\timing`, `\x`, `\i`, and slash commands.
   - `morzedb-fsck`: cluster metadata, manifest CRC, shard coverage, shared
-    refcount, watermark auditor, and library `gc_orphans_with_barrier`.
+    refcount, watermark auditor, and live `--gc-orphans --seen-state <path>`
+    using `SnodeClient::list_pool_chunks`, `TempPinTable`, and `OutboxBarrier`
+    (`--assume-outbox-caught-up`).
   - `morzedb-bench`: generic workload generator (`oltp-kv`, `range-scan`,
     `skip-scan`, `split-under-load`).
 
@@ -95,8 +103,9 @@ crates/
 Every test, benchmark, and server process runs under `scripts/capped.sh`:
 
 ```bash
-# Run full workspace tests
-./scripts/capped.sh -m 6G -- cargo test --workspace
+# Run full workspace tests (Cargo or Bazel)
+./scripts/capped.sh -m 6G -- cargo test --workspace --offline
+./scripts/capped.sh -m 6G -- bazel test --jobs=4 --test_output=errors //...
 
 # Build binaries
 cargo build --release --workspace
@@ -162,4 +171,5 @@ Useful REPL slash commands: `\groups`, `\tables`, `\schema [group]`,
 - Native Rust client and CLI only (no PostgreSQL/MySQL wire protocol).
 - Single-tenant `Principal.tenant_id` check only; no full multi-tenant RBAC,
   mTLS, backup/PITR, or multi-region WAN replication.
-- Standalone `morzedb-fsck --gc-orphans` requires a `ChunkInventory` backend.
+- `vendor/turso_core` remains vendored in-tree until extracted to a pinned git
+  fork.

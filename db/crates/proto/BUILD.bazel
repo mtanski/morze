@@ -44,6 +44,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "crates/proto",
         "REQUIRE_CAPNP_DRIFT": "1",
     },
+    # Manual: requires checked-in source tree layout; morzedb_rpc_capnp_drift_test runs hermetically in bazel test //...
     tags = ["manual"],
     deps = [":proto"],
 )

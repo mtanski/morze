@@ -1433,12 +1433,12 @@ impl ShardZero {
 
         {
             let mut st = self.inner.write().expect("shard 0 lock poisoned");
-            let mut committed = copy;
-            committed.snapshot_gen = st.snapshot_gen.max(next_gen);
-            committed.last_persisted_ptr = Some(ptr);
-            committed.leader_lease_epoch = st.leader_lease_epoch;
-            committed.require_leader_lease = st.require_leader_lease;
-            *st = committed;
+            for rec in &claimed {
+                st.sys_shards.insert(rec.shard_id, rec.clone());
+            }
+            st.latest_route_epoch = st.latest_route_epoch.max(copy.latest_route_epoch);
+            st.snapshot_gen = st.snapshot_gen.max(next_gen);
+            st.last_persisted_ptr = Some(ptr);
         }
         self.route_gen.fetch_add(1, Ordering::Release);
         Ok(claimed)

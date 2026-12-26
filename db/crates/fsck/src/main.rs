@@ -1,19 +1,28 @@
 //! CLI entrypoint for `morzedb-fsck`.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morze_cnode_proto::wire::AnchorPeer;
-use morzedb_fsck::{audit_cluster, SnodeChunkInventory};
-use morzedb_mdnode::{RealClusterStore, ShardZero, DEFAULT_TENANT_ID};
+use morzedb_fsck::{audit_cluster, gc_orphans_with_barrier, OutboxBarrier, SnodeChunkInventory};
+use morzedb_mdnode::server::temp_pins_chunk_id;
+use morzedb_mdnode::{
+    ClusterMetaStore, RealClusterStore, ShardZero, TempPinTable, DEFAULT_TENANT_ID,
+};
+
+const MAX_TENANT_ID_LEN: usize = 128;
 
 struct CliArgs {
     tenant_id: String,
     pool_id: u32,
     cluster_uuid: u128,
     cnode_peers: Vec<AnchorPeer>,
+    node_ids: Vec<u64>,
     gc_orphans: bool,
+    assume_outbox_caught_up: bool,
     seen_state: Option<PathBuf>,
     min_age_secs: u64,
     json: bool,
@@ -26,12 +35,153 @@ impl Default for CliArgs {
             pool_id: 1,
             cluster_uuid: 0,
             cnode_peers: Vec::new(),
+            node_ids: Vec::new(),
             gc_orphans: false,
+            assume_outbox_caught_up: false,
             seen_state: None,
             min_age_secs: 3600,
             json: false,
         }
     }
+}
+
+fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
+    if tenant_id.is_empty()
+        || tenant_id.len() > MAX_TENANT_ID_LEN
+        || !tenant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid --tenant-id '{tenant_id}': must be 1..={MAX_TENANT_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_peers(peers: &[AnchorPeer]) -> Result<(), String> {
+    let mut seen_ids = BTreeSet::new();
+    for peer in peers {
+        if peer.id == 0 {
+            return Err("invalid --cnode-peers: peer id must be > 0".to_string());
+        }
+        if !seen_ids.insert(peer.id) {
+            return Err(format!(
+                "invalid --cnode-peers: duplicate peer id {}",
+                peer.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64
+}
+
+fn load_cluster_temp_pins(
+    store: &dyn ClusterMetaStore,
+    tenant_id: &str,
+    shard_zero: &ShardZero,
+    extra_node_ids: &[u64],
+) -> Result<TempPinTable, String> {
+    let mut node_ids: BTreeSet<u64> = extra_node_ids.iter().copied().collect();
+    for shard_id in shard_zero.all_shard_ids() {
+        if let Some(rec) = shard_zero.get_shard(shard_id) {
+            if rec.owner_node_id != 0 {
+                node_ids.insert(rec.owner_node_id);
+            }
+        }
+    }
+    let leases = store
+        .list_leases(current_unix_ms())
+        .map_err(|e| format!("failed to list active host leases: {e}"))?;
+    for (node_id, _, _, _) in leases {
+        if node_id != 0 {
+            node_ids.insert(node_id);
+        }
+    }
+    if node_ids.is_empty() {
+        node_ids.insert(1);
+    }
+
+    let mut tables = Vec::new();
+    for node_id in node_ids {
+        let pins_chunk_id = temp_pins_chunk_id(tenant_id, node_id);
+        match store.get_chunk(pins_chunk_id) {
+            Ok(Some(bytes)) => {
+                let table = TempPinTable::deserialize(&bytes).map_err(|e| {
+                    format!(
+                        "corrupt persisted temp pin table for node {node_id} at chunk {pins_chunk_id:#x}: {e}"
+                    )
+                })?;
+                tables.push(table);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to load persisted temp pin table for node {node_id} at chunk {pins_chunk_id:#x}: {e}"
+                ));
+            }
+        }
+    }
+
+    match tables.len() {
+        0 => Ok(TempPinTable::new()),
+        1 => Ok(tables.pop().expect("len == 1")),
+        _ => merge_temp_pin_tables(&tables),
+    }
+}
+
+fn merge_temp_pin_tables(tables: &[TempPinTable]) -> Result<TempPinTable, String> {
+    let mut merged: std::collections::BTreeMap<Vec<u8>, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for table in tables {
+        let bytes = table.try_serialize()?;
+        if bytes.len() < 8 || &bytes[..4] != b"MTP2" {
+            return Err("unexpected temp pin table format during merge".to_string());
+        }
+        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut off = 8usize;
+        for _ in 0..count {
+            if off + 4 > bytes.len() {
+                return Err("truncated temp pin key length during merge".to_string());
+            }
+            let key_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if off + key_len + 16 > bytes.len() {
+                return Err("truncated temp pin entry during merge".to_string());
+            }
+            let key = bytes[off..off + key_len].to_vec();
+            off += key_len;
+            let expires_at_ms = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            off += 8;
+            let ref_count = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            off += 8;
+            merged
+                .entry(key)
+                .and_modify(|(exp, rc)| {
+                    if expires_at_ms > *exp {
+                        *exp = expires_at_ms;
+                    }
+                    *rc = rc.saturating_add(ref_count);
+                })
+                .or_insert((expires_at_ms, ref_count));
+        }
+    }
+    let mut out = Vec::with_capacity(8 + merged.len() * 32);
+    out.extend_from_slice(b"MTP2");
+    out.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+    for (key, (expires_at_ms, ref_count)) in merged {
+        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&key);
+        out.extend_from_slice(&expires_at_ms.to_le_bytes());
+        out.extend_from_slice(&ref_count.to_le_bytes());
+    }
+    TempPinTable::deserialize(&out)
 }
 
 fn parse_cluster_uuid(raw: &str) -> Result<u128, String> {
@@ -113,6 +263,23 @@ fn parse_args() -> Result<CliArgs, String> {
             "--gc-orphans" => {
                 cfg.gc_orphans = true;
             }
+            "--assume-outbox-caught-up" => {
+                cfg.assume_outbox_caught_up = true;
+            }
+            "--node-id" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "missing value for flag '--node-id'".to_string())?;
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let id = part
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --node-id '{part}': {e}"))?;
+                    if id == 0 {
+                        return Err("invalid --node-id: node id must be > 0".to_string());
+                    }
+                    cfg.node_ids.push(id);
+                }
+            }
             "--seen-state" => {
                 let raw = args
                     .next()
@@ -132,7 +299,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--gc-orphans --seen-state PATH] [--min-age-secs N] [--json]"
+                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--node-id ID[,ID...]] [--gc-orphans --seen-state PATH [--assume-outbox-caught-up]] [--min-age-secs N] [--json]"
                 );
                 std::process::exit(0);
             }
@@ -151,8 +318,18 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Err(e) = validate_tenant_id(&cfg.tenant_id) {
+        eprintln!("morzedb-fsck: {e}");
+        return ExitCode::from(2);
+    }
+
     if cfg.cnode_peers.is_empty() {
         eprintln!("morzedb-fsck: --cnode-peers is required");
+        return ExitCode::from(2);
+    }
+
+    if let Err(e) = validate_peers(&cfg.cnode_peers) {
+        eprintln!("morzedb-fsck: {e}");
         return ExitCode::from(2);
     }
 
@@ -161,6 +338,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let tenant_id = cfg.tenant_id.clone();
     let store = match RealClusterStore::connect(
         cfg.tenant_id,
         cfg.pool_id,
@@ -184,6 +362,14 @@ fn main() -> ExitCode {
 
     let report = if cfg.gc_orphans {
         let seen_path = cfg.seen_state.expect("seen_state validated above");
+        let pin_table = match load_cluster_temp_pins(&store, &tenant_id, &shard_zero, &cfg.node_ids)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("morzedb-fsck: refusing orphan GC: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let inv = match SnodeChunkInventory::new(&store, seen_path) {
             Ok(inv) => inv,
             Err(e) => {
@@ -195,7 +381,16 @@ fn main() -> ExitCode {
             eprintln!("morzedb-fsck: failed to list pool chunks: {e}");
             return ExitCode::FAILURE;
         }
-        audit_cluster(&store, &shard_zero, &[], Some(&inv), true, cfg.min_age_secs)
+        let barrier = OutboxBarrier::new(cfg.assume_outbox_caught_up, current_unix_ms());
+        gc_orphans_with_barrier(
+            &store,
+            &shard_zero,
+            &[],
+            &inv,
+            &pin_table,
+            &barrier,
+            cfg.min_age_secs,
+        )
     } else {
         audit_cluster(&store, &shard_zero, &[], None, false, cfg.min_age_secs)
     };

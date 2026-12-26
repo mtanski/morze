@@ -2,9 +2,10 @@
 
 ## `morzedb-client`
 
-Synchronous Rust client built on `std::net::TcpStream` with bounded per-owner
-connection pooling, pre-allocation frame length checks, delta-synced
-`ShardRouter`, and idempotent retries.
+Synchronous Rust client built on `std::net::TcpStream` with bounded
+`(owner_addr, owner_lane)` connection pooling (and a per-host idle cap),
+pre-allocation frame length checks, delta-synced `ShardRouter`, and idempotent
+retries.
 
 ### Connection and Auto-Discovery
 
@@ -21,6 +22,9 @@ let db = MorzeDb::connect(ClientConfig {
 
 `MorzeDb::connect` syncs `ShardRouteInfo` and `TableGroupInfo` from the anchor
 via `syncRoutes`, automatically populating the router from `table_groups`.
+To discover live `mdnode` anchors from `cnode`, use
+`MorzeDb::connect_via_cnode_anchor(peers, tenant_id, cfg)`, which queries
+`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/mdnode/`.
 
 ### Typed Parameters and Rows
 
@@ -29,6 +33,8 @@ via `syncRoutes`, automatically populating the router from `table_groups`.
   (checked into `i64`), `f64`, `bool`, `&str`, `String`, `&[u8]`, `Vec<u8>`,
   `[u8; 16]`, `&[u8; 16]`, and `Option<T>`.
 - Query rows implement `FromSql` / `FromRow` for typed extraction.
+- `encode_partition_key(values)` and `db.partition_typed(group, values)` build
+  memcomparable partition keys matching `morzedb-turso-lsm::memcmp`.
 
 ### Single Statements, `exec_batch`, and Transactions
 
@@ -52,10 +58,16 @@ let batch = p.exec_batch(
     request_id,
 )?;
 
-// Batched tx() helper
+// Batched tx() helper (use tx_rmw() for read-modify-write closures that inspect rows)
 p.tx(|tx| {
     tx.exec("UPDATE tenants SET name = ?1 WHERE tenant_id = ?2", params!["b2", 2_i64])?;
     Ok(())
+})?;
+
+// Read-modify-write transaction returning a value (retries only pre-commit rejections)
+let updated: i64 = p.tx_rmw(|tx| {
+    let rows = tx.query("SELECT tenant_id FROM tenants WHERE tenant_id = ?1", params![2_i64])?;
+    Ok(rows.len() as i64)
 })?;
 
 // Interactive transaction with savepoints and rollback-on-drop
@@ -114,12 +126,14 @@ Interactive REPL and scriptable CLI for embedded (`--local`) and cluster
 | Flag | Description |
 | --- | --- |
 | `--local <data_dir>` | Run embedded local mode (default: `./morzedb-data`) |
-| `--anchor <cnode_addr>` | Connect to a `morzedb` cluster anchor |
+| `--anchor <addr>` | Connect to a `morzedb` `mdnode` anchor |
+| `--cnode-anchor <peers>` | Discover `mdnode` anchors via `cnode` (`[ID=]host:port,...`) |
+| `--tenant-id <tenant>` | Tenant namespace used with `--cnode-anchor` (1..=128 ASCII) |
 | `-c <sql>` | Execute SQL statement(s) and exit |
 | `-f <file.sql>` | Execute SQL statements from file and exit |
 | `--mode table\|json\|csv` | Output format mode (default: `table`) |
 | `--timeout-ms <ms>` | RPC request timeout in milliseconds |
-| `--auth-token <token>` | Authentication token for cluster RPCs |
+| `--auth-token <token>` | Authentication token for cluster RPCs (fallback: `MORZEDB_AUTH_TOKEN`) |
 | `--timing` | Print execution time after each command |
 | `-h`, `--help` | Show usage text |
 

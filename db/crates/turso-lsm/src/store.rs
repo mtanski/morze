@@ -1,6 +1,6 @@
 //! Pluggable SSTable chunk store and WAL sink traits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use morze_lsm::{CursorStep, LsmCursor, LsmEngine, LsmError};
@@ -91,6 +91,29 @@ impl WalSink for InMemoryWalSink {
     }
 }
 
+const MAX_SEEN_BLOCKS: usize = 65_536;
+
+/// Record a `NeedBlock` key and abort if it forms a cycle or exceeds `MAX_SEEN_BLOCKS`.
+fn record_seen_block(
+    seen_blocks: &mut HashSet<(u64, u64, u32)>,
+    sst_id: u64,
+    offset: u64,
+    len: u32,
+) -> Result<(), String> {
+    let key = (sst_id, offset, len);
+    if !seen_blocks.insert(key) {
+        return Err(format!(
+            "SST block ({sst_id}, {offset}, {len}) could not be cached or thrashed; aborting cursor loop"
+        ));
+    }
+    if seen_blocks.len() > MAX_SEEN_BLOCKS {
+        return Err(format!(
+            "exceeded {MAX_SEEN_BLOCKS} consecutive distinct SST block loads without progress; aborting cursor loop"
+        ));
+    }
+    Ok(())
+}
+
 /// Drive a single [`LsmCursor`] operation synchronously against `store` until
 /// it produces `CursorStep::Ready`.
 pub fn drive_cursor_op<F>(
@@ -102,7 +125,7 @@ pub fn drive_cursor_op<F>(
 where
     F: FnMut(&mut LsmCursor<'_>) -> Result<CursorStep, LsmError>,
 {
-    let mut last_need_block: Option<(u64, u64, u32)> = None;
+    let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
     loop {
         let step = {
             let mut cursor = engine.cursor_cf(cf_id);
@@ -116,7 +139,7 @@ where
                 offset,
                 len,
             } => {
-                last_need_block = None;
+                seen_blocks.clear();
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 engine
                     .on_meta_loaded(sst_id, &bytes)
@@ -128,13 +151,7 @@ where
                 offset,
                 len,
             } => {
-                let key = (sst_id, offset, len);
-                if last_need_block == Some(key) {
-                    return Err(format!(
-                        "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
-                    ));
-                }
-                last_need_block = Some(key);
+                record_seen_block(&mut seen_blocks, sst_id, offset, len)?;
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 engine
                     .on_block_loaded(sst_id, offset, &bytes)
@@ -162,7 +179,7 @@ pub fn drive_cursor_batch_forward(
     let mut resume_key = start_key.to_vec();
     let mut exhausted = false;
     let mut pushed = 0usize;
-    let mut last_need_block: Option<(u64, u64, u32)> = None;
+    let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
     loop {
         let mut need_io = None;
         {
@@ -175,7 +192,7 @@ pub fn drive_cursor_batch_forward(
                         break;
                     }
                     CursorStep::Ready(Some((k, v))) => {
-                        last_need_block = None;
+                        seen_blocks.clear();
                         if pushed >= limit {
                             break;
                         }
@@ -217,15 +234,9 @@ pub fn drive_cursor_batch_forward(
         match need_io {
             Some((is_meta, sst_id, chunk_id, offset, len)) => {
                 if is_meta {
-                    last_need_block = None;
+                    seen_blocks.clear();
                 } else {
-                    let key = (sst_id, offset, len);
-                    if last_need_block == Some(key) {
-                        return Err(format!(
-                            "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
-                        ));
-                    }
-                    last_need_block = Some(key);
+                    record_seen_block(&mut seen_blocks, sst_id, offset, len)?;
                 }
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 if is_meta {
@@ -260,7 +271,7 @@ pub fn drive_cursor_batch_backward(
     let mut resume_key = max_key.to_vec();
     let mut exhausted = false;
     let mut pushed = 0usize;
-    let mut last_need_block: Option<(u64, u64, u32)> = None;
+    let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
     loop {
         let mut need_io = None;
         {
@@ -273,7 +284,7 @@ pub fn drive_cursor_batch_backward(
                         break;
                     }
                     CursorStep::Ready(Some((k, v))) => {
-                        last_need_block = None;
+                        seen_blocks.clear();
                         if pushed >= limit {
                             break;
                         }
@@ -314,15 +325,9 @@ pub fn drive_cursor_batch_backward(
         match need_io {
             Some((is_meta, sst_id, chunk_id, offset, len)) => {
                 if is_meta {
-                    last_need_block = None;
+                    seen_blocks.clear();
                 } else {
-                    let key = (sst_id, offset, len);
-                    if last_need_block == Some(key) {
-                        return Err(format!(
-                            "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
-                        ));
-                    }
-                    last_need_block = Some(key);
+                    record_seen_block(&mut seen_blocks, sst_id, offset, len)?;
                 }
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 if is_meta {
@@ -337,5 +342,71 @@ pub fn drive_cursor_batch_backward(
             }
             None => return Ok(exhausted),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morze_lsm::{LsmConfig, LsmManifest};
+
+    struct ZeroStore;
+
+    impl SstChunkStore for ZeroStore {
+        fn get_range(&self, _chunk_id: u128, _offset: u64, len: u32) -> Result<Vec<u8>, String> {
+            Ok(vec![0u8; len as usize])
+        }
+
+        fn put_chunk(&self, _chunk_id: u128, _data: Vec<u8>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drive_cursor_op_breaks_two_block_thrashing() {
+        let mut engine = LsmEngine::open(LsmConfig::default(), LsmManifest::new(4));
+        let store = ZeroStore;
+        let mut calls = 0usize;
+        let err = drive_cursor_op(&mut engine, 0, &store, |_cursor| {
+            let call = calls;
+            calls += 1;
+            let offset = if call % 2 == 0 { 0 } else { 4096 };
+            Ok(CursorStep::NeedBlock {
+                sst_id: 999_999,
+                chunk_id: 42,
+                offset,
+                len: 16,
+            })
+        })
+        .expect_err("alternating NeedBlock(A)/NeedBlock(B) must abort immediately on cycle");
+        assert!(
+            err.contains("thrashed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(calls, 3, "A -> B -> A cycle must abort on 3rd step");
+    }
+
+    #[test]
+    fn drive_cursor_op_allows_100_distinct_consecutive_block_loads() {
+        let mut engine = LsmEngine::open(LsmConfig::default(), LsmManifest::new(4));
+        let store = ZeroStore;
+        let mut calls = 0usize;
+        let res = drive_cursor_op(&mut engine, 0, &store, |_cursor| {
+            let call = calls;
+            calls += 1;
+            if call < 100 {
+                Ok(CursorStep::NeedBlock {
+                    sst_id: 999_999,
+                    chunk_id: 42,
+                    offset: (call as u64) * 4096,
+                    len: 16,
+                })
+            } else {
+                Ok(CursorStep::Ready(Some((b"k".to_vec(), b"v".to_vec()))))
+            }
+        })
+        .expect("100 distinct consecutive block loads must succeed");
+        assert_eq!(res, Some((b"k".to_vec(), b"v".to_vec())));
+        assert_eq!(calls, 101);
     }
 }

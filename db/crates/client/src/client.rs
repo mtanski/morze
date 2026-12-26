@@ -197,24 +197,42 @@ impl MorzeDb {
         let mut discovered: Vec<String> = Vec::new();
         let mut seen_addrs: BTreeSet<String> = BTreeSet::new();
         let mut expired_count: usize = 0;
+        let mut rpc_errors: usize = 0;
+        let mut last_rpc_err: Option<String> = None;
 
         // Check shard0 leader lease first so its owner is placed at index 0.
         let shard0_lkey = format!("morzedb/{tenant_id}/lease/shard0");
         let shard0_akey = format!("morzedb/{tenant_id}/lease/shard0/addr");
-        if let Ok(Some(rec)) = cnode.lease_get(&shard0_lkey) {
-            if rec.owner.is_some() {
-                if rec.lease_until_ms > now {
-                    if let Ok(Some(entry)) = cnode.kv_get(&shard0_akey) {
-                        if let Ok(addr_str) = String::from_utf8(entry.value) {
-                            let trimmed = addr_str.trim();
-                            if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
-                                discovered.push(trimmed.to_string());
+        match cnode.lease_get(&shard0_lkey) {
+            Ok(Some(rec)) => {
+                if rec.owner.is_some() {
+                    if rec.lease_until_ms > now {
+                        match cnode.kv_get(&shard0_akey) {
+                            Ok(Some(entry)) => {
+                                if let Ok(addr_str) = String::from_utf8(entry.value) {
+                                    let trimmed = addr_str.trim();
+                                    if !trimmed.is_empty()
+                                        && seen_addrs.insert(trimmed.to_string())
+                                    {
+                                        discovered.push(trimmed.to_string());
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                rpc_errors += 1;
+                                last_rpc_err = Some(format!("kv_get({shard0_akey}): {e}"));
                             }
                         }
+                    } else {
+                        expired_count += 1;
                     }
-                } else {
-                    expired_count += 1;
                 }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                rpc_errors += 1;
+                last_rpc_err = Some(format!("lease_get({shard0_lkey}): {e}"));
             }
         }
 
@@ -238,24 +256,38 @@ impl MorzeDb {
                 continue;
             }
             let akey = format!("morzedb/{tenant_id}/lease/mdnode/{node_id}/addr");
-            if let Ok(Some(entry)) = cnode.kv_get(&akey) {
-                if let Ok(addr_str) = String::from_utf8(entry.value) {
-                    let trimmed = addr_str.trim();
-                    if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
-                        discovered.push(trimmed.to_string());
+            match cnode.kv_get(&akey) {
+                Ok(Some(entry)) => {
+                    if let Ok(addr_str) = String::from_utf8(entry.value) {
+                        let trimmed = addr_str.trim();
+                        if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
+                            discovered.push(trimmed.to_string());
+                        }
                     }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    rpc_errors += 1;
+                    last_rpc_err = Some(format!("kv_get({akey}): {e}"));
                 }
             }
         }
 
         if discovered.is_empty() {
-            let msg = if expired_count > 0 {
+            let mut msg = if expired_count > 0 {
                 format!(
                     "no live mdnode anchors found in cnode for tenant '{tenant_id}' (skipped {expired_count} expired leases; verify client clock sync)"
                 )
             } else {
                 format!("no live mdnode anchors found in cnode for tenant '{tenant_id}'")
             };
+            if rpc_errors > 0 {
+                if let Some(last) = last_rpc_err {
+                    msg.push_str(&format!(" ({rpc_errors} cnode RPC error(s); last: {last})"));
+                } else {
+                    msg.push_str(&format!(" ({rpc_errors} cnode RPC error(s))"));
+                }
+            }
             return Err(MorzeDbError::Cluster(msg));
         }
 
@@ -1314,23 +1346,42 @@ impl<'a> PartitionHandle<'a> {
             };
 
             match f(&mut tx) {
-                Ok(val) => match tx.commit() {
-                    Ok(_) => return Ok(val),
-                    Err(err) => {
-                        let retryable = is_retryable_commit_rejection(&err);
-                        if !retryable || attempt >= self.db.config.max_retries {
-                            return Err(err);
+                Ok(val) => {
+                    let tx_shard_id = tx.shard_id;
+                    let tx_owner_addr = tx.owner_addr.clone();
+                    let tx_owner_lane = tx.owner_lane;
+                    let tx_id = tx.tx_id;
+                    match tx.commit() {
+                        Ok(_) => return Ok(val),
+                        Err(err) => {
+                            let retryable = is_retryable_commit_rejection(&err);
+                            if retryable {
+                                // Best-effort rollback only on explicit pre-commit server rejections;
+                                // never send rollback after ambiguous transport/timeout errors.
+                                let _ = self.db.transport.call_lane(
+                                    &tx_owner_addr,
+                                    tx_owner_lane,
+                                    &RpcRequest::TxRollback {
+                                        shard_id: tx_shard_id,
+                                        tx_id,
+                                    },
+                                    self.db.tx_fast_rollback_timeout(),
+                                );
+                            }
+                            if !retryable || attempt >= self.db.config.max_retries {
+                                return Err(err);
+                            }
+                            if err.needs_route_refresh() && !self.db.config.anchor_addrs.is_empty() {
+                                let _ = self.db.router.refresh();
+                            }
+                            let delay = self.db.backoff_delay(attempt);
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                            attempt += 1;
                         }
-                        if err.needs_route_refresh() && !self.db.config.anchor_addrs.is_empty() {
-                            let _ = self.db.router.refresh();
-                        }
-                        let delay = self.db.backoff_delay(attempt);
-                        if !delay.is_zero() {
-                            thread::sleep(delay);
-                        }
-                        attempt += 1;
                     }
-                },
+                }
                 Err(err) => {
                     let _ = tx.rollback_with_timeout(self.db.tx_fast_rollback_timeout());
                     let retryable = err.is_retryable()

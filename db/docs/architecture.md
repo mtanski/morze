@@ -28,11 +28,17 @@ Vendored `turso_core 0.8.4` lives under `vendor/turso_core/` with a minimal
   manifest encoding, k-way merge compaction, and SQL execution. No threads,
   sockets, or direct disk syscalls.
 - **`mdnode` lane/fiber shell (`morzedb-mdnode`):**
-  Runs shared-nothing lane threads (`mdnode-lane-*`) with pooled
-  `reactor::Fiber` handlers, lane-local route caches invalidated by a
-  generation counter, bounded TCP framing, `(shard_id, request_id)` dedupe,
-  CLOCK idle-shard eviction, short-TTL interactive transactions, and an isolated
-  host-lease renewal thread.
+  Runs shared-nothing `io_uring` lane threads (`mdnode-lane-*`) via
+  `laneio::LaneRuntime` and `TcpSource::bind_reuseport` (`SO_REUSEPORT`), an
+  `N x N` lock-free `rtrb` cross-lane steering mesh, multiplexed
+  `reactor::GenericFiber` connection handlers, a lane-local `PreparedStmtCache`
+  (cap 128, invalidated on DDL / split / eviction), lane-local route caches
+  invalidated by a generation counter, bounded TCP framing, `(shard_id,
+  request_id)` dedupe, CLOCK idle-shard eviction, cooperative `ShardLock` wait
+  queues, short-TTL interactive transactions, an off-lane background worker
+  (`Compact`, `AutoSplit`, `DrainOutbox`, `TempPin`, `GcManifests` gated on
+  durable `Shard 0` `MZR2` snapshots), an optional off-lane Tier-2 local NVMe
+  CRC32 read cache, and an isolated host-lease renewal thread.
 - Synchronous disk/database calls (`pread64`, `pwrite64`, `fsync`, `fdatasync`)
   are kept off steady-state lane reactor threads; `scripts/check-hotpath-syscalls.sh`
   verifies this with `strace`.
@@ -62,8 +68,12 @@ never live in `cnode` Raft.
 - `sys_ddl_history` -- monotonic DDL sequence and SQL history
 - `log_manifests` -- pointers to each user shard's `LogManifest` (`ShardZeroLogManifestStore`)
 
-`Shard 0` snapshots are persisted as immutable chunks in `ClusterMetaStore`
-and referenced via CAS on `morzedb/<tenant_id>/root_meta_shard`.
+`Shard 0` snapshots are persisted as pure binary `morze-lsm` (`MZST` + `MZMF`)
+and `morze-log` (`LogManifest`) chunks in `ClusterMetaStore`, referenced via a
+56-byte CRC32-checked `MZR2` root pointer CAS on
+`morzedb/<tenant_id>/root_meta_shard` and fenced by the `Shard 0` leader lease.
+In-process persistence calls are serialized via `persist_mu` (`persist_mu` ->
+`inner` lock order) while cross-process failover relies on root-pointer CAS.
 
 ## Multi-CF `TABLE GROUP` Co-Location
 
@@ -119,9 +129,10 @@ leases at that interval (default `0` disables background polling).
   channel (`reply_timeout_ms.max(100)`) so the RPC ACKs only after the worker
   records and persists the pin.
 - **Global outbox-barrier GC:** orphan chunk reclamation (`gc_orphans_with_barrier`
-  in `morzedb-fsck`) refuses to delete candidate chunks unless the global outbox
-  is caught up (`OutboxBarrier`), preventing premature deletion of chunks still
-  referenced by in-flight outbox entries.
+  in `morzedb-fsck`) refuses to delete candidate chunks unless `TempPinTable`
+  allows deletion, the chunk has survived `min_age_secs` in the persistent
+  `--seen-state` file, and the global outbox is caught up (`OutboxBarrier` /
+  `--assume-outbox-caught-up`), preventing premature deletion of live chunks.
 
 ## Formal Models (Quint)
 

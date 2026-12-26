@@ -70,8 +70,6 @@ pub enum FsckIssue {
         recorded: u64,
         actual: u64,
     },
-    /// A `sys_shared_sst_refs` entry contains a negative reference count.
-    NegativeRefCount { chunk_id: u128, value: i64 },
     /// An outbox consumer watermark exceeded the source shard's max committed sequence.
     WatermarkRegression {
         source_shard_id: u64,
@@ -332,6 +330,7 @@ fn persist_seen_state(path: &Path, seen: &BTreeMap<u128, u64>) -> Result<(), Str
 struct SeenState {
     seen: BTreeMap<u128, u64>,
     snapshot: Vec<(u128, u64)>,
+    refreshed: bool,
 }
 
 /// Live `snode` [`ChunkInventory`] backed by a persistent first-seen timestamp file.
@@ -371,6 +370,7 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
             state: Mutex::new(SeenState {
                 seen,
                 snapshot: Vec::new(),
+                refreshed: false,
             }),
         })
     }
@@ -395,7 +395,16 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
         persist_seen_state(&self.seen_state_path, &new_seen)?;
         st.seen = new_seen;
         st.snapshot = snapshot.clone();
+        st.refreshed = true;
         Ok(snapshot)
+    }
+
+    /// Return whether [`Self::refresh`] has completed at least once.
+    pub fn is_refreshed(&self) -> bool {
+        self.state
+            .lock()
+            .expect("seen-state lock poisoned")
+            .refreshed
     }
 
     /// Return a copy of the currently tracked `chunk_id -> first_seen_secs` map.
@@ -410,11 +419,12 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
 
 impl<B: PoolChunkBackend> ChunkInventory for SnodeChunkInventory<'_, B> {
     fn list_chunks_with_age(&self) -> Vec<(u128, u64)> {
-        self.state
-            .lock()
-            .expect("seen-state lock poisoned")
-            .snapshot
-            .clone()
+        let st = self.state.lock().expect("seen-state lock poisoned");
+        assert!(
+            st.refreshed,
+            "SnodeChunkInventory::refresh() must be called before list_chunks_with_age()"
+        );
+        st.snapshot.clone()
     }
 
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
@@ -467,7 +477,9 @@ fn read_cf_live_entries(
     let Some(levels) = manifest.cf_levels(cf_id) else {
         return Ok(out);
     };
-    // Iterate oldest level -> newest L0 so newer puts and tombstones win.
+    // Iterate oldest level -> newest L0; LsmManifest stores L0 oldest-first
+    // (ascending sst_id), so forward iteration within each level ensures
+    // newer puts and tombstones overwrite older ones.
     for level in levels.iter().rev() {
         for sst in level {
             let cid = sst.chunk_id_128();

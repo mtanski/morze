@@ -1345,3 +1345,45 @@ fn snode_inventory_delete_chunk_preserves_in_memory_state_when_persist_fails() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fsck_cli_validates_flags_and_documents_outbox_barrier() {
+    let bin = env!("CARGO_BIN_EXE_morzedb-fsck");
+
+    let out = Command::new(bin)
+        .args(["--cnode-peers", "1=127.0.0.1:9001", "--gc-orphans"])
+        .output()
+        .expect("run morzedb-fsck");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--seen-state"),
+        "expected --seen-state error, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = Command::new(bin)
+        .args(["--cnode-peers", "0=127.0.0.1:9001"])
+        .output()
+        .expect("run morzedb-fsck");
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = Command::new(bin)
+        .args(["--cnode-peers", "1=127.0.0.1:9001,1=127.0.0.1:9002"])
+        .output()
+        .expect("run morzedb-fsck");
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = Command::new(bin)
+        .args(["--cnode-peers", "1=127.0.0.1:9001", "--tenant-id", "bad/tenant"])
+        .output()
+        .expect("run morzedb-fsck");
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = Command::new(bin).arg("--help").output().expect("run --help");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("--assume-outbox-caught-up"),
+        "expected --assume-outbox-caught-up in --help: {help}"
+    );
+}

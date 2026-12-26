@@ -20,7 +20,8 @@ use crate::store::{
     InMemoryWalSink, SstChunkStore, WalSink,
 };
 use crate::wal::{
-    encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary, WalOp, RESP_EXEC,
+    encode_batch, replay_frames_into_lsm_with_dedupe_and_bytes, DedupeEntry, ReplaySummary, WalOp,
+    RESP_EXEC,
 };
 
 const COUNT_BATCH_SIZE: usize = 64;
@@ -717,7 +718,7 @@ impl EngineState {
         checkpoint_lsn: u64,
         tolerate_corrupt_tail: bool,
     ) -> Result<(ReplaySummary, Vec<DedupeEntry>)> {
-        let (summary, dedupe) = replay_frames_into_lsm_with_dedupe(
+        let (summary, dedupe, cf_bytes) = replay_frames_into_lsm_with_dedupe_and_bytes(
             &mut self.lsm,
             frames,
             checkpoint_lsn,
@@ -727,10 +728,9 @@ impl EngineState {
         if summary.last_tx_seq >= self.next_tx_seq {
             self.next_tx_seq = summary.last_tx_seq.saturating_add(1);
         }
-        if summary.frames_replayed > 0 {
-            let replayed_bytes: usize = frames.iter().map(|f| f.len()).sum();
-            let entry = self.cf_memtable_bytes.entry(0).or_insert(0);
-            *entry = entry.saturating_add(replayed_bytes);
+        for (cf_id, bytes) in cf_bytes {
+            let entry = self.cf_memtable_bytes.entry(cf_id).or_insert(0);
+            *entry = entry.saturating_add(bytes);
         }
         self.bump_epoch();
         Ok((summary, dedupe))
@@ -1132,6 +1132,7 @@ impl LaneRowEngine {
                 .cloned()
                 .collect();
             s.lsm.commit_compaction_cf(0, manifest, &obsolete);
+            s.bump_epoch();
         })
     }
 

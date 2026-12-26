@@ -244,6 +244,13 @@ where
             ));
         }
     }
+    if cfg.auth_token.is_none() {
+        if let Ok(tok) = std::env::var("MORZEDB_AUTH_TOKEN") {
+            if !tok.is_empty() {
+                cfg.auth_token = Some(tok);
+            }
+        }
+    }
     Ok(cfg)
 }
 

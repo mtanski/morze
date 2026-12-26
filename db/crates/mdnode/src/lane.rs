@@ -1272,28 +1272,56 @@ impl PreparedStmtCache {
     }
 }
 
-/// Returns `true` if `sql` starts with a DDL/schema-mutating or session-control keyword,
-/// skipping leading whitespace, `-- ...` line comments, and `/* ... */` block comments.
-/// Unterminated block comments return `true` conservatively so the statement cache invalidates.
-fn is_likely_ddl(sql: &str) -> bool {
+fn first_sql_keyword(sql: &str) -> Option<&str> {
     let mut s = sql;
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("--") {
             match rest.find('\n') {
                 Some(idx) => s = &rest[idx + 1..],
-                None => return false,
+                None => return Some(""),
             }
         } else if let Some(rest) = s.strip_prefix("/*") {
             match rest.find("*/") {
                 Some(idx) => s = &rest[idx + 2..],
-                None => return true,
+                None => return None,
             }
         } else {
             break;
         }
     }
-    let kw = s.split_whitespace().next().unwrap_or("");
+    Some(s.split_whitespace().next().unwrap_or(""))
+}
+
+fn is_tx_control(sql: &str) -> bool {
+    let Some(kw) = first_sql_keyword(sql) else {
+        return false;
+    };
+    kw.eq_ignore_ascii_case("BEGIN")
+        || kw.eq_ignore_ascii_case("COMMIT")
+        || kw.eq_ignore_ascii_case("ROLLBACK")
+        || kw.eq_ignore_ascii_case("SAVEPOINT")
+        || kw.eq_ignore_ascii_case("RELEASE")
+}
+
+/// Returns `true` if `sql` starts with a schema-mutating DDL keyword (`CREATE`, `ALTER`, or `DROP`),
+/// skipping leading whitespace, `-- ...` line comments, and `/* ... */` block comments.
+fn is_schema_ddl(sql: &str) -> bool {
+    let Some(kw) = first_sql_keyword(sql) else {
+        return false;
+    };
+    kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("DROP")
+}
+
+/// Returns `true` if `sql` starts with a DDL/schema-mutating or session-control keyword,
+/// skipping leading whitespace, `-- ...` line comments, and `/* ... */` block comments.
+/// Unterminated block comments return `true` conservatively so the statement cache invalidates.
+fn is_likely_ddl(sql: &str) -> bool {
+    let Some(kw) = first_sql_keyword(sql) else {
+        return true;
+    };
     kw.eq_ignore_ascii_case("CREATE")
         || kw.eq_ignore_ascii_case("ALTER")
         || kw.eq_ignore_ascii_case("DROP")
@@ -1302,11 +1330,7 @@ fn is_likely_ddl(sql: &str) -> bool {
         || kw.eq_ignore_ascii_case("ATTACH")
         || kw.eq_ignore_ascii_case("DETACH")
         || kw.eq_ignore_ascii_case("PRAGMA")
-        || kw.eq_ignore_ascii_case("BEGIN")
-        || kw.eq_ignore_ascii_case("COMMIT")
-        || kw.eq_ignore_ascii_case("ROLLBACK")
-        || kw.eq_ignore_ascii_case("SAVEPOINT")
-        || kw.eq_ignore_ascii_case("RELEASE")
+        || is_tx_control(sql)
 }
 
 /// Returns `true` when `sql` contains at most one statement (ignoring a trailing `;`).
@@ -1338,6 +1362,7 @@ struct ShardState {
     clock_ref: bool,
     pending_reload: Option<(u128, u64)>,
     uncommitted_ssts: Vec<(u32, SstMeta)>,
+    uncommitted_dropped_cfs: BTreeSet<u32>,
 }
 
 impl ShardState {
@@ -1411,6 +1436,7 @@ impl ShardState {
             clock_ref: true,
             pending_reload: None,
             uncommitted_ssts: Vec::new(),
+            uncommitted_dropped_cfs: BTreeSet::new(),
         })
     }
 
@@ -1641,6 +1667,8 @@ fn replay_ddl_into_catalog_and_db(shard: &mut ShardState, sql: &str) -> Result<(
                                     .engine
                                     .drop_cf_in_overlay(cf_id)
                                     .map_err(|e| e.to_string())?;
+                                shard.uncommitted_dropped_cfs.insert(cf_id);
+                                shard.uncommitted_ssts.retain(|(cid, _)| *cid != cf_id);
                             }
                             let _ = shard.catalog.drop_table(&grp_name, &norm);
                         }
@@ -3012,9 +3040,15 @@ impl LaneInner {
                             .max(1);
                         LsmManifest::new(num_levels)
                     };
+                    for cf_id in &shard.uncommitted_dropped_cfs {
+                        base.drop_cf(*cf_id);
+                    }
                     let mut present: std::collections::HashSet<u128> =
                         base.all_live_chunk_ids_128().into_iter().collect();
                     for (cf_id, meta) in &shard.uncommitted_ssts {
+                        if shard.uncommitted_dropped_cfs.contains(cf_id) {
+                            continue;
+                        }
                         let cid = meta.chunk_id_128();
                         if present.insert(cid) {
                             base.cf_levels_mut(*cf_id, 1)[0].push(meta.clone());
@@ -3067,6 +3101,7 @@ impl LaneInner {
                     shard.recompute_approx_bytes();
                 }
                 shard.uncommitted_ssts.clear();
+                shard.uncommitted_dropped_cfs.clear();
                 let _ = shard.wal_sink.seal_active_segment();
                 shard.dirty = false;
             }
@@ -3327,10 +3362,16 @@ impl LaneInner {
             .engine
             .with_lsm(|lsm| lsm.manifest().wal_checkpoint_lsn)
             .unwrap_or(0);
+        for cf_id in &shard.uncommitted_dropped_cfs {
+            manifest.drop_cf(*cf_id);
+        }
         if !shard.uncommitted_ssts.is_empty() {
             let mut present: std::collections::HashSet<u128> =
                 manifest.all_live_chunk_ids_128().into_iter().collect();
             for (cf_id, meta) in &shard.uncommitted_ssts {
+                if shard.uncommitted_dropped_cfs.contains(cf_id) {
+                    continue;
+                }
                 if present.insert(meta.chunk_id_128()) {
                     manifest.cf_levels_mut(*cf_id, 1)[0].push(meta.clone());
                 }
@@ -4361,19 +4402,31 @@ fn handle_ddl(lane: &LaneState, group_name: String, ddl_sql: String, request_id:
         ) {
             Ok(s) => s,
             Err(e) => {
+                if total_wal_frames == 0 {
+                    st.shard_zero
+                        .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
+                }
                 return rpc_err(
                     ErrorCode::IoError,
                     e,
                     st.shard_zero.latest_route_epoch(),
                     st.node_id,
                     st.owner_addr.clone(),
-                )
+                );
             }
         };
         if let Some(cached) = shard.dedupe.get(request_id) {
+            if total_wal_frames == 0 {
+                st.shard_zero
+                    .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
+            }
             return cached;
         }
         if !shard.lock.try_acquire() {
+            if total_wal_frames == 0 {
+                st.shard_zero
+                    .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
+            }
             return rpc_err(
                 ErrorCode::Overloaded,
                 format!("shard {sid} locked by active transaction"),
@@ -4385,8 +4438,15 @@ fn handle_ddl(lane: &LaneState, group_name: String, ddl_sql: String, request_id:
         let prev_ddl_len = shard.ddl_log.len();
         let prev_next_ddl_seq = shard.next_ddl_seq;
         let prev_gddl_seq = shard.last_group_ddl_seq;
+        let prev_dropped_cfs = shard.uncommitted_dropped_cfs.clone();
+        let prev_uncommitted_ssts = shard.uncommitted_ssts.clone();
+        let prev_catalog = shard.catalog.clone();
         if let Err(e) = shard.db.execute("BEGIN") {
             shard.lock.release();
+            if total_wal_frames == 0 {
+                st.shard_zero
+                    .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
+            }
             return rpc_err(
                 ErrorCode::SqlError,
                 format!("BEGIN failed: {e}"),
@@ -4401,6 +4461,9 @@ fn handle_ddl(lane: &LaneState, group_name: String, ddl_sql: String, request_id:
             shard.ddl_log.truncate(prev_ddl_len);
             shard.next_ddl_seq = prev_next_ddl_seq;
             shard.last_group_ddl_seq = prev_gddl_seq;
+            shard.uncommitted_dropped_cfs = prev_dropped_cfs;
+            shard.uncommitted_ssts = prev_uncommitted_ssts;
+            shard.catalog = prev_catalog;
             shard.lock.release();
             if total_wal_frames == 0 {
                 st.shard_zero
@@ -4440,7 +4503,14 @@ fn handle_ddl(lane: &LaneState, group_name: String, ddl_sql: String, request_id:
             shard.ddl_log.truncate(prev_ddl_len);
             shard.next_ddl_seq = prev_next_ddl_seq;
             shard.last_group_ddl_seq = prev_gddl_seq;
+            shard.uncommitted_dropped_cfs = prev_dropped_cfs;
+            shard.uncommitted_ssts = prev_uncommitted_ssts;
+            shard.catalog = prev_catalog;
             shard.lock.release();
+            if total_wal_frames == 0 {
+                st.shard_zero
+                    .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
+            }
             return rpc_err(
                 ErrorCode::IoError,
                 e.to_string(),
@@ -4888,11 +4958,6 @@ fn handle_compact(
         }
     }) else {
         st.next_sst_chunk_id = next_chunk_id;
-        let _ = st.bg_tx.push(BgJob::Compact {
-            shard_id,
-            cf_id,
-            force_rewrite_clamped,
-        });
         st.logger.info(
             st.cached_ts_us,
             TAG_COMPACT,
@@ -4906,15 +4971,6 @@ fn handle_compact(
                 "compaction finished"
             },
         );
-        if let Err(e) = st.flush_shard(shard_id) {
-            return rpc_err(
-                ErrorCode::IoError,
-                e,
-                rec.route_epoch,
-                st.node_id,
-                st.owner_addr.clone(),
-            );
-        }
         return RpcResponse::Compact {
             files_compacted,
             bytes_rewritten,
@@ -5778,12 +5834,25 @@ fn exec_sql_on_shard_bound(
                         stage_ddl_entry(shard, sql);
                     }
                     MorzeStmt::CreateTable(ct) => {
-                        let _ = shard.catalog.create_table(&ct);
+                        let mut trial_catalog = shard.catalog.clone();
+                        trial_catalog
+                            .create_table(&ct)
+                            .map_err(|e| e.to_string())?;
                         execute_bound(&shard.db, &ct.normalized_sqlite_ddl, &[], max_vm_steps)?;
+                        shard
+                            .catalog
+                            .create_table(&ct)
+                            .map_err(|e| e.to_string())?;
                         stage_ddl_entry(shard, &ct.normalized_sqlite_ddl);
                         schema_changed = true;
                     }
                     MorzeStmt::DropTable(dt) => {
+                        let qname = quote_ident(&dt.name);
+                        let drop_sql = if dt.if_exists {
+                            format!("DROP TABLE IF EXISTS {qname}")
+                        } else {
+                            format!("DROP TABLE {qname}")
+                        };
                         let norm = dt.name.to_ascii_lowercase();
                         let meta_info = shard.catalog.find_table(&norm).map(|(g, m)| {
                             (
@@ -5792,6 +5861,13 @@ fn exec_sql_on_shard_bound(
                                 matches!(m.placement, TablePlacement::ColocatedCf { .. }),
                             )
                         });
+                        if let Some((ref grp_name, _, _)) = meta_info {
+                            let mut trial_catalog = shard.catalog.clone();
+                            trial_catalog
+                                .drop_table(grp_name, &norm)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        execute_bound(&shard.db, &drop_sql, &[], max_vm_steps)?;
                         if let Some((grp_name, cf_id, is_colocated)) = meta_info {
                             if is_colocated {
                                 shard
@@ -5799,19 +5875,14 @@ fn exec_sql_on_shard_bound(
                                     .engine
                                     .drop_cf_in_overlay(cf_id)
                                     .map_err(|e| e.to_string())?;
+                                shard.uncommitted_dropped_cfs.insert(cf_id);
+                                shard.uncommitted_ssts.retain(|(cid, _)| *cid != cf_id);
                             }
                             shard
                                 .catalog
                                 .drop_table(&grp_name, &norm)
                                 .map_err(|e| e.to_string())?;
                         }
-                        let qname = quote_ident(&dt.name);
-                        let drop_sql = if dt.if_exists {
-                            format!("DROP TABLE IF EXISTS {qname}")
-                        } else {
-                            format!("DROP TABLE {qname}")
-                        };
-                        execute_bound(&shard.db, &drop_sql, &[], max_vm_steps)?;
                         stage_ddl_entry(shard, &drop_sql);
                         schema_changed = true;
                     }
@@ -5828,12 +5899,10 @@ fn exec_sql_on_shard_bound(
                             schema_changed = true;
                         } else {
                             rows_affected = rows_affected.saturating_add(1);
-                            let upper = s.trim_start().to_ascii_uppercase();
-                            if upper.starts_with("CREATE ")
-                                || upper.starts_with("DROP ")
-                                || upper.starts_with("ALTER ")
-                            {
-                                stage_ddl_entry(shard, &s);
+                            if is_likely_ddl(&s) {
+                                if is_schema_ddl(&s) {
+                                    stage_ddl_entry(shard, &s);
+                                }
                                 schema_changed = true;
                             }
                         }
@@ -7177,6 +7246,433 @@ mod phase_c_lane_tests {
                 shard.stmt_cache.len(),
                 0,
                 "stmt_cache must be invalidated when catch_up_group_ddls replays DDL"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_table_cf_survives_reload_manifest_and_flush_rebase() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store.clone());
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t_cf (id INTEGER PRIMARY KEY, val TEXT)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        // Capture a manifest that contains a live SST for a colocated CF (cf_id = 77).
+        let cf_id = 77u32;
+        let pre_drop_cid = 0x1001u128;
+        let mut pre_drop_manifest = LsmManifest::new(4);
+        pre_drop_manifest.cf_levels_mut(cf_id, 1)[0].push(SstMeta {
+            sst_id: 1,
+            chunk_id: pre_drop_cid as u64,
+            chunk_id_hi: (pre_drop_cid >> 64) as u64,
+            level: 0,
+            min_key: b"a".to_vec(),
+            max_key: b"z".to_vec(),
+            size_bytes: 128,
+            num_entries: 1,
+            footer_off: 64,
+            index_off: 0,
+            index_len: 32,
+            bloom_off: 32,
+            bloom_len: 32,
+            clamp_low: None,
+            clamp_high: None,
+            shared: false,
+            tombstone_count: 0,
+            pool_id: 0,
+        });
+        let pre_drop_bytes = pre_drop_manifest.encode();
+        let pre_drop_manifest_cid = 0x2001u128;
+        store
+            .put_chunk(pre_drop_manifest_cid, pre_drop_bytes)
+            .expect("put pre-drop manifest");
+
+        {
+            let st = unsafe { lane.get_mut() };
+            // First publish pre-drop manifest at gen 1 into ShardZero so CAS rebase sees it.
+            let rec = st.shard_zero.get_shard(1).expect("shard 1");
+            assert!(st
+                .shard_zero
+                .update_shard_manifest_fenced(
+                    1,
+                    st.node_id,
+                    rec.host_lease_epoch,
+                    rec.manifest_gen,
+                    pre_drop_manifest_cid,
+                    128,
+                )
+                .expect("publish pre-drop manifest"));
+
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1 open");
+            shard.uncommitted_dropped_cfs.insert(cf_id);
+            shard.uncommitted_ssts.push((
+                cf_id,
+                SstMeta {
+                    sst_id: 2,
+                    chunk_id: 0x1002,
+                    chunk_id_hi: 0,
+                    level: 0,
+                    min_key: b"a".to_vec(),
+                    max_key: b"z".to_vec(),
+                    size_bytes: 64,
+                    num_entries: 1,
+                    footer_off: 32,
+                    index_off: 0,
+                    index_len: 16,
+                    bloom_off: 16,
+                    bloom_len: 16,
+                    clamp_low: None,
+                    clamp_high: None,
+                    shared: false,
+                    tombstone_count: 0,
+                    pool_id: 0,
+                },
+            ));
+
+            // 1) apply_reload_manifest with the pre-drop manifest must drop cf_id.
+            st.apply_reload_manifest(1, pre_drop_manifest_cid, rec.manifest_gen + 1)
+                .expect("apply_reload_manifest");
+            let shard = st.open_shards.shards.get(&1).expect("shard 1 open");
+            let has_cf = shard
+                .db
+                .engine
+                .with_lsm(|l| l.manifest().cf_levels(cf_id).is_some())
+                .unwrap();
+            assert!(!has_cf, "apply_reload_manifest must not resurrect dropped CF");
+
+            // 2) Simulate a concurrent writer bumping ShardZero manifest_gen so
+            // flush_shard_with_bytes enters its CAS rebase loop with pre_drop_manifest.
+            let pre_drop_cid_2 = 0x2002u128;
+            store
+                .put_chunk(pre_drop_cid_2, pre_drop_manifest.encode())
+                .expect("put pre-drop manifest 2");
+            let rec2 = st.shard_zero.get_shard(1).expect("shard 1");
+            // Update ShardZero right before rebase by forcing flush attempt 0 to fail CAS
+            // isn't directly injectable without a second handle, so verify via a second
+            // apply_reload_manifest after bumping manifest_gen + flushing.
+            assert!(st
+                .shard_zero
+                .update_shard_manifest_fenced(
+                    1,
+                    st.node_id,
+                    rec2.host_lease_epoch,
+                    rec2.manifest_gen,
+                    pre_drop_cid_2,
+                    128,
+                )
+                .expect("publish pre-drop manifest 2"));
+            st.flush_shard_with_bytes(1).expect("flush shard 1");
+            let rec_after = s0.get_shard(1).expect("shard 1 after flush");
+            let flushed_bytes = store
+                .get_chunk(rec_after.manifest_chunk_id)
+                .expect("get flushed manifest")
+                .expect("manifest exists");
+            let flushed_manifest = LsmManifest::decode(&flushed_bytes).expect("decode manifest");
+            assert!(
+                flushed_manifest.cf_levels(cf_id).is_none(),
+                "flushed manifest must not contain dropped CF"
+            );
+            let shard = st.open_shards.shards.get(&1).expect("shard 1 open");
+            assert!(
+                shard.uncommitted_dropped_cfs.is_empty(),
+                "uncommitted_dropped_cfs must be cleared after flush commits"
+            );
+        }
+    }
+
+    #[test]
+    fn exec_sql_on_shard_bound_uses_comment_aware_ddl_detection() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t_ddl (id INTEGER PRIMARY KEY, name TEXT)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            let base_ddl_len = shard.ddl_log.len();
+
+            exec_sql_on_shard_bound(
+                shard,
+                "-- leading comment\nALTER TABLE t_ddl ADD COLUMN extra TEXT",
+                &[],
+                false,
+                st.max_vm_steps,
+            )
+            .expect("commented ALTER TABLE");
+            assert_eq!(
+                shard.ddl_log.len(),
+                base_ddl_len + 1,
+                "commented ALTER TABLE must stage DDL entry"
+            );
+
+            exec_sql_on_shard_bound(
+                shard,
+                "CREATE\tINDEX idx_t_ddl_name ON t_ddl (name)",
+                &[],
+                false,
+                st.max_vm_steps,
+            )
+            .expect("tab-separated CREATE INDEX");
+            assert_eq!(
+                shard.ddl_log.len(),
+                base_ddl_len + 2,
+                "CREATE\\tINDEX must stage DDL entry"
+            );
+        }
+    }
+
+    #[test]
+    fn failing_ddl_leaves_catalog_unchanged() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t_keep (id INTEGER PRIMARY KEY)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            assert!(shard.catalog.find_table("t_keep").is_some());
+
+            // Duplicate CREATE TABLE fails in SQLite; catalog must still have t_keep only.
+            let err = exec_sql_on_shard_bound(
+                shard,
+                "CREATE TABLE t_keep (id INTEGER PRIMARY KEY)",
+                &[],
+                true,
+                st.max_vm_steps,
+            );
+            assert!(err.is_err(), "duplicate CREATE TABLE should fail");
+            assert!(shard.catalog.find_table("t_keep").is_some());
+            assert!(shard.catalog.find_table("t_bad").is_none());
+
+            // Failing DROP TABLE (without IF EXISTS) on missing table leaves catalog intact.
+            let err = exec_sql_on_shard_bound(
+                shard,
+                "DROP TABLE t_does_not_exist",
+                &[],
+                true,
+                st.max_vm_steps,
+            );
+            assert!(err.is_err(), "DROP TABLE on missing table should fail");
+            assert!(shard.catalog.find_table("t_keep").is_some());
+        }
+    }
+
+    #[test]
+    fn handle_ddl_rolls_back_shard_zero_on_locked_shard() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t_lock (id INTEGER PRIMARY KEY)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        let group_id = s0.get_shard(1).expect("shard 1").group_id;
+        let group_name = s0
+            .table_groups()
+            .into_iter()
+            .find(|g| g.group_id == group_id)
+            .map(|g| g.group_name)
+            .unwrap_or_else(|| {
+                let g = s0.register_table_group("grp_lock", "", "");
+                let st = unsafe { lane.get_mut() };
+                st.open_shards.shards.get_mut(&1).expect("shard 1").group_id = g.group_id;
+                g.group_name
+            });
+        let before_history_len = s0.ddl_history().len();
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            assert!(shard.lock.try_acquire(), "lock shard 1");
+        }
+
+        let r = lane.handle_request(RpcRequest::Ddl {
+            group_name,
+            ddl_sql: "ALTER TABLE t_lock ADD COLUMN nope INT".to_string(),
+            request_id: 2,
+        });
+        assert!(matches!(r, RpcResponse::Error { .. }));
+        assert_eq!(
+            s0.ddl_history().len(),
+            before_history_len,
+            "handle_ddl must roll back shard_zero DDL history when shard is locked"
+        );
+
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            shard.lock.release();
+        }
+    }
+
+    #[test]
+    fn drop_parent_with_interleaved_child_fails_cleanly() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE parents (tenant_id INT, id INT, PRIMARY KEY (tenant_id, id))".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            exec_sql_on_shard_bound(
+                shard,
+                "CREATE TABLE children (tenant_id INT, id INT, child_id INT, PRIMARY KEY (tenant_id, id, child_id)) INTERLEAVE IN PARENT parents",
+                &[],
+                true,
+                st.max_vm_steps,
+            )
+            .expect("create children");
+            let parent_cf = shard
+                .catalog
+                .find_table("parents")
+                .expect("parents in catalog")
+                .1
+                .cf_id;
+            shard.uncommitted_ssts.push((
+                parent_cf,
+                SstMeta {
+                    sst_id: 999,
+                    chunk_id: 0x999,
+                    chunk_id_hi: 0,
+                    level: 0,
+                    min_key: b"a".to_vec(),
+                    max_key: b"z".to_vec(),
+                    size_bytes: 64,
+                    num_entries: 1,
+                    footer_off: 32,
+                    index_off: 0,
+                    index_len: 16,
+                    bloom_off: 16,
+                    bloom_len: 16,
+                    clamp_low: None,
+                    clamp_high: None,
+                    shared: false,
+                    tombstone_count: 0,
+                    pool_id: 0,
+                },
+            ));
+            let prev_dropped = shard.uncommitted_dropped_cfs.clone();
+            let prev_sst_ids: Vec<(u32, u64)> = shard
+                .uncommitted_ssts
+                .iter()
+                .map(|(cid, m)| (*cid, m.sst_id))
+                .collect();
+
+            let err = exec_sql_on_shard_bound(
+                shard,
+                "DROP TABLE parents",
+                &[],
+                true,
+                st.max_vm_steps,
+            )
+            .expect_err("dropping parent with interleaved child must fail");
+            assert!(
+                err.contains("interleaved"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                shard.catalog.find_table("parents").is_some(),
+                "parents must remain in catalog"
+            );
+            assert!(
+                shard.catalog.find_table("children").is_some(),
+                "children must remain in catalog"
+            );
+            assert_eq!(shard.uncommitted_dropped_cfs, prev_dropped);
+            let after_sst_ids: Vec<(u32, u64)> = shard
+                .uncommitted_ssts
+                .iter()
+                .map(|(cid, m)| (*cid, m.sst_id))
+                .collect();
+            assert_eq!(after_sst_ids, prev_sst_ids);
+
+            let (_cols, rows) = shard
+                .db
+                .query_rows_with_columns(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='parents'",
+                )
+                .expect("query sqlite_master");
+            assert_eq!(rows.len(), 1, "parents table must remain in SQLite");
+        }
+    }
+
+    #[test]
+    fn create_table_validates_catalog_before_sqlite() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t_seed (id INT PRIMARY KEY)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).expect("shard 1");
+            let err = exec_sql_on_shard_bound(
+                shard,
+                "CREATE TABLE orphan_child (id INT PRIMARY KEY) INTERLEAVE IN PARENT missing_parent",
+                &[],
+                true,
+                st.max_vm_steps,
+            )
+            .expect_err("CREATE TABLE with missing interleave parent must fail");
+            assert!(
+                err.contains("missing_parent"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                shard.catalog.find_table("orphan_child").is_none(),
+                "orphan_child must not be in catalog"
+            );
+            let (_cols, rows) = shard
+                .db
+                .query_rows_with_columns(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='orphan_child'",
+                )
+                .expect("query sqlite_master");
+            assert!(
+                rows.is_empty(),
+                "orphan_child must not be created in SQLite when catalog validation fails"
             );
         }
     }

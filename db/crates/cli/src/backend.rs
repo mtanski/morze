@@ -692,18 +692,27 @@ impl LocalBackend {
     }
 
     fn encode_routing_key(&self, group: &str, raw_key: &str) -> Result<Vec<u8>, String> {
-        let trimmed = raw_key.trim().trim_matches('\'').trim_matches('"');
-        if let Ok(int_val) = trimmed.parse::<i64>() {
-            self.tablet
-                .catalog()
-                .compute_partition_key(group, &[KeyCol::Int(int_val)])
-                .map_err(|e| e.to_string())
+        let trimmed = raw_key.trim();
+        let was_quoted = (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+            || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2);
+        let unquoted = if was_quoted {
+            &trimmed[1..trimmed.len() - 1]
         } else {
-            self.tablet
-                .catalog()
-                .compute_partition_key(group, &[KeyCol::Text(trimmed)])
-                .map_err(|e| e.to_string())
+            trimmed
+        };
+        if !was_quoted {
+            if let Ok(int_val) = unquoted.parse::<i64>() {
+                return self
+                    .tablet
+                    .catalog()
+                    .compute_partition_key(group, &[KeyCol::Int(int_val)])
+                    .map_err(|e| e.to_string());
+            }
         }
+        self.tablet
+            .catalog()
+            .compute_partition_key(group, &[KeyCol::Text(unquoted)])
+            .map_err(|e| e.to_string())
     }
 
     fn find_shard_for_key(&self, group: &str, key_bytes: &[u8]) -> Option<&LocalShardMeta> {
@@ -1284,29 +1293,7 @@ impl<'a> ClusterBackend<'a> {
     }
 
     fn encode_cluster_routing_key(&self, key: &str) -> Result<Vec<u8>, String> {
-        let raw = key.trim();
-        let was_quoted = (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
-            || (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2);
-        let unquoted = if was_quoted {
-            &raw[1..raw.len() - 1]
-        } else {
-            raw
-        };
-        if let Some(hex) = unquoted
-            .strip_prefix("0x")
-            .or_else(|| unquoted.strip_prefix("0X"))
-        {
-            return decode_hex(hex);
-        }
-        if !was_quoted {
-            if let Ok(int_val) = unquoted.parse::<i64>() {
-                return Ok(morzedb_turso_lsm::memcmp::encode_key(
-                    &[KeyCol::Int(int_val)],
-                    &[],
-                ));
-            }
-        }
-        Ok(unquoted.as_bytes().to_vec())
+        encode_cluster_routing_key_value(key)
     }
 }
 
@@ -1349,21 +1336,25 @@ impl CliBackend for ClusterBackend<'_> {
                     let Some(tx) = self.active_tx.as_mut() else {
                         return Err("SAVEPOINT requires an active transaction".to_string());
                     };
-                    tx.begin_savepoint(name).map_err(|e| e.to_string())?;
+                    let sp_name = name.to_ascii_lowercase();
+                    tx.begin_savepoint(&sp_name).map_err(|e| e.to_string())?;
                     results.push(CliResult::Message("OK".to_string()));
                 }
                 ["ROLLBACK", "TO", "SAVEPOINT", name, ..] | ["ROLLBACK", "TO", name, ..] => {
                     let Some(tx) = self.active_tx.as_mut() else {
                         return Err("ROLLBACK TO requires an active transaction".to_string());
                     };
-                    tx.rollback_to_savepoint(name).map_err(|e| e.to_string())?;
+                    let sp_name = name.to_ascii_lowercase();
+                    tx.rollback_to_savepoint(&sp_name)
+                        .map_err(|e| e.to_string())?;
                     results.push(CliResult::Message("OK".to_string()));
                 }
                 ["RELEASE", "SAVEPOINT", name, ..] | ["RELEASE", name, ..] => {
                     let Some(tx) = self.active_tx.as_mut() else {
                         return Err("RELEASE SAVEPOINT requires an active transaction".to_string());
                     };
-                    tx.release_savepoint(name).map_err(|e| e.to_string())?;
+                    let sp_name = name.to_ascii_lowercase();
+                    tx.release_savepoint(&sp_name).map_err(|e| e.to_string())?;
                     results.push(CliResult::Message("OK".to_string()));
                 }
                 ["COMMIT", ..] | ["END", ..] => {
@@ -2037,15 +2028,98 @@ pub(crate) fn strip_leading_comments(mut s: &str) -> &str {
     }
 }
 
+fn encode_cluster_routing_key_value(key: &str) -> Result<Vec<u8>, String> {
+    let raw = key.trim();
+    let was_quoted = (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+        || (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2);
+    let unquoted = if was_quoted {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    if !was_quoted {
+        if let Some(hex) = unquoted
+            .strip_prefix("0x")
+            .or_else(|| unquoted.strip_prefix("0X"))
+        {
+            return decode_hex(hex);
+        }
+        if let Ok(int_val) = unquoted.parse::<i64>() {
+            return morzedb_client::encode_partition_key(&[SqlValue::Int(int_val)])
+                .map_err(|e| e.to_string());
+        }
+    }
+    morzedb_client::encode_partition_key(&[SqlValue::Text(unquoted.to_string())])
+        .map_err(|e| e.to_string())
+}
+
+fn strip_sql_literals_and_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                in_block_comment = false;
+                out.push(' ');
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single = false;
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '-' if chars.peek() == Some(&'-') => {
+                let _ = chars.next();
+                in_line_comment = true;
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let _ = chars.next();
+                in_block_comment = true;
+                out.push(' ');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn is_query_sql(sql: &str) -> bool {
-    let first_kw = strip_leading_comments(sql)
-        .split_whitespace()
-        .next()
-        .unwrap_or("");
-    first_kw.eq_ignore_ascii_case("SELECT")
+    let stripped = strip_leading_comments(sql);
+    let first_kw = stripped.split_whitespace().next().unwrap_or("");
+    if first_kw.eq_ignore_ascii_case("SELECT")
         || first_kw.eq_ignore_ascii_case("WITH")
         || first_kw.eq_ignore_ascii_case("PRAGMA")
         || first_kw.eq_ignore_ascii_case("EXPLAIN")
+    {
+        return true;
+    }
+    // DML statements with a RETURNING clause yield rows.
+    let cleaned = strip_sql_literals_and_comments(stripped);
+    cleaned
+        .split_whitespace()
+        .any(|tok| tok.trim_end_matches(';').eq_ignore_ascii_case("RETURNING"))
 }
 
 fn first_keywords(sql: &str) -> Vec<String> {
@@ -2251,5 +2325,58 @@ mod tests {
             },
         ];
         assert_eq!(format_outbox_watermarks(&wms), "2->41, 5->99");
+    }
+
+    #[test]
+    fn encode_cluster_routing_key_handles_int_quoted_text_and_hex() {
+        let int_enc = encode_cluster_routing_key_value("123").unwrap();
+        let expected_int =
+            morzedb_client::encode_partition_key(&[SqlValue::Int(123)]).unwrap();
+        assert_eq!(int_enc, expected_int);
+
+        let quoted_num = encode_cluster_routing_key_value("'123'").unwrap();
+        let expected_text =
+            morzedb_client::encode_partition_key(&[SqlValue::Text("123".to_string())]).unwrap();
+        assert_eq!(quoted_num, expected_text);
+        assert_ne!(quoted_num, int_enc);
+
+        let bare_text = encode_cluster_routing_key_value("alice").unwrap();
+        let expected_alice =
+            morzedb_client::encode_partition_key(&[SqlValue::Text("alice".to_string())]).unwrap();
+        assert_eq!(bare_text, expected_alice);
+
+        let hex_enc = encode_cluster_routing_key_value("0xdeadbeef").unwrap();
+        assert_eq!(hex_enc, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        let quoted_hex = encode_cluster_routing_key_value("'0xdeadbeef'").unwrap();
+        let expected_quoted_hex =
+            morzedb_client::encode_partition_key(&[SqlValue::Text("0xdeadbeef".to_string())])
+                .unwrap();
+        assert_eq!(quoted_hex, expected_quoted_hex);
+        assert_ne!(quoted_hex, hex_enc);
+    }
+
+    #[test]
+    fn is_query_sql_recognizes_returning_clause() {
+        assert!(is_query_sql("SELECT 1"));
+        assert!(is_query_sql(
+            "INSERT INTO t(id) VALUES (1) RETURNING id;"
+        ));
+        assert!(is_query_sql(
+            "DELETE FROM t WHERE id = 1 returning *;"
+        ));
+        assert!(!is_query_sql("INSERT INTO t(id) VALUES (1);"));
+        assert!(!is_query_sql(
+            "INSERT INTO t VALUES (1, 'we are returning soon');"
+        ));
+        assert!(!is_query_sql(
+            "INSERT INTO t VALUES (1, 'it''s returning');"
+        ));
+        assert!(!is_query_sql(
+            "INSERT INTO t VALUES (1) -- returning\n;"
+        ));
+        assert!(!is_query_sql(
+            "INSERT INTO t VALUES (1) /* returning */;"
+        ));
     }
 }

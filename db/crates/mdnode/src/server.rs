@@ -66,6 +66,17 @@ const OUTBOX_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static BG_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Allocate a salted base chunk ID for background SST (`0x2`) or manifest (`0x3`)
+/// writes.
+///
+/// Bit layout:
+/// - `[127:124]`: `type_nibble`
+/// - `[123:112]`: 12-bit `node_id` prefix (`node_id & 0x0FFF`; distinct nodes in a
+///   cluster should use IDs in `1..=4095` to avoid prefix aliasing)
+/// - `[111:104]`: reserved background lane tag `0xFE` (`254`; lane tags `254..=255`
+///   are reserved, so `MdnodeConfig::validate` enforces `lanes <= 253`)
+/// - `[103:64]`: 40-bit mixed time/pid/counter salt
+/// - `[63:0]`: monotonic per-worker sequence starting at `1`
 fn next_bg_chunk_base(type_nibble: u128, node_id: u64) -> u128 {
     let seq = BG_SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id() as u64;
@@ -1530,6 +1541,7 @@ impl MdnodeServer {
             .spawn(move || {
                 let bg_start = Instant::now();
                 let mut pending_gc = PendingManifestGc::new(bg_grace_ms);
+                let mut pending_durable_gc: Vec<u128> = Vec::new();
                 let mut temp_pins = initial_temp_pins;
                 let mut pins_dirty = false;
                 let mut shard_zero_dirty = false;
@@ -1642,6 +1654,7 @@ impl MdnodeServer {
                                         Some(&outbox_tx),
                                         other,
                                         &mut pending_gc,
+                                        &mut pending_durable_gc,
                                         bg_store.as_ref(),
                                         bg_raw_store.as_ref(),
                                         &mut temp_pins,
@@ -1687,6 +1700,7 @@ impl MdnodeServer {
                                 Some(&outbox_tx),
                                 job,
                                 &mut pending_gc,
+                                &mut pending_durable_gc,
                                 bg_store.as_ref(),
                                 bg_raw_store.as_ref(),
                                 &mut temp_pins,
@@ -1703,12 +1717,17 @@ impl MdnodeServer {
                         if bg_s0.leader_lease_epoch().is_some() {
                             if bg_s0.save_snapshot(bg_raw_store.as_ref()).is_ok() {
                                 shard_zero_dirty = false;
+                                let now = now_ms();
+                                for cid in pending_durable_gc.drain(..) {
+                                    pending_gc.enqueue(cid, now);
+                                }
                             }
                         } else if matches!(
                             bg_s0.reload_from_store(bg_raw_store.as_ref()),
                             Ok(true)
                         ) {
                             shard_zero_dirty = false;
+                            pending_durable_gc.clear();
                         }
                     }
                     if pins_dirty {
@@ -1717,7 +1736,7 @@ impl MdnodeServer {
                             pins_dirty = false;
                         }
                     }
-                    if !pending_gc.is_empty() {
+                    if !shard_zero_dirty && !pending_gc.is_empty() {
                         drain_gc_with_pins(
                             &mut pending_gc,
                             bg_store.as_ref(),
@@ -1823,6 +1842,9 @@ impl MdnodeServer {
                 }
                 for cons in &mut bg_consumers {
                     while let Ok(job) = cons.pop() {
+                        if matches!(job, BgJob::ShardFlushed { .. }) {
+                            shard_zero_dirty = true;
+                        }
                         process_bg_job(
                             bg_node_id,
                             bg_lanes,
@@ -1838,6 +1860,7 @@ impl MdnodeServer {
                             None,
                             job,
                             &mut pending_gc,
+                            &mut pending_durable_gc,
                             bg_store.as_ref(),
                             bg_raw_store.as_ref(),
                             &mut temp_pins,
@@ -1873,14 +1896,16 @@ impl MdnodeServer {
                         bg_shutdown_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                drain_gc_with_pins(
-                    &mut pending_gc,
-                    bg_store.as_ref(),
-                    &mut temp_pins,
-                    &mut pins_dirty,
-                    &mut bg_logger,
-                    ts_us,
-                );
+                if !shard_zero_dirty {
+                    drain_gc_with_pins(
+                        &mut pending_gc,
+                        bg_store.as_ref(),
+                        &mut temp_pins,
+                        &mut pins_dirty,
+                        &mut bg_logger,
+                        ts_us,
+                    );
+                }
             })
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
 
@@ -2480,12 +2505,17 @@ fn execute_bg_compact(
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
     pending_gc: &mut PendingManifestGc,
+    pending_durable_gc: &mut Vec<u128>,
     store: &dyn ClusterMetaStore,
     raw_store: &dyn ClusterMetaStore,
     temp_pins: &TempPinTable,
     logger: &mut morze_logging::LaneLogger,
     ts_us: u64,
 ) {
+    // A follower must not compact and delete chunks whose manifest it cannot durably commit to MZR2.
+    if shard_zero.leader_lease_epoch().is_none() {
+        return;
+    }
     let Some(initial_rec) = shard_zero.get_shard(shard_id) else {
         return;
     };
@@ -2577,9 +2607,16 @@ fn execute_bg_compact(
                 lsm.commit_compaction_cf(cf, staged.new_manifest.clone(), &staged.obsolete_ssts);
                 staged.live_chunks = lsm.manifest().all_live_chunk_ids_128();
                 defer_compaction_release(&mut staged, shard_zero);
+                pending_durable_gc.push(rec.manifest_chunk_id);
+                for cid in &staged.report.deferred_chunks {
+                    pending_durable_gc.push(*cid);
+                }
                 if shard_zero.leader_lease_epoch().is_some() {
                     if shard_zero.save_snapshot(raw_store).is_ok() {
                         *shard_zero_dirty = false;
+                        for cid in pending_durable_gc.drain(..) {
+                            pending_gc.enqueue(cid, now);
+                        }
                     } else {
                         *shard_zero_dirty = true;
                     }
@@ -2587,10 +2624,6 @@ fn execute_bg_compact(
                     *shard_zero_dirty = true;
                 }
                 let _ = temp_pins;
-                pending_gc.enqueue(rec.manifest_chunk_id, now);
-                for cid in &staged.report.deferred_chunks {
-                    pending_gc.enqueue(*cid, now);
-                }
                 let manifest_gen = shard_zero
                     .get_shard(shard_id)
                     .map(|r| r.manifest_gen)
@@ -2919,6 +2952,7 @@ fn process_bg_job(
     outbox_tx: Option<&SyncSender<(SocketAddr, RpcRequest)>>,
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
+    pending_durable_gc: &mut Vec<u128>,
     store: &dyn ClusterMetaStore,
     raw_store: &dyn ClusterMetaStore,
     temp_pins: &mut TempPinTable,
@@ -2946,13 +2980,16 @@ fn process_bg_job(
                 lane_ctrl_txs,
                 pending_ctrl,
                 pending_gc,
+                pending_durable_gc,
                 store,
                 raw_store,
                 temp_pins,
                 logger,
                 ts_us,
             );
-            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            if !*shard_zero_dirty {
+                drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            }
         }
         BgJob::AutoSplit {
             shard_id,
@@ -2970,7 +3007,9 @@ fn process_bg_job(
                 logger,
                 ts_us,
             );
-            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            if !*shard_zero_dirty {
+                drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            }
         }
         BgJob::DrainOutbox {
             source_shard_id,
@@ -3007,7 +3046,9 @@ fn process_bg_job(
                 0,
                 "bg outbox drain processed",
             );
-            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            if !*shard_zero_dirty {
+                drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            }
         }
         BgJob::ShardFlushed {
             shard_id,
@@ -3023,16 +3064,18 @@ fn process_bg_job(
                 0,
                 "bg shard flush recorded",
             );
-            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            if !*shard_zero_dirty {
+                drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            }
         }
         BgJob::GcManifests {
             obsolete_chunk_id,
-            obsolete_at_ms,
+            obsolete_at_ms: _,
         } => {
             if let Some(cid) = obsolete_chunk_id {
-                pending_gc.enqueue(cid, obsolete_at_ms);
+                pending_durable_gc.push(cid);
             }
-            drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
+            *shard_zero_dirty = true;
         }
         BgJob::TempPin {
             target_hash,
@@ -3343,5 +3386,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn gc_manifests_stages_into_pending_durable_gc_and_marks_shard_zero_dirty() {
+        let store = InMemoryClusterStore::new();
+        let sz = ShardZero::new().with_node_id(1);
+        let lsm_cfg = LsmConfig::default();
+        let mut bg_next_sst_chunk_id = 1u128;
+        let mut bg_next_manifest_chunk_id = 1u128;
+        let mut sent_auto_splits = BTreeMap::new();
+        let mut shard_zero_dirty = false;
+        let mut lane_ctrl_txs = Vec::new();
+        let mut pending_ctrl = Vec::new();
+        let mut pending_gc = PendingManifestGc::new(0);
+        let mut pending_durable_gc = Vec::new();
+        let mut temp_pins = TempPinTable::new();
+        let mut pins_dirty = false;
+        let (_logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
+            num_lanes: 1,
+            level: LogLevel::Info,
+            format: LogFormat::Kv,
+            output: LogOutput::None,
+            ..LoggerConfig::default()
+        })
+        .expect("start logger");
+        let mut logger = lane_loggers.remove(0);
+        let obsolete_cid = 0xDEAD_BEEF_0001_u128;
+
+        store
+            .put_chunk(obsolete_cid, b"old-manifest".to_vec())
+            .unwrap();
+
+        process_bg_job(
+            1,
+            1,
+            0,
+            &lsm_cfg,
+            &sz,
+            &mut bg_next_sst_chunk_id,
+            &mut bg_next_manifest_chunk_id,
+            &mut sent_auto_splits,
+            &mut shard_zero_dirty,
+            &mut lane_ctrl_txs,
+            &mut pending_ctrl,
+            None,
+            BgJob::GcManifests {
+                obsolete_chunk_id: Some(obsolete_cid),
+                obsolete_at_ms: 1234,
+            },
+            &mut pending_gc,
+            &mut pending_durable_gc,
+            &store,
+            &store,
+            &mut temp_pins,
+            &mut pins_dirty,
+            &mut logger,
+            0,
+        );
+
+        assert!(shard_zero_dirty);
+        assert_eq!(pending_durable_gc, vec![obsolete_cid]);
+        assert!(pending_gc.is_empty());
+        assert!(store.get_chunk(obsolete_cid).unwrap().is_some());
     }
 }
