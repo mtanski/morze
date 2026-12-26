@@ -245,9 +245,15 @@ impl LocalTablet {
         let mut inputs: HashMap<u64, Vec<u8>> = HashMap::with_capacity(job.input_ssts.len());
         for sst in &job.input_ssts {
             let cid = sst.chunk_id_128();
+            let size = u32::try_from(sst.size_bytes).map_err(|_| {
+                SqlError::Lsm(format!(
+                    "SST {} size {} exceeds u32::MAX",
+                    sst.sst_id, sst.size_bytes
+                ))
+            })?;
             let bytes = self
                 .store
-                .get_range(cid, 0, sst.size_bytes as u32)
+                .get_range(cid, 0, size)
                 .map_err(SqlError::Lsm)?;
             inputs.insert(sst.sst_id, bytes);
         }

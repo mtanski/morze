@@ -95,6 +95,8 @@ pub enum KeyError {
     InvalidEscape(u8),
     #[error("invalid UTF-8 in decoded TEXT key column")]
     InvalidUtf8,
+    #[error("invalid key encoding: {0}")]
+    InvalidEncoding(&'static str),
 }
 
 #[inline]
@@ -367,15 +369,23 @@ pub fn decode_key(input: &[u8], specs: &[KeySpec]) -> Result<Vec<OwnedKeyCol>, K
     Ok(out)
 }
 
-/// Return the exact byte length consumed by `num_cols` ascending memcomparable
-/// key columns at the start of `input`.
-pub fn encoded_key_prefix_len(input: &[u8], num_cols: usize) -> Result<usize, KeyError> {
+/// Advance past `num_cols` memcomparable key columns at the start of `input`,
+/// honoring each column's [`KeySpec`] (including bitwise-inverted `DESC`
+/// columns). If `specs` is shorter than `num_cols`, remaining columns default
+/// to `KeySpec::asc()`.
+pub fn encoded_key_prefix_len_with_specs(
+    input: &[u8],
+    num_cols: usize,
+    specs: &[KeySpec],
+) -> Result<usize, KeyError> {
     let mut pos = 0usize;
-    for _ in 0..num_cols {
+    for i in 0..num_cols {
         if pos >= input.len() {
             return Err(KeyError::Truncated);
         }
-        let tag = input[pos];
+        let spec = specs.get(i).copied().unwrap_or_default();
+        let xor = if spec.desc { 0xFF } else { 0x00 };
+        let tag = input[pos] ^ xor;
         pos += 1;
         match tag {
             TAG_NULL => {}
@@ -383,7 +393,7 @@ pub fn encoded_key_prefix_len(input: &[u8], num_cols: usize) -> Result<usize, Ke
                 if pos >= input.len() {
                     return Err(KeyError::Truncated);
                 }
-                let sub = input[pos];
+                let sub = input[pos] ^ xor;
                 pos += 1;
                 match sub {
                     NUM_NEG_INF | NUM_ZERO | NUM_POS_INF => {}
@@ -397,12 +407,18 @@ pub fn encoded_key_prefix_len(input: &[u8], num_cols: usize) -> Result<usize, Ke
                 }
             }
             TAG_TEXT | TAG_BLOB => {
-                let _ = decode_escaped_bytes(input, &mut pos, false)?;
+                let _ = decode_escaped_bytes(input, &mut pos, spec.desc)?;
             }
             other => return Err(KeyError::InvalidTag(other)),
         }
     }
     Ok(pos)
+}
+
+/// Return the exact byte length consumed by `num_cols` ascending memcomparable
+/// key columns at the start of `input`.
+pub fn encoded_key_prefix_len(input: &[u8], num_cols: usize) -> Result<usize, KeyError> {
+    encoded_key_prefix_len_with_specs(input, num_cols, &[])
 }
 
 /// 8-byte big-endian `XXH3-64` hash prefix for `HASH`-sharded groups.
@@ -423,4 +439,107 @@ pub fn encode_row_key(prefix: &[u8], table_or_idx_id: u16, suffix: &[u8]) -> Vec
     let mut out = Vec::with_capacity(prefix.len() + 2 + suffix.len());
     encode_row_key_into(&mut out, prefix, table_or_idx_id, suffix);
     out
+}
+
+/// Encode a typed `INTEGER` (`i64`) into a compact 1..=9 byte order-preserving
+/// varint. Exact lexicographic byte order matches `i64::cmp` across
+/// `i64::MIN..=i64::MAX`.
+///
+/// Tag layout:
+/// - `0x38..=0x3F`: negative values `< -64` (`len = 0x40 - tag` trailing bytes)
+/// - `0x40..=0x7F`: `-64..=-1` (1 byte: `(0x80 + v) as u8`)
+/// - `0x80..=0xBF`: `0..=63` (1 byte: `(0x80 + v) as u8`)
+/// - `0xC0..=0xC7`: positive values `>= 64` (`len = (tag - 0xC0) + 1` trailing bytes)
+pub fn encode_i64_compact(out: &mut Vec<u8>, v: i64) {
+    if (-64..=63).contains(&v) {
+        out.push((0x80i64 + v) as u8);
+    } else if v >= 64 {
+        let u = v as u64;
+        let len = (64 - u.leading_zeros()).div_ceil(8) as usize;
+        let be = u.to_be_bytes();
+        out.push(0xC0 + (len as u8 - 1));
+        out.extend_from_slice(&be[8 - len..]);
+    } else {
+        // v < -64: !v is >= 64 and fits in 1..=8 bytes (for i64::MIN, !v == i64::MAX).
+        let mag = (!v) as u64;
+        let len = (64 - mag.leading_zeros()).div_ceil(8) as usize;
+        let be = (!mag).to_be_bytes();
+        out.push(0x40 - len as u8);
+        out.extend_from_slice(&be[8 - len..]);
+    }
+}
+
+/// Decode a compact order-preserving `i64` encoded by [`encode_i64_compact`],
+/// returning `(value, bytes_consumed)`.
+pub fn decode_i64_compact(input: &[u8]) -> Result<(i64, usize), KeyError> {
+    let &tag = input.first().ok_or(KeyError::Truncated)?;
+    match tag {
+        0x38..=0x3F => {
+            let len = (0x40 - tag) as usize;
+            if 1 + len > input.len() {
+                return Err(KeyError::Truncated);
+            }
+            let mut buf = [0xFFu8; 8];
+            buf[8 - len..].copy_from_slice(&input[1..1 + len]);
+            let v = i64::from_be_bytes(buf);
+            if v >= -64 {
+                return Err(KeyError::InvalidEncoding(
+                    "non-canonical negative compact i64 in inline range",
+                ));
+            }
+            let mag = (!v) as u64;
+            let expected_len = (64 - mag.leading_zeros()).div_ceil(8) as usize;
+            if len != expected_len {
+                return Err(KeyError::InvalidEncoding(
+                    "overlong negative compact i64 encoding",
+                ));
+            }
+            Ok((v, 1 + len))
+        }
+        0x40..=0xBF => Ok(((tag as i64) - 0x80, 1)),
+        0xC0..=0xC7 => {
+            let len = (tag - 0xC0) as usize + 1;
+            if 1 + len > input.len() {
+                return Err(KeyError::Truncated);
+            }
+            let mut buf = [0u8; 8];
+            buf[8 - len..].copy_from_slice(&input[1..1 + len]);
+            let u = u64::from_be_bytes(buf);
+            if u > i64::MAX as u64 {
+                return Err(KeyError::InvalidNumeric(tag));
+            }
+            if u < 64 {
+                return Err(KeyError::InvalidEncoding(
+                    "non-canonical positive compact i64 in inline range",
+                ));
+            }
+            let expected_len = (64 - u.leading_zeros()).div_ceil(8) as usize;
+            if len != expected_len {
+                return Err(KeyError::InvalidEncoding(
+                    "overlong positive compact i64 encoding",
+                ));
+            }
+            Ok((u as i64, 1 + len))
+        }
+        other => Err(KeyError::InvalidTag(other)),
+    }
+}
+
+/// Encode a typed `BOOLEAN` as a single order-preserving byte (`false` = `0x00`,
+/// `true` = `0x01`).
+#[inline]
+pub fn encode_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(u8::from(v));
+}
+
+/// Decode a typed `BOOLEAN` encoded by [`encode_bool`], returning
+/// `(value, bytes_consumed)`.
+#[inline]
+pub fn decode_bool(input: &[u8]) -> Result<(bool, usize), KeyError> {
+    let &b = input.first().ok_or(KeyError::Truncated)?;
+    match b {
+        0x00 => Ok((false, 1)),
+        0x01 => Ok((true, 1)),
+        other => Err(KeyError::InvalidTag(other)),
+    }
 }

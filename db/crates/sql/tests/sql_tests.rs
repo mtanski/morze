@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use morze_lsm::{LsmConfig, SstBlock, SstFooter, SstIndex, SST_FOOTER_SIZE};
 use morzedb_sql::{
     morze_next_prefix, morze_u128_cmp, morze_u128_cmp_be, morze_u128_cmp_le, morze_xxh3,
-    parse_statement, parse_statements, Catalog, ExecResult, LocalTablet, MorzeStmt, ShardStrategy,
-    TablePlacement,
+    parse_statement, parse_statements, validate_split_key_for_group, Catalog, ExecResult,
+    LocalTablet, MorzeStmt, ShardStrategy, TablePlacement,
 };
-use morzedb_turso_lsm::memcmp::KeyCol;
+use morzedb_turso_lsm::memcmp::{encode_key, KeyCol, KeySpec};
 use morzedb_turso_lsm::SstChunkStore;
 use turso_core::Value;
 
@@ -311,10 +311,10 @@ fn interleave_parent_child_grandchild_in_single_sst_block() {
         &sst_bytes[entry.offset as usize..(entry.offset + entry.len as u64) as usize],
     )
     .unwrap();
-    assert_eq!(block.entries().len(), 3);
+    let entries = block.to_entries();
+    assert_eq!(entries.len(), 3);
 
-    let vals: Vec<&[u8]> = block
-        .entries()
+    let vals: Vec<&[u8]> = entries
         .iter()
         .map(|(_, v)| match v {
             morze_lsm::ValueEntry::Put(b) => b.as_slice(),
@@ -868,4 +868,178 @@ fn flat_composite_pk_preserves_order_after_desc_column() {
         }
         other => panic!("expected CreateTable, got {other:?}"),
     }
+}
+
+#[test]
+fn validate_split_key_composite_range_and_local_index_rules() {
+    let mut cat = Catalog::new();
+    cat.create_table_group("obj_store", ShardStrategy::Range)
+        .unwrap();
+    cat.create_table_group("unsharded", ShardStrategy::None)
+        .unwrap();
+
+    let objects_stmt = match parse_statement(
+        "CREATE TABLE objects (bucket_id INT, obj_key TEXT, created_at INT, size_bytes INT, \
+         PRIMARY KEY ((bucket_id), obj_key DESC)) IN TABLE GROUP obj_store",
+    )
+    .unwrap()
+    {
+        MorzeStmt::CreateTable(s) => s,
+        _ => unreachable!(),
+    };
+    cat.create_table(&objects_stmt).unwrap();
+
+    let group = cat.get_group("obj_store").unwrap().clone();
+    let tables: Vec<_> = group.tables.values().cloned().collect();
+
+    let part_only_key = encode_key(&[KeyCol::Int(7)], &[]);
+    let composite_key = encode_key(
+        &[KeyCol::Int(7), KeyCol::Text("dir/a.bin")],
+        &[KeySpec::asc(), KeySpec::desc()],
+    );
+    let too_many_cols_key = encode_key(
+        &[
+            KeyCol::Int(7),
+            KeyCol::Text("dir/a.bin"),
+            KeyCol::Int(999),
+        ],
+        &[KeySpec::asc(), KeySpec::desc(), KeySpec::asc()],
+    );
+
+    // No local indexes: composite RANGE sub-partition split is accepted.
+    assert!(validate_split_key_for_group(&group, &tables, &part_only_key).is_ok());
+    assert!(validate_split_key_for_group(&group, &tables, &composite_key).is_ok());
+    assert!(validate_split_key_for_group(&group, &tables, &[]).is_err());
+    assert!(
+        validate_split_key_for_group(&group, &tables, &too_many_cols_key).is_err(),
+        "split key with more columns than PK must be rejected"
+    );
+
+    // Local index that INCLUDES the full split-key prefix (bucket_id, obj_key): allowed.
+    cat.add_local_index(
+        "obj_store",
+        "objects",
+        "idx_bucket_obj_created",
+        vec![
+            "bucket_id".to_string(),
+            "obj_key".to_string(),
+            "created_at".to_string(),
+        ],
+    )
+    .unwrap();
+    let group_with_ok_idx = cat.get_group("obj_store").unwrap().clone();
+    let tables_with_ok_idx: Vec<_> = group_with_ok_idx.tables.values().cloned().collect();
+    assert!(
+        validate_split_key_for_group(&group_with_ok_idx, &tables_with_ok_idx, &composite_key)
+            .is_ok()
+    );
+
+    // Local index that LACKS the split-key prefix (bucket_id, created_at):
+    // partition-only split is still OK, sub-partition split MUST be rejected.
+    cat.add_local_index(
+        "obj_store",
+        "objects",
+        "idx_bucket_created",
+        vec!["bucket_id".to_string(), "created_at".to_string()],
+    )
+    .unwrap();
+    let group_with_bad_idx = cat.get_group("obj_store").unwrap().clone();
+    let tables_with_bad_idx: Vec<_> = group_with_bad_idx.tables.values().cloned().collect();
+    assert!(
+        validate_split_key_for_group(&group_with_bad_idx, &tables_with_bad_idx, &part_only_key)
+            .is_ok()
+    );
+    let err =
+        validate_split_key_for_group(&group_with_bad_idx, &tables_with_bad_idx, &composite_key)
+            .expect_err("sub-partition split must be rejected when local index lacks prefix");
+    assert!(
+        err.to_string().contains("idx_bucket_created"),
+        "unexpected error message: {err}"
+    );
+
+    // SHARD BY NONE rejects splits.
+    let none_group = cat.get_group("unsharded").unwrap().clone();
+    assert!(validate_split_key_for_group(&none_group, &[], &part_only_key).is_err());
+}
+
+#[test]
+fn table_meta_to_binding_inlined_and_colocated() {
+    let mut cat = Catalog::new();
+    cat.create_table_group("app", ShardStrategy::Range).unwrap();
+
+    let tenants_stmt = match parse_statement(
+        "CREATE TABLE tenants (tenant_id INT, name TEXT, PRIMARY KEY ((tenant_id))) IN TABLE GROUP app",
+    )
+    .unwrap()
+    {
+        MorzeStmt::CreateTable(s) => s,
+        _ => unreachable!(),
+    };
+    let orders_stmt = match parse_statement(
+        "CREATE TABLE orders (tenant_id INT, order_id INT, total INT, PRIMARY KEY ((tenant_id), order_id DESC)) \
+         IN TABLE GROUP app INTERLEAVE IN PARENT tenants",
+    )
+    .unwrap()
+    {
+        MorzeStmt::CreateTable(s) => s,
+        _ => unreachable!(),
+    };
+    let audit_stmt = match parse_statement(
+        "CREATE TABLE audit_logs (tenant_id INT, seq INT, msg TEXT, PRIMARY KEY ((tenant_id), seq)) \
+         IN TABLE GROUP app",
+    )
+    .unwrap()
+    {
+        MorzeStmt::CreateTable(s) => s,
+        _ => unreachable!(),
+    };
+
+    let tenants = cat.create_table(&tenants_stmt).unwrap();
+    let orders = cat.create_table(&orders_stmt).unwrap();
+    let audit = cat.create_table(&audit_stmt).unwrap();
+
+    let part_prefix = cat
+        .compute_partition_key("app", &[KeyCol::Int(42)])
+        .unwrap();
+
+    let t_bind = tenants.to_binding(&part_prefix, false);
+    assert_eq!(t_bind.cf_id, tenants.cf_id);
+    assert_eq!(t_bind.table_id, 0);
+    assert!(!t_bind.is_index);
+    assert!(!t_bind.has_rowid);
+    assert_eq!(t_bind.key_prefix, part_prefix);
+    assert_eq!(t_bind.key_specs.len(), 1);
+    assert_eq!(t_bind.key_specs[0], KeySpec::asc());
+
+    let o_bind = orders.to_binding(&part_prefix, false);
+    assert_eq!(o_bind.cf_id, tenants.cf_id);
+    assert_eq!(o_bind.table_id, orders.table_id);
+    assert_eq!(o_bind.table_id, 0x0002);
+    assert_eq!(o_bind.key_prefix, part_prefix);
+    assert_eq!(o_bind.key_specs, vec![KeySpec::asc(), KeySpec::desc()]);
+    assert_eq!(
+        o_bind.full_prefix(),
+        cat.encode_row_prefix("app", "orders", &[KeyCol::Int(42)])
+            .unwrap()
+    );
+
+    let a_bind = audit.to_binding(&part_prefix, true);
+    assert_eq!(a_bind.cf_id, audit.cf_id);
+    assert_ne!(a_bind.cf_id, tenants.cf_id);
+    assert_eq!(a_bind.table_id, 0);
+    assert!(a_bind.has_rowid);
+    assert_eq!(
+        a_bind.key_prefix,
+        cat.encode_row_prefix("app", "audit_logs", &[KeyCol::Int(42)])
+            .unwrap()
+    );
+    assert_eq!(a_bind.key_specs, vec![KeySpec::asc(), KeySpec::asc()]);
+
+    // Inlined split key with 2-byte table_id between partition and DESC clustering col.
+    let group = cat.get_group("app").unwrap().clone();
+    let mut inlined_split = cat
+        .encode_row_prefix("app", "orders", &[KeyCol::Int(42)])
+        .unwrap();
+    inlined_split.extend_from_slice(&encode_key(&[KeyCol::Int(100)], &[KeySpec::desc()]));
+    assert!(validate_split_key_for_group(&group, &[orders], &inlined_split).is_ok());
 }

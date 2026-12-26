@@ -8,7 +8,10 @@ pub mod udf;
 
 use thiserror::Error;
 
-pub use catalog::{Catalog, ShardStrategy, TableGroupMeta, TableMeta, TablePlacement};
+pub use catalog::{
+    validate_split_key_for_group, Catalog, LocalIndexMeta, ShardStrategy, TableGroupMeta,
+    TableMeta, TablePlacement,
+};
 pub use ddl::{
     parse_statement, parse_statements, CompactShardStmt, CreateTableGroupStmt, CreateTableStmt,
     DropTableStmt, MorzeStmt, SplitAtStmt, TruncateTableStmt,

@@ -1,6 +1,7 @@
 use morze_lsm::{CursorStep, LsmConfig, LsmEngine};
 use morzedb_turso_lsm::{
-    decode_batch, encode_batch, replay_frames_into_lsm, WalBatch, WalError, WalOp,
+    decode_batch, decode_batch_ref, encode_batch, replay_frames_into_lsm,
+    replay_frames_into_lsm_with_dedupe, DedupeEntry, WalBatch, WalError, WalOp, WalOpRef,
     FLAG_DDL_BARRIER, FLAG_HAS_OUTBOX_ROWS, MAX_KEY_LEN, MAX_OP_COUNT, MAX_VAL_LEN, MDBC_MAGIC,
     MDBC_VERSION,
 };
@@ -30,11 +31,25 @@ fn frame_with_crc(mut body: Vec<u8>) -> Vec<u8> {
     body
 }
 
+fn header_v2(flags: u16, request_id: u64, tx_seq: u64, rows_affected: u64, op_count: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&MDBC_MAGIC);
+    body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
+    body.extend_from_slice(&flags.to_le_bytes());
+    body.extend_from_slice(&request_id.to_le_bytes());
+    body.extend_from_slice(&tx_seq.to_le_bytes());
+    body.extend_from_slice(&rows_affected.to_le_bytes());
+    body.extend_from_slice(&op_count.to_le_bytes());
+    body
+}
+
 #[test]
-fn wal_round_trip() {
+fn wal_round_trip_and_zero_copy_ref() {
     let batch = WalBatch {
         flags: FLAG_HAS_OUTBOX_ROWS | FLAG_DDL_BARRIER,
+        request_id: 9001,
         tx_seq: 42,
+        rows_affected: 3,
         ops: vec![
             WalOp::Put {
                 cf_id: 0,
@@ -49,32 +64,56 @@ fn wal_round_trip() {
         ],
     };
     let encoded = encode_batch(&batch).expect("encode");
+    let borrowed = decode_batch_ref(&encoded).expect("decode_ref");
+    assert_eq!(borrowed.flags, batch.flags);
+    assert_eq!(borrowed.request_id, 9001);
+    assert_eq!(borrowed.tx_seq, 42);
+    assert_eq!(borrowed.rows_affected, 3);
+    assert_eq!(
+        borrowed.ops[0],
+        WalOpRef::Put {
+            cf_id: 0,
+            key: b"alpha",
+            val: b"111",
+        }
+    );
+    // Borrowed key slice points directly inside `encoded` (zero copy).
+    if let WalOpRef::Put { key, val, .. } = borrowed.ops[0] {
+        let base = encoded.as_ptr() as usize;
+        let end = base + encoded.len();
+        assert!((key.as_ptr() as usize) >= base && (key.as_ptr() as usize) < end);
+        assert!((val.as_ptr() as usize) >= base && (val.as_ptr() as usize) < end);
+    }
+
     let decoded = decode_batch(&encoded).expect("decode");
     assert_eq!(decoded, batch);
 }
 
 #[test]
-fn wal_rejects_oversized_and_trailing_before_alloc() {
+fn wal_rejects_v1_and_oversized_and_trailing_before_alloc() {
+    // Version 1 is rejected now that MDBC is v2.
+    let mut v1_body = Vec::new();
+    v1_body.extend_from_slice(&MDBC_MAGIC);
+    v1_body.extend_from_slice(&1u16.to_le_bytes());
+    v1_body.extend_from_slice(&0u16.to_le_bytes());
+    v1_body.extend_from_slice(&0u64.to_le_bytes());
+    v1_body.extend_from_slice(&1u64.to_le_bytes());
+    v1_body.extend_from_slice(&0u64.to_le_bytes());
+    v1_body.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        decode_batch_ref(&frame_with_crc(v1_body)),
+        Err(WalError::UnsupportedVersion(1))
+    );
+
     // Huge op_count with valid CRC must fail without OOM.
-    let mut body = Vec::new();
-    body.extend_from_slice(&MDBC_MAGIC);
-    body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-    body.extend_from_slice(&0u16.to_le_bytes());
-    body.extend_from_slice(&1u64.to_le_bytes());
-    body.extend_from_slice(&(MAX_OP_COUNT + 1).to_le_bytes());
-    let frame = frame_with_crc(body);
+    let frame = frame_with_crc(header_v2(0, 1, 1, 0, MAX_OP_COUNT + 1));
     assert_eq!(
         decode_batch(&frame),
         Err(WalError::TooManyOps(MAX_OP_COUNT + 1))
     );
 
     // Oversized key length.
-    let mut body = Vec::new();
-    body.extend_from_slice(&MDBC_MAGIC);
-    body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-    body.extend_from_slice(&0u16.to_le_bytes());
-    body.extend_from_slice(&1u64.to_le_bytes());
-    body.extend_from_slice(&1u32.to_le_bytes());
+    let mut body = header_v2(0, 1, 1, 0, 1);
     body.extend_from_slice(&0u32.to_le_bytes());
     body.push(1u8); // Put
     body.extend_from_slice(&(MAX_KEY_LEN + 1).to_le_bytes());
@@ -85,12 +124,7 @@ fn wal_rejects_oversized_and_trailing_before_alloc() {
     );
 
     // Oversized value length.
-    let mut body = Vec::new();
-    body.extend_from_slice(&MDBC_MAGIC);
-    body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-    body.extend_from_slice(&0u16.to_le_bytes());
-    body.extend_from_slice(&1u64.to_le_bytes());
-    body.extend_from_slice(&1u32.to_le_bytes());
+    let mut body = header_v2(0, 1, 1, 0, 1);
     body.extend_from_slice(&0u32.to_le_bytes());
     body.push(1u8); // Put
     body.extend_from_slice(&1u32.to_le_bytes());
@@ -103,12 +137,7 @@ fn wal_rejects_oversized_and_trailing_before_alloc() {
     );
 
     // Trailing garbage byte inside CRC envelope.
-    let mut body = Vec::new();
-    body.extend_from_slice(&MDBC_MAGIC);
-    body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-    body.extend_from_slice(&0u16.to_le_bytes());
-    body.extend_from_slice(&1u64.to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
+    let mut body = header_v2(0, 1, 1, 0, 0);
     body.push(0xAA);
     let frame = frame_with_crc(body);
     assert_eq!(decode_batch(&frame), Err(WalError::TrailingBytes(1)));
@@ -118,8 +147,10 @@ fn wal_rejects_oversized_and_trailing_before_alloc() {
 fn wal_decode_fuzz_10k_no_panics() {
     let mut rng = Rng(0x1234_5678_9ABC_DEF0);
     let seed_batch = WalBatch {
-        flags: 0,
+        flags: FLAG_HAS_OUTBOX_ROWS,
+        request_id: 12345,
         tx_seq: 9,
+        rows_affected: 2,
         ops: vec![
             WalOp::Put {
                 cf_id: 1,
@@ -138,8 +169,7 @@ fn wal_decode_fuzz_10k_no_panics() {
     for _ in 0..10_000usize {
         let frame = match rng.next_usize(4) {
             0 => {
-                // Random garbage bytes.
-                let len = rng.next_usize(96);
+                let len = rng.next_usize(112);
                 let mut buf = vec![0u8; len];
                 for b in &mut buf {
                     *b = rng.next_u64() as u8;
@@ -147,12 +177,10 @@ fn wal_decode_fuzz_10k_no_panics() {
                 buf
             }
             1 => {
-                // Truncated valid frame.
                 let cut = rng.next_usize(valid.len());
                 valid[..cut].to_vec()
             }
             2 => {
-                // Mutated valid frame.
                 let mut buf = valid.clone();
                 let flips = 1 + rng.next_usize(4);
                 for _ in 0..flips {
@@ -162,26 +190,27 @@ fn wal_decode_fuzz_10k_no_panics() {
                 buf
             }
             _ => {
-                // Random header with valid CRC.
                 let mut body = Vec::new();
                 body.extend_from_slice(&MDBC_MAGIC);
                 body.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-                let extra = rng.next_usize(40);
+                let extra = rng.next_usize(64);
                 for _ in 0..extra {
                     body.push(rng.next_u64() as u8);
                 }
                 frame_with_crc(body)
             }
         };
-        let _ = decode_batch(&frame);
+        let _ = decode_batch_ref(&frame);
     }
 }
 
 #[test]
-fn wal_replay_skips_checkpoint_and_ignores_truncated_tail() {
+fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
     let f1 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 10,
         tx_seq: 1,
+        rows_affected: 1,
         ops: vec![WalOp::Put {
             cf_id: 0,
             key: b"old".to_vec(),
@@ -191,7 +220,9 @@ fn wal_replay_skips_checkpoint_and_ignores_truncated_tail() {
     .unwrap();
     let f2 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 20,
         tx_seq: 2,
+        rows_affected: 5,
         ops: vec![WalOp::Put {
             cf_id: 0,
             key: b"k1".to_vec(),
@@ -201,7 +232,9 @@ fn wal_replay_skips_checkpoint_and_ignores_truncated_tail() {
     .unwrap();
     let f3 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 30,
         tx_seq: 3,
+        rows_affected: 1,
         ops: vec![WalOp::Put {
             cf_id: 0,
             key: b"k2".to_vec(),
@@ -217,14 +250,23 @@ fn wal_replay_skips_checkpoint_and_ignores_truncated_tail() {
     // Strict mode rejects corrupt tail.
     assert!(replay_frames_into_lsm(&mut engine, &frames, 1, false).is_err());
 
-    // Recovery mode ignores single truncated tail frame.
+    // Recovery mode ignores single truncated tail frame and returns dedupe entries.
     let mut engine = LsmEngine::new(LsmConfig::default());
-    let summary = replay_frames_into_lsm(&mut engine, &frames, 1, true).unwrap();
+    let (summary, dedupe) =
+        replay_frames_into_lsm_with_dedupe(&mut engine, &frames, 1, true).unwrap();
     assert_eq!(summary.frames_skipped_checkpoint, 1);
     assert_eq!(summary.frames_replayed, 1);
     assert_eq!(summary.ops_applied, 1);
     assert_eq!(summary.last_tx_seq, 2);
     assert!(summary.truncated_tail_ignored);
+    assert_eq!(
+        dedupe,
+        vec![DedupeEntry {
+            request_id: 20,
+            tx_seq: 2,
+            rows_affected: 5,
+        }]
+    );
 
     let mut cur = engine.cursor_cf(0);
     assert_eq!(
@@ -238,7 +280,9 @@ fn wal_replay_skips_checkpoint_and_ignores_truncated_tail() {
 fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     let f1 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 1,
         tx_seq: 1,
+        rows_affected: 2,
         ops: vec![
             WalOp::Put {
                 cf_id: 2,
@@ -255,13 +299,17 @@ fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     .unwrap();
     let f2 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 0,
         tx_seq: 2,
+        rows_affected: 0,
         ops: vec![WalOp::DropCf { cf_id: 2 }],
     })
     .unwrap();
     let f3 = encode_batch(&WalBatch {
         flags: 0,
+        request_id: 3,
         tx_seq: 3,
+        rows_affected: 1,
         ops: vec![WalOp::Put {
             cf_id: 3,
             key: b"c".to_vec(),
@@ -270,15 +318,28 @@ fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     })
     .unwrap();
 
-    // DropCf removes CF 2 while preserving CF 3.
+    // DropCf removes CF 2 while preserving CF 3; request_id == 0 skipped in dedupe.
     let mut engine = LsmEngine::new(LsmConfig::default());
-    let summary = replay_frames_into_lsm(&mut engine, &[&f1, &f2, &f3], 0, false).unwrap();
+    let (summary, dedupe) =
+        replay_frames_into_lsm_with_dedupe(&mut engine, &[&f1, &f2, &f3], 0, false).unwrap();
     assert_eq!(summary.frames_replayed, 3);
     assert_eq!(summary.last_tx_seq, 3);
     assert_eq!(
-        engine.cursor_cf(2).first().unwrap(),
-        CursorStep::Ready(None)
+        dedupe,
+        vec![
+            DedupeEntry {
+                request_id: 1,
+                tx_seq: 1,
+                rows_affected: 2,
+            },
+            DedupeEntry {
+                request_id: 3,
+                tx_seq: 3,
+                rows_affected: 1,
+            },
+        ]
     );
+    assert_eq!(engine.cursor_cf(2).first().unwrap(), CursorStep::Ready(None));
     assert_eq!(
         engine.cursor_cf(3).first().unwrap(),
         CursorStep::Ready(Some((b"b".to_vec(), b"2".to_vec())))

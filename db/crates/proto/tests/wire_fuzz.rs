@@ -2,9 +2,12 @@ use capnp::message::Builder;
 use capnp::serialize;
 use morzedb_proto::morzedb_rpc_capnp::{rpc_request, rpc_response};
 use morzedb_proto::{
-    decode_request, decode_response, encode_request, encode_response, ErrorCode, KvPair,
-    OutboxEntry, ProtoError, RpcErrorPayload, RpcRequest, RpcResponse, SavepointOp, ShardRouteInfo,
-    SqlRow, SqlValue, MAX_FRAME_BYTES, MAX_OUTBOX_BATCH, MAX_PARAMS, MAX_SQL_BYTES,
+    decode_request, decode_request_envelope, decode_response, encode_request,
+    encode_request_envelope, encode_response, BatchStmt, BatchStmtResult, ErrorCode, KvPair,
+    OutboxEntry, OutboxWatermark, ProtoError, RequestEnvelope, RpcErrorPayload, RpcRequest,
+    RpcResponse, SavepointOp, ShardRouteInfo, SqlRow, SqlValue, TableGroupInfo,
+    MAX_AUTH_TOKEN_BYTES, MAX_BATCH_STMTS, MAX_FRAME_BYTES, MAX_OUTBOX_BATCH, MAX_PARAMS,
+    MAX_SQL_BYTES, MAX_TABLE_GROUPS, MAX_WATERMARKS, PROTOCOL_VERSION,
 };
 
 struct SplitMix64(u64);
@@ -85,6 +88,7 @@ fn sample_requests() -> Vec<RpcRequest> {
             shard_id: 5,
             cf_id: Some(2),
             force_rewrite_clamped: true,
+            major: true,
         },
         RpcRequest::ScanRange {
             shard_id: 6,
@@ -122,6 +126,26 @@ fn sample_requests() -> Vec<RpcRequest> {
             limit: 100,
         },
         RpcRequest::Health,
+        RpcRequest::ExecBatch {
+            shard_id: 12,
+            route_epoch: 21,
+            request_id: 200,
+            statements: vec![
+                BatchStmt {
+                    sql: "INSERT INTO t VALUES (?, ?)".to_string(),
+                    params: vec![SqlValue::Int(1), SqlValue::Text("a".to_string())],
+                },
+                BatchStmt {
+                    sql: "UPDATE t SET v = ? WHERE id = ?".to_string(),
+                    params: vec![SqlValue::Text("b".to_string()), SqlValue::Int(1)],
+                },
+            ],
+        },
+        RpcRequest::QueryOutbox {
+            shard_id: 12,
+            limit: 512,
+        },
+        RpcRequest::Drain { timeout_ms: 15_000 },
     ]
 }
 
@@ -199,9 +223,17 @@ fn sample_responses() -> Vec<RpcResponse> {
                 route_epoch: 5,
                 size_bytes: 1024,
                 state: "active".to_string(),
+                owner_lane: 3,
             }],
             latest_route_epoch: 5,
             has_more: false,
+            table_groups: vec![TableGroupInfo {
+                group_id: 2,
+                group_name: "app".to_string(),
+                shard_strategy: "RANGE".to_string(),
+                schema_version: 7,
+                ddl_sql: "CREATE TABLE GROUP app SHARD BY RANGE".to_string(),
+            }],
         },
         RpcResponse::Health {
             node_id: 7,
@@ -209,23 +241,84 @@ fn sample_responses() -> Vec<RpcResponse> {
             uptime_ms: 42_000,
             status: "ok".to_string(),
         },
+        RpcResponse::ExecBatch {
+            results: vec![
+                BatchStmtResult {
+                    rows_affected: 1,
+                    last_insert_rowid: 10,
+                },
+                BatchStmtResult {
+                    rows_affected: 2,
+                    last_insert_rowid: 0,
+                },
+            ],
+            tx_seq: 901,
+        },
+        RpcResponse::QueryOutbox {
+            pending_count: 5,
+            max_outbox_seq: 1234,
+            watermarks: vec![
+                OutboxWatermark {
+                    source_shard_id: 1,
+                    applied_seq: 99,
+                },
+                OutboxWatermark {
+                    source_shard_id: 2,
+                    applied_seq: 120,
+                },
+            ],
+        },
+        RpcResponse::Drain {
+            drained_shards: 4,
+            ok: true,
+        },
     ]
 }
 
 #[test]
 fn round_trip_all_requests_and_responses() {
     let reqs = sample_requests();
-    assert_eq!(reqs.len(), 15);
+    assert_eq!(reqs.len(), 18);
     for req in reqs {
         let encoded = encode_request(&req).expect("encode request");
-        let decoded = decode_request(&encoded).expect("decode request");
-        assert_eq!(decoded, req);
+        let env = decode_request_envelope(&encoded).expect("decode envelope");
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(env.deadline_ms, 0);
+        assert!(env.auth_token.is_empty());
+        assert_eq!(env.request, req);
+        assert_eq!(decode_request(&encoded).expect("decode request"), req);
     }
+
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        deadline_ms: 987_654,
+        auth_token: b"bearer-secret-token".to_vec(),
+        request: RpcRequest::Drain { timeout_ms: 5_000 },
+    };
+    let encoded_env = encode_request_envelope(&env).expect("encode envelope");
+    assert_eq!(
+        decode_request_envelope(&encoded_env).expect("decode envelope"),
+        env
+    );
+
+    // Legacy-omitted protocol_version (0) is accepted.
+    let legacy_env = RequestEnvelope {
+        protocol_version: 0,
+        deadline_ms: 0,
+        auth_token: Vec::new(),
+        request: RpcRequest::Health,
+    };
+    let encoded_legacy = encode_request_envelope(&legacy_env).expect("encode legacy envelope");
+    assert_eq!(
+        decode_request_envelope(&encoded_legacy).expect("decode legacy envelope"),
+        legacy_env
+    );
 
     let compact_none = RpcRequest::Compact {
         shard_id: 5,
         cf_id: None,
         force_rewrite_clamped: false,
+        major: false,
     };
     let encoded = encode_request(&compact_none).expect("encode compact none");
     assert_eq!(decode_request(&encoded).expect("decode"), compact_none);
@@ -247,8 +340,34 @@ fn round_trip_all_requests_and_responses() {
         assert_eq!(decode_request(&encoded).expect("decode"), req);
     }
 
+    for code in [
+        ErrorCode::Ok,
+        ErrorCode::StaleEpoch,
+        ErrorCode::NotOwner,
+        ErrorCode::LeaseLost,
+        ErrorCode::ShardSplitting,
+        ErrorCode::TxExpired,
+        ErrorCode::Overloaded,
+        ErrorCode::InvalidArgument,
+        ErrorCode::SqlError,
+        ErrorCode::IoError,
+        ErrorCode::Unauthenticated,
+        ErrorCode::PermissionDenied,
+        ErrorCode::DataCorruption,
+    ] {
+        let resp = RpcResponse::Error(RpcErrorPayload {
+            code,
+            message: "msg".to_string(),
+            latest_route_epoch: 1,
+            owner_node_id: 2,
+            owner_addr: "127.0.0.1:1".to_string(),
+        });
+        let encoded = encode_response(&resp).expect("encode error");
+        assert_eq!(decode_response(&encoded).expect("decode error"), resp);
+    }
+
     let resps = sample_responses();
-    assert_eq!(resps.len(), 16);
+    assert_eq!(resps.len(), 19);
     for resp in resps {
         let encoded = encode_response(&resp).expect("encode response");
         let decoded = decode_response(&encoded).expect("decode response");
@@ -283,7 +402,7 @@ fn cap_violation_negative_tests() {
         Err(ProtoError::LimitExceeded { .. })
     ));
 
-    // > MAX_SQL_BYTES
+    // > MAX_SQL_BYTES on encode & decode
     let req = RpcRequest::Exec {
         shard_id: 1,
         route_epoch: 1,
@@ -295,8 +414,17 @@ fn cap_violation_negative_tests() {
         encode_request(&req),
         Err(ProtoError::LimitExceeded { .. })
     ));
+    let mut msg = Builder::new_default();
+    let mut b = msg.init_root::<rpc_request::Builder<'_>>().init_exec();
+    b.set_sql(&"a".repeat(MAX_SQL_BYTES + 1));
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
 
-    // > MAX_OUTBOX_BATCH
+    // > MAX_OUTBOX_BATCH on encode & decode
     let req = RpcRequest::OutboxApply {
         target_shard_id: 1,
         source_shard_id: 2,
@@ -313,6 +441,34 @@ fn cap_violation_negative_tests() {
         encode_request(&req),
         Err(ProtoError::LimitExceeded { .. })
     ));
+    let mut msg = Builder::new_default();
+    let b = msg.init_root::<rpc_request::Builder<'_>>().init_outbox_apply();
+    let _ = b.init_entries((MAX_OUTBOX_BATCH + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // Unsupported protocol_version rejected on decode_request_envelope
+    for bad_version in [PROTOCOL_VERSION + 1, u16::MAX] {
+        let env = RequestEnvelope {
+            protocol_version: bad_version,
+            deadline_ms: 0,
+            auth_token: Vec::new(),
+            request: RpcRequest::Health,
+        };
+        let encoded = encode_request_envelope(&env).expect("encode bad version envelope");
+        assert!(matches!(
+            decode_request_envelope(&encoded),
+            Err(ProtoError::InvalidEncoding(_))
+        ));
+        assert!(matches!(
+            decode_request(&encoded),
+            Err(ProtoError::InvalidEncoding(_))
+        ));
+    }
 
     // > MAX_FRAME_BYTES
     let huge = vec![0u8; MAX_FRAME_BYTES + 8];
@@ -325,15 +481,129 @@ fn cap_violation_negative_tests() {
         Err(ProtoError::FrameTooLarge { .. })
     ));
 
-    // Invalid union discriminant on request
-    let mut bad_req = encode_request(&RpcRequest::Health).expect("encode health");
-    // Single-segment frame layout: [0..8] segment table, [8..16] root pointer, [16..24] root data word 0 (discriminant).
-    bad_req[16] = 0xff;
-    bad_req[17] = 0xff;
+    // > MAX_AUTH_TOKEN_BYTES on encode & decode
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        deadline_ms: 0,
+        auth_token: vec![0xab; MAX_AUTH_TOKEN_BYTES + 1],
+        request: RpcRequest::Health,
+    };
     assert!(matches!(
-        decode_request(&bad_req),
-        Err(ProtoError::NotInSchema(_))
+        encode_request_envelope(&env),
+        Err(ProtoError::LimitExceeded { .. })
     ));
+    let mut msg = Builder::new_default();
+    let mut root = msg.init_root::<rpc_request::Builder<'_>>();
+    root.set_auth_token(&vec![0xab; MAX_AUTH_TOKEN_BYTES + 1]);
+    root.set_health(());
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request_envelope(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_BATCH_STMTS on encode & decode
+    let req = RpcRequest::ExecBatch {
+        shard_id: 1,
+        route_epoch: 1,
+        request_id: 1,
+        statements: (0..MAX_BATCH_STMTS + 1)
+            .map(|_| BatchStmt {
+                sql: "SELECT 1".to_string(),
+                params: vec![],
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        encode_request(&req),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg.init_root::<rpc_request::Builder<'_>>().init_exec_batch();
+    let _ = b.init_statements((MAX_BATCH_STMTS + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_WATERMARKS on encode & decode
+    let resp = RpcResponse::QueryOutbox {
+        pending_count: 0,
+        max_outbox_seq: 0,
+        watermarks: vec![
+            OutboxWatermark {
+                source_shard_id: 1,
+                applied_seq: 1,
+            };
+            MAX_WATERMARKS + 1
+        ],
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg
+        .init_root::<rpc_response::Builder<'_>>()
+        .init_query_outbox();
+    let _ = b.init_watermarks((MAX_WATERMARKS + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_TABLE_GROUPS on encode & decode
+    let resp = RpcResponse::SyncRoutes {
+        routes: vec![],
+        latest_route_epoch: 0,
+        has_more: false,
+        table_groups: (0..MAX_TABLE_GROUPS + 1)
+            .map(|i| TableGroupInfo {
+                group_id: i as u64,
+                group_name: "g".to_string(),
+                shard_strategy: "RANGE".to_string(),
+                schema_version: 1,
+                ddl_sql: "".to_string(),
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg
+        .init_root::<rpc_response::Builder<'_>>()
+        .init_sync_routes();
+    let _ = b.init_table_groups((MAX_TABLE_GROUPS + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // Invalid union discriminant on request
+    let bad_req_base = encode_request(&RpcRequest::Health).expect("encode health");
+    let mut saw_req_not_in_schema = false;
+    for offset in 8..bad_req_base.len().saturating_sub(2) {
+        let mut copy = bad_req_base.clone();
+        copy[offset] = 0xff;
+        copy[offset + 1] = 0xff;
+        if let Err(ProtoError::NotInSchema(_)) = decode_request(&copy) {
+            saw_req_not_in_schema = true;
+            break;
+        }
+    }
+    assert!(
+        saw_req_not_in_schema,
+        "expected invalid request discriminant to yield NotInSchema"
+    );
 
     // Invalid enum tag on RpcError.code
     let mut msg = Builder::new_default();
@@ -376,16 +646,25 @@ fn round_trip_large_3mib_frame() {
 #[test]
 fn deterministic_adversarial_wire_fuzz() {
     let mut rng = SplitMix64(0xdead_beef_cafe_babe);
-    let seed_reqs: Vec<Vec<u8>> = sample_requests()
+    let mut seed_reqs: Vec<Vec<u8>> = sample_requests()
         .iter()
         .map(|r| encode_request(r).expect("seed req"))
         .collect();
+    seed_reqs.push(
+        encode_request_envelope(&RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            deadline_ms: 42_000,
+            auth_token: b"tok-fuzz".to_vec(),
+            request: RpcRequest::Drain { timeout_ms: 1000 },
+        })
+        .expect("seed env"),
+    );
     let seed_resps: Vec<Vec<u8>> = sample_responses()
         .iter()
         .map(|r| encode_response(r).expect("seed resp"))
         .collect();
 
-    for i in 0..2_000 {
+    for i in 0..2_500 {
         let buf = match i % 5 {
             // Truncated valid frame
             0 => {
@@ -447,6 +726,7 @@ fn deterministic_adversarial_wire_fuzz() {
         };
 
         let _ = decode_request(&buf);
+        let _ = decode_request_envelope(&buf);
         let _ = decode_response(&buf);
     }
 }

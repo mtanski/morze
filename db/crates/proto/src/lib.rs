@@ -11,7 +11,13 @@ pub mod morzedb_rpc_capnp {
 
 pub mod codec;
 
-pub use codec::{decode_request, decode_response, encode_request, encode_response};
+pub use codec::{
+    decode_request, decode_request_envelope, decode_response, encode_request,
+    encode_request_envelope, encode_response,
+};
+
+/// Current `morzedb` RPC protocol version carried on request envelopes.
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// `shinkansen` RPC op tag for `morzedb` Cap'n Proto frames.
 pub const OP_MORZEDB_RPC: u8 = 0x40;
@@ -20,6 +26,8 @@ pub const OP_MORZEDB_RPC: u8 = 0x40;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of bound SQL parameters per request.
 pub const MAX_PARAMS: usize = 1024;
+/// Maximum number of statements per `ExecBatch` request/response.
+pub const MAX_BATCH_STMTS: usize = 1024;
 /// Maximum number of rows or KV pairs per paginated response.
 pub const MAX_ROWS_PER_PAGE: usize = 10_000;
 /// Maximum number of columns per query/tx_step response.
@@ -28,14 +36,20 @@ pub const MAX_COLUMNS: usize = 1024;
 pub const MAX_PREFIXES_PER_SKIP_SCAN: usize = 4_096;
 /// Maximum number of outbox entries per batch.
 pub const MAX_OUTBOX_BATCH: usize = 4_096;
+/// Maximum number of outbox watermarks per `QueryOutbox` response.
+pub const MAX_WATERMARKS: usize = 10_000;
 /// Maximum number of route records per `syncRoutes` response.
 pub const MAX_ROUTES_PER_PAGE: usize = 4_096;
+/// Maximum number of table groups per `syncRoutes` response.
+pub const MAX_TABLE_GROUPS: usize = 4_096;
+/// Maximum authentication token length in bytes (4 KiB).
+pub const MAX_AUTH_TOKEN_BYTES: usize = 4_096;
 /// Maximum SQL string length in bytes (256 KiB).
 pub const MAX_SQL_BYTES: usize = 256 * 1024;
 /// Maximum key / cursor / target hash length in bytes (64 KiB).
 pub const MAX_KEY_BYTES: usize = 64 * 1024;
-/// Maximum value / blob / text payload length in bytes (16 MiB).
-pub const MAX_VAL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum value / blob / text payload length in bytes (4 MiB, `<= MAX_FRAME_BYTES`).
+pub const MAX_VAL_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum short identifier / metadata text length in bytes (4 KiB).
 pub const MAX_TEXT_FIELD_BYTES: usize = 4 * 1024;
 
@@ -69,6 +83,9 @@ pub enum ProtoError {
     #[error("trailing bytes after frame: {trailing} bytes")]
     TrailingBytes { trailing: usize },
 
+    #[error("invalid encoding: {0}")]
+    InvalidEncoding(String),
+
     #[error("capnp error: {0}")]
     Capnp(#[from] capnp::Error),
 
@@ -88,6 +105,9 @@ pub enum ErrorCode {
     InvalidArgument,
     SqlError,
     IoError,
+    Unauthenticated,
+    PermissionDenied,
+    DataCorruption,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +142,53 @@ pub struct ShardRouteInfo {
     pub route_epoch: u64,
     pub size_bytes: u64,
     pub state: String,
+    pub owner_lane: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableGroupInfo {
+    pub group_id: u64,
+    pub group_name: String,
+    pub shard_strategy: String,
+    pub schema_version: u64,
+    pub ddl_sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchStmt {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchStmtResult {
+    pub rows_affected: u64,
+    pub last_insert_rowid: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxWatermark {
+    pub source_shard_id: u64,
+    pub applied_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestEnvelope {
+    pub protocol_version: u16,
+    pub deadline_ms: u64,
+    pub auth_token: Vec<u8>,
+    pub request: RpcRequest,
+}
+
+impl RequestEnvelope {
+    pub fn new(request: RpcRequest) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            deadline_ms: 0,
+            auth_token: Vec::new(),
+            request,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +268,7 @@ pub enum RpcRequest {
         shard_id: u64,
         cf_id: Option<u32>,
         force_rewrite_clamped: bool,
+        major: bool,
     },
     ScanRange {
         shard_id: u64,
@@ -233,6 +301,19 @@ pub enum RpcRequest {
         limit: u32,
     },
     Health,
+    ExecBatch {
+        shard_id: u64,
+        route_epoch: u64,
+        request_id: u64,
+        statements: Vec<BatchStmt>,
+    },
+    QueryOutbox {
+        shard_id: u64,
+        limit: u32,
+    },
+    Drain {
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,11 +373,25 @@ pub enum RpcResponse {
         routes: Vec<ShardRouteInfo>,
         latest_route_epoch: u64,
         has_more: bool,
+        table_groups: Vec<TableGroupInfo>,
     },
     Health {
         node_id: u64,
         shard_count: u32,
         uptime_ms: u64,
         status: String,
+    },
+    ExecBatch {
+        results: Vec<BatchStmtResult>,
+        tx_seq: u64,
+    },
+    QueryOutbox {
+        pending_count: u64,
+        max_outbox_seq: u64,
+        watermarks: Vec<OutboxWatermark>,
+    },
+    Drain {
+        drained_shards: u32,
+        ok: bool,
     },
 }

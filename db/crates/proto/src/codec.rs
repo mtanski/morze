@@ -2,14 +2,17 @@ use capnp::message::{Builder, Reader};
 use capnp::serialize;
 
 use crate::morzedb_rpc_capnp::{
-    outbox_entry, rpc_request, rpc_response, savepoint_op, shard_route_info, sql_row, sql_value,
+    batch_stmt, batch_stmt_result, outbox_entry, outbox_watermark, rpc_request, rpc_response,
+    savepoint_op, shard_route_info, sql_row, sql_value, table_group_info,
     ErrorCode as CapnpErrorCode,
 };
 use crate::{
-    ErrorCode, KvPair, OutboxEntry, ProtoError, RpcErrorPayload, RpcRequest, RpcResponse,
-    SavepointOp, ShardRouteInfo, SqlRow, SqlValue, MAX_COLUMNS, MAX_FRAME_BYTES, MAX_KEY_BYTES,
-    MAX_OUTBOX_BATCH, MAX_PARAMS, MAX_PREFIXES_PER_SKIP_SCAN, MAX_ROUTES_PER_PAGE,
-    MAX_ROWS_PER_PAGE, MAX_SQL_BYTES, MAX_TEXT_FIELD_BYTES, MAX_VAL_BYTES, READER_OPTIONS,
+    BatchStmt, BatchStmtResult, ErrorCode, KvPair, OutboxEntry, OutboxWatermark, ProtoError,
+    RequestEnvelope, RpcErrorPayload, RpcRequest, RpcResponse, SavepointOp, ShardRouteInfo, SqlRow,
+    SqlValue, TableGroupInfo, MAX_AUTH_TOKEN_BYTES, MAX_BATCH_STMTS, MAX_COLUMNS, MAX_FRAME_BYTES,
+    MAX_KEY_BYTES, MAX_OUTBOX_BATCH, MAX_PARAMS, MAX_PREFIXES_PER_SKIP_SCAN, MAX_ROUTES_PER_PAGE,
+    MAX_ROWS_PER_PAGE, MAX_SQL_BYTES, MAX_TABLE_GROUPS, MAX_TEXT_FIELD_BYTES, MAX_VAL_BYTES,
+    MAX_WATERMARKS, PROTOCOL_VERSION, READER_OPTIONS,
 };
 
 #[inline]
@@ -81,6 +84,9 @@ fn encode_error_code(code: ErrorCode) -> CapnpErrorCode {
         ErrorCode::InvalidArgument => CapnpErrorCode::InvalidArgument,
         ErrorCode::SqlError => CapnpErrorCode::SqlError,
         ErrorCode::IoError => CapnpErrorCode::IoError,
+        ErrorCode::Unauthenticated => CapnpErrorCode::Unauthenticated,
+        ErrorCode::PermissionDenied => CapnpErrorCode::PermissionDenied,
+        ErrorCode::DataCorruption => CapnpErrorCode::DataCorruption,
     }
 }
 
@@ -97,6 +103,9 @@ fn decode_error_code(raw: CapnpErrorCode) -> ErrorCode {
         CapnpErrorCode::InvalidArgument => ErrorCode::InvalidArgument,
         CapnpErrorCode::SqlError => ErrorCode::SqlError,
         CapnpErrorCode::IoError => ErrorCode::IoError,
+        CapnpErrorCode::Unauthenticated => ErrorCode::Unauthenticated,
+        CapnpErrorCode::PermissionDenied => ErrorCode::PermissionDenied,
+        CapnpErrorCode::DataCorruption => ErrorCode::DataCorruption,
     }
 }
 
@@ -131,6 +140,7 @@ fn write_sql_params(
     mut dst: capnp::struct_list::Builder<'_, sql_value::Owned>,
     params: &[SqlValue],
 ) -> Result<(), ProtoError> {
+    check_limit("params", params.len(), MAX_PARAMS)?;
     for (i, p) in params.iter().enumerate() {
         write_sql_value(dst.reborrow().get(i as u32), p)?;
     }
@@ -280,6 +290,7 @@ fn write_route_info(
     dst.set_route_epoch(info.route_epoch);
     dst.set_size_bytes(info.size_bytes);
     dst.set_state(info.state.as_str());
+    dst.set_owner_lane(info.owner_lane);
     Ok(())
 }
 
@@ -295,7 +306,88 @@ fn read_route_info(src: shard_route_info::Reader<'_>) -> Result<ShardRouteInfo, 
         route_epoch: src.get_route_epoch(),
         size_bytes: src.get_size_bytes(),
         state: read_text("route.state", src.get_state(), MAX_TEXT_FIELD_BYTES)?,
+        owner_lane: src.get_owner_lane(),
     })
+}
+
+fn write_table_group_info(
+    mut dst: table_group_info::Builder<'_>,
+    info: &TableGroupInfo,
+) -> Result<(), ProtoError> {
+    check_limit(
+        "table_group.group_name",
+        info.group_name.len(),
+        MAX_TEXT_FIELD_BYTES,
+    )?;
+    check_limit(
+        "table_group.shard_strategy",
+        info.shard_strategy.len(),
+        MAX_TEXT_FIELD_BYTES,
+    )?;
+    check_limit("table_group.ddl_sql", info.ddl_sql.len(), MAX_SQL_BYTES)?;
+    dst.set_group_id(info.group_id);
+    dst.set_group_name(info.group_name.as_str());
+    dst.set_shard_strategy(info.shard_strategy.as_str());
+    dst.set_schema_version(info.schema_version);
+    dst.set_ddl_sql(info.ddl_sql.as_str());
+    Ok(())
+}
+
+fn read_table_group_info(src: table_group_info::Reader<'_>) -> Result<TableGroupInfo, ProtoError> {
+    Ok(TableGroupInfo {
+        group_id: src.get_group_id(),
+        group_name: read_text(
+            "table_group.group_name",
+            src.get_group_name(),
+            MAX_TEXT_FIELD_BYTES,
+        )?,
+        shard_strategy: read_text(
+            "table_group.shard_strategy",
+            src.get_shard_strategy(),
+            MAX_TEXT_FIELD_BYTES,
+        )?,
+        schema_version: src.get_schema_version(),
+        ddl_sql: read_text("table_group.ddl_sql", src.get_ddl_sql(), MAX_SQL_BYTES)?,
+    })
+}
+
+fn write_batch_stmt(mut dst: batch_stmt::Builder<'_>, stmt: &BatchStmt) -> Result<(), ProtoError> {
+    check_limit("exec_batch.sql", stmt.sql.len(), MAX_SQL_BYTES)?;
+    check_limit("exec_batch.params", stmt.params.len(), MAX_PARAMS)?;
+    dst.set_sql(stmt.sql.as_str());
+    write_sql_params(dst.init_params(stmt.params.len() as u32), &stmt.params)?;
+    Ok(())
+}
+
+fn read_batch_stmt(src: batch_stmt::Reader<'_>) -> Result<BatchStmt, ProtoError> {
+    Ok(BatchStmt {
+        sql: read_text("exec_batch.sql", src.get_sql(), MAX_SQL_BYTES)?,
+        params: read_sql_params(src.get_params()?)?,
+    })
+}
+
+fn write_batch_stmt_result(mut dst: batch_stmt_result::Builder<'_>, res: &BatchStmtResult) {
+    dst.set_rows_affected(res.rows_affected);
+    dst.set_last_insert_rowid(res.last_insert_rowid);
+}
+
+fn read_batch_stmt_result(src: batch_stmt_result::Reader<'_>) -> BatchStmtResult {
+    BatchStmtResult {
+        rows_affected: src.get_rows_affected(),
+        last_insert_rowid: src.get_last_insert_rowid(),
+    }
+}
+
+fn write_outbox_watermark(mut dst: outbox_watermark::Builder<'_>, wm: &OutboxWatermark) {
+    dst.set_source_shard_id(wm.source_shard_id);
+    dst.set_applied_seq(wm.applied_seq);
+}
+
+fn read_outbox_watermark(src: outbox_watermark::Reader<'_>) -> OutboxWatermark {
+    OutboxWatermark {
+        source_shard_id: src.get_source_shard_id(),
+        applied_seq: src.get_applied_seq(),
+    }
 }
 
 fn finalize_message<T: capnp::message::Allocator>(msg: &Builder<T>) -> Result<Vec<u8>, ProtoError> {
@@ -344,7 +436,34 @@ fn open_message<'a>(
 
 pub fn encode_request(req: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
     let mut msg = Builder::new_default();
-    let root = msg.init_root::<rpc_request::Builder<'_>>();
+    let mut root = msg.init_root::<rpc_request::Builder<'_>>();
+    root.set_protocol_version(PROTOCOL_VERSION);
+    root.set_deadline_ms(0);
+    write_rpc_request(root, req)?;
+    finalize_message(&msg)
+}
+
+pub fn encode_request_envelope(env: &RequestEnvelope) -> Result<Vec<u8>, ProtoError> {
+    check_limit(
+        "envelope.auth_token",
+        env.auth_token.len(),
+        MAX_AUTH_TOKEN_BYTES,
+    )?;
+    let mut msg = Builder::new_default();
+    let mut root = msg.init_root::<rpc_request::Builder<'_>>();
+    root.set_protocol_version(env.protocol_version);
+    root.set_deadline_ms(env.deadline_ms);
+    if !env.auth_token.is_empty() {
+        root.set_auth_token(env.auth_token.as_slice());
+    }
+    write_rpc_request(root, &env.request)?;
+    finalize_message(&msg)
+}
+
+fn write_rpc_request(
+    mut root: rpc_request::Builder<'_>,
+    req: &RpcRequest,
+) -> Result<(), ProtoError> {
     match req {
         RpcRequest::Exec {
             shard_id,
@@ -449,6 +568,7 @@ pub fn encode_request(req: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
             shard_id,
             cf_id,
             force_rewrite_clamped,
+            major,
         } => {
             let mut b = root.init_compact();
             b.set_shard_id(*shard_id);
@@ -463,6 +583,7 @@ pub fn encode_request(req: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
                 }
             }
             b.set_force_rewrite_clamped(*force_rewrite_clamped);
+            b.set_major(*major);
         }
         RpcRequest::ScanRange {
             shard_id,
@@ -533,16 +654,70 @@ pub fn encode_request(req: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
             b.set_limit(*limit);
         }
         RpcRequest::Health => {
-            let mut root = root;
             root.set_health(());
         }
+        RpcRequest::ExecBatch {
+            shard_id,
+            route_epoch,
+            request_id,
+            statements,
+        } => {
+            check_limit("exec_batch.statements", statements.len(), MAX_BATCH_STMTS)?;
+            let mut b = root.init_exec_batch();
+            b.set_shard_id(*shard_id);
+            b.set_route_epoch(*route_epoch);
+            b.set_request_id(*request_id);
+            let mut list = b.init_statements(statements.len() as u32);
+            for (i, stmt) in statements.iter().enumerate() {
+                write_batch_stmt(list.reborrow().get(i as u32), stmt)?;
+            }
+        }
+        RpcRequest::QueryOutbox { shard_id, limit } => {
+            let mut b = root.init_query_outbox();
+            b.set_shard_id(*shard_id);
+            b.set_limit(*limit);
+        }
+        RpcRequest::Drain { timeout_ms } => {
+            let mut b = root.init_drain();
+            b.set_timeout_ms(*timeout_ms);
+        }
     }
-    finalize_message(&msg)
+    Ok(())
 }
 
 pub fn decode_request(bytes: &[u8]) -> Result<RpcRequest, ProtoError> {
+    Ok(decode_request_envelope(bytes)?.request)
+}
+
+pub fn decode_request_envelope(bytes: &[u8]) -> Result<RequestEnvelope, ProtoError> {
     let reader = open_message(bytes)?;
     let root = reader.get_root::<rpc_request::Reader<'_>>()?;
+    let protocol_version = root.get_protocol_version();
+    if protocol_version != 0 && protocol_version != PROTOCOL_VERSION {
+        return Err(ProtoError::InvalidEncoding(format!(
+            "unsupported protocol_version {protocol_version} (expected 0 or {PROTOCOL_VERSION})"
+        )));
+    }
+    let deadline_ms = root.get_deadline_ms();
+    let auth_token = if root.has_auth_token() {
+        read_data(
+            "envelope.auth_token",
+            root.get_auth_token(),
+            MAX_AUTH_TOKEN_BYTES,
+        )?
+    } else {
+        Vec::new()
+    };
+    let request = read_rpc_request(root)?;
+    Ok(RequestEnvelope {
+        protocol_version,
+        deadline_ms,
+        auth_token,
+        request,
+    })
+}
+
+fn read_rpc_request(root: rpc_request::Reader<'_>) -> Result<RpcRequest, ProtoError> {
     match root.which()? {
         rpc_request::Exec(r) => {
             let r = r?;
@@ -625,6 +800,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<RpcRequest, ProtoError> {
                 shard_id: r.get_shard_id(),
                 cf_id,
                 force_rewrite_clamped: r.get_force_rewrite_clamped(),
+                major: r.get_major(),
             })
         }
         rpc_request::ScanRange(r) => {
@@ -678,6 +854,37 @@ pub fn decode_request(bytes: &[u8]) -> Result<RpcRequest, ProtoError> {
             })
         }
         rpc_request::Health(()) => Ok(RpcRequest::Health),
+        rpc_request::ExecBatch(r) => {
+            let r = r?;
+            let list = r.get_statements()?;
+            let mut statements = try_vec_with_capacity(
+                "exec_batch.statements",
+                list.len() as usize,
+                MAX_BATCH_STMTS,
+            )?;
+            for i in 0..list.len() {
+                statements.push(read_batch_stmt(list.get(i))?);
+            }
+            Ok(RpcRequest::ExecBatch {
+                shard_id: r.get_shard_id(),
+                route_epoch: r.get_route_epoch(),
+                request_id: r.get_request_id(),
+                statements,
+            })
+        }
+        rpc_request::QueryOutbox(r) => {
+            let r = r?;
+            Ok(RpcRequest::QueryOutbox {
+                shard_id: r.get_shard_id(),
+                limit: r.get_limit(),
+            })
+        }
+        rpc_request::Drain(r) => {
+            let r = r?;
+            Ok(RpcRequest::Drain {
+                timeout_ms: r.get_timeout_ms(),
+            })
+        }
     }
 }
 
@@ -810,14 +1017,26 @@ pub fn encode_response(resp: &RpcResponse) -> Result<Vec<u8>, ProtoError> {
             routes,
             latest_route_epoch,
             has_more,
+            table_groups,
         } => {
             check_limit("sync_routes.routes", routes.len(), MAX_ROUTES_PER_PAGE)?;
+            check_limit(
+                "sync_routes.table_groups",
+                table_groups.len(),
+                MAX_TABLE_GROUPS,
+            )?;
             let mut b = root.init_sync_routes();
             b.set_latest_route_epoch(*latest_route_epoch);
             b.set_has_more(*has_more);
-            let mut list = b.init_routes(routes.len() as u32);
-            for (i, info) in routes.iter().enumerate() {
-                write_route_info(list.reborrow().get(i as u32), info)?;
+            {
+                let mut list = b.reborrow().init_routes(routes.len() as u32);
+                for (i, info) in routes.iter().enumerate() {
+                    write_route_info(list.reborrow().get(i as u32), info)?;
+                }
+            }
+            let mut tg_list = b.init_table_groups(table_groups.len() as u32);
+            for (i, tg) in table_groups.iter().enumerate() {
+                write_table_group_info(tg_list.reborrow().get(i as u32), tg)?;
             }
         }
         RpcResponse::Health {
@@ -832,6 +1051,34 @@ pub fn encode_response(resp: &RpcResponse) -> Result<Vec<u8>, ProtoError> {
             b.set_shard_count(*shard_count);
             b.set_uptime_ms(*uptime_ms);
             b.set_status(status.as_str());
+        }
+        RpcResponse::ExecBatch { results, tx_seq } => {
+            check_limit("exec_batch.results", results.len(), MAX_BATCH_STMTS)?;
+            let mut b = root.init_exec_batch();
+            b.set_tx_seq(*tx_seq);
+            let mut list = b.init_results(results.len() as u32);
+            for (i, res) in results.iter().enumerate() {
+                write_batch_stmt_result(list.reborrow().get(i as u32), res);
+            }
+        }
+        RpcResponse::QueryOutbox {
+            pending_count,
+            max_outbox_seq,
+            watermarks,
+        } => {
+            check_limit("query_outbox.watermarks", watermarks.len(), MAX_WATERMARKS)?;
+            let mut b = root.init_query_outbox();
+            b.set_pending_count(*pending_count);
+            b.set_max_outbox_seq(*max_outbox_seq);
+            let mut list = b.init_watermarks(watermarks.len() as u32);
+            for (i, wm) in watermarks.iter().enumerate() {
+                write_outbox_watermark(list.reborrow().get(i as u32), wm);
+            }
+        }
+        RpcResponse::Drain { drained_shards, ok } => {
+            let mut b = root.init_drain();
+            b.set_drained_shards(*drained_shards);
+            b.set_ok(*ok);
         }
     }
     finalize_message(&msg)
@@ -971,10 +1218,20 @@ pub fn decode_response(bytes: &[u8]) -> Result<RpcResponse, ProtoError> {
             for i in 0..list.len() {
                 routes.push(read_route_info(list.get(i))?);
             }
+            let tg_list = r.get_table_groups()?;
+            let mut table_groups = try_vec_with_capacity(
+                "sync_routes.table_groups",
+                tg_list.len() as usize,
+                MAX_TABLE_GROUPS,
+            )?;
+            for i in 0..tg_list.len() {
+                table_groups.push(read_table_group_info(tg_list.get(i))?);
+            }
             Ok(RpcResponse::SyncRoutes {
                 routes,
                 latest_route_epoch: r.get_latest_route_epoch(),
                 has_more: r.get_has_more(),
+                table_groups,
             })
         }
         rpc_response::Health(r) => {
@@ -984,6 +1241,46 @@ pub fn decode_response(bytes: &[u8]) -> Result<RpcResponse, ProtoError> {
                 shard_count: r.get_shard_count(),
                 uptime_ms: r.get_uptime_ms(),
                 status: read_text("health.status", r.get_status(), MAX_TEXT_FIELD_BYTES)?,
+            })
+        }
+        rpc_response::ExecBatch(r) => {
+            let r = r?;
+            let list = r.get_results()?;
+            let mut results = try_vec_with_capacity(
+                "exec_batch.results",
+                list.len() as usize,
+                MAX_BATCH_STMTS,
+            )?;
+            for i in 0..list.len() {
+                results.push(read_batch_stmt_result(list.get(i)));
+            }
+            Ok(RpcResponse::ExecBatch {
+                results,
+                tx_seq: r.get_tx_seq(),
+            })
+        }
+        rpc_response::QueryOutbox(r) => {
+            let r = r?;
+            let list = r.get_watermarks()?;
+            let mut watermarks = try_vec_with_capacity(
+                "query_outbox.watermarks",
+                list.len() as usize,
+                MAX_WATERMARKS,
+            )?;
+            for i in 0..list.len() {
+                watermarks.push(read_outbox_watermark(list.get(i)));
+            }
+            Ok(RpcResponse::QueryOutbox {
+                pending_count: r.get_pending_count(),
+                max_outbox_seq: r.get_max_outbox_seq(),
+                watermarks,
+            })
+        }
+        rpc_response::Drain(r) => {
+            let r = r?;
+            Ok(RpcResponse::Drain {
+                drained_shards: r.get_drained_shards(),
+                ok: r.get_ok(),
             })
         }
     }

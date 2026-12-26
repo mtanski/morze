@@ -69,16 +69,20 @@ impl TxnOverlay {
 
     pub fn put(&mut self, cf_id: u32, key: Vec<u8>, val: Vec<u8>) {
         let map = self.entries.entry(cf_id).or_default();
-        let prev = map.insert(key.clone(), OverlayEntry::Put(val));
-        if !self.savepoints.is_empty() {
+        if self.savepoints.is_empty() {
+            map.insert(key, OverlayEntry::Put(val));
+        } else {
+            let prev = map.insert(key.clone(), OverlayEntry::Put(val));
             self.undo.push(UndoEntry::Key { cf_id, key, prev });
         }
     }
 
     pub fn delete(&mut self, cf_id: u32, key: Vec<u8>) {
         let map = self.entries.entry(cf_id).or_default();
-        let prev = map.insert(key.clone(), OverlayEntry::Delete);
-        if !self.savepoints.is_empty() {
+        if self.savepoints.is_empty() {
+            map.insert(key, OverlayEntry::Delete);
+        } else {
+            let prev = map.insert(key.clone(), OverlayEntry::Delete);
             self.undo.push(UndoEntry::Key { cf_id, key, prev });
         }
     }
@@ -182,6 +186,16 @@ impl TxnOverlay {
     }
 
     pub fn snapshot_to_wal_batch(&self, tx_seq: u64, flags: u16) -> WalBatch {
+        self.snapshot_to_wal_batch_with_meta(tx_seq, flags, 0, 0)
+    }
+
+    pub fn snapshot_to_wal_batch_with_meta(
+        &self,
+        tx_seq: u64,
+        flags: u16,
+        request_id: u64,
+        rows_affected: u64,
+    ) -> WalBatch {
         let mut ops = Vec::new();
         for &cf_id in &self.dropped_cfs {
             ops.push(WalOp::DropCf { cf_id });
@@ -201,10 +215,26 @@ impl TxnOverlay {
                 }
             }
         }
-        WalBatch { flags, tx_seq, ops }
+        WalBatch {
+            flags,
+            request_id,
+            tx_seq,
+            rows_affected,
+            ops,
+        }
     }
 
     pub fn drain_to_wal_batch(&mut self, tx_seq: u64, flags: u16) -> WalBatch {
+        self.drain_to_wal_batch_with_meta(tx_seq, flags, 0, 0)
+    }
+
+    pub fn drain_to_wal_batch_with_meta(
+        &mut self,
+        tx_seq: u64,
+        flags: u16,
+        request_id: u64,
+        rows_affected: u64,
+    ) -> WalBatch {
         let mut ops = Vec::new();
         let dropped = std::mem::take(&mut self.dropped_cfs);
         let entries = std::mem::take(&mut self.entries);
@@ -222,7 +252,13 @@ impl TxnOverlay {
                 }
             }
         }
-        WalBatch { flags, tx_seq, ops }
+        WalBatch {
+            flags,
+            request_id,
+            tx_seq,
+            rows_affected,
+            ops,
+        }
     }
 
     pub fn apply_to_lsm(batch: &WalBatch, engine: &mut LsmEngine) {

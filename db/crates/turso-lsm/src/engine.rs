@@ -1,20 +1,27 @@
-//! `MorzeRowEngine` implementing `turso_core::RowStorageEngine`.
+//! `MorzeRowEngine` (mutex-guarded) and `LaneRowEngine` (lock-free single-lane)
+//! implementing `turso_core::RowStorageEngine`.
 
+use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use morze_lsm::{LsmConfig, LsmEngine};
 use turso_core::{
-    Connection, CursorTrait, Database, LimboError, MemoryIO, OpenOptions, Pager, Result,
-    RowStorageEngine, SavepointAction, SqliteDialect,
+    Connection, CursorTrait, Database, DatabaseOpts, LimboError, MemoryIO, OpenOptions, Pager,
+    Result, RowStorageEngine, SavepointAction, SqliteDialect,
 };
 
-use crate::cursor::MorzeLsmCursor;
+use crate::cursor::{LaneLsmCursor, MorzeLsmCursor};
 use crate::memcmp::KeySpec;
 use crate::overlay::{OverlayEntry, TxnOverlay};
-use crate::store::{drive_cursor_op, InMemoryChunkStore, InMemoryWalSink, SstChunkStore, WalSink};
-use crate::wal::{encode_batch, replay_frames_into_lsm, ReplaySummary};
+use crate::store::{
+    drive_cursor_batch_backward, drive_cursor_batch_forward, drive_cursor_op, InMemoryChunkStore,
+    InMemoryWalSink, SstChunkStore, WalSink,
+};
+use crate::wal::{encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary};
+
+const COUNT_BATCH_SIZE: usize = 64;
 
 /// Physical mapping for a SQL table or index `root_page`.
 #[derive(Debug, Clone)]
@@ -54,12 +61,16 @@ impl TableBinding {
     }
 }
 
-pub(crate) struct EngineState {
+/// Shared mutable engine state wrapped by either [`MutexState`] or [`LaneState`].
+pub struct EngineState {
     pub(crate) lsm: LsmEngine,
     pub(crate) overlay: TxnOverlay,
     pub(crate) bindings: BTreeMap<i64, TableBinding>,
     pub(crate) next_tx_seq: u64,
     pub(crate) pending_flags: u16,
+    pub(crate) pending_request_id: u64,
+    pub(crate) pending_rows_affected: u64,
+    pub(crate) mutation_epoch: u64,
     pub(crate) pager: Option<Arc<Pager>>,
 }
 
@@ -71,8 +82,16 @@ impl EngineState {
             bindings: BTreeMap::new(),
             next_tx_seq: 1,
             pending_flags: 0,
+            pending_request_id: 0,
+            pending_rows_affected: 0,
+            mutation_epoch: 0,
             pager: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_epoch(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 
     pub(crate) fn get_or_register_binding(
@@ -287,6 +306,269 @@ impl EngineState {
         }
     }
 
+    /// Fill up to `limit` live merged entries `>= start_key` within `prefix`
+    /// using a single batched `LsmCursor` scan to avoid `O(N^2)` re-seeking.
+    pub(crate) fn fetch_merged_forward_batch(
+        &mut self,
+        cf_id: u32,
+        prefix: &[u8],
+        start_key: &[u8],
+        limit: usize,
+        store: &dyn SstChunkStore,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let mut lsm_batch = Vec::with_capacity(limit.min(COUNT_BATCH_SIZE));
+        let mut lsm_resume = start_key.to_vec();
+        let mut lsm_done = self.overlay.is_cf_dropped(cf_id);
+        let mut lsm_idx = 0usize;
+
+        let mut overlay_resume = start_key.to_vec();
+        let mut overlay_done = self.overlay.cf_map(cf_id).is_none();
+
+        while out.len() < limit {
+            if !lsm_done && lsm_idx >= lsm_batch.len() {
+                lsm_batch.clear();
+                lsm_idx = 0;
+                lsm_done = drive_cursor_batch_forward(
+                    &mut self.lsm,
+                    cf_id,
+                    prefix,
+                    &lsm_resume,
+                    COUNT_BATCH_SIZE,
+                    store,
+                    &mut lsm_batch,
+                )
+                .map_err(LimboError::InternalError)?;
+                if let Some((last_k, _)) = lsm_batch.last() {
+                    lsm_resume.clear();
+                    lsm_resume.extend_from_slice(last_k);
+                    lsm_resume.push(0x00);
+                } else {
+                    lsm_done = true;
+                }
+            }
+
+            // Skip LSM entries shadowed by the overlay.
+            while lsm_idx < lsm_batch.len()
+                && self.overlay.get(cf_id, &lsm_batch[lsm_idx].0).is_some()
+            {
+                lsm_idx += 1;
+            }
+            if !lsm_done && lsm_idx >= lsm_batch.len() {
+                continue;
+            }
+
+            let ov_next = if overlay_done {
+                None
+            } else {
+                self.overlay.cf_map(cf_id).and_then(|map| {
+                    map.range::<[u8], _>((Bound::Included(overlay_resume.as_slice()), Bound::Unbounded))
+                        .find_map(|(k, v)| {
+                            if !k.starts_with(prefix) {
+                                return None;
+                            }
+                            match v {
+                                OverlayEntry::Put(val) => Some((k.as_slice(), val.as_slice())),
+                                OverlayEntry::Delete => None,
+                            }
+                        })
+                })
+            };
+            if ov_next.is_none() {
+                overlay_done = true;
+            }
+
+            let lsm_next = lsm_batch.get(lsm_idx);
+            match (ov_next, lsm_next) {
+                (Some((ok, ov)), Some((lk, _))) if ok <= lk.as_slice() => {
+                    overlay_resume.clear();
+                    overlay_resume.extend_from_slice(ok);
+                    overlay_resume.push(0x00);
+                    out.push((ok.to_vec(), ov.to_vec()));
+                }
+                (Some(_), Some(_)) => {
+                    let entry = std::mem::take(&mut lsm_batch[lsm_idx]);
+                    lsm_idx += 1;
+                    out.push(entry);
+                }
+                (Some((ok, ov)), None) => {
+                    overlay_resume.clear();
+                    overlay_resume.extend_from_slice(ok);
+                    overlay_resume.push(0x00);
+                    out.push((ok.to_vec(), ov.to_vec()));
+                }
+                (None, Some(_)) => {
+                    let entry = std::mem::take(&mut lsm_batch[lsm_idx]);
+                    lsm_idx += 1;
+                    out.push(entry);
+                }
+                (None, None) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill up to `limit` live merged entries `< max_key` (in descending order)
+    /// within `prefix` using a single batched `LsmCursor` scan.
+    pub(crate) fn fetch_merged_backward_batch(
+        &mut self,
+        cf_id: u32,
+        prefix: &[u8],
+        max_key: &[u8],
+        limit: usize,
+        store: &dyn SstChunkStore,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let mut lsm_batch = Vec::with_capacity(limit.min(COUNT_BATCH_SIZE));
+        let mut lsm_resume = max_key.to_vec();
+        let mut lsm_done = self.overlay.is_cf_dropped(cf_id);
+        let mut lsm_idx = 0usize;
+
+        let mut overlay_resume = max_key.to_vec();
+        let mut overlay_done = self.overlay.cf_map(cf_id).is_none();
+
+        while out.len() < limit {
+            if !lsm_done && lsm_idx >= lsm_batch.len() {
+                lsm_batch.clear();
+                lsm_idx = 0;
+                lsm_done = drive_cursor_batch_backward(
+                    &mut self.lsm,
+                    cf_id,
+                    prefix,
+                    &lsm_resume,
+                    COUNT_BATCH_SIZE,
+                    store,
+                    &mut lsm_batch,
+                )
+                .map_err(LimboError::InternalError)?;
+                if let Some((last_k, _)) = lsm_batch.last() {
+                    lsm_resume.clear();
+                    lsm_resume.extend_from_slice(last_k);
+                } else {
+                    lsm_done = true;
+                }
+            }
+
+            while lsm_idx < lsm_batch.len()
+                && self.overlay.get(cf_id, &lsm_batch[lsm_idx].0).is_some()
+            {
+                lsm_idx += 1;
+            }
+            if !lsm_done && lsm_idx >= lsm_batch.len() {
+                continue;
+            }
+
+            let ov_prev = if overlay_done {
+                None
+            } else {
+                self.overlay.cf_map(cf_id).and_then(|map| {
+                    map.range::<[u8], _>((
+                        Bound::Included(prefix),
+                        Bound::Excluded(overlay_resume.as_slice()),
+                    ))
+                    .rev()
+                    .find_map(|(k, v)| {
+                        if !k.starts_with(prefix) {
+                            return None;
+                        }
+                        match v {
+                            OverlayEntry::Put(val) => Some((k.as_slice(), val.as_slice())),
+                            OverlayEntry::Delete => None,
+                        }
+                    })
+                })
+            };
+            if ov_prev.is_none() {
+                overlay_done = true;
+            }
+
+            let lsm_prev = lsm_batch.get(lsm_idx);
+            match (ov_prev, lsm_prev) {
+                (Some((ok, ov)), Some((lk, _))) if ok >= lk.as_slice() => {
+                    overlay_resume.clear();
+                    overlay_resume.extend_from_slice(ok);
+                    out.push((ok.to_vec(), ov.to_vec()));
+                }
+                (Some(_), Some(_)) => {
+                    let entry = std::mem::take(&mut lsm_batch[lsm_idx]);
+                    lsm_idx += 1;
+                    out.push(entry);
+                }
+                (Some((ok, ov)), None) => {
+                    overlay_resume.clear();
+                    overlay_resume.extend_from_slice(ok);
+                    out.push((ok.to_vec(), ov.to_vec()));
+                }
+                (None, Some(_)) => {
+                    let entry = std::mem::take(&mut lsm_batch[lsm_idx]);
+                    lsm_idx += 1;
+                    out.push(entry);
+                }
+                (None, None) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Count all live merged keys matching `prefix` using batched `LsmCursor`
+    /// forward iteration (avoids `O(N^2)` per-row re-seeking).
+    pub(crate) fn count_merged(
+        &mut self,
+        cf_id: u32,
+        prefix: &[u8],
+        store: &dyn SstChunkStore,
+    ) -> Result<usize> {
+        let mut count = 0usize;
+        if let Some(map) = self.overlay.cf_map(cf_id) {
+            for (k, v) in map.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded)) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                if matches!(v, OverlayEntry::Put(_)) {
+                    count += 1;
+                }
+            }
+        }
+        if !self.overlay.is_cf_dropped(cf_id) {
+            let mut batch = Vec::with_capacity(COUNT_BATCH_SIZE);
+            let mut resume = prefix.to_vec();
+            loop {
+                batch.clear();
+                let exhausted = drive_cursor_batch_forward(
+                    &mut self.lsm,
+                    cf_id,
+                    prefix,
+                    &resume,
+                    COUNT_BATCH_SIZE,
+                    store,
+                    &mut batch,
+                )
+                .map_err(LimboError::InternalError)?;
+                for (k, _) in &batch {
+                    if self.overlay.get(cf_id, k).is_none() {
+                        count += 1;
+                    }
+                }
+                if exhausted {
+                    break;
+                }
+                let Some((last_k, _)) = batch.last() else {
+                    break;
+                };
+                resume.clear();
+                resume.extend_from_slice(last_k);
+                resume.push(0x00);
+            }
+        }
+        Ok(count)
+    }
+
     pub(crate) fn clear_table_locked(
         &mut self,
         root_page: i64,
@@ -300,24 +582,216 @@ impl EngineState {
         let cf_id = binding.cf_id;
         let prefix = binding.full_prefix();
         let mut keys_to_delete = Vec::new();
-        let mut next_key = prefix.clone();
+        let mut batch = Vec::with_capacity(COUNT_BATCH_SIZE);
+        let mut resume = prefix.clone();
         loop {
-            let entry = self.next_merged_ge(cf_id, &prefix, &next_key, store)?;
-            let Some((k, _)) = entry else {
+            batch.clear();
+            self.fetch_merged_forward_batch(cf_id, &prefix, &resume, COUNT_BATCH_SIZE, store, &mut batch)?;
+            if batch.is_empty() {
                 break;
-            };
-            next_key = k.clone();
-            next_key.push(0x00);
-            keys_to_delete.push(k);
+            }
+            if let Some((last_k, _)) = batch.last() {
+                resume.clear();
+                resume.extend_from_slice(last_k);
+                resume.push(0x00);
+            }
+            for (k, _) in batch.drain(..) {
+                keys_to_delete.push(k);
+            }
         }
         for k in keys_to_delete {
             self.overlay.delete(cf_id, k);
         }
+        self.bump_epoch();
         Ok(())
+    }
+
+    pub(crate) fn apply_savepoint(&mut self, action: SavepointAction) -> Result<()> {
+        match action {
+            SavepointAction::Begin(name) => {
+                self.overlay.begin_savepoint(name);
+            }
+            SavepointAction::Release(name) => {
+                if !self.overlay.release_savepoint(&name) {
+                    return Err(LimboError::InternalError(format!(
+                        "no such savepoint: {name}"
+                    )));
+                }
+            }
+            SavepointAction::RollbackTo(name) => {
+                if !self.overlay.rollback_to_savepoint(&name) {
+                    return Err(LimboError::InternalError(format!(
+                        "no such savepoint: {name}"
+                    )));
+                }
+                self.bump_epoch();
+            }
+            SavepointAction::BeginStmt => {
+                self.overlay.begin_stmt_savepoint();
+            }
+            SavepointAction::ReleaseStmt => {
+                if !self.overlay.release_stmt_savepoint() {
+                    return Err(LimboError::InternalError(
+                        "no active statement savepoint".to_string(),
+                    ));
+                }
+            }
+            SavepointAction::RollbackStmt => {
+                if !self.overlay.rollback_to_stmt_savepoint() {
+                    return Err(LimboError::InternalError(
+                        "no active statement savepoint".to_string(),
+                    ));
+                }
+                self.bump_epoch();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_with_sink(&mut self, wal_sink: &dyn WalSink) -> Result<()> {
+        if self.overlay.is_empty() && self.pending_flags == 0 && self.pending_request_id == 0 {
+            self.pending_rows_affected = 0;
+            return Ok(());
+        }
+        let tx_seq = self.next_tx_seq;
+        let flags = self.pending_flags;
+        let request_id = self.pending_request_id;
+        let rows_affected = self.pending_rows_affected;
+        let batch =
+            self.overlay
+                .snapshot_to_wal_batch_with_meta(tx_seq, flags, request_id, rows_affected);
+        let frame = encode_batch(&batch).map_err(|e| LimboError::InternalError(e.to_string()))?;
+        wal_sink
+            .append(&frame)
+            .map_err(LimboError::InternalError)?;
+        TxnOverlay::apply_to_lsm(&batch, &mut self.lsm);
+        self.overlay.clear();
+        self.pending_flags = 0;
+        self.pending_request_id = 0;
+        self.pending_rows_affected = 0;
+        self.next_tx_seq = tx_seq.saturating_add(1);
+        self.bump_epoch();
+        Ok(())
+    }
+
+    pub(crate) fn rollback_state(&mut self) {
+        self.overlay.clear();
+        self.pending_flags = 0;
+        self.pending_request_id = 0;
+        self.pending_rows_affected = 0;
+        self.bump_epoch();
+    }
+
+    pub(crate) fn replay_wal_with_dedupe_state(
+        &mut self,
+        frames: &[&[u8]],
+        checkpoint_lsn: u64,
+        tolerate_corrupt_tail: bool,
+    ) -> Result<(ReplaySummary, Vec<DedupeEntry>)> {
+        let (summary, dedupe) = replay_frames_into_lsm_with_dedupe(
+            &mut self.lsm,
+            frames,
+            checkpoint_lsn,
+            tolerate_corrupt_tail,
+        )
+        .map_err(|e| LimboError::InternalError(e.to_string()))?;
+        if summary.last_tx_seq >= self.next_tx_seq {
+            self.next_tx_seq = summary.last_tx_seq.saturating_add(1);
+        }
+        self.bump_epoch();
+        Ok((summary, dedupe))
     }
 }
 
-/// `turso_core::RowStorageEngine` implementation backed by `morze-lsm`.
+/// Access abstraction allowing [`crate::cursor::MorzeCursor`] to share its
+/// implementation between mutex-guarded [`MorzeRowEngine`] and lock-free
+/// single-lane [`LaneRowEngine`].
+pub trait StateAccess: Clone + Send + Sync + 'static {
+    fn with_state<R>(&self, f: impl FnOnce(&EngineState) -> R) -> Result<R>;
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut EngineState) -> R) -> Result<R>;
+}
+
+/// Mutex-backed [`StateAccess`] handle used by [`MorzeRowEngine`].
+#[derive(Clone)]
+pub struct MutexState(pub(crate) Arc<Mutex<EngineState>>);
+
+impl StateAccess for MutexState {
+    #[inline]
+    fn with_state<R>(&self, f: impl FnOnce(&EngineState) -> R) -> Result<R> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
+        Ok(f(&guard))
+    }
+
+    #[inline]
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut EngineState) -> R) -> Result<R> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
+        Ok(f(&mut guard))
+    }
+}
+
+/// Single-lane cell backing [`LaneRowEngine`].
+///
+/// # Safety
+/// Must be created, accessed, and dropped on a single owning lane thread.
+/// Never share across threads. Re-entrant borrows on the owning thread are
+/// caught immediately by the non-atomic `in_use` flag (no mutex, no atomics).
+pub(crate) struct LaneStateCell {
+    state: UnsafeCell<EngineState>,
+    in_use: UnsafeCell<bool>,
+}
+
+// SAFETY: Single-lane ownership contract mirrors `ExtentFs` and `laneio::Ring`:
+// `LaneRowEngine` and every cursor/connection opened from it are owned and
+// polled exclusively on one lane thread. `Send`/`Sync` are required solely to
+// satisfy `turso_core::RowStorageEngine: Send + Sync`.
+unsafe impl Send for LaneStateCell {}
+unsafe impl Sync for LaneStateCell {}
+
+struct BorrowGuard<'a>(&'a mut bool);
+
+impl Drop for BorrowGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.0 = false;
+    }
+}
+
+/// Lock-free single-lane [`StateAccess`] handle used by [`LaneRowEngine`].
+#[derive(Clone)]
+pub struct LaneState(pub(crate) Arc<LaneStateCell>);
+
+impl StateAccess for LaneState {
+    #[inline]
+    fn with_state<R>(&self, f: impl FnOnce(&EngineState) -> R) -> Result<R> {
+        // SAFETY: Single-lane ownership contract guarantees exclusive thread access.
+        let in_use = unsafe { &mut *self.0.in_use.get() };
+        assert!(!*in_use, "LaneRowEngine re-entrant access on same lane");
+        *in_use = true;
+        let _guard = BorrowGuard(in_use);
+        let state = unsafe { &*self.0.state.get() };
+        Ok(f(state))
+    }
+
+    #[inline]
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut EngineState) -> R) -> Result<R> {
+        // SAFETY: Single-lane ownership contract guarantees exclusive thread access.
+        let in_use = unsafe { &mut *self.0.in_use.get() };
+        assert!(!*in_use, "LaneRowEngine re-entrant access on same lane");
+        *in_use = true;
+        let _guard = BorrowGuard(in_use);
+        let state = unsafe { &mut *self.0.state.get() };
+        Ok(f(state))
+    }
+}
+
+/// Mutex-guarded `turso_core::RowStorageEngine` implementation backed by
+/// `morze-lsm` for standalone and multi-threaded test use.
 pub struct MorzeRowEngine {
     pub(crate) state: Arc<Mutex<EngineState>>,
     pub(crate) store: Arc<dyn SstChunkStore>,
@@ -360,27 +834,34 @@ impl MorzeRowEngine {
         guard.pending_flags |= flags;
     }
 
+    pub fn set_pending_commit_meta(&self, request_id: u64, rows_affected: u64) {
+        let mut guard = self.state.lock().expect("row engine lock poisoned");
+        guard.pending_request_id = request_id;
+        guard.pending_rows_affected = rows_affected;
+    }
+
     pub fn replay_wal(
         &self,
         frames: &[&[u8]],
         checkpoint_lsn: u64,
         tolerate_corrupt_tail: bool,
     ) -> Result<ReplaySummary> {
+        let (summary, _dedupe) =
+            self.replay_wal_with_dedupe(frames, checkpoint_lsn, tolerate_corrupt_tail)?;
+        Ok(summary)
+    }
+
+    pub fn replay_wal_with_dedupe(
+        &self,
+        frames: &[&[u8]],
+        checkpoint_lsn: u64,
+        tolerate_corrupt_tail: bool,
+    ) -> Result<(ReplaySummary, Vec<DedupeEntry>)> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        let summary = replay_frames_into_lsm(
-            &mut guard.lsm,
-            frames,
-            checkpoint_lsn,
-            tolerate_corrupt_tail,
-        )
-        .map_err(|e| LimboError::InternalError(e.to_string()))?;
-        if summary.last_tx_seq >= guard.next_tx_seq {
-            guard.next_tx_seq = summary.last_tx_seq.saturating_add(1);
-        }
-        Ok(summary)
+        guard.replay_wal_with_dedupe_state(frames, checkpoint_lsn, tolerate_corrupt_tail)
     }
 
     pub fn manifest_bytes(&self) -> Result<Vec<u8>> {
@@ -409,7 +890,7 @@ impl RowStorageEngine for MorzeRowEngine {
             guard.get_or_register_binding(root_page, is_index, has_rowid)?
         };
         Ok(Box::new(MorzeLsmCursor::new(
-            self.state.clone(),
+            MutexState(self.state.clone()),
             self.store.clone(),
             root_page,
             binding,
@@ -429,43 +910,7 @@ impl RowStorageEngine for MorzeRowEngine {
             .state
             .lock()
             .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        match action {
-            SavepointAction::Begin(name) => {
-                guard.overlay.begin_savepoint(name);
-            }
-            SavepointAction::Release(name) => {
-                if !guard.overlay.release_savepoint(&name) {
-                    return Err(LimboError::InternalError(format!(
-                        "no such savepoint: {name}"
-                    )));
-                }
-            }
-            SavepointAction::RollbackTo(name) => {
-                if !guard.overlay.rollback_to_savepoint(&name) {
-                    return Err(LimboError::InternalError(format!(
-                        "no such savepoint: {name}"
-                    )));
-                }
-            }
-            SavepointAction::BeginStmt => {
-                guard.overlay.begin_stmt_savepoint();
-            }
-            SavepointAction::ReleaseStmt => {
-                if !guard.overlay.release_stmt_savepoint() {
-                    return Err(LimboError::InternalError(
-                        "no active statement savepoint".to_string(),
-                    ));
-                }
-            }
-            SavepointAction::RollbackStmt => {
-                if !guard.overlay.rollback_to_stmt_savepoint() {
-                    return Err(LimboError::InternalError(
-                        "no active statement savepoint".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        guard.apply_savepoint(action)
     }
 
     fn commit(&self) -> Result<()> {
@@ -473,21 +918,7 @@ impl RowStorageEngine for MorzeRowEngine {
             .state
             .lock()
             .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        if guard.overlay.is_empty() && guard.pending_flags == 0 {
-            return Ok(());
-        }
-        let tx_seq = guard.next_tx_seq;
-        let flags = guard.pending_flags;
-        let batch = guard.overlay.snapshot_to_wal_batch(tx_seq, flags);
-        let frame = encode_batch(&batch).map_err(|e| LimboError::InternalError(e.to_string()))?;
-        self.wal_sink
-            .append(&frame)
-            .map_err(LimboError::InternalError)?;
-        TxnOverlay::apply_to_lsm(&batch, &mut guard.lsm);
-        guard.overlay.clear();
-        guard.pending_flags = 0;
-        guard.next_tx_seq = tx_seq.saturating_add(1);
-        Ok(())
+        guard.commit_with_sink(self.wal_sink.as_ref())
     }
 
     fn rollback(&self) -> Result<()> {
@@ -495,9 +926,158 @@ impl RowStorageEngine for MorzeRowEngine {
             .state
             .lock()
             .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        guard.overlay.clear();
-        guard.pending_flags = 0;
+        guard.rollback_state();
         Ok(())
+    }
+}
+
+/// Lock-free single-lane `turso_core::RowStorageEngine` implementation backed
+/// by `UnsafeCell<EngineState>` (mirroring `ExtentFs` and `laneio::Ring`).
+///
+/// # Safety
+/// Must be created, accessed, and dropped on a single owning lane thread.
+/// Never share a `LaneRowEngine` or any cursor opened from it across threads.
+pub struct LaneRowEngine {
+    pub(crate) state: LaneState,
+    pub(crate) store: Arc<dyn SstChunkStore>,
+    pub(crate) wal_sink: Arc<dyn WalSink>,
+}
+
+impl LaneRowEngine {
+    /// Create a new single-lane [`LaneRowEngine`].
+    ///
+    /// # Safety
+    /// The caller MUST keep this engine and every cursor, connection, or
+    /// [`LaneState`] handle derived from it strictly on a single owning lane
+    /// thread. Re-entrant borrows on that thread panic immediately via a
+    /// non-atomic `in_use` guard.
+    pub fn new(
+        config: LsmConfig,
+        store: Arc<dyn SstChunkStore>,
+        wal_sink: Arc<dyn WalSink>,
+    ) -> Self {
+        Self {
+            state: LaneState(Arc::new(LaneStateCell {
+                state: UnsafeCell::new(EngineState::new(config)),
+                in_use: UnsafeCell::new(false),
+            })),
+            store,
+            wal_sink,
+        }
+    }
+
+    /// Create an in-memory single-lane [`LaneRowEngine`].
+    ///
+    /// # Safety
+    /// The caller MUST keep this engine and every cursor, connection, or
+    /// [`LaneState`] handle derived from it strictly on a single owning lane
+    /// thread.
+    pub fn in_memory() -> Self {
+        Self::new(
+            LsmConfig::default(),
+            Arc::new(InMemoryChunkStore::new()),
+            Arc::new(InMemoryWalSink::new()),
+        )
+    }
+
+    pub fn set_pager(&self, pager: Arc<Pager>) {
+        let _ = self.state.with_state_mut(|s| {
+            s.pager = Some(pager);
+        });
+    }
+
+    pub fn register_binding(&self, root_page: i64, binding: TableBinding) {
+        let _ = self.state.with_state_mut(|s| {
+            s.bindings.insert(root_page, binding);
+        });
+    }
+
+    pub fn set_pending_flags(&self, flags: u16) {
+        let _ = self.state.with_state_mut(|s| {
+            s.pending_flags |= flags;
+        });
+    }
+
+    pub fn set_pending_commit_meta(&self, request_id: u64, rows_affected: u64) {
+        let _ = self.state.with_state_mut(|s| {
+            s.pending_request_id = request_id;
+            s.pending_rows_affected = rows_affected;
+        });
+    }
+
+    pub fn replay_wal(
+        &self,
+        frames: &[&[u8]],
+        checkpoint_lsn: u64,
+        tolerate_corrupt_tail: bool,
+    ) -> Result<ReplaySummary> {
+        let (summary, _dedupe) =
+            self.replay_wal_with_dedupe(frames, checkpoint_lsn, tolerate_corrupt_tail)?;
+        Ok(summary)
+    }
+
+    pub fn replay_wal_with_dedupe(
+        &self,
+        frames: &[&[u8]],
+        checkpoint_lsn: u64,
+        tolerate_corrupt_tail: bool,
+    ) -> Result<(ReplaySummary, Vec<DedupeEntry>)> {
+        self.state.with_state_mut(|s| {
+            s.replay_wal_with_dedupe_state(frames, checkpoint_lsn, tolerate_corrupt_tail)
+        })?
+    }
+
+    pub fn manifest_bytes(&self) -> Result<Vec<u8>> {
+        self.state.with_state(|s| s.lsm.manifest().encode())
+    }
+}
+
+impl RowStorageEngine for LaneRowEngine {
+    fn open_cursor(
+        &self,
+        root_page: i64,
+        is_index: bool,
+        _writable: bool,
+        _num_columns: usize,
+        has_rowid: bool,
+    ) -> Result<Box<dyn CursorTrait>> {
+        let binding = self
+            .state
+            .with_state_mut(|s| s.get_or_register_binding(root_page, is_index, has_rowid))??;
+        Ok(Box::new(LaneLsmCursor::new(
+            self.state.clone(),
+            self.store.clone(),
+            root_page,
+            binding,
+        )))
+    }
+
+    fn clear_table(&self, root_page: i64) -> Result<()> {
+        self.state
+            .with_state_mut(|s| s.clear_table_locked(root_page, self.store.as_ref()))?
+    }
+
+    fn savepoint(&self, action: SavepointAction) -> Result<()> {
+        self.state.with_state_mut(|s| s.apply_savepoint(action))?
+    }
+
+    fn commit(&self) -> Result<()> {
+        self.state
+            .with_state_mut(|s| s.commit_with_sink(self.wal_sink.as_ref()))?
+    }
+
+    fn rollback(&self) -> Result<()> {
+        self.state.with_state_mut(|s| s.rollback_state())
+    }
+}
+
+/// Configure a cooperative VDBE step budget on `conn` via `turso_core`'s
+/// built-in progress handler. When a query crosses `max_vm_steps`, execution
+/// interrupts cleanly with `LimboError::Interrupt`.
+pub fn set_max_vm_steps(conn: &Connection, max_vm_steps: Option<u64>) {
+    match max_vm_steps {
+        Some(limit) if limit > 0 => conn.set_progress_handler(limit, Some(Box::new(|| true))),
+        _ => conn.set_progress_handler(0, None),
     }
 }
 
@@ -513,6 +1093,10 @@ pub struct MorzeDbLocal {
 
 impl MorzeDbLocal {
     pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with_opts(DatabaseOpts::default())
+    }
+
+    pub fn open_in_memory_with_opts(opts: DatabaseOpts) -> Result<Self> {
         let chunk_store = Arc::new(InMemoryChunkStore::new());
         let wal_sink = Arc::new(InMemoryWalSink::new());
         let engine = Arc::new(MorzeRowEngine::new(
@@ -521,7 +1105,7 @@ impl MorzeDbLocal {
             wal_sink.clone(),
         ));
         let io = Arc::new(MemoryIO::new());
-        let options = OpenOptions::new(Arc::new(SqliteDialect));
+        let options = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(opts);
         let db = Database::open_with_row_engine(io, ":memory:", options, engine.clone())?;
         let conn = db.connect()?;
         engine.set_pager(conn.get_pager());
@@ -532,6 +1116,11 @@ impl MorzeDbLocal {
             wal_sink,
             chunk_store,
         })
+    }
+
+    /// Install or clear a cooperative VDBE step budget for queries on this handle.
+    pub fn set_max_vm_steps(&self, max_vm_steps: Option<u64>) {
+        set_max_vm_steps(&self.conn, max_vm_steps);
     }
 
     pub fn execute(&self, sql: &str) -> Result<()> {
@@ -609,6 +1198,7 @@ mod tests {
             let (meta, bytes) = guard.lsm.build_l0_sst(chunk_id).expect("build l0 sst");
             store.put_chunk(meta.chunk_id.into(), bytes).unwrap();
             guard.lsm.commit_flush(meta, (idx as u64 + 1) * 10);
+            guard.bump_epoch();
         }
 
         // Verify seek, next, prev, delete across the 3 flushed SSTs.
@@ -632,5 +1222,51 @@ mod tests {
 
         done(cur.prev().unwrap());
         assert_eq!(done(cur.rowid().unwrap()), Some(4));
+    }
+
+    #[test]
+    fn lane_row_engine_lock_free_crud_and_dedupe_replay() {
+        let store = Arc::new(InMemoryChunkStore::new());
+        let wal = Arc::new(InMemoryWalSink::new());
+        let engine = LaneRowEngine::new(LsmConfig::default(), store.clone(), wal.clone());
+        let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
+
+        for rowid in 1i64..=128 {
+            let rec = ImmutableRecord::from_values(&[Value::from_i64(rowid * 3)], 1).unwrap();
+            done(
+                cur.insert(&BTreeKey::TableRowId((rowid, Some(&rec))))
+                    .unwrap(),
+            );
+        }
+        engine.set_pending_commit_meta(777, 128);
+        engine.commit().unwrap();
+
+        // Sequential forward & backward iteration over batch-prefetched cursor.
+        done(cur.rewind().unwrap());
+        let mut fwd = Vec::new();
+        while let Some(id) = done(cur.rowid().unwrap()) {
+            fwd.push(id);
+            done(cur.next().unwrap());
+        }
+        assert_eq!(fwd, (1i64..=128).collect::<Vec<_>>());
+        assert_eq!(done(cur.count().unwrap()), 128);
+
+        done(cur.last().unwrap());
+        let mut rev = Vec::new();
+        while let Some(id) = done(cur.rowid().unwrap()) {
+            rev.push(id);
+            done(cur.prev().unwrap());
+        }
+        assert_eq!(rev, (1i64..=128).rev().collect::<Vec<_>>());
+
+        // Replay WAL into a fresh LaneRowEngine and verify dedupe metadata.
+        let frames = wal.snapshot_frames();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let replayed = LaneRowEngine::in_memory();
+        let (summary, dedupe) = replayed.replay_wal_with_dedupe(&refs, 0, true).unwrap();
+        assert_eq!(summary.frames_replayed, 1);
+        assert_eq!(dedupe.len(), 1);
+        assert_eq!(dedupe[0].request_id, 777);
+        assert_eq!(dedupe[0].rows_affected, 128);
     }
 }

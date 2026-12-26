@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use morze_lsm::LsmConfig;
 use morzedb_turso_lsm::{
-    InMemoryChunkStore, MorzeDbLocal, MorzeRowEngine, OverlayEntry, TableBinding, TxnOverlay,
-    WalSink,
+    InMemoryChunkStore, InMemoryWalSink, LaneRowEngine, MorzeDbLocal, MorzeRowEngine,
+    OverlayEntry, TableBinding, TxnOverlay, WalSink,
 };
 use turso_core::types::{IOResult, ImmutableRecord};
 use turso_core::{BTreeKey, RowStorageEngine, SavepointAction, Value};
@@ -299,4 +299,108 @@ fn set_root_page_invalid_leaves_cursor_unchanged() {
     assert_eq!(cur.root_page(), 2);
     assert_eq!(done(cur.rowid().unwrap()), Some(1));
     assert!(cur.has_record());
+}
+
+#[test]
+fn cross_cursor_mutation_epoch_invalidates_prefetch() {
+    let engine = MorzeRowEngine::in_memory();
+    let mut c_a = engine.open_cursor(2, false, true, 1, true).unwrap();
+    let mut c_b = engine.open_cursor(2, false, true, 1, true).unwrap();
+
+    for i in 1i64..=10 {
+        let rec = ImmutableRecord::from_values(&[Value::from_i64(i)], 1).unwrap();
+        done(c_a.insert(&BTreeKey::TableRowId((i, Some(&rec)))).unwrap());
+    }
+    engine.commit().unwrap();
+
+    // Cursor A rewinds and prefetches rows 1..=10.
+    done(c_a.rewind().unwrap());
+    assert_eq!(done(c_a.rowid().unwrap()), Some(1));
+
+    // Cursor B deletes row 2 via a savepoint; Cursor A must see the deletion.
+    engine
+        .savepoint(SavepointAction::Begin("sp1".to_string()))
+        .unwrap();
+    let res = done(
+        c_b.seek(
+            turso_core::types::SeekKey::TableRowId(2),
+            turso_core::types::SeekOp::GE { eq_only: true },
+        )
+        .unwrap(),
+    );
+    assert!(matches!(res, turso_core::types::SeekResult::Found));
+    done(c_b.delete().unwrap());
+
+    done(c_a.next().unwrap());
+    assert_eq!(done(c_a.rowid().unwrap()), Some(3));
+
+    // Rolling back sp1 restores row 2; after Cursor A re-positions at 1 and
+    // steps forward, it must see row 2 again.
+    engine
+        .savepoint(SavepointAction::RollbackTo("sp1".to_string()))
+        .unwrap();
+    done(
+        c_a.seek(
+            turso_core::types::SeekKey::TableRowId(1),
+            turso_core::types::SeekOp::GE { eq_only: true },
+        )
+        .unwrap(),
+    );
+    done(c_a.next().unwrap());
+    assert_eq!(done(c_a.rowid().unwrap()), Some(2));
+}
+
+#[test]
+fn stale_pending_rows_affected_cleared_on_noop_commit() {
+    let store = Arc::new(InMemoryChunkStore::new());
+    let wal = Arc::new(InMemoryWalSink::new());
+    let engine = MorzeRowEngine::new(LsmConfig::default(), store, wal.clone());
+
+    // Set stale pending_rows_affected with empty overlay, zero flags, zero request_id.
+    engine.set_pending_commit_meta(0, 99);
+    engine.commit().unwrap();
+    assert!(wal.snapshot_frames().is_empty());
+
+    // Next real commit must record rows_affected == 0, not the stale 99.
+    let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
+    let rec = ImmutableRecord::from_values(&[Value::from_i64(1)], 1).unwrap();
+    done(cur.insert(&BTreeKey::TableRowId((1, Some(&rec)))).unwrap());
+    engine.commit().unwrap();
+
+    let frames = wal.snapshot_frames();
+    assert_eq!(frames.len(), 1);
+    let batch = morzedb_turso_lsm::decode_batch(&frames[0]).unwrap();
+    assert_eq!(batch.rows_affected, 0);
+}
+
+#[test]
+#[should_panic(expected = "LaneRowEngine re-entrant access on same lane")]
+fn lane_row_engine_panics_on_reentrant_access() {
+    struct ReentrantWalSink {
+        engine: Mutex<Option<Arc<LaneRowEngine>>>,
+    }
+
+    impl WalSink for ReentrantWalSink {
+        fn append(&self, _frame: &[u8]) -> Result<(), String> {
+            if let Some(engine) = self.engine.lock().unwrap().clone() {
+                let _ = engine.manifest_bytes();
+            }
+            Ok(())
+        }
+    }
+
+    let sink = Arc::new(ReentrantWalSink {
+        engine: Mutex::new(None),
+    });
+    let engine = Arc::new(LaneRowEngine::new(
+        LsmConfig::default(),
+        Arc::new(InMemoryChunkStore::new()),
+        sink.clone(),
+    ));
+    *sink.engine.lock().unwrap() = Some(engine.clone());
+
+    let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
+    let rec = ImmutableRecord::from_values(&[Value::from_i64(1)], 1).unwrap();
+    done(cur.insert(&BTreeKey::TableRowId((1, Some(&rec)))).unwrap());
+    let _ = engine.commit();
 }

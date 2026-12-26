@@ -11,6 +11,9 @@ enum ErrorCode {
   invalidArgument @7;
   sqlError @8;
   ioError @9;
+  unauthenticated @10;
+  permissionDenied @11;
+  dataCorruption @12;
 }
 
 struct SqlValue {
@@ -43,6 +46,30 @@ struct ShardRouteInfo {
   routeEpoch @7 :UInt64;
   sizeBytes @8 :UInt64;
   state @9 :Text;
+  ownerLane @10 :UInt16;
+}
+
+struct TableGroupInfo {
+  groupId @0 :UInt64;
+  groupName @1 :Text;
+  shardStrategy @2 :Text;
+  schemaVersion @3 :UInt64;
+  ddlSql @4 :Text;
+}
+
+struct BatchStmt {
+  sql @0 :Text;
+  params @1 :List(SqlValue);
+}
+
+struct BatchStmtResult {
+  rowsAffected @0 :UInt64;
+  lastInsertRowid @1 :Int64;
+}
+
+struct OutboxWatermark {
+  sourceShardId @0 :UInt64;
+  appliedSeq @1 :UInt64;
 }
 
 struct OutboxEntry {
@@ -120,6 +147,23 @@ struct CompactRequest {
   hasCfId @1 :Bool;
   cfId @2 :UInt32;
   forceRewriteClamped @3 :Bool;
+  major @4 :Bool;
+}
+
+struct ExecBatchRequest {
+  shardId @0 :UInt64;
+  routeEpoch @1 :UInt64;
+  requestId @2 :UInt64;
+  statements @3 :List(BatchStmt);
+}
+
+struct QueryOutboxRequest {
+  shardId @0 :UInt64;
+  limit @1 :UInt32;
+}
+
+struct DrainRequest {
+  timeoutMs @0 :UInt64;
 }
 
 struct ScanRangeRequest {
@@ -158,6 +202,9 @@ struct SyncRoutesRequest {
 }
 
 struct RpcRequest {
+  protocolVersion @15 :UInt16;
+  deadlineMs @16 :UInt64;
+  authToken @17 :Data;
   union {
     exec @0 :ExecRequest;
     query @1 :QueryRequest;
@@ -174,6 +221,9 @@ struct RpcRequest {
     tempPin @12 :TempPinRequest;
     syncRoutes @13 :SyncRoutesRequest;
     health @14 :Void;
+    execBatch @18 :ExecBatchRequest;
+    queryOutbox @19 :QueryOutboxRequest;
+    drain @20 :DrainRequest;
   }
 }
 
@@ -250,6 +300,23 @@ struct SyncRoutesResponse {
   routes @0 :List(ShardRouteInfo);
   latestRouteEpoch @1 :UInt64;
   hasMore @2 :Bool;
+  tableGroups @3 :List(TableGroupInfo);
+}
+
+struct ExecBatchResponse {
+  results @0 :List(BatchStmtResult);
+  txSeq @1 :UInt64;
+}
+
+struct QueryOutboxResponse {
+  pendingCount @0 :UInt64;
+  maxOutboxSeq @1 :UInt64;
+  watermarks @2 :List(OutboxWatermark);
+}
+
+struct DrainResponse {
+  drainedShards @0 :UInt32;
+  ok @1 :Bool;
 }
 
 struct HealthResponse {
@@ -277,5 +344,8 @@ struct RpcResponse {
     tempPin @13 :TempPinResponse;
     syncRoutes @14 :SyncRoutesResponse;
     health @15 :HealthResponse;
+    execBatch @16 :ExecBatchResponse;
+    queryOutbox @17 :QueryOutboxResponse;
+    drain @18 :DrainResponse;
   }
 }

@@ -134,3 +134,173 @@ where
         }
     }
 }
+
+/// Drive a forward scan of up to `limit` LSM entries starting at `start_key`
+/// within `prefix`, reusing a single [`LsmCursor`] across consecutive steps
+/// and only recreating the cursor if `NeedMeta`/`NeedBlock` I/O is needed.
+pub fn drive_cursor_batch_forward(
+    engine: &mut LsmEngine,
+    cf_id: u32,
+    prefix: &[u8],
+    start_key: &[u8],
+    limit: usize,
+    store: &dyn SstChunkStore,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<bool, String> {
+    if limit == 0 {
+        return Ok(false);
+    }
+    let mut resume_key = start_key.to_vec();
+    let mut exhausted = false;
+    let mut pushed = 0usize;
+    loop {
+        let mut need_io = None;
+        {
+            let mut cursor = engine.cursor_cf(cf_id);
+            let mut step = cursor.seek_ge(&resume_key).map_err(|e| e.to_string())?;
+            loop {
+                match step {
+                    CursorStep::Ready(None) => {
+                        exhausted = true;
+                        break;
+                    }
+                    CursorStep::Ready(Some((k, v))) => {
+                        if pushed >= limit {
+                            break;
+                        }
+                        if !k.starts_with(prefix) {
+                            exhausted = true;
+                            break;
+                        }
+                        resume_key.clear();
+                        resume_key.extend_from_slice(&k);
+                        resume_key.push(0x00);
+                        out.push((k, v));
+                        pushed += 1;
+                        if pushed >= limit {
+                            break;
+                        }
+                        step = cursor.next().map_err(|e| e.to_string())?;
+                    }
+                    CursorStep::NeedMeta {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => {
+                        need_io = Some((true, sst_id, chunk_id, offset, len));
+                        break;
+                    }
+                    CursorStep::NeedBlock {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => {
+                        need_io = Some((false, sst_id, chunk_id, offset, len));
+                        break;
+                    }
+                }
+            }
+        }
+        match need_io {
+            Some((is_meta, sst_id, chunk_id, offset, len)) => {
+                let bytes = store.get_range(chunk_id, offset, len)?;
+                if is_meta {
+                    engine
+                        .on_meta_loaded(sst_id, &bytes)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    engine
+                        .on_block_loaded(sst_id, offset, &bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            None => return Ok(exhausted),
+        }
+    }
+}
+
+/// Drive a reverse scan of up to `limit` LSM entries strictly below `max_key`
+/// within `prefix`, reusing a single [`LsmCursor`] across consecutive steps.
+pub fn drive_cursor_batch_backward(
+    engine: &mut LsmEngine,
+    cf_id: u32,
+    prefix: &[u8],
+    max_key: &[u8],
+    limit: usize,
+    store: &dyn SstChunkStore,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<bool, String> {
+    if limit == 0 {
+        return Ok(false);
+    }
+    let mut resume_key = max_key.to_vec();
+    let mut exhausted = false;
+    let mut pushed = 0usize;
+    loop {
+        let mut need_io = None;
+        {
+            let mut cursor = engine.cursor_cf(cf_id);
+            let mut step = cursor.seek_lt(&resume_key).map_err(|e| e.to_string())?;
+            loop {
+                match step {
+                    CursorStep::Ready(None) => {
+                        exhausted = true;
+                        break;
+                    }
+                    CursorStep::Ready(Some((k, v))) => {
+                        if pushed >= limit {
+                            break;
+                        }
+                        if !k.starts_with(prefix) {
+                            exhausted = true;
+                            break;
+                        }
+                        resume_key.clear();
+                        resume_key.extend_from_slice(&k);
+                        out.push((k, v));
+                        pushed += 1;
+                        if pushed >= limit {
+                            break;
+                        }
+                        step = cursor.prev().map_err(|e| e.to_string())?;
+                    }
+                    CursorStep::NeedMeta {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => {
+                        need_io = Some((true, sst_id, chunk_id, offset, len));
+                        break;
+                    }
+                    CursorStep::NeedBlock {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => {
+                        need_io = Some((false, sst_id, chunk_id, offset, len));
+                        break;
+                    }
+                }
+            }
+        }
+        match need_io {
+            Some((is_meta, sst_id, chunk_id, offset, len)) => {
+                let bytes = store.get_range(chunk_id, offset, len)?;
+                if is_meta {
+                    engine
+                        .on_meta_loaded(sst_id, &bytes)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    engine
+                        .on_block_loaded(sst_id, offset, &bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            None => return Ok(exhausted),
+        }
+    }
+}

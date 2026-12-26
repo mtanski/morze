@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use morzedb_turso_lsm::memcmp::{encode_key, xxh3_64_be, KeyCol};
+use morzedb_turso_lsm::memcmp::{
+    encode_key, encoded_key_prefix_len_with_specs, xxh3_64_be, KeyCol, KeySpec,
+};
+use morzedb_turso_lsm::TableBinding;
 use serde::{Deserialize, Serialize};
 
 use crate::ddl::CreateTableStmt;
@@ -33,6 +36,57 @@ pub enum TablePlacement {
     ColocatedCf { cf_id: u32 },
 }
 
+impl TablePlacement {
+    /// Return the physical column-family ID for this placement.
+    pub fn cf_id(&self) -> u32 {
+        match self {
+            TablePlacement::Inlined { cf_id, .. } => *cf_id,
+            TablePlacement::ColocatedCf { cf_id } => *cf_id,
+        }
+    }
+
+    /// Build a [`TableBinding`] from this placement and `shard_prefix`,
+    /// aligned with [`Catalog::encode_row_prefix`].
+    ///
+    /// `shard_prefix` is the encoded partition key (`[part_key_mc]`).
+    ///
+    /// - [`TablePlacement::Inlined`]: `key_prefix = shard_prefix` and
+    ///   `table_id = self.table_id`, so [`TableBinding::full_prefix`] matches
+    ///   `[part_key_mc][table_id: 2B BE]`.
+    /// - [`TablePlacement::ColocatedCf`]: `key_prefix = shard_prefix` and
+    ///   `table_id = 0` (does not append a spurious `0x0001`; note that
+    ///   [`Catalog::encode_row_prefix`] omits any `table_id` suffix for
+    ///   un-inlined `ColocatedCf` tables).
+    pub fn to_binding(
+        &self,
+        shard_prefix: &[u8],
+        has_rowid: bool,
+        key_specs: Vec<KeySpec>,
+    ) -> TableBinding {
+        let (cf_id, table_id) = match self {
+            TablePlacement::Inlined {
+                cf_id, table_id, ..
+            } => (*cf_id, *table_id),
+            TablePlacement::ColocatedCf { cf_id } => (*cf_id, 0),
+        };
+        TableBinding {
+            cf_id,
+            key_prefix: shard_prefix.to_vec(),
+            table_id,
+            is_index: false,
+            has_rowid,
+            key_specs,
+        }
+    }
+}
+
+/// Metadata for a local secondary index attached to a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalIndexMeta {
+    pub name: String,
+    pub cols: Vec<String>,
+}
+
 /// Metadata for a single SQL table registered in a table group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableMeta {
@@ -45,6 +99,29 @@ pub struct TableMeta {
     pub col_types: BTreeMap<String, String>,
     pub normalized_ddl: String,
     pub placement: TablePlacement,
+    #[serde(default)]
+    pub local_indexes: Vec<LocalIndexMeta>,
+}
+
+impl TableMeta {
+    /// Build a [`TableBinding`] wiring this table directly onto its physical CF,
+    /// matching [`Catalog::encode_row_prefix`].
+    pub fn to_binding(&self, shard_prefix: &[u8], has_rowid: bool) -> TableBinding {
+        let key_specs = self
+            .partition_cols
+            .iter()
+            .map(|_| KeySpec::asc())
+            .chain(self.clustering_cols.iter().map(|(_, desc)| {
+                if *desc {
+                    KeySpec::desc()
+                } else {
+                    KeySpec::asc()
+                }
+            }))
+            .collect();
+        self.placement
+            .to_binding(shard_prefix, has_rowid, key_specs)
+    }
 }
 
 /// Metadata for a table group sharing one partition key space and shard strategy.
@@ -231,6 +308,7 @@ impl Catalog {
                     parent_table: parent_key,
                     table_id,
                 },
+                local_indexes: Vec::new(),
             }
         } else {
             // Un-inlined table: allocate a fresh cf_id so its SSTs, Blooms, and
@@ -261,6 +339,7 @@ impl Catalog {
                 col_types,
                 normalized_ddl: stmt.normalized_sqlite_ddl.clone(),
                 placement: TablePlacement::ColocatedCf { cf_id },
+                local_indexes: Vec::new(),
             }
         };
 
@@ -301,6 +380,38 @@ impl Catalog {
         grp.schema_version += 1;
         self.table_to_group.remove(&tk);
         Ok(removed)
+    }
+
+    /// Register a local secondary index on an existing table.
+    pub fn add_local_index(
+        &mut self,
+        group: &str,
+        table: &str,
+        index_name: &str,
+        cols: Vec<String>,
+    ) -> Result<(), SqlError> {
+        let gk = norm(group);
+        let tk = norm(table);
+        let idx_name = norm(index_name);
+        let norm_cols: Vec<String> = cols.into_iter().map(|c| norm(&c)).collect();
+        if norm_cols.is_empty() {
+            return Err(SqlError::Catalog(format!(
+                "local index '{index_name}' on table '{table}' must have at least one column"
+            )));
+        }
+        let grp = self
+            .groups
+            .get_mut(&gk)
+            .ok_or_else(|| SqlError::Catalog(format!("unknown table group '{group}'")))?;
+        let meta = grp.tables.get_mut(&tk).ok_or_else(|| {
+            SqlError::Catalog(format!("unknown table '{table}' in group '{group}'"))
+        })?;
+        meta.local_indexes.push(LocalIndexMeta {
+            name: idx_name,
+            cols: norm_cols,
+        });
+        grp.schema_version += 1;
+        Ok(())
     }
 
     pub fn get_group(&self, name: &str) -> Option<&TableGroupMeta> {
@@ -479,4 +590,163 @@ fn types_compatible(a: &str, b: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Count how many memcmp-encoded columns appear in `key` using `specs` for
+/// per-column direction (defaulting to `KeySpec::asc()` beyond `specs.len()`).
+fn count_encoded_key_cols_with_specs(key: &[u8], specs: &[KeySpec]) -> Result<usize, SqlError> {
+    let mut pos = 0usize;
+    let mut cols = 0usize;
+    while pos < key.len() {
+        let spec = specs.get(cols).copied().unwrap_or_default();
+        let len = encoded_key_prefix_len_with_specs(&key[pos..], 1, &[spec])
+            .map_err(|e| SqlError::Key(format!("invalid split key encoding: {e}")))?;
+        if len == 0 {
+            return Err(SqlError::Key(
+                "split key decoding made zero progress".to_string(),
+            ));
+        }
+        pos += len;
+        cols += 1;
+    }
+    Ok(cols)
+}
+
+/// Validate a shard `split_key` against a table group's sharding strategy and
+/// table local secondary indexes.
+///
+/// Composite `RANGE` split keys within a logical partition (for example,
+/// `(bucket_id, obj_key)`) are allowed **unless** a table in the group defines
+/// a local secondary index whose leading columns do not include the split-key
+/// prefix. Split keys containing more columns than a table's primary key are
+/// rejected.
+pub fn validate_split_key_for_group(
+    group: &TableGroupMeta,
+    tables: &[TableMeta],
+    split_key: &[u8],
+) -> Result<(), SqlError> {
+    if split_key.is_empty() {
+        return Err(SqlError::Catalog(format!(
+            "cannot split table group '{}': split key must not be empty",
+            group.name
+        )));
+    }
+
+    let body = match group.strategy {
+        ShardStrategy::None => {
+            return Err(SqlError::Catalog(format!(
+                "cannot split table group '{}' with SHARD BY NONE",
+                group.name
+            )));
+        }
+        ShardStrategy::Hash => {
+            if split_key.len() < 8 {
+                return Err(SqlError::Catalog(format!(
+                    "cannot split hash table group '{}': split key must be at least 8 bytes (got {})",
+                    group.name,
+                    split_key.len()
+                )));
+            }
+            if split_key.len() == 8 {
+                return Ok(());
+            }
+            &split_key[8..]
+        }
+        ShardStrategy::Range => split_key,
+    };
+
+    if tables.is_empty() {
+        let _ = count_encoded_key_cols_with_specs(body, &[])?;
+        return Ok(());
+    }
+
+    for table in tables {
+        let all_pk_cols: Vec<String> = table
+            .partition_cols
+            .iter()
+            .cloned()
+            .chain(table.clustering_cols.iter().map(|(c, _)| c.clone()))
+            .collect();
+        let clust_specs: Vec<KeySpec> = table
+            .clustering_cols
+            .iter()
+            .map(|(_, desc)| {
+                if *desc {
+                    KeySpec::desc()
+                } else {
+                    KeySpec::asc()
+                }
+            })
+            .collect();
+
+        // Parse partition columns first (always ascending).
+        let mut pos = 0usize;
+        let mut part_cols_parsed = 0usize;
+        while pos < body.len() && part_cols_parsed < table.partition_cols.len() {
+            let len = encoded_key_prefix_len_with_specs(&body[pos..], 1, &[KeySpec::asc()])
+                .map_err(|e| SqlError::Key(format!("invalid split key encoding: {e}")))?;
+            if len == 0 {
+                return Err(SqlError::Key(
+                    "split key decoding made zero progress".to_string(),
+                ));
+            }
+            pos += len;
+            part_cols_parsed += 1;
+        }
+
+        let num_split_cols = if pos == body.len() {
+            part_cols_parsed
+        } else {
+            // For interleaved tables, account for an optional 2-byte big-endian
+            // `table_id` between `partition_cols` and `clustering_cols`.
+            if matches!(table.placement, TablePlacement::Inlined { .. })
+                && body.len() >= pos + 2
+                && body[pos..pos + 2] == table.table_id.to_be_bytes()
+            {
+                pos += 2;
+            }
+            if pos == body.len() {
+                part_cols_parsed
+            } else {
+                let clust_cols_parsed =
+                    count_encoded_key_cols_with_specs(&body[pos..], &clust_specs)?;
+                part_cols_parsed + clust_cols_parsed
+            }
+        };
+
+        if num_split_cols > all_pk_cols.len() {
+            return Err(SqlError::Catalog(format!(
+                "cannot split table group '{}': split key has {num_split_cols} columns, exceeding table '{}' primary key length ({})",
+                group.name,
+                table.name,
+                all_pk_cols.len()
+            )));
+        }
+
+        if num_split_cols <= table.partition_cols.len() {
+            continue;
+        }
+
+        // Sub-partition split: split key extends past partition columns into
+        // clustering columns. Every local secondary index must include the
+        // full split-key column prefix so index entries remain shard-local.
+        let required_prefix = &all_pk_cols[..num_split_cols];
+
+        for idx in &table.local_indexes {
+            let matches_prefix = idx.cols.len() >= required_prefix.len()
+                && idx
+                    .cols
+                    .iter()
+                    .zip(required_prefix.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if !matches_prefix {
+                return Err(SqlError::Catalog(format!(
+                    "cannot perform sub-partition split on table group '{}': table '{}' has local secondary index '{}' ({:?}) that does not include the split-key prefix ({:?})",
+                    group.name, table.name, idx.name, idx.cols, required_prefix
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }

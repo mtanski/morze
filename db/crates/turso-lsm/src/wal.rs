@@ -1,11 +1,11 @@
-//! `MDBC` commit-batch framing and recovery replay into `morze-lsm`.
+//! `MDBC` commit-batch framing (v2) and zero-copy recovery replay into `morze-lsm`.
 
 use crc32fast::Hasher;
 use morze_lsm::LsmEngine;
 use thiserror::Error;
 
 pub const MDBC_MAGIC: [u8; 4] = *b"MDBC";
-pub const MDBC_VERSION: u16 = 1;
+pub const MDBC_VERSION: u16 = 2;
 
 pub const FLAG_HAS_OUTBOX_ROWS: u16 = 1 << 0;
 pub const FLAG_DDL_BARRIER: u16 = 1 << 1;
@@ -18,9 +18,11 @@ const OP_TAG_PUT: u8 = 1;
 const OP_TAG_DELETE: u8 = 2;
 const OP_TAG_DROP_CF: u8 = 3;
 
-const HEADER_LEN: usize = 4 + 2 + 2 + 8 + 4; // 20 bytes
+// magic(4) + version(2) + flags(2) + request_id(8) + tx_seq(8) + rows_affected(8) + op_count(4)
+const HEADER_LEN: usize = 4 + 2 + 2 + 8 + 8 + 8 + 4; // 36 bytes
 const CRC_LEN: usize = 4;
 
+/// Owned WAL operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalOp {
     Put {
@@ -37,11 +39,49 @@ pub enum WalOp {
     },
 }
 
+/// Zero-copy WAL operation borrowing slices directly from an `MDBC` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalOpRef<'a> {
+    Put {
+        cf_id: u32,
+        key: &'a [u8],
+        val: &'a [u8],
+    },
+    Delete {
+        cf_id: u32,
+        key: &'a [u8],
+    },
+    DropCf {
+        cf_id: u32,
+    },
+}
+
+/// Owned `MDBC` v2 commit batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalBatch {
     pub flags: u16,
+    pub request_id: u64,
     pub tx_seq: u64,
+    pub rows_affected: u64,
     pub ops: Vec<WalOp>,
+}
+
+/// Zero-copy `MDBC` v2 commit batch borrowing key/value slices from the raw frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalBatchRef<'a> {
+    pub flags: u16,
+    pub request_id: u64,
+    pub tx_seq: u64,
+    pub rows_affected: u64,
+    pub ops: Vec<WalOpRef<'a>>,
+}
+
+/// Durable idempotency metadata extracted from an `MDBC` v2 header during replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DedupeEntry {
+    pub request_id: u64,
+    pub tx_seq: u64,
+    pub rows_affected: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +123,9 @@ pub fn encode_batch(batch: &WalBatch) -> Result<Vec<u8>, WalError> {
     out.extend_from_slice(&MDBC_MAGIC);
     out.extend_from_slice(&MDBC_VERSION.to_le_bytes());
     out.extend_from_slice(&batch.flags.to_le_bytes());
+    out.extend_from_slice(&batch.request_id.to_le_bytes());
     out.extend_from_slice(&batch.tx_seq.to_le_bytes());
+    out.extend_from_slice(&batch.rows_affected.to_le_bytes());
     out.extend_from_slice(&(batch.ops.len() as u32).to_le_bytes());
 
     for op in &batch.ops {
@@ -164,9 +206,9 @@ fn read_u64_le(buf: &[u8], pos: &mut usize) -> Result<u64, WalError> {
     Ok(v)
 }
 
-/// Validate magic, version, caps, lengths, and CRC32 before allocating any
-/// `Vec` for the decoded operations.
-pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
+/// Validate magic, version, caps, lengths, and CRC32 before allocating, then
+/// return a zero-copy [`WalBatchRef`] borrowing key/value slices from `frame`.
+pub fn decode_batch_ref(frame: &[u8]) -> Result<WalBatchRef<'_>, WalError> {
     if frame.len() < HEADER_LEN + CRC_LEN {
         return Err(WalError::Truncated);
     }
@@ -198,7 +240,9 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
         return Err(WalError::UnsupportedVersion(version));
     }
     let flags = read_u16_le(payload, &mut pos)?;
+    let request_id = read_u64_le(payload, &mut pos)?;
     let tx_seq = read_u64_le(payload, &mut pos)?;
+    let rows_affected = read_u64_le(payload, &mut pos)?;
     let op_count = read_u32_le(payload, &mut pos)?;
     if op_count > MAX_OP_COUNT {
         return Err(WalError::TooManyOps(op_count));
@@ -219,7 +263,10 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
                 if key_len > MAX_KEY_LEN {
                     return Err(WalError::KeyTooLarge(key_len));
                 }
-                if pos.checked_add(key_len as usize).is_none_or(|e| e > payload.len()) {
+                if pos
+                    .checked_add(key_len as usize)
+                    .is_none_or(|e| e > payload.len())
+                {
                     return Err(WalError::Truncated);
                 }
                 pos += key_len as usize;
@@ -227,7 +274,10 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
                 if val_len > MAX_VAL_LEN {
                     return Err(WalError::ValTooLarge(val_len));
                 }
-                if pos.checked_add(val_len as usize).is_none_or(|e| e > payload.len()) {
+                if pos
+                    .checked_add(val_len as usize)
+                    .is_none_or(|e| e > payload.len())
+                {
                     return Err(WalError::Truncated);
                 }
                 pos += val_len as usize;
@@ -237,7 +287,10 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
                 if key_len > MAX_KEY_LEN {
                     return Err(WalError::KeyTooLarge(key_len));
                 }
-                if pos.checked_add(key_len as usize).is_none_or(|e| e > payload.len()) {
+                if pos
+                    .checked_add(key_len as usize)
+                    .is_none_or(|e| e > payload.len())
+                {
                     return Err(WalError::Truncated);
                 }
                 pos += key_len as usize;
@@ -250,7 +303,7 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
         return Err(WalError::TrailingBytes(payload.len() - pos));
     }
 
-    // Pass 2: materialize validated ops.
+    // Pass 2: materialize borrowed op views (no key/value byte copies).
     pos = ops_start;
     let mut ops = Vec::with_capacity(op_count as usize);
     for _ in 0..op_count {
@@ -260,40 +313,78 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
         match tag {
             OP_TAG_PUT => {
                 let key_len = read_u32_le(payload, &mut pos)? as usize;
-                let key = payload[pos..pos + key_len].to_vec();
+                let key = &payload[pos..pos + key_len];
                 pos += key_len;
                 let val_len = read_u32_le(payload, &mut pos)? as usize;
-                let val = payload[pos..pos + val_len].to_vec();
+                let val = &payload[pos..pos + val_len];
                 pos += val_len;
-                ops.push(WalOp::Put { cf_id, key, val });
+                ops.push(WalOpRef::Put { cf_id, key, val });
             }
             OP_TAG_DELETE => {
                 let key_len = read_u32_le(payload, &mut pos)? as usize;
-                let key = payload[pos..pos + key_len].to_vec();
+                let key = &payload[pos..pos + key_len];
                 pos += key_len;
-                ops.push(WalOp::Delete { cf_id, key });
+                ops.push(WalOpRef::Delete { cf_id, key });
             }
             OP_TAG_DROP_CF => {
-                ops.push(WalOp::DropCf { cf_id });
+                ops.push(WalOpRef::DropCf { cf_id });
             }
             _ => unreachable!("validated in pass 1"),
         }
     }
 
-    Ok(WalBatch { flags, tx_seq, ops })
+    Ok(WalBatchRef {
+        flags,
+        request_id,
+        tx_seq,
+        rows_affected,
+        ops,
+    })
 }
 
-/// Replay `MDBC` frames into an [`LsmEngine`], skipping frames with
-/// `tx_seq <= checkpoint_lsn`.
+/// Validate and decode an `MDBC` v2 frame into an owned [`WalBatch`].
+pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
+    let borrowed = decode_batch_ref(frame)?;
+    let ops = borrowed
+        .ops
+        .into_iter()
+        .map(|op| match op {
+            WalOpRef::Put { cf_id, key, val } => WalOp::Put {
+                cf_id,
+                key: key.to_vec(),
+                val: val.to_vec(),
+            },
+            WalOpRef::Delete { cf_id, key } => WalOp::Delete {
+                cf_id,
+                key: key.to_vec(),
+            },
+            WalOpRef::DropCf { cf_id } => WalOp::DropCf { cf_id },
+        })
+        .collect();
+    Ok(WalBatch {
+        flags: borrowed.flags,
+        request_id: borrowed.request_id,
+        tx_seq: borrowed.tx_seq,
+        rows_affected: borrowed.rows_affected,
+        ops,
+    })
+}
+
+/// Replay `MDBC` v2 frames into an [`LsmEngine`], skipping frames with
+/// `tx_seq <= checkpoint_lsn`, and collect [`DedupeEntry`] records for all
+/// replayed frames whose `request_id != 0`.
+///
+/// Uses zero-copy [`decode_batch_ref`] so key/value bytes are only materialized
+/// once directly into the memtable.
 ///
 /// When `tolerate_corrupt_tail` is true, a single corrupt or truncated final
 /// frame is ignored (modeling crash recovery of an incomplete tail write).
-pub fn replay_frames_into_lsm(
+pub fn replay_frames_into_lsm_with_dedupe(
     engine: &mut LsmEngine,
     frames: &[&[u8]],
     checkpoint_lsn: u64,
     tolerate_corrupt_tail: bool,
-) -> Result<ReplaySummary, WalError> {
+) -> Result<(ReplaySummary, Vec<DedupeEntry>), WalError> {
     let mut summary = ReplaySummary {
         frames_replayed: 0,
         frames_skipped_checkpoint: 0,
@@ -301,10 +392,11 @@ pub fn replay_frames_into_lsm(
         last_tx_seq: checkpoint_lsn,
         truncated_tail_ignored: false,
     };
+    let mut dedupe = Vec::new();
 
     for (idx, frame) in frames.iter().enumerate() {
         let is_last = idx + 1 == frames.len();
-        let batch = match decode_batch(frame) {
+        let batch = match decode_batch_ref(frame) {
             Ok(batch) => batch,
             Err(_) if tolerate_corrupt_tail && is_last => {
                 summary.truncated_tail_ignored = true;
@@ -318,17 +410,24 @@ pub fn replay_frames_into_lsm(
         }
         for op in batch.ops {
             match op {
-                WalOp::Put { cf_id, key, val } => {
-                    engine.put_cf(cf_id, key, val, batch.tx_seq);
+                WalOpRef::Put { cf_id, key, val } => {
+                    engine.put_cf(cf_id, key.to_vec(), val.to_vec(), batch.tx_seq);
                 }
-                WalOp::Delete { cf_id, key } => {
-                    engine.delete_cf(cf_id, key, batch.tx_seq);
+                WalOpRef::Delete { cf_id, key } => {
+                    engine.delete_cf(cf_id, key.to_vec(), batch.tx_seq);
                 }
-                WalOp::DropCf { cf_id } => {
+                WalOpRef::DropCf { cf_id } => {
                     let _ = engine.drop_cf(cf_id);
                 }
             }
             summary.ops_applied += 1;
+        }
+        if batch.request_id != 0 {
+            dedupe.push(DedupeEntry {
+                request_id: batch.request_id,
+                tx_seq: batch.tx_seq,
+                rows_affected: batch.rows_affected,
+            });
         }
         summary.frames_replayed += 1;
         if batch.tx_seq > summary.last_tx_seq {
@@ -336,5 +435,18 @@ pub fn replay_frames_into_lsm(
         }
     }
 
+    Ok((summary, dedupe))
+}
+
+/// Replay `MDBC` v2 frames into an [`LsmEngine`], skipping frames with
+/// `tx_seq <= checkpoint_lsn`.
+pub fn replay_frames_into_lsm(
+    engine: &mut LsmEngine,
+    frames: &[&[u8]],
+    checkpoint_lsn: u64,
+    tolerate_corrupt_tail: bool,
+) -> Result<ReplaySummary, WalError> {
+    let (summary, _dedupe) =
+        replay_frames_into_lsm_with_dedupe(engine, frames, checkpoint_lsn, tolerate_corrupt_tail)?;
     Ok(summary)
 }

@@ -1,7 +1,8 @@
 //! `turso_core::storage::btree::CursorTrait` implementation backed by
 //! `morze-lsm` + `TxnOverlay`.
 
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use turso_core::types::{IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey, SeekOp, SeekResult};
 use turso_core::{
@@ -10,12 +11,24 @@ use turso_core::{
 
 type IOResultOr<T> = std::result::Result<IOResult<T>, Box<LimboError>>;
 
-use crate::engine::{EngineState, TableBinding};
+use crate::engine::{EngineState, LaneState, MutexState, StateAccess, TableBinding};
 use crate::memcmp::{decode_key, encode_col_into, encode_key_into, KeyCol, KeySpec, OwnedKeyCol};
 use crate::store::SstChunkStore;
 
-pub struct MorzeLsmCursor {
-    state: Arc<Mutex<EngineState>>,
+const PREFETCH_BATCH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefetchDir {
+    None,
+    Forward,
+    Backward,
+}
+
+/// Generic cursor implementation parameterized by [`StateAccess`] so both
+/// mutex-guarded [`MorzeLsmCursor`] and lock-free single-lane [`LaneLsmCursor`]
+/// share one code path.
+pub struct MorzeCursor<S: StateAccess> {
+    state: S,
     store: Arc<dyn SstChunkStore>,
     root_page: i64,
     binding: TableBinding,
@@ -27,11 +40,20 @@ pub struct MorzeLsmCursor {
     null_flag: bool,
     index_info: Option<Arc<IndexInfo>>,
     last_deleted_key: Option<Vec<u8>>,
+    prefetch: VecDeque<(Vec<u8>, Vec<u8>)>,
+    prefetch_dir: PrefetchDir,
+    prefetch_epoch: u64,
 }
 
-impl MorzeLsmCursor {
+/// Mutex-guarded cursor opened from [`crate::engine::MorzeRowEngine`].
+pub type MorzeLsmCursor = MorzeCursor<MutexState>;
+
+/// Lock-free single-lane cursor opened from [`crate::engine::LaneRowEngine`].
+pub type LaneLsmCursor = MorzeCursor<LaneState>;
+
+impl<S: StateAccess> MorzeCursor<S> {
     pub(crate) fn new(
-        state: Arc<Mutex<EngineState>>,
+        state: S,
         store: Arc<dyn SstChunkStore>,
         root_page: i64,
         binding: TableBinding,
@@ -50,7 +72,16 @@ impl MorzeLsmCursor {
             null_flag: false,
             index_info: None,
             last_deleted_key: None,
+            prefetch: VecDeque::new(),
+            prefetch_dir: PrefetchDir::None,
+            prefetch_epoch: 0,
         }
+    }
+
+    #[inline]
+    fn clear_prefetch(&mut self) {
+        self.prefetch.clear();
+        self.prefetch_dir = PrefetchDir::None;
     }
 
     fn set_current(&mut self, entry: Option<(Vec<u8>, Vec<u8>)>) {
@@ -113,176 +144,177 @@ impl MorzeLsmCursor {
     }
 
     fn seek_with_encoded_key(&mut self, seek_key: &[u8], op: SeekOp) -> Result<SeekResult> {
+        self.clear_prefetch();
         let is_prefix_match = |found: &[u8]| found.starts_with(seek_key);
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-
         let cf_id = self.binding.cf_id;
-        let result = match op {
-            SeekOp::GE { eq_only } => {
-                let found = guard.next_merged_ge(cf_id, &self.prefix, seek_key, self.store.as_ref())?;
-                match found {
-                    Some(entry) if !eq_only || is_prefix_match(&entry.0) => {
-                        drop(guard);
-                        self.set_current(Some(entry));
-                        SeekResult::Found
-                    }
-                    Some(entry) => {
-                        drop(guard);
-                        self.set_current(Some(entry));
-                        SeekResult::NotFound
-                    }
-                    None => {
-                        drop(guard);
-                        self.set_current(None);
-                        SeekResult::NotFound
-                    }
+        let prefix = &self.prefix;
+        let store = self.store.as_ref();
+
+        let (found, matched) = self.state.with_state_mut(|s| -> Result<_> {
+            match op {
+                SeekOp::GE { eq_only } => {
+                    let found = s.next_merged_ge(cf_id, prefix, seek_key, store)?;
+                    let matched = found
+                        .as_ref()
+                        .is_some_and(|e| !eq_only || is_prefix_match(&e.0));
+                    Ok((found, matched))
+                }
+                SeekOp::GT => {
+                    let start = if self.binding.is_index {
+                        EngineState::prefix_end(seek_key)
+                    } else {
+                        let mut gt = seek_key.to_vec();
+                        gt.push(0x00);
+                        Some(gt)
+                    };
+                    let found = match start {
+                        Some(st) => s.next_merged_ge(cf_id, prefix, &st, store)?,
+                        None => None,
+                    };
+                    let matched = found.is_some();
+                    Ok((found, matched))
+                }
+                SeekOp::LE { eq_only } => {
+                    let found = if self.binding.is_index {
+                        match EngineState::prefix_end(seek_key) {
+                            Some(end) => s.prev_merged_le(cf_id, prefix, &end, false, store)?,
+                            None => s.last_merged(cf_id, prefix, store)?,
+                        }
+                    } else {
+                        s.prev_merged_le(cf_id, prefix, seek_key, true, store)?
+                    };
+                    let matched = found
+                        .as_ref()
+                        .is_some_and(|e| !eq_only || is_prefix_match(&e.0));
+                    Ok((found, matched))
+                }
+                SeekOp::LT => {
+                    let found = s.prev_merged_le(cf_id, prefix, seek_key, false, store)?;
+                    let matched = found.is_some();
+                    Ok((found, matched))
                 }
             }
-            SeekOp::GT => {
-                let start = if self.binding.is_index {
-                    EngineState::prefix_end(seek_key)
-                } else {
-                    let mut gt = seek_key.to_vec();
-                    gt.push(0x00);
-                    Some(gt)
-                };
-                let found = match start {
-                    Some(s) => guard.next_merged_ge(cf_id, &self.prefix, &s, self.store.as_ref())?,
-                    None => None,
-                };
-                drop(guard);
-                match found {
-                    Some(entry) => {
-                        self.set_current(Some(entry));
-                        SeekResult::Found
-                    }
-                    None => {
-                        self.set_current(None);
-                        SeekResult::NotFound
-                    }
-                }
-            }
-            SeekOp::LE { eq_only } => {
-                let found = if self.binding.is_index {
-                    match EngineState::prefix_end(seek_key) {
-                        Some(end) => guard.prev_merged_le(
-                            cf_id,
-                            &self.prefix,
-                            &end,
-                            false,
-                            self.store.as_ref(),
-                        )?,
-                        None => guard.last_merged(cf_id, &self.prefix, self.store.as_ref())?,
-                    }
-                } else {
-                    guard.prev_merged_le(cf_id, &self.prefix, seek_key, true, self.store.as_ref())?
-                };
-                match found {
-                    Some(entry) if !eq_only || is_prefix_match(&entry.0) => {
-                        drop(guard);
-                        self.set_current(Some(entry));
-                        SeekResult::Found
-                    }
-                    Some(entry) => {
-                        drop(guard);
-                        self.set_current(Some(entry));
-                        SeekResult::NotFound
-                    }
-                    None => {
-                        drop(guard);
-                        self.set_current(None);
-                        SeekResult::NotFound
-                    }
-                }
-            }
-            SeekOp::LT => {
-                let found =
-                    guard.prev_merged_le(cf_id, &self.prefix, seek_key, false, self.store.as_ref())?;
-                drop(guard);
-                match found {
-                    Some(entry) => {
-                        self.set_current(Some(entry));
-                        SeekResult::Found
-                    }
-                    None => {
-                        self.set_current(None);
-                        SeekResult::NotFound
-                    }
-                }
-            }
-        };
-        Ok(result)
+        })??;
+
+        self.set_current(found);
+        Ok(if matched {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        })
     }
 }
 
-impl CursorTrait for MorzeLsmCursor {
+impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
     fn last(&mut self) -> IOResultOr<()> {
-        let entry = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            guard.last_merged(self.binding.cf_id, &self.prefix, self.store.as_ref())?
-        };
+        self.clear_prefetch();
+        let entry = self
+            .state
+            .with_state_mut(|s| s.last_merged(self.binding.cf_id, &self.prefix, self.store.as_ref()))??;
         self.set_current(entry);
         Ok(IOResult::Done(()))
     }
 
     fn next(&mut self) -> IOResultOr<()> {
-        let Some(cur_key) = self
+        if self.current_key.is_none() && self.last_deleted_key.is_none() {
+            return Ok(IOResult::Done(()));
+        }
+
+        if self.prefetch_dir == PrefetchDir::Forward {
+            let epoch = self.state.with_state(|s| s.mutation_epoch)?;
+            if epoch == self.prefetch_epoch {
+                if let Some(entry) = self.prefetch.pop_front() {
+                    self.set_current(Some(entry));
+                    return Ok(IOResult::Done(()));
+                }
+            } else {
+                self.clear_prefetch();
+            }
+        } else {
+            self.clear_prefetch();
+        }
+
+        let cur_key = self
             .current_key
             .as_deref()
             .or(self.last_deleted_key.as_deref())
-        else {
-            return Ok(IOResult::Done(()));
-        };
+            .expect("checked above");
         self.key_buf.clear();
         self.key_buf.extend_from_slice(cur_key);
         self.key_buf.push(0x00);
-        let entry = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            guard.next_merged_ge(
+
+        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
+        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+            s.fetch_merged_forward_batch(
                 self.binding.cf_id,
                 &self.prefix,
                 &self.key_buf,
+                PREFETCH_BATCH,
                 self.store.as_ref(),
-            )?
-        };
-        self.set_current(entry);
+                &mut batch,
+            )?;
+            Ok(s.mutation_epoch)
+        })??;
+
+        let mut iter = batch.into_iter();
+        let first = iter.next();
+        if first.is_some() {
+            self.prefetch.extend(iter);
+            self.prefetch_dir = PrefetchDir::Forward;
+            self.prefetch_epoch = epoch;
+        }
+        self.set_current(first);
         Ok(IOResult::Done(()))
     }
 
     fn prev(&mut self) -> IOResultOr<()> {
-        let Some(cur_key) = self
+        if self.current_key.is_none() && self.last_deleted_key.is_none() {
+            return Ok(IOResult::Done(()));
+        }
+
+        if self.prefetch_dir == PrefetchDir::Backward {
+            let epoch = self.state.with_state(|s| s.mutation_epoch)?;
+            if epoch == self.prefetch_epoch {
+                if let Some(entry) = self.prefetch.pop_front() {
+                    self.set_current(Some(entry));
+                    return Ok(IOResult::Done(()));
+                }
+            } else {
+                self.clear_prefetch();
+            }
+        } else {
+            self.clear_prefetch();
+        }
+
+        let cur_key = self
             .current_key
             .as_deref()
             .or(self.last_deleted_key.as_deref())
-        else {
-            return Ok(IOResult::Done(()));
-        };
+            .expect("checked above");
         self.key_buf.clear();
         self.key_buf.extend_from_slice(cur_key);
-        let entry = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            guard.prev_merged_le(
+
+        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
+        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+            s.fetch_merged_backward_batch(
                 self.binding.cf_id,
                 &self.prefix,
                 &self.key_buf,
-                false,
+                PREFETCH_BATCH,
                 self.store.as_ref(),
-            )?
-        };
-        self.set_current(entry);
+                &mut batch,
+            )?;
+            Ok(s.mutation_epoch)
+        })??;
+
+        let mut iter = batch.into_iter();
+        let first = iter.next();
+        if first.is_some() {
+            self.prefetch.extend(iter);
+            self.prefetch_dir = PrefetchDir::Backward;
+            self.prefetch_epoch = epoch;
+        }
+        self.set_current(first);
         Ok(IOResult::Done(()))
     }
 
@@ -341,6 +373,7 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
+        self.clear_prefetch();
         let val_bytes = match key {
             BTreeKey::TableRowId((rowid, maybe_rec)) => {
                 self.encode_rowid_key_into(*rowid);
@@ -354,31 +387,27 @@ impl CursorTrait for MorzeLsmCursor {
             }
         };
         let phys_key = self.key_buf.clone();
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            guard
-                .overlay
+        self.state.with_state_mut(|s| {
+            s.overlay
                 .put(self.binding.cf_id, phys_key.clone(), val_bytes.clone());
-        }
+            s.bump_epoch();
+        })?;
         self.set_current(Some((phys_key, val_bytes)));
         Ok(IOResult::Done(()))
     }
 
     fn delete(&mut self) -> IOResultOr<()> {
+        self.clear_prefetch();
         let Some(key) = self.current_key.take() else {
             return Ok(IOResult::Done(()));
         };
         self.cached_record = None;
         self.has_record = false;
         self.last_deleted_key = Some(key.clone());
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        guard.overlay.delete(self.binding.cf_id, key);
+        self.state.with_state_mut(|s| {
+            s.overlay.delete(self.binding.cf_id, key);
+            s.bump_epoch();
+        })?;
         Ok(IOResult::Done(()))
     }
 
@@ -403,12 +432,9 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn clear_btree(&mut self) -> IOResultOr<Option<usize>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        guard.clear_table_locked(self.root_page, self.store.as_ref())?;
-        drop(guard);
+        self.clear_prefetch();
+        self.state
+            .with_state_mut(|s| s.clear_table_locked(self.root_page, self.store.as_ref()))??;
         self.set_current(None);
         Ok(IOResult::Done(Some(0)))
     }
@@ -418,26 +444,9 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn count(&mut self) -> IOResultOr<usize> {
-        let mut guard = self
+        let count = self
             .state
-            .lock()
-            .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-        let mut count = 0usize;
-        let mut probe = self.prefix.clone();
-        loop {
-            let entry = guard.next_merged_ge(
-                self.binding.cf_id,
-                &self.prefix,
-                &probe,
-                self.store.as_ref(),
-            )?;
-            let Some((k, _)) = entry else {
-                break;
-            };
-            count += 1;
-            probe = k;
-            probe.push(0x00);
-        }
+            .with_state_mut(|s| s.count_merged(self.binding.cf_id, &self.prefix, self.store.as_ref()))??;
         Ok(IOResult::Done(count))
     }
 
@@ -451,38 +460,49 @@ impl CursorTrait for MorzeLsmCursor {
 
     fn set_root_page(&mut self, root_page: i64) {
         if self.root_page != root_page {
-            let new_binding = self.state.lock().ok().and_then(|mut guard| {
-                guard
-                    .get_or_register_binding(
+            let new_binding = self
+                .state
+                .with_state_mut(|s| {
+                    s.get_or_register_binding(
                         root_page,
                         self.binding.is_index,
                         self.binding.has_rowid,
                     )
-                    .ok()
-            });
+                })
+                .ok()
+                .and_then(|r| r.ok());
             if let Some(binding) = new_binding {
                 self.root_page = root_page;
                 self.prefix = binding.full_prefix();
                 self.binding = binding;
+                self.clear_prefetch();
                 self.set_current(None);
             }
         }
     }
 
     fn rewind(&mut self) -> IOResultOr<()> {
-        let entry = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            guard.next_merged_ge(
+        self.clear_prefetch();
+        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
+        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+            s.fetch_merged_forward_batch(
                 self.binding.cf_id,
                 &self.prefix,
                 &self.prefix,
+                PREFETCH_BATCH,
                 self.store.as_ref(),
-            )?
-        };
-        self.set_current(entry);
+                &mut batch,
+            )?;
+            Ok(s.mutation_epoch)
+        })??;
+        let mut iter = batch.into_iter();
+        let first = iter.next();
+        if first.is_some() {
+            self.prefetch.extend(iter);
+            self.prefetch_dir = PrefetchDir::Forward;
+            self.prefetch_epoch = epoch;
+        }
+        self.set_current(first);
         Ok(IOResult::Done(()))
     }
 
@@ -519,11 +539,13 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn get_pager(&self) -> Arc<Pager> {
-        let guard = self.state.lock().expect("row engine lock poisoned");
-        guard
-            .pager
-            .clone()
-            .expect("MorzeRowEngine pager not initialized")
+        self.state
+            .with_state(|s| {
+                s.pager
+                    .clone()
+                    .expect("MorzeRowEngine pager not initialized")
+            })
+            .expect("row engine state unavailable")
     }
 
     fn get_skip_advance(&self) -> bool {
@@ -531,6 +553,7 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn invalidate_btree_cache(&mut self) {
+        self.clear_prefetch();
         self.set_current(None);
     }
 }
