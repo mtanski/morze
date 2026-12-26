@@ -261,14 +261,9 @@ impl SstIndex {
         }
         let end = match next_prefix(prefix) {
             Some(upper) => {
-                let mut idx = start;
-                while idx < self.entries.len() {
-                    if idx > start && self.entries[idx - 1].last_key.as_slice() >= upper.as_slice() {
-                        break;
-                    }
-                    idx += 1;
-                }
-                idx
+                let first_ge = self.entries[start..]
+                    .partition_point(|e| e.last_key.as_slice() < upper.as_slice());
+                (start + first_ge + 1).min(self.entries.len())
             }
             None => self.entries.len(),
         };

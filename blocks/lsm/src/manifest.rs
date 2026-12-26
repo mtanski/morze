@@ -138,6 +138,15 @@ impl SstMeta {
         }
     }
 
+    /// Effective upper bound `(key, is_exclusive)` respecting `clamp_high`.
+    #[inline]
+    pub fn effective_max(&self) -> (&[u8], bool) {
+        match self.clamp_high.as_deref() {
+            Some(hi) if hi <= self.max_key.as_slice() => (hi, true),
+            _ => (self.max_key.as_slice(), false),
+        }
+    }
+
     /// Return `true` if the effective clamped range is empty.
     #[inline]
     pub fn is_empty_effective_range(&self) -> bool {
@@ -162,19 +171,52 @@ impl SstMeta {
 
     /// Return `true` if the effective clamped key range intersects `[other_min, other_max]`.
     pub fn overlaps_range(&self, other_min: &[u8], other_max: &[u8]) -> bool {
+        self.overlaps_range_bound(other_min, other_max, false)
+    }
+
+    /// Return `true` if the effective clamped range intersects `[other_min, other_max]`
+    /// (or `[other_min, other_max)` when `other_max_exclusive` is `true`).
+    pub fn overlaps_range_bound(
+        &self,
+        other_min: &[u8],
+        other_max: &[u8],
+        other_max_exclusive: bool,
+    ) -> bool {
         if self.is_empty_effective_range() {
             return false;
         }
-        let eff_min = self.effective_min();
-        if eff_min > other_max || self.max_key.as_slice() < other_min {
+        if other_max_exclusive && other_min >= other_max {
             return false;
         }
-        if let Some(hi) = self.clamp_high.as_deref() {
-            if other_min >= hi {
+        if !other_max_exclusive && other_min > other_max {
+            return false;
+        }
+        let eff_min = self.effective_min();
+        if other_max_exclusive {
+            if eff_min >= other_max {
                 return false;
             }
+        } else if eff_min > other_max {
+            return false;
+        }
+        let (eff_max, eff_max_excl) = self.effective_max();
+        if eff_max_excl {
+            if other_min >= eff_max {
+                return false;
+            }
+        } else if other_min > eff_max {
+            return false;
         }
         true
+    }
+
+    /// Return `true` if the effective clamped key range intersects `other`'s effective range.
+    pub fn overlaps_meta(&self, other: &SstMeta) -> bool {
+        if other.is_empty_effective_range() {
+            return false;
+        }
+        let (other_max, other_max_excl) = other.effective_max();
+        self.overlaps_range_bound(other.effective_min(), other_max, other_max_excl)
     }
 
     /// Return `true` if any key starting with `prefix` could lie within the effective range.

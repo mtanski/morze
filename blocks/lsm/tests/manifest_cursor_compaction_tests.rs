@@ -1036,3 +1036,41 @@ fn clamped_rewrite_no_resurrection_with_newer_l0_shadow() {
     assert_eq!(store.drive_get_cf(&mut left_engine, 0, b"k020"), None);
     assert_eq!(store.scan_all_forward(&mut left_engine, 0).len(), 19);
 }
+
+#[test]
+fn overlaps_range_bound_returns_false_for_empty_other_or_self() {
+    let sst = SstMeta {
+        sst_id: 1,
+        chunk_id: 1,
+        level: 0,
+        size_bytes: 100,
+        min_key: b"b".to_vec(),
+        max_key: b"f".to_vec(),
+        num_entries: 5,
+        footer_off: 0,
+        index_off: 0,
+        index_len: 0,
+        bloom_off: 0,
+        bloom_len: 0,
+        chunk_id_hi: 0,
+        clamp_low: None,
+        clamp_high: None,
+        shared: false,
+        tombstone_count: 0,
+    };
+
+    // Empty half-open range [d, d) and inverted [e, c) must never overlap.
+    assert!(!sst.overlaps_range_bound(b"d", b"d", true));
+    assert!(!sst.overlaps_range_bound(b"e", b"c", true));
+    // Inverted closed range [e, c] must never overlap.
+    assert!(!sst.overlaps_range_bound(b"e", b"c", false));
+    // Non-empty overlapping range still returns true.
+    assert!(sst.overlaps_range_bound(b"d", b"e", true));
+    assert!(sst.overlaps_range_bound(b"d", b"d", false));
+
+    // Empty effective self range must never overlap.
+    let mut empty_self = sst.clone();
+    empty_self.clamp_high = Some(b"b".to_vec());
+    assert!(empty_self.is_empty_effective_range());
+    assert!(!empty_self.overlaps_range_bound(b"a", b"z", false));
+}

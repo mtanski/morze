@@ -527,10 +527,20 @@ impl LsmEngine {
                 actual: bytes.len(),
             });
         }
-        let idx_rel = (meta.index_off - region_off) as usize;
-        let idx_end = idx_rel + meta.index_len as usize;
-        let bloom_rel = (meta.bloom_off - region_off) as usize;
-        let bloom_end = bloom_rel + meta.bloom_len as usize;
+        let idx_rel = meta
+            .index_off
+            .checked_sub(region_off)
+            .ok_or(LsmError::Sst(SstError::Truncated))? as usize;
+        let idx_end = idx_rel
+            .checked_add(meta.index_len as usize)
+            .ok_or(LsmError::Sst(SstError::Truncated))?;
+        let bloom_rel = meta
+            .bloom_off
+            .checked_sub(region_off)
+            .ok_or(LsmError::Sst(SstError::Truncated))? as usize;
+        let bloom_end = bloom_rel
+            .checked_add(meta.bloom_len as usize)
+            .ok_or(LsmError::Sst(SstError::Truncated))?;
         if idx_end > bytes.len() || bloom_end > bytes.len() {
             return Err(LsmError::Sst(SstError::Truncated));
         }
@@ -847,14 +857,15 @@ impl LsmEngine {
         // Priority 1: L0 -> L1 when L0 reaches the trigger count.
         if levels[0].len() >= self.config.l0_compaction_trigger {
             let mut inputs: Vec<SstMeta> = levels[0].clone();
-            let (min_k, max_k) = range_of(&inputs)?;
+            let (min_k, max_k, max_excl) = range_of(&inputs)?;
             for meta in &levels[1] {
-                if meta.overlaps_range(&min_k, &max_k) {
+                if meta.overlaps_range_bound(&min_k, &max_k, max_excl) {
                     inputs.push(meta.clone());
                 }
             }
-            let (full_min, full_max) = range_of(&inputs)?;
-            let is_bottom_level = !has_overlap_below(levels, 1, &full_min, &full_max);
+            let (full_min, full_max, full_max_excl) = range_of(&inputs)?;
+            let is_bottom_level =
+                !has_overlap_below(levels, 1, &full_min, &full_max, full_max_excl);
             return Some(CompactionJob {
                 source_level: 0,
                 target_level: 1,
@@ -873,12 +884,13 @@ impl LsmEngine {
                 let seed = levels[level][0].clone();
                 let mut inputs = vec![seed.clone()];
                 for meta in &levels[level + 1] {
-                    if meta.overlaps_range(&seed.min_key, &seed.max_key) {
+                    if meta.overlaps_meta(&seed) {
                         inputs.push(meta.clone());
                     }
                 }
-                let (full_min, full_max) = range_of(&inputs)?;
-                let is_bottom_level = !has_overlap_below(levels, level + 1, &full_min, &full_max);
+                let (full_min, full_max, full_max_excl) = range_of(&inputs)?;
+                let is_bottom_level =
+                    !has_overlap_below(levels, level + 1, &full_min, &full_max, full_max_excl);
                 return Some(CompactionJob {
                     source_level: level,
                     target_level: level + 1,
@@ -905,22 +917,27 @@ impl LsmEngine {
                                     inputs.push(other.clone());
                                 }
                             }
-                            let (min_k, max_k) = range_of(&inputs)?;
+                            let (min_k, max_k, max_excl) = range_of(&inputs)?;
                             for other in &levels[target_level] {
-                                if other.overlaps_range(&min_k, &max_k) {
+                                if other.overlaps_range_bound(&min_k, &max_k, max_excl) {
                                     inputs.push(other.clone());
                                 }
                             }
                         } else if target_level != lvl_idx {
                             for other in &levels[target_level] {
-                                if other.overlaps_range(meta.effective_min(), &meta.max_key) {
+                                if other.overlaps_meta(meta) {
                                     inputs.push(other.clone());
                                 }
                             }
                         }
-                        let (full_min, full_max) = range_of(&inputs)?;
-                        let is_bottom_level =
-                            !has_overlap_below(levels, target_level, &full_min, &full_max);
+                        let (full_min, full_max, full_max_excl) = range_of(&inputs)?;
+                        let is_bottom_level = !has_overlap_below(
+                            levels,
+                            target_level,
+                            &full_min,
+                            &full_max,
+                            full_max_excl,
+                        );
                         return Some(CompactionJob {
                             source_level: lvl_idx,
                             target_level,
@@ -955,15 +972,15 @@ impl LsmEngine {
                             return None;
                         }
                         let mut inputs: Vec<SstMeta> = levels[0].clone();
-                        let (min_k, max_k) = range_of(&inputs)?;
+                        let (min_k, max_k, max_excl) = range_of(&inputs)?;
                         for other in &levels[1] {
-                            if other.overlaps_range(&min_k, &max_k) {
+                            if other.overlaps_range_bound(&min_k, &max_k, max_excl) {
                                 inputs.push(other.clone());
                             }
                         }
-                        let (full_min, full_max) = range_of(&inputs)?;
+                        let (full_min, full_max, full_max_excl) = range_of(&inputs)?;
                         let is_bottom_level =
-                            !has_overlap_below(levels, 1, &full_min, &full_max);
+                            !has_overlap_below(levels, 1, &full_min, &full_max, full_max_excl);
                         return Some(CompactionJob {
                             source_level: 0,
                             target_level: 1,
@@ -971,8 +988,10 @@ impl LsmEngine {
                             is_bottom_level,
                         });
                     }
-                    let (min_k, max_k) = (meta.effective_min().to_vec(), meta.max_key.clone());
-                    let is_bottom_level = !has_overlap_below(levels, lvl_idx, &min_k, &max_k);
+                    let min_k = meta.effective_min();
+                    let (max_k, max_excl) = meta.effective_max();
+                    let is_bottom_level =
+                        !has_overlap_below(levels, lvl_idx, min_k, max_k, max_excl);
                     return Some(CompactionJob {
                         source_level: lvl_idx,
                         target_level: lvl_idx,
@@ -1459,29 +1478,50 @@ fn has_overlap_below(
     level: usize,
     min_key: &[u8],
     max_key: &[u8],
+    max_exclusive: bool,
 ) -> bool {
     for deeper in levels.iter().skip(level + 1) {
-        if deeper.iter().any(|m| m.overlaps_range(min_key, max_key)) {
+        if deeper
+            .iter()
+            .any(|m| m.overlaps_range_bound(min_key, max_key, max_exclusive))
+        {
             return true;
         }
     }
     false
 }
 
-fn range_of(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let first = ssts.first()?;
+fn range_of(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    let mut iter = ssts.iter().filter(|m| !m.is_empty_effective_range());
+    let first = match iter.next() {
+        Some(m) => m,
+        None => {
+            let f = ssts.first()?;
+            let (max_k, max_excl) = f.effective_max();
+            return Some((f.effective_min().to_vec(), max_k.to_vec(), max_excl));
+        }
+    };
     let mut min_k = first.effective_min();
-    let mut max_k = first.max_key.as_slice();
-    for meta in ssts.iter().skip(1) {
+    let (mut max_k, mut max_excl) = first.effective_max();
+    for meta in iter {
         let em = meta.effective_min();
         if em < min_k {
             min_k = em;
         }
-        if meta.max_key.as_slice() > max_k {
-            max_k = meta.max_key.as_slice();
+        let (eh, eh_excl) = meta.effective_max();
+        match eh.cmp(max_k) {
+            Ordering::Greater => {
+                max_k = eh;
+                max_excl = eh_excl;
+            }
+            Ordering::Equal => {
+                // If either SST includes the boundary key, the union is inclusive.
+                max_excl = max_excl && eh_excl;
+            }
+            Ordering::Less => {}
         }
     }
-    Some((min_k.to_vec(), max_k.to_vec()))
+    Some((min_k.to_vec(), max_k.to_vec(), max_excl))
 }
 
 fn key_to_u64_prefix(key: &[u8], common_prefix_len: usize) -> u64 {
