@@ -115,7 +115,9 @@ struct OpState {
     not_found_error: Option<(u16, String)>,
     versioned_reads: Vec<((u64, u32), Bytes)>,
     range_best: Option<Bytes>,
+    range_best_from_winner: bool,
     range_probe_best: Option<((u64, u32), usize, usize)>,
+    range_probe_winners: Vec<usize>,
     ec_shards: Vec<Option<Vec<u8>>>,
 }
 
@@ -259,7 +261,7 @@ impl OpState {
         }
     }
 
-    fn apply_ok_reply(&mut self, body: Bytes) {
+    fn apply_ok_reply(&mut self, slot_idx: usize, body: Bytes) {
         match self.kind {
             OpKind::AppendReplicated | OpKind::SealReplicated => match decode_u64_reply(&body) {
                 Ok(len) => {
@@ -298,13 +300,18 @@ impl OpState {
                         .map(|(_, data)| data.clone());
                     self.range_best = best;
                 } else {
-                    let replace = self
-                        .range_best
-                        .as_ref()
-                        .map(|b| body.len() > b.len())
-                        .unwrap_or(true);
+                    let from_winner = self.range_probe_winners.contains(&slot_idx);
+                    let replace = match self.range_best.as_ref() {
+                        None => true,
+                        Some(b) => {
+                            (from_winner && !self.range_best_from_winner)
+                                || (from_winner == self.range_best_from_winner
+                                    && body.len() > b.len())
+                        }
+                    };
                     if replace {
                         self.range_best = Some(body);
+                        self.range_best_from_winner = from_winner;
                     }
                     self.acked += 1;
                 }
@@ -312,13 +319,23 @@ impl OpState {
             OpKind::GetRangeProbe { .. } => {
                 let (ver, hdr_len) = decode_versioned_offset(&body);
                 let data_len = body.len().saturating_sub(hdr_len);
-                let key = (ver, hdr_len, data_len);
-                let replace = self
-                    .range_probe_best
-                    .map(|(v, h, d)| (ver, data_len) > (v, d) || (v == ver && d == data_len && hdr_len > h))
-                    .unwrap_or(true);
-                if replace {
-                    self.range_probe_best = Some(key);
+                let candidate = (ver, data_len, hdr_len);
+                match self.range_probe_best {
+                    None => {
+                        self.range_probe_best = Some((ver, hdr_len, data_len));
+                        self.range_probe_winners.clear();
+                        self.range_probe_winners.push(slot_idx);
+                    }
+                    Some((bv, bh, bd)) => {
+                        let best = (bv, bd, bh);
+                        if candidate > best {
+                            self.range_probe_best = Some((ver, hdr_len, data_len));
+                            self.range_probe_winners.clear();
+                            self.range_probe_winners.push(slot_idx);
+                        } else if ver == bv && hdr_len == bh {
+                            self.range_probe_winners.push(slot_idx);
+                        }
+                    }
                 }
                 self.acked += 1;
             }
@@ -420,6 +437,7 @@ pub struct AsyncSnodeClient {
     mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
     peers: HashMap<SessionKey, PeerState>,
     ops: HashMap<AsyncSnodeOpId, OpState>,
+    immediate_completions: Vec<AsyncSnodeCompletion>,
     timeout_ms: u64,
     port_per_lane: bool,
     write_seq: u32,
@@ -467,6 +485,7 @@ impl AsyncSnodeClient {
             mux_bearers: HashMap::new(),
             peers: HashMap::new(),
             ops: HashMap::new(),
+            immediate_completions: Vec::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             port_per_lane: false,
             write_seq: initial_write_seq(),
@@ -520,7 +539,7 @@ impl AsyncSnodeClient {
 
     /// Number of currently in-flight operations.
     pub fn in_flight(&self) -> usize {
-        self.ops.len()
+        self.ops.len() + self.immediate_completions.len()
     }
 
     /// Number of shared `BatchIoUring` bearers currently bound by this client.
@@ -700,7 +719,9 @@ impl AsyncSnodeClient {
                 not_found_error: None,
                 versioned_reads: Vec::new(),
                 range_best: None,
+                range_best_from_winner: false,
                 range_probe_best: None,
+                range_probe_winners: Vec::new(),
                 ec_shards: Vec::new(),
             },
         );
@@ -723,26 +744,18 @@ impl AsyncSnodeClient {
         prot: &ProtectionSpec,
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        if len == 0 {
+            let op_id = self.next_op_id;
+            self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+            self.immediate_completions.push(AsyncSnodeCompletion {
+                op_id,
+                outcome: AsyncSnodeOutcome::GetOk { data: Vec::new() },
+            });
+            return Ok(op_id);
+        }
         let need = read_quorum(prot);
         let full_n = full_replica_count(prot);
         let mut payload = Vec::with_capacity(32);
-        if len == 0 {
-            write_get_range_payload(&mut payload, pool_id, chunk_id, 0, 0);
-            return self.submit_uniform_op(
-                pool_id,
-                chunk_id,
-                prot,
-                OpKind::GetRangeReplicated {
-                    strip_header: false,
-                    max_len: 0,
-                },
-                OP_POOL_GET_RANGE,
-                need,
-                full_n,
-                payload,
-                now_ms,
-            );
-        }
         if offset == 0 {
             let fetch_len = len.saturating_add(VERSION_HEADER_LEN as u32);
             write_get_range_payload(&mut payload, pool_id, chunk_id, 0, fetch_len);
@@ -936,6 +949,9 @@ impl AsyncSnodeClient {
     /// Poll all active peer sessions once without sleeping, appending any
     /// completed operations into the caller-provided reusable buffer `out`.
     pub fn poll_into(&mut self, now_ms: u64, out: &mut Vec<AsyncSnodeCompletion>) {
+        if !self.immediate_completions.is_empty() {
+            out.append(&mut self.immediate_completions);
+        }
         self.peer_keys_scratch.clear();
         self.peer_keys_scratch.extend(self.peers.keys().copied());
         self.evict_scratch.clear();
@@ -1212,7 +1228,9 @@ impl AsyncSnodeClient {
                 not_found_error: None,
                 versioned_reads: Vec::new(),
                 range_best: None,
+                range_best_from_winner: false,
                 range_probe_best: None,
+                range_probe_winners: Vec::new(),
                 ec_shards,
             },
         );
@@ -1395,7 +1413,7 @@ impl AsyncSnodeClient {
                         op.slots[slot_idx].state = SlotState::Done;
                         op.remaining = op.remaining.saturating_sub(1);
                         let body = std::mem::take(&mut op.slots[slot_idx].stream_buf);
-                        op.apply_ok_reply(Bytes::from(body));
+                        op.apply_ok_reply(slot_idx, Bytes::from(body));
                     }
                 }
                 self.maybe_finish_op(op_id, now_ms, out);
@@ -1434,7 +1452,7 @@ impl AsyncSnodeClient {
             op.remaining = op.remaining.saturating_sub(1);
             match reply {
                 Reply::Ok { body } => {
-                    op.apply_ok_reply(body);
+                    op.apply_ok_reply(slot_idx, body);
                 }
                 Reply::Err { code, message } => {
                     op.record_rpc_error(code, message);
@@ -1524,6 +1542,7 @@ impl AsyncSnodeClient {
                 op.acked = 0;
                 op.remaining = 0;
                 op.range_best = None;
+                op.range_best_from_winner = false;
                 op.range_probe_best = None;
                 op.versioned_reads.clear();
                 for (slot_idx, slot) in op.slots.iter_mut().enumerate() {
@@ -1610,14 +1629,16 @@ mod tests {
             not_found_error: None,
             versioned_reads: Vec::new(),
             range_best: None,
+            range_best_from_winner: false,
             range_probe_best: None,
+            range_probe_winners: Vec::new(),
             ec_shards: vec![None; codec.total_shards()],
         };
 
         // Group 0 for ULRC(4,2,1) is [0, 1, 4, 5]: 4 shards that XOR to 0 (rank 3 < 4).
         for idx in [0usize, 1, 4, 5] {
             op.remaining -= 1;
-            op.apply_ok_reply(Bytes::from(encoded[idx].clone()));
+            op.apply_ok_reply(idx, Bytes::from(encoded[idx].clone()));
         }
         assert_eq!(op.acked, 4);
         assert!(
@@ -1627,10 +1648,91 @@ mod tests {
 
         // Once shard 2 arrives (group 1), rank becomes 4 and GetUlrc finishes cleanly.
         op.remaining -= 1;
-        op.apply_ok_reply(Bytes::from(encoded[2].clone()));
+        op.apply_ok_reply(2, Bytes::from(encoded[2].clone()));
         match op.take_terminal(100, 5_000) {
             Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, payload),
             other => panic!("expected GetOk, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_range_phase2_prefers_phase1_winning_versioned_slot() {
+        let mut op = OpState {
+            kind: OpKind::GetRangeProbe {
+                pool_id: 1,
+                chunk_id: 42,
+                offset: 4,
+                len: 16,
+            },
+            op_code: OP_POOL_GET_RANGE,
+            chunk_id: 42,
+            epoch: 1,
+            need: 2,
+            full_n: 2,
+            target_count: 2,
+            deadline_ms: 10_000,
+            shared_payload: Vec::new(),
+            slots: Vec::new(),
+            acked: 0,
+            remaining: 2,
+            max_len: 0,
+            degraded: false,
+            last_error: String::new(),
+            last_status_code: None,
+            priority_rpc_error: None,
+            not_found_error: None,
+            versioned_reads: Vec::new(),
+            range_best: None,
+            range_best_from_winner: false,
+            range_probe_best: None,
+            range_probe_winners: Vec::new(),
+            ec_shards: Vec::new(),
+        };
+
+        // Phase 1: slot 0 is unversioned and longer; slot 1 is versioned (newer) and shorter.
+        let unversioned_probe = Bytes::from_static(b"unversioned-long-probe");
+        let versioned_probe = Bytes::from(crate::encode_versioned_data(2, 1, b"new"));
+        op.apply_ok_reply(0, unversioned_probe);
+        op.apply_ok_reply(1, versioned_probe);
+        assert_eq!(op.range_probe_winners, vec![1]);
+
+        // Transition to Phase 2 keeping `range_probe_winners`.
+        op.kind = OpKind::GetRangeReplicated {
+            strip_header: false,
+            max_len: 16,
+        };
+        op.acked = 0;
+        op.remaining = 2;
+        op.range_best = None;
+        op.range_best_from_winner = false;
+        op.range_probe_best = None;
+
+        // Slot 0 (stale) arrives first with a longer body, then slot 1 (winner) with shorter.
+        op.apply_ok_reply(0, Bytes::from_static(b"stale-longer-body"));
+        op.apply_ok_reply(1, Bytes::from_static(b"short"));
+        match op.take_terminal(100, 5_000) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, b"short"),
+            other => panic!("expected GetOk(short), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_flight_tracks_zero_len_get_range_until_polled() {
+        let mut client = AsyncSnodeClient::from_map(ClusterMap::new(1));
+        assert_eq!(client.in_flight(), 0);
+        let prot = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let op_id = client
+            .submit_get_range_replicated(1, 42, 0, 0, &prot, 100)
+            .expect("zero-len get_range succeeds immediately");
+        assert_eq!(client.in_flight(), 1);
+        let mut out = Vec::new();
+        client.poll_into(100, &mut out);
+        assert_eq!(client.in_flight(), 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].op_id, op_id);
+        match &out[0].outcome {
+            AsyncSnodeOutcome::GetOk { data } => assert!(data.is_empty()),
+            other => panic!("expected empty GetOk, got {other:?}"),
         }
     }
 }

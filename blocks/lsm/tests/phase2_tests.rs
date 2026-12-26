@@ -1068,11 +1068,11 @@ fn zstd_disabled_feature_fallback_and_decode_error() {
         Ok(CompressionCodec::Zstd)
     );
 
-    // Encoding with Zstd without the feature enabled falls back cleanly to None.
+    // Encoding with Zstd without the feature enabled falls back cleanly to Lz4.
     let entries = vec![(b"k".to_vec(), ValueEntry::Put(vec![b'a'; 256]))];
     let mut encoded = Vec::new();
     SstBlock::encode_into_compressed(&entries, CompressionCodec::Zstd, &mut encoded);
-    assert_eq!(encoded[0], CompressionCodec::None as u8);
+    assert_eq!(encoded[0], CompressionCodec::Lz4 as u8);
     assert_eq!(SstBlock::decode(&encoded).unwrap().to_entries(), entries);
 
     // Decoding tag 2 without the feature enabled returns InvalidEncoding.
@@ -1080,5 +1080,21 @@ fn zstd_disabled_feature_fallback_and_decode_error() {
     assert!(matches!(
         SstBlock::decode(&framed),
         Err(SstError::InvalidEncoding("zstd feature not enabled"))
+    ));
+}
+
+#[test]
+fn lz4_all_zero_64k_round_trip_and_ratio_limit() {
+    let entries = vec![(b"zero".to_vec(), ValueEntry::Put(vec![0u8; 64 * 1024]))];
+    let mut encoded = Vec::new();
+    SstBlock::encode_into_compressed(&entries, CompressionCodec::Lz4, &mut encoded);
+    assert_eq!(encoded[0], CompressionCodec::Lz4 as u8);
+    assert_eq!(SstBlock::decode(&encoded).unwrap().to_entries(), entries);
+
+    // Forged header claiming 64 MiB uncompressed from a 1-byte body is rejected.
+    let forged = wrap_framed(CompressionCodec::Lz4 as u8, 64 * 1024 * 1024, &[0u8]);
+    assert!(matches!(
+        SstBlock::decode(&forged),
+        Err(SstError::InvalidEncoding("lz4 uncompressed size exceeds ratio limit"))
     ));
 }

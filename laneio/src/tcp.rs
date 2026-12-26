@@ -268,6 +268,7 @@ impl TcpSource {
             self.scratch
                 .extend(cq.map(|cqe| (cqe.user_data(), cqe.result())));
         });
+        ring.cqes_add(self.scratch.len() as u64);
         for (ud, result) in self.scratch.drain(..) {
             if domain_of(ud) == DOMAIN_TCP {
                 out.push(TcpCompletion {

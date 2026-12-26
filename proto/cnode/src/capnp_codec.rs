@@ -163,7 +163,7 @@ impl GetMapResp {
             cp::get_map_resp::Unchanged(()) => GetMapBody::Unchanged,
             cp::get_map_resp::Deltas(list) => {
                 let list = list.map_err(|e| capnp_err(e.to_string()))?;
-                let mut deltas = Vec::with_capacity(list.len() as usize);
+                let mut deltas = Vec::with_capacity((list.len() as usize).min(4096));
                 for d in list.iter() {
                     deltas.push(read_map_delta(d)?);
                 }
@@ -301,7 +301,7 @@ impl KvListResp {
         let has_more = root.get_has_more();
         let next_cursor = read_text(root.get_next_cursor())?;
         let list = root.get_entries().map_err(|e| capnp_err(e.to_string()))?;
-        let mut entries = Vec::with_capacity(list.len() as usize);
+        let mut entries = Vec::with_capacity((list.len() as usize).min(4096));
         for e in list.iter() {
             entries.push(read_kv_entry(e)?);
         }
@@ -428,7 +428,7 @@ impl LeaseListResp {
         let has_more = root.get_has_more();
         let next_cursor = read_text(root.get_next_cursor())?;
         let list = root.get_records().map_err(|e| capnp_err(e.to_string()))?;
-        let mut records = Vec::with_capacity(list.len() as usize);
+        let mut records = Vec::with_capacity((list.len() as usize).min(4096));
         for r in list.iter() {
             records.push(read_lease_record(r)?);
         }
@@ -522,7 +522,7 @@ fn write_failure_domain(
 fn read_failure_domain(
     list: capnp::struct_list::Reader<'_, cp::failure_domain_entry::Owned>,
 ) -> Result<FailureDomain, MapError> {
-    let mut out = Vec::with_capacity(list.len() as usize);
+    let mut out = Vec::with_capacity((list.len() as usize).min(4096));
     for entry in list.iter() {
         out.push((read_text(entry.get_key())?, read_text(entry.get_value())?));
     }
@@ -713,7 +713,7 @@ fn read_policy(r: cp::pool_policy::Reader<'_>) -> Result<PoolPolicy, MapError> {
     let ap_list = r
         .get_allowed_protections()
         .map_err(|e| capnp_err(e.to_string()))?;
-    let mut allowed_protections = Vec::with_capacity(ap_list.len() as usize);
+    let mut allowed_protections = Vec::with_capacity((ap_list.len() as usize).min(4096));
     for ap in ap_list.iter() {
         allowed_protections.push(read_protection(ap)?);
     }
@@ -725,7 +725,7 @@ fn read_policy(r: cp::pool_policy::Reader<'_>) -> Result<PoolPolicy, MapError> {
     let dc_list = r
         .get_domain_constraints()
         .map_err(|e| capnp_err(e.to_string()))?;
-    let mut domain_constraints = Vec::with_capacity(dc_list.len() as usize);
+    let mut domain_constraints = Vec::with_capacity((dc_list.len() as usize).min(4096));
     for dc in dc_list.iter() {
         domain_constraints.push(DomainConstraint {
             dimension: read_text(dc.get_dimension())?,
@@ -920,7 +920,7 @@ fn read_map_delta(r: cp::map_delta::Reader<'_>) -> Result<MapDelta, MapError> {
         .iter()
     {
         let dlist = ov.get_devices().map_err(|e| capnp_err(e.to_string()))?;
-        let mut devs = Vec::with_capacity(dlist.len() as usize);
+        let mut devs = Vec::with_capacity((dlist.len() as usize).min(4096));
         for d in dlist.iter() {
             devs.push(d);
         }
@@ -1007,7 +1007,7 @@ fn read_cluster_map(r: cp::cluster_map::Reader<'_>) -> Result<ClusterMap, MapErr
         .iter()
     {
         let dlist = ov.get_devices().map_err(|e| capnp_err(e.to_string()))?;
-        let mut devs = Vec::with_capacity(dlist.len() as usize);
+        let mut devs = Vec::with_capacity((dlist.len() as usize).min(4096));
         for d in dlist.iter() {
             devs.push(d);
         }
@@ -1187,7 +1187,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
                     .map_err(|e| capnp_err(e.to_string()))?,
             )?;
             let dlist = c.get_devices().map_err(|e| capnp_err(e.to_string()))?;
-            let mut devices = Vec::with_capacity(dlist.len() as usize);
+            let mut devices = Vec::with_capacity((dlist.len() as usize).min(4096));
             for d in dlist.iter() {
                 devices.push(read_device(d)?);
             }
@@ -1201,7 +1201,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
         }
         cp::cnode_command::Heartbeat(c) => {
             let ulist = c.get_device_used().map_err(|e| capnp_err(e.to_string()))?;
-            let mut device_used = Vec::with_capacity(ulist.len() as usize);
+            let mut device_used = Vec::with_capacity((ulist.len() as usize).min(4096));
             for u in ulist.iter() {
                 device_used.push((u.get_device_id(), u.get_used_bytes()));
             }
@@ -1229,7 +1229,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
         },
         cp::cnode_command::SetActingOverride(c) => {
             let dlist = c.get_devices().map_err(|e| capnp_err(e.to_string()))?;
-            let mut devices = Vec::with_capacity(dlist.len() as usize);
+            let mut devices = Vec::with_capacity((dlist.len() as usize).min(4096));
             for d in dlist.iter() {
                 devices.push(d);
             }
@@ -1256,7 +1256,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
         },
         cp::cnode_command::KvTxn(c) => {
             let clist = c.get_compares().map_err(|e| capnp_err(e.to_string()))?;
-            let mut compares = Vec::with_capacity(clist.len() as usize);
+            let mut compares = Vec::with_capacity((clist.len() as usize).min(4096));
             for cmp in clist.iter() {
                 compares.push(match cmp.which().map_err(|e| capnp_err(e.to_string()))? {
                     cp::kv_compare::Exists(k) => KvCompare::Exists(read_text(k)?),
@@ -1272,7 +1272,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
                 });
             }
             let olist = c.get_ops().map_err(|e| capnp_err(e.to_string()))?;
-            let mut ops = Vec::with_capacity(olist.len() as usize);
+            let mut ops = Vec::with_capacity((olist.len() as usize).min(4096));
             for op in olist.iter() {
                 ops.push(match op.which().map_err(|e| capnp_err(e.to_string()))? {
                     cp::kv_op::Put(p) => {

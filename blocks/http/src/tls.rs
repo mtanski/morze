@@ -134,6 +134,12 @@ pub fn certs_from_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsErr
 
 /// Parse a PEM-encoded private key (PKCS#8, PKCS#1 RSA, or SEC1 EC).
 pub fn private_key_from_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsError> {
+    if pem.len() > MAX_PEM_BYTES {
+        return Err(TlsError::InvalidPrivateKey(format!(
+            "pem input length {} exceeds max {MAX_PEM_BYTES}",
+            pem.len()
+        )));
+    }
     PrivateKeyDer::from_pem_slice(pem).map_err(|e| TlsError::InvalidPrivateKey(e.to_string()))
 }
 
@@ -307,8 +313,10 @@ impl CiphertextTracker {
         }
     }
 
-    fn on_process_packets(&mut self) {
-        self.buffered_ciphertext = self.incomplete_bytes;
+    fn on_process_packets(&mut self, peer_has_closed: bool) {
+        if !peer_has_closed {
+            self.buffered_ciphertext = self.incomplete_bytes;
+        }
     }
 }
 
@@ -344,12 +352,13 @@ fn process_packets_inner<S: SideData>(
     tracker: &mut CiphertextTracker,
     last_io_state: &mut TlsIoState,
 ) -> Result<(), TlsError> {
-    tracker.on_process_packets();
     let state = conn.process_new_packets()?;
+    let peer_has_closed = last_io_state.peer_has_closed || state.peer_has_closed();
+    tracker.on_process_packets(peer_has_closed);
     *last_io_state = TlsIoState {
         plaintext_bytes_to_read: state.plaintext_bytes_to_read(),
         tls_bytes_to_write: state.tls_bytes_to_write(),
-        peer_has_closed: last_io_state.peer_has_closed || state.peer_has_closed(),
+        peer_has_closed,
     };
     Ok(())
 }
@@ -376,6 +385,8 @@ fn drain_plaintext_inner<S: SideData>(
             Ok(n) => {
                 out.extend_from_slice(&scratch[..n]);
                 total += n;
+                last_io_state.plaintext_bytes_to_read =
+                    last_io_state.plaintext_bytes_to_read.saturating_sub(n);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {

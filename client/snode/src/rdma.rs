@@ -19,7 +19,7 @@ const CLIENT_BIDIR_MR_ACCESS: u32 = MR_ACCESS_REMOTE_WRITE | MR_ACCESS_REMOTE_RE
 use morze_client_core::{poll_call, RpcCallError};
 
 use crate::{
-    decode_u64_reply, open_session, read_quorum, write_quorum, SessionKey, SnodeClient,
+    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
 };
 

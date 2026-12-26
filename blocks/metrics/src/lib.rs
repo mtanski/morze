@@ -213,16 +213,34 @@ impl LocalHistogram {
     }
 }
 
+/// How a gauge is aggregated across lanes when `per_lane` is `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GaugeAgg {
+    #[default]
+    Sum,
+    Max,
+}
+
 /// Metadata definition for a counter, gauge, or histogram metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetricDef {
     pub name: &'static str,
     pub help: &'static str,
+    pub agg: GaugeAgg,
 }
 
 impl MetricDef {
     pub const fn new(name: &'static str, help: &'static str) -> Self {
-        Self { name, help }
+        Self {
+            name,
+            help,
+            agg: GaugeAgg::Sum,
+        }
+    }
+
+    pub const fn with_agg(mut self, agg: GaugeAgg) -> Self {
+        self.agg = agg;
+        self
     }
 }
 
@@ -484,11 +502,19 @@ impl MetricsRegistry {
                     let _ = writeln!(out, "{name}{{lane=\"{lane_id}\"}} {val}");
                 }
             } else {
-                let total = self
-                    .lanes
-                    .iter()
-                    .map(|l| l.0.gauges[idx].load_relaxed())
-                    .fold(0u64, u64::saturating_add);
+                let total = match def.agg {
+                    GaugeAgg::Sum => self
+                        .lanes
+                        .iter()
+                        .map(|l| l.0.gauges[idx].load_relaxed())
+                        .fold(0u64, u64::saturating_add),
+                    GaugeAgg::Max => self
+                        .lanes
+                        .iter()
+                        .map(|l| l.0.gauges[idx].load_relaxed())
+                        .max()
+                        .unwrap_or(0),
+                };
                 let _ = writeln!(out, "{name} {total}");
             }
         }
@@ -1010,5 +1036,39 @@ mod tests {
             Some(&dump),
         );
         assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn gauge_aggregation_supports_sum_and_max() {
+        const GAUGES: &[MetricDef] = &[
+            MetricDef::new("in_flight", "Sum gauge across lanes."),
+            MetricDef::new("storage_pressure_pct", "Max gauge across lanes.")
+                .with_agg(GaugeAgg::Max),
+        ];
+        let reg = Arc::new(MetricsRegistry::new("snode", &[], GAUGES, &[], 3));
+
+        let mut l0 = reg.lane_writer(0);
+        l0.set_gauge(0, 10);
+        l0.set_gauge(1, 50);
+        l0.flush_to_shared();
+
+        let mut l1 = reg.lane_writer(1);
+        l1.set_gauge(0, 20);
+        l1.set_gauge(1, 80);
+        l1.flush_to_shared();
+
+        let mut l2 = reg.lane_writer(2);
+        l2.set_gauge(0, 5);
+        l2.set_gauge(1, 30);
+        l2.flush_to_shared();
+
+        let agg = reg.render_prometheus(false);
+        assert!(agg.contains("snode_in_flight 35\n"), "{agg}");
+        assert!(agg.contains("snode_storage_pressure_pct 80\n"), "{agg}");
+
+        let per_lane = reg.render_prometheus(true);
+        assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"0\"} 50\n"), "{per_lane}");
+        assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"1\"} 80\n"), "{per_lane}");
+        assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"2\"} 30\n"), "{per_lane}");
     }
 }

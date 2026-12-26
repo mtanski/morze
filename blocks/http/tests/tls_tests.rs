@@ -2,8 +2,8 @@
 
 use morze_http::tls::{
     build_client_config_der, build_client_config_pem, build_server_config_der,
-    build_server_config_pem, certs_from_pem, TlsClientAdapter, TlsError, TlsServerAdapter,
-    MAX_PEM_BYTES, MAX_PEM_CERTS,
+    build_server_config_pem, certs_from_pem, private_key_from_pem, TlsClientAdapter, TlsError,
+    TlsServerAdapter, MAX_PEM_BYTES, MAX_PEM_CERTS,
 };
 use morze_http::{parse_request_head, parse_response_head, write_request_head, write_response};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -499,6 +499,12 @@ fn pem_config_builders_and_mismatch_error() {
     assert!(matches!(
         certs_from_pem(&oversized),
         Err(TlsError::InvalidCertificate(_))
+    ));
+
+    // private_key_from_pem enforces MAX_PEM_BYTES.
+    assert!(matches!(
+        private_key_from_pem(&oversized),
+        Err(TlsError::InvalidPrivateKey(_))
     ));
 
     // certs_from_pem enforces MAX_PEM_CERTS.

@@ -252,8 +252,8 @@ pub struct BatchIoUring {
     /// Drop-recycle queue for client frame owners (`Bytes` views
     /// over handles): the WHOLE buffer handle is queued at frame
     /// drop, on the dropping thread, and is freed and republished
-    /// together by the lane's drain. Locked only on frame drops and
-    /// occupancy reads, never on the poll fast path.
+    /// together by the lane's drain. Accessed via `try_lock` only on
+    /// frame drops and occupancy reads, never on the poll fast path.
     drop_queue: crate::bearer::RecycleQueue,
     /// RecvMsgMulti template (stable heap addresses; the kernel
     /// reads name/control lengths from it per completion parse).
@@ -292,6 +292,10 @@ pub struct BatchIoUring {
     /// a bare bearer's first poll covers it (see the tail of
     /// `bind_with_sizing`).
     needs_rearm: bool,
+    /// True after `arm_multishot_inner` has pushed a `RecvMsgMulti`
+    /// SQE onto the ring and before `submit_at` succeeds, preventing
+    /// duplicate multishot SQEs when a transient submit error retries.
+    rearm_queued: bool,
     /// TX scratch: `tx_slots` entries, each holding one SendMsg's
     /// msghdr, up to TX_IOVS iovecs, the destination and the
     /// UDP_SEGMENT cmsg at STABLE addresses. The kernel reads these
@@ -387,10 +391,10 @@ pub struct BatchIoUring {
     /// Datagrams served from `ready` since the last reap: paces the
     /// under-backlog reap (see `poll_recv_owned`).
     since_reap: usize,
-    /// CQEs collected from the shared ring in one short lock scope
+    /// CQEs collected from the shared ring in one short ring borrow
     /// and processed OUTSIDE it (the processing loop calls back into
-    /// the ring: `park` for foreign completions -- the ring's mutex
-    /// must never be held across that). Capacity is retained across
+    /// the ring: `park` for foreign completions -- the ring state
+    /// must never stay borrowed across that). Capacity is retained across
     /// reaps, so the steady state allocates nothing.
     cqe_scratch: Vec<(u64, i32, u32)>,
 }
@@ -554,9 +558,9 @@ struct TxSlot {
 // this and is moved into the lane's thread, so the struct must be Send.
 // SAFETY: no other thread reads or writes the arena buffers or the
 // bearer's TX slots while the bearer is in use. The ring is the lane's
-// shared one (`Arc<laneio::Ring>`): the other domains may submit to
-// and park on it concurrently, and every access -- the bearer's
-// included -- is serialized by the mutex inside `laneio::Ring`.
+// shared one (`Arc<laneio::Ring>`): accessed exclusively from the
+// lane's single owning thread (`Ring` is `!Sync`-style single-owner
+// via `UnsafeCell` + `unsafe impl Sync`).
 unsafe impl Send for BatchIoUring {}
 
 /// Retry `setup` while it fails with `ErrorKind::OutOfMemory`,
@@ -851,7 +855,7 @@ impl BatchIoUring {
         // SAFETY: the arena outlives the registration (dropped after
         // the ring, see field order) and stays mapped at a fixed
         // page-aligned address until then. Ring-level operation on
-        // the shared ring: one short lock scope, nothing else inside
+        // the shared ring: one short ring borrow, nothing else inside
         // it.
         unsafe {
             ring.with(|io| {
@@ -942,6 +946,7 @@ impl BatchIoUring {
             sq_entries,
             cq_entries,
             needs_rearm: false,
+            rearm_queued: false,
             tx: std::mem::ManuallyDrop::new(
                 (0..tx_slots)
                     .map(|_| TxSlot {
@@ -1200,25 +1205,36 @@ impl BatchIoUring {
     }
 
     fn arm_multishot_inner(&mut self) -> io::Result<()> {
-        let entry = io_uring::opcode::RecvMsgMulti::new(
-            self.fd,
-            self.recv_msghdr.as_ref() as *const libc::msghdr,
-            self.bgid,
-        )
-        .build()
-        .user_data(self.recv_user_data);
-        // One SQE through the shared ring (`Ring::push`: false = SQ
-        // full, nothing pushed), then the submit through
-        // `Ring::submit`.
-        if !self.ring.push(entry) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "submission queue full",
-            ));
+        if self.rearm_queued && self.ring.sq_len() == 0 {
+            self.rearm_queued = false;
+            self.needs_rearm = false;
+            self.tx_unsent = 0;
+            return Ok(());
         }
-        // The SQE is now queued in the ring: clear `needs_rearm` only
-        // after submit succeeds so a failed submit retries cleanly (R38).
+        if !self.rearm_queued {
+            let entry = io_uring::opcode::RecvMsgMulti::new(
+                self.fd,
+                self.recv_msghdr.as_ref() as *const libc::msghdr,
+                self.bgid,
+            )
+            .build()
+            .user_data(self.recv_user_data);
+            // One SQE through the shared ring (`Ring::push`: false = SQ
+            // full, nothing pushed), then the submit through
+            // `Ring::submit`.
+            if !self.ring.push(entry) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "submission queue full",
+                ));
+            }
+            self.rearm_queued = true;
+        }
+        // The SQE is now queued in the ring: clear `rearm_queued` and
+        // `needs_rearm` only after submit succeeds so a failed submit
+        // retries the submit without pushing a duplicate SQE (R38).
         self.ring.submit_at(enters::ARM_MULTISHOT)?;
+        self.rearm_queued = false;
         self.needs_rearm = false;
         self.tx_unsent = 0;
         Ok(())
@@ -1348,9 +1364,9 @@ impl BatchIoUring {
     /// catch-all), NEVER dropped, and the owner takes them back via
     /// `Ring::take`. A parked completion touches no slot, no counter
     /// and no trace of this bearer. The CQ is drained in one short
-    /// lock scope and processed outside it: the loop below calls
-    /// back into the ring (`park`), and the ring's mutex is never
-    /// held across that.
+    /// ring borrow and processed outside it: the loop below calls
+    /// back into the ring (`park`), and the ring state is never
+    /// borrowed across that.
     fn reap(&mut self) -> io::Result<()> {
         self.cnt_reaps += 1;
         if self.cnt_reaps >= 256 {
@@ -1371,8 +1387,8 @@ impl BatchIoUring {
         // When IORING_SETUP_TASKRUN_FLAG is enabled, skip the
         // syscall unless the kernel actually flagged pending
         // task-work (`taskrun()`) or CQ overflow (`cq_overflow()`).
-        // Short lock scope for the look, `Ring::submit` for the
-        // enter: the lock is not held across the submit.
+        // Short ring borrow for the look, `Ring::submit` for the
+        // enter: the ring borrow is not held across the submit.
         if needs_flush {
             if self.ring.submit_at(enters::REAP_FLUSH).is_err() {
                 self.reap_kick_failed += 1;
@@ -1388,12 +1404,12 @@ impl BatchIoUring {
         // ring first (the release already returned each bid to the
         // arena free list; this is the kernel-visible half).
         self.drain_recycle();
-        // Drain the shared ring's CQ in ONE short lock scope: the
+        // Drain the shared ring's CQ in ONE short ring borrow: the
         // CQEs are collected as (user_data, result, flags) and
-        // processed below OUTSIDE the lock -- the processing loop
+        // processed below OUTSIDE the borrow -- the processing loop
         // calls back into the ring (`park` for foreign completions)
-        // and touches `&mut self`, neither of which may happen under
-        // the ring's mutex. The scratch retains its capacity across
+        // and touches `&mut self`, neither of which may happen while
+        // the ring state is borrowed. The scratch retains its capacity across
         // reaps, so the steady state allocates nothing.
         self.cqe_scratch.clear();
         self.ring.with(|io| {
@@ -1457,8 +1473,8 @@ impl BatchIoUring {
                 // untagged into the catch-all -- NEVER dropped; the
                 // owner takes it back via `Ring::take`. This touches
                 // no slot, no counter and no trace of this bearer.
-                // `park` locks the ring itself: this runs outside the
-                // drain's lock scope on purpose.
+                // `park` borrows the ring itself: this runs outside the
+                // drain's ring borrow on purpose.
                 self.ring.park(user_data, result);
                 continue;
             }
@@ -1596,6 +1612,9 @@ impl BatchIoUring {
                 .fetch_add(n_cqes, Ordering::Relaxed);
         }
         if stopped {
+            if self.rearm_queued && self.ring.sq_len() == 0 {
+                self.rearm_queued = false;
+            }
             // Flag first: if the arm fails, the next poll_recv
             // retries instead of leaving RX dead.
             self.needs_rearm = true;
@@ -1737,19 +1756,10 @@ impl BatchIoUring {
         // whatever its domain: device completions wake the lane too
         // (that is the point of the one-ring lane).
         self.coalesce_wait = true;
-        // When TX SQEs were deferred into this wait, wait for both
-        // those TX CQEs (which complete synchronously on UDP sendmsg
-        // during submit) and one additional completion (the next RX
-        // or device event) so the coalesced enter does not return
-        // early with only the TX CQE.
-        let unsent = (self.tx_unsent as u32).min(self.ring.sq_len());
-        let min_complete = if unsent > 0 {
-            1 + unsent.min(32)
-        } else {
-            1
-        };
+        // Wait for at most 1 completion on the shared ring so foreign
+        // domain SQEs or a stalled deferred TX cannot delay wakeup.
         self.tx_unsent = 0;
-        self.ring.wait_at(min_complete, cap_us, enters::BEARER_WAIT)
+        self.ring.wait_at(1, cap_us, enters::BEARER_WAIT)
     }
 
     /// Reap the CQ once without serving receives (the lane's

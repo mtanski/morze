@@ -48,7 +48,8 @@ pub enum CompressionCodec {
     /// Optional Zstd block compression via `zstd` (requires the `zstd` feature).
     ///
     /// When the `zstd` feature is disabled, encoding falls back cleanly to
-    /// [`CompressionCodec::None`] and decoding tag `2` returns
+    /// [`CompressionCodec::Lz4`] (or [`CompressionCodec::None`] when LZ4 does
+    /// not shrink the block) and decoding tag `2` returns
     /// [`SstError::InvalidEncoding`].
     Zstd = 2,
 }
@@ -152,6 +153,19 @@ fn verify_crc_trailer(bytes: &[u8]) -> Result<&[u8], SstError> {
     Ok(payload)
 }
 
+fn encode_lz4_or_raw(raw: &[u8], uncomp_len: u32, out: &mut Vec<u8>) {
+    let compressed = lz4_flex::compress(raw);
+    if compressed.len() < raw.len() {
+        out.push(CompressionCodec::Lz4 as u8);
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&compressed);
+    } else {
+        out.push(CompressionCodec::None as u8);
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(raw);
+    }
+}
+
 /// Compress `raw` with `codec`, prepend `[codec: u8][uncomp_len: u32 LE]`, and
 /// append a CRC32 trailer covering the tag, length, and body bytes.
 fn encode_framed_block(
@@ -164,16 +178,7 @@ fn encode_framed_block(
         .map_err(|_| SstError::InvalidEncoding("block exceeds 4 GiB"))?;
     match codec {
         CompressionCodec::Lz4 => {
-            let compressed = lz4_flex::compress(raw);
-            if compressed.len() < raw.len() {
-                out.push(CompressionCodec::Lz4 as u8);
-                out.extend_from_slice(&uncomp_len.to_le_bytes());
-                out.extend_from_slice(&compressed);
-            } else {
-                out.push(CompressionCodec::None as u8);
-                out.extend_from_slice(&uncomp_len.to_le_bytes());
-                out.extend_from_slice(raw);
-            }
+            encode_lz4_or_raw(raw, uncomp_len, out);
         }
         CompressionCodec::Zstd => {
             #[cfg(feature = "zstd")]
@@ -196,9 +201,7 @@ fn encode_framed_block(
             }
             #[cfg(not(feature = "zstd"))]
             {
-                out.push(CompressionCodec::None as u8);
-                out.extend_from_slice(&uncomp_len.to_le_bytes());
-                out.extend_from_slice(raw);
+                encode_lz4_or_raw(raw, uncomp_len, out);
             }
         }
         CompressionCodec::None => {
@@ -232,6 +235,12 @@ fn decode_framed_block(bytes: &[u8]) -> Result<Vec<u8>, SstError> {
             Ok(body.to_vec())
         }
         CompressionCodec::Lz4 => {
+            let max_possible = body.len().saturating_mul(300).max(4096);
+            if uncomp_len > max_possible {
+                return Err(SstError::InvalidEncoding(
+                    "lz4 uncompressed size exceeds ratio limit",
+                ));
+            }
             let decompressed = lz4_flex::decompress(body, uncomp_len)
                 .map_err(|_| SstError::InvalidEncoding("lz4 decompress failed"))?;
             if decompressed.len() != uncomp_len {
@@ -242,7 +251,13 @@ fn decode_framed_block(bytes: &[u8]) -> Result<Vec<u8>, SstError> {
         CompressionCodec::Zstd => {
             #[cfg(feature = "zstd")]
             {
-                let decompressed = zstd::bulk::decompress(body, uncomp_len)
+                use std::io::Read;
+                let decoder = zstd::stream::read::Decoder::new(body)
+                    .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
+                let mut decompressed = Vec::with_capacity(body.len().min(uncomp_len));
+                decoder
+                    .take((uncomp_len as u64).saturating_add(1))
+                    .read_to_end(&mut decompressed)
                     .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
                 if decompressed.len() != uncomp_len {
                     return Err(SstError::InvalidEncoding("zstd output length mismatch"));
@@ -742,7 +757,9 @@ impl SstBlock {
 
         for (i, (key, value)) in entries.iter().enumerate() {
             let shared = if i % RESTART_INTERVAL == 0 {
-                restarts.push(raw.len() as u32);
+                let off = u32::try_from(raw.len())
+                    .map_err(|_| SstError::InvalidEncoding("block exceeds 4 GiB"))?;
+                restarts.push(off);
                 0
             } else {
                 common_prefix_len(prev_key, key)
@@ -765,8 +782,12 @@ impl SstBlock {
         for off in &restarts {
             raw.extend_from_slice(&off.to_le_bytes());
         }
-        raw.extend_from_slice(&(restarts.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let num_restarts = u32::try_from(restarts.len())
+            .map_err(|_| SstError::InvalidEncoding("restart count exceeds u32"))?;
+        let num_entries = u32::try_from(entries.len())
+            .map_err(|_| SstError::InvalidEncoding("entry count exceeds u32"))?;
+        raw.extend_from_slice(&num_restarts.to_le_bytes());
+        raw.extend_from_slice(&num_entries.to_le_bytes());
 
         encode_framed_block(&raw, codec, out)
     }
@@ -922,9 +943,13 @@ impl SstIndex {
         out: &mut Vec<u8>,
     ) -> Result<(), SstError> {
         let mut raw = Vec::new();
-        raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let entry_count = u32::try_from(entries.len())
+            .map_err(|_| SstError::InvalidEncoding("index entry count exceeds u32::MAX"))?;
+        raw.extend_from_slice(&entry_count.to_le_bytes());
         for entry in entries {
-            raw.extend_from_slice(&(entry.last_key.len() as u32).to_le_bytes());
+            let key_len = u32::try_from(entry.last_key.len())
+                .map_err(|_| SstError::InvalidEncoding("index key length exceeds u32::MAX"))?;
+            raw.extend_from_slice(&key_len.to_le_bytes());
             raw.extend_from_slice(&entry.last_key);
             raw.extend_from_slice(&entry.offset.to_le_bytes());
             raw.extend_from_slice(&entry.len.to_le_bytes());
@@ -1211,7 +1236,8 @@ impl SstBuilder {
             .0
             .clone();
         SstBlock::try_encode_into_compressed(&self.current_block, self.codec, &mut self.buf)?;
-        let len = (self.buf.len() as u64 - offset) as u32;
+        let len = u32::try_from(self.buf.len() as u64 - offset)
+            .map_err(|_| SstError::InvalidEncoding("encoded block exceeds 4 GiB"))?;
         self.pending_index_entry = Some((last_key, offset, len));
         self.current_block.clear();
         self.current_block_bytes = 0;
@@ -1234,7 +1260,8 @@ impl SstBuilder {
 
         let index_off = self.buf.len() as u64;
         SstIndex::try_encode_into_compressed(&self.index_entries, self.codec, &mut self.buf)?;
-        let index_len = (self.buf.len() as u64 - index_off) as u32;
+        let index_len = u32::try_from(self.buf.len() as u64 - index_off)
+            .map_err(|_| SstError::InvalidEncoding("index block exceeds 4 GiB"))?;
 
         let mut bloom = BloomFilter::new(self.key_hashes.len(), self.bits_per_key);
         for (h1, h2) in &self.key_hashes {
@@ -1242,15 +1269,18 @@ impl SstBuilder {
         }
         let bloom_off = self.buf.len() as u64;
         bloom.encode_into(&mut self.buf);
-        let bloom_len = (self.buf.len() as u64 - bloom_off) as u32;
+        let bloom_len = u32::try_from(self.buf.len() as u64 - bloom_off)
+            .map_err(|_| SstError::InvalidEncoding("bloom filter exceeds 4 GiB"))?;
 
+        let num_blocks = u32::try_from(self.index_entries.len())
+            .map_err(|_| SstError::InvalidEncoding("block count exceeds u32"))?;
         let footer = SstFooter {
             index_off,
             index_len,
             bloom_off,
             bloom_len,
             num_entries: self.num_entries,
-            num_blocks: self.index_entries.len() as u32,
+            num_blocks,
         };
         let footer_off = self.buf.len() as u64;
         self.buf.extend_from_slice(&footer.encode());

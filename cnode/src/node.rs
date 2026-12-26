@@ -2301,7 +2301,6 @@ mod tests {
         };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut last_err = String::new();
         loop {
             let lease_until_ms = now.saturating_add(5_000);
             let acq = CnodeCommand::AcquireLease {
@@ -2313,10 +2312,9 @@ mod tests {
             match rpc_call(super::OP_PROPOSE, &acq.to_capnp()) {
                 Ok(_) => break,
                 Err(e) => {
-                    last_err = e;
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "initial AcquireLease failed: {last_err}"
+                        "initial AcquireLease failed: {e}"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }

@@ -987,7 +987,7 @@ impl SnodeClient {
             )?;
             let ((_, hdr_len), mut body) = replies
                 .into_iter()
-                .map(|body| (decode_versioned_offset(&body), body))
+                .map(|(_, body)| (decode_versioned_offset(&body), body))
                 .max_by_key(|(((epoch, seq), hdr_len), body)| {
                     (*epoch, *seq, body.len().saturating_sub(*hdr_len))
                 })
@@ -1010,30 +1010,25 @@ impl SnodeClient {
             VERSION_HEADER_LEN as u32,
             protection,
         )?;
-        let ((_, hdr_len), _) = probe_replies
-            .into_iter()
-            .map(|body| (decode_versioned_offset(&body), body))
-            .max_by_key(|(((epoch, seq), hdr_len), body)| {
-                (*epoch, *seq, body.len().saturating_sub(*hdr_len))
-            })
-            .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+        let (hdr_len, winning_addrs) = select_range_probe_winners(&probe_replies).ok_or_else(
+            || SnodeClientError::AllReplicasFailed {
                 chunk_id,
                 last_error: "empty reply quorum".to_string(),
                 last_status_code: None,
-            })?;
+            },
+        )?;
         let raw_offset = offset.checked_add(hdr_len as u64).ok_or_else(|| {
             SnodeClientError::MalformedResponse("range offset overflow after version header")
         })?;
         let replies =
             self.get_range_replicated_raw_replies(pool_id, chunk_id, raw_offset, len, protection)?;
-        replies
-            .into_iter()
-            .max_by_key(|body| body.len())
-            .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+        select_phase2_range_body(replies, &winning_addrs).ok_or_else(|| {
+            SnodeClientError::AllReplicasFailed {
                 chunk_id,
                 last_error: "empty reply quorum".to_string(),
                 last_status_code: None,
-            })
+            }
+        })
     }
 
     fn get_range_replicated_raw_replies(
@@ -1043,7 +1038,7 @@ impl SnodeClient {
         offset: u64,
         len: u32,
         protection: &ProtectionSpec,
-    ) -> Result<Vec<Vec<u8>>, SnodeClientError> {
+    ) -> Result<Vec<(SessionKey, Vec<u8>)>, SnodeClientError> {
         write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
         let r_quorum = read_quorum(protection);
         let mut refreshed = false;
@@ -1090,7 +1085,7 @@ impl SnodeClient {
                     last_status_code: result.last_status_code,
                 });
             }
-            return Ok(replies.into_iter().map(|(_, body)| body).collect());
+            return Ok(replies);
         }
     }
 
@@ -4117,4 +4112,93 @@ mod tests {
             let _ = h.join();
         }
     }
+
+    #[test]
+    fn get_range_phase2_prefers_phase1_winning_versioned_replica() {
+        let stale: SessionKey = ("127.0.0.1:10001".parse().unwrap(), 0);
+        let fresh: SessionKey = ("127.0.0.1:10002".parse().unwrap(), 0);
+
+        let stale_probe = b"unversioned-long-probe-data".to_vec();
+        let fresh_probe = encode_versioned_data(2, 7, b"new");
+        let (hdr_len, winners) =
+            select_range_probe_winners(&[(stale, stale_probe), (fresh, fresh_probe)])
+                .expect("winners");
+        assert_eq!(hdr_len, VERSION_HEADER_LEN);
+        assert_eq!(winners, vec![fresh]);
+
+        // Phase 2: stale replica returns a longer body; fresh winner returns shorter.
+        let picked = select_phase2_range_body(
+            vec![
+                (stale, b"stale-longer-body".to_vec()),
+                (fresh, b"short".to_vec()),
+            ],
+            &winners,
+        )
+        .expect("picked");
+        assert_eq!(picked, b"short");
+
+        // Fallback: if no Phase 1 winner replied in Phase 2, pick longest available.
+        let fallback = select_phase2_range_body(
+            vec![
+                (stale, b"stale-longer-body".to_vec()),
+                (("127.0.0.1:10003".parse().unwrap(), 0), b"tiny".to_vec()),
+            ],
+            &winners,
+        )
+        .expect("fallback");
+        assert_eq!(fallback, b"stale-longer-body");
+    }
+}
+
+fn select_range_probe_winners(
+    probe_replies: &[(SessionKey, Vec<u8>)],
+) -> Option<(usize, Vec<SessionKey>)> {
+    let mut best: Option<((u64, u32), usize, usize)> = None;
+    let mut winners = Vec::new();
+    for (addr, body) in probe_replies {
+        let (ver, hdr_len) = decode_versioned_offset(body);
+        let data_len = body.len().saturating_sub(hdr_len);
+        let candidate = (ver, data_len, hdr_len);
+        match best {
+            None => {
+                best = Some((ver, hdr_len, data_len));
+                winners.clear();
+                winners.push(*addr);
+            }
+            Some((bv, bh, bd)) => {
+                let cur = (bv, bd, bh);
+                if candidate > cur {
+                    best = Some((ver, hdr_len, data_len));
+                    winners.clear();
+                    winners.push(*addr);
+                } else if ver == bv && hdr_len == bh {
+                    winners.push(*addr);
+                }
+            }
+        }
+    }
+    best.map(|(_, hdr_len, _)| (hdr_len, winners))
+}
+
+fn select_phase2_range_body(
+    replies: Vec<(SessionKey, Vec<u8>)>,
+    winners: &[SessionKey],
+) -> Option<Vec<u8>> {
+    let mut best_winner: Option<Vec<u8>> = None;
+    let mut best_fallback: Option<Vec<u8>> = None;
+    for (addr, body) in replies {
+        let dst = if winners.contains(&addr) {
+            &mut best_winner
+        } else {
+            &mut best_fallback
+        };
+        let replace = dst
+            .as_ref()
+            .map(|cur| body.len() > cur.len())
+            .unwrap_or(true);
+        if replace {
+            *dst = Some(body);
+        }
+    }
+    best_winner.or(best_fallback)
 }

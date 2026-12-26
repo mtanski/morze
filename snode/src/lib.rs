@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use diskio::device::IoCounters;
-use morze_metrics::MetricDef;
+use morze_metrics::{GaugeAgg, MetricDef};
 use shinkansen::bearer::Bearer;
 use shinkansen::client::Session;
 use shinkansen::reactor::trace;
@@ -66,7 +66,8 @@ pub const SNODE_GAUGE_DEFS: &[MetricDef] = &[
     MetricDef::new(
         "storage_pressure_pct",
         "Current lane storage write pressure percent (0-100).",
-    ),
+    )
+    .with_agg(GaugeAgg::Max),
 ];
 pub const SNODE_GAUGE_READY: usize = 0;
 pub const SNODE_GAUGE_UPTIME_S: usize = 1;

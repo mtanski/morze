@@ -74,7 +74,7 @@ pub trait Source: Send + Sync {
     fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool;
 
     /// Queue as many of `entries` as the SQ accepts, oldest first,
-    /// in one lock scope. Returns how many were pushed and REMOVES
+    /// in one ring borrow. Returns how many were pushed and REMOVES
     /// exactly those from the FRONT of `entries` (what remains is
     /// the source's backlog, oldest first): the source retries the
     /// remainder next round. Default: one `push_sqe` per entry.
@@ -274,8 +274,8 @@ pub struct Ring {
     /// io_uring_enter counters, one per call site (see `enters`):
     /// per-INSTANCE, so a snapshot names exactly what this ring
     /// paid -- the server's shared lane ring is the one that
-    /// matters. Outside the state mutex: relaxed atomics, read
-    /// without locking (shutdown paths only).
+    /// matters. Relaxed atomics, outside `RingState`: read
+    /// without borrowing state (shutdown paths only).
     sites: [enters::Site; enters::N_SITES],
     /// CQEs harvested off this ring (drained out of the kernel CQ
     /// by the bearer's reap or the device's standalone harvest).
@@ -646,7 +646,7 @@ impl Ring {
             || !state.unrouted.is_empty()
     }
 
-    /// The push core, under one lock scope: queue up to `limit`
+    /// The push core, in one ring borrow: queue up to `limit`
     /// entries (usize::MAX = no cap), stopping when the SQ is full,
     /// oldest first, chunked over the io-uring crate's all-or-
     /// nothing `SubmissionQueue::push_multiple`. `counted` names
@@ -676,7 +676,7 @@ impl Ring {
                 // SAFETY: each entry's buffers are valid for the
                 // operation's duration (per-opcode contracts of the
                 // submitters; this call only copies entries into the
-                // ring). `free` was computed in this same lock scope
+                // ring). `free` was computed in this same ring borrow
                 // and userspace is the only SQ producer, so the push
                 // below cannot overflow.
                 if unsafe { sq.push_multiple(&entries[..n]) }.is_err() {
@@ -730,7 +730,7 @@ impl Ring {
     }
 
     /// Queue entries counted under `domain` until the SQ is full,
-    /// oldest first, in ONE lock scope (see `push_core` for the
+    /// oldest first, in ONE ring borrow (see `push_core` for the
     /// backpressure contract and the bookkeeping).
     pub fn push_many_for(&self, domain: u16, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
         self.push_core(Some(domain), usize::MAX, entries)
@@ -738,7 +738,7 @@ impl Ring {
 
     /// Queue AT MOST `limit` entries counted under `domain` (the
     /// fair-share cap's bounded push: what a capped source may
-    /// still queue), oldest first, in ONE lock scope. Returns how
+    /// still queue), oldest first, in ONE ring borrow. Returns how
     /// many were pushed; the rest stays in `entries`, oldest first.
     pub fn push_many_capped(
         &self,
@@ -758,7 +758,7 @@ impl Ring {
     }
 
     /// Queue entries until the SQ is full, oldest first, in ONE
-    /// lock scope. NOT tag-tracked (see `push`). Returns how many
+    /// ring borrow. NOT tag-tracked (see `push`). Returns how many
     /// were pushed and REMOVES exactly those from the FRONT of
     /// `entries`. BACKPRESSURE CONTRACT: what remains in `entries`
     /// (oldest first) is the source's backlog -- the source retries
@@ -770,7 +770,7 @@ impl Ring {
     /// True while SQEs sit unsent on the ring (any domain): the
     /// crate's pending-SQE count (`SubmissionQueue::len`, ring tail
     /// minus head -- entries pushed but not yet consumed by the
-    /// kernel). Cheap: one lock scope, two shared-memory loads.
+    /// kernel). Cheap: one ring borrow, two shared-memory loads.
     pub fn queued(&self) -> bool {
         self.with(|io| !io.submission().is_empty())
     }

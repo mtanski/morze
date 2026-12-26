@@ -23,13 +23,13 @@ def capnp_rust_codegen(name, src, out, src_prefix = None):
         ],
         cmd = (
             "OUTDIR=$$(mktemp -d) && " +
+            "trap 'rm -rf $$OUTDIR' EXIT && " +
             "$(location %s) compile " % _CAPNP_TOOL +
             prefix_arg + " " +
             "-o- " +
             "$(location %s) " % src +
             "| CAPNPC_OUT_DIR=$$OUTDIR $(location %s) && " % _CAPNPC_RUST +
-            "cp $$OUTDIR/*.rs $@ && " +
-            "rm -rf $$OUTDIR"
+            "cp $$OUTDIR/*.rs $@"
         ),
     )
 
