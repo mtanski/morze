@@ -48,6 +48,12 @@ rust_test(
     ],
 )
 
+rust_test(
+    name = "streaming_compaction_tests",
+    srcs = ["tests/streaming_compaction_tests.rs"],
+    deps = [":lsm"],
+)
+
 morze_integration_test(
     name = "torture",
     srcs = ["tests/torture.rs"],

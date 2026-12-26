@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::fmt;
 
 use crate::manifest::{LsmManifest, SstMeta};
 use crate::sstable::{
@@ -35,11 +36,35 @@ pub struct CompactionResult {
     pub new_manifest: LsmManifest,
 }
 
-/// Assert in release builds that all compaction output `chunk_id`s are pairwise
-/// distinct and do not collide with any remaining live SST in `manifest`.
-pub(crate) fn assert_unique_compaction_chunk_ids(
+/// Error returned by [`LsmEngine::build_compaction_cf_streaming`].
+#[derive(Debug)]
+pub enum StreamingCompactionError<E> {
+    /// LSM or SST decoding/building error.
+    Lsm(LsmError),
+    /// Caller-supplied reader, allocator, or sink error.
+    Io(E),
+}
+
+impl<E> From<LsmError> for StreamingCompactionError<E> {
+    fn from(err: LsmError) -> Self {
+        Self::Lsm(err)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for StreamingCompactionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lsm(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for StreamingCompactionError<E> {}
+
+fn assert_unique_compaction_chunk_ids_iter<'a>(
     manifest: &LsmManifest,
-    new_ssts: &[(SstMeta, Vec<u8>)],
+    new_metas: impl IntoIterator<Item = &'a SstMeta>,
     obsolete_ids: &BTreeSet<u64>,
 ) {
     let mut live_chunks: BTreeSet<u128> = BTreeSet::new();
@@ -49,7 +74,7 @@ pub(crate) fn assert_unique_compaction_chunk_ids(
         }
     }
     let mut seen_new: BTreeSet<u128> = BTreeSet::new();
-    for (meta, _) in new_ssts {
+    for meta in new_metas {
         let cid = meta.chunk_id_128();
         assert!(
             seen_new.insert(cid),
@@ -60,6 +85,30 @@ pub(crate) fn assert_unique_compaction_chunk_ids(
             "compaction output chunk_id {cid:#x} collides with a live SST in manifest"
         );
     }
+}
+
+/// Assert in release builds that all compaction output `chunk_id`s are pairwise
+/// distinct and do not collide with any remaining live SST in `manifest`.
+pub(crate) fn assert_unique_compaction_chunk_ids_meta(
+    manifest: &LsmManifest,
+    new_sst_metas: &[SstMeta],
+    obsolete_ids: &BTreeSet<u64>,
+) {
+    assert_unique_compaction_chunk_ids_iter(manifest, new_sst_metas.iter(), obsolete_ids);
+}
+
+/// Assert in release builds that all compaction output `chunk_id`s are pairwise
+/// distinct and do not collide with any remaining live SST in `manifest`.
+pub(crate) fn assert_unique_compaction_chunk_ids(
+    manifest: &LsmManifest,
+    new_ssts: &[(SstMeta, Vec<u8>)],
+    obsolete_ids: &BTreeSet<u64>,
+) {
+    assert_unique_compaction_chunk_ids_iter(
+        manifest,
+        new_ssts.iter().map(|(m, _)| m),
+        obsolete_ids,
+    );
 }
 
 impl LsmEngine {
@@ -426,7 +475,9 @@ impl LsmEngine {
                 if readers[peek_rank].current_key() != last_key.as_slice() {
                     break;
                 }
-                let dup_rank = heap.pop(&readers).expect("peeked rank exists");
+                let Some(dup_rank) = heap.pop(&readers) else {
+                    break;
+                };
                 if readers[dup_rank].advance()? {
                     heap.push(dup_rank, &readers);
                 }
@@ -471,28 +522,157 @@ impl LsmEngine {
         let obsolete_ids: BTreeSet<u64> = job.input_ssts.iter().map(|m| m.sst_id).collect();
         assert_unique_compaction_chunk_ids(&self.manifest, &new_ssts, &obsolete_ids);
 
-        let mut new_manifest = self.manifest.clone();
-        let min_levels = job.source_level.max(job.target_level) + 1;
-        let levels = new_manifest.cf_levels_mut(cf_id, min_levels);
-        for level in levels.iter_mut() {
-            level.retain(|m| !obsolete_ids.contains(&m.sst_id));
-        }
-        for (meta, _) in &new_ssts {
-            levels[job.target_level].push(meta.clone());
-        }
-        if job.target_level == 0 {
-            levels[0].sort_by_key(|m| m.sst_id);
-        } else {
-            levels[job.target_level].sort_by(|a, b| a.min_key.cmp(&b.min_key));
-        }
-        new_manifest.next_sst_id = next_id;
-        new_manifest.manifest_gen += 1;
+        let new_manifest = finalize_compaction_manifest(
+            &self.manifest,
+            cf_id,
+            job,
+            new_ssts.iter().map(|(m, _)| m),
+            &obsolete_ids,
+            next_id,
+        );
 
         Ok(CompactionResult {
             new_ssts,
             obsolete_ssts: job.input_ssts.clone(),
             new_manifest,
         })
+    }
+
+    /// Build a compaction for `cf_id` by streaming input SST blocks one at a time
+    /// via `read_range` and flushing each finished output SST immediately to
+    /// `write_sst` before starting the next.
+    ///
+    /// Reads only each input SST's footer and index block up front, holding at most
+    /// one decoded data block per input SST in memory during the k-way merge.
+    /// Returns `(new_sst_metas, obsolete_ssts, new_manifest)`.
+    pub fn build_compaction_cf_streaming<R, F, W, E>(
+        &self,
+        cf_id: u32,
+        job: &CompactionJob,
+        mut read_range: R,
+        mut alloc_chunk_id: F,
+        mut write_sst: W,
+    ) -> Result<(Vec<SstMeta>, Vec<SstMeta>, LsmManifest), StreamingCompactionError<E>>
+    where
+        R: FnMut(u128, u64, u32) -> Result<Vec<u8>, E>,
+        F: FnMut() -> Result<u128, E>,
+        W: FnMut(&SstMeta, &[u8]) -> Result<(), E>,
+    {
+        let mut ordered_inputs: Vec<&SstMeta> = job.input_ssts.iter().collect();
+        ordered_inputs.sort_by(|a, b| {
+            a.level
+                .cmp(&b.level)
+                .then_with(|| b.sst_id.cmp(&a.sst_id))
+        });
+
+        let mut readers: Vec<RangeSstReader<'_>> = Vec::with_capacity(ordered_inputs.len());
+        let mut heap = MinRankHeap::with_capacity(ordered_inputs.len());
+
+        for meta in &ordered_inputs {
+            let mut reader = RangeSstReader::new(meta, &mut read_range)?;
+            let rank = readers.len();
+            if reader.advance(&mut read_range)? {
+                readers.push(reader);
+                heap.push(rank, &readers);
+            } else {
+                readers.push(reader);
+            }
+        }
+
+        let target_bytes = self.config.target_sst_bytes.max(1024) as usize;
+        let target_codec = self.config.compression_for_level(job.target_level);
+        let target_pool_id = self.config.pool_id_for_level(job.target_level);
+        let mut new_metas: Vec<SstMeta> = Vec::new();
+        let mut next_id = self.manifest.next_sst_id;
+        let mut builder = SstBuilder::with_options(
+            self.config.block_size,
+            self.config.bits_per_key,
+            target_codec,
+        );
+        let mut last_key = Vec::new();
+
+        while let Some(winner_rank) = heap.pop(&readers) {
+            let emit = !(job.is_bottom_level && readers[winner_rank].is_tombstone());
+            if emit {
+                builder
+                    .add_borrowed(
+                        readers[winner_rank].current_key(),
+                        readers[winner_rank].current_value_ref(),
+                    )
+                    .map_err(LsmError::from)?;
+            }
+            last_key.clear();
+            last_key.extend_from_slice(readers[winner_rank].current_key());
+
+            if readers[winner_rank].advance(&mut read_range)? {
+                heap.push(winner_rank, &readers);
+            }
+
+            while let Some(&peek_rank) = heap.peek() {
+                if readers[peek_rank].current_key() != last_key.as_slice() {
+                    break;
+                }
+                let Some(dup_rank) = heap.pop(&readers) else {
+                    break;
+                };
+                if readers[dup_rank].advance(&mut read_range)? {
+                    heap.push(dup_rank, &readers);
+                }
+            }
+
+            if emit && builder.estimated_bytes() >= target_bytes {
+                let built = builder.finish().map_err(LsmError::from)?;
+                let cid = alloc_chunk_id().map_err(StreamingCompactionError::Io)?;
+                let (meta, bytes) = make_sst_meta(
+                    next_id,
+                    cid as u64,
+                    (cid >> 64) as u64,
+                    job.target_level as u32,
+                    target_pool_id,
+                    built,
+                );
+                next_id += 1;
+                write_sst(&meta, &bytes).map_err(StreamingCompactionError::Io)?;
+                drop(bytes);
+                new_metas.push(meta);
+                builder = SstBuilder::with_options(
+                    self.config.block_size,
+                    self.config.bits_per_key,
+                    target_codec,
+                );
+            }
+        }
+
+        if !builder.is_empty() {
+            let built = builder.finish().map_err(LsmError::from)?;
+            let cid = alloc_chunk_id().map_err(StreamingCompactionError::Io)?;
+            let (meta, bytes) = make_sst_meta(
+                next_id,
+                cid as u64,
+                (cid >> 64) as u64,
+                job.target_level as u32,
+                target_pool_id,
+                built,
+            );
+            next_id += 1;
+            write_sst(&meta, &bytes).map_err(StreamingCompactionError::Io)?;
+            drop(bytes);
+            new_metas.push(meta);
+        }
+
+        let obsolete_ids: BTreeSet<u64> = job.input_ssts.iter().map(|m| m.sst_id).collect();
+        assert_unique_compaction_chunk_ids_meta(&self.manifest, &new_metas, &obsolete_ids);
+
+        let new_manifest = finalize_compaction_manifest(
+            &self.manifest,
+            cf_id,
+            job,
+            new_metas.iter(),
+            &obsolete_ids,
+            next_id,
+        );
+
+        Ok((new_metas, job.input_ssts.clone(), new_manifest))
     }
 
     /// Validate uniqueness invariants and apply a [`CompactionResult`] to CF `0`.
@@ -581,6 +761,37 @@ impl LsmEngine {
     }
 }
 
+fn finalize_compaction_manifest<'a>(
+    base: &LsmManifest,
+    cf_id: u32,
+    job: &CompactionJob,
+    new_metas: impl IntoIterator<Item = &'a SstMeta>,
+    obsolete_ids: &BTreeSet<u64>,
+    next_sst_id: u64,
+) -> LsmManifest {
+    let mut new_manifest = base.clone();
+    let min_levels = job.source_level.max(job.target_level) + 1;
+    let levels = new_manifest.cf_levels_mut(cf_id, min_levels);
+    for level in levels.iter_mut() {
+        level.retain(|m| !obsolete_ids.contains(&m.sst_id));
+    }
+    for meta in new_metas {
+        levels[job.target_level].push(meta.clone());
+    }
+    if job.target_level == 0 {
+        levels[0].sort_by_key(|m| m.sst_id);
+    } else {
+        levels[job.target_level].sort_by(|a, b| a.min_key.cmp(&b.min_key));
+    }
+    new_manifest.next_sst_id = next_sst_id;
+    new_manifest.manifest_gen += 1;
+    new_manifest
+}
+
+trait KeyedReader {
+    fn current_key(&self) -> &[u8];
+}
+
 /// Allocation-free binary min-heap of reader indices ordered by `(current_key, rank)`.
 struct MinRankHeap {
     ranks: Vec<usize>,
@@ -599,14 +810,14 @@ impl MinRankHeap {
     }
 
     #[inline]
-    fn cmp_ranks(a: usize, b: usize, readers: &[StreamingSstReader<'_>]) -> Ordering {
+    fn cmp_ranks<R: KeyedReader>(a: usize, b: usize, readers: &[R]) -> Ordering {
         readers[a]
             .current_key()
             .cmp(readers[b].current_key())
             .then_with(|| a.cmp(&b))
     }
 
-    fn push(&mut self, rank: usize, readers: &[StreamingSstReader<'_>]) {
+    fn push<R: KeyedReader>(&mut self, rank: usize, readers: &[R]) {
         let mut idx = self.ranks.len();
         self.ranks.push(rank);
         while idx > 0 {
@@ -620,7 +831,7 @@ impl MinRankHeap {
         }
     }
 
-    fn pop(&mut self, readers: &[StreamingSstReader<'_>]) -> Option<usize> {
+    fn pop<R: KeyedReader>(&mut self, readers: &[R]) -> Option<usize> {
         if self.ranks.is_empty() {
             return None;
         }
@@ -805,6 +1016,172 @@ impl<'a> StreamingSstReader<'a> {
                 return Err(LsmError::Sst(SstError::Truncated));
             }
             self.current_block = Some(SstBlock::decode(&self.bytes[b_start..b_end])?);
+            self.block_cursor = 0;
+            self.block_entry_idx = 0;
+            self.key_buf.clear();
+        }
+    }
+}
+
+impl<'a> KeyedReader for StreamingSstReader<'a> {
+    #[inline]
+    fn current_key(&self) -> &[u8] {
+        &self.key_buf
+    }
+}
+
+struct RangeSstReader<'a> {
+    chunk_id: u128,
+    footer_start: u64,
+    index: SstIndex,
+    next_block_idx: usize,
+    current_block: Option<SstBlock>,
+    block_cursor: usize,
+    block_entry_idx: u32,
+    key_buf: Vec<u8>,
+    current_val_range: Option<(usize, usize)>,
+    clamp_low: Option<&'a [u8]>,
+    clamp_high: Option<&'a [u8]>,
+    done: bool,
+}
+
+impl<'a> KeyedReader for RangeSstReader<'a> {
+    #[inline]
+    fn current_key(&self) -> &[u8] {
+        &self.key_buf
+    }
+}
+
+impl<'a> RangeSstReader<'a> {
+    fn new<R, E>(
+        meta: &'a SstMeta,
+        read_range: &mut R,
+    ) -> Result<Self, StreamingCompactionError<E>>
+    where
+        R: FnMut(u128, u64, u32) -> Result<Vec<u8>, E>,
+    {
+        if meta.size_bytes < SST_FOOTER_SIZE as u64 {
+            return Err(StreamingCompactionError::Lsm(LsmError::Sst(
+                SstError::Truncated,
+            )));
+        }
+        let chunk_id = meta.chunk_id_128();
+        let footer_start = meta.size_bytes - SST_FOOTER_SIZE as u64;
+        let footer_bytes = read_range(chunk_id, footer_start, SST_FOOTER_SIZE as u32)
+            .map_err(StreamingCompactionError::Io)?;
+        let footer = SstFooter::decode(&footer_bytes)
+            .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?;
+        let idx_start = footer.index_off;
+        let idx_end = idx_start
+            .checked_add(footer.index_len as u64)
+            .ok_or(StreamingCompactionError::Lsm(LsmError::Sst(
+                SstError::Truncated,
+            )))?;
+        if idx_end > footer_start {
+            return Err(StreamingCompactionError::Lsm(LsmError::Sst(
+                SstError::Truncated,
+            )));
+        }
+        let index_bytes = read_range(chunk_id, idx_start, footer.index_len)
+            .map_err(StreamingCompactionError::Io)?;
+        let index = SstIndex::decode(&index_bytes)
+            .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?;
+        let clamp_low = meta.clamp_low.as_deref();
+        let clamp_high = meta.clamp_high.as_deref();
+        let next_block_idx = match clamp_low {
+            Some(lo) => index.find_block_idx(lo).unwrap_or(index.entries().len()),
+            None => 0,
+        };
+        Ok(Self {
+            chunk_id,
+            footer_start,
+            index,
+            next_block_idx,
+            current_block: None,
+            block_cursor: 0,
+            block_entry_idx: 0,
+            key_buf: Vec::new(),
+            current_val_range: None,
+            clamp_low,
+            clamp_high,
+            done: false,
+        })
+    }
+
+    #[inline]
+    fn is_tombstone(&self) -> bool {
+        self.current_val_range.is_none()
+    }
+
+    #[inline]
+    fn current_value_ref(&self) -> ValueEntryRef<'_> {
+        match (self.current_block.as_ref(), self.current_val_range) {
+            (Some(block), Some((start, end))) => ValueEntryRef::Put(&block.raw_data()[start..end]),
+            _ => ValueEntryRef::Tombstone,
+        }
+    }
+
+    fn advance<R, E>(&mut self, read_range: &mut R) -> Result<bool, StreamingCompactionError<E>>
+    where
+        R: FnMut(u128, u64, u32) -> Result<Vec<u8>, E>,
+    {
+        if self.done {
+            return Ok(false);
+        }
+        loop {
+            if let Some(ref block) = self.current_block {
+                while let Some((next_cur, val_range)) = block.decode_entry_offsets_at(
+                    self.block_cursor,
+                    self.block_entry_idx,
+                    &mut self.key_buf,
+                ) {
+                    self.block_cursor = next_cur;
+                    self.block_entry_idx += 1;
+                    let k = self.key_buf.as_slice();
+                    if let Some(hi) = self.clamp_high {
+                        if k >= hi {
+                            self.done = true;
+                            self.current_block = None;
+                            self.current_val_range = None;
+                            return Ok(false);
+                        }
+                    }
+                    if let Some(lo) = self.clamp_low {
+                        if k < lo {
+                            continue;
+                        }
+                    }
+                    self.current_val_range = val_range;
+                    return Ok(true);
+                }
+                self.current_block = None;
+                self.current_val_range = None;
+            }
+
+            let idx_entries = self.index.entries();
+            if self.next_block_idx >= idx_entries.len() {
+                self.done = true;
+                return Ok(false);
+            }
+            let ie = &idx_entries[self.next_block_idx];
+            self.next_block_idx += 1;
+            let b_start = ie.offset;
+            let b_end = b_start
+                .checked_add(ie.len as u64)
+                .ok_or(StreamingCompactionError::Lsm(LsmError::Sst(
+                    SstError::Truncated,
+                )))?;
+            if b_end > self.footer_start {
+                return Err(StreamingCompactionError::Lsm(LsmError::Sst(
+                    SstError::Truncated,
+                )));
+            }
+            let block_bytes = read_range(self.chunk_id, b_start, ie.len)
+                .map_err(StreamingCompactionError::Io)?;
+            self.current_block = Some(
+                SstBlock::decode(&block_bytes)
+                    .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?,
+            );
             self.block_cursor = 0;
             self.block_entry_idx = 0;
             self.key_buf.clear();

@@ -68,6 +68,7 @@ crate.from_cargo(
         "//client/morze-ctl:Cargo.toml",
         "//client/snode:Cargo.toml",
         "//cnode:Cargo.toml",
+        "//db/crates/turso-lsm:Cargo.toml",
         "//diskio:Cargo.toml",
         "//laneio:Cargo.toml",
         "//lfsnode:Cargo.toml",

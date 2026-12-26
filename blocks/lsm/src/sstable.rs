@@ -897,7 +897,7 @@ impl SstBlock {
 }
 
 /// Compute the exclusive upper bound key for a given byte prefix, if one exists.
-pub(crate) fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+pub fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     for i in (0..prefix.len()).rev() {
         if prefix[i] < u8::MAX {
             let mut out = prefix[..=i].to_vec();

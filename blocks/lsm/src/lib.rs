@@ -31,9 +31,9 @@ pub use manifest::{
     MAX_CFS, MAX_KEY_BYTES, MAX_LEVELS, MAX_SSTS_PER_LEVEL,
 };
 pub use sstable::{
-    find_shortest_separator, CompressionCodec, IndexEntry, SstBlock, SstBlockIter, SstBuildResult,
-    SstBuilder, SstError, SstFooter, SstIndex, ValueEntry, ValueEntryRef, DEFAULT_BLOCK_SIZE,
-    RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
+    find_shortest_separator, next_prefix, CompressionCodec, IndexEntry, SstBlock, SstBlockIter,
+    SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntry, ValueEntryRef,
+    DEFAULT_BLOCK_SIZE, RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
 };
 
 use cursor::CursorSstSnapshot;
@@ -472,6 +472,18 @@ impl LsmEngine {
         self.frozen_memtables.len()
     }
 
+    /// Number of frozen MemTables awaiting flush for `cf_id`.
+    pub fn frozen_memtable_count_cf(&self, cf_id: u32) -> usize {
+        if cf_id == 0 {
+            self.frozen_memtables.len()
+        } else {
+            self.extra_cf_memtables
+                .get(&cf_id)
+                .map(|cf| cf.frozen.len())
+                .unwrap_or(0)
+        }
+    }
+
     /// Total live key+value bytes across active and frozen MemTables for `cf_id`.
     #[inline]
     pub fn memtable_bytes(&self, cf_id: u32) -> usize {
@@ -666,7 +678,18 @@ impl LsmEngine {
 
     /// Highest LSN in the oldest frozen MemTable for CF `0`, if one exists.
     pub fn oldest_frozen_lsn(&self) -> Option<u64> {
-        self.frozen_memtables.front().map(|m| m.max_lsn)
+        self.oldest_frozen_lsn_cf(0)
+    }
+
+    /// Highest LSN in the oldest frozen MemTable for `cf_id`, if one exists.
+    pub fn oldest_frozen_lsn_cf(&self, cf_id: u32) -> Option<u64> {
+        if cf_id == 0 {
+            self.frozen_memtables.front().map(|m| m.max_lsn)
+        } else {
+            self.extra_cf_memtables
+                .get(&cf_id)
+                .and_then(|cf| cf.frozen.front().map(|m| m.max_lsn))
+        }
     }
 
     /// Build an L0 SSTable from CF `0`'s oldest frozen MemTable without committing it.
