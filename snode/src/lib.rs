@@ -31,10 +31,92 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use diskio::device::IoCounters;
+use morze_metrics::MetricDef;
 use shinkansen::bearer::Bearer;
 use shinkansen::client::Session;
 use shinkansen::reactor::trace;
 use shinkansen::reactor::trace::{Ev, TraceRing};
+
+/// Shared counter definitions for `snode` lane metrics.
+///
+/// Kept in `snode` lib so `snode` binary and `LaneTask` share exact indices.
+pub const SNODE_COUNTER_DEFS: &[MetricDef] = &[
+    MetricDef::new("ops_total", "Total operations handled by snode lanes."),
+    MetricDef::new("puts_total", "Total put operations completed."),
+    MetricDef::new("gets_total", "Total get operations completed."),
+    MetricDef::new("bytes_in_total", "Total payload bytes written."),
+    MetricDef::new("bytes_out_total", "Total payload bytes read."),
+    MetricDef::new("errors_total", "Total session or flush errors."),
+    MetricDef::new("stalls_total", "Total lane stall episodes."),
+];
+pub const SNODE_CTR_OPS: usize = 0;
+pub const SNODE_CTR_PUTS: usize = 1;
+pub const SNODE_CTR_GETS: usize = 2;
+pub const SNODE_CTR_BYTES_IN: usize = 3;
+pub const SNODE_CTR_BYTES_OUT: usize = 4;
+pub const SNODE_CTR_ERRORS: usize = 5;
+pub const SNODE_CTR_STALLS: usize = 6;
+
+/// Shared gauge definitions for `snode` lane and process metrics.
+pub const SNODE_GAUGE_DEFS: &[MetricDef] = &[
+    MetricDef::new("ready", "Whether the snode server is ready (1 or 0)."),
+    MetricDef::new("uptime_s", "Server uptime in seconds."),
+    MetricDef::new("lanes", "Number of active lane threads."),
+    MetricDef::new("in_flight", "Current in-flight RPCs and backend tickets."),
+    MetricDef::new(
+        "storage_pressure_pct",
+        "Current lane storage write pressure percent (0-100).",
+    ),
+];
+pub const SNODE_GAUGE_READY: usize = 0;
+pub const SNODE_GAUGE_UPTIME_S: usize = 1;
+pub const SNODE_GAUGE_LANES: usize = 2;
+pub const SNODE_GAUGE_IN_FLIGHT: usize = 3;
+pub const SNODE_GAUGE_STORAGE_PRESSURE_PCT: usize = 4;
+
+/// Hard byte cap for a `/debug/trace` response body (1 MiB).
+pub const MAX_TRACE_DUMP_BYTES: usize = 1024 * 1024;
+
+/// Format up to `limit` newest trace records across `rings` fairly into a
+/// single pre-allocated `String`, bounded by `MAX_TRACE_DUMP_BYTES`.
+pub fn format_trace_rings(rings: &[Arc<TraceRing>], limit: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if rings.is_empty() || limit == 0 {
+        return out;
+    }
+    let num_lanes = rings.len();
+    let base = limit / num_lanes;
+    let rem = limit % num_lanes;
+    let total_avail: usize = rings.iter().map(|r| r.len()).sum();
+    let mut entries: Vec<(usize, u64, shinkansen::reactor::trace::Rec)> =
+        Vec::with_capacity(limit.min(total_avail));
+    for (idx, ring) in rings.iter().enumerate() {
+        let lane_budget = base + usize::from(idx < rem);
+        if lane_budget == 0 {
+            continue;
+        }
+        let len = ring.len();
+        let skip = len.saturating_sub(lane_budget);
+        for (seq, rec) in ring.iter().skip(skip) {
+            entries.push((idx, seq, rec));
+        }
+    }
+    if entries.is_empty() {
+        return out;
+    }
+    out.reserve((entries.len().saturating_mul(64)).min(MAX_TRACE_DUMP_BYTES));
+    let mut line_buf = String::with_capacity(128);
+    for (idx, seq, rec) in entries {
+        line_buf.clear();
+        let _ = write!(line_buf, "trace: {}\n", rings[idx].format(seq, rec));
+        if out.len().saturating_add(line_buf.len()) > MAX_TRACE_DUMP_BYTES {
+            break;
+        }
+        out.push_str(&line_buf);
+    }
+    out
+}
 
 pub mod cluster_caps;
 pub mod extent_fs;
@@ -647,14 +729,26 @@ pub enum BackendConfig {
 /// lowercase hex of the id (32 chars). Nothing is hashed, nothing is
 /// indexed: `list` reads the directory and returns the parsed ids in
 /// directory-read order.
+#[derive(Default)]
+struct PayloadCounters {
+    puts: u64,
+    put_bytes: u64,
+    gets: u64,
+    get_bytes: u64,
+}
+
 pub struct TestFs {
     dir: PathBuf,
+    counters: LaneCell<PayloadCounters>,
 }
 
 impl TestFs {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            counters: LaneCell::new(PayloadCounters::default()),
+        })
     }
 
     pub fn dir(&self) -> &PathBuf {
@@ -664,15 +758,33 @@ impl TestFs {
 
 impl FsBackend for TestFs {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
-        fs::write(self.dir.join(hex_of(id)), body)
+        fs::write(self.dir.join(hex_of(id)), body)?;
+        // SAFETY: `TestFs` is owned by a single lane thread.
+        let c = unsafe { self.counters.get() };
+        c.puts = c.puts.wrapping_add(1);
+        c.put_bytes = c.put_bytes.wrapping_add(body.len() as u64);
+        Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.dir.join(hex_of(id))) {
-            Ok(data) => Ok(Some(data)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let res = match fs::read(self.dir.join(hex_of(id))) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        // SAFETY: `TestFs` is owned by a single lane thread.
+        let c = unsafe { self.counters.get() };
+        c.gets = c.gets.wrapping_add(1);
+        if let Some(ref v) = res {
+            c.get_bytes = c.get_bytes.wrapping_add(v.len() as u64);
         }
+        Ok(res)
+    }
+
+    fn payload_counters(&self) -> (u64, u64, u64, u64) {
+        // SAFETY: `TestFs` is owned by a single lane thread.
+        let c = unsafe { self.counters.get() };
+        (c.puts, c.put_bytes, c.gets, c.get_bytes)
     }
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
@@ -740,14 +852,28 @@ impl<T> LaneCell<T> {
 /// An in-memory backend for unit tests: a `diskio::FxHashMap<[u8; 16], Bytes>`.
 /// Same call shape as `TestFs`, no I/O, no filesystem, no locks: one
 /// lane thread owns the map (see `LaneCell`).
+struct MemFsInner {
+    map: diskio::FxHashMap<[u8; 16], bytes::Bytes>,
+    puts: u64,
+    put_bytes: u64,
+    gets: u64,
+    get_bytes: u64,
+}
+
 pub struct MemFs {
-    cells: LaneCell<diskio::FxHashMap<[u8; 16], bytes::Bytes>>,
+    cells: LaneCell<MemFsInner>,
 }
 
 impl MemFs {
     pub fn new() -> Self {
         Self {
-            cells: LaneCell::new(diskio::FxHashMap::default()),
+            cells: LaneCell::new(MemFsInner {
+                map: diskio::FxHashMap::default(),
+                puts: 0,
+                put_bytes: 0,
+                gets: 0,
+                get_bytes: 0,
+            }),
         }
     }
 }
@@ -761,20 +887,35 @@ impl Default for MemFs {
 impl FsBackend for MemFs {
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
         // SAFETY: `MemFs` is owned by a single lane thread.
-        unsafe { self.cells.get() }.insert(*id, bytes::Bytes::copy_from_slice(body));
+        let inner = unsafe { self.cells.get() };
+        inner.map.insert(*id, bytes::Bytes::copy_from_slice(body));
+        inner.puts = inner.puts.wrapping_add(1);
+        inner.put_bytes = inner.put_bytes.wrapping_add(body.len() as u64);
         Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
         // SAFETY: `MemFs` is owned by a single lane thread.
-        Ok(unsafe { self.cells.get() }.get(id).map(|b| b.to_vec()))
+        let inner = unsafe { self.cells.get() };
+        let res = inner.map.get(id).map(|b| b.to_vec());
+        inner.gets = inner.gets.wrapping_add(1);
+        if let Some(ref v) = res {
+            inner.get_bytes = inner.get_bytes.wrapping_add(v.len() as u64);
+        }
+        Ok(res)
     }
 
     fn list(&self) -> io::Result<Vec<[u8; 16]>> {
         // SAFETY: `MemFs` is owned by a single lane thread.
-        let mut ids: Vec<[u8; 16]> = unsafe { self.cells.get() }.keys().copied().collect();
+        let mut ids: Vec<[u8; 16]> = unsafe { self.cells.get() }.map.keys().copied().collect();
         ids.sort_unstable_by_key(|id| u128::from_le_bytes(*id));
         Ok(ids)
+    }
+
+    fn payload_counters(&self) -> (u64, u64, u64, u64) {
+        // SAFETY: `MemFs` is owned by a single lane thread.
+        let inner = unsafe { self.cells.get() };
+        (inner.puts, inner.put_bytes, inner.gets, inner.get_bytes)
     }
 }
 
@@ -1391,6 +1532,8 @@ pub struct LaneConfig {
     pub stop: Arc<AtomicBool>,
     pub initial_map_epoch: u64,
     pub shared_epoch: Option<Arc<AtomicU64>>,
+    pub metrics: Option<morze_metrics::LaneMetricsWriter>,
+    pub logger: Option<morze_logging::LaneLogger>,
     #[cfg(feature = "rdma")]
     pub rdma_lane: Option<Arc<rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
 }
@@ -1416,6 +1559,8 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
         stop,
         initial_map_epoch,
         shared_epoch,
+        metrics,
+        logger,
         #[cfg(feature = "rdma")]
         rdma_lane,
     } = cfg;
@@ -1554,6 +1699,8 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
             fs: fs_flush,
             fence: Some(fence),
             shared_epoch,
+            metrics,
+            logger,
             #[cfg(feature = "rdma")]
             rdma_lane,
             #[cfg(feature = "rdma")]
@@ -1591,6 +1738,13 @@ pub fn spawn_lane<T: Bearer + Send + 'static, B: FsBackend + ?Sized>(
             prev_reaps: 0,
             prev_events: 0,
             prev_handled: 0,
+            prev_metrics_handled: 0,
+            prev_metrics_puts: 0,
+            prev_metrics_put_bytes: 0,
+            prev_metrics_gets: 0,
+            prev_metrics_get_bytes: 0,
+            prev_metrics_errors: 0,
+            idle_flush_rounds: 0,
         });
         reactor.run();
     });
@@ -1637,6 +1791,8 @@ struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     fs: Arc<B>,
     fence: Option<Arc<cluster_caps::LaneEpochFence>>,
     shared_epoch: Option<Arc<AtomicU64>>,
+    metrics: Option<morze_metrics::LaneMetricsWriter>,
+    logger: Option<morze_logging::LaneLogger>,
     #[cfg(feature = "rdma")]
     rdma_lane: Option<Arc<rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>>,
     #[cfg(feature = "rdma")]
@@ -1710,6 +1866,13 @@ struct LaneTask<B: FsBackend + ?Sized, T: Bearer> {
     prev_reaps: u64,
     prev_events: u64,
     prev_handled: u64,
+    prev_metrics_handled: u64,
+    prev_metrics_puts: u64,
+    prev_metrics_put_bytes: u64,
+    prev_metrics_gets: u64,
+    prev_metrics_get_bytes: u64,
+    prev_metrics_errors: u64,
+    idle_flush_rounds: u32,
 }
 
 impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTask<B, T> {
@@ -1730,6 +1893,10 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
             self.rounds_with_work.store(self.rounds_work_acc, Ordering::Relaxed);
             self.rounds_idle.store(self.rounds_idle_acc, Ordering::Relaxed);
             let result = self.quiesce_and_drain(now);
+            self.update_lane_metrics(true);
+            if let Some(log) = self.logger.as_mut() {
+                log.flush_dropped();
+            }
             self.rx_errors
                 .store(self.server.bearer_ref().rx_errors().0, Ordering::Relaxed);
             self.tx_failed
@@ -1816,6 +1983,21 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         // batches every put the round produced.
         if self.fs.flush().is_err() {
             self.stalls.fetch_add(1, Ordering::Relaxed);
+            if let Some(m) = self.metrics.as_mut() {
+                m.inc_counter(SNODE_CTR_STALLS);
+                m.inc_counter(SNODE_CTR_ERRORS);
+            }
+            if let Some(log) = self.logger.as_mut() {
+                log.error(
+                    shinkansen::reactor::now_us(),
+                    morze_logging::TAG_SYSTEM,
+                    0,
+                    self.lane as u64,
+                    0,
+                    0,
+                    "lane fs.flush failed",
+                );
+            }
         }
         // The flush point is a harvest too: a device read that
         // landed during this round's flush sits finished in the
@@ -1905,8 +2087,25 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                         | (((tickets > 0) as u64) << 2)
                         | (((rdma_inflight > 0) as u64) << 3);
                     self.stalls.fetch_add(1, Ordering::Relaxed);
+                    if let Some(m) = self.metrics.as_mut() {
+                        m.inc_counter(SNODE_CTR_STALLS);
+                    }
+                    if let Some(log) = self.logger.as_mut() {
+                        log.warn(
+                            shinkansen::reactor::now_us(),
+                            morze_logging::TAG_SYSTEM,
+                            self.stall_rounds as u64,
+                            self.lane as u64,
+                            bits as i64,
+                            0,
+                            "lane stall episode detected",
+                        );
+                    }
                     if let Some(t) = &self.trace {
-                        trace!(t, Ev::Stall, 0, self.stall_rounds as u64, bits);
+                        // Record directly on the cold stall path even when
+                        // TraceRing.level == 0 (never raise level to Ev::Stall
+                        // when --trace is off, or every packet would be traced).
+                        t.rec(Ev::Stall, 0, self.stall_rounds as u64, bits);
                     }
                 }
             } else {
@@ -2063,6 +2262,12 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         // case; the clock is vDSO.
         let did_work =
             productive || disk_tickets_done > 0 || did_submit || pumped > 0;
+        self.update_lane_metrics(did_work);
+        if let Some(log) = self.logger.as_mut() {
+            if did_work || self.idle_flush_rounds == 0 {
+                log.flush_dropped();
+            }
+        }
         let work_end = std::time::Instant::now();
         if did_work {
             self.busy_acc_ns += (work_end - round_start).as_nanos() as u64;
@@ -2142,6 +2347,69 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
 }
 
 impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
+    #[inline]
+    fn update_lane_metrics(&mut self, did_work: bool) {
+        let should_flush = if did_work {
+            self.idle_flush_rounds = 0;
+            true
+        } else {
+            self.idle_flush_rounds = self.idle_flush_rounds.wrapping_add(1);
+            if self.idle_flush_rounds >= 64 {
+                self.idle_flush_rounds = 0;
+                true
+            } else {
+                false
+            }
+        };
+        let Some(m) = self.metrics.as_mut() else {
+            return;
+        };
+        let handled = self.server.handled();
+        let d_handled = handled.saturating_sub(self.prev_metrics_handled);
+        if d_handled > 0 {
+            m.add_counter(SNODE_CTR_OPS, d_handled);
+            self.prev_metrics_handled = handled;
+        }
+        let (puts, put_bytes, gets, get_bytes) = self.fs.payload_counters();
+        let d_puts = puts.saturating_sub(self.prev_metrics_puts);
+        let d_put_bytes = put_bytes.saturating_sub(self.prev_metrics_put_bytes);
+        let d_gets = gets.saturating_sub(self.prev_metrics_gets);
+        let d_get_bytes = get_bytes.saturating_sub(self.prev_metrics_get_bytes);
+        if d_puts > 0 {
+            m.add_counter(SNODE_CTR_PUTS, d_puts);
+            self.prev_metrics_puts = puts;
+        }
+        if d_put_bytes > 0 {
+            m.add_counter(SNODE_CTR_BYTES_IN, d_put_bytes);
+            self.prev_metrics_put_bytes = put_bytes;
+        }
+        if d_gets > 0 {
+            m.add_counter(SNODE_CTR_GETS, d_gets);
+            self.prev_metrics_gets = gets;
+        }
+        if d_get_bytes > 0 {
+            m.add_counter(SNODE_CTR_BYTES_OUT, d_get_bytes);
+            self.prev_metrics_get_bytes = get_bytes;
+        }
+        let errors = self.server.errors() as u64;
+        let d_errors = errors.saturating_sub(self.prev_metrics_errors);
+        if d_errors > 0 {
+            m.add_counter(SNODE_CTR_ERRORS, d_errors);
+            self.prev_metrics_errors = errors;
+        }
+        m.set_gauge(
+            SNODE_GAUGE_IN_FLIGHT,
+            (self.server.small_in_flight() as u64).saturating_add(self.fs.tickets_in_flight()),
+        );
+        m.set_gauge(
+            SNODE_GAUGE_STORAGE_PRESSURE_PCT,
+            self.fs.storage_pressure_pct() as u64,
+        );
+        if should_flush {
+            m.flush_to_shared();
+        }
+    }
+
     /// Shutdown inside the lane (the stop flag ended serving; only
     /// the lane drives the ring, so in-flight device work is
     /// completed HERE, before the thread may return). Per round:
@@ -2293,6 +2561,8 @@ fn spawn_lanes_impl<B: FsBackend + ?Sized, T: Bearer + Send + 'static>(
                 stop,
                 initial_map_epoch: 0,
                 shared_epoch: None,
+                metrics: None,
+                logger: None,
                 #[cfg(feature = "rdma")]
                 rdma_lane: None,
             },

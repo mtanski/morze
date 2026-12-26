@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use cnode::map::{ChunkId, ClusterMap, PoolId, ProtectionSpec};
@@ -18,7 +19,7 @@ use shinkansen::rpc::dispatch::{Event, Reply, CODE_NOT_FOUND};
 
 use crate::{
     decode_u64_reply, decode_versioned_offset, encode_key_payload, encode_put_payload,
-    full_replica_count, initial_write_seq, open_shared_session, place_chunk_or_degraded,
+    full_replica_count, initial_write_seq, open_shared_session_on_ring, place_chunk_or_degraded,
     read_quorum, resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
     write_key_payload, write_quorum, write_versioned_put_payload, PlacementCacheKey, SessionKey,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS,
@@ -371,6 +372,7 @@ impl OpState {
 /// completes operations via [`AsyncSnodeClient::poll`].
 pub struct AsyncSnodeClient {
     map: ClusterMap,
+    shared_ring: Option<Arc<laneio::Ring>>,
     mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
     peers: HashMap<SessionKey, PeerState>,
     ops: HashMap<AsyncSnodeOpId, OpState>,
@@ -400,9 +402,24 @@ impl AsyncSnodeClient {
 
     /// Construct a client from an already-fetched [`ClusterMap`].
     pub fn from_map(map: ClusterMap) -> Self {
+        Self::from_map_inner(map, None)
+    }
+
+    /// Construct a client from an already-fetched [`ClusterMap`] whose lazily
+    /// opened mux bearers share the caller-owned [`laneio::Ring`].
+    ///
+    /// RX/TX SQEs submitted by those bearers are tagged with
+    /// [`laneio::DOMAIN_NETWORK`], leaving `DOMAIN_TCP` and `DOMAIN_DEVICE`
+    /// completions parked on the same ring undisturbed.
+    pub fn from_map_on_ring(map: ClusterMap, ring: Arc<laneio::Ring>) -> Self {
+        Self::from_map_inner(map, Some(ring))
+    }
+
+    fn from_map_inner(map: ClusterMap, shared_ring: Option<Arc<laneio::Ring>>) -> Self {
         let map_epoch = map.map_epoch;
         Self {
             map,
+            shared_ring,
             mux_bearers: HashMap::new(),
             peers: HashMap::new(),
             ops: HashMap::new(),
@@ -449,6 +466,12 @@ impl AsyncSnodeClient {
             self.placement_cache_epoch = map.map_epoch;
         }
         self.map = map;
+    }
+
+    /// Return the caller-owned shared [`laneio::Ring`], if constructed via
+    /// [`AsyncSnodeClient::from_map_on_ring`].
+    pub fn shared_ring(&self) -> Option<&Arc<laneio::Ring>> {
+        self.shared_ring.as_ref()
     }
 
     /// Number of currently in-flight operations.
@@ -812,6 +835,12 @@ impl AsyncSnodeClient {
     /// Poll all active peer sessions once without sleeping, flushing queued
     /// sends and pushing any completed operations into `out`.
     pub fn poll(&mut self, now_ms: u64, out: &mut Vec<AsyncSnodeCompletion>) {
+        self.poll_into(now_ms, out);
+    }
+
+    /// Poll all active peer sessions once without sleeping, appending any
+    /// completed operations into the caller-provided reusable buffer `out`.
+    pub fn poll_into(&mut self, now_ms: u64, out: &mut Vec<AsyncSnodeCompletion>) {
         self.peer_keys_scratch.clear();
         self.peer_keys_scratch.extend(self.peers.keys().copied());
         self.evict_scratch.clear();
@@ -968,11 +997,12 @@ impl AsyncSnodeClient {
                     self.peers.remove(&evict_key);
                 }
             }
-            let session = open_shared_session(
+            let session = open_shared_session_on_ring(
                 &mut self.mux_bearers,
                 addr.0,
                 addr.1,
                 self.port_per_lane,
+                self.shared_ring.as_ref(),
             )?;
             self.peers.insert(
                 addr,

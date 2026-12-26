@@ -21,7 +21,9 @@ rust_library(
         "//blocks/ec",
         "//client/cnode",
         "//client/core",
+        "//laneio",
         "//proto/cnode",
+        "//reactor",
         "//shinkansen",
         "@crates//:bytes",
         "@crates//:thiserror",
@@ -47,7 +49,9 @@ _SNODE_TEST_DEPS = [
     "//client/cnode",
     "//cnode:cnode_lib",
     "//diskio",
+    "//laneio",
     "//proto/cnode",
+    "//reactor",
     "//shinkansen",
     "@crates//:serde_json",
 ]
@@ -55,6 +59,16 @@ _SNODE_TEST_DEPS = [
 morze_integration_test(
     name = "async_client",
     srcs = ["tests/async_client.rs"],
+    aliases = _SNODE_TEST_ALIASES,
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _SNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "fiber_client_test",
+    srcs = ["tests/fiber_client_test.rs"],
     aliases = _SNODE_TEST_ALIASES,
     data = ["//snode:snode"],
     edition = "2021",

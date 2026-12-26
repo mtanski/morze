@@ -72,6 +72,10 @@ struct ExtentState {
     op_scratch: Vec<ExtentCompletion>,
     pool_pgs: PoolPgTable,
     pool_pg_version: u64,
+    puts: u64,
+    put_bytes: u64,
+    gets: u64,
+    get_bytes: u64,
 }
 
 /// Async pipelined `FsBackend` wrapper for one lane's `LaneExtentStore`.
@@ -114,6 +118,10 @@ impl ExtentFs {
                 op_scratch: Vec::new(),
                 pool_pgs: PoolPgTable::new(),
                 pool_pg_version: 0,
+                puts: 0,
+                put_bytes: 0,
+                gets: 0,
+                get_bytes: 0,
             }),
             attached: AtomicBool::new(false),
             shard_count,
@@ -237,6 +245,10 @@ impl ExtentFs {
                     let qp = st.pending_puts.pop_front().unwrap();
                     Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
+                    if let Ok(n) = outcome {
+                        st.puts = st.puts.wrapping_add(1);
+                        st.put_bytes = st.put_bytes.wrapping_add(n);
+                    }
                     if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {
                         st.ready
                             .push_back((pk, rid, reply.into_outcome(TicketOutcome::WriteLen(outcome))));
@@ -266,12 +278,20 @@ impl ExtentFs {
             let (token, outcome) = match c {
                 ExtentCompletion::Read { token, result } => {
                     let o = match result {
-                        Ok(b) => TicketOutcome::Get(Ok(Some(b))),
+                        Ok(b) => {
+                            st.gets = st.gets.wrapping_add(1);
+                            st.get_bytes = st.get_bytes.wrapping_add(b.len() as u64);
+                            TicketOutcome::Get(Ok(Some(b)))
+                        }
                         Err(e) => TicketOutcome::Get(Err(e)),
                     };
                     (token, o)
                 }
                 ExtentCompletion::Write { token, result } => {
+                    if let Ok(n) = result {
+                        st.puts = st.puts.wrapping_add(1);
+                        st.put_bytes = st.put_bytes.wrapping_add(n);
+                    }
                     (token, TicketOutcome::WriteLen(result))
                 }
             };
@@ -354,6 +374,12 @@ impl FsBackend for ExtentFs {
         count_pct.max(bytes_pct).min(100) as u8
     }
 
+    fn payload_counters(&self) -> (u64, u64, u64, u64) {
+        // SAFETY: accessed solely by the owning lane thread.
+        let st = unsafe { &*self.state.get() };
+        (st.puts, st.put_bytes, st.gets, st.get_bytes)
+    }
+
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
         let (shard, cid) = self.shard_for(id);
         let st = self.state_mut();
@@ -365,12 +391,20 @@ impl FsBackend for ExtentFs {
         if matches!(st.store.flush_policy(), diskio::FlushPolicy::Durable { .. }) {
             st.store.sync()?;
         }
+        st.puts = st.puts.wrapping_add(1);
+        st.put_bytes = st.put_bytes.wrapping_add(body.len() as u64);
         Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
         let (shard, cid) = self.shard_for(id);
-        self.state_mut().store.get_whole(shard, cid)
+        let st = self.state_mut();
+        let res = st.store.get_whole(shard, cid)?;
+        st.gets = st.gets.wrapping_add(1);
+        if let Some(ref v) = res {
+            st.get_bytes = st.get_bytes.wrapping_add(v.len() as u64);
+        }
+        Ok(res)
     }
 
     fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
@@ -424,7 +458,11 @@ impl FsBackend for ExtentFs {
         st.store.drain_standby();
         match st.store.submit_put_whole_in_pool(shard, pool_id, cid, body) {
             Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
-            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(()))),
+            Ok(ExtentSubmit::Done(Ok(n))) => {
+                st.puts = st.puts.wrapping_add(1);
+                st.put_bytes = st.put_bytes.wrapping_add(n);
+                Ok(Submit::Done(Ok(())))
+            }
             Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
             Err(e) if is_retryable_submit_err(&e) => Ok(Self::enqueue_put(
                 st,
@@ -470,7 +508,11 @@ impl FsBackend for ExtentFs {
             .submit_put_gather_in_pool(shard, pool_id, cid, segments)
         {
             Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
-            Ok(ExtentSubmit::Done(Ok(_))) => Ok(Submit::Done(Ok(()))),
+            Ok(ExtentSubmit::Done(Ok(n))) => {
+                st.puts = st.puts.wrapping_add(1);
+                st.put_bytes = st.put_bytes.wrapping_add(n);
+                Ok(Submit::Done(Ok(())))
+            }
             Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
             Err(e) if is_retryable_submit_err(&e) => Ok(Self::enqueue_put(
                 st,
@@ -503,13 +545,18 @@ impl FsBackend for ExtentFs {
         }
         let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l,
-            None => return Ok(Submit::Done(Ok(None))),
+            None => {
+                st.gets = st.gets.wrapping_add(1);
+                return Ok(Submit::Done(Ok(None)));
+            }
         };
         if offset >= total {
+            st.gets = st.gets.wrapping_add(1);
             return Ok(Submit::Done(Ok(Some(bytes::Bytes::new()))));
         }
         let read_len = len.min((total - offset) as usize);
         if read_len == 0 {
+            st.gets = st.gets.wrapping_add(1);
             return Ok(Submit::Done(Ok(Some(bytes::Bytes::new()))));
         }
         match st
@@ -517,11 +564,21 @@ impl FsBackend for ExtentFs {
             .submit_read_range_in_pool(shard, pool_id, cid, offset, read_len)
         {
             Ok(Some(token)) => Ok(Submit::Ticket(token)),
-            Ok(None) => Ok(Submit::Done(Ok(None))),
+            Ok(None) => {
+                st.gets = st.gets.wrapping_add(1);
+                Ok(Submit::Done(Ok(None)))
+            }
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 match st.store.read_range_in_pool(shard, pool_id, cid, offset, read_len) {
-                    Ok(data) => Ok(Submit::Done(Ok(Some(bytes::Bytes::from(data))))),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Submit::Done(Ok(None))),
+                    Ok(data) => {
+                        st.gets = st.gets.wrapping_add(1);
+                        st.get_bytes = st.get_bytes.wrapping_add(data.len() as u64);
+                        Ok(Submit::Done(Ok(Some(bytes::Bytes::from(data)))))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        st.gets = st.gets.wrapping_add(1);
+                        Ok(Submit::Done(Ok(None)))
+                    }
                     Err(e) => Ok(Submit::Done(Err(e))),
                 }
             }
@@ -619,6 +676,8 @@ impl FsBackend for ExtentFs {
         if matches!(st.store.flush_policy(), diskio::FlushPolicy::Durable { .. }) {
             st.store.sync()?;
         }
+        st.puts = st.puts.wrapping_add(1);
+        st.put_bytes = st.put_bytes.wrapping_add(body.len() as u64);
         Ok(())
     }
 
@@ -627,11 +686,21 @@ impl FsBackend for ExtentFs {
         let st = self.state_mut();
         let len = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l as usize,
-            None => return Ok(None),
+            None => {
+                st.gets = st.gets.wrapping_add(1);
+                return Ok(None);
+            }
         };
         match st.store.read_range_in_pool(shard, pool_id, cid, 0, len) {
-            Ok(data) => Ok(Some(data)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(data) => {
+                st.gets = st.gets.wrapping_add(1);
+                st.get_bytes = st.get_bytes.wrapping_add(data.len() as u64);
+                Ok(Some(data))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                st.gets = st.gets.wrapping_add(1);
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -647,15 +716,26 @@ impl FsBackend for ExtentFs {
         let st = self.state_mut();
         let total = match st.store.chunk_len_in_pool(shard, pool_id, cid) {
             Some(l) => l,
-            None => return Ok(None),
+            None => {
+                st.gets = st.gets.wrapping_add(1);
+                return Ok(None);
+            }
         };
         if offset >= total {
+            st.gets = st.gets.wrapping_add(1);
             return Ok(Some(Vec::new()));
         }
         let read_len = len.min((total - offset) as usize);
         match st.store.read_range_in_pool(shard, pool_id, cid, offset, read_len) {
-            Ok(data) => Ok(Some(data)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(data) => {
+                st.gets = st.gets.wrapping_add(1);
+                st.get_bytes = st.get_bytes.wrapping_add(data.len() as u64);
+                Ok(Some(data))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                st.gets = st.gets.wrapping_add(1);
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }

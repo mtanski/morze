@@ -119,11 +119,11 @@ pub(crate) fn is_udp_payload_limit_error(e: &io::Error) -> bool {
     e.get_ref()
         .is_some_and(|inner| inner.downcast_ref::<UdpPayloadLimit>().is_some())
 }
-/// The buffer group id this bearer registers its ring under.
+/// The buffer group id standalone bearers register their ring under.
 const BGID: u16 = 1;
-/// The io_uring user_data stamped on the multishot receive SQE.
+/// The io_uring user_data stamped on the multishot receive SQE (standalone rings).
 const RECV_USER_DATA: u64 = 0x5348_494E_4B53; // "SHINKS"
-/// The user_data stamped on TX SQEs (SendMsg): base plus the TX
+/// The user_data stamped on TX SQEs (SendMsg, standalone rings): base plus the TX
 /// slot index in the low bits, so a completion frees exactly the
 /// slot its send used. (Slot allocation MUST NOT assume in-order
 /// completions: the kernel may complete sends out of order, and a
@@ -131,6 +131,20 @@ const RECV_USER_DATA: u64 = 0x5348_494E_4B53; // "SHINKS"
 /// kernel is still reading -- corrupting in-flight datagrams,
 /// measured at >64 outstanding SQEs.)
 const SEND_USER_DATA: u64 = 0x5348_494E_4B53_0000;
+/// Standalone cancel `user_data` values.
+const RX_CANCEL_USER_DATA: u64 = 0xD1FF;
+const TX_CANCEL_USER_DATA: u64 = 0xD1FE;
+/// `DOMAIN_NETWORK` bit layout for shared rings:
+/// - bits 48..63: `DOMAIN_NETWORK` tag (`0x4E53`)
+/// - bits 32..47: per-bearer ID (allocated via `laneio::Ring::alloc_network_bearer_ids`)
+/// - bit 31: multishot receive completion
+/// - bit 30: async cancel completion (bit 0 distinguishes RX=0 vs TX=1 cancel)
+/// - bits 0..15: TX slot index (when bits 31 and 30 are both 0)
+const NET_RECV_BIT: u64 = 0x8000_0000;
+const NET_CANCEL_BIT: u64 = 0x4000_0000;
+/// Minimum caller-owned shared ring dimensions accepted by `bind_on_ring*`.
+const MIN_SHARED_RING_SQ: u32 = 16;
+const MIN_SHARED_RING_CQ: u32 = 64;
 /// IPPROTO_UDP (17) for the UDP_SEGMENT cmsg level.
 const IPPROTO_UDP: libc::c_int = 17;
 /// UDP_SEGMENT (103): the cmsg value is the segment SIZE in bytes;
@@ -206,9 +220,14 @@ pub struct BatchIoUring {
     /// reap below parks every completion that is neither RX nor TX
     /// for its owning domain instead of dropping it.
     ring: Arc<laneio::Ring>,
+    bgid: u16,
+    recv_user_data: u64,
+    send_user_data: u64,
+    rx_cancel_user_data: u64,
+    tx_cancel_user_data: u64,
     socket: UdpSocket,
     fd: io_uring::types::Fd,
-    arena: BufArena,
+    arena: std::mem::ManuallyDrop<BufArena>,
     /// Per-slot state of the provided-buffer ring (see
     /// `reactor_core::buf::SlotTable`): the transition guard every
     /// completion, handout and return below goes through. `posted()`
@@ -238,11 +257,11 @@ pub struct BatchIoUring {
     drop_queue: crate::bearer::RecycleQueue,
     /// RecvMsgMulti template (stable heap addresses; the kernel
     /// reads name/control lengths from it per completion parse).
-    recv_msghdr: Box<libc::msghdr>,
+    recv_msghdr: std::mem::ManuallyDrop<Box<libc::msghdr>>,
     #[allow(dead_code)] // kernel writes peer address here per completion (read via RecvMsgOut)
-    recv_name: Box<libc::sockaddr_storage>,
+    recv_name: std::mem::ManuallyDrop<Box<libc::sockaddr_storage>>,
     #[allow(dead_code)] // pointed to by recv_msghdr; read by the kernel
-    recv_iov: Box<libc::iovec>,
+    recv_iov: std::mem::ManuallyDrop<Box<libc::iovec>>,
     sent: usize,
     received: usize,
     max_packet: usize,
@@ -284,7 +303,7 @@ pub struct BatchIoUring {
     /// `send_batch` reaps first when the pool is full, and if every
     /// slot is still outstanding the flush reports `Ok(0)`
     /// (backpressure, the outbox retries next round).
-    tx: Box<[TxSlot]>,
+    tx: std::mem::ManuallyDrop<Box<[TxSlot]>>,
     /// Free TX slot indices (stack): pop to allocate, push on CQE.
     tx_free: Vec<u32>,
     /// TX slots with SQEs submitted whose CQE has not been reaped.
@@ -605,7 +624,50 @@ impl BatchIoUring {
         // of failing the bind. Every other error returns at once;
         // see `retry_on_enomem` for the exact contract.
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
-            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, None)
+            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, None, None)
+        })
+    }
+
+    /// Bind on a caller-owned shared [`laneio::Ring`], tagging RX/TX SQEs
+    /// with [`laneio::DOMAIN_NETWORK`].
+    ///
+    /// Foreign completions (`DOMAIN_TCP`, `DOMAIN_DEVICE`, or untagged) are
+    /// parked via [`laneio::Ring::park`] and never consumed by this bearer.
+    /// Existing constructors retain their legacy untagged `user_data` values.
+    pub fn bind_on_ring(
+        local: SocketAddr,
+        max_packet: usize,
+        ring: Arc<laneio::Ring>,
+    ) -> io::Result<Self> {
+        Self::bind_on_ring_with_sizing(
+            local,
+            max_packet,
+            DEFAULT_RX_BUFFERS,
+            DEFAULT_TX_SLOTS,
+            ring,
+        )
+    }
+
+    /// Bind on a caller-owned shared [`laneio::Ring`] with explicit RX buffer
+    /// and TX slot sizing, tagging RX/TX SQEs with [`laneio::DOMAIN_NETWORK`].
+    pub fn bind_on_ring_with_sizing(
+        local: SocketAddr,
+        max_packet: usize,
+        rx_buffers: usize,
+        tx_slots: usize,
+        ring: Arc<laneio::Ring>,
+    ) -> io::Result<Self> {
+        let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
+        let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
+        retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
+            Self::bind_with_sizing_inner(
+                local,
+                max_packet,
+                rx_buffers,
+                tx_slots,
+                None,
+                Some(Arc::clone(&ring)),
+            )
         })
     }
 
@@ -638,7 +700,7 @@ impl BatchIoUring {
         let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
         let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
-            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, Some(lanes))
+            Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, Some(lanes), None)
         })
     }
 
@@ -657,6 +719,7 @@ impl BatchIoUring {
         rx_buffers: usize,
         tx_slots: usize,
         reuseport_lanes: Option<usize>,
+        existing_ring: Option<Arc<laneio::Ring>>,
     ) -> io::Result<Self> {
         let socket: UdpSocket = if let Some(lanes) = reuseport_lanes {
             super::reuseport_bpf::bind_reuseport_udp(local, lanes)?
@@ -711,23 +774,69 @@ impl BatchIoUring {
         // dropped device completion is the same deaf-ring collapse
         // one ring over. The budget prices exactly that sum; an
         // impossible one is refused at build time (`Budget::check`).
-        let budget = lane_budget(
-            rx_buffers as u32,
-            tx_slots as u32,
-            laneio::Demand {
-                sq: DEVICE_RING_RESERVE,
-                cq: DEVICE_RING_RESERVE,
-            },
-        );
-        let (sq_entries, cq_entries) = (budget.sq(), budget.cq());
-        // Built through `laneio::Ring::for_budget`: the same build
-        // sequence as before (`setup_coop_taskrun` + `setup_cqsize`,
-        // with the plain-ring fallback for older kernels, where the
-        // CQ size doubles as the SQ size) -- only the ring is the
-        // lane's shared one now, both queues are sized from the
-        // domains' declared demands, and an impossible budget is
-        // refused, never built.
-        let ring = std::sync::Arc::new(laneio::Ring::for_budget(&budget)?);
+        let (
+            ring,
+            sq_entries,
+            cq_entries,
+            bgid,
+            recv_user_data,
+            send_user_data,
+            rx_cancel_user_data,
+            tx_cancel_user_data,
+        ) = match existing_ring {
+            Some(ring) => {
+                let (sq, cq) = ring.budget();
+                if sq < MIN_SHARED_RING_SQ || cq < MIN_SHARED_RING_CQ {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "shared laneio::Ring too small: sq={sq}, cq={cq} (minimum sq={MIN_SHARED_RING_SQ}, cq={MIN_SHARED_RING_CQ})"
+                        ),
+                    ));
+                }
+                let (bgid, bearer_id) = ring.alloc_network_bearer_ids()?;
+                let base = laneio::tag(laneio::DOMAIN_NETWORK) | ((bearer_id as u64) << 32);
+                (
+                    ring,
+                    sq,
+                    cq,
+                    bgid,
+                    base | NET_RECV_BIT,
+                    base,
+                    base | NET_CANCEL_BIT,
+                    base | NET_CANCEL_BIT | 1,
+                )
+            }
+            None => {
+                let budget = lane_budget(
+                    rx_buffers as u32,
+                    tx_slots as u32,
+                    laneio::Demand {
+                        sq: DEVICE_RING_RESERVE,
+                        cq: DEVICE_RING_RESERVE,
+                    },
+                );
+                let (sq_entries, cq_entries) = (budget.sq(), budget.cq());
+                // Built through `laneio::Ring::for_budget`: the same build
+                // sequence as before (`setup_coop_taskrun` + `setup_cqsize`,
+                // with the plain-ring fallback for older kernels, where the
+                // CQ size doubles as the SQ size) -- only the ring is the
+                // lane's shared one now, both queues are sized from the
+                // domains' declared demands, and an impossible budget is
+                // refused, never built.
+                let ring = std::sync::Arc::new(laneio::Ring::for_budget(&budget)?);
+                (
+                    ring,
+                    sq_entries,
+                    cq_entries,
+                    BGID,
+                    RECV_USER_DATA,
+                    SEND_USER_DATA,
+                    RX_CANCEL_USER_DATA,
+                    TX_CANCEL_USER_DATA,
+                )
+            }
+        };
         let ring_bytes = rx_buffers * std::mem::size_of::<io_uring::types::BufRingEntry>();
         let arena = BufArena::new(ring_bytes, rx_buffers, max_packet)?;
         // All-Posted BEFORE the publish loop below: every slot is
@@ -749,11 +858,28 @@ impl BatchIoUring {
                 io.submitter().register_buf_ring_with_flags(
                     arena.prefix_ptr() as u64,
                     rx_buffers as u16,
-                    BGID,
+                    bgid,
                     0,
                 )
             })?;
         }
+        struct BufRingGuard<'a> {
+            ring: &'a laneio::Ring,
+            bgid: u16,
+            armed: bool,
+        }
+        impl Drop for BufRingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.ring.with(|io| io.submitter().unregister_buf_ring(self.bgid));
+                }
+            }
+        }
+        let mut buf_ring_guard = BufRingGuard {
+            ring: &ring,
+            bgid,
+            armed: true,
+        };
         // The opcode needs an fd for the SQEs; a dup keeps the std
         // socket (sends, local_addr, close) and the ring on separate
         // fds of the same socket, so neither drop double-closes.
@@ -777,20 +903,27 @@ impl BatchIoUring {
             msg_controllen: 0,
             msg_flags: 0,
         });
+        buf_ring_guard.armed = false;
+        drop(buf_ring_guard);
         let mut bearer = Self {
             ring,
+            bgid,
+            recv_user_data,
+            send_user_data,
+            rx_cancel_user_data,
+            tx_cancel_user_data,
             socket,
             fd,
-            arena,
+            arena: std::mem::ManuallyDrop::new(arena),
             slots,
             tail,
             ready: VecDeque::new(),
             recycle: VecDeque::new(),
             recycle_scratch: Vec::new(),
             drop_queue: Arc::new(Mutex::new(VecDeque::new())),
-            recv_msghdr,
-            recv_name,
-            recv_iov,
+            recv_msghdr: std::mem::ManuallyDrop::new(recv_msghdr),
+            recv_name: std::mem::ManuallyDrop::new(recv_name),
+            recv_iov: std::mem::ManuallyDrop::new(recv_iov),
             sent: 0,
             received: 0,
             // `max_packet` is the trait's "largest datagram this
@@ -809,25 +942,27 @@ impl BatchIoUring {
             sq_entries,
             cq_entries,
             needs_rearm: false,
-            tx: (0..tx_slots)
-                .map(|_| TxSlot {
-                    hdr: unsafe { std::mem::zeroed() },
-                    iovs: (0..TX_IOVS)
-                        .map(|_| libc::iovec {
-                            iov_base: std::ptr::null_mut(),
-                            iov_len: 0,
-                        })
-                        .collect::<Box<[_]>>(),
-                    name: unsafe { std::mem::zeroed() },
-                    cmsg: [0; 4],
-                    iovs_used: 0,
-                    last_total: 0,
-                    last_run: 0,
-                    gather_hdrs: Vec::with_capacity((TX_IOVS / 2) * 64),
-                    bodies: Vec::new(),
-                    data: Vec::new(),
-                })
-                .collect::<Box<[_]>>(),
+            tx: std::mem::ManuallyDrop::new(
+                (0..tx_slots)
+                    .map(|_| TxSlot {
+                        hdr: unsafe { std::mem::zeroed() },
+                        iovs: (0..TX_IOVS)
+                            .map(|_| libc::iovec {
+                                iov_base: std::ptr::null_mut(),
+                                iov_len: 0,
+                            })
+                            .collect::<Box<[_]>>(),
+                        name: unsafe { std::mem::zeroed() },
+                        cmsg: [0; 4],
+                        iovs_used: 0,
+                        last_total: 0,
+                        last_run: 0,
+                        gather_hdrs: Vec::with_capacity((TX_IOVS / 2) * 64),
+                        bodies: Vec::new(),
+                        data: Vec::new(),
+                    })
+                    .collect::<Box<[_]>>(),
+            ),
             tx_pending: 0,
             tx_unsent: 0,
             defer_submit: false,
@@ -926,6 +1061,11 @@ impl BatchIoUring {
         enable_pmtudisc(&bearer.socket, &local)?;
         bearer.path_mtu = mtu;
         Ok((bearer, mtu))
+    }
+
+    /// Buffer group ID registered for this bearer's provided-buffer ring.
+    pub fn bgid(&self) -> u16 {
+        self.bgid
     }
 
     /// Failed multishot re-arm attempts and the last failure's errno.
@@ -1063,10 +1203,10 @@ impl BatchIoUring {
         let entry = io_uring::opcode::RecvMsgMulti::new(
             self.fd,
             self.recv_msghdr.as_ref() as *const libc::msghdr,
-            BGID,
+            self.bgid,
         )
         .build()
-        .user_data(RECV_USER_DATA);
+        .user_data(self.recv_user_data);
         // One SQE through the shared ring (`Ring::push`: false = SQ
         // full, nothing pushed), then the submit through
         // `Ring::submit`.
@@ -1273,7 +1413,7 @@ impl BatchIoUring {
         let mut replays: Vec<u16> = Vec::new();
         let cqes = std::mem::take(&mut self.cqe_scratch);
         for &(user_data, result, flags) in cqes.iter() {
-            if user_data & !0xFFFF == SEND_USER_DATA {
+            if user_data & !0xFFFF == self.send_user_data {
                 // A TX completion, ok or refused: the slot named in
                 // user_data is free again. A refusal (negative
                 // result: the kernel rejected the send at completion
@@ -1281,29 +1421,35 @@ impl BatchIoUring {
                 // optimistic accounting treats a refused send exactly
                 // like wire loss.
                 let slot = (user_data & 0xFFFF) as usize;
-                if result < 0 {
-                    self.tx_failed += 1;
-                    self.tx_failed_errno = -result;
-                    // What was rejected: total datagram bytes and the
-                    // segment count of the run (1 = unsegmented).
-                    let s = &self.tx[slot];
-                    self.tx_failed_total = s.last_total;
-                    self.tx_failed_run = s.last_run;
-                    if let Some(t) = &self.trace {
-                        trace!(t, Ev::Tx, 0, self.tx_failed_total as u64, self.tx_failed_errno as u64);
-                    }
-                }
                 if slot < self.tx_slots {
+                    if result < 0 {
+                        self.tx_failed += 1;
+                        self.tx_failed_errno = -result;
+                        // What was rejected: total datagram bytes and the
+                        // segment count of the run (1 = unsegmented).
+                        let s = &self.tx[slot];
+                        self.tx_failed_total = s.last_total;
+                        self.tx_failed_run = s.last_run;
+                        if let Some(t) = &self.trace {
+                            trace!(t, Ev::Tx, 0, self.tx_failed_total as u64, self.tx_failed_errno as u64);
+                        }
+                    }
                     // Release any gather bodies (drop-recycles
                     // their ring slots) before the slot is reused.
                     self.tx[slot].bodies.clear();
                     self.tx_free.push(slot as u32);
+                } else if result < 0 {
+                    self.tx_failed += 1;
+                    self.tx_failed_errno = -result;
+                    if let Some(t) = &self.trace {
+                        trace!(t, Ev::Tx, 0, 0, self.tx_failed_errno as u64);
+                    }
                 }
                 self.tx_pending = self.tx_pending.saturating_sub(1);
                 n_cqes += 1;
                 continue;
             }
-            if user_data != RECV_USER_DATA {
+            if user_data != self.recv_user_data {
                 // Neither the multishot receive nor a TX slot: a
                 // completion of another domain on the shared ring
                 // (the block device first of all). Park it for its
@@ -1638,7 +1784,7 @@ impl BatchIoUring {
                 0
             }
         };
-        let head = match self.ring.with(|io| io.submitter().register_buf_ring_head(BGID)) {
+        let head = match self.ring.with(|io| io.submitter().register_buf_ring_head(self.bgid)) {
             Ok(head) => head as u16,
             Err(_) => {
                 self.ring_head_read_failed
@@ -1909,7 +2055,7 @@ impl BatchIoUring {
         }
         let entry = io_uring::opcode::SendMsg::new(self.fd, &slot.hdr as *const libc::msghdr)
             .build()
-            .user_data(SEND_USER_DATA | slot_idx as u64);
+            .user_data(self.send_user_data | slot_idx as u64);
         let run_bytes: usize = items.iter().map(|(h, b)| h.len() + b.len()).sum();
         self.tx[slot_idx].last_total = run_bytes;
         self.tx[slot_idx].last_run = run;
@@ -2031,7 +2177,7 @@ impl BatchIoUring {
         // its own CQE, which carries the slot index in user_data).
         let entry = io_uring::opcode::SendMsg::new(self.fd, &slot.hdr as *const libc::msghdr)
             .build()
-            .user_data(SEND_USER_DATA | slot_idx as u64);
+            .user_data(self.send_user_data | slot_idx as u64);
         // One SQE through the shared ring (`Ring::push`: false = SQ
         // full); the slot goes back on the free list and the send is
         // refused, exactly like the SQ-full refusal this replaces.
@@ -2109,20 +2255,23 @@ impl Drop for BatchIoUring {
         // Stop the multishot receive and any in-flight TX SQEs before the
         // arena, recv_msghdr, or TX slots go away.
         let mut cancel_expected = 0usize;
-        let rx_cancel = io_uring::opcode::AsyncCancel2::new(
-            io_uring::types::CancelBuilder::user_data(RECV_USER_DATA),
-        )
-        .build()
-        .user_data(0xD1FF);
-        if self.ring.push(rx_cancel) {
-            cancel_expected += 1;
+        let mut rx_done = self.needs_rearm;
+        if !rx_done {
+            let rx_cancel = io_uring::opcode::AsyncCancel2::new(
+                io_uring::types::CancelBuilder::user_data(self.recv_user_data),
+            )
+            .build()
+            .user_data(self.rx_cancel_user_data);
+            if self.ring.push(rx_cancel) {
+                cancel_expected += 1;
+            }
         }
         if self.tx_pending > 0 {
             let tx_cancel = io_uring::opcode::AsyncCancel2::new(
                 io_uring::types::CancelBuilder::fd(self.fd).all(),
             )
             .build()
-            .user_data(0xD1FE);
+            .user_data(self.tx_cancel_user_data);
             if self.ring.push(tx_cancel) {
                 cancel_expected += 1;
             }
@@ -2131,12 +2280,14 @@ impl Drop for BatchIoUring {
             let _ = self.ring.submit_at(enters::SHUTDOWN_SUBMIT);
         }
 
-        // Reap CQEs in a bounded loop until all network CQEs return or the
-        // ring is empty after cancel.
-        let mut rx_done = self.needs_rearm;
+        // Reap CQEs until our own RX/TX/cancel CQEs complete or the
+        // wall-clock deadline expires. Foreign completions on a shared ring
+        // are parked back into their domain inboxes and do NOT eat into
+        // our cancel budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         let mut cancels_seen = 0usize;
         let mut cqes = std::mem::take(&mut self.cqe_scratch);
-        for _ in 0..64 {
+        while !(rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected) {
             cqes.clear();
             self.ring.with(|io| {
                 let mut cq = io.completion();
@@ -2145,26 +2296,23 @@ impl Drop for BatchIoUring {
                 }
             });
             if cqes.is_empty() {
-                if rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected {
+                let now = std::time::Instant::now();
+                if now >= deadline {
                     break;
                 }
-                let _ = self.ring.with(|io| io.submit_and_wait(1));
-                self.ring.with(|io| {
-                    let mut cq = io.completion();
-                    for cqe in &mut cq {
-                        cqes.push((cqe.user_data(), cqe.result(), cqe.flags()));
-                    }
-                });
-                if cqes.is_empty() {
-                    continue;
-                }
+                let remaining_us = deadline
+                    .saturating_duration_since(now)
+                    .as_micros()
+                    .clamp(1, 20_000) as u64;
+                let _ = self.ring.wait(1, remaining_us);
+                continue;
             }
             for &(ud, result, flags) in &cqes {
-                if ud == 0xD1FF || ud == 0xD1FE {
+                if ud == self.rx_cancel_user_data || ud == self.tx_cancel_user_data {
                     cancels_seen += 1;
-                } else if ud & !0xFFFF == SEND_USER_DATA {
+                } else if ud & !0xFFFF == self.send_user_data {
                     self.tx_pending = self.tx_pending.saturating_sub(1);
-                } else if ud == RECV_USER_DATA {
+                } else if ud == self.recv_user_data {
                     if !io_uring::cqueue::more(flags) {
                         rx_done = true;
                     }
@@ -2172,17 +2320,35 @@ impl Drop for BatchIoUring {
                     self.ring.park(ud, result);
                 }
             }
-            if rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected {
-                break;
-            }
         }
         self.cqe_scratch = cqes;
 
-        let _ = self.ring.with(|io| io.submitter().unregister_buf_ring(BGID));
-        // The ring is gone (its SQEs referenced the fd), so the dup
-        // behind `fd` can close now; io_uring's Fd has no Drop of its
-        // own. The std socket still owns and closes its own fd.
-        unsafe { libc::close(self.fd.0) };
+        if rx_done {
+            let _ = self
+                .ring
+                .with(|io| io.submitter().unregister_buf_ring(self.bgid));
+            // SAFETY: RX is stopped and the buf ring is unregistered, so the
+            // kernel no longer references the arena or recv msghdr buffers.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.recv_msghdr);
+                std::mem::ManuallyDrop::drop(&mut self.recv_iov);
+                std::mem::ManuallyDrop::drop(&mut self.recv_name);
+                std::mem::ManuallyDrop::drop(&mut self.arena);
+            }
+        }
+        if self.tx_pending == 0 {
+            // SAFETY: no TX SQEs remain in flight, so the kernel no longer
+            // references any TxSlot pointers.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.tx);
+            }
+        }
+        if rx_done && self.tx_pending == 0 {
+            // All SQEs referencing `fd` have completed, so the dup can close
+            // now; io_uring's Fd has no Drop of its own. The std socket still
+            // owns and closes its own fd.
+            unsafe { libc::close(self.fd.0) };
+        }
     }
 }
 

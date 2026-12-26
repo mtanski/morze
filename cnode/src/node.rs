@@ -592,14 +592,9 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
-                    let reply = if payload.is_empty() {
-                        // Legacy raw ClusterMap reply for callers sending empty payload.
-                        Reply::ok(self.cached_map_bytes().to_vec())
-                    } else {
-                        match GetMapReq::from_capnp(&payload) {
-                            Ok(req) => Reply::ok(self.build_get_map_resp_bytes(&req)),
-                            Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
-                        }
+                    let reply = match GetMapReq::from_capnp(&payload) {
+                        Ok(req) => Reply::ok(self.build_get_map_resp_bytes(&req)),
+                        Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
                     self.complete(peer_key, request_id, reply, now_ms);
                 }
@@ -1223,9 +1218,7 @@ impl CnodeServer {
                         .iter()
                         .map(|d| {
                             d.upsert_nodes.len()
-                                + d.remove_nodes.len()
                                 + d.upsert_pools.len()
-                                + d.remove_pools.len()
                                 + d.upsert_acting_overrides.len()
                                 + d.remove_acting_overrides.len()
                         })

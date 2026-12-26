@@ -1,6 +1,8 @@
 pub mod client;
 pub mod fiber_server;
 pub mod server;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 use std::fmt;
 use std::io::Write as _;

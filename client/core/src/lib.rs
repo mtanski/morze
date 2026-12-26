@@ -141,6 +141,18 @@ pub fn bind_mux_bearer(
     Ok(MuxBearer::new(bearer))
 }
 
+/// Bind a shared [`BatchIoUring`] UDP bearer attached to a caller-owned
+/// [`laneio::Ring`] and wrapped in a [`MuxBearer`].
+pub fn bind_mux_bearer_on_ring(
+    target: SocketAddr,
+    frame_size: usize,
+    ring: std::sync::Arc<laneio::Ring>,
+) -> io::Result<MuxBearer<BatchIoUring>> {
+    let bind_addr = bind_addr_for(target);
+    let bearer = BatchIoUring::bind_on_ring(bind_addr, frame_size, ring)?;
+    Ok(MuxBearer::new(bearer))
+}
+
 /// Open a Shinkansen client [`Session`] over a fresh slot of an existing
 /// [`MuxBearer`], optionally pinning its target lane.
 pub fn open_mux_session(

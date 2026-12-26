@@ -101,6 +101,19 @@ morze_integration_test(
 )
 
 morze_integration_test(
+    name = "metrics_and_trace_test",
+    srcs = ["tests/metrics_and_trace_test.rs"],
+    aliases = _SNODE_ALIASES,
+    crate_features = _SNODE_FEATURES,
+    data = [":snode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_snode": "$(rootpath :snode)",
+    },
+    deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
+)
+
+morze_integration_test(
     name = "multi_core_test",
     srcs = ["tests/multi_core.rs"],
     aliases = _SNODE_ALIASES,

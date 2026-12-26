@@ -270,9 +270,9 @@ struct MapDelta {
   fromEpoch @0 :UInt64;
   toEpoch @1 :UInt64;
   upsertNodes @2 :List(NodeRecord);
-  removeNodes @3 :List(UInt64);
+  obsoleteRemoveNodes @3 :AnyPointer; # reserved to preserve pointer slot layout
   upsertPools @4 :List(Pool);
-  removePools @5 :List(UInt32);
+  obsoleteRemovePools @5 :AnyPointer; # reserved to preserve pointer slot layout
   upsertActingOverrides @6 :List(ActingOverride);
   removeActingOverrides @7 :List(ActingOverrideKey);
 }

@@ -28,6 +28,12 @@ pub const DEFAULT_DEBUG_LOG_LIMIT: usize = 100;
 /// Maximum line limit accepted by `GET /debug/logs`.
 pub const MAX_DEBUG_LOG_LIMIT: usize = 1024;
 
+/// Default record limit for `GET /debug/trace`.
+pub const DEFAULT_DEBUG_TRACE_LIMIT: usize = 256;
+
+/// Maximum record limit accepted by `GET /debug/trace`.
+pub const MAX_DEBUG_TRACE_LIMIT: usize = 4096;
+
 /// Maximum HTTP request body accepted by [`MetricsServer`].
 pub const METRICS_MAX_REQUEST_BYTES: usize = 4096;
 
@@ -654,12 +660,16 @@ impl LaneMetricsWriter {
 /// Callback that returns up to `limit` recent structured log lines.
 pub type DebugLogsFn = Arc<dyn Fn(usize, LogFormat) -> String + Send + Sync + 'static>;
 
+/// Callback that returns up to `limit` recent trace ring records.
+pub type DebugTraceFn = Arc<dyn Fn(usize) -> String + Send + Sync + 'static>;
+
 /// Configuration for [`MetricsServer`].
 pub struct MetricsServerConfig {
     pub bind_addr: SocketAddr,
     pub default_per_lane: bool,
     pub log_control: Option<Arc<LogControl>>,
     pub debug_logs_fn: Option<DebugLogsFn>,
+    pub debug_trace_fn: Option<DebugTraceFn>,
 }
 
 impl MetricsServerConfig {
@@ -669,6 +679,7 @@ impl MetricsServerConfig {
             default_per_lane: false,
             log_control: None,
             debug_logs_fn: None,
+            debug_trace_fn: None,
         }
     }
 }
@@ -684,6 +695,7 @@ impl MetricsServer {
         let default_per_lane = cfg.default_per_lane;
         let log_control = cfg.log_control;
         let debug_logs_fn = cfg.debug_logs_fn;
+        let debug_trace_fn = cfg.debug_trace_fn;
 
         let handler: HttpHandler = Arc::new(move |head: &HttpRequestHead, body: &[u8]| {
             route_request(
@@ -693,6 +705,7 @@ impl MetricsServer {
                 default_per_lane,
                 log_control.as_deref(),
                 debug_logs_fn.as_deref(),
+                debug_trace_fn.as_deref(),
             )
         });
 
@@ -732,6 +745,7 @@ fn route_request(
     default_per_lane: bool,
     log_control: Option<&LogControl>,
     debug_logs_fn: Option<&(dyn Fn(usize, LogFormat) -> String + Send + Sync)>,
+    debug_trace_fn: Option<&(dyn Fn(usize) -> String + Send + Sync)>,
 ) -> HttpResponseData {
     let (path, query) = split_path_query(&head.target);
     let is_get_or_head = head.method == "GET" || head.method == "HEAD";
@@ -830,6 +844,29 @@ fn route_request(
             };
             HttpResponseData::ok(content_type, dump(limit, format).into_bytes())
         }
+        "/debug/trace" if is_get_or_head => {
+            let Some(dump) = debug_trace_fn else {
+                return HttpResponseData::text(
+                    404,
+                    "Not Found",
+                    b"debug trace not configured\n".to_vec(),
+                );
+            };
+            let limit = match query_param(query, "limit") {
+                Some(v) => match v.parse::<usize>() {
+                    Ok(n) => n.clamp(1, MAX_DEBUG_TRACE_LIMIT),
+                    Err(_) => {
+                        return HttpResponseData::text(
+                            400,
+                            "Bad Request",
+                            b"invalid limit\n".to_vec(),
+                        );
+                    }
+                },
+                None => DEFAULT_DEBUG_TRACE_LIMIT,
+            };
+            HttpResponseData::ok("text/plain; charset=utf-8", dump(limit).into_bytes())
+        }
         _ => HttpResponseData::text(404, "Not Found", b"not found\n".to_vec()),
     }
 }
@@ -881,5 +918,97 @@ mod tests {
         let per_lane = reg.render_prometheus(true);
         assert!(per_lane.contains("svc_ops_total{lane=\"0\"} 5\n"), "{per_lane}");
         assert!(per_lane.contains("svc_ops_total{lane=\"1\"} 7\n"), "{per_lane}");
+    }
+
+    fn req_get(target: &str) -> HttpRequestHead {
+        let (path, query) = split_path_query(target);
+        HttpRequestHead {
+            method: "GET".to_string(),
+            target: target.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            version: 1,
+            headers: Vec::new(),
+            content_length: None,
+            chunked: false,
+            keep_alive: false,
+            expect_100_continue: false,
+            range: None,
+        }
+    }
+
+    #[test]
+    fn debug_trace_endpoint_unconfigured_returns_404() {
+        let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
+        let resp = route_request(&req_get("/debug/trace"), &[], &reg, false, None, None, None);
+        assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn debug_trace_endpoint_configured_handles_limit_and_invalid() {
+        let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
+        let dump = |limit: usize| format!("limit={limit}\n");
+
+        let resp = route_request(
+            &req_get("/debug/trace"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            Some(&dump),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, "text/plain; charset=utf-8");
+        assert_eq!(resp.body, format!("limit={DEFAULT_DEBUG_TRACE_LIMIT}\n").into_bytes());
+
+        let resp = route_request(
+            &req_get("/debug/trace?limit=5"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            Some(&dump),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"limit=5\n");
+
+        // Clamping: 0 -> 1, > MAX -> MAX.
+        let resp = route_request(
+            &req_get("/debug/trace?limit=0"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            Some(&dump),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"limit=1\n");
+
+        let resp = route_request(
+            &req_get("/debug/trace?limit=99999"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            Some(&dump),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, format!("limit={MAX_DEBUG_TRACE_LIMIT}\n").into_bytes());
+
+        // Invalid non-numeric limit -> 400.
+        let resp = route_request(
+            &req_get("/debug/trace?limit=abc"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            Some(&dump),
+        );
+        assert_eq!(resp.status, 400);
     }
 }

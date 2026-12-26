@@ -309,9 +309,7 @@ pub struct MapDelta {
     pub from_epoch: MapEpoch,
     pub to_epoch: MapEpoch,
     pub upsert_nodes: Vec<NodeRecord>,
-    pub remove_nodes: Vec<NodeId>,
     pub upsert_pools: Vec<Pool>,
-    pub remove_pools: Vec<PoolId>,
     pub upsert_acting_overrides: Vec<(PoolId, PgId, Vec<DeviceId>)>,
     pub remove_acting_overrides: Vec<(PoolId, PgId)>,
 }
@@ -455,14 +453,8 @@ impl ClusterMap {
                 self.map_epoch, delta.from_epoch
             )));
         }
-        for id in &delta.remove_nodes {
-            self.nodes.remove(id);
-        }
         for node in &delta.upsert_nodes {
             self.nodes.insert(node.node_id, node.clone());
-        }
-        for pool_id in &delta.remove_pools {
-            self.pools.remove(pool_id);
         }
         for pool in &delta.upsert_pools {
             self.pools.insert(pool.pool_id, pool.clone());

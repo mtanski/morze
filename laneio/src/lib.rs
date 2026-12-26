@@ -285,6 +285,12 @@ pub struct Ring {
     /// `submission().taskrun()` accurately reports whether pending
     /// task-work requires an `io_uring_enter`.
     has_taskrun_flag: bool,
+    /// Monotonic allocator for network bearer buffer-group IDs on shared
+    /// rings (starts at 2 so standalone rings using BGID 1 never collide).
+    next_bgid: Cell<u16>,
+    /// Monotonic allocator for network bearer IDs carried in bits 32..47 of
+    /// `DOMAIN_NETWORK` `user_data` tokens (starts at 1).
+    next_bearer_id: Cell<u16>,
 }
 
 // SAFETY: A `Ring` is driven exclusively from its single owning lane
@@ -425,7 +431,30 @@ impl Ring {
             sites: std::array::from_fn(|_| enters::Site::default()),
             cqes: std::sync::atomic::AtomicU64::new(0),
             has_taskrun_flag,
+            next_bgid: Cell::new(2),
+            next_bearer_id: Cell::new(1),
         })
+    }
+
+    /// Allocate a unique `(bgid, bearer_id)` pair for a network bearer
+    /// attached to this shared ring. Uses single-lane `Cell` counters
+    /// (zero atomics, no locks).
+    pub fn alloc_network_bearer_ids(&self) -> io::Result<(u16, u16)> {
+        let bgid = self.next_bgid.get();
+        let mut bearer_id = self.next_bearer_id.get();
+        // Reserve 0x5853 to avoid colliding with AF_XDP's XSK_POLL_USER_DATA.
+        if bearer_id == 0x5853 {
+            bearer_id = bearer_id.wrapping_add(1);
+        }
+        if bgid == 0 || bearer_id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "exhausted network bearer IDs on laneio::Ring",
+            ));
+        }
+        self.next_bgid.set(bgid.wrapping_add(1));
+        self.next_bearer_id.set(bearer_id.wrapping_add(1));
+        Ok((bgid, bearer_id))
     }
 
     /// True when `IORING_SETUP_TASKRUN_FLAG` is active on this ring,

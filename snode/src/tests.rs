@@ -424,6 +424,15 @@ fn lane_task_for(
         prev_reaps: 0,
         prev_events: 0,
         prev_handled: 0,
+        prev_metrics_handled: 0,
+        prev_metrics_puts: 0,
+        prev_metrics_put_bytes: 0,
+        prev_metrics_gets: 0,
+        prev_metrics_get_bytes: 0,
+        prev_metrics_errors: 0,
+        idle_flush_rounds: 0,
+        metrics: None,
+        logger: None,
     };
     (task, stop, finished, outcome)
 }
@@ -831,6 +840,15 @@ fn stall_task(
         prev_reaps: 0,
         prev_events: 0,
         prev_handled: 0,
+        prev_metrics_handled: 0,
+        prev_metrics_puts: 0,
+        prev_metrics_put_bytes: 0,
+        prev_metrics_gets: 0,
+        prev_metrics_get_bytes: 0,
+        prev_metrics_errors: 0,
+        idle_flush_rounds: 0,
+        metrics: None,
+        logger: None,
     };
     (task, stalls, trace)
 }

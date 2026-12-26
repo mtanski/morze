@@ -870,19 +870,9 @@ fn write_map_delta(d: &MapDelta, mut b: cp::map_delta::Builder<'_>) {
         write_node_record(n, un.reborrow().get(i as u32));
     }
 
-    let mut rn = b.reborrow().init_remove_nodes(d.remove_nodes.len() as u32);
-    for (i, &id) in d.remove_nodes.iter().enumerate() {
-        rn.set(i as u32, id);
-    }
-
     let mut up = b.reborrow().init_upsert_pools(d.upsert_pools.len() as u32);
     for (i, p) in d.upsert_pools.iter().enumerate() {
         write_pool(p, up.reborrow().get(i as u32));
-    }
-
-    let mut rp = b.reborrow().init_remove_pools(d.remove_pools.len() as u32);
-    for (i, &id) in d.remove_pools.iter().enumerate() {
-        rp.set(i as u32, id);
     }
 
     let mut uo = b
@@ -915,14 +905,6 @@ fn read_map_delta(r: cp::map_delta::Reader<'_>) -> Result<MapDelta, MapError> {
     {
         upsert_nodes.push(read_node_record(nr)?);
     }
-    let mut remove_nodes = Vec::new();
-    for id in r
-        .get_remove_nodes()
-        .map_err(|e| capnp_err(e.to_string()))?
-        .iter()
-    {
-        remove_nodes.push(id);
-    }
     let mut upsert_pools = Vec::new();
     for pr in r
         .get_upsert_pools()
@@ -930,14 +912,6 @@ fn read_map_delta(r: cp::map_delta::Reader<'_>) -> Result<MapDelta, MapError> {
         .iter()
     {
         upsert_pools.push(read_pool(pr)?);
-    }
-    let mut remove_pools = Vec::new();
-    for id in r
-        .get_remove_pools()
-        .map_err(|e| capnp_err(e.to_string()))?
-        .iter()
-    {
-        remove_pools.push(id);
     }
     let mut upsert_acting_overrides = Vec::new();
     for ov in r
@@ -964,9 +938,7 @@ fn read_map_delta(r: cp::map_delta::Reader<'_>) -> Result<MapDelta, MapError> {
         from_epoch: r.get_from_epoch(),
         to_epoch: r.get_to_epoch(),
         upsert_nodes,
-        remove_nodes,
         upsert_pools,
-        remove_pools,
         upsert_acting_overrides,
         remove_acting_overrides,
     })

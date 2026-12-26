@@ -13,6 +13,7 @@ _CNODE_DEPS = [
     "//proto/cnode",
     "//shinkansen",
     "@crates//:clap",
+    "@crates//:libc",
     "@crates//:prost",
     "@crates//:raft",
     "@crates//:redb",

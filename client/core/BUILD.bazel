@@ -10,6 +10,7 @@ rust_library(
     crate_name = "morze_client_core",
     edition = "2021",
     deps = [
+        "//laneio",
         "//shinkansen",
         "@crates//:thiserror",
     ],

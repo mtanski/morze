@@ -5,7 +5,18 @@ edition = "2021"
 license-file = "../../LICENSE"
 description = "Sans-IO HTTP/1.1 parser, formatter, blocking server, and blocking client"
 
+[features]
+default = []
+tls = ["dep:rustls", "dep:rustls-pki-types"]
+
 [dependencies]
 httparse = "1.10"
 laneio = { path = "../../laneio" }
 reactor = { path = "../../reactor" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+
+[[test]]
+name = "tls_tests"
+path = "tests/tls_tests.rs"
+required-features = ["tls"]

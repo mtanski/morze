@@ -4,6 +4,11 @@ pub mod async_client;
 pub use async_client::{
     AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome,
 };
+pub mod fiber_client;
+pub use fiber_client::{
+    snode_append, snode_delete, snode_get, snode_get_range, snode_put, snode_seal, SnodeFiberOp,
+    SnodeFiberReactor,
+};
 
 #[cfg(feature = "rdma")]
 pub mod rdma;
@@ -20,7 +25,8 @@ use cnode::placement::{
 };
 use cnode::wire::Anchor;
 use morze_client_core::{
-    bind_mux_bearer, open_mux_session, poll_call, PollBackoff, RpcCallError,
+    bind_mux_bearer, bind_mux_bearer_on_ring, open_mux_session, poll_call, PollBackoff,
+    RpcCallError,
 };
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_ec::{
@@ -3235,12 +3241,26 @@ pub(crate) fn open_shared_session(
     lane_id: u8,
     port_per_lane: bool,
 ) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
+    open_shared_session_on_ring(mux_bearers, target, lane_id, port_per_lane, None)
+}
+
+pub(crate) fn open_shared_session_on_ring(
+    mux_bearers: &mut HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
+    target: SocketAddr,
+    lane_id: u8,
+    port_per_lane: bool,
+    shared_ring: Option<&std::sync::Arc<laneio::Ring>>,
+) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
     let dest = route_session_addr(target, lane_id, port_per_lane);
     let bind_addr = morze_client_core::bind_addr_for(dest);
     let mux = match mux_bearers.entry(bind_addr) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => {
-            let bearer = bind_mux_bearer(dest, 65_507).map_err(|source| SnodeClientError::Bind {
+            let bearer = match shared_ring {
+                Some(ring) => bind_mux_bearer_on_ring(dest, 65_507, std::sync::Arc::clone(ring)),
+                None => bind_mux_bearer(dest, 65_507),
+            }
+            .map_err(|source| SnodeClientError::Bind {
                 addr: bind_addr,
                 source,
             })?;

@@ -37,14 +37,17 @@ use diskio::{FlushPolicy, IoMode};
 use morze_logging::{
     LaneLogger, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE,
 };
-use morze_metrics::{MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
+use morze_metrics::{MetricsRegistry, MetricsServer, MetricsServerConfig};
 use serde::Serialize;
 use shinkansen::bearer::{
     raise_memlock, AfXdpBearer, BatchIoUring, Bearer, Capabilities, OwnedRecv, RecycleQueue,
     UmemConfig,
 };
 use shinkansen::reactor::trace::{Ev, TraceRing};
-use snode::{BackendConfig, MemFs, NodeConfig};
+use snode::{
+    BackendConfig, MemFs, NodeConfig, SNODE_COUNTER_DEFS, SNODE_GAUGE_DEFS, SNODE_GAUGE_LANES,
+    SNODE_GAUGE_READY, SNODE_GAUGE_UPTIME_S,
+};
 
 const AFTER_HELP: &str = "\
 --trace environment:
@@ -225,19 +228,12 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
-const SNODE_GAUGE_DEFS: &[MetricDef] = &[
-    MetricDef::new("ready", "Whether the snode server is ready (1 or 0)."),
-    MetricDef::new("uptime_s", "Server uptime in seconds."),
-    MetricDef::new("lanes", "Number of active lane threads."),
-];
-const SNODE_GAUGE_READY: usize = 0;
-const SNODE_GAUGE_UPTIME_S: usize = 1;
-const SNODE_GAUGE_LANES: usize = 2;
-
 struct Observability {
     registry: Arc<MetricsRegistry>,
     metrics_server: Option<MetricsServer>,
     lifecycle_log: Option<LaneLogger>,
+    lane_loggers: Vec<Option<LaneLogger>>,
+    trace_rings: Vec<Arc<TraceRing>>,
     logger: Option<Arc<LoggerSystem>>,
     started: std::time::Instant,
     node_id: u64,
@@ -251,7 +247,9 @@ impl Observability {
         log_file: Option<PathBuf>,
         num_lanes: usize,
         node_id: u64,
+        trace_enabled: bool,
     ) -> Result<Self, String> {
+        let lane_count = num_lanes.max(1);
         let parsed_level = LogLevel::parse_level(log_level).ok_or_else(|| {
             format!("invalid --log-level {log_level:?}: expected off|error|warn|info|debug|trace")
         })?;
@@ -259,30 +257,49 @@ impl Observability {
             Some(path) => LogOutput::File(path),
             None => LogOutput::Stderr,
         };
-        let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
-            num_lanes: 1,
+        // Allocate one logger per worker lane plus one lifecycle logger.
+        let (logger_sys, mut all_loggers) = LoggerSystem::start(LoggerConfig {
+            num_lanes: lane_count + 1,
             level: parsed_level,
             output: log_output,
             ..LoggerConfig::default()
         })
         .map_err(|e| format!("failed to start logger: {e}"))?;
         let logger = Arc::new(logger_sys);
-        let lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
+        let lifecycle_log = all_loggers.pop().expect("lifecycle logger present");
+        let lane_loggers: Vec<Option<LaneLogger>> = all_loggers.into_iter().map(Some).collect();
+
+        // Attach a TraceRing per worker lane whenever --trace OR --metrics-bind is set.
+        // When --trace is off, leave level=0 so the hot path pays only one relaxed load
+        // while cold-path stall episodes can still call `ring.rec(Ev::Stall, ...)` directly.
+        let trace_rings: Vec<Arc<TraceRing>> = if trace_enabled {
+            (0..lane_count).map(build_trace_ring).collect()
+        } else if metrics_bind.is_some() {
+            (0..lane_count)
+                .map(|lane_id| Arc::new(TraceRing::new(lane_id as u8, 12)))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let registry = Arc::new(MetricsRegistry::new(
             "snode",
-            &[],
+            SNODE_COUNTER_DEFS,
             SNODE_GAUGE_DEFS,
             &[],
-            num_lanes.max(1),
+            lane_count,
         ));
         let metrics_server = if let Some(mbind) = metrics_bind {
             let log_for_dump = Arc::clone(&logger);
+            let rings_for_dump = trace_rings.clone();
             let mut mcfg = MetricsServerConfig::new(mbind);
             mcfg.default_per_lane = metrics_per_lane;
             mcfg.log_control = Some(logger.control());
             mcfg.debug_logs_fn = Some(Arc::new(move |limit: usize, format: LogFormat| {
                 log_for_dump.dump_flight_recorder(limit, format)
+            }));
+            mcfg.debug_trace_fn = Some(Arc::new(move |limit: usize| {
+                snode::format_trace_rings(&rings_for_dump, limit)
             }));
             let srv = MetricsServer::start(Arc::clone(&registry), mcfg)
                 .map_err(|e| format!("failed to start metrics server on {mbind}: {e}"))?;
@@ -295,10 +312,24 @@ impl Observability {
             registry,
             metrics_server,
             lifecycle_log: Some(lifecycle_log),
+            lane_loggers,
+            trace_rings,
             logger: Some(logger),
             started: std::time::Instant::now(),
             node_id,
         })
+    }
+
+    fn lane_writer(&self, lane_id: usize) -> morze_metrics::LaneMetricsWriter {
+        self.registry.lane_writer(lane_id)
+    }
+
+    fn take_lane_logger(&mut self, lane_id: usize) -> Option<LaneLogger> {
+        self.lane_loggers.get_mut(lane_id).and_then(Option::take)
+    }
+
+    fn trace_ring(&self, lane_id: usize) -> Option<Arc<TraceRing>> {
+        self.trace_rings.get(lane_id).cloned()
     }
 
     fn mark_ready(&mut self, lanes: usize, msg: &str) {
@@ -343,6 +374,7 @@ impl Observability {
             );
         }
         self.lifecycle_log.take();
+        self.lane_loggers.clear();
         if let Some(mut msrv) = self.metrics_server.take() {
             msrv.shutdown();
         }
@@ -741,7 +773,7 @@ fn build_backend(cfg: &NodeConfig) -> Backend {
 /// one -- a scope zoom on a single request id. Bad env values are
 /// startup failures (exit 2): a silent default could hide the
 /// zoom someone asked for.
-fn build_trace_ring() -> Arc<TraceRing> {
+fn build_trace_ring(lane_id: usize) -> Arc<TraceRing> {
     let pow2: u32 = match env::var("SNODE_TRACE_POW2") {
         Ok(v) => match v.trim().parse() {
             Ok(p) => p,
@@ -756,7 +788,7 @@ fn build_trace_ring() -> Arc<TraceRing> {
         eprintln!("snode: SNODE_TRACE_POW2 must be 8..=24, got {pow2}");
         std::process::exit(2);
     }
-    let ring = Arc::new(TraceRing::new(0, pow2));
+    let ring = Arc::new(TraceRing::new(lane_id as u8, pow2));
     ring.set_level(Ev::Op as u8);
     if let Ok(hex) = env::var("SNODE_TRACE_RID") {
         // The zoom names a chunk id: its first 8 bytes as 16 hex
@@ -1069,6 +1101,8 @@ fn serve_lane<T: Bearer + Send + 'static>(
     stop: Arc<AtomicBool>,
     initial_map_epoch: u64,
     shared_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+    metrics: Option<morze_metrics::LaneMetricsWriter>,
+    logger: Option<LaneLogger>,
     #[cfg(feature = "rdma")] rdma_lane: Option<
         Arc<snode::rdma_lane::RdmaLane<morze_rdma::verbs::VerbsBackend>>,
     >,
@@ -1087,6 +1121,8 @@ fn serve_lane<T: Bearer + Send + 'static>(
             stop,
             initial_map_epoch,
             shared_epoch,
+            metrics,
+            logger,
             #[cfg(feature = "rdma")]
             rdma_lane,
         },
@@ -1136,6 +1172,7 @@ fn main() {
         cli.log_file.clone(),
         obs_num_lanes,
         cli.node_id,
+        cli.trace,
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -1340,13 +1377,15 @@ fn main() {
                         bound,
                         lane_id,
                         k,
-                        None,
+                        obs.trace_ring(lane_id),
                         Arc::clone(&dump),
                         limits.clone(),
                         false,
                         Arc::clone(&stop),
                         cli.map_epoch,
                         Some(Arc::clone(&shared_epoch)),
+                        Some(obs.lane_writer(lane_id)),
+                        obs.take_lane_logger(lane_id),
                         #[cfg(feature = "rdma")]
                         rdma_lane,
                     );
@@ -1429,13 +1468,15 @@ fn main() {
                         lane_local,
                         lane_id,
                         k,
-                        None,
+                        obs.trace_ring(lane_id),
                         Arc::clone(&dump),
                         limits.clone(),
                         false,
                         Arc::clone(&stop),
                         cli.map_epoch,
                         Some(Arc::clone(&shared_epoch)),
+                        Some(obs.lane_writer(lane_id)),
+                        obs.take_lane_logger(lane_id),
                         #[cfg(feature = "rdma")]
                         rdma_lane,
                     );
@@ -1605,13 +1646,15 @@ fn main() {
             bound,
             0,
             1,
-            None,
+            obs.trace_ring(0),
             Arc::clone(&dump),
             limits,
             false,
             Arc::clone(&stop),
             cli.map_epoch,
             None,
+            Some(obs.lane_writer(0)),
+            obs.take_lane_logger(0),
             #[cfg(feature = "rdma")]
             None,
         ) {
@@ -1677,15 +1720,12 @@ fn main() {
 
     let backend = build_backend(&cfg);
 
-    // --trace: one ring for the lane -- the session, the bearer and
-    // the handlers all record on the same Arc, so one dump reads
-    // one timeline. Kept here in main too, for the panic dump and
-    // the shutdown dump.
-    let trace = if cfg.trace {
-        Some(build_trace_ring())
-    } else {
-        None
-    };
+    // --trace / --metrics-bind: one ring for the lane -- the session,
+    // the bearer and the handlers all record on the same Arc, so one
+    // dump reads one timeline. When only --metrics-bind is set, the
+    // ring starts with level=0 so normal ops stay silent while cold
+    // stall episodes still record directly.
+    let trace = obs.trace_ring(0);
 
     // Serving-lifetime snapshot, taken right after open + recovery:
     // the shutdown stats line reports deltas from here (recovery /
@@ -1822,6 +1862,8 @@ fn main() {
                     Arc::clone(&stop),
                     cnode_initial_epoch,
                     Some(Arc::clone(&shared_epoch)),
+                    Some(obs.lane_writer(0)),
+                    obs.take_lane_logger(0),
                     #[cfg(feature = "rdma")]
                     rdma_lane,
                 )
@@ -1842,6 +1884,8 @@ fn main() {
                     Arc::clone(&stop),
                     cnode_initial_epoch,
                     Some(Arc::clone(&shared_epoch)),
+                    Some(obs.lane_writer(0)),
+                    obs.take_lane_logger(0),
                     #[cfg(feature = "rdma")]
                     rdma_lane,
                 )
@@ -1905,6 +1949,8 @@ fn main() {
                 Arc::clone(&stop),
                 cnode_initial_epoch,
                 Some(Arc::clone(&shared_epoch)),
+                Some(obs.lane_writer(0)),
+                obs.take_lane_logger(0),
                 #[cfg(feature = "rdma")]
                 rdma_lane,
             );
@@ -1965,8 +2011,10 @@ fn main() {
         // The lane panicked: a bug, not a signal. Dump the ring
         // first -- its tail is the evidence -- then fail the
         // process; durability of a panicked store is not promised.
-        if let Some(t) = &trace {
-            dump_trace_stderr(t);
+        if cfg.trace {
+            if let Some(t) = &trace {
+                dump_trace_stderr(t);
+            }
         }
         eprintln!("snode: lane thread panicked");
         std::process::exit(1);
@@ -1985,8 +2033,10 @@ fn main() {
     // before the durability barrier (SNODE_TRACE_DUMP names the
     // file, default stderr). The shutdown sequence continues
     // unchanged from here.
-    if let Some(t) = &trace {
-        dump_trace_on_shutdown(t);
+    if cfg.trace {
+        if let Some(t) = &trace {
+            dump_trace_on_shutdown(t);
+        }
     }
 
     // The lane's recorded outcome (the attach at startup or the

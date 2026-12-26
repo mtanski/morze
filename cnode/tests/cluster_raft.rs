@@ -8,11 +8,55 @@ use cnode::map::{
     ProtectionSpec,
 };
 use cnode::node::{CnodeConfig, CnodeHandle, CnodeServer};
-use cnode::capnp_codec::{KvGetReq, KvGetResp, LeaseGetReq, LeaseGetResp};
-use cnode::wire::{
-    Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET,
-    OP_LEASE_GET, OP_PROPOSE, OP_STATUS,
+use cnode::capnp_codec::{
+    GetMapBody, GetMapReq, GetMapResp, KvGetReq, KvGetResp, LeaseGetReq, LeaseGetResp,
 };
+use cnode::wire::{
+    Anchor, AnchorPeer, CODE_INVALID_REQ, CnodeStatus, ConfChangeReq, OP_CONF_CHANGE, OP_GET_MAP,
+    OP_KV_GET, OP_LEASE_GET, OP_PROPOSE, OP_STATUS,
+};
+
+fn get_map(addr: SocketAddr) -> ClusterMap {
+    let mut offset: u32 = 0;
+    let mut expected_epoch: u64 = 0;
+    let mut buf = Vec::new();
+    loop {
+        let req = GetMapReq {
+            since_epoch: 0,
+            chunk_offset: offset,
+            max_chunk_bytes: 0,
+            expected_epoch,
+        };
+        let body = rpc_call(addr, OP_GET_MAP, &req.to_capnp(), Duration::from_secs(5))
+            .expect("OP_GET_MAP");
+        let resp = GetMapResp::from_capnp(&body).expect("decode GetMapResp");
+        match resp.body {
+            GetMapBody::Chunk {
+                offset: got_off,
+                total_bytes,
+                has_more,
+                data,
+            } => {
+                if expected_epoch == 0 {
+                    expected_epoch = resp.map_epoch;
+                } else if resp.map_epoch != expected_epoch || got_off != offset {
+                    // Epoch advanced mid-fetch; restart cleanly from chunk 0.
+                    offset = 0;
+                    expected_epoch = 0;
+                    buf.clear();
+                    continue;
+                }
+                buf.extend_from_slice(&data);
+                offset = got_off + data.len() as u32;
+                if !has_more {
+                    assert_eq!(buf.len(), total_bytes as usize, "incomplete GetMapResp chunks");
+                    return ClusterMap::from_capnp(&buf).expect("decode ClusterMap");
+                }
+            }
+            other => panic!("expected GetMapResp::Chunk for since_epoch=0, got {other:?}"),
+        }
+    }
+}
 
 fn kv_get(addr: SocketAddr, key: &str) -> Option<cnode::kv::KvEntry> {
     let payload = KvGetReq {
@@ -249,11 +293,17 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
     assert!(res.is_ok(), "RegisterNode failed: {res:?}");
 
     // 4. Verify OP_GET_MAP on leader contains pool + node.
-    let map_bytes = rpc_call(leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
-        .expect("OP_GET_MAP on leader");
-    let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
+    let map = get_map(leader_addr);
     assert!(map.pools.contains_key(&1), "pool 1 missing from map");
     assert!(map.nodes.contains_key(&101), "node 101 missing from map");
+
+    // Empty-payload OP_GET_MAP is rejected with CODE_INVALID_REQ.
+    let err = rpc_call(leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
+        .expect_err("empty-payload OP_GET_MAP must fail");
+    assert_eq!(
+        err.0, CODE_INVALID_REQ,
+        "expected CODE_INVALID_REQ for empty OP_GET_MAP, got {err:?}"
+    );
 
     // 5. Kill the leader.
     let pos = handles
@@ -270,9 +320,7 @@ fn three_node_raft_cluster_elects_proposes_and_fails_over() {
     assert_ne!(new_leader_id, leader_id, "must elect a different leader");
 
     // 7. Verify state survived failover on the new leader.
-    let map_bytes = rpc_call(new_leader_addr, OP_GET_MAP, &[], Duration::from_secs(5))
-        .expect("OP_GET_MAP on new leader");
-    let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
+    let map = get_map(new_leader_addr);
     assert!(
         map.pools.contains_key(&1),
         "pool 1 lost after leader failover"
@@ -353,9 +401,7 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
     let deadline = Instant::now() + Duration::from_secs(10);
     for &(_, addr) in &node_list {
         loop {
-            let map_bytes = rpc_call(addr, OP_GET_MAP, &[], Duration::from_secs(5))
-                .expect("OP_GET_MAP");
-            let map = ClusterMap::from_capnp(&map_bytes).expect("decode ClusterMap");
+            let map = get_map(addr);
             if let Some(n) = map.nodes.get(&202) {
                 assert_eq!(n.devices.len(), 400);
                 break;
