@@ -304,6 +304,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "diskio",
+ "libc",
  "morze-cnode-proto",
  "morze-logging",
  "morze-metrics",
@@ -1786,6 +1787,7 @@ dependencies = [
  "clap",
  "cnode",
  "diskio",
+ "libc",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
