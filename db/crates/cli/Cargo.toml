@@ -1,0 +1,16 @@
+[package]
+name = "morzedb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "morzedb-cli"
+path = "src/main.rs"
+
+[dependencies]
+morzedb-sql = { path = "../sql" }
+morzedb-turso-lsm = { path = "../turso-lsm" }
+rustyline.workspace = true
+serde.workspace = true
+serde_json.workspace = true

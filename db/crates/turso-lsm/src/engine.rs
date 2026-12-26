@@ -543,6 +543,23 @@ impl MorzeDbLocal {
         })?;
         Ok(rows)
     }
+
+    /// Execute a query and return `(column_names, rows)`.
+    pub fn query_rows_with_columns(
+        &self,
+        sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<turso_core::Value>>)> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let cols: Vec<String> = (0..stmt.num_columns())
+            .map(|i| stmt.get_column_name(i).into_owned())
+            .collect();
+        let mut rows = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect());
+            Ok(())
+        })?;
+        Ok((cols, rows))
+    }
 }
 
 #[cfg(test)]
