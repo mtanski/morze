@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/turso-lsm",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+morze-lsm = { path = "../morze/blocks/lsm" }
+morze-log = { path = "../morze/blocks/log", default-features = false }
+morze-log-clients = { package = "morze-log", path = "../morze/blocks/log" }
+morze-cnode-proto = { path = "../morze/proto/cnode" }
+morze-cnode-client = { path = "../morze/client/cnode" }
+morze-snode-client = { path = "../morze/client/snode" }
+reactor = { path = "../morze/reactor" }
+shinkansen = { path = "../morze/shinkansen" }
+turso_core = { version = "0.8.4", default-features = false, features = [
+    "fs",
+    "json",
+    "uuid",
+    "time",
+    "series",
+    "autovacuum",
+    "percentile",
+] }
+turso_parser = "0.8.4"
+crc32fast = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+capnp = { version = "0.28", features = ["unaligned"] }
+rtrb = "0.3"
+rustyline = "15"
+
+[patch.crates-io]
+turso_core = { path = "vendor/turso_core" }

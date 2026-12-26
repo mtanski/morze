@@ -1,0 +1,12 @@
+[package]
+name = "morzedb-turso-lsm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+morze-lsm.workspace = true
+turso_core.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
