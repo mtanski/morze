@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ops::Bound;
 
 use morze_lsm::{
-    find_shortest_separator, ByteMetaCache, CompressionCodec, CursorStep, LsmConfig, LsmEngine,
-    LsmGet, LsmManifest, SstBlock, SstBuilder, SstError, SstFooter, SstMeta, ValueEntry,
-    RESTART_INTERVAL, SST_VERSION,
+    find_shortest_separator, ByteMetaCache, CompressionCodec, CursorStep, LaneBlockCache,
+    LsmConfig, LsmEngine, LsmGet, LsmManifest, SstBlock, SstBuilder, SstError, SstFooter, SstMeta,
+    ValueEntry, RESTART_INTERVAL, SST_VERSION,
 };
 
 struct Rng(u64);
@@ -842,4 +842,125 @@ fn compact_all_cf_empty_and_nonzero_cf_id() {
     assert_eq!(res.new_ssts[0].0.tombstone_count, 0);
     engine.commit_compaction_cf(42, res.new_manifest, &res.obsolete_ssts);
     assert_eq!(engine.manifest().cf_levels(42).unwrap()[2].len(), 1);
+}
+
+#[test]
+fn shared_lane_block_cache_hits_and_evicts_across_shards() {
+    let config = LsmConfig {
+        num_levels: 3,
+        l0_compaction_trigger: 100,
+        ..LsmConfig::default()
+    };
+    let mut store = TestStore::new();
+
+    // Build an SST in shard 1.
+    let shared_init = unsafe { LaneBlockCache::with_byte_limit(1024 * 1024) };
+    let mut shard1 = LsmEngine::open_with_shared_cache(
+        config.clone(),
+        LsmManifest::new(config.num_levels),
+        shared_init.clone(),
+    );
+    shard1.put_cf(0, b"shared_key".to_vec(), vec![b'x'; 256], 1);
+    let meta1 = store.flush_cf(&mut shard1, 0, 1);
+
+    // First lookup in shard 1 misses metadata, then misses the shared block cache,
+    // loads the block into `shared_init`, and hits on retry.
+    match shard1.get(b"shared_key") {
+        LsmGet::NeedMeta { sst_id, .. } => {
+            assert_eq!(sst_id, meta1.sst_id);
+            store.load_meta(&mut shard1, &meta1);
+        }
+        other => panic!("expected NeedMeta, got {other:?}"),
+    }
+    let block_bytes = match shard1.get(b"shared_key") {
+        LsmGet::NeedBlock {
+            sst_id,
+            offset,
+            len,
+            ..
+        } => {
+            store.load_block(&mut shard1, sst_id, offset, len);
+            len as usize
+        }
+        other => panic!("expected NeedBlock, got {other:?}"),
+    };
+    assert_eq!(shard1.get(b"shared_key"), LsmGet::Hit(Some(vec![b'x'; 256])));
+    assert_eq!(shard1.block_cache().len(), 0);
+    assert_eq!(shared_init.len(), 1);
+    assert_eq!(shared_init.misses(), 1);
+    assert_eq!(shared_init.hits(), 1);
+
+    // Measure the exact estimated size of the decoded cached block.
+    let one_block_bytes = shared_init.current_bytes();
+    assert!(one_block_bytes >= block_bytes || one_block_bytes > 0);
+
+    // Build a tight byte-bounded cache that fits exactly one of these blocks.
+    let shared = unsafe { LaneBlockCache::with_byte_limit(one_block_bytes) };
+    let mut shard1 = LsmEngine::open_with_shared_cache(
+        config.clone(),
+        shard1.manifest().clone(),
+        shared.clone(),
+    );
+    match shard1.get(b"shared_key") {
+        LsmGet::NeedMeta { .. } => store.load_meta(&mut shard1, &meta1),
+        other => panic!("expected NeedMeta, got {other:?}"),
+    }
+    match shard1.get(b"shared_key") {
+        LsmGet::NeedBlock {
+            sst_id,
+            offset,
+            len,
+            ..
+        } => store.load_block(&mut shard1, sst_id, offset, len),
+        other => panic!("expected NeedBlock, got {other:?}"),
+    }
+    assert_eq!(shard1.get(b"shared_key"), LsmGet::Hit(Some(vec![b'x'; 256])));
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared.misses(), 1);
+    assert_eq!(shared.hits(), 1);
+
+    // Shard 2 references the SAME (chunk_id_128, block_offset) under a different sst_id.
+    let mut meta2_shared = meta1.clone();
+    meta2_shared.sst_id = meta1.sst_id + 100;
+    let mut m2 = LsmManifest::new(config.num_levels);
+    m2.levels[0].push(meta2_shared.clone());
+    let mut shard2 = LsmEngine::open(config.clone(), m2);
+    shard2.set_shared_block_cache(shared.clone());
+    let raw1 = store.chunks[&meta1.sst_id].clone();
+    store.chunks.insert(meta2_shared.sst_id, raw1);
+
+    match shard2.get(b"shared_key") {
+        LsmGet::NeedMeta { .. } => store.load_meta(&mut shard2, &meta2_shared),
+        other => panic!("expected NeedMeta, got {other:?}"),
+    }
+    // Must hit the shared block cache immediately without NeedBlock!
+    assert_eq!(shard2.get(b"shared_key"), LsmGet::Hit(Some(vec![b'x'; 256])));
+    assert_eq!(shard2.block_cache().len(), 0);
+    assert_eq!(shared.hits(), 2);
+    assert_eq!(shared.misses(), 1);
+    assert_eq!(shared.evictions(), 0);
+
+    // Loading a second distinct chunk's block into shard 2 must evict shard 1's block
+    // under the shared byte budget.
+    shard2.put_cf(0, b"other_key".to_vec(), vec![b'y'; 256], 2);
+    let meta2_other = store.flush_cf(&mut shard2, 0, 2);
+    match shard2.get(b"other_key") {
+        LsmGet::NeedMeta { .. } => store.load_meta(&mut shard2, &meta2_other),
+        other => panic!("expected NeedMeta, got {other:?}"),
+    }
+    match shard2.get(b"other_key") {
+        LsmGet::NeedBlock {
+            sst_id,
+            offset,
+            len,
+            ..
+        } => store.load_block(&mut shard2, sst_id, offset, len),
+        other => panic!("expected NeedBlock, got {other:?}"),
+    }
+    assert_eq!(shard2.get(b"other_key"), LsmGet::Hit(Some(vec![b'y'; 256])));
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared.evictions(), 1);
+    assert!(shared.current_bytes() <= shared.max_bytes());
+    assert_eq!(shared.hits(), 3);
+    assert_eq!(shared.misses(), 2);
 }

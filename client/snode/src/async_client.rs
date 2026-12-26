@@ -24,7 +24,7 @@ use crate::{
     write_key_payload, write_quorum, write_versioned_put_payload, PlacementCacheKey, SessionKey,
     SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS,
     OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL,
-    PLACEMENT_CACHE_CAP,
+    PLACEMENT_CACHE_CAP, VERSION_HEADER_LEN,
 };
 
 const STREAM_THRESHOLD_BYTES: usize = 8192;
@@ -64,7 +64,13 @@ enum OpKind {
     PutEc { k: u8, m: u8 },
     PutUlrc { k: u8, l: u8, g: u8 },
     GetReplicated,
-    GetRangeReplicated,
+    GetRangeReplicated { strip_header: bool, max_len: u32 },
+    GetRangeProbe {
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+    },
     GetEc { k: u8, m: u8 },
     GetUlrc { k: u8, l: u8, g: u8 },
     SealReplicated,
@@ -109,6 +115,7 @@ struct OpState {
     not_found_error: Option<(u16, String)>,
     versioned_reads: Vec<((u64, u32), Bytes)>,
     range_best: Option<Bytes>,
+    range_probe_best: Option<((u64, u32), usize, usize)>,
     ec_shards: Vec<Option<Vec<u8>>>,
 }
 
@@ -139,7 +146,8 @@ impl OpState {
         matches!(
             self.kind,
             OpKind::GetReplicated
-                | OpKind::GetRangeReplicated
+                | OpKind::GetRangeReplicated { .. }
+                | OpKind::GetRangeProbe { .. }
                 | OpKind::GetEc { .. }
                 | OpKind::GetUlrc { .. }
         )
@@ -209,16 +217,25 @@ impl OpState {
                     }),
                 }
             }
-            OpKind::GetRangeReplicated => match self.range_best.take() {
-                Some(data) => AsyncSnodeOutcome::GetOk {
-                    data: Vec::from(data),
-                },
+            OpKind::GetRangeReplicated { max_len, .. } => match self.range_best.take() {
+                Some(data) => {
+                    let mut out = Vec::from(data);
+                    out.truncate(max_len as usize);
+                    AsyncSnodeOutcome::GetOk { data: out }
+                }
                 None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                     chunk_id: self.chunk_id,
                     last_error: self.last_error.clone(),
                     last_status_code: self.last_status_code,
                 }),
             },
+            OpKind::GetRangeProbe { .. } => {
+                AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
+                    chunk_id: self.chunk_id,
+                    last_error: "range header probe did not transition".to_string(),
+                    last_status_code: self.last_status_code,
+                })
+            }
             OpKind::GetEc { k, m } => match RsCodec::new(k, m) {
                 Ok(codec) => match decode_stripe(&codec, &self.ec_shards) {
                     Ok(data) => AsyncSnodeOutcome::GetOk { data },
@@ -267,14 +284,41 @@ impl OpState {
                 self.versioned_reads.push((ver, body.slice(offset..)));
                 self.acked += 1;
             }
-            OpKind::GetRangeReplicated => {
+            OpKind::GetRangeReplicated { strip_header, .. } => {
+                if strip_header {
+                    let (ver, hdr_len) = decode_versioned_offset(&body);
+                    self.versioned_reads.push((ver, body.slice(hdr_len..)));
+                    self.acked += 1;
+                    // Reuse range_best to keep the highest (epoch, seq, len) reply
+                    // alongside versioned_reads so finalize_success works uniformly.
+                    let best = self
+                        .versioned_reads
+                        .iter()
+                        .max_by_key(|((epoch, seq), data)| (*epoch, *seq, data.len()))
+                        .map(|(_, data)| data.clone());
+                    self.range_best = best;
+                } else {
+                    let replace = self
+                        .range_best
+                        .as_ref()
+                        .map(|b| body.len() > b.len())
+                        .unwrap_or(true);
+                    if replace {
+                        self.range_best = Some(body);
+                    }
+                    self.acked += 1;
+                }
+            }
+            OpKind::GetRangeProbe { .. } => {
+                let (ver, hdr_len) = decode_versioned_offset(&body);
+                let data_len = body.len().saturating_sub(hdr_len);
+                let key = (ver, hdr_len, data_len);
                 let replace = self
-                    .range_best
-                    .as_ref()
-                    .map(|b| body.len() > b.len())
+                    .range_probe_best
+                    .map(|(v, h, d)| (ver, data_len) > (v, d) || (v == ver && d == data_len && hdr_len > h))
                     .unwrap_or(true);
                 if replace {
-                    self.range_best = Some(body);
+                    self.range_probe_best = Some(key);
                 }
                 self.acked += 1;
             }
@@ -656,6 +700,7 @@ impl AsyncSnodeClient {
                 not_found_error: None,
                 versioned_reads: Vec::new(),
                 range_best: None,
+                range_probe_best: None,
                 ec_shards: Vec::new(),
             },
         );
@@ -664,6 +709,10 @@ impl AsyncSnodeClient {
     }
 
     /// Submit a replicated byte-range GET (`OP_POOL_GET_RANGE`).
+    ///
+    /// Transparently skips the 16-byte `MZVR` version header written by
+    /// `put_replicated` while leaving unversioned `append_replicated` chunks
+    /// untouched.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_get_range_replicated(
         &mut self,
@@ -677,12 +726,58 @@ impl AsyncSnodeClient {
         let need = read_quorum(prot);
         let full_n = full_replica_count(prot);
         let mut payload = Vec::with_capacity(32);
-        write_get_range_payload(&mut payload, pool_id, chunk_id, offset, len);
+        if len == 0 {
+            write_get_range_payload(&mut payload, pool_id, chunk_id, 0, 0);
+            return self.submit_uniform_op(
+                pool_id,
+                chunk_id,
+                prot,
+                OpKind::GetRangeReplicated {
+                    strip_header: false,
+                    max_len: 0,
+                },
+                OP_POOL_GET_RANGE,
+                need,
+                full_n,
+                payload,
+                now_ms,
+            );
+        }
+        if offset == 0 {
+            let fetch_len = len.saturating_add(VERSION_HEADER_LEN as u32);
+            write_get_range_payload(&mut payload, pool_id, chunk_id, 0, fetch_len);
+            return self.submit_uniform_op(
+                pool_id,
+                chunk_id,
+                prot,
+                OpKind::GetRangeReplicated {
+                    strip_header: true,
+                    max_len: len,
+                },
+                OP_POOL_GET_RANGE,
+                need,
+                full_n,
+                payload,
+                now_ms,
+            );
+        }
+        write_get_range_payload(
+            &mut payload,
+            pool_id,
+            chunk_id,
+            0,
+            VERSION_HEADER_LEN as u32,
+        );
         self.submit_uniform_op(
             pool_id,
             chunk_id,
             prot,
-            OpKind::GetRangeReplicated,
+            OpKind::GetRangeProbe {
+                pool_id,
+                chunk_id,
+                offset,
+                len,
+            },
             OP_POOL_GET_RANGE,
             need,
             full_n,
@@ -1117,6 +1212,7 @@ impl AsyncSnodeClient {
                 not_found_error: None,
                 versioned_reads: Vec::new(),
                 range_best: None,
+                range_probe_best: None,
                 ec_shards,
             },
         );
@@ -1388,6 +1484,89 @@ impl AsyncSnodeClient {
         now_ms: u64,
         out: &mut Vec<AsyncSnodeCompletion>,
     ) {
+        let probe_transition = match self.ops.get(&op_id) {
+            Some(op)
+                if matches!(op.kind, OpKind::GetRangeProbe { .. }) && op.acked >= op.need =>
+            {
+                if let OpKind::GetRangeProbe {
+                    pool_id,
+                    chunk_id,
+                    offset,
+                    len,
+                } = op.kind
+                {
+                    let hdr_len = op.range_probe_best.map(|(_, h, _)| h).unwrap_or(0);
+                    Some((pool_id, chunk_id, offset, len, hdr_len))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((pool_id, chunk_id, offset, len, hdr_len)) = probe_transition {
+            let Some(raw_offset) = offset.checked_add(hdr_len as u64) else {
+                self.ops.remove(&op_id);
+                out.push(AsyncSnodeCompletion {
+                    op_id,
+                    outcome: AsyncSnodeOutcome::Error(SnodeClientError::MalformedResponse(
+                        "range offset overflow after version header",
+                    )),
+                });
+                return;
+            };
+            let mut slot_addrs = Vec::new();
+            let need = if let Some(op) = self.ops.get_mut(&op_id) {
+                op.kind = OpKind::GetRangeReplicated {
+                    strip_header: false,
+                    max_len: len,
+                };
+                write_get_range_payload(&mut op.shared_payload, pool_id, chunk_id, raw_offset, len);
+                op.acked = 0;
+                op.remaining = 0;
+                op.range_best = None;
+                op.range_probe_best = None;
+                op.versioned_reads.clear();
+                for (slot_idx, slot) in op.slots.iter_mut().enumerate() {
+                    if self.peers.contains_key(&slot.addr) {
+                        slot.state = SlotState::Pending;
+                        slot.stream_buf.clear();
+                        op.remaining += 1;
+                        slot_addrs.push((slot.addr, slot_idx));
+                    } else {
+                        slot.state = SlotState::Done;
+                    }
+                }
+                op.need
+            } else {
+                return;
+            };
+            for (addr, slot_idx) in slot_addrs {
+                if let Some(peer) = self.peers.get_mut(&addr) {
+                    peer.pending
+                        .retain(|(id, idx)| !(*id == op_id && *idx == slot_idx));
+                    peer.in_flight
+                        .retain(|_, (id, idx)| !(*id == op_id && *idx == slot_idx));
+                    peer.pending.push_back((op_id, slot_idx));
+                }
+            }
+            if self
+                .ops
+                .get(&op_id)
+                .map(|op| op.remaining < need)
+                .unwrap_or(false)
+            {
+                if let Some(op) = self.ops.remove(&op_id) {
+                    out.push(AsyncSnodeCompletion {
+                        op_id,
+                        outcome: AsyncSnodeOutcome::Error(op.quorum_error(self.timeout_ms)),
+                    });
+                }
+                return;
+            }
+            self.flush_op_peers(op_id, now_ms);
+            return;
+        }
+
         let term = self
             .ops
             .get_mut(&op_id)
@@ -1431,6 +1610,7 @@ mod tests {
             not_found_error: None,
             versioned_reads: Vec::new(),
             range_best: None,
+            range_probe_best: None,
             ec_shards: vec![None; codec.total_shards()],
         };
 

@@ -7,6 +7,7 @@
 //! handle safe across cooperative fiber yields with zero block cloning.
 //! All code is safe Rust (zero `unsafe`).
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -586,6 +587,142 @@ impl SharedBlockCache {
                 self.free_node(idx);
             }
         }
+    }
+}
+
+/// Lock-free single-lane cell hosting a [`SharedBlockCache`].
+///
+/// Mirrors the `ExtentFs` / `LaneRowEngine` discipline: zero mutexes and zero
+/// cross-thread atomics on the hot path, guarded by a non-atomic re-entrancy
+/// flag (`assert!(!*in_use)`) cleared on drop.
+struct LaneBlockCacheCell {
+    cache: UnsafeCell<SharedBlockCache>,
+    in_use: UnsafeCell<bool>,
+}
+
+// Safety: `LaneBlockCache` is strictly single-lane owned. Clones may only be
+// shared among shards attached to the SAME lane reactor thread; concurrent
+// access from multiple threads is UB and prohibited by the `unsafe` constructors.
+#[allow(unsafe_code)]
+unsafe impl Send for LaneBlockCacheCell {}
+#[allow(unsafe_code)]
+unsafe impl Sync for LaneBlockCacheCell {}
+
+struct InUseGuard {
+    flag: *mut bool,
+}
+
+impl Drop for InUseGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // Safety: The owning `LaneBlockCacheCell` outlives the guard, and only
+        // one guard exists at a time on the owning lane thread.
+        unsafe {
+            *self.flag = false;
+        }
+    }
+}
+
+/// Lock-free, single-lane shareable handle to a byte-bounded [`SharedBlockCache`].
+///
+/// Clones are cheap `Arc::clone`s intended to share one S3-FIFO block cache
+/// across all open shards owned by a single lane thread with zero mutexes.
+#[derive(Clone)]
+pub struct LaneBlockCache(Arc<LaneBlockCacheCell>);
+
+impl LaneBlockCache {
+    /// Create a new lane-local shared block cache enforcing both block-count and
+    /// byte limits.
+    ///
+    /// # Safety
+    /// All clones of the returned `LaneBlockCache` must only be accessed from a
+    /// single lane thread (never concurrently from multiple threads).
+    #[allow(unsafe_code)]
+    pub unsafe fn new(max_blocks: usize, max_bytes: usize) -> Self {
+        Self(Arc::new(LaneBlockCacheCell {
+            cache: UnsafeCell::new(SharedBlockCache::with_limits(max_blocks, max_bytes)),
+            in_use: UnsafeCell::new(false),
+        }))
+    }
+
+    /// Create a new byte-bounded lane-local shared block cache (unlimited block count).
+    ///
+    /// # Safety
+    /// All clones of the returned `LaneBlockCache` must only be accessed from a
+    /// single lane thread (never concurrently from multiple threads).
+    #[allow(unsafe_code)]
+    pub unsafe fn with_byte_limit(max_bytes: usize) -> Self {
+        Self(Arc::new(LaneBlockCacheCell {
+            cache: UnsafeCell::new(SharedBlockCache::with_byte_limit(max_bytes)),
+            in_use: UnsafeCell::new(false),
+        }))
+    }
+
+    /// Borrow the underlying [`SharedBlockCache`] immutably for the duration of `f`.
+    ///
+    /// Panics if called re-entrantly on the same cache instance.
+    #[allow(unsafe_code)]
+    pub fn with_cache<R>(&self, f: impl FnOnce(&SharedBlockCache) -> R) -> R {
+        let flag = self.0.in_use.get();
+        // Safety: Single-lane ownership guarantees no concurrent thread accesses
+        // `in_use` or `cache`, and the assertion prevents re-entrant aliasing.
+        unsafe {
+            assert!(!*flag, "LaneBlockCache re-entrant access detected");
+            *flag = true;
+            let _guard = InUseGuard { flag };
+            f(&*self.0.cache.get())
+        }
+    }
+
+    /// Borrow the underlying [`SharedBlockCache`] mutably for the duration of `f`.
+    ///
+    /// Panics if called re-entrantly on the same cache instance.
+    #[allow(unsafe_code)]
+    pub fn with_cache_mut<R>(&self, f: impl FnOnce(&mut SharedBlockCache) -> R) -> R {
+        let flag = self.0.in_use.get();
+        // Safety: Single-lane ownership guarantees no concurrent thread accesses
+        // `in_use` or `cache`, and the assertion prevents re-entrant aliasing.
+        unsafe {
+            assert!(!*flag, "LaneBlockCache re-entrant access detected");
+            *flag = true;
+            let _guard = InUseGuard { flag };
+            f(&mut *self.0.cache.get())
+        }
+    }
+
+    /// Total cache hits recorded.
+    pub fn hits(&self) -> u64 {
+        self.with_cache(SharedBlockCache::hits)
+    }
+
+    /// Total cache misses recorded.
+    pub fn misses(&self) -> u64 {
+        self.with_cache(SharedBlockCache::misses)
+    }
+
+    /// Total block evictions caused by reaching count or byte capacity.
+    pub fn evictions(&self) -> u64 {
+        self.with_cache(SharedBlockCache::evictions)
+    }
+
+    /// Current estimated bytes occupied by cached blocks.
+    pub fn current_bytes(&self) -> usize {
+        self.with_cache(SharedBlockCache::current_bytes)
+    }
+
+    /// Number of blocks currently cached.
+    pub fn len(&self) -> usize {
+        self.with_cache(SharedBlockCache::len)
+    }
+
+    /// Return `true` if no blocks are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.with_cache(SharedBlockCache::is_empty)
+    }
+
+    /// Configured byte budget (`0` means count-bounded only).
+    pub fn max_bytes(&self) -> usize {
+        self.with_cache(SharedBlockCache::max_bytes)
     }
 }
 

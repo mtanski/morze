@@ -1,7 +1,7 @@
 //! Sans-IO LSM storage engine (`morze-lsm`) for immutable `snode` chunks,
 //! `cnode` manifest CAS, and `reactor` stackful fibers.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod bloom;
 pub mod cache;
@@ -15,7 +15,9 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use bloom::{BloomError, BloomFilter, DEFAULT_BITS_PER_KEY};
-pub use cache::{BlockCache, BlockKey, ByteMetaCache, SharedBlockCache, SharedBlockKey};
+pub use cache::{
+    BlockCache, BlockKey, ByteMetaCache, LaneBlockCache, SharedBlockCache, SharedBlockKey,
+};
 pub use cursor::{CursorStep, LsmCursor};
 pub use manifest::{
     LsmManifest, ManifestError, SplitManifestResult, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION,
@@ -277,6 +279,7 @@ pub struct LsmEngine {
     frozen_memtables: VecDeque<MemTable>,
     extra_cf_memtables: BTreeMap<u32, CfMemTables>,
     block_cache: BlockCache,
+    shared_block_cache: Option<LaneBlockCache>,
     meta_cache: ByteMetaCache<CachedSstMeta>,
     scan_state: Option<ScanState>,
 }
@@ -309,9 +312,32 @@ impl LsmEngine {
             frozen_memtables: VecDeque::new(),
             extra_cf_memtables: BTreeMap::new(),
             block_cache: BlockCache::with_limits(cache_cap, cache_bytes),
+            shared_block_cache: None,
             meta_cache: ByteMetaCache::new(meta_bytes, 1),
             scan_state: None,
         }
+    }
+
+    /// Open an engine sharing a lane-local [`LaneBlockCache`] keyed by
+    /// `(chunk_id_128, block_offset)`.
+    pub fn open_with_shared_cache(
+        config: LsmConfig,
+        manifest: LsmManifest,
+        cache: LaneBlockCache,
+    ) -> Self {
+        let mut engine = Self::open(config, manifest);
+        engine.shared_block_cache = Some(cache);
+        engine
+    }
+
+    /// Attach or replace the lane-local [`LaneBlockCache`].
+    pub fn set_shared_block_cache(&mut self, cache: LaneBlockCache) {
+        self.shared_block_cache = Some(cache);
+    }
+
+    /// Borrow the attached [`LaneBlockCache`], if any.
+    pub fn shared_block_cache(&self) -> Option<&LaneBlockCache> {
+        self.shared_block_cache.as_ref()
     }
 
     /// Current engine configuration.
@@ -329,9 +355,19 @@ impl LsmEngine {
         &self.block_cache
     }
 
-    /// Mutably borrow the bounded S3-FIFO block cache.
-    pub(crate) fn block_cache_mut(&mut self) -> &mut BlockCache {
-        &mut self.block_cache
+    /// Look up a cached decoded block as an `Arc<SstBlock>`, preferring the
+    /// lane-local [`LaneBlockCache`] when attached.
+    pub(crate) fn get_block_arc(
+        &mut self,
+        chunk_id: u128,
+        sst_id: u64,
+        offset: u64,
+    ) -> Option<Arc<SstBlock>> {
+        if let Some(ref sc) = self.shared_block_cache {
+            sc.with_cache_mut(|c| c.get_arc((chunk_id, offset)))
+        } else {
+            self.block_cache.get_arc((sst_id, offset))
+        }
     }
 
     /// Current estimated byte usage of the level-aware metadata cache.
@@ -625,11 +661,16 @@ impl LsmEngine {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), LsmError> {
-        if self.manifest.find_sst(sst_id).is_none() {
+        let Some(meta) = self.manifest.find_sst(sst_id) else {
             return Ok(());
-        }
+        };
+        let chunk_id = meta.chunk_id_128();
         let block = SstBlock::decode(bytes)?;
-        self.block_cache.insert((sst_id, offset), block);
+        if let Some(ref sc) = self.shared_block_cache {
+            sc.with_cache_mut(|c| c.insert((chunk_id, offset), block));
+        } else {
+            self.block_cache.insert((sst_id, offset), block);
+        }
         Ok(())
     }
 
@@ -676,6 +717,7 @@ impl LsmEngine {
                 match lookup_in_sst(
                     &mut self.meta_cache,
                     &mut self.block_cache,
+                    self.shared_block_cache.as_ref(),
                     meta,
                     key,
                     &mut key_buf,
@@ -712,6 +754,7 @@ impl LsmEngine {
                 match lookup_in_sst(
                     &mut self.meta_cache,
                     &mut self.block_cache,
+                    self.shared_block_cache.as_ref(),
                     meta,
                     key,
                     &mut key_buf,
@@ -863,7 +906,12 @@ impl LsmEngine {
                         continue;
                     }
                 }
-                let Some(block) = self.block_cache.get((meta.sst_id, block_off)) else {
+                let block_opt = if let Some(ref sc) = self.shared_block_cache {
+                    sc.with_cache_mut(|c| c.get_arc((meta.chunk_id_128(), block_off)))
+                } else {
+                    self.block_cache.get_arc((meta.sst_id, block_off))
+                };
+                let Some(block) = block_opt else {
                     state.next_block_idx.insert(meta.sst_id, idx);
                     self.scan_state = Some(state);
                     return LsmScan::NeedBlock {
@@ -1319,7 +1367,12 @@ impl LsmEngine {
     ) {
         self.manifest = new_manifest;
         for meta in obsolete_ssts {
-            self.block_cache.evict_sst(meta.sst_id);
+            if let Some(ref sc) = self.shared_block_cache {
+                let chunk_id = meta.chunk_id_128();
+                sc.with_cache_mut(|c| c.evict_chunk(chunk_id));
+            } else {
+                self.block_cache.evict_sst(meta.sst_id);
+            }
             self.meta_cache.remove(meta.sst_id);
         }
         self.meta_cache.compact_queues();
@@ -1342,7 +1395,12 @@ impl LsmEngine {
         }
         let removed = self.manifest.drop_cf(cf_id);
         for meta in &removed {
-            self.block_cache.evict_sst(meta.sst_id);
+            if let Some(ref sc) = self.shared_block_cache {
+                let chunk_id = meta.chunk_id_128();
+                sc.with_cache_mut(|c| c.evict_chunk(chunk_id));
+            } else {
+                self.block_cache.evict_sst(meta.sst_id);
+            }
             self.meta_cache.remove(meta.sst_id);
         }
         self.meta_cache.compact_queues();
@@ -1526,6 +1584,7 @@ enum SstLookup {
 fn lookup_in_sst(
     meta_cache: &mut ByteMetaCache<CachedSstMeta>,
     block_cache: &mut BlockCache,
+    shared_block_cache: Option<&LaneBlockCache>,
     meta: &SstMeta,
     key: &[u8],
     key_buf: &mut Vec<u8>,
@@ -1542,7 +1601,12 @@ fn lookup_in_sst(
     };
     let block_off = idx_entry.offset;
     let block_len = idx_entry.len;
-    let Some(block) = block_cache.get((meta.sst_id, block_off)) else {
+    let block_opt = if let Some(sc) = shared_block_cache {
+        sc.with_cache_mut(|c| c.get_arc((meta.chunk_id_128(), block_off)))
+    } else {
+        block_cache.get_arc((meta.sst_id, block_off))
+    };
+    let Some(block) = block_opt else {
         return SstLookup::NeedBlock {
             offset: block_off,
             len: block_len,

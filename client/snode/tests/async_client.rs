@@ -17,8 +17,8 @@ use cnode_server::node::{CnodeHandle, CnodeServer};
 use diskio::{format_extent_store, DeviceClass, ExtentFormatConfig, FlushPolicy};
 use morze_cnode_client::CnodeClient;
 use morze_snode_client::{
-    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
-    CODE_OFFSET_MISMATCH, CODE_SEALED,
+    AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClient,
+    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED,
 };
 use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 
@@ -307,14 +307,47 @@ fn async_client_pipelined_ops_partial_failure_and_errors() {
         }
     }
 
-    // GET_RANGE on appended chunk 200.
-    let range_id = client
-        .submit_get_range_replicated(1, 200, 0, 9, &rep32, now_ms())
-        .expect("submit_get_range_replicated");
-    let done = drain_all(&mut client, 1, Duration::from_secs(5));
-    match done.get(&range_id) {
-        Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(data, b"append-00"),
-        other => panic!("unexpected GET_RANGE outcome: {other:?}"),
+    // GET_RANGE on appended chunk 200 (unversioned) and put chunk 100 (versioned).
+    let range_cases: &[(u128, u64, u32, &[u8])] = &[
+        (200, 0, 9, b"append-00"),
+        (200, 3, 4, b"end-"),
+        (100, 0, 5, b"put-p"),
+        (100, 4, 7, b"payload"),
+        (100, 8, 100, b"oad-0"),
+        (100, 0, 100, b"put-payload-0"),
+        (100, 0, 0, b""),
+        (100, 4, 0, b""),
+        (100, 100, 4, b""),
+    ];
+    for &(chunk_id, offset, len, expected) in range_cases {
+        let range_id = client
+            .submit_get_range_replicated(1, chunk_id, offset, len, &rep32, now_ms())
+            .expect("submit_get_range_replicated");
+        let done = drain_all(&mut client, 1, Duration::from_secs(5));
+        match done.get(&range_id) {
+            Some(AsyncSnodeOutcome::GetOk { data }) => assert_eq!(
+                data.as_slice(),
+                expected,
+                "async get_range chunk={chunk_id} offset={offset} len={len}"
+            ),
+            other => panic!(
+                "unexpected GET_RANGE outcome for chunk={chunk_id} offset={offset} len={len}: {other:?}"
+            ),
+        }
+    }
+
+    // Verify sync SnodeClient::get_range_replicated matches for both versioned
+    // put_replicated chunks and unversioned append_replicated chunks.
+    let mut sync_client = SnodeClient::from_anchor(&anchor).expect("sync SnodeClient");
+    for &(chunk_id, offset, len, expected) in range_cases {
+        let got = sync_client
+            .get_range_replicated(1, chunk_id, offset, len, &rep32)
+            .expect("sync get_range_replicated");
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "sync get_range chunk={chunk_id} offset={offset} len={len}"
+        );
     }
 
     // Offset mismatch error propagation.

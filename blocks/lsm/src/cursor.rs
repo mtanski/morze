@@ -351,7 +351,9 @@ impl<'a> LsmCursor<'a> {
                     }
                     let ie = &entries[idx];
                     // Use get_arc so S3-FIFO freq is bumped on every cursor block hit.
-                    let Some(block) = self.engine.block_cache_mut().get_arc((meta.sst_id, ie.offset))
+                    let Some(block) =
+                        self.engine
+                            .get_block_arc(meta.chunk_id_128(), meta.sst_id, ie.offset)
                     else {
                         return Ok(CursorStep::NeedBlock {
                             sst_id: meta.sst_id,
@@ -515,7 +517,9 @@ impl<'a> LsmCursor<'a> {
                             break;
                         }
                     }
-                    let Some(block) = self.engine.block_cache_mut().get_arc((meta.sst_id, ie.offset))
+                    let Some(block) =
+                        self.engine
+                            .get_block_arc(meta.chunk_id_128(), meta.sst_id, ie.offset)
                     else {
                         return Ok(CursorStep::NeedBlock {
                             sst_id: meta.sst_id,

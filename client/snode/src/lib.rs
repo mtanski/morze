@@ -959,9 +959,16 @@ impl SnodeClient {
     /// Replicated byte-range GET routed via `cnode::place_chunk`.
     ///
     /// Reads from a read quorum `R = n - w + 1` using `OP_POOL_GET_RANGE` and
-    /// returns the longest reply across the quorum (linearizable for append-only
-    /// raw chunks). Refreshes the [`ClusterMap`] once on stale epoch or quorum
-    /// failure.
+    /// transparently skips the 16-byte `MZVR` version header written by
+    /// `put_replicated` while leaving unversioned `append_replicated` chunks
+    /// untouched.
+    ///
+    /// For `offset == 0`, issues a single RPC for `len + VERSION_HEADER_LEN`
+    /// bytes, selects the highest-versioned reply, strips any header, and
+    /// truncates to `len`. For `offset > 0`, probes the leading
+    /// `VERSION_HEADER_LEN` bytes first to determine whether a version header
+    /// is present, then fetches `(offset + hdr_len, len)`.
+    /// Refreshes the [`ClusterMap`] once on stale epoch or quorum failure.
     pub fn get_range_replicated(
         &mut self,
         pool_id: PoolId,
@@ -970,13 +977,85 @@ impl SnodeClient {
         len: u32,
         protection: &ProtectionSpec,
     ) -> Result<Vec<u8>, SnodeClientError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if offset == 0 {
+            let fetch_len = len.saturating_add(VERSION_HEADER_LEN as u32);
+            let replies = self.get_range_replicated_raw_replies(
+                pool_id, chunk_id, 0, fetch_len, protection,
+            )?;
+            let ((_, hdr_len), mut body) = replies
+                .into_iter()
+                .map(|body| (decode_versioned_offset(&body), body))
+                .max_by_key(|(((epoch, seq), hdr_len), body)| {
+                    (*epoch, *seq, body.len().saturating_sub(*hdr_len))
+                })
+                .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+                    chunk_id,
+                    last_error: "empty reply quorum".to_string(),
+                    last_status_code: None,
+                })?;
+            if hdr_len > 0 {
+                body.drain(..hdr_len);
+            }
+            body.truncate(len as usize);
+            return Ok(body);
+        }
+
+        let probe_replies = self.get_range_replicated_raw_replies(
+            pool_id,
+            chunk_id,
+            0,
+            VERSION_HEADER_LEN as u32,
+            protection,
+        )?;
+        let ((_, hdr_len), _) = probe_replies
+            .into_iter()
+            .map(|body| (decode_versioned_offset(&body), body))
+            .max_by_key(|(((epoch, seq), hdr_len), body)| {
+                (*epoch, *seq, body.len().saturating_sub(*hdr_len))
+            })
+            .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error: "empty reply quorum".to_string(),
+                last_status_code: None,
+            })?;
+        let raw_offset = offset.checked_add(hdr_len as u64).ok_or_else(|| {
+            SnodeClientError::MalformedResponse("range offset overflow after version header")
+        })?;
+        let replies =
+            self.get_range_replicated_raw_replies(pool_id, chunk_id, raw_offset, len, protection)?;
+        replies
+            .into_iter()
+            .max_by_key(|body| body.len())
+            .ok_or_else(|| SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error: "empty reply quorum".to_string(),
+                last_status_code: None,
+            })
+    }
+
+    fn get_range_replicated_raw_replies(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        protection: &ProtectionSpec,
+    ) -> Result<Vec<Vec<u8>>, SnodeClientError> {
         write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
         let r_quorum = read_quorum(protection);
         let mut refreshed = false;
 
         loop {
-            let cache_idx =
-                self.resolve_cached_targets_with_refresh(pool_id, chunk_id, protection, r_quorum, &mut refreshed)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                protection,
+                r_quorum,
+                &mut refreshed,
+            )?;
             let epoch = self.map.map_epoch;
             let result = self.fanout_call_cached(cache_idx, OP_POOL_GET_RANGE, epoch, r_quorum);
             let replies = result.replies;
@@ -1004,14 +1083,14 @@ impl SnodeClient {
                     last_status_code: result.last_status_code,
                 });
             }
-            if let Some((_, best)) = replies.into_iter().max_by_key(|(_, body)| body.len()) {
-                return Ok(best);
+            if reply_count == 0 {
+                return Err(SnodeClientError::AllReplicasFailed {
+                    chunk_id,
+                    last_error: result.last_error,
+                    last_status_code: result.last_status_code,
+                });
             }
-            return Err(SnodeClientError::AllReplicasFailed {
-                chunk_id,
-                last_error: result.last_error,
-                last_status_code: result.last_status_code,
-            });
+            return Ok(replies.into_iter().map(|(_, body)| body).collect());
         }
     }
 
@@ -3868,7 +3947,9 @@ mod tests {
         };
         use std::time::Duration;
 
-        struct OkGetHandler;
+        struct OkGetHandler {
+            ok_sent: Arc<AtomicBool>,
+        }
         impl RpcHandler for OkGetHandler {
             fn tag(&self) -> u8 {
                 OP_POOL_GET
@@ -3877,12 +3958,15 @@ mod tests {
                 "ok_get"
             }
             fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+                self.ok_sent.store(true, Ordering::Release);
                 let body = encode_versioned_data(1, 1, b"ok");
                 HandlerOutcome::Reply(Reply::ok(body))
             }
         }
 
-        struct ErrGetHandler;
+        struct ErrGetHandler {
+            ok_sent: Arc<AtomicBool>,
+        }
         impl RpcHandler for ErrGetHandler {
             fn tag(&self) -> u8 {
                 OP_POOL_GET
@@ -3891,6 +3975,10 @@ mod tests {
                 "err_get"
             }
             fn handle(&mut self, _req: &Request<'_>) -> HandlerOutcome {
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                while !self.ok_sent.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 HandlerOutcome::Reply(Reply::err(1, "boom"))
             }
         }
@@ -3913,7 +4001,10 @@ mod tests {
             }
         }
 
-        fn spawn_stub(ok: bool) -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        fn spawn_stub(
+            ok: bool,
+            ok_sent: Arc<AtomicBool>,
+        ) -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
             let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
             let frame_size = 65_507;
             let bearer = BatchIoUring::bind(local, frame_size).unwrap();
@@ -3921,9 +4012,9 @@ mod tests {
             let mut srv = Session::server(bearer, Budget::new(8, frame_size));
             srv.add_handler(Box::new(UnchangedMapHandler));
             if ok {
-                srv.add_handler(Box::new(OkGetHandler));
+                srv.add_handler(Box::new(OkGetHandler { ok_sent }));
             } else {
-                srv.add_handler(Box::new(ErrGetHandler));
+                srv.add_handler(Box::new(ErrGetHandler { ok_sent }));
             }
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
@@ -3943,9 +4034,10 @@ mod tests {
         }
 
         // n=3, w=2 => r_quorum = 2. Only 1 replica replies OK; 2 reply error.
-        let (a1, s1, h1) = spawn_stub(true);
-        let (a2, s2, h2) = spawn_stub(false);
-        let (a3, s3, h3) = spawn_stub(false);
+        let ok_sent = Arc::new(AtomicBool::new(false));
+        let (a1, s1, h1) = spawn_stub(true, ok_sent.clone());
+        let (a2, s2, h2) = spawn_stub(false, ok_sent.clone());
+        let (a3, s3, h3) = spawn_stub(false, ok_sent);
 
         let mut map = ClusterMap::new(1);
         map.map_epoch = 1;
