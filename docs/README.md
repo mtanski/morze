@@ -41,6 +41,7 @@ and docs cannot silently drift apart.
 | [blocks/log.md](blocks/log.md) | `blocks/log`: 3-layer sans-IO/direct/manifest log, `MZLG` framing, `OP_POOL_SEAL` fencing, degraded rollover, manifest-first GC, and `OP_POOL_GET_RANGE` | 1-7 |
 | [blocks/ec.md](blocks/ec.md) | `blocks/ec`: `EcCodec` (`RsCodec`, `UniformCauchyLrcCodec`, `TamoBargCodec`), `MZEC` 16-byte shard framing, `plan_repair`, and in-place re-encoding | 1-6 |
 | [blocks/placement.md](blocks/placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, ULRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
+| [blocks/shared-blocks.md](blocks/shared-blocks.md) | Shared crates and lane runtime: `morze-http` (`fiber_server`, `client`), `morze-logging`, `morze-metrics`, `morze-auth`, `morze-coord`, `LaneRuntime`, `laneio::tcp`, and `GenericFiber` | 1-6 |
 
 ### Network
 
