@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -1500,4 +1501,186 @@ fn tx_step_failure_uses_capped_fast_rollback_timeout() {
         *t_short.rollbacks.lock().unwrap(),
         vec![Duration::from_millis(500)]
     );
+}
+
+#[test]
+fn interactive_tx_drop_uses_capped_fast_rollback_timeout() {
+    struct DropTimeoutTransport {
+        rollbacks: Mutex<Vec<Duration>>,
+    }
+    impl RpcTransport for DropTimeoutTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: Vec::new(),
+                }),
+                RpcRequest::TxBegin { .. } => Ok(RpcResponse::TxBegin {
+                    tx_id: 42,
+                    expires_at_ms: 99_999,
+                }),
+                RpcRequest::TxRollback { .. } => {
+                    self.rollbacks.lock().unwrap().push(timeout);
+                    Ok(RpcResponse::TxRollback)
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(DropTimeoutTransport {
+        rollbacks: Mutex::new(Vec::new()),
+    });
+    let mut cfg = test_config(vec!["n1:9000"]);
+    cfg.request_timeout = Duration::from_secs(30);
+    let db = MorzeDb::with_transport(cfg, transport.clone()).unwrap();
+    db.register_group("g", 1);
+
+    {
+        let _tx = db.partition("g", b"k").begin_tx(Duration::from_secs(5)).unwrap();
+    }
+    assert_eq!(
+        *transport.rollbacks.lock().unwrap(),
+        vec![Duration::from_secs(2)]
+    );
+}
+
+#[test]
+fn tx_rmw_does_not_retry_ambiguous_commit_errors() {
+    struct CommitFailTransport {
+        commit_mode: Mutex<u8>,
+        commit_calls: AtomicUsize,
+    }
+    impl RpcTransport for CommitFailTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: Vec::new(),
+                }),
+                RpcRequest::TxBegin { .. } => Ok(RpcResponse::TxBegin {
+                    tx_id: 1,
+                    expires_at_ms: 99_999,
+                }),
+                RpcRequest::TxCommit { .. } => {
+                    self.commit_calls.fetch_add(1, Ordering::Relaxed);
+                    match *self.commit_mode.lock().unwrap() {
+                        0 => Err(MorzeDbError::Timeout("commit timed out".to_string())),
+                        _ => Err(MorzeDbError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "reset after commit",
+                        ))),
+                    }
+                }
+                RpcRequest::TxRollback { .. } => Ok(RpcResponse::TxRollback),
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(CommitFailTransport {
+        commit_mode: Mutex::new(0),
+        commit_calls: AtomicUsize::new(0),
+    });
+    let mut cfg = test_config(vec!["n1:9000"]);
+    cfg.max_retries = 3;
+    let db = MorzeDb::with_transport(cfg, transport.clone()).unwrap();
+    db.register_group("g", 1);
+
+    // Timeout on commit must surface immediately without re-running the closure.
+    let closure_runs = AtomicUsize::new(0);
+    let err = db
+        .partition("g", b"k")
+        .tx_rmw(|_tx| {
+            closure_runs.fetch_add(1, Ordering::Relaxed);
+            Ok(7)
+        })
+        .unwrap_err();
+    assert!(matches!(err, MorzeDbError::Timeout(_)));
+    assert_eq!(closure_runs.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.commit_calls.load(Ordering::Relaxed), 1);
+
+    // Transient I/O error on commit is also ambiguous and must not retry.
+    *transport.commit_mode.lock().unwrap() = 1;
+    transport.commit_calls.store(0, Ordering::Relaxed);
+    let closure_runs_io = AtomicUsize::new(0);
+    let err = db
+        .partition("g", b"k")
+        .tx_rmw(|_tx| {
+            closure_runs_io.fetch_add(1, Ordering::Relaxed);
+            Ok(7)
+        })
+        .unwrap_err();
+    assert!(matches!(err, MorzeDbError::Io(_)));
+    assert_eq!(closure_runs_io.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.commit_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn tx_rmw_retries_explicit_pre_commit_rejections() {
+    struct RejectThenOkTransport {
+        commits: AtomicUsize,
+    }
+    impl RpcTransport for RejectThenOkTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: Vec::new(),
+                }),
+                RpcRequest::TxBegin { .. } => Ok(RpcResponse::TxBegin {
+                    tx_id: 1,
+                    expires_at_ms: 99_999,
+                }),
+                RpcRequest::TxCommit { .. } => match self.commits.fetch_add(1, Ordering::Relaxed) {
+                    0 => Ok(rpc_err(ErrorCode::StaleEpoch, "stale", 2, 1, "n1:9000")),
+                    1 => Ok(rpc_err(ErrorCode::Overloaded, "busy", 2, 1, "n1:9000")),
+                    _ => Ok(RpcResponse::TxCommit { committed_seq: 99 }),
+                },
+                RpcRequest::TxRollback { .. } => Ok(RpcResponse::TxRollback),
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(RejectThenOkTransport {
+        commits: AtomicUsize::new(0),
+    });
+    let mut cfg = test_config(vec!["n1:9000"]);
+    cfg.max_retries = 3;
+    let db = MorzeDb::with_transport(cfg, transport.clone()).unwrap();
+    db.register_group("g", 1);
+
+    let runs = AtomicUsize::new(0);
+    let out = db
+        .partition("g", b"k")
+        .tx_rmw(|_tx| {
+            let n = runs.fetch_add(1, Ordering::Relaxed);
+            Ok(n)
+        })
+        .unwrap();
+    assert_eq!(out, 2);
+    assert_eq!(runs.load(Ordering::Relaxed), 3);
+    assert_eq!(transport.commits.load(Ordering::Relaxed), 3);
 }

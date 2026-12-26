@@ -1,0 +1,41 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_BENCH_DEPS = [
+    "//crates/client",
+    "//crates/mdnode:mdnode_lib",
+    "//crates/proto",
+    "//crates/sql",
+    "@crates//:serde",
+    "@crates//:serde_json",
+]
+
+rust_library(
+    name = "bench_lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "morzedb_bench",
+    edition = "2021",
+    deps = _BENCH_DEPS,
+)
+
+rust_binary(
+    name = "morzedb-bench",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":bench_lib"] + _BENCH_DEPS,
+)
+
+rust_test(
+    name = "morzedb_bench_unit_test",
+    crate = ":bench_lib",
+)
+
+rust_test(
+    name = "bench_tests",
+    srcs = ["tests/bench_tests.rs"],
+    edition = "2021",
+    deps = [":bench_lib"] + _BENCH_DEPS,
+)

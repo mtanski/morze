@@ -1,0 +1,59 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_CLI_DEPS = [
+    "//crates/client",
+    "//crates/sql",
+    "//crates/turso-lsm",
+    "@crates//:rustyline",
+    "@crates//:serde",
+    "@crates//:serde_json",
+]
+
+rust_library(
+    name = "cli_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "morzedb_cli",
+    edition = "2021",
+    deps = _CLI_DEPS,
+)
+
+rust_binary(
+    name = "morzedb-cli",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":cli_lib"] + _CLI_DEPS,
+)
+
+rust_test(
+    name = "morzedb_cli_unit_test",
+    crate = ":cli_lib",
+)
+
+_CLI_TEST_DEPS = [
+    ":cli_lib",
+    "//crates/mdnode:mdnode_lib",
+] + _CLI_DEPS
+
+[
+    rust_test(
+        name = t,
+        srcs = ["tests/%s.rs" % t],
+        data = [":morzedb-cli"],
+        edition = "2021",
+        rustc_env = {
+            "CARGO_BIN_EXE_morzedb-cli": "$(rootpath :morzedb-cli)",
+        },
+        deps = _CLI_TEST_DEPS,
+    )
+    for t in [
+        "cli_cluster",
+        "cli_local",
+    ]
+]

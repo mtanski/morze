@@ -1,0 +1,97 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_MDNODE_DEPS = [
+    "//crates/proto",
+    "//crates/sql",
+    "//crates/turso-lsm",
+    "//vendor/turso_core",
+    "@crates//:crc32fast",
+    "@crates//:rtrb",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:thiserror",
+    "@crates//:toml",
+    "@morze//blocks/auth",
+    "@morze//blocks/log",
+    "@morze//blocks/logging",
+    "@morze//blocks/lsm",
+    "@morze//blocks/metrics",
+    "@morze//client/cnode",
+    "@morze//client/snode",
+    "@morze//laneio",
+    "@morze//proto/cnode",
+    "@morze//reactor",
+    "@morze//shinkansen",
+]
+
+rust_library(
+    name = "mdnode_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "morzedb_mdnode",
+    edition = "2021",
+    deps = _MDNODE_DEPS,
+)
+
+rust_binary(
+    name = "mdnode",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":mdnode_lib"] + _MDNODE_DEPS,
+)
+
+rust_test(
+    name = "morzedb_mdnode_unit_test",
+    crate = ":mdnode_lib",
+)
+
+_MDNODE_TEST_DEPS = [
+    ":mdnode_lib",
+    "//crates/client",
+    "//crates/fsck:fsck_lib",
+] + _MDNODE_DEPS
+
+[
+    rust_test(
+        name = t,
+        srcs = ["tests/%s.rs" % t],
+        edition = "2021",
+        deps = _MDNODE_TEST_DEPS,
+    )
+    for t in [
+        "chaos_and_cleanup",
+        "e2e_cluster_and_sim",
+        "mdnode_tests",
+        "phase4_features",
+        "phase_b4_meta_and_cluster",
+        "phase_c_runtime_and_bg",
+    ]
+]
+
+rust_test(
+    name = "nvme_cache_and_stmt_cache",
+    srcs = ["tests/nvme_cache_and_stmt_cache.rs"],
+    data = [":mdnode"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_mdnode": "$(rootpath :mdnode)",
+    },
+    deps = _MDNODE_TEST_DEPS,
+)
+
+rust_test(
+    name = "multiprocess_cluster_e2e",
+    srcs = ["tests/multiprocess_cluster_e2e.rs"],
+    edition = "2021",
+    tags = [
+        "integration",
+        "manual",
+    ],
+    deps = _MDNODE_TEST_DEPS,
+)

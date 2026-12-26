@@ -1216,6 +1216,8 @@ dependencies = [
 name = "morzedb-client"
 version = "0.1.0"
 dependencies = [
+ "morze-cnode-client",
+ "morze-cnode-proto",
  "morzedb-mdnode",
  "morzedb-proto",
  "thiserror",
@@ -1237,6 +1239,7 @@ dependencies = [
 name = "morzedb-mdnode"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "laneio",
  "morze-auth",
  "morze-cnode-client",

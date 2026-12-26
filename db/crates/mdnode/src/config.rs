@@ -10,6 +10,9 @@ use serde::Deserialize;
 /// Maximum allowed length for `tenant_id`.
 pub const MAX_TENANT_ID_LEN: usize = 128;
 
+/// Default maximum size (256 MiB) for the Tier-2 local NVMe ephemeral read cache.
+pub const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Production default LSM configuration for `mdnode`.
 pub fn default_lsm_config() -> LsmConfig {
     let mut cfg = LsmConfig::default();
@@ -51,6 +54,7 @@ pub struct MdnodeConfig {
     pub slow_query_ms: u64,
     pub max_vm_steps: Option<u64>,
     pub nvme_cache_path: Option<PathBuf>,
+    pub nvme_cache_max_bytes: u64,
     pub max_connections: usize,
     pub reply_timeout_ms: u64,
     pub dedupe_ring_cap: usize,
@@ -87,6 +91,7 @@ impl Default for MdnodeConfig {
             slow_query_ms: 250,
             max_vm_steps: Some(1_000_000),
             nvme_cache_path: None,
+            nvme_cache_max_bytes: DEFAULT_NVME_CACHE_MAX_BYTES,
             max_connections: 256,
             reply_timeout_ms: 10_000,
             dedupe_ring_cap: 1024,
@@ -191,6 +196,7 @@ struct MdnodeConfigToml {
     slow_query_ms: Option<u64>,
     max_vm_steps: Option<u64>,
     nvme_cache_path: Option<PathBuf>,
+    nvme_cache_max_bytes: Option<u64>,
     max_connections: Option<usize>,
     reply_timeout_ms: Option<u64>,
     dedupe_ring_cap: Option<usize>,
@@ -331,6 +337,9 @@ impl MdnodeConfig {
         if let Some(v) = parsed.nvme_cache_path {
             cfg.nvme_cache_path = Some(v);
         }
+        if let Some(v) = parsed.nvme_cache_max_bytes {
+            cfg.nvme_cache_max_bytes = v;
+        }
         if let Some(v) = parsed.max_connections {
             cfg.max_connections = v;
         }
@@ -431,6 +440,11 @@ impl MdnodeConfig {
         }
         if self.max_vm_steps == Some(0) {
             return Err("max_vm_steps must be > 0 when set".to_string());
+        }
+        if self.nvme_cache_path.is_some() && self.nvme_cache_max_bytes == 0 {
+            return Err(
+                "nvme_cache_max_bytes must be > 0 when nvme_cache_path is set".to_string(),
+            );
         }
         if self.manifest_gc_grace_ms == 0 {
             return Err("manifest_gc_grace_ms must be > 0".to_string());

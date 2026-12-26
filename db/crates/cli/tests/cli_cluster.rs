@@ -332,3 +332,51 @@ fn cluster_stats_scan_cf_and_outbox_commands() {
 
     server.shutdown();
 }
+
+#[test]
+fn cli_cnode_anchor_help_and_validation() {
+    let help = run_cli(&["--help"]);
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("--cnode-anchor"));
+    assert!(help_stdout.contains("--tenant-id"));
+
+    // Empty peer list -> exit code 2
+    let empty = run_cli(&["--cnode-anchor", ""]);
+    assert_eq!(empty.status.code(), Some(2));
+
+    // Malformed peer syntax -> exit code 2
+    let bad = run_cli(&["--cnode-anchor", "not-a-socket-addr"]);
+    assert_eq!(bad.status.code(), Some(2));
+
+    // Duplicate explicit peer ID -> exit code 2
+    let dup = run_cli(&["--cnode-anchor", "1=127.0.0.1:7000,1=127.0.0.1:7001"]);
+    assert_eq!(dup.status.code(), Some(2));
+
+    // Both --anchor and --cnode-anchor -> exit code 2
+    let both = run_cli(&[
+        "--anchor",
+        "127.0.0.1:9400",
+        "--cnode-anchor",
+        "127.0.0.1:7000",
+    ]);
+    assert_eq!(both.status.code(), Some(2));
+
+    // --tenant-id without --cnode-anchor -> exit code 2
+    let orphan_tenant = run_cli(&["--tenant-id", "acme"]);
+    assert_eq!(orphan_tenant.status.code(), Some(2));
+
+    // Invalid tenant-id characters -> exit code 2
+    let bad_tenant = run_cli(&["--cnode-anchor", "127.0.0.1:7000", "--tenant-id", "a/b"]);
+    assert_eq!(bad_tenant.status.code(), Some(2));
+
+    // Overlong tenant-id (> 128 bytes) -> exit code 2
+    let long_tenant = "a".repeat(129);
+    let too_long = run_cli(&[
+        "--cnode-anchor",
+        "127.0.0.1:7000",
+        "--tenant-id",
+        &long_tenant,
+    ]);
+    assert_eq!(too_long.status.code(), Some(2));
+}

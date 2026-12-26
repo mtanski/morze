@@ -1,12 +1,14 @@
 //! CLI argument parser, slash-command dispatcher, and interactive REPL.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use morzedb_client::{ClientConfig, MorzeDb};
+use morzedb_client::{AnchorPeer, ClientConfig, MorzeDb};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
@@ -15,6 +17,7 @@ use crate::backend::{
 };
 
 const DEFAULT_LOCAL_DIR: &str = "morzedb-data";
+const DEFAULT_TENANT_ID: &str = "default";
 const MAX_INCLUDE_DEPTH: usize = 16;
 
 /// Parsed command-line configuration for `morzedb-cli`.
@@ -22,6 +25,8 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 pub struct CliConfig {
     pub local_dir: Option<PathBuf>,
     pub anchor_addr: Option<String>,
+    pub cnode_anchor: Option<String>,
+    pub tenant_id: Option<String>,
     pub command: Option<String>,
     pub file: Option<PathBuf>,
     pub mode: OutputMode,
@@ -36,6 +41,8 @@ impl std::fmt::Debug for CliConfig {
         f.debug_struct("CliConfig")
             .field("local_dir", &self.local_dir)
             .field("anchor_addr", &self.anchor_addr)
+            .field("cnode_anchor", &self.cnode_anchor)
+            .field("tenant_id", &self.tenant_id)
             .field("command", &self.command)
             .field("file", &self.file)
             .field("mode", &self.mode)
@@ -55,6 +62,8 @@ impl Default for CliConfig {
         Self {
             local_dir: None,
             anchor_addr: None,
+            cnode_anchor: None,
+            tenant_id: None,
             command: None,
             file: None,
             mode: OutputMode::Table,
@@ -79,7 +88,9 @@ USAGE:
 
 OPTIONS:
     --local <data_dir>       Run embedded local mode (default: ./morzedb-data)
-    --anchor <cnode_addr>    Connect to a morzedb cluster anchor
+    --anchor <mdnode_addr>   Connect directly to mdnode cluster anchor(s)
+    --cnode-anchor <peers>   Discover mdnode anchors via cnode ([ID=]host:port,...)
+    --tenant-id <tenant>     Tenant ID for --cnode-anchor discovery (default: default)
     -c <sql>                 Execute SQL statement(s) and exit
     -f <file.sql>            Execute SQL statements from file and exit
     --mode table|json|csv    Output format mode (default: table)
@@ -156,6 +167,12 @@ where
             "--anchor" => {
                 cfg.anchor_addr = Some(take_val("--anchor")?);
             }
+            "--cnode-anchor" => {
+                cfg.cnode_anchor = Some(take_val("--cnode-anchor")?);
+            }
+            "--tenant-id" => {
+                cfg.tenant_id = Some(take_val("--tenant-id")?);
+            }
             "-c" => {
                 cfg.command = Some(take_val("-c")?);
             }
@@ -202,7 +219,86 @@ where
     if cfg.local_dir.is_some() && cfg.anchor_addr.is_some() {
         return Err("cannot specify both --local and --anchor".to_string());
     }
+    if cfg.local_dir.is_some() && cfg.cnode_anchor.is_some() {
+        return Err("cannot specify both --local and --cnode-anchor".to_string());
+    }
+    if cfg.anchor_addr.is_some() && cfg.cnode_anchor.is_some() {
+        return Err("cannot specify both --anchor and --cnode-anchor".to_string());
+    }
+    if cfg.tenant_id.is_some() && cfg.cnode_anchor.is_none() {
+        return Err("--tenant-id requires --cnode-anchor".to_string());
+    }
+    if let Some(ref raw_peers) = cfg.cnode_anchor {
+        let _ = parse_cnode_peers(raw_peers)?;
+    }
+    if let Some(ref tid) = cfg.tenant_id {
+        const MAX_TENANT_ID_LEN: usize = 128;
+        if tid.is_empty()
+            || tid.len() > MAX_TENANT_ID_LEN
+            || !tid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "invalid --tenant-id '{tid}': must be 1..={MAX_TENANT_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
+            ));
+        }
+    }
     Ok(cfg)
+}
+
+fn parse_cnode_peers(raw: &str) -> Result<Vec<AnchorPeer>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid --cnode-anchor value: at least one peer is required".to_string());
+    }
+    let mut peers = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut next_auto_id: u64 = 1;
+    for segment in trimmed.split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return Err(format!("invalid --cnode-anchor value '{raw}': empty peer entry"));
+        }
+        let (explicit_id, addr_str) = match seg.split_once('=') {
+            Some((id_raw, addr_raw)) => {
+                let id = id_raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid cnode peer id '{id_raw}' in '{seg}'"))?;
+                if id == 0 {
+                    return Err(format!("invalid cnode peer id 0 in '{seg}': must be > 0"));
+                }
+                (Some(id), addr_raw.trim())
+            }
+            None => (None, seg),
+        };
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid cnode peer address '{addr_str}': {e}"))?;
+        let id = match explicit_id {
+            Some(id) => id,
+            None => {
+                while seen_ids.contains(&next_auto_id) {
+                    next_auto_id += 1;
+                }
+                let id = next_auto_id;
+                next_auto_id += 1;
+                id
+            }
+        };
+        if !seen_ids.insert(id) {
+            return Err(format!("duplicate cnode peer id {id} in --cnode-anchor"));
+        }
+        peers.push(AnchorPeer {
+            id,
+            addr: addr.to_string(),
+        });
+    }
+    if peers.is_empty() {
+        return Err("invalid --cnode-anchor value: at least one peer is required".to_string());
+    }
+    Ok(peers)
 }
 
 /// Top-level CLI entrypoint.
@@ -210,6 +306,67 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
     if cfg.show_help {
         print!("{}", usage_text());
         return Ok(());
+    }
+
+    if let Some(raw_peers) = cfg.cnode_anchor {
+        let peers = parse_cnode_peers(&raw_peers)?;
+        let tenant_id = cfg
+            .tenant_id
+            .as_deref()
+            .unwrap_or(DEFAULT_TENANT_ID);
+        let mut client_cfg = ClientConfig {
+            auth_token: cfg.auth_token.map(|t| t.into_bytes()),
+            ..Default::default()
+        };
+        if let Some(ms) = cfg.timeout_ms {
+            client_cfg.request_timeout = Duration::from_millis(ms);
+        }
+        let db = MorzeDb::connect_via_cnode_anchor(peers, tenant_id, client_cfg).map_err(|e| {
+            format!(
+                "failed to discover/connect via cnode anchor(s) '{raw_peers}' for tenant '{tenant_id}': {e}"
+            )
+        })?;
+        let anchors: Vec<String> = db
+            .list_shards(None)
+            .ok()
+            .map(|routes| {
+                routes
+                    .into_iter()
+                    .map(|r| r.owner_addr)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let initial_route = db.list_shards(None).ok().and_then(|routes| {
+            routes
+                .iter()
+                .find(|r| r.low_key.is_empty())
+                .cloned()
+                .or_else(|| routes.into_iter().next())
+        });
+        let active_group = initial_route
+            .as_ref()
+            .map(|r| r.group_id.to_string())
+            .unwrap_or_else(|| "1".to_string());
+        let active_key = initial_route
+            .as_ref()
+            .map(|r| r.low_key.clone())
+            .unwrap_or_default();
+        let mut backend =
+            ClusterBackend::new(&db, anchors).with_active_route(&active_group, &active_key);
+
+        if let Some(sql) = cfg.command {
+            return exec_sql_and_print(&mut backend, &sql, cfg.mode, cfg.timing);
+        }
+
+        if let Some(file_path) = cfg.file {
+            let content = fs::read_to_string(&file_path)
+                .map_err(|e| format!("failed to read SQL file '{}': {e}", file_path.display()))?;
+            return exec_sql_and_print(&mut backend, &content, cfg.mode, cfg.timing);
+        }
+
+        return run_repl(&mut backend, cfg.mode, cfg.timing, None);
     }
 
     if let Some(addr_list) = cfg.anchor_addr {

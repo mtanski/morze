@@ -1,0 +1,31 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_SNAPSHOT_DEPS = [
+    "//crates/mdnode:mdnode_lib",
+    "@crates//:thiserror",
+    "@morze//blocks/lsm",
+]
+
+rust_library(
+    name = "snapshot",
+    srcs = ["src/lib.rs"],
+    crate_name = "morzedb_snapshot",
+    edition = "2021",
+    deps = _SNAPSHOT_DEPS,
+)
+
+rust_test(
+    name = "morzedb_snapshot_unit_test",
+    crate = ":snapshot",
+)
+
+rust_test(
+    name = "snapshot_tests",
+    srcs = ["tests/snapshot_tests.rs"],
+    edition = "2021",
+    deps = [":snapshot"] + _SNAPSHOT_DEPS,
+)

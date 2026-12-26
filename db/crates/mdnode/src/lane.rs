@@ -177,7 +177,8 @@ use rtrb::Producer;
 use turso_core::{RowStorageEngine, Value};
 
 use crate::cleanup::{
-    flush_memtable_to_store, run_compaction_cf, run_major_compaction_cf, should_auto_split,
+    defer_compaction_release, discard_staged_compaction, flush_memtable_to_store,
+    should_auto_split, stage_compaction_cf, stage_major_compaction_cf,
 };
 use crate::cluster::{now_ms, ClusterMetaStore, LeaseStatus};
 use crate::config::MdnodeConfig;
@@ -237,6 +238,8 @@ pub const METRIC_COUNTERS: &[MetricDef] = &[
     MetricDef::new("auth_denied_total", "Total authentication/authorization denials"),
     MetricDef::new("deadline_exceeded_total", "Total requests rejected past deadline"),
     MetricDef::new("wal_commits_total", "Total durable MDBC v2 WAL commits"),
+    MetricDef::new("stmt_cache_hits_total", "Total prepared statement cache hits"),
+    MetricDef::new("stmt_cache_misses_total", "Total prepared statement cache misses"),
 ];
 
 pub const M_CTR_REQUESTS: usize = 0;
@@ -248,6 +251,8 @@ pub const M_CTR_COMPACTIONS: usize = 5;
 pub const M_CTR_AUTH_DENIED: usize = 6;
 pub const M_CTR_DEADLINE_EXCEEDED: usize = 7;
 pub const M_CTR_WAL_COMMITS: usize = 8;
+pub const M_CTR_STMT_CACHE_HITS: usize = 9;
+pub const M_CTR_STMT_CACHE_MISSES: usize = 10;
 
 /// Gauge definitions registered with `morze_metrics::MetricsRegistry`.
 pub const METRIC_GAUGES: &[MetricDef] = &[
@@ -1163,6 +1168,154 @@ impl WalSink for ShardWalSink {
     }
 }
 
+/// Maximum number of cached prepared statements per shard.
+const PREPARED_STMT_CACHE_CAP: usize = 128;
+
+struct CachedPreparedStmt {
+    stmt: turso_core::Statement,
+    last_used: u64,
+}
+
+/// Lane-local, lock-free bounded LRU cache of compiled `turso_core::Statement`s.
+///
+/// `turso_core::Statement` is fully owned (`'static`, no borrow from `&Connection`)
+/// and supports `clear_bindings()` + `reset()` for safe parameter re-binding.
+struct PreparedStmtCache {
+    cap: usize,
+    entries: HashMap<String, CachedPreparedStmt>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    pending_hits: u64,
+    pending_misses: u64,
+}
+
+impl PreparedStmtCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: HashMap::new(),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            pending_hits: 0,
+            pending_misses: 0,
+        }
+    }
+
+    fn take(&mut self, sql: &str) -> Option<turso_core::Statement> {
+        if let Some(entry) = self.entries.remove(sql) {
+            self.hits = self.hits.saturating_add(1);
+            self.pending_hits = self.pending_hits.saturating_add(1);
+            Some(entry.stmt)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            self.pending_misses = self.pending_misses.saturating_add(1);
+            None
+        }
+    }
+
+    fn put(&mut self, sql: String, mut stmt: turso_core::Statement) {
+        if self.cap == 0 {
+            return;
+        }
+        stmt.clear_bindings();
+        if stmt.reset().is_err() {
+            // Drop statements that fail to reset rather than caching dirty state.
+            return;
+        }
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&sql) {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            sql,
+            CachedPreparedStmt {
+                stmt,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn invalidate_all(&mut self) {
+        self.entries.clear();
+    }
+
+    fn drain_metric_deltas(&mut self) -> (u64, u64) {
+        let h = self.pending_hits;
+        let m = self.pending_misses;
+        self.pending_hits = 0;
+        self.pending_misses = 0;
+        (h, m)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    fn misses(&self) -> u64 {
+        self.misses
+    }
+}
+
+/// Returns `true` if `sql` starts with a DDL/schema-mutating or session-control keyword,
+/// skipping leading whitespace, `-- ...` line comments, and `/* ... */` block comments.
+/// Unterminated block comments return `true` conservatively so the statement cache invalidates.
+fn is_likely_ddl(sql: &str) -> bool {
+    let mut s = sql;
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => s = &rest[idx + 1..],
+                None => return false,
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(idx) => s = &rest[idx + 2..],
+                None => return true,
+            }
+        } else {
+            break;
+        }
+    }
+    let kw = s.split_whitespace().next().unwrap_or("");
+    kw.eq_ignore_ascii_case("CREATE")
+        || kw.eq_ignore_ascii_case("ALTER")
+        || kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("VACUUM")
+        || kw.eq_ignore_ascii_case("REINDEX")
+        || kw.eq_ignore_ascii_case("ATTACH")
+        || kw.eq_ignore_ascii_case("DETACH")
+        || kw.eq_ignore_ascii_case("PRAGMA")
+        || kw.eq_ignore_ascii_case("BEGIN")
+        || kw.eq_ignore_ascii_case("COMMIT")
+        || kw.eq_ignore_ascii_case("ROLLBACK")
+        || kw.eq_ignore_ascii_case("SAVEPOINT")
+        || kw.eq_ignore_ascii_case("RELEASE")
+}
+
+/// Returns `true` when `sql` contains at most one statement (ignoring a trailing `;`).
+fn is_single_statement(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    let without_trailing = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    !without_trailing.contains(';')
+}
+
 /// State of a single open shard owned exclusively by one lane thread.
 struct ShardState {
     shard_id: u64,
@@ -1171,6 +1324,7 @@ struct ShardState {
     dedupe: DedupeRing,
     catalog: Catalog,
     db: LaneDbHandle,
+    stmt_cache: PreparedStmtCache,
     wal_sink: Arc<ShardWalSink>,
     ddl_log: Vec<(u64, String)>,
     next_ddl_seq: u64,
@@ -1183,6 +1337,7 @@ struct ShardState {
     dirty: bool,
     clock_ref: bool,
     pending_reload: Option<(u128, u64)>,
+    uncommitted_ssts: Vec<(u32, SstMeta)>,
 }
 
 impl ShardState {
@@ -1242,6 +1397,7 @@ impl ShardState {
             dedupe: DedupeRing::new(dedupe_cap),
             catalog: Catalog::new(),
             db,
+            stmt_cache: PreparedStmtCache::new(PREPARED_STMT_CACHE_CAP),
             wal_sink,
             ddl_log: Vec::new(),
             next_ddl_seq: 1,
@@ -1254,6 +1410,7 @@ impl ShardState {
             dirty: false,
             clock_ref: true,
             pending_reload: None,
+            uncommitted_ssts: Vec::new(),
         })
     }
 
@@ -1306,6 +1463,7 @@ impl ShardState {
                 .map_err(|e| e.to_string())??;
             if let Some(m) = meta {
                 total_sst_bytes = total_sst_bytes.saturating_add(m.size_bytes);
+                self.uncommitted_ssts.push((cf_id, m));
             }
             let _ = self.db.engine.reset_cf_memtable_bytes(cf_id);
         }
@@ -1437,6 +1595,7 @@ impl ShardState {
         if pending.is_empty() {
             return Ok(());
         }
+        self.stmt_cache.invalidate_all();
         {
             let wal_sink = Arc::clone(&self.wal_sink);
             let _replay = ReplayGuard::new(&wal_sink);
@@ -2760,74 +2919,170 @@ impl LaneInner {
     }
 
     fn flush_shard(&mut self, shard_id: u64) -> Result<(), String> {
-        let shard_meta = self.shard_zero.get_shard(shard_id);
-        if let Some(ref rec) = shard_meta {
+        let _ = self.flush_shard_with_bytes(shard_id)?;
+        Ok(())
+    }
+
+    fn flush_shard_with_bytes(&mut self, shard_id: u64) -> Result<u64, String> {
+        const MAX_CAS_RETRIES: usize = 8;
+
+        let initial_meta = self.shard_zero.get_shard(shard_id);
+        if let Some(ref rec) = initial_meta {
             if rec.owner_node_id != self.node_id {
                 return Err(format!(
                     "shard {shard_id} flush fenced out: owned by node {}, not {}",
                     rec.owner_node_id, self.node_id
                 ));
             }
+            if rec.state == "split" {
+                return Err(format!("shard {shard_id} flush fenced out: shard is split"));
+            }
         }
-        let expected_manifest_gen = shard_meta.as_ref().map(|r| r.manifest_gen).unwrap_or(0);
-        let next_gen = expected_manifest_gen.saturating_add(1);
-        let expected_epoch = shard_meta.as_ref().map(|r| r.host_lease_epoch);
-        let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen)?;
+        let expected_epoch = initial_meta.as_ref().map(|r| r.host_lease_epoch);
 
         let store = Arc::clone(&self.cluster_store);
         let mut next_sst_cid = self.next_sst_chunk_id;
-        let (bytes, size_bytes) = {
+        let (flushed_bytes, checkpoint_lsn, size_bytes) = {
             let Some(shard) = self.open_shards.shards.get_mut(&shard_id) else {
-                return Ok(());
+                return Ok(0);
             };
             // Flush any queued WAL frames before flushing memtables to SSTs.
             let _ = shard.wal_sink.flush_group()?;
-            let _ = shard.flush_all_memtables(store.as_ref(), &mut next_sst_cid)?;
+            let fb = shard.flush_all_memtables(store.as_ref(), &mut next_sst_cid)?;
             shard.recompute_approx_bytes();
-            let manifest_bytes = shard
-                .db
-                .engine
-                .manifest_bytes()
-                .map_err(|e| format!("encode shard {shard_id} LsmManifest: {e}"))?;
-            (manifest_bytes, shard.approx_bytes)
+            (fb, shard.next_lsn, shard.approx_bytes)
         };
         self.next_sst_chunk_id = next_sst_cid;
 
-        self.cluster_store.put_chunk(chunk_id, bytes)?;
-        if let Some(epoch) = expected_epoch {
-            let updated = match self.shard_zero.update_shard_manifest_fenced(
-                shard_id,
-                self.node_id,
-                epoch,
-                expected_manifest_gen,
-                chunk_id,
-                size_bytes,
-            ) {
-                Ok(ok) => ok,
-                Err(e) => {
-                    let _ = self.cluster_store.delete_chunk(chunk_id);
-                    return Err(e);
+        let mut last_err = None;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let shard_meta = self.shard_zero.get_shard(shard_id);
+            if let Some(ref rec) = shard_meta {
+                if rec.owner_node_id != self.node_id {
+                    return Err(format!(
+                        "shard {shard_id} flush fenced out: owned by node {}, not {}",
+                        rec.owner_node_id, self.node_id
+                    ));
+                }
+                if rec.state == "split" {
+                    return Err(format!("shard {shard_id} flush fenced out: shard is split"));
+                }
+                if let Some(exp) = expected_epoch {
+                    if rec.host_lease_epoch != exp {
+                        return Err(format!(
+                            "shard {shard_id} flush fenced out: lease epoch changed ({exp} -> {})",
+                            rec.host_lease_epoch
+                        ));
+                    }
+                }
+            }
+            let expected_manifest_gen = shard_meta.as_ref().map(|r| r.manifest_gen).unwrap_or(0);
+            let next_gen = expected_manifest_gen.saturating_add(1);
+            let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen)?;
+
+            let (bytes, rebased_manifest, eff_size_bytes) = {
+                let Some(shard) = self.open_shards.shards.get_mut(&shard_id) else {
+                    return Ok(flushed_bytes);
+                };
+                if attempt == 0 {
+                    let manifest_bytes = shard
+                        .db
+                        .engine
+                        .manifest_bytes()
+                        .map_err(|e| format!("encode shard {shard_id} LsmManifest: {e}"))?;
+                    (manifest_bytes, None, size_bytes)
+                } else {
+                    let win_cid = shard_meta.as_ref().map(|r| r.manifest_chunk_id).unwrap_or(0);
+                    let mut base = if win_cid != 0 {
+                        match self.cluster_store.get_chunk(win_cid)? {
+                            Some(raw) => LsmManifest::decode(&raw)
+                                .map_err(|e| format!("decode shard {shard_id} winning LsmManifest: {e}"))?,
+                            None => {
+                                return Err(format!(
+                                    "shard {shard_id} winning manifest chunk {win_cid:#x} missing during flush rebase"
+                                ));
+                            }
+                        }
+                    } else {
+                        let num_levels = shard
+                            .db
+                            .engine
+                            .with_lsm(|l| l.config().num_levels)
+                            .unwrap_or(4)
+                            .max(1);
+                        LsmManifest::new(num_levels)
+                    };
+                    let mut present: std::collections::HashSet<u128> =
+                        base.all_live_chunk_ids_128().into_iter().collect();
+                    for (cf_id, meta) in &shard.uncommitted_ssts {
+                        let cid = meta.chunk_id_128();
+                        if present.insert(cid) {
+                            base.cf_levels_mut(*cf_id, 1)[0].push(meta.clone());
+                        }
+                    }
+                    base.wal_checkpoint_lsn = base.wal_checkpoint_lsn.max(checkpoint_lsn);
+                    let encoded = base.encode();
+                    let sz = base
+                        .iter_all_ssts()
+                        .map(|m| m.size_bytes)
+                        .fold(0u64, u64::saturating_add)
+                        .max(size_bytes);
+                    (encoded, Some(base), sz)
                 }
             };
-            if !updated {
-                let _ = self.cluster_store.delete_chunk(chunk_id);
-                return Err(format!(
-                    "shard {shard_id} manifest update fenced out (node {} epoch {epoch})",
-                    self.node_id
-                ));
+
+            self.cluster_store.put_chunk(chunk_id, bytes)?;
+            if let Some(epoch) = expected_epoch {
+                let updated = match self.shard_zero.update_shard_manifest_fenced(
+                    shard_id,
+                    self.node_id,
+                    epoch,
+                    expected_manifest_gen,
+                    chunk_id,
+                    eff_size_bytes,
+                ) {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        let _ = self.cluster_store.delete_chunk(chunk_id);
+                        return Err(e);
+                    }
+                };
+                if !updated {
+                    let _ = self.cluster_store.delete_chunk(chunk_id);
+                    last_err = Some(format!(
+                        "shard {shard_id} manifest update fenced out (node {} epoch {epoch})",
+                        self.node_id
+                    ));
+                    continue;
+                }
             }
+
+            if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
+                if let Some(manifest) = rebased_manifest {
+                    shard
+                        .db
+                        .engine
+                        .replace_manifest_preserve_memtables(manifest)
+                        .map_err(|e| e.to_string())?;
+                    shard.recompute_approx_bytes();
+                }
+                shard.uncommitted_ssts.clear();
+                let _ = shard.wal_sink.seal_active_segment();
+                shard.dirty = false;
+            }
+            let _ = self.bg_tx.push(BgJob::ShardFlushed {
+                shard_id,
+                manifest_chunk_id: chunk_id,
+                size_bytes: eff_size_bytes,
+            });
+            return Ok(flushed_bytes);
         }
-        // Seal idle active morze-log segment after durable LsmManifest commit.
-        if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
-            let _ = shard.wal_sink.seal_active_segment();
-            shard.dirty = false;
-        }
-        let _ = self.bg_tx.push(BgJob::ShardFlushed {
-            shard_id,
-            manifest_chunk_id: chunk_id,
-            size_bytes,
-        });
-        Ok(())
+        Err(last_err.unwrap_or_else(|| {
+            format!(
+                "shard {shard_id} manifest update exceeded CAS rebase retries (node {})",
+                self.node_id
+            )
+        }))
     }
 
     fn ensure_shard_open(&mut self, shard_id: u64, group_id: u64) -> Result<&mut ShardState, String> {
@@ -3065,19 +3320,29 @@ impl LaneInner {
         let Some(bytes) = self.cluster_store.get_chunk(manifest_chunk_id)? else {
             return Ok(());
         };
-        let manifest = LsmManifest::decode(&bytes)
+        let mut manifest = LsmManifest::decode(&bytes)
             .map_err(|e| format!("decode shard {shard_id} LsmManifest: {e}"))?;
+        let local_checkpoint_lsn = shard
+            .db
+            .engine
+            .with_lsm(|lsm| lsm.manifest().wal_checkpoint_lsn)
+            .unwrap_or(0);
+        if !shard.uncommitted_ssts.is_empty() {
+            let mut present: std::collections::HashSet<u128> =
+                manifest.all_live_chunk_ids_128().into_iter().collect();
+            for (cf_id, meta) in &shard.uncommitted_ssts {
+                if present.insert(meta.chunk_id_128()) {
+                    manifest.cf_levels_mut(*cf_id, 1)[0].push(meta.clone());
+                }
+            }
+        }
+        manifest.wal_checkpoint_lsn = manifest.wal_checkpoint_lsn.max(local_checkpoint_lsn);
         let checkpoint_lsn = manifest.wal_checkpoint_lsn;
-        let shared_bc = self.block_cache.clone();
         shard
             .db
             .engine
-            .install_manifest(manifest)
+            .replace_manifest_preserve_memtables(manifest)
             .map_err(|e| e.to_string())?;
-        let _ = shard
-            .db
-            .engine
-            .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
         shard.next_lsn = shard.next_lsn.max(checkpoint_lsn.saturating_add(1));
         shard.recompute_approx_bytes();
         sync_table_bindings(shard)?;
@@ -3220,6 +3485,7 @@ fn handle_exec(
         );
     }
     let exec_res = exec_sql_on_shard_bound(shard, &sql, &params, false, max_vm_steps);
+    let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let (resp, committed_frames, new_committed_seq) = match exec_res {
         Ok((rows_affected, last_insert_rowid)) => {
@@ -3291,6 +3557,12 @@ fn handle_exec(
         }
     };
     st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec");
+    for _ in 0..cache_hits {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+    }
+    for _ in 0..cache_misses {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+    }
     for _ in 0..committed_frames {
         st.metrics.inc_counter(M_CTR_WAL_COMMITS);
     }
@@ -3377,7 +3649,13 @@ fn handle_exec_batch(
         if contains_ascii_ci(&stmt.sql, b"morze_ref_outbox") {
             has_outbox = true;
         }
-        match execute_bound(&shard.db, &stmt.sql, &stmt.params, max_vm_steps) {
+        match execute_bound_cached(
+            &shard.db,
+            &mut shard.stmt_cache,
+            &stmt.sql,
+            &stmt.params,
+            max_vm_steps,
+        ) {
             Ok(()) => {
                 total_rows = total_rows.saturating_add(1);
                 results.push(BatchStmtResult {
@@ -3386,9 +3664,16 @@ fn handle_exec_batch(
                 });
             }
             Err(e) => {
+                let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
                 let _ = shard.db.execute("ROLLBACK");
                 let _ = shard.db.engine.rollback();
                 shard.lock.release();
+                for _ in 0..cache_hits {
+                    st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+                }
+                for _ in 0..cache_misses {
+                    st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+                }
                 return rpc_err(
                     ErrorCode::SqlError,
                     e,
@@ -3399,6 +3684,7 @@ fn handle_exec_batch(
             }
         }
     }
+    let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
 
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let tx_seq = base_committed_seq.max(shard.next_lsn);
@@ -3435,6 +3721,12 @@ fn handle_exec_batch(
     let resp = RpcResponse::ExecBatch { results, tx_seq };
     shard.dedupe.insert(request_id, resp.clone());
     st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec_batch");
+    for _ in 0..cache_hits {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+    }
+    for _ in 0..cache_misses {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+    }
     for _ in 0..committed_frames {
         st.metrics.inc_counter(M_CTR_WAL_COMMITS);
     }
@@ -3489,7 +3781,20 @@ fn handle_query(
     } else {
         (limit as usize).min(MAX_ROWS_PER_PAGE)
     };
-    let res = query_bound_with_columns(&shard.db, &sql, &params, max_vm_steps);
+    let res = query_bound_with_columns_cached(
+        &shard.db,
+        &mut shard.stmt_cache,
+        &sql,
+        &params,
+        max_vm_steps,
+    );
+    let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
+    for _ in 0..cache_hits {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+    }
+    for _ in 0..cache_misses {
+        st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+    }
     let elapsed_us = t0.elapsed().as_micros() as u64;
     st.maybe_log_slow_query(0, shard_id, elapsed_us, "query");
 
@@ -3717,7 +4022,20 @@ fn handle_tx_step(
         || first_kw.eq_ignore_ascii_case("WITH")
         || first_kw.eq_ignore_ascii_case("PRAGMA")
     {
-        let res = query_bound_with_columns(&shard.db, trimmed, &params, max_vm_steps);
+        let res = query_bound_with_columns_cached(
+            &shard.db,
+            &mut shard.stmt_cache,
+            trimmed,
+            &params,
+            max_vm_steps,
+        );
+        let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
+        for _ in 0..cache_hits {
+            st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+        }
+        for _ in 0..cache_misses {
+            st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+        }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         st.maybe_log_slow_query(0, shard_id, elapsed_us, "tx_step_query");
         match res {
@@ -3743,7 +4061,20 @@ fn handle_tx_step(
             ),
         }
     } else {
-        let res = execute_bound(&shard.db, trimmed, &params, max_vm_steps);
+        let res = execute_bound_cached(
+            &shard.db,
+            &mut shard.stmt_cache,
+            trimmed,
+            &params,
+            max_vm_steps,
+        );
+        let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
+        for _ in 0..cache_hits {
+            st.metrics.inc_counter(M_CTR_STMT_CACHE_HITS);
+        }
+        for _ in 0..cache_misses {
+            st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
+        }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         st.maybe_log_slow_query(0, shard_id, elapsed_us, "tx_step_exec");
         match res {
@@ -4187,6 +4518,8 @@ fn handle_split(
             return Err((ErrorCode::InvalidArgument, msg, false));
         }
 
+        parent.stmt_cache.invalidate_all();
+
         // Flush all pending WAL frames and dirty memtables across all CFs (including SYS_META_CF_ID).
         parent
             .wal_sink
@@ -4435,48 +4768,39 @@ fn handle_compact(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let manifest_gen_before = st
-        .shard_zero
-        .get_shard(shard_id)
-        .map(|r| r.manifest_gen)
-        .unwrap_or(0);
-    let mut next_chunk_id = st.next_sst_chunk_id;
+    let node_id = st.node_id;
     let store = Arc::clone(&st.cluster_store);
     let shard_zero = st.shard_zero.clone();
-    let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
-        Ok(s) => s,
-        Err(e) => {
+    {
+        let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
+            Ok(s) => s,
+            Err(e) => {
+                return rpc_err(
+                    ErrorCode::IoError,
+                    e,
+                    rec.route_epoch,
+                    st.node_id,
+                    st.owner_addr.clone(),
+                )
+            }
+        };
+        if shard.lock.locked {
             return rpc_err(
-                ErrorCode::IoError,
-                e,
+                ErrorCode::Overloaded,
+                format!("shard {shard_id} locked by active transaction"),
                 rec.route_epoch,
                 st.node_id,
                 st.owner_addr.clone(),
-            )
+            );
         }
-    };
-    if shard.lock.locked {
-        return rpc_err(
-            ErrorCode::Overloaded,
-            format!("shard {shard_id} locked by active transaction"),
-            rec.route_epoch,
-            st.node_id,
-            st.owner_addr.clone(),
-        );
-    }
-    if let Err(e) = shard.wal_sink.flush_group() {
-        return rpc_err(
-            ErrorCode::IoError,
-            e,
-            rec.route_epoch,
-            st.node_id,
-            st.owner_addr.clone(),
-        );
     }
     let cf = cf_id.unwrap_or(0);
     let mut files_compacted = 0u64;
     let mut bytes_rewritten = 0u64;
-    let flushed_bytes = match shard.flush_all_memtables(store.as_ref(), &mut next_chunk_id) {
+    // Flush memtables durably into ShardZero (rebasing on concurrent bg compaction if
+    // needed) BEFORE staging compaction so a lost compaction CAS can never strand or
+    // wipe newly flushed L0 SSTs.
+    let flushed_bytes = match st.flush_shard_with_bytes(shard_id) {
         Ok(b) => b,
         Err(e) => {
             return rpc_err(
@@ -4492,12 +4816,27 @@ fn handle_compact(
         files_compacted = files_compacted.saturating_add(1);
         bytes_rewritten = bytes_rewritten.saturating_add(flushed_bytes);
     }
-
-    // Abort compaction if another writer bumped manifest_gen underneath us.
-    let manifest_gen_now = shard_zero
+    let manifest_gen_before = st
+        .shard_zero
         .get_shard(shard_id)
         .map(|r| r.manifest_gen)
         .unwrap_or(0);
+    let mut next_chunk_id = st.next_sst_chunk_id;
+    let shard = match st.open_shards.shards.get_mut(&shard_id) {
+        Some(s) => s,
+        None => {
+            return RpcResponse::Compact {
+                files_compacted,
+                bytes_rewritten,
+            };
+        }
+    };
+
+    // Abort compaction if another writer bumped manifest_gen underneath us.
+    let (manifest_gen_now, old_manifest_cid) = shard_zero
+        .get_shard(shard_id)
+        .map(|r| (r.manifest_gen, r.manifest_chunk_id))
+        .unwrap_or((0, 0));
     if manifest_gen_now != manifest_gen_before {
         st.next_sst_chunk_id = next_chunk_id;
         st.logger.warn(
@@ -4515,24 +4854,19 @@ fn handle_compact(
         };
     }
 
-    let report = shard
+    // Stage compaction without committing or deleting any obsolete SST chunk until
+    // the new LsmManifest is durably persisted and CAS-committed into ShardZero.
+    let staged = shard
         .db
         .engine
         .with_lsm_mut(|lsm| {
             if major {
-                run_major_compaction_cf(
-                    lsm,
-                    cf,
-                    store.as_ref(),
-                    &shard_zero,
-                    &mut next_chunk_id,
-                )
+                stage_major_compaction_cf(lsm, cf, store.as_ref(), &mut next_chunk_id)
             } else {
-                run_compaction_cf(
+                stage_compaction_cf(
                     lsm,
                     cf,
                     store.as_ref(),
-                    &shard_zero,
                     &mut next_chunk_id,
                     force_rewrite_clamped,
                 )
@@ -4540,21 +4874,159 @@ fn handle_compact(
         })
         .map_err(|e| e.to_string())
         .and_then(|r| r);
-    let report = match report {
-        Ok(r) => r,
+    let Some(mut staged) = (match staged {
+        Ok(s) => s,
         Err(e) => {
+            st.next_sst_chunk_id = next_chunk_id;
             return rpc_err(
                 ErrorCode::IoError,
                 e,
                 rec.route_epoch,
                 st.node_id,
                 st.owner_addr.clone(),
-            )
+            );
+        }
+    }) else {
+        st.next_sst_chunk_id = next_chunk_id;
+        let _ = st.bg_tx.push(BgJob::Compact {
+            shard_id,
+            cf_id,
+            force_rewrite_clamped,
+        });
+        st.logger.info(
+            st.cached_ts_us,
+            TAG_COMPACT,
+            0,
+            shard_id,
+            files_compacted as i64,
+            0,
+            if major {
+                "major compaction finished"
+            } else {
+                "compaction finished"
+            },
+        );
+        if let Err(e) = st.flush_shard(shard_id) {
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
+        return RpcResponse::Compact {
+            files_compacted,
+            bytes_rewritten,
+        };
+    };
+
+    let next_gen = manifest_gen_now.saturating_add(1);
+    let new_manifest_cid = match LaneInner::shard_manifest_chunk_id(shard_id, node_id, next_gen) {
+        Ok(c) => c,
+        Err(e) => {
+            discard_staged_compaction(&staged, store.as_ref());
+            st.next_sst_chunk_id = next_chunk_id;
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
         }
     };
-    files_compacted = files_compacted.saturating_add(report.files_compacted);
-    bytes_rewritten = bytes_rewritten.saturating_add(report.bytes_rewritten);
+    let new_manifest_bytes = staged.new_manifest.encode();
+    if let Err(e) = store.put_chunk(new_manifest_cid, new_manifest_bytes) {
+        discard_staged_compaction(&staged, store.as_ref());
+        st.next_sst_chunk_id = next_chunk_id;
+        return rpc_err(
+            ErrorCode::IoError,
+            e,
+            rec.route_epoch,
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
+    let new_size_bytes: u64 = staged
+        .new_manifest
+        .iter_all_ssts()
+        .map(|m| m.size_bytes)
+        .fold(0u64, u64::saturating_add);
+
+    match shard_zero.update_shard_manifest_fenced(
+        shard_id,
+        node_id,
+        rec.host_lease_epoch,
+        manifest_gen_now,
+        new_manifest_cid,
+        new_size_bytes,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            discard_staged_compaction(&staged, store.as_ref());
+            let _ = store.delete_chunk(new_manifest_cid);
+            st.next_sst_chunk_id = next_chunk_id;
+            st.logger.warn(
+                st.cached_ts_us,
+                TAG_COMPACT,
+                0,
+                shard_id,
+                manifest_gen_now as i64,
+                0,
+                "compaction aborted: manifest CAS fenced out",
+            );
+            return RpcResponse::Compact {
+                files_compacted,
+                bytes_rewritten,
+            };
+        }
+        Err(e) => {
+            discard_staged_compaction(&staged, store.as_ref());
+            let _ = store.delete_chunk(new_manifest_cid);
+            st.next_sst_chunk_id = next_chunk_id;
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
+    }
+
+    // Only commit in-memory LSM state and defer obsolete SST deletion after
+    // ShardZero points at `new_manifest_cid`.
+    let _ = shard.db.engine.with_lsm_mut(|lsm| {
+        lsm.commit_compaction_cf(cf, staged.new_manifest.clone(), &staged.obsolete_ssts);
+        staged.live_chunks = lsm.manifest().all_live_chunk_ids_128();
+    });
+    defer_compaction_release(&mut staged, &shard_zero);
+    let _ = shard.wal_sink.seal_active_segment();
+    shard.dirty = false;
+    shard.recompute_approx_bytes();
     st.next_sst_chunk_id = next_chunk_id;
+
+    files_compacted = files_compacted.saturating_add(staged.report.files_compacted);
+    bytes_rewritten = bytes_rewritten.saturating_add(staged.report.bytes_rewritten);
+    let now = now_ms();
+    let _ = st.bg_tx.push(BgJob::ShardFlushed {
+        shard_id,
+        manifest_chunk_id: new_manifest_cid,
+        size_bytes: new_size_bytes,
+    });
+    if old_manifest_cid != 0 {
+        let _ = st.bg_tx.push(BgJob::GcManifests {
+            obsolete_chunk_id: Some(old_manifest_cid),
+            obsolete_at_ms: now,
+        });
+    }
+    for &cid in &staged.report.deferred_chunks {
+        let _ = st.bg_tx.push(BgJob::GcManifests {
+            obsolete_chunk_id: Some(cid),
+            obsolete_at_ms: now,
+        });
+    }
     let _ = st.bg_tx.push(BgJob::Compact {
         shard_id,
         cf_id,
@@ -4573,15 +5045,6 @@ fn handle_compact(
             "compaction finished"
         },
     );
-    if let Err(e) = st.flush_shard(shard_id) {
-        return rpc_err(
-            ErrorCode::IoError,
-            e,
-            rec.route_epoch,
-            st.node_id,
-            st.owner_addr.clone(),
-        );
-    }
     RpcResponse::Compact {
         files_compacted,
         bytes_rewritten,
@@ -5136,6 +5599,53 @@ fn execute_bound(
     stmt.run_ignore_rows().map_err(|e| e.to_string())
 }
 
+fn execute_bound_cached(
+    db: &LaneDbHandle,
+    stmt_cache: &mut PreparedStmtCache,
+    sql: &str,
+    params: &[SqlValue],
+    max_vm_steps: Option<u64>,
+) -> Result<(), String> {
+    set_max_vm_steps(&db.conn, max_vm_steps);
+    if is_likely_ddl(sql) {
+        stmt_cache.invalidate_all();
+        let res = execute_bound(db, sql, params, max_vm_steps);
+        stmt_cache.invalidate_all();
+        return res;
+    }
+    if !is_single_statement(sql) {
+        return execute_bound(db, sql, params, max_vm_steps);
+    }
+    let mut stmt = match stmt_cache.take(sql) {
+        Some(mut cached) => {
+            cached.clear_bindings();
+            if cached.reset().is_ok() {
+                cached
+            } else {
+                db.conn.prepare(sql).map_err(|e| e.to_string())?
+            }
+        }
+        None => db.conn.prepare(sql).map_err(|e| e.to_string())?,
+    };
+    for (i, p) in params.iter().enumerate() {
+        let idx = NonZero::new(i + 1).expect("1-indexed param");
+        if let Err(e) = stmt.bind_at(idx, proto_value_to_turso(p)) {
+            return Err(e.to_string());
+        }
+    }
+    match stmt.run_ignore_rows() {
+        Ok(()) => {
+            stmt_cache.put(sql.to_owned(), stmt);
+            Ok(())
+        }
+        Err(e) => {
+            // Do not return a failing statement to the cache.
+            stmt.reset_best_effort();
+            Err(e.to_string())
+        }
+    }
+}
+
 fn query_bound_with_columns(
     db: &LaneDbHandle,
     sql: &str,
@@ -5164,6 +5674,60 @@ fn query_bound_with_columns(
     Ok((cols, rows))
 }
 
+fn query_bound_with_columns_cached(
+    db: &LaneDbHandle,
+    stmt_cache: &mut PreparedStmtCache,
+    sql: &str,
+    params: &[SqlValue],
+    max_vm_steps: Option<u64>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+    set_max_vm_steps(&db.conn, max_vm_steps);
+    if is_likely_ddl(sql) {
+        stmt_cache.invalidate_all();
+        let res = query_bound_with_columns(db, sql, params, max_vm_steps);
+        stmt_cache.invalidate_all();
+        return res;
+    }
+    if !is_single_statement(sql) {
+        return query_bound_with_columns(db, sql, params, max_vm_steps);
+    }
+    let mut stmt = match stmt_cache.take(sql) {
+        Some(mut cached) => {
+            cached.clear_bindings();
+            if cached.reset().is_ok() {
+                cached
+            } else {
+                db.conn.prepare(sql).map_err(|e| e.to_string())?
+            }
+        }
+        None => db.conn.prepare(sql).map_err(|e| e.to_string())?,
+    };
+    for (i, p) in params.iter().enumerate() {
+        let idx = NonZero::new(i + 1).expect("1-indexed param");
+        if let Err(e) = stmt.bind_at(idx, proto_value_to_turso(p)) {
+            return Err(e.to_string());
+        }
+    }
+    let cols: Vec<String> = (0..stmt.num_columns())
+        .map(|i| stmt.get_column_name(i).into_owned())
+        .collect();
+    let mut rows = Vec::new();
+    match stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    }) {
+        Ok(()) => {
+            stmt_cache.put(sql.to_owned(), stmt);
+            Ok((cols, rows))
+        }
+        Err(e) => {
+            // Do not return a failing statement to the cache.
+            stmt.reset_best_effort();
+            Err(e.to_string())
+        }
+    }
+}
+
 fn stage_ddl_entry(shard: &mut ShardState, ddl_sql: &str) {
     let seq = shard.alloc_ddl_seq();
     let _ = shard.db.engine.stage_system_put(
@@ -5181,15 +5745,24 @@ fn exec_sql_on_shard_bound(
     is_ddl: bool,
     max_vm_steps: Option<u64>,
 ) -> Result<(u64, i64), String> {
-    // When parameters are supplied, execute directly with native binding.
+    // When parameters are supplied, execute directly with native binding (and stmt cache for DML).
     if !params.is_empty() {
-        execute_bound(&shard.db, sql, params, max_vm_steps)?;
         if is_ddl {
+            shard.stmt_cache.invalidate_all();
+            execute_bound(&shard.db, sql, params, max_vm_steps)?;
+            shard.stmt_cache.invalidate_all();
             let replay = render_sql_with_params(sql, params);
             stage_ddl_entry(shard, &replay);
             let _ = sync_table_bindings(shard);
             return Ok((0, 0));
         }
+        execute_bound_cached(
+            &shard.db,
+            &mut shard.stmt_cache,
+            sql,
+            params,
+            max_vm_steps,
+        )?;
         return Ok((1, 0));
     }
 
@@ -5268,17 +5841,27 @@ fn exec_sql_on_shard_bound(
                 }
             }
             if schema_changed {
+                shard.stmt_cache.invalidate_all();
                 let _ = sync_table_bindings(shard);
             }
             Ok((rows_affected, 0))
         }
         Err(_) => {
-            execute_bound(&shard.db, sql, &[], max_vm_steps)?;
-            if is_ddl {
+            if is_ddl || is_likely_ddl(sql) {
+                shard.stmt_cache.invalidate_all();
+                execute_bound(&shard.db, sql, &[], max_vm_steps)?;
+                shard.stmt_cache.invalidate_all();
                 stage_ddl_entry(shard, sql);
                 let _ = sync_table_bindings(shard);
                 Ok((0, 0))
             } else {
+                execute_bound_cached(
+                    &shard.db,
+                    &mut shard.stmt_cache,
+                    sql,
+                    &[],
+                    max_vm_steps,
+                )?;
                 Ok((1, 0))
             }
         }
@@ -6322,5 +6905,279 @@ mod phase_c_lane_tests {
         // Health returns Done immediately.
         let health = lane.handle_request_with_bg_offload(RpcRequest::Health, 0, &[]);
         assert!(matches!(health, LaneStepOutcome::Done(RpcResponse::Health { .. })));
+    }
+
+    #[test]
+    fn prepared_stmt_cache_reuses_and_rebinds_params() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _sz, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        let insert_sql = "INSERT INTO items (id, val) VALUES (?, ?)".to_string();
+        for (i, val) in [(1i64, "alpha"), (2, "beta"), (3, "gamma")] {
+            let r = lane.handle_request(RpcRequest::Exec {
+                shard_id: 1,
+                sql: insert_sql.clone(),
+                params: vec![SqlValue::Int(i), SqlValue::Text(val.to_string())],
+                route_epoch: 0,
+                request_id: (10 + i) as u64,
+            });
+            assert!(matches!(r, RpcResponse::Exec { .. }));
+        }
+
+        let select_sql = "SELECT val FROM items WHERE id = ?".to_string();
+        for (i, expected) in [(1i64, "alpha"), (3, "gamma"), (2, "beta"), (1, "alpha")] {
+            let r = lane.handle_request(RpcRequest::Query {
+                shard_id: 1,
+                sql: select_sql.clone(),
+                params: vec![SqlValue::Int(i)],
+                route_epoch: 0,
+                cursor: Vec::new(),
+                limit: 10,
+            });
+            match r {
+                RpcResponse::Query { rows, .. } => {
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].values, vec![SqlValue::Text(expected.to_string())]);
+                }
+                other => panic!("expected Query response, got {other:?}"),
+            }
+        }
+
+        let st = unsafe { lane.get_mut() };
+        let shard = st.open_shards.shards.get(&1).expect("shard 1 open");
+        assert!(
+            shard.stmt_cache.hits() >= 5,
+            "expected >=5 cache hits (2 inserts + 3 selects), got {}",
+            shard.stmt_cache.hits()
+        );
+        assert!(
+            shard.stmt_cache.misses() >= 2,
+            "expected >=2 cache misses (1 insert + 1 select), got {}",
+            shard.stmt_cache.misses()
+        );
+    }
+
+    #[test]
+    fn prepared_stmt_cache_invalidates_on_ddl() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _sz, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let _ = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        let _ = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "INSERT INTO t (id, name) VALUES (?, ?)".to_string(),
+            params: vec![SqlValue::Int(1), SqlValue::Text("a".to_string())],
+            route_epoch: 0,
+            request_id: 2,
+        });
+        let _ = lane.handle_request(RpcRequest::Query {
+            shard_id: 1,
+            sql: "SELECT name FROM t WHERE id = ?".to_string(),
+            params: vec![SqlValue::Int(1)],
+            route_epoch: 0,
+            cursor: Vec::new(),
+            limit: 10,
+        });
+        {
+            let st = unsafe { lane.get_mut() };
+            assert!(st.open_shards.shards.get(&1).unwrap().stmt_cache.len() >= 1);
+        }
+
+        // DDL: ALTER TABLE must invalidate the cache.
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "ALTER TABLE t ADD COLUMN extra INTEGER".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 3,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+        {
+            let st = unsafe { lane.get_mut() };
+            assert_eq!(st.open_shards.shards.get(&1).unwrap().stmt_cache.len(), 0);
+        }
+
+        // Re-populate cache, then DROP TABLE must also invalidate.
+        let _ = lane.handle_request(RpcRequest::Query {
+            shard_id: 1,
+            sql: "SELECT name FROM t WHERE id = ?".to_string(),
+            params: vec![SqlValue::Int(1)],
+            route_epoch: 0,
+            cursor: Vec::new(),
+            limit: 10,
+        });
+        {
+            let st = unsafe { lane.get_mut() };
+            assert_eq!(st.open_shards.shards.get(&1).unwrap().stmt_cache.len(), 1);
+        }
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "DROP TABLE t".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 4,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+        {
+            let st = unsafe { lane.get_mut() };
+            assert_eq!(st.open_shards.shards.get(&1).unwrap().stmt_cache.len(), 0);
+        }
+        // Subsequent SELECT against dropped table must fail cleanly.
+        let r = lane.handle_request(RpcRequest::Query {
+            shard_id: 1,
+            sql: "SELECT name FROM t WHERE id = ?".to_string(),
+            params: vec![SqlValue::Int(1)],
+            route_epoch: 0,
+            cursor: Vec::new(),
+            limit: 10,
+        });
+        assert!(matches!(r, RpcResponse::Error(_)));
+    }
+
+    #[test]
+    fn prepared_stmt_cache_evicts_lru_at_cap() {
+        // SAFETY: test runs strictly on this single thread.
+        let db = unsafe { LaneDbHandle::open_in_memory() }.expect("open in-memory db");
+        let mut cache = PreparedStmtCache::new(PREPARED_STMT_CACHE_CAP);
+
+        for i in 0..(PREPARED_STMT_CACHE_CAP + 20) {
+            let sql = format!("SELECT {i}");
+            execute_bound_cached(&db, &mut cache, &sql, &[], None).expect("exec select");
+            assert!(
+                cache.len() <= PREPARED_STMT_CACHE_CAP,
+                "cache exceeded cap: {} > {}",
+                cache.len(),
+                PREPARED_STMT_CACHE_CAP
+            );
+        }
+        assert_eq!(cache.len(), PREPARED_STMT_CACHE_CAP);
+        // Oldest entries (0..20) must have been evicted.
+        assert!(cache.take("SELECT 0").is_none());
+        // Most recent entry must still be present.
+        assert!(cache
+            .take(&format!("SELECT {}", PREPARED_STMT_CACHE_CAP + 19))
+            .is_some());
+    }
+
+    #[test]
+    fn prepared_stmt_cache_evicts_failing_entry() {
+        // SAFETY: test runs strictly on this single thread.
+        let db = unsafe { LaneDbHandle::open_in_memory() }.expect("open in-memory db");
+        db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("create table");
+        let mut cache = PreparedStmtCache::new(PREPARED_STMT_CACHE_CAP);
+
+        let sql = "INSERT INTO u (id, name) VALUES (?, ?)";
+        execute_bound_cached(
+            &db,
+            &mut cache,
+            sql,
+            &[SqlValue::Int(1), SqlValue::Text("ok".to_string())],
+            None,
+        )
+        .expect("first insert");
+        assert_eq!(cache.len(), 1);
+
+        // Duplicate PK causes constraint error; cached entry must NOT be kept.
+        let err = execute_bound_cached(
+            &db,
+            &mut cache,
+            sql,
+            &[SqlValue::Int(1), SqlValue::Text("dup".to_string())],
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(cache.len(), 0);
+
+        // A valid insert afterwards succeeds cleanly (re-prepares fresh stmt).
+        execute_bound_cached(
+            &db,
+            &mut cache,
+            sql,
+            &[SqlValue::Int(2), SqlValue::Text("second".to_string())],
+            None,
+        )
+        .expect("second insert");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn is_likely_ddl_strips_leading_comments() {
+        assert!(is_likely_ddl("-- comment\nALTER TABLE t ADD COLUMN c INT"));
+        assert!(is_likely_ddl("/* c */ DROP TABLE t"));
+        assert!(is_likely_ddl("/* unterminated comment"));
+        assert!(is_likely_ddl("/* c1 */ -- c2\nCREATE TABLE t (id INT)"));
+        assert!(is_likely_ddl("  \n\t-- leading\n  /* block */ PRAGMA wal_checkpoint"));
+        assert!(!is_likely_ddl("/* c */ SELECT 1"));
+        assert!(!is_likely_ddl("-- comment\nSELECT * FROM t"));
+        assert!(!is_likely_ddl("-- comment only with no newline"));
+    }
+
+    #[test]
+    fn catch_up_group_ddls_invalidates_stmt_cache() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, s0, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)".to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            request_id: 1,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+
+        let r = lane.handle_request(RpcRequest::Exec {
+            shard_id: 1,
+            sql: "INSERT INTO t (id, name) VALUES (?, ?)".to_string(),
+            params: vec![SqlValue::Int(1), SqlValue::Text("a".to_string())],
+            route_epoch: 0,
+            request_id: 2,
+        });
+        assert!(matches!(r, RpcResponse::Exec { .. }));
+        {
+            let st = unsafe { lane.get_mut() };
+            assert!(st.open_shards.shards.get(&1).unwrap().stmt_cache.len() >= 1);
+        }
+
+        // Simulate a cross-shard DDL appended to the same table group's DDL history.
+        let group_id = s0.get_shard(1).expect("shard 1").group_id;
+        let _ = s0.register_table_group(
+            &format!("grp-{group_id}"),
+            "",
+            "ALTER TABLE t ADD COLUMN extra TEXT",
+        );
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&1).unwrap();
+            shard.group_id = s0
+                .ddl_history()
+                .last()
+                .expect("ddl history entry")
+                .group_id;
+            shard
+                .catch_up_group_ddls(&s0, None)
+                .expect("catch_up_group_ddls");
+            assert_eq!(
+                shard.stmt_cache.len(),
+                0,
+                "stmt_cache must be invalidated when catch_up_group_ddls replays DDL"
+            );
+        }
     }
 }

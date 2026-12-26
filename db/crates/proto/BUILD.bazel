@@ -1,0 +1,59 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@morze//bazel:capnp.bzl", "capnp_rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+capnp_rust_library(
+    name = "morzedb_rpc_capnp",
+    src = "//proto:morzedb_rpc.capnp",
+    capnp_dep = "@crates//:capnp",
+    checked_in = "src/gen/morzedb_rpc_capnp.rs",
+)
+
+rust_library(
+    name = "proto",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morzedb_proto",
+    edition = "2021",
+    deps = [
+        "@crates//:capnp",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "morzedb_proto_unit_test",
+    crate = ":proto",
+)
+
+rust_test(
+    name = "morzedb_capnp_drift_test",
+    srcs = ["tests/morzedb_capnp_drift_test.rs"],
+    data = [
+        "src/gen/morzedb_rpc_capnp.rs",
+        "//proto:morzedb_rpc.capnp",
+        "@capnp-cpp//src/capnp:capnp_tool",
+        "@morze//bazel:capnpc_rust",
+    ],
+    edition = "2021",
+    env = {
+        "CAPNP_TOOL": "$(rootpath @capnp-cpp//src/capnp:capnp_tool)",
+        "CAPNPC_RUST": "$(rootpath @morze//bazel:capnpc_rust)",
+        "CARGO_MANIFEST_DIR": "crates/proto",
+        "REQUIRE_CAPNP_DRIFT": "1",
+    },
+    tags = ["manual"],
+    deps = [":proto"],
+)
+
+rust_test(
+    name = "wire_fuzz",
+    srcs = ["tests/wire_fuzz.rs"],
+    edition = "2021",
+    deps = [
+        ":proto",
+        "@crates//:capnp",
+    ],
+)

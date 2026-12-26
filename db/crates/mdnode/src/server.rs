@@ -30,7 +30,7 @@ use reactor::{GenericFiber, GenericFiberApi, GenericFiberStatus};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::cleanup::{
-    discard_staged_compaction, finalize_compaction_release, pick_split_key, stage_compaction_job,
+    defer_compaction_release, discard_staged_compaction, pick_split_key, stage_compaction_job,
     PendingManifestGc,
 };
 use crate::cluster::{
@@ -42,6 +42,7 @@ use crate::lane::{
     BG_RING_CAP, METRIC_COUNTERS, METRIC_GAUGES, METRIC_HISTOGRAMS,
 };
 use crate::meta::{ShardRecord, ShardZero};
+use crate::nvme_cache::{NvmeCachingClusterStore, NvmeReadCache};
 use crate::outbox::TempPinTable;
 
 /// Reserved chunk ID base tag for persisted `TempPinTable` (`MTP2`).
@@ -1319,6 +1320,7 @@ pub struct MdnodeServer {
     local_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
     cluster_store: Arc<dyn ClusterMetaStore>,
+    nvme_cache: Option<Arc<NvmeReadCache>>,
     shard_zero: ShardZero,
     lease_mgr: Option<HostLeaseManager>,
     lease_status: Arc<LeaseStatus>,
@@ -1490,7 +1492,25 @@ impl MdnodeServer {
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
         let bg_shutdown_errors = Arc::clone(&shutdown_errors);
-        let bg_store = Arc::clone(&cluster_store);
+        let nvme_cache: Option<Arc<NvmeReadCache>> = match &cfg.nvme_cache_path {
+            Some(path) => Some(Arc::new(
+                NvmeReadCache::open(path, cfg.nvme_cache_max_bytes).map_err(|e| {
+                    format!(
+                        "failed to open nvme_cache at '{}': {e}",
+                        path.display()
+                    )
+                })?,
+            )),
+            None => None,
+        };
+        let bg_store: Arc<dyn ClusterMetaStore> = match &nvme_cache {
+            Some(cache) => Arc::new(NvmeCachingClusterStore::new(
+                Arc::clone(&cluster_store),
+                Arc::clone(cache),
+            )),
+            None => Arc::clone(&cluster_store),
+        };
+        let bg_raw_store = Arc::clone(&cluster_store);
         let bg_grace_ms = cfg.manifest_gc_grace_ms;
         let bg_lease_ttl_ms = cfg.lease_ttl_ms;
         let bg_node_id = cfg.node_id;
@@ -1503,7 +1523,7 @@ impl MdnodeServer {
         let bg_pins_chunk_id = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
         let mut bg_logger = lane_loggers.remove(0);
         let lifecycle_logger = lane_loggers.remove(0);
-        let initial_temp_pins = load_persisted_pins(bg_store.as_ref(), bg_pins_chunk_id)?;
+        let initial_temp_pins = load_persisted_pins(bg_raw_store.as_ref(), bg_pins_chunk_id)?;
 
         let bg_handle = thread::Builder::new()
             .name(format!("mdnode-bg-{}", cfg.node_id))
@@ -1543,7 +1563,7 @@ impl MdnodeServer {
                     if bg_lease.is_valid() && last_s0_lease_renew.elapsed() >= renew_interval {
                         last_s0_lease_renew = Instant::now();
                         match bg_s0.try_acquire_shard0_lease(
-                            bg_store.as_ref(),
+                            bg_raw_store.as_ref(),
                             bg_node_id,
                             &bg_addr,
                             bg_lease_ttl_ms,
@@ -1595,7 +1615,7 @@ impl MdnodeServer {
                                         bg_pins_chunk_id,
                                         target_hash,
                                         expires_at_ms,
-                                        bg_store.as_ref(),
+                                        bg_raw_store.as_ref(),
                                         &mut temp_pins,
                                         &mut pins_dirty,
                                         &mut bg_logger,
@@ -1623,6 +1643,7 @@ impl MdnodeServer {
                                         other,
                                         &mut pending_gc,
                                         bg_store.as_ref(),
+                                        bg_raw_store.as_ref(),
                                         &mut temp_pins,
                                         &mut pins_dirty,
                                         &mut bg_logger,
@@ -1667,6 +1688,7 @@ impl MdnodeServer {
                                 job,
                                 &mut pending_gc,
                                 bg_store.as_ref(),
+                                bg_raw_store.as_ref(),
                                 &mut temp_pins,
                                 &mut pins_dirty,
                                 &mut bg_logger,
@@ -1679,15 +1701,19 @@ impl MdnodeServer {
 
                     if shard_zero_dirty {
                         if bg_s0.leader_lease_epoch().is_some() {
-                            if bg_s0.save_snapshot(bg_store.as_ref()).is_ok() {
+                            if bg_s0.save_snapshot(bg_raw_store.as_ref()).is_ok() {
                                 shard_zero_dirty = false;
                             }
-                        } else if matches!(bg_s0.reload_from_store(bg_store.as_ref()), Ok(true)) {
+                        } else if matches!(
+                            bg_s0.reload_from_store(bg_raw_store.as_ref()),
+                            Ok(true)
+                        ) {
                             shard_zero_dirty = false;
                         }
                     }
                     if pins_dirty {
-                        if persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins).is_ok() {
+                        if persist_pins(bg_raw_store.as_ref(), bg_pins_chunk_id, &temp_pins).is_ok()
+                        {
                             pins_dirty = false;
                         }
                     }
@@ -1711,7 +1737,7 @@ impl MdnodeServer {
                             &bg_addr,
                             bg_lanes,
                             bg_lease_ttl_ms,
-                            bg_store.as_ref(),
+                            bg_raw_store.as_ref(),
                             &bg_s0,
                             &bg_lease,
                         ) {
@@ -1766,7 +1792,7 @@ impl MdnodeServer {
                                     bg_pins_chunk_id,
                                     target_hash,
                                     expires_at_ms,
-                                    bg_store.as_ref(),
+                                    bg_raw_store.as_ref(),
                                     &mut temp_pins,
                                     &mut pins_dirty,
                                     &mut bg_logger,
@@ -1813,6 +1839,7 @@ impl MdnodeServer {
                             job,
                             &mut pending_gc,
                             bg_store.as_ref(),
+                            bg_raw_store.as_ref(),
                             &mut temp_pins,
                             &mut pins_dirty,
                             &mut bg_logger,
@@ -1831,7 +1858,9 @@ impl MdnodeServer {
                     let _ = h.join();
                 }
                 if pins_dirty {
-                    if let Err(e) = persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins) {
+                    if let Err(e) =
+                        persist_pins(bg_raw_store.as_ref(), bg_pins_chunk_id, &temp_pins)
+                    {
                         bg_logger.error(
                             ts_us,
                             TAG_LIFECYCLE,
@@ -1940,6 +1969,7 @@ impl MdnodeServer {
             local_addr,
             metrics_addr,
             cluster_store,
+            nvme_cache,
             shard_zero,
             lease_mgr: Some(lease_mgr),
             lease_status,
@@ -1977,6 +2007,11 @@ impl MdnodeServer {
     /// Shared metrics registry.
     pub fn metrics_registry(&self) -> &Arc<MetricsRegistry> {
         &self.metrics
+    }
+
+    /// Optional off-lane Tier-2 local NVMe ephemeral read cache.
+    pub fn nvme_cache(&self) -> Option<&Arc<NvmeReadCache>> {
+        self.nvme_cache.as_ref()
     }
 
     /// Shared runtime log control block.
@@ -2446,6 +2481,7 @@ fn execute_bg_compact(
     pending_ctrl: &mut [VecDeque<LaneControl>],
     pending_gc: &mut PendingManifestGc,
     store: &dyn ClusterMetaStore,
+    raw_store: &dyn ClusterMetaStore,
     temp_pins: &TempPinTable,
     logger: &mut morze_logging::LaneLogger,
     ts_us: u64,
@@ -2540,24 +2576,17 @@ fn execute_bg_compact(
             Ok(true) => {
                 lsm.commit_compaction_cf(cf, staged.new_manifest.clone(), &staged.obsolete_ssts);
                 staged.live_chunks = lsm.manifest().all_live_chunk_ids_128();
-                if let Err(e) = finalize_compaction_release(
-                    &mut staged,
-                    shard_zero,
-                    store,
-                    Some(temp_pins),
-                    now,
-                ) {
-                    logger.warn(
-                        ts_us,
-                        TAG_COMPACT,
-                        0,
-                        shard_id,
-                        ErrorCode::IoError as i64,
-                        0,
-                        &format!("bg finalize compaction release failed: {e}"),
-                    );
+                defer_compaction_release(&mut staged, shard_zero);
+                if shard_zero.leader_lease_epoch().is_some() {
+                    if shard_zero.save_snapshot(raw_store).is_ok() {
+                        *shard_zero_dirty = false;
+                    } else {
+                        *shard_zero_dirty = true;
+                    }
+                } else {
+                    *shard_zero_dirty = true;
                 }
-                *shard_zero_dirty = true;
+                let _ = temp_pins;
                 pending_gc.enqueue(rec.manifest_chunk_id, now);
                 for cid in &staged.report.deferred_chunks {
                     pending_gc.enqueue(*cid, now);
@@ -2891,6 +2920,7 @@ fn process_bg_job(
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
     store: &dyn ClusterMetaStore,
+    raw_store: &dyn ClusterMetaStore,
     temp_pins: &mut TempPinTable,
     pins_dirty: &mut bool,
     logger: &mut morze_logging::LaneLogger,
@@ -2917,6 +2947,7 @@ fn process_bg_job(
                 pending_ctrl,
                 pending_gc,
                 store,
+                raw_store,
                 temp_pins,
                 logger,
                 ts_us,
@@ -3013,7 +3044,7 @@ fn process_bg_job(
                 pins_chunk_id,
                 target_hash,
                 expires_at_ms,
-                store,
+                raw_store,
                 temp_pins,
                 pins_dirty,
                 logger,

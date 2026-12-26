@@ -1,0 +1,49 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_CLIENT_DEPS = [
+    "//crates/proto",
+    "@crates//:thiserror",
+    "@morze//client/cnode",
+    "@morze//proto/cnode",
+]
+
+rust_library(
+    name = "client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morzedb_client",
+    edition = "2021",
+    deps = _CLIENT_DEPS,
+)
+
+rust_test(
+    name = "morzedb_client_unit_test",
+    crate = ":client",
+)
+
+_CLIENT_TEST_DEPS = [
+    ":client",
+    "//crates/mdnode:mdnode_lib",
+] + _CLIENT_DEPS
+
+[
+    rust_test(
+        name = t,
+        srcs = ["tests/%s.rs" % t],
+        edition = "2021",
+        deps = _CLIENT_TEST_DEPS,
+    )
+    for t in [
+        "client_live_colocation_and_splits",
+        "client_live_crud_and_types",
+        "client_live_failover_and_backpressure",
+        "client_live_streaming_scans",
+        "client_live_transactions",
+        "client_process_e2e",
+        "client_router_and_retries",
+        "client_types_and_errors",
+    ]
+]

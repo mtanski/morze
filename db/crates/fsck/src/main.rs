@@ -1,10 +1,11 @@
 //! CLI entrypoint for `morzedb-fsck`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use morze_cnode_proto::wire::AnchorPeer;
-use morzedb_fsck::audit_cluster;
+use morzedb_fsck::{audit_cluster, SnodeChunkInventory};
 use morzedb_mdnode::{RealClusterStore, ShardZero, DEFAULT_TENANT_ID};
 
 struct CliArgs {
@@ -13,6 +14,7 @@ struct CliArgs {
     cluster_uuid: u128,
     cnode_peers: Vec<AnchorPeer>,
     gc_orphans: bool,
+    seen_state: Option<PathBuf>,
     min_age_secs: u64,
     json: bool,
 }
@@ -25,6 +27,7 @@ impl Default for CliArgs {
             cluster_uuid: 0,
             cnode_peers: Vec::new(),
             gc_orphans: false,
+            seen_state: None,
             min_age_secs: 3600,
             json: false,
         }
@@ -110,6 +113,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--gc-orphans" => {
                 cfg.gc_orphans = true;
             }
+            "--seen-state" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "missing value for flag '--seen-state'".to_string())?;
+                cfg.seen_state = Some(PathBuf::from(raw));
+            }
             "--min-age-secs" => {
                 let raw = args
                     .next()
@@ -123,7 +132,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--gc-orphans] [--min-age-secs N] [--json]"
+                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--gc-orphans --seen-state PATH] [--min-age-secs N] [--json]"
                 );
                 std::process::exit(0);
             }
@@ -147,10 +156,8 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if cfg.gc_orphans {
-        eprintln!(
-            "morzedb-fsck: --gc-orphans is not supported without a ChunkInventory backend"
-        );
+    if cfg.gc_orphans && cfg.seen_state.is_none() {
+        eprintln!("morzedb-fsck: --seen-state is required when --gc-orphans is set");
         return ExitCode::from(2);
     }
 
@@ -175,7 +182,23 @@ fn main() -> ExitCode {
         }
     };
 
-    let report = audit_cluster(&store, &shard_zero, &[], None, cfg.gc_orphans, cfg.min_age_secs);
+    let report = if cfg.gc_orphans {
+        let seen_path = cfg.seen_state.expect("seen_state validated above");
+        let inv = match SnodeChunkInventory::new(&store, seen_path) {
+            Ok(inv) => inv,
+            Err(e) => {
+                eprintln!("morzedb-fsck: failed to load seen-state: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = inv.refresh() {
+            eprintln!("morzedb-fsck: failed to list pool chunks: {e}");
+            return ExitCode::FAILURE;
+        }
+        audit_cluster(&store, &shard_zero, &[], Some(&inv), true, cfg.min_age_secs)
+    } else {
+        audit_cluster(&store, &shard_zero, &[], None, false, cfg.min_age_secs)
+    };
 
     if cfg.json {
         match serde_json::to_string_pretty(&report) {

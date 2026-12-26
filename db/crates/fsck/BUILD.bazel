@@ -1,0 +1,45 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+_FSCK_DEPS = [
+    "//crates/mdnode:mdnode_lib",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@morze//blocks/log",
+    "@morze//blocks/lsm",
+    "@morze//proto/cnode",
+]
+
+rust_library(
+    name = "fsck_lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "morzedb_fsck",
+    edition = "2021",
+    deps = _FSCK_DEPS,
+)
+
+rust_binary(
+    name = "morzedb-fsck",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":fsck_lib"] + _FSCK_DEPS,
+)
+
+rust_test(
+    name = "morzedb_fsck_unit_test",
+    crate = ":fsck_lib",
+)
+
+rust_test(
+    name = "fsck_tests",
+    srcs = ["tests/fsck_tests.rs"],
+    data = [":morzedb-fsck"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_BIN_EXE_morzedb-fsck": "$(rootpath :morzedb-fsck)",
+    },
+    deps = [":fsck_lib"] + _FSCK_DEPS,
+)

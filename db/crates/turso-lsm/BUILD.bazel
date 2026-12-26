@@ -1,0 +1,47 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "turso-lsm",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morzedb_turso_lsm",
+    edition = "2021",
+    deps = [
+        "//vendor/turso_core",
+        "@crates//:crc32fast",
+        "@crates//:thiserror",
+        "@crates//:xxhash-rust",
+        "@morze//blocks/lsm",
+    ],
+)
+
+rust_test(
+    name = "morzedb_turso_lsm_unit_test",
+    crate = ":turso-lsm",
+)
+
+[
+    rust_test(
+        name = t,
+        srcs = ["tests/%s.rs" % t],
+        edition = "2021",
+        deps = [
+            ":turso-lsm",
+            "//vendor/turso_core",
+            "@crates//:crc32fast",
+            "@crates//:thiserror",
+            "@crates//:xxhash-rust",
+            "@morze//blocks/lsm",
+        ],
+    )
+    for t in [
+        "audit_regressions",
+        "memcmp_fuzz",
+        "sql_oltp",
+        "wal_fuzz",
+        "without_rowid_torture",
+    ]
+]

@@ -1,6 +1,5 @@
 //! CLI entrypoint for the `mdnode` metadata server binary.
 
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,10 +41,8 @@ struct CliOptions {
 }
 
 fn load_anchor(path: &Path) -> Result<Anchor, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read --cnode-anchor '{}': {e}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse --cnode-anchor '{}': {e}", path.display()))
+    Anchor::load(path)
+        .map_err(|e| format!("failed to load --cnode-anchor '{}': {e}", path.display()))
 }
 
 fn parse_cluster_uuid(raw: &str) -> Result<u128, String> {
@@ -170,13 +167,22 @@ fn parse_args() -> Result<CliOptions, String> {
                     .parse()
                     .map_err(|e| format!("invalid --slow-query-ms: {e}"))?;
             }
+            "--nvme-cache-path" => {
+                cfg.nvme_cache_path = Some(PathBuf::from(val()?));
+            }
+            "--nvme-cache-max-bytes" => {
+                cfg.nvme_cache_max_bytes = val()?
+                    .parse()
+                    .map_err(|e| format!("invalid --nvme-cache-max-bytes: {e}"))?;
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
                      [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
                      [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
                      [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
-                     [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS]"
+                     [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS] \
+                     [--nvme-cache-path DIR] [--nvme-cache-max-bytes N]"
                 );
                 std::process::exit(0);
             }

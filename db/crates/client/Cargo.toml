@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 morzedb-proto = { path = "../proto" }
+morze-cnode-client.workspace = true
+morze-cnode-proto.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

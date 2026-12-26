@@ -313,7 +313,7 @@ fn wal_trim_before_deletes_only_sealed_segments_below_checkpoint() {
         .get_chunk(ptr.chunk_id)
         .unwrap()
         .expect("committed manifest chunk exists");
-    let saved: LogManifest = serde_json::from_slice(&saved_bytes).expect("decode saved manifest");
+    let saved: LogManifest = morze_log::decode_manifest(&saved_bytes).expect("decode saved manifest");
     assert_eq!(saved.trimmed_lsn, 100);
     assert_eq!(saved.segments.len(), 2);
 

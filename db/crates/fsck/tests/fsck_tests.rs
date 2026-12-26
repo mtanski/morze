@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use morze_lsm::{LsmConfig, LsmEngine, LsmManifest, SstMeta, ValueEntry};
 use morzedb_fsck::{
     audit_cluster, gc_orphans_with_barrier, ChunkInventory, FsckIssue, InMemoryChunkInventory,
-    OutboxBarrier,
+    OutboxBarrier, PoolChunkBackend, SnodeChunkInventory,
 };
 use morzedb_mdnode::meta::{
     decode_shard_record, read_sst_entries, RootMetaPointer, CF_SHARDS,
@@ -1066,4 +1070,278 @@ fn parse_binary_root_manifest_honors_l0_tombstone_over_l1() {
         FsckIssue::MissingManifestChunk { chunk_id, .. } if *chunk_id == stale_log_cid
     )));
     assert_eq!(report.reaped_orphans, 1);
+}
+
+struct MockPoolBackend {
+    chunks: Mutex<Vec<u128>>,
+    deleted: Mutex<Vec<u128>>,
+    fail_list: Mutex<Option<String>>,
+}
+
+impl MockPoolBackend {
+    fn new(chunks: impl IntoIterator<Item = u128>) -> Self {
+        Self {
+            chunks: Mutex::new(chunks.into_iter().collect()),
+            deleted: Mutex::new(Vec::new()),
+            fail_list: Mutex::new(None),
+        }
+    }
+
+    fn set_chunks(&self, chunks: impl IntoIterator<Item = u128>) {
+        *self.chunks.lock().unwrap() = chunks.into_iter().collect();
+    }
+
+    fn set_fail_list(&self, err: Option<&str>) {
+        *self.fail_list.lock().unwrap() = err.map(str::to_string);
+    }
+
+    fn deleted(&self) -> Vec<u128> {
+        self.deleted.lock().unwrap().clone()
+    }
+}
+
+impl PoolChunkBackend for MockPoolBackend {
+    fn list_all_pool_chunks(&self) -> Result<Vec<u128>, String> {
+        if let Some(err) = self.fail_list.lock().unwrap().clone() {
+            return Err(err);
+        }
+        let mut ids = self.chunks.lock().unwrap().clone();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        self.chunks.lock().unwrap().retain(|&id| id != chunk_id);
+        self.deleted.lock().unwrap().push(chunk_id);
+        Ok(())
+    }
+}
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_seen_state_path(label: &str) -> (PathBuf, PathBuf) {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "morzedb-fsck-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("seen-state.json");
+    (dir, path)
+}
+
+#[test]
+fn snode_inventory_first_scan_records_age_zero_and_second_scan_reaps_only_orphans() {
+    let (dir, seen_path) = temp_seen_state_path("two-scan");
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("snode_gc", "range", "CREATE TABLE snode_gc (id INT)");
+
+    let live_lm = 0xAA01_0001_u128;
+    let orphan_old = 0xAA01_9001_u128;
+    let orphan_new = 0xAA01_9002_u128;
+
+    let lm_bytes = morze_log::encode_manifest(&morze_log::LogManifest {
+        log_name: "shard-1".to_string(),
+        epoch: 1,
+        next_seg_id: 1,
+        trimmed_lsn: 0,
+        segments: Vec::new(),
+    })
+    .unwrap();
+    store.put_chunk(live_lm, lm_bytes).unwrap();
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.log_manifest_store().put(1, live_lm, 1);
+    sz.save_snapshot(&store).unwrap();
+
+    let mut initial = collect_root_chunks(&store);
+    initial.extend([live_lm, orphan_old]);
+    let backend = MockPoolBackend::new(initial.clone());
+
+    // First scan at t=1000: brand-new orphan has age 0, must NOT be reaped with min_age_secs=300.
+    let inv1 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000).unwrap();
+    let snap1 = inv1.refresh().unwrap();
+    assert!(snap1.iter().all(|&(_, age)| age == 0));
+    let report1 = audit_cluster(&store, &sz, &[], Some(&inv1), true, 300);
+    assert_eq!(report1.reaped_orphans, 0);
+    assert!(backend.deleted().is_empty());
+    assert!(seen_path.exists());
+
+    // Second scan at t=1300 with a newly appearing orphan_new:
+    // orphan_old has age 300 (reaped), orphan_new has age 0 (spared), live chunks spared.
+    let mut second = initial;
+    second.push(orphan_new);
+    backend.set_chunks(second);
+    let inv2 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_300).unwrap();
+    let snap2: BTreeMap<u128, u64> = inv2.refresh().unwrap().into_iter().collect();
+    assert_eq!(snap2.get(&orphan_old), Some(&300));
+    assert_eq!(snap2.get(&orphan_new), Some(&0));
+
+    let report2 = audit_cluster(&store, &sz, &[], Some(&inv2), true, 300);
+    assert_eq!(report2.reaped_orphans, 1);
+    assert_eq!(backend.deleted(), vec![orphan_old]);
+
+    // Reload persisted seen-state: deleted orphan_old must be pruned, orphan_new preserved at t=1300.
+    let inv3 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_400).unwrap();
+    let persisted = inv3.seen_map();
+    assert!(!persisted.contains_key(&orphan_old));
+    assert_eq!(persisted.get(&orphan_new), Some(&1_300));
+    assert_eq!(persisted.get(&live_lm), Some(&1_000));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snode_inventory_prunes_disappeared_chunks_on_refresh() {
+    let (dir, seen_path) = temp_seen_state_path("prune");
+    let gone = 0xBB01_0001_u128;
+    let kept = 0xBB01_0002_u128;
+    let backend = MockPoolBackend::new([gone, kept]);
+
+    let inv1 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 500).unwrap();
+    inv1.refresh().unwrap();
+    assert!(inv1.seen_map().contains_key(&gone));
+    assert!(inv1.seen_map().contains_key(&kept));
+
+    backend.set_chunks([kept]);
+    let inv2 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 600).unwrap();
+    inv2.refresh().unwrap();
+
+    let reloaded = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 700).unwrap();
+    let map = reloaded.seen_map();
+    assert!(!map.contains_key(&gone));
+    assert_eq!(map.get(&kept), Some(&500));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snode_inventory_corrupt_seen_state_and_max_timestamp_fail_closed() {
+    let (dir, seen_path) = temp_seen_state_path("corrupt");
+    let backend = MockPoolBackend::new([0xCC01_0001_u128]);
+
+    fs::write(&seen_path, b"{not-valid-json").unwrap();
+    let err = match SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000) {
+        Ok(_) => panic!("expected corrupt JSON seen-state to fail closed"),
+        Err(e) => e,
+    };
+    assert!(err.contains("corrupt seen-state"));
+
+    fs::write(&seen_path, br#"{"not_a_chunk_id": 100}"#).unwrap();
+    assert!(SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000).is_err());
+
+    fs::write(
+        &seen_path,
+        format!(r#"{{"0x01": {}}}"#, u64::MAX).as_bytes(),
+    )
+    .unwrap();
+    assert!(SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+    let (dir2, seen_path2) = temp_seen_state_path("max-ts");
+    assert!(SnodeChunkInventory::with_now_secs(&backend, &seen_path2, u64::MAX).is_err());
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn snode_inventory_failing_lister_fails_closed_without_deletions_or_state_clobber() {
+    let (dir, seen_path) = temp_seen_state_path("fail-list");
+    let cid = 0xDD01_0001_u128;
+    let backend = MockPoolBackend::new([cid]);
+
+    let inv1 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 100).unwrap();
+    inv1.refresh().unwrap();
+
+    backend.set_fail_list(Some("snode 127.0.0.1:9999 unreachable"));
+    let inv2 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 500).unwrap();
+    let err = inv2.refresh().unwrap_err();
+    assert!(err.contains("unreachable"));
+    assert!(backend.deleted().is_empty());
+
+    // Previously persisted first-seen timestamp must remain intact.
+    let reloaded = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 500).unwrap();
+    assert_eq!(reloaded.seen_map().get(&cid), Some(&100));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_gc_orphans_without_seen_state_exits_with_code_2() {
+    let bin = env!("CARGO_BIN_EXE_morzedb-fsck");
+    let output = Command::new(bin)
+        .args(["--cnode-peers", "1=127.0.0.1:19999", "--gc-orphans"])
+        .output()
+        .expect("spawn morzedb-fsck");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--seen-state"),
+        "expected stderr to mention --seen-state, got: {stderr}"
+    );
+}
+
+#[test]
+fn snode_inventory_rejects_duplicate_hex_and_decimal_alias_keys() {
+    let (dir, seen_path) = temp_seen_state_path("dup-alias");
+    let backend = MockPoolBackend::new([16_u128]);
+
+    fs::write(&seen_path, br#"{"0x10": 100, "16": 200}"#).unwrap();
+    let err = match SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000) {
+        Ok(_) => panic!("expected duplicate decimal/hex alias keys to fail closed"),
+        Err(e) => e,
+    };
+    assert!(err.contains("duplicate chunk id"), "unexpected error: {err}");
+
+    fs::write(&seen_path, br#"{"0x10": 100, "0X0010": 200}"#).unwrap();
+    let err = match SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000) {
+        Ok(_) => panic!("expected duplicate hex alias keys to fail closed"),
+        Err(e) => e,
+    };
+    assert!(err.contains("duplicate chunk id"), "unexpected error: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snode_inventory_backwards_clock_skew_yields_age_zero() {
+    let (dir, seen_path) = temp_seen_state_path("clock-skew");
+    let cid = 0xEE01_0001_u128;
+    let backend = MockPoolBackend::new([cid]);
+
+    let inv1 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 2_000).unwrap();
+    inv1.refresh().unwrap();
+
+    // Clock jumps backwards relative to persisted first_seen=2000.
+    let inv2 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_500).unwrap();
+    let snap = inv2.refresh().unwrap();
+    assert_eq!(snap, vec![(cid, 0)]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snode_inventory_delete_chunk_preserves_in_memory_state_when_persist_fails() {
+    let (dir, seen_path) = temp_seen_state_path("persist-fail");
+    let cid = 0xFF01_0001_u128;
+    let backend = MockPoolBackend::new([cid]);
+
+    let inv = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000).unwrap();
+    inv.refresh().unwrap();
+
+    // Replace the seen-state file with a directory so atomic rename fails.
+    fs::remove_file(&seen_path).unwrap();
+    fs::create_dir(&seen_path).unwrap();
+
+    let err = inv.delete_chunk(cid).unwrap_err();
+    assert!(
+        err.contains("failed to atomically replace seen-state"),
+        "unexpected error: {err}"
+    );
+    // In-memory state must remain untouched after persist failure.
+    assert_eq!(inv.seen_map().get(&cid), Some(&1_000));
+    assert_eq!(inv.list_chunks_with_age(), vec![(cid, 0)]);
+
+    let _ = fs::remove_dir_all(&dir);
 }

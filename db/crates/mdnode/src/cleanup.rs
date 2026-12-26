@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use morze_log::LogManifest;
+use morze_log::{encode_manifest, LogManifest};
 use morze_lsm::{CompactionJob, LsmEngine, LsmManifest, SstMeta};
 
 use crate::cluster::ClusterMetaStore;
@@ -282,6 +282,47 @@ pub fn stage_compaction_job(
     })
 }
 
+/// Stage a compaction job for `cf_id` (picking clamped rewrite or regular compaction).
+///
+/// Does NOT commit into `lsm`, does NOT decrement `shared_ref`, and does NOT delete any
+/// obsolete SST chunk. Returns `Ok(None)` when no compaction job is eligible.
+pub fn stage_compaction_cf(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    store: &dyn ClusterMetaStore,
+    next_chunk_id: &mut u128,
+    force_rewrite_clamped: bool,
+) -> Result<Option<StagedCompaction>, String> {
+    let job = if force_rewrite_clamped {
+        lsm.pick_clamped_rewrite_cf(cf_id)
+            .or_else(|| pick_forced_clamped_job(lsm, cf_id))
+            .or_else(|| lsm.pick_compaction_cf(cf_id))
+    } else {
+        lsm.pick_compaction_cf(cf_id)
+            .or_else(|| lsm.pick_clamped_rewrite_cf(cf_id))
+    };
+    let Some(job) = job else {
+        return Ok(None);
+    };
+    stage_compaction_job(lsm, cf_id, &job, store, next_chunk_id).map(Some)
+}
+
+/// Stage a major compaction across all SSTables in `cf_id` via `LsmEngine::compact_all_cf`.
+///
+/// Does NOT commit into `lsm`, does NOT decrement `shared_ref`, and does NOT delete any
+/// obsolete SST chunk. Returns `Ok(None)` when no compaction job is eligible.
+pub fn stage_major_compaction_cf(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    store: &dyn ClusterMetaStore,
+    next_chunk_id: &mut u128,
+) -> Result<Option<StagedCompaction>, String> {
+    let Some(job) = lsm.compact_all_cf(cf_id) else {
+        return Ok(None);
+    };
+    stage_compaction_job(lsm, cf_id, &job, store, next_chunk_id).map(Some)
+}
+
 /// Release obsolete SST chunks after a staged compaction's manifest has been durably
 /// committed. Decrements `shard_zero.update_shared_ref(cid, -1)` for `shared` obsolete
 /// SSTs and deletes unreferenced unpinned chunks (deferring pinned ones into
@@ -323,6 +364,27 @@ pub fn finalize_compaction_release(
         }
     }
     Ok(())
+}
+
+/// Decrement shared refcounts for obsolete SSTs and record all unreferenced obsolete
+/// chunk IDs in `staged.report.deferred_chunks` WITHOUT deleting them immediately.
+///
+/// Used when obsolete SST deletion must wait for `shard_zero` snapshot durability,
+/// lane manifest reload, and `PendingManifestGc` grace window / pin checks.
+pub fn defer_compaction_release(staged: &mut StagedCompaction, shard_zero: &ShardZero) {
+    let mut deferred_set: BTreeSet<u128> = staged.report.deferred_chunks.iter().copied().collect();
+    for obs in &staged.obsolete_ssts {
+        let cid = obs.chunk_id_128();
+        if obs.shared {
+            let remaining = shard_zero.update_shared_ref(cid, -1);
+            staged.report.shared_ref_updates.push((cid, remaining));
+            if remaining == 0 && !staged.live_chunks.contains(&cid) && deferred_set.insert(cid) {
+                staged.report.deferred_chunks.push(cid);
+            }
+        } else if !staged.live_chunks.contains(&cid) && deferred_set.insert(cid) {
+            staged.report.deferred_chunks.push(cid);
+        }
+    }
 }
 
 /// Delete all newly persisted SST chunks from a staged compaction whose manifest
@@ -388,7 +450,7 @@ pub fn trim_wal_before(
     };
 
     let manifest_chunk_id = *next_chunk_id;
-    let encoded = serde_json::to_vec(&updated_manifest)
+    let encoded = encode_manifest(&updated_manifest)
         .map_err(|e| format!("encode LogManifest failed: {e}"))?;
 
     // Step 1: persist updated LogManifest chunk before mutating caller state.

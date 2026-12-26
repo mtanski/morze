@@ -16,9 +16,12 @@ pub use client::{
     TxBatch,
 };
 pub use error::MorzeDbError;
+pub use morze_cnode_proto::wire::AnchorPeer;
 pub use morzedb_proto::{
     BatchStmtResult, KvPair, OutboxWatermark, ShardRouteInfo, SqlValue, TableGroupInfo,
 };
 pub use router::ShardRouter;
 pub use transport::{ClusterHealth, RpcTransport, TcpTransport};
-pub use types::{FromRow, FromSql, Row, ToSql};
+pub use types::{
+    encode_partition_key, encode_partition_key_into, FromRow, FromSql, Row, ToSql,
+};

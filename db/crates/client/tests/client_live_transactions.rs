@@ -296,3 +296,80 @@ fn idempotent_duplicate_request_id_executes_once() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn tx_rmw_reads_updates_returns_value_and_rolls_back_on_error() {
+    let (mut server, data_dir) = start_server("tx_rmw");
+    let db = connect_client(server.local_addr());
+
+    db.exec_ddl("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)")
+        .expect("create accounts");
+
+    let p = db.partition("orders", b"acct-1");
+    p.exec(
+        "INSERT INTO accounts (id, balance) VALUES (?, ?)",
+        params![1_i64, 100_i64],
+    )
+    .expect("seed account");
+
+    // Successful RMW: read balance, debit 35, return new balance.
+    let new_balance = p
+        .tx_rmw(|tx| {
+            let row = tx.query_one::<Row>(
+                "SELECT balance FROM accounts WHERE id = ?",
+                params![1_i64],
+            )?;
+            let bal: i64 = row.get(0)?;
+            let updated = bal - 35;
+            tx.exec(
+                "UPDATE accounts SET balance = ? WHERE id = ?",
+                params![updated, 1_i64],
+            )?;
+            Ok(updated)
+        })
+        .expect("tx_rmw commit");
+    assert_eq!(new_balance, 65);
+
+    let persisted: i64 = p
+        .query_one::<Row>(
+            "SELECT balance FROM accounts WHERE id = ?",
+            params![1_i64],
+        )
+        .expect("read persisted balance")
+        .get(0)
+        .expect("get balance");
+    assert_eq!(persisted, 65);
+
+    // User error after a write must roll back cleanly without leaving partial writes.
+    let err = p.tx_rmw::<_, ()>(|tx| {
+        tx.exec(
+            "UPDATE accounts SET balance = ? WHERE id = ?",
+            params![0_i64, 1_i64],
+        )?;
+        let row = tx.query_one::<Row>(
+            "SELECT balance FROM accounts WHERE id = ?",
+            params![1_i64],
+        )?;
+        let bal: i64 = row.get(0)?;
+        assert_eq!(bal, 0);
+        Err(MorzeDbError::InvalidArgument("insufficient funds".to_string()))
+    });
+    assert!(
+        matches!(err, Err(MorzeDbError::InvalidArgument(_))),
+        "expected InvalidArgument, got {err:?}"
+    );
+
+    // Verify rollback preserved balance = 65.
+    let after_rb: i64 = p
+        .query_one::<Row>(
+            "SELECT balance FROM accounts WHERE id = ?",
+            params![1_i64],
+        )
+        .expect("read balance after rollback")
+        .get(0)
+        .expect("get balance");
+    assert_eq!(after_rb, 65);
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

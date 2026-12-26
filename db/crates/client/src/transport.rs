@@ -12,6 +12,7 @@ use morzedb_proto::{
 use crate::error::MorzeDbError;
 
 const DEFAULT_MAX_IDLE_PER_ADDR: usize = 8;
+const DEFAULT_MAX_IDLE_PER_HOST: usize = 32;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cluster health report returned by `Health` RPC.
@@ -31,14 +32,27 @@ pub trait RpcTransport: Send + Sync {
         req: &RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, MorzeDbError>;
+
+    /// Issues an RPC request tagged with the target shard's `owner_lane` so
+    /// connection-pooling transports can group connections per `(addr, owner_lane)`.
+    fn call_lane(
+        &self,
+        addr: &str,
+        _owner_lane: u16,
+        req: &RpcRequest,
+        timeout: Duration,
+    ) -> Result<RpcResponse, MorzeDbError> {
+        self.call(addr, req, timeout)
+    }
 }
 
-/// Persistent TCP transport with bounded per-owner connection pooling.
+/// Persistent TCP transport with bounded per-`(owner_addr, owner_lane)` connection pooling.
 ///
 /// Wire framing: `[len: u32 LE][morzedb_proto Cap'n Proto bytes]`.
 pub struct TcpTransport {
-    pool: Mutex<HashMap<String, VecDeque<TcpStream>>>,
+    pool: Mutex<HashMap<(String, u16), VecDeque<TcpStream>>>,
     max_idle_per_addr: usize,
+    max_idle_per_host: usize,
     connect_timeout: Duration,
     auth_token: Option<Vec<u8>>,
 }
@@ -49,9 +63,13 @@ impl TcpTransport {
     }
 
     pub fn with_pool_size(max_idle_per_addr: usize, connect_timeout: Duration) -> Self {
+        let max_idle_per_host = max_idle_per_addr
+            .saturating_mul(8)
+            .min(DEFAULT_MAX_IDLE_PER_HOST);
         Self {
             pool: Mutex::new(HashMap::new()),
             max_idle_per_addr,
+            max_idle_per_host,
             connect_timeout,
             auth_token: None,
         }
@@ -63,20 +81,78 @@ impl TcpTransport {
         self
     }
 
-    fn take_idle(&self, addr: &str) -> Option<TcpStream> {
+    fn take_idle(&self, addr: &str, owner_lane: u16) -> Option<TcpStream> {
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_mut(addr).and_then(VecDeque::pop_front)
+        let key = (addr.to_string(), owner_lane);
+        let stream = guard.get_mut(&key).and_then(VecDeque::pop_front);
+        if guard.get(&key).is_some_and(VecDeque::is_empty) {
+            guard.remove(&key);
+        }
+        stream
     }
 
-    fn return_idle(&self, addr: &str, stream: TcpStream) {
-        if self.max_idle_per_addr == 0 {
+    fn return_idle(&self, addr: &str, owner_lane: u16, stream: TcpStream) {
+        if self.max_idle_per_addr == 0 || self.max_idle_per_host == 0 {
             return;
         }
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = guard.entry(addr.to_string()).or_default();
+        let key = (addr.to_string(), owner_lane);
+        if guard
+            .get(&key)
+            .is_some_and(|q| q.len() >= self.max_idle_per_addr)
+        {
+            return;
+        }
+        let host_idle: usize = guard
+            .iter()
+            .filter(|((a, _), _)| a == addr)
+            .map(|(_, q)| q.len())
+            .sum();
+        if host_idle >= self.max_idle_per_host {
+            let victim_key = guard
+                .iter()
+                .find(|((a, l), q)| a == addr && *l != owner_lane && !q.is_empty())
+                .map(|(k, _)| k.clone());
+            if let Some(vk) = victim_key {
+                if let Some(vq) = guard.get_mut(&vk) {
+                    let _ = vq.pop_front();
+                    if vq.is_empty() {
+                        guard.remove(&vk);
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+        let queue = guard.entry(key).or_default();
         if queue.len() < self.max_idle_per_addr {
             queue.push_back(stream);
         }
+    }
+
+    #[cfg(test)]
+    fn host_idle_count(&self, addr: &str) -> usize {
+        let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|((a, _), _)| a == addr)
+            .map(|(_, q)| q.len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn has_empty_buckets(&self) -> bool {
+        let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(VecDeque::is_empty)
+    }
+
+    #[cfg(test)]
+    fn idle_count(&self, addr: &str, owner_lane: u16) -> usize {
+        let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(addr.to_string(), owner_lane))
+            .map(VecDeque::len)
+            .unwrap_or(0)
     }
 
     fn connect(&self, addr: &str, timeout: Duration) -> Result<TcpStream, MorzeDbError> {
@@ -166,6 +242,16 @@ impl RpcTransport for TcpTransport {
         req: &RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, MorzeDbError> {
+        self.call_lane(addr, 0, req, timeout)
+    }
+
+    fn call_lane(
+        &self,
+        addr: &str,
+        owner_lane: u16,
+        req: &RpcRequest,
+        timeout: Duration,
+    ) -> Result<RpcResponse, MorzeDbError> {
         let deadline_ms = if timeout.is_zero() {
             0
         } else {
@@ -185,10 +271,10 @@ impl RpcTransport for TcpTransport {
             }));
         }
 
-        if let Some(mut pooled) = self.take_idle(addr) {
+        if let Some(mut pooled) = self.take_idle(addr, owner_lane) {
             match Self::roundtrip(&mut pooled, &frame, timeout) {
                 Ok(resp) => {
-                    self.return_idle(addr, pooled);
+                    self.return_idle(addr, owner_lane, pooled);
                     return Ok(resp);
                 }
                 Err(MorzeDbError::Io(ref err))
@@ -202,7 +288,7 @@ impl RpcTransport for TcpTransport {
 
         let mut fresh = self.connect(addr, timeout)?;
         let resp = Self::roundtrip(&mut fresh, &frame, timeout)?;
-        self.return_idle(addr, fresh);
+        self.return_idle(addr, owner_lane, fresh);
         Ok(resp)
     }
 }
@@ -240,5 +326,155 @@ fn map_io_err(err: std::io::Error) -> MorzeDbError {
         MorzeDbError::Timeout(err.to_string())
     } else {
         MorzeDbError::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use morzedb_proto::encode_response;
+
+    #[test]
+    fn pool_slots_are_grouped_by_addr_and_owner_lane() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr").to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let srv = thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                thread::spawn(move || loop {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let req_len = u32::from_le_bytes(len_buf) as usize;
+                    let mut req_buf = vec![0u8; req_len];
+                    if stream.read_exact(&mut req_buf).is_err() {
+                        break;
+                    }
+                    let resp = RpcResponse::Health {
+                        node_id: 1,
+                        shard_count: 1,
+                        uptime_ms: 10,
+                        status: "ok".to_string(),
+                    };
+                    let frame = encode_response(&resp).expect("encode health response");
+                    let len_bytes = (frame.len() as u32).to_le_bytes();
+                    if stream.write_all(&len_bytes).is_err()
+                        || stream.write_all(&frame).is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                });
+            }
+        });
+
+        let transport = TcpTransport::new();
+        let timeout = Duration::from_secs(2);
+
+        // Two requests on lane 1 reuse the same pooled TCP connection.
+        transport
+            .call_lane(&addr, 1, &RpcRequest::Health, timeout)
+            .expect("lane 1 call 1");
+        assert_eq!(transport.idle_count(&addr, 1), 1);
+        assert_eq!(transport.idle_count(&addr, 2), 0);
+
+        transport
+            .call_lane(&addr, 1, &RpcRequest::Health, timeout)
+            .expect("lane 1 call 2");
+        assert_eq!(transport.idle_count(&addr, 1), 1);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+        // Request on lane 2 allocates a distinct pool slot and connection.
+        transport
+            .call_lane(&addr, 2, &RpcRequest::Health, timeout)
+            .expect("lane 2 call 1");
+        assert_eq!(transport.idle_count(&addr, 1), 1);
+        assert_eq!(transport.idle_count(&addr, 2), 1);
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+        // Subsequent request on lane 2 reuses lane 2's connection.
+        transport
+            .call_lane(&addr, 2, &RpcRequest::Health, timeout)
+            .expect("lane 2 call 2");
+        assert_eq!(transport.idle_count(&addr, 2), 1);
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+        drop(transport);
+        drop(srv);
+    }
+
+    #[test]
+    fn pool_enforces_per_host_idle_cap_across_many_lanes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr").to_string();
+
+        let srv = thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                thread::spawn(move || loop {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let req_len = u32::from_le_bytes(len_buf) as usize;
+                    let mut req_buf = vec![0u8; req_len];
+                    if stream.read_exact(&mut req_buf).is_err() {
+                        break;
+                    }
+                    let resp = RpcResponse::Health {
+                        node_id: 1,
+                        shard_count: 1,
+                        uptime_ms: 10,
+                        status: "ok".to_string(),
+                    };
+                    let frame = encode_response(&resp).expect("encode health response");
+                    let len_bytes = (frame.len() as u32).to_le_bytes();
+                    if stream.write_all(&len_bytes).is_err()
+                        || stream.write_all(&frame).is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                });
+            }
+        });
+
+        // max_idle_per_addr = 1 -> max_idle_per_host = 8.
+        let transport = TcpTransport::with_pool_size(1, Duration::from_secs(2));
+        let timeout = Duration::from_secs(2);
+
+        for lane in 0..20u16 {
+            transport
+                .call_lane(&addr, lane, &RpcRequest::Health, timeout)
+                .expect("lane health call");
+            assert!(
+                transport.host_idle_count(&addr) <= 8,
+                "per-host idle cap exceeded after lane {lane}"
+            );
+            assert!(
+                !transport.has_empty_buckets(),
+                "empty lane bucket left behind after lane {lane}"
+            );
+        }
+        assert_eq!(transport.host_idle_count(&addr), 8);
+
+        drop(transport);
+        drop(srv);
     }
 }

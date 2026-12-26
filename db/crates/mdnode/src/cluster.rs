@@ -6,8 +6,8 @@
 //! - `morzedb/<tenant_id>/lease/mdnode/<node_id>/addr` -- owner address companion key
 //! - `morzedb/<tenant_id>/lease/shard0` -- `Shard 0` leader lease
 
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morze_cnode_client::{CnodeClient, CnodeClientError};
 use morze_cnode_proto::kv::{KvCompare, KvOp};
-use morze_cnode_proto::map::{CnodeCommand, PoolId, ProtectionSpec};
+use morze_cnode_proto::map::{
+    ClusterMap, CnodeCommand, DeviceState, NodeState, PoolId, ProtectionSpec,
+};
 use morze_cnode_proto::wire::{Anchor, AnchorPeer, CODE_LEASE_HELD, CODE_TXN_FAILED};
 use morze_snode_client::{SnodeClient, SnodeClientError};
 use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
@@ -490,6 +492,79 @@ pub struct RealClusterStore {
     snode: Mutex<SnodeState>,
 }
 
+/// Collect UDP addresses of all storage devices serving `pool_id`.
+///
+/// Fails closed if `pool_id` is missing, any `NodeState::Down` node owns a non-`Out`
+/// device matching the pool's `device_class`, any matching device has an invalid address
+/// or port, or no matching devices remain. `NodeState::Draining` nodes and
+/// `DeviceState::Degraded` devices are included because they still hold live replicas.
+pub fn collect_pool_snode_addrs(
+    map: &ClusterMap,
+    pool_id: PoolId,
+) -> Result<BTreeSet<SocketAddr>, String> {
+    let pool = map
+        .pools
+        .get(&pool_id)
+        .ok_or_else(|| format!("pool {pool_id} not found in snode cluster map"))?;
+    let required_class = pool.policy.device_class;
+
+    let mut active_addrs: BTreeSet<SocketAddr> = BTreeSet::new();
+    for (&node_id, node) in &map.nodes {
+        let mut matching_devices = Vec::new();
+        for (&dev_id, dev) in &node.devices {
+            if dev.state == DeviceState::Out {
+                continue;
+            }
+            if let Some(class) = required_class {
+                if dev.caps.device_class != class {
+                    continue;
+                }
+            }
+            matching_devices.push((dev_id, dev));
+        }
+
+        if matching_devices.is_empty() {
+            continue;
+        }
+
+        match node.state {
+            NodeState::Up | NodeState::Draining => {}
+            NodeState::Down => {
+                return Err(format!(
+                    "snode {node_id} is Down while owning {} non-Out device(s) serving pool {pool_id}",
+                    matching_devices.len()
+                ));
+            }
+        }
+
+        for (dev_id, dev) in matching_devices {
+            if dev.udp_port == 0 {
+                return Err(format!(
+                    "active snode {node_id} device {dev_id} has invalid udp_port 0"
+                ));
+            }
+            let addr = if let Ok(ip) = node.addr.parse::<IpAddr>() {
+                SocketAddr::new(ip, dev.udp_port)
+            } else if let Ok(mut sock) = node.addr.parse::<SocketAddr>() {
+                sock.set_port(dev.udp_port);
+                sock
+            } else {
+                return Err(format!(
+                    "active snode {node_id} device {dev_id} has invalid addr '{}'",
+                    node.addr
+                ));
+            };
+            active_addrs.insert(addr);
+        }
+    }
+
+    if active_addrs.is_empty() {
+        return Err(format!("no active snodes found for pool {pool_id}"));
+    }
+
+    Ok(active_addrs)
+}
+
 impl RealClusterStore {
     /// Connect to a `cnode` cluster with explicit tenant isolation, pool ID,
     /// cluster UUID, and real `AnchorPeer` node IDs.
@@ -578,6 +653,63 @@ impl RealClusterStore {
             .get(&pool_id)
             .map(|p| p.policy.default_protection)
             .ok_or_else(|| format!("pool {pool_id} not found in snode cluster map"))
+    }
+
+    /// List every chunk ID stored in `self.pool_id` across all active snodes serving the pool.
+    ///
+    /// Paginates monotonically with bounded page size and returns a sorted, deduplicated
+    /// `Vec<u128>`. Fails closed if the cluster map cannot be refreshed, no active snodes
+    /// serve the pool, any active snode fails to respond, or pagination fails to advance.
+    pub fn list_all_pool_chunks(&self) -> Result<Vec<u128>, String> {
+        const PAGE_LIMIT: u32 = 1024;
+
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        snode
+            .refresh_map()
+            .map_err(|e| format!("failed to refresh snode cluster map: {e}"))?;
+
+        let active_addrs = collect_pool_snode_addrs(snode.map(), pool_id)?;
+
+        let mut all_ids: BTreeSet<u128> = BTreeSet::new();
+        for addr in active_addrs {
+            let mut cursor: u128 = 0;
+            loop {
+                let page = snode
+                    .list_pool_chunks(addr, pool_id, cursor, PAGE_LIMIT)
+                    .map_err(|e| {
+                        format!(
+                            "list_pool_chunks failed on snode {addr} pool {pool_id} cursor {cursor:#x}: {e}"
+                        )
+                    })?;
+                if page.is_empty() {
+                    break;
+                }
+                let last = *page.last().expect("page is non-empty");
+                if last < cursor {
+                    return Err(format!(
+                        "non-advancing cursor from snode {addr} pool {pool_id}: last={last:#x} < cursor={cursor:#x}"
+                    ));
+                }
+                let page_len = page.len() as u32;
+                all_ids.extend(page);
+                if page_len < PAGE_LIMIT {
+                    break;
+                }
+                match last.checked_add(1) {
+                    Some(next) if next > cursor => cursor = next,
+                    Some(_) => {
+                        return Err(format!(
+                            "non-advancing cursor from snode {addr} pool {pool_id}: cursor={cursor:#x}"
+                        ));
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        Ok(all_ids.into_iter().collect())
     }
 }
 
@@ -1137,5 +1269,205 @@ impl HostLeaseManager {
 impl Drop for HostLeaseManager {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morze_cnode_proto::{
+        DeviceClass, DeviceRecord, DriveCaps, FailureDomain, FlushPolicy, NodeRecord, Pool,
+        PoolPolicy,
+    };
+
+    fn make_device(
+        device_id: u64,
+        udp_port: u16,
+        class: DeviceClass,
+        state: DeviceState,
+    ) -> (u64, DeviceRecord) {
+        (
+            device_id,
+            DeviceRecord {
+                device_id,
+                udp_port,
+                caps: DriveCaps {
+                    device_class: class,
+                    alloc_unit_bytes: 1_048_576,
+                    lanes: 1,
+                },
+                shard_count: 1,
+                capacity_bytes: 1_073_741_824,
+                used_bytes: 0,
+                state,
+                rdma: None,
+            },
+        )
+    }
+
+    fn make_node(
+        node_id: u64,
+        addr: &str,
+        state: NodeState,
+        lease_until_ms: u64,
+        devices: impl IntoIterator<Item = (u64, DeviceRecord)>,
+    ) -> (u64, NodeRecord) {
+        (
+            node_id,
+            NodeRecord {
+                node_id,
+                addr: addr.to_string(),
+                failure_domain: FailureDomain::default(),
+                state,
+                lease_until_ms,
+                devices: devices.into_iter().collect(),
+            },
+        )
+    }
+
+    fn make_map(
+        required_class: Option<DeviceClass>,
+        nodes: impl IntoIterator<Item = (u64, NodeRecord)>,
+    ) -> ClusterMap {
+        let mut pools = BTreeMap::new();
+        pools.insert(
+            1,
+            Pool {
+                pool_id: 1,
+                name: "data".to_string(),
+                policy: PoolPolicy {
+                    device_class: required_class,
+                    failure_domain_level: "host".to_string(),
+                    flush_policy: FlushPolicy::Fsync,
+                    default_protection: ProtectionSpec::Replicate { n: 1, w: 1 },
+                    allowed_protections: vec![ProtectionSpec::Replicate { n: 1, w: 1 }],
+                    max_bytes: None,
+                    domain_constraints: Vec::new(),
+                    is_meta: false,
+                },
+                pg_count: 1,
+            },
+        );
+        ClusterMap {
+            cluster_uuid: 1,
+            map_epoch: 1,
+            nodes: nodes.into_iter().collect(),
+            pools,
+            acting_overrides: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn collect_pool_snode_addrs_includes_up_draining_and_degraded() {
+        let map = make_map(
+            Some(DeviceClass::Nvme),
+            [
+                make_node(
+                    1,
+                    "10.0.0.1",
+                    NodeState::Up,
+                    1000,
+                    [
+                        make_device(11, 9001, DeviceClass::Nvme, DeviceState::In),
+                        make_device(12, 9002, DeviceClass::Nvme, DeviceState::Degraded),
+                        make_device(13, 9003, DeviceClass::Nvme, DeviceState::Out),
+                        make_device(14, 9004, DeviceClass::CmrHdd, DeviceState::In),
+                    ],
+                ),
+                make_node(
+                    2,
+                    "10.0.0.2",
+                    NodeState::Draining,
+                    1000,
+                    [make_device(21, 9021, DeviceClass::Nvme, DeviceState::In)],
+                ),
+            ],
+        );
+
+        let addrs = collect_pool_snode_addrs(&map, 1).expect("collect should succeed");
+        let expected: BTreeSet<SocketAddr> = [
+            "10.0.0.1:9001".parse().unwrap(),
+            "10.0.0.1:9002".parse().unwrap(),
+            "10.0.0.2:9021".parse().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(addrs, expected);
+    }
+
+    #[test]
+    fn collect_pool_snode_addrs_fails_closed_for_down_node_with_matching_device() {
+        let map = make_map(
+            Some(DeviceClass::Nvme),
+            [
+                make_node(
+                    1,
+                    "10.0.0.1",
+                    NodeState::Up,
+                    1000,
+                    [make_device(11, 9001, DeviceClass::Nvme, DeviceState::In)],
+                ),
+                make_node(
+                    2,
+                    "10.0.0.2",
+                    NodeState::Down,
+                    0,
+                    [make_device(21, 9021, DeviceClass::Nvme, DeviceState::In)],
+                ),
+            ],
+        );
+
+        let err = collect_pool_snode_addrs(&map, 1).unwrap_err();
+        assert!(err.contains("Down"), "unexpected error: {err}");
+        assert!(err.contains("snode 2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn collect_pool_snode_addrs_skips_down_node_with_only_out_or_other_class_devices() {
+        let map = make_map(
+            Some(DeviceClass::Nvme),
+            [
+                make_node(
+                    1,
+                    "10.0.0.1",
+                    NodeState::Up,
+                    1000,
+                    [make_device(11, 9001, DeviceClass::Nvme, DeviceState::In)],
+                ),
+                make_node(
+                    2,
+                    "10.0.0.2",
+                    NodeState::Down,
+                    0,
+                    [
+                        make_device(21, 9021, DeviceClass::Nvme, DeviceState::Out),
+                        make_device(22, 9022, DeviceClass::CmrHdd, DeviceState::In),
+                    ],
+                ),
+            ],
+        );
+
+        let addrs = collect_pool_snode_addrs(&map, 1).expect("should skip irrelevant down node");
+        assert_eq!(
+            addrs,
+            ["10.0.0.1:9001".parse().unwrap()].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn collect_pool_snode_addrs_fails_closed_for_down_degraded_device() {
+        let map = make_map(
+            None,
+            [make_node(
+                1,
+                "10.0.0.1",
+                NodeState::Down,
+                0,
+                [make_device(11, 9001, DeviceClass::Nvme, DeviceState::Degraded)],
+            )],
+        );
+
+        let err = collect_pool_snode_addrs(&map, 1).unwrap_err();
+        assert!(err.contains("Down"), "unexpected error: {err}");
     }
 }

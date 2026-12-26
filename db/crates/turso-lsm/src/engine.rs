@@ -1117,6 +1117,24 @@ impl LaneRowEngine {
         })
     }
 
+    /// Replace only the persisted `LsmManifest` while preserving live active and
+    /// frozen memtables, extra-CF memtables, uncommitted overlay, memtable byte
+    /// accounting, and any attached shared block cache.
+    pub fn replace_manifest_preserve_memtables(&self, manifest: LsmManifest) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            let new_ids: std::collections::HashSet<u128> =
+                manifest.all_live_chunk_ids_128().into_iter().collect();
+            let obsolete: Vec<morze_lsm::SstMeta> = s
+                .lsm
+                .manifest()
+                .iter_all_ssts()
+                .filter(|m| !new_ids.contains(&m.chunk_id_128()))
+                .cloned()
+                .collect();
+            s.lsm.commit_compaction_cf(0, manifest, &obsolete);
+        })
+    }
+
     /// Estimated bytes written to active/frozen memtables since the last
     /// manifest install. (`morze_lsm::LsmEngine` does not expose per-CF
     /// memtable byte counters directly, so this is tracked per CF in

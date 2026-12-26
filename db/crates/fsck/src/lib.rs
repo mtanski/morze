@@ -1,7 +1,12 @@
 //! Cluster consistency checker and age-guarded orphan chunk reaper for `morzedb`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morze_log::decode_manifest;
 use morze_lsm::{LsmManifest, ValueEntry};
@@ -9,7 +14,7 @@ use morzedb_mdnode::meta::{
     decode_log_manifest_pointer, decode_shard_record, decode_shared_sst_ref_record,
     read_sst_entries, RootMetaPointer, CF_LOG_MANIFESTS, CF_SHARDS, CF_SHARED_SST_REFS,
 };
-use morzedb_mdnode::{ClusterMetaStore, ShardRecord, ShardZero, TempPinTable};
+use morzedb_mdnode::{ClusterMetaStore, RealClusterStore, ShardRecord, ShardZero, TempPinTable};
 use serde::{Deserialize, Serialize};
 
 /// Consistency issue discovered while auditing a `morzedb` cluster.
@@ -180,6 +185,246 @@ impl ChunkInventory for InMemoryChunkInventory {
             .lock()
             .expect("inventory lock poisoned")
             .push(chunk_id);
+        Ok(())
+    }
+}
+
+/// Backend operations used by [`SnodeChunkInventory`] to list and delete pool chunks.
+pub trait PoolChunkBackend {
+    /// List every chunk ID currently present in the pool (sorted, deduplicated).
+    /// Must fail closed if any active storage node cannot be queried.
+    fn list_all_pool_chunks(&self) -> Result<Vec<u128>, String>;
+
+    /// Delete the specified chunk from storage.
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String>;
+}
+
+impl PoolChunkBackend for RealClusterStore {
+    fn list_all_pool_chunks(&self) -> Result<Vec<u128>, String> {
+        RealClusterStore::list_all_pool_chunks(self)
+    }
+
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        ClusterMetaStore::delete_chunk(self, chunk_id)
+    }
+}
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+}
+
+fn parse_chunk_id_key(raw: &str) -> Result<u128, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u128::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex chunk id key '{raw}' in seen-state: {e}"))
+    } else {
+        trimmed
+            .parse::<u128>()
+            .map_err(|e| format!("invalid chunk id key '{raw}' in seen-state: {e}"))
+    }
+}
+
+fn load_seen_state(path: &Path) -> Result<BTreeMap<u128, u64>, String> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read seen-state '{}': {e}", path.display()))?;
+    let raw: BTreeMap<String, u64> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("corrupt seen-state '{}': {e}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for (k, ts) in raw {
+        if ts == u64::MAX {
+            return Err(format!(
+                "corrupt seen-state '{}': invalid first_seen timestamp u64::MAX for key '{k}'",
+                path.display()
+            ));
+        }
+        let cid = parse_chunk_id_key(&k)?;
+        if out.insert(cid, ts).is_some() {
+            return Err(format!(
+                "corrupt seen-state '{}': duplicate chunk id {cid:#x} (key '{k}')",
+                path.display()
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn persist_seen_state(path: &Path, seen: &BTreeMap<u128, u64>) -> Result<(), String> {
+    let encoded_map: BTreeMap<String, u64> = seen
+        .iter()
+        .map(|(&cid, &ts)| (format!("{cid:#034x}"), ts))
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&encoded_map)
+        .map_err(|e| format!("failed to serialize seen-state '{}': {e}", path.display()))?;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create seen-state parent directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("seen-state.json");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create temporary seen-state '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+        f.write_all(&bytes).map_err(|e| {
+            format!(
+                "failed to write temporary seen-state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        f.sync_all().map_err(|e| {
+            format!(
+                "failed to sync temporary seen-state '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        drop(f);
+        fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "failed to atomically replace seen-state '{}': {e}",
+                path.display()
+            )
+        })?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+struct SeenState {
+    seen: BTreeMap<u128, u64>,
+    snapshot: Vec<(u128, u64)>,
+}
+
+/// Live `snode` [`ChunkInventory`] backed by a persistent first-seen timestamp file.
+///
+/// Newly discovered chunks are recorded with `first_seen = now_secs` (age `0`) so they
+/// can only be reaped after genuinely surviving at least `min_age_secs` across scans.
+/// Call [`Self::refresh`] before [`audit_cluster`] so listing or state persistence errors
+/// fail closed before any deletion can occur.
+pub struct SnodeChunkInventory<'a, B: PoolChunkBackend = RealClusterStore> {
+    backend: &'a B,
+    seen_state_path: PathBuf,
+    now_secs: u64,
+    state: Mutex<SeenState>,
+}
+
+impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
+    /// Load or initialize persistent seen-state using the current unix epoch timestamp.
+    pub fn new(backend: &'a B, seen_state_path: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::with_now_secs(backend, seen_state_path, current_unix_secs())
+    }
+
+    /// Load or initialize persistent seen-state using an explicit unix epoch timestamp.
+    pub fn with_now_secs(
+        backend: &'a B,
+        seen_state_path: impl Into<PathBuf>,
+        now_secs: u64,
+    ) -> Result<Self, String> {
+        if now_secs == u64::MAX {
+            return Err("invalid now_secs timestamp: u64::MAX".to_string());
+        }
+        let path = seen_state_path.into();
+        let seen = load_seen_state(&path)?;
+        Ok(Self {
+            backend,
+            seen_state_path: path,
+            now_secs,
+            state: Mutex::new(SeenState {
+                seen,
+                snapshot: Vec::new(),
+            }),
+        })
+    }
+
+    /// Query the live pool chunk listing, update first-seen timestamps, prune disappeared
+    /// chunk IDs, atomically persist the seen-state file, and cache the snapshot for
+    /// [`ChunkInventory::list_chunks_with_age`].
+    pub fn refresh(&self) -> Result<Vec<(u128, u64)>, String> {
+        let live_ids = self.backend.list_all_pool_chunks()?;
+        let live_set: BTreeSet<u128> = live_ids.into_iter().collect();
+
+        let mut st = self.state.lock().expect("seen-state lock poisoned");
+        let mut new_seen: BTreeMap<u128, u64> = BTreeMap::new();
+        let mut snapshot: Vec<(u128, u64)> = Vec::with_capacity(live_set.len());
+
+        for cid in live_set {
+            let first_seen = st.seen.get(&cid).copied().unwrap_or(self.now_secs);
+            new_seen.insert(cid, first_seen);
+            snapshot.push((cid, self.now_secs.saturating_sub(first_seen)));
+        }
+
+        persist_seen_state(&self.seen_state_path, &new_seen)?;
+        st.seen = new_seen;
+        st.snapshot = snapshot.clone();
+        Ok(snapshot)
+    }
+
+    /// Return a copy of the currently tracked `chunk_id -> first_seen_secs` map.
+    pub fn seen_map(&self) -> BTreeMap<u128, u64> {
+        self.state
+            .lock()
+            .expect("seen-state lock poisoned")
+            .seen
+            .clone()
+    }
+}
+
+impl<B: PoolChunkBackend> ChunkInventory for SnodeChunkInventory<'_, B> {
+    fn list_chunks_with_age(&self) -> Vec<(u128, u64)> {
+        self.state
+            .lock()
+            .expect("seen-state lock poisoned")
+            .snapshot
+            .clone()
+    }
+
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        self.backend.delete_chunk(chunk_id)?;
+        let mut st = self.state.lock().expect("seen-state lock poisoned");
+        let mut next_seen = st.seen.clone();
+        next_seen.remove(&chunk_id);
+        persist_seen_state(&self.seen_state_path, &next_seen)?;
+        st.seen = next_seen;
+        st.snapshot.retain(|(cid, _)| *cid != chunk_id);
         Ok(())
     }
 }

@@ -1,9 +1,13 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use morze_cnode_client::CnodeClient;
+use morze_cnode_proto::wire::AnchorPeer;
 use morzedb_proto::{
     BatchStmt, BatchStmtResult, KvPair, OutboxWatermark, RpcRequest, RpcResponse, SavepointOp,
     ShardRouteInfo, SqlValue, MAX_ROWS_PER_PAGE,
@@ -12,7 +16,39 @@ use morzedb_proto::{
 use crate::error::MorzeDbError;
 use crate::router::ShardRouter;
 use crate::transport::{ClusterHealth, RpcTransport, TcpTransport};
-use crate::types::{FromRow, Row};
+use crate::types::{encode_partition_key, FromRow, Row};
+
+const MAX_TENANT_ID_LEN: usize = 128;
+
+fn validate_tenant_id(tenant_id: &str) -> Result<(), MorzeDbError> {
+    if tenant_id.is_empty() {
+        return Err(MorzeDbError::InvalidArgument(
+            "tenant_id must not be empty".to_string(),
+        ));
+    }
+    if tenant_id.len() > MAX_TENANT_ID_LEN {
+        return Err(MorzeDbError::InvalidArgument(format!(
+            "tenant_id length {} exceeds max {MAX_TENANT_ID_LEN}",
+            tenant_id.len()
+        )));
+    }
+    if !tenant_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MorzeDbError::InvalidArgument(format!(
+            "invalid tenant_id '{tenant_id}': only ASCII alphanumeric, '-', and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64
+}
 
 /// Result returned by `PartitionHandle::exec_batch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +148,128 @@ impl MorzeDb {
         Self::with_transport(config, transport)
     }
 
+    /// Discovers live `mdnode` anchors from a `cnode` cluster for `tenant_id`
+    /// (`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/mdnode/`),
+    /// merges them into `cfg.anchor_addrs` (with the `shard0` owner first), and
+    /// connects via [`Self::connect`].
+    ///
+    /// Lease liveness is checked against the local wall clock (`lease_until_ms > now`),
+    /// so client and cluster clocks should be kept reasonably synchronized (e.g. via NTP).
+    pub fn connect_via_cnode_anchor(
+        peers: Vec<AnchorPeer>,
+        tenant_id: &str,
+        mut cfg: ClientConfig,
+    ) -> Result<Self, MorzeDbError> {
+        validate_tenant_id(tenant_id)?;
+        if peers.is_empty() {
+            return Err(MorzeDbError::InvalidArgument(
+                "cnode anchor peers must not be empty".to_string(),
+            ));
+        }
+
+        let mut addrs = Vec::with_capacity(peers.len());
+        let mut seen_ids = BTreeSet::new();
+        for peer in &peers {
+            if peer.id == 0 {
+                return Err(MorzeDbError::InvalidArgument(
+                    "cnode AnchorPeer id must be > 0".to_string(),
+                ));
+            }
+            if !seen_ids.insert(peer.id) {
+                return Err(MorzeDbError::InvalidArgument(format!(
+                    "duplicate cnode AnchorPeer id {}",
+                    peer.id
+                )));
+            }
+            let addr: SocketAddr = peer.addr.parse().map_err(|e| {
+                MorzeDbError::InvalidArgument(format!(
+                    "invalid cnode AnchorPeer addr '{}': {e}",
+                    peer.addr
+                ))
+            })?;
+            addrs.push(addr);
+        }
+
+        let mut cnode = CnodeClient::from_peers(addrs)
+            .map_err(|e| MorzeDbError::Cluster(format!("failed to connect to cnode: {e}")))?;
+
+        let now = wall_now_ms();
+        let mut discovered: Vec<String> = Vec::new();
+        let mut seen_addrs: BTreeSet<String> = BTreeSet::new();
+        let mut expired_count: usize = 0;
+
+        // Check shard0 leader lease first so its owner is placed at index 0.
+        let shard0_lkey = format!("morzedb/{tenant_id}/lease/shard0");
+        let shard0_akey = format!("morzedb/{tenant_id}/lease/shard0/addr");
+        if let Ok(Some(rec)) = cnode.lease_get(&shard0_lkey) {
+            if rec.owner.is_some() {
+                if rec.lease_until_ms > now {
+                    if let Ok(Some(entry)) = cnode.kv_get(&shard0_akey) {
+                        if let Ok(addr_str) = String::from_utf8(entry.value) {
+                            let trimmed = addr_str.trim();
+                            if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
+                                discovered.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    expired_count += 1;
+                }
+            }
+        }
+
+        // List all live host leases under morzedb/<tenant_id>/lease/mdnode/.
+        let prefix = format!("morzedb/{tenant_id}/lease/mdnode/");
+        let records = cnode.lease_list(&prefix).map_err(|e| {
+            MorzeDbError::Cluster(format!("failed to list mdnode leases from cnode: {e}"))
+        })?;
+        for (key, rec) in records {
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(node_id) = suffix.parse::<u64>() else {
+                continue;
+            };
+            if rec.owner.is_none() {
+                continue;
+            }
+            if rec.lease_until_ms <= now {
+                expired_count += 1;
+                continue;
+            }
+            let akey = format!("morzedb/{tenant_id}/lease/mdnode/{node_id}/addr");
+            if let Ok(Some(entry)) = cnode.kv_get(&akey) {
+                if let Ok(addr_str) = String::from_utf8(entry.value) {
+                    let trimmed = addr_str.trim();
+                    if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
+                        discovered.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        if discovered.is_empty() {
+            let msg = if expired_count > 0 {
+                format!(
+                    "no live mdnode anchors found in cnode for tenant '{tenant_id}' (skipped {expired_count} expired leases; verify client clock sync)"
+                )
+            } else {
+                format!("no live mdnode anchors found in cnode for tenant '{tenant_id}'")
+            };
+            return Err(MorzeDbError::Cluster(msg));
+        }
+
+        // Append any caller-supplied anchors that were not already discovered.
+        for addr in cfg.anchor_addrs {
+            let trimmed = addr.trim();
+            if !trimmed.is_empty() && seen_addrs.insert(trimmed.to_string()) {
+                discovered.push(trimmed.to_string());
+            }
+        }
+        cfg.anchor_addrs = discovered;
+        Self::connect(cfg)
+    }
+
     /// Creates a client backed by a caller-supplied `RpcTransport`.
     pub fn with_transport(
         config: ClientConfig,
@@ -160,9 +318,12 @@ impl MorzeDb {
                 route_epoch: route.route_epoch,
                 ttl_ms,
             };
-            let resp = self
-                .transport
-                .call(&route.owner_addr, &req, self.config.request_timeout)?;
+            let resp = self.transport.call_lane(
+                &route.owner_addr,
+                route.owner_lane,
+                &req,
+                self.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::TxBegin {
                     tx_id,
@@ -179,6 +340,7 @@ impl MorzeDb {
             db: self,
             shard_id: route.shard_id,
             owner_addr: route.owner_addr,
+            owner_lane: route.owner_lane,
             tx_id,
             expires_at_ms,
             finished: false,
@@ -190,8 +352,23 @@ impl MorzeDb {
         PartitionHandle {
             db: self,
             group,
-            key,
+            key: Cow::Borrowed(key),
         }
+    }
+
+    /// Returns a handle scoped to the shard owning `(group, values)`, encoding
+    /// `values` with the exact ascending memcomparable format used by `morzedb`.
+    pub fn partition_typed<'a>(
+        &'a self,
+        group: &'a str,
+        values: &[SqlValue],
+    ) -> Result<PartitionHandle<'a>, MorzeDbError> {
+        let key = encode_partition_key(values)?;
+        Ok(PartitionHandle {
+            db: self,
+            group,
+            key: Cow::Owned(key),
+        })
     }
 
     /// Prepares a SQL statement handle for reuse on partition handles.
@@ -358,7 +535,7 @@ impl MorzeDb {
         let mut out = Vec::new();
         loop {
             let (cols, rows, next_cursor, has_more) = self.retry_with_refresh(|| {
-                let (addr, route_epoch) = self.resolve_shard0_target()?;
+                let (addr, route_epoch, owner_lane) = self.resolve_shard0_target()?;
                 let req = RpcRequest::Query {
                     shard_id: 0,
                     route_epoch,
@@ -367,9 +544,12 @@ impl MorzeDb {
                     limit: MAX_ROWS_PER_PAGE as u32,
                     cursor: cursor.clone(),
                 };
-                let resp = self
-                    .transport
-                    .call(&addr, &req, self.config.request_timeout)?;
+                let resp = self.transport.call_lane(
+                    &addr,
+                    owner_lane,
+                    &req,
+                    self.config.request_timeout,
+                )?;
                 match resp {
                     RpcResponse::Query {
                         columns,
@@ -395,7 +575,7 @@ impl MorzeDb {
     /// Returns the DDL / description text for a named table group if it exists.
     pub fn describe_table_group(&self, name: &str) -> Result<Option<String>, MorzeDbError> {
         let (cols, rows) = self.retry_with_refresh(|| {
-            let (addr, route_epoch) = self.resolve_shard0_target()?;
+            let (addr, route_epoch, owner_lane) = self.resolve_shard0_target()?;
             let req = RpcRequest::Query {
                 shard_id: 0,
                 route_epoch,
@@ -404,9 +584,12 @@ impl MorzeDb {
                 limit: 1,
                 cursor: Vec::new(),
             };
-            let resp = self
-                .transport
-                .call(&addr, &req, self.config.request_timeout)?;
+            let resp = self.transport.call_lane(
+                &addr,
+                owner_lane,
+                &req,
+                self.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::Query { columns, rows, .. } => Ok((columns, rows)),
                 RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
@@ -447,13 +630,18 @@ impl MorzeDb {
     ) -> Result<(u64, u64, u64), MorzeDbError> {
         let request_id = self.alloc_request_id();
         self.retry_with_refresh(|| {
-            let addr = self.resolve_shard_addr(shard_id)?;
+            let (addr, owner_lane) = self.resolve_shard_target(shard_id)?;
             let req = RpcRequest::Split {
                 shard_id,
                 split_key: split_key.to_vec(),
                 request_id,
             };
-            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            let resp = self.transport.call_lane(
+                &addr,
+                owner_lane,
+                &req,
+                self.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::Split {
                     left_shard_id,
@@ -488,14 +676,19 @@ impl MorzeDb {
         force_rewrite_clamped: bool,
     ) -> Result<CompactResult, MorzeDbError> {
         self.retry_with_refresh(|| {
-            let addr = self.resolve_shard_addr(shard_id)?;
+            let (addr, owner_lane) = self.resolve_shard_target(shard_id)?;
             let req = RpcRequest::Compact {
                 shard_id,
                 cf_id,
                 force_rewrite_clamped,
                 major,
             };
-            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            let resp = self.transport.call_lane(
+                &addr,
+                owner_lane,
+                &req,
+                self.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::Compact {
                     files_compacted,
@@ -519,9 +712,14 @@ impl MorzeDb {
         limit: u32,
     ) -> Result<QueryOutboxResult, MorzeDbError> {
         self.retry_with_refresh(|| {
-            let addr = self.resolve_shard_addr(shard_id)?;
+            let (addr, owner_lane) = self.resolve_shard_target(shard_id)?;
             let req = RpcRequest::QueryOutbox { shard_id, limit };
-            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            let resp = self.transport.call_lane(
+                &addr,
+                owner_lane,
+                &req,
+                self.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::QueryOutbox {
                     pending_count,
@@ -634,32 +832,32 @@ impl MorzeDb {
             })
     }
 
-    fn resolve_shard0_target(&self) -> Result<(String, u64), MorzeDbError> {
+    fn resolve_shard0_target(&self) -> Result<(String, u64, u16), MorzeDbError> {
         if let Some(route) = self.router.resolve_shard(0) {
-            return Ok((route.owner_addr, route.route_epoch));
+            return Ok((route.owner_addr, route.route_epoch, route.owner_lane));
         }
         if !self.config.anchor_addrs.is_empty() {
             let _ = self.router.refresh();
             if let Some(route) = self.router.resolve_shard(0) {
-                return Ok((route.owner_addr, route.route_epoch));
+                return Ok((route.owner_addr, route.route_epoch, route.owner_lane));
             }
-            return Ok((self.config.anchor_addrs[0].clone(), 0));
+            return Ok((self.config.anchor_addrs[0].clone(), 0, 0));
         }
         Err(MorzeDbError::Cluster(
             "no anchor addresses configured".to_string(),
         ))
     }
 
-    fn resolve_shard_addr(&self, shard_id: u64) -> Result<String, MorzeDbError> {
+    fn resolve_shard_target(&self, shard_id: u64) -> Result<(String, u16), MorzeDbError> {
         if let Some(route) = self.router.resolve_shard(shard_id) {
-            return Ok(route.owner_addr);
+            return Ok((route.owner_addr, route.owner_lane));
         }
         if !self.config.anchor_addrs.is_empty() {
             let _ = self.router.refresh();
             if let Some(route) = self.router.resolve_shard(shard_id) {
-                return Ok(route.owner_addr);
+                return Ok((route.owner_addr, route.owner_lane));
             }
-            return Ok(self.config.anchor_addrs[0].clone());
+            return Ok((self.config.anchor_addrs[0].clone(), 0));
         }
         Err(MorzeDbError::Cluster(format!(
             "no route for shard_id={shard_id}"
@@ -745,7 +943,7 @@ impl MorzeDb {
 pub struct PartitionHandle<'a> {
     db: &'a MorzeDb,
     group: &'a str,
-    key: &'a [u8],
+    key: Cow<'a, [u8]>,
 }
 
 impl<'a> PartitionHandle<'a> {
@@ -753,7 +951,7 @@ impl<'a> PartitionHandle<'a> {
     pub fn owner_lane(&self) -> Option<u16> {
         self.db
             .router
-            .resolve_key(self.group, self.key)
+            .resolve_key(self.group, self.key.as_ref())
             .map(|r| r.owner_lane)
     }
 
@@ -761,7 +959,9 @@ impl<'a> PartitionHandle<'a> {
     pub fn exec(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64, MorzeDbError> {
         let request_id = self.db.alloc_request_id();
         self.db.retry_with_refresh(|| {
-            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let route = self
+                .db
+                .resolve_route_with_refresh(self.group, self.key.as_ref())?;
             let req = RpcRequest::Exec {
                 shard_id: route.shard_id,
                 route_epoch: route.route_epoch,
@@ -769,10 +969,12 @@ impl<'a> PartitionHandle<'a> {
                 sql: sql.to_string(),
                 params: params.clone(),
             };
-            let resp =
-                self.db
-                    .transport
-                    .call(&route.owner_addr, &req, self.db.config.request_timeout)?;
+            let resp = self.db.transport.call_lane(
+                &route.owner_addr,
+                route.owner_lane,
+                &req,
+                self.db.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::Exec { rows_affected, .. } => Ok(rows_affected),
                 RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
@@ -789,7 +991,9 @@ impl<'a> PartitionHandle<'a> {
         let mut out = Vec::new();
         loop {
             let (cols, rows, next_cursor, has_more) = self.db.retry_with_refresh(|| {
-                let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+                let route = self
+                    .db
+                    .resolve_route_with_refresh(self.group, self.key.as_ref())?;
                 let req = RpcRequest::Query {
                     shard_id: route.shard_id,
                     route_epoch: route.route_epoch,
@@ -798,8 +1002,9 @@ impl<'a> PartitionHandle<'a> {
                     limit: MAX_ROWS_PER_PAGE as u32,
                     cursor: cursor.clone(),
                 };
-                let resp = self.db.transport.call(
+                let resp = self.db.transport.call_lane(
                     &route.owner_addr,
+                    route.owner_lane,
                     &req,
                     self.db.config.request_timeout,
                 )?;
@@ -905,17 +1110,21 @@ impl<'a> PartitionHandle<'a> {
             .map(|(sql, params)| BatchStmt { sql, params })
             .collect();
         self.db.retry_with_refresh(|| {
-            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let route = self
+                .db
+                .resolve_route_with_refresh(self.group, self.key.as_ref())?;
             let req = RpcRequest::ExecBatch {
                 shard_id: route.shard_id,
                 route_epoch: route.route_epoch,
                 request_id,
                 statements: statements.clone(),
             };
-            let resp =
-                self.db
-                    .transport
-                    .call(&route.owner_addr, &req, self.db.config.request_timeout)?;
+            let resp = self.db.transport.call_lane(
+                &route.owner_addr,
+                route.owner_lane,
+                &req,
+                self.db.config.request_timeout,
+            )?;
             match resp {
                 RpcResponse::ExecBatch { results, tx_seq } => {
                     Ok(ExecBatchResult { results, tx_seq })
@@ -932,6 +1141,8 @@ impl<'a> PartitionHandle<'a> {
     /// idempotently on stale routes, splits, lease loss, or transient I/O.
     ///
     /// Pure-write batches are sent in a single `ExecBatch` round-trip.
+    /// For read-modify-write closures that inspect query rows before deciding
+    /// subsequent writes, use [`Self::tx_rmw`].
     pub fn tx<F, R>(&self, mut f: F) -> Result<R, MorzeDbError>
     where
         F: FnMut(&mut TxBatch) -> Result<R, MorzeDbError>,
@@ -956,14 +1167,17 @@ impl<'a> PartitionHandle<'a> {
         let ttl_ms = self.db.config.request_timeout.as_millis().max(1000) as u64;
 
         self.db.retry_with_refresh(|| {
-            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let route = self
+                .db
+                .resolve_route_with_refresh(self.group, self.key.as_ref())?;
             let begin_req = RpcRequest::TxBegin {
                 shard_id: route.shard_id,
                 route_epoch: route.route_epoch,
                 ttl_ms,
             };
-            let begin_resp = self.db.transport.call(
+            let begin_resp = self.db.transport.call_lane(
                 &route.owner_addr,
+                route.owner_lane,
                 &begin_req,
                 self.db.config.request_timeout,
             )?;
@@ -985,16 +1199,18 @@ impl<'a> PartitionHandle<'a> {
                     params: op.params.clone(),
                     savepoint_op: SavepointOp::None,
                 };
-                let step_resp = self.db.transport.call(
+                let step_resp = self.db.transport.call_lane(
                     &route.owner_addr,
+                    route.owner_lane,
                     &step_req,
                     self.db.config.request_timeout,
                 );
                 match step_resp {
                     Ok(RpcResponse::TxStep { .. }) => {}
                     Ok(RpcResponse::Error(payload)) => {
-                        let _ = self.db.transport.call(
+                        let _ = self.db.transport.call_lane(
                             &route.owner_addr,
+                            route.owner_lane,
                             &RpcRequest::TxRollback {
                                 shard_id: route.shard_id,
                                 tx_id,
@@ -1004,8 +1220,9 @@ impl<'a> PartitionHandle<'a> {
                         return Err(MorzeDbError::from_rpc_error(payload));
                     }
                     Ok(other) => {
-                        let _ = self.db.transport.call(
+                        let _ = self.db.transport.call_lane(
                             &route.owner_addr,
+                            route.owner_lane,
                             &RpcRequest::TxRollback {
                                 shard_id: route.shard_id,
                                 tx_id,
@@ -1017,8 +1234,9 @@ impl<'a> PartitionHandle<'a> {
                         )));
                     }
                     Err(err) => {
-                        let _ = self.db.transport.call(
+                        let _ = self.db.transport.call_lane(
                             &route.owner_addr,
+                            route.owner_lane,
                             &RpcRequest::TxRollback {
                                 shard_id: route.shard_id,
                                 tx_id,
@@ -1035,8 +1253,9 @@ impl<'a> PartitionHandle<'a> {
                 tx_id,
                 request_id: commit_request_id,
             };
-            let commit_resp = self.db.transport.call(
+            let commit_resp = self.db.transport.call_lane(
                 &route.owner_addr,
+                route.owner_lane,
                 &commit_req,
                 self.db.config.request_timeout,
             )?;
@@ -1052,9 +1271,92 @@ impl<'a> PartitionHandle<'a> {
         Ok(result)
     }
 
+    /// Runs a read-modify-write interactive transaction with access to query rows
+    /// inside the closure.
+    ///
+    /// On `Ok(val)`, commits the transaction and returns `val`. On `Err(err)`,
+    /// rolls back cleanly.
+    ///
+    /// **Retry semantics:** The closure `f` may execute multiple times when
+    /// `begin_tx` or a step fails with a retryable pre-commit error, or when
+    /// `commit()` receives an explicit pre-commit server rejection
+    /// (`NotOwner`, `StaleEpoch`, `LeaseLost`, `ShardSplitting`, `TxExpired`,
+    /// or `Overloaded`). Keep external side effects out of `f`.
+    ///
+    /// If `commit()` fails with an ambiguous transport or timeout error (where
+    /// the server may already have committed), `tx_rmw` returns that error
+    /// immediately instead of retrying `f`.
+    pub fn tx_rmw<F, R>(&self, mut f: F) -> Result<R, MorzeDbError>
+    where
+        F: FnMut(&mut InteractiveTx<'_>) -> Result<R, MorzeDbError>,
+    {
+        let ttl = self.db.config.request_timeout.max(Duration::from_secs(1));
+        let mut attempt = 0usize;
+        loop {
+            let mut tx = match self.begin_tx(ttl) {
+                Ok(tx) => tx,
+                Err(err) => {
+                    let retryable =
+                        err.is_retryable() || matches!(err, MorzeDbError::Overloaded(_));
+                    if !retryable || attempt >= self.db.config.max_retries {
+                        return Err(err);
+                    }
+                    if err.needs_route_refresh() && !self.db.config.anchor_addrs.is_empty() {
+                        let _ = self.db.router.refresh();
+                    }
+                    let delay = self.db.backoff_delay(attempt);
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            };
+
+            match f(&mut tx) {
+                Ok(val) => match tx.commit() {
+                    Ok(_) => return Ok(val),
+                    Err(err) => {
+                        let retryable = is_retryable_commit_rejection(&err);
+                        if !retryable || attempt >= self.db.config.max_retries {
+                            return Err(err);
+                        }
+                        if err.needs_route_refresh() && !self.db.config.anchor_addrs.is_empty() {
+                            let _ = self.db.router.refresh();
+                        }
+                        let delay = self.db.backoff_delay(attempt);
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                        attempt += 1;
+                    }
+                },
+                Err(err) => {
+                    let _ = tx.rollback_with_timeout(self.db.tx_fast_rollback_timeout());
+                    let retryable = err.is_retryable()
+                        || matches!(
+                            err,
+                            MorzeDbError::Overloaded(_) | MorzeDbError::TxExpired(_)
+                        );
+                    if !retryable || attempt >= self.db.config.max_retries {
+                        return Err(err);
+                    }
+                    if err.needs_route_refresh() && !self.db.config.anchor_addrs.is_empty() {
+                        let _ = self.db.router.refresh();
+                    }
+                    let delay = self.db.backoff_delay(attempt);
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     /// Begins an interactive single-shard transaction with rollback-on-drop.
     pub fn begin_tx(&self, ttl: Duration) -> Result<InteractiveTx<'a>, MorzeDbError> {
-        self.db.begin_tx(self.group, self.key, ttl)
+        self.db.begin_tx(self.group, self.key.as_ref(), ttl)
     }
 }
 
@@ -1103,6 +1405,7 @@ pub struct InteractiveTx<'a> {
     db: &'a MorzeDb,
     shard_id: u64,
     owner_addr: String,
+    owner_lane: u16,
     tx_id: u64,
     expires_at_ms: u64,
     finished: bool,
@@ -1115,6 +1418,10 @@ impl<'a> InteractiveTx<'a> {
 
     pub fn shard_id(&self) -> u64 {
         self.shard_id
+    }
+
+    pub fn owner_lane(&self) -> u16 {
+        self.owner_lane
     }
 
     pub fn expires_at_ms(&self) -> u64 {
@@ -1131,6 +1438,44 @@ impl<'a> InteractiveTx<'a> {
     pub fn query(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>, MorzeDbError> {
         let (_, rows) = self.step(sql, params, SavepointOp::None)?;
         Ok(rows)
+    }
+
+    /// Executes a query statement within this transaction and converts each row via `FromRow`.
+    pub fn query_as<T: FromRow>(
+        &mut self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<T>, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        rows.iter().map(T::from_row).collect()
+    }
+
+    /// Executes a query statement within this transaction expecting exactly one row.
+    pub fn query_one<T: FromRow>(
+        &mut self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<T, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        match rows.as_slice() {
+            [] => Err(MorzeDbError::NoRows),
+            [row] => T::from_row(row),
+            _ => Err(MorzeDbError::TooManyRows),
+        }
+    }
+
+    /// Executes a query statement within this transaction expecting zero or one row.
+    pub fn query_opt<T: FromRow>(
+        &mut self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Option<T>, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => T::from_row(row).map(Some),
+            _ => Err(MorzeDbError::TooManyRows),
+        }
     }
 
     /// Creates a named savepoint within this transaction.
@@ -1170,10 +1515,12 @@ impl<'a> InteractiveTx<'a> {
             tx_id: self.tx_id,
             request_id,
         };
-        let resp =
-            self.db
-                .transport
-                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+        let resp = self.db.transport.call_lane(
+            &self.owner_addr,
+            self.owner_lane,
+            &req,
+            self.db.config.request_timeout,
+        )?;
         match resp {
             RpcResponse::TxCommit { committed_seq } => Ok(committed_seq),
             RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
@@ -1184,7 +1531,12 @@ impl<'a> InteractiveTx<'a> {
     }
 
     /// Explicitly rolls back the transaction.
-    pub fn rollback(mut self) -> Result<(), MorzeDbError> {
+    pub fn rollback(self) -> Result<(), MorzeDbError> {
+        let timeout = self.db.config.request_timeout;
+        self.rollback_with_timeout(timeout)
+    }
+
+    fn rollback_with_timeout(mut self, timeout: Duration) -> Result<(), MorzeDbError> {
         self.finished = true;
         let req = RpcRequest::TxRollback {
             shard_id: self.shard_id,
@@ -1193,7 +1545,7 @@ impl<'a> InteractiveTx<'a> {
         let resp =
             self.db
                 .transport
-                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+                .call_lane(&self.owner_addr, self.owner_lane, &req, timeout)?;
         match resp {
             RpcResponse::TxRollback => Ok(()),
             RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
@@ -1216,10 +1568,12 @@ impl<'a> InteractiveTx<'a> {
             params,
             savepoint_op,
         };
-        let resp =
-            self.db
-                .transport
-                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+        let resp = self.db.transport.call_lane(
+            &self.owner_addr,
+            self.owner_lane,
+            &req,
+            self.db.config.request_timeout,
+        )?;
         match resp {
             RpcResponse::TxStep {
                 rows_affected,
@@ -1241,12 +1595,29 @@ impl Drop for InteractiveTx<'_> {
                 shard_id: self.shard_id,
                 tx_id: self.tx_id,
             };
-            let _ = self
-                .db
-                .transport
-                .call(&self.owner_addr, &req, self.db.config.request_timeout);
+            let _ = self.db.transport.call_lane(
+                &self.owner_addr,
+                self.owner_lane,
+                &req,
+                self.db.tx_fast_rollback_timeout(),
+            );
         }
     }
+}
+
+/// Returns `true` only for explicit server-side rejections on `TxCommit` that
+/// prove the transaction was not committed. Ambiguous transport or timeout
+/// errors return `false` so callers do not risk double-executing closures.
+fn is_retryable_commit_rejection(err: &MorzeDbError) -> bool {
+    matches!(
+        err,
+        MorzeDbError::StaleEpoch { .. }
+            | MorzeDbError::NotOwner { .. }
+            | MorzeDbError::LeaseLost(_)
+            | MorzeDbError::ShardSplitting(_)
+            | MorzeDbError::TxExpired(_)
+            | MorzeDbError::Overloaded(_)
+    )
 }
 
 /// Guard for a transaction savepoint. Automatically rolls back to the savepoint
@@ -1317,8 +1688,9 @@ impl RangeScanIter<'_> {
                     high_key: req_high,
                     limit: self.page_size,
                 };
-                let resp = self.db.transport.call(
+                let resp = self.db.transport.call_lane(
                     &route.owner_addr,
+                    route.owner_lane,
                     &req,
                     self.db.config.request_timeout,
                 )?;
@@ -1422,8 +1794,9 @@ impl SkipScanIter<'_> {
                     start_key: self.cursor.clone(),
                     limit: self.remaining,
                 };
-                let resp = self.db.transport.call(
+                let resp = self.db.transport.call_lane(
                     &route.owner_addr,
+                    route.owner_lane,
                     &req,
                     self.db.config.request_timeout,
                 )?;
