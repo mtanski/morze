@@ -1,0 +1,115 @@
+# morzedb Architecture
+
+`morzedb` is a distributed, shared-nothing transactional SQL tablet database
+built on `morze` storage, logging, reactor, metrics, logging, and auth crates.
+
+## Crate Layout
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `morzedb-turso-lsm` | `crates/turso-lsm` | `memcomparable` key codec, `MDBC` v2 WAL framing, MVCC/savepoint overlay, `CursorTrait` adapter over `morze-lsm` |
+| `morzedb-sql` | `crates/sql` | Extended DDL parser, schema catalog, UDFs, `LocalTablet` embedded SQL execution |
+| `morzedb-proto` | `crates/proto` | Bounded Cap'n Proto wire codecs for `proto/morzedb_rpc.capnp` |
+| `morzedb-mdnode` | `crates/mdnode` | Multi-lane server, `Shard 0` catalog, compaction/cleanup, exact-once outbox, host-lease thread |
+| `morzedb-snapshot` | `crates/snapshot` | Pinned immutable snapshots, split planning, direct-to-`snode` SST streaming reads |
+| `morzedb-client` | `crates/client` | Synchronous TCP client, `ShardRouter`, typed params/rows, retries, range/skip scans |
+| `morzedb-cli` | `crates/cli` | Interactive REPL and scriptable CLI (`--local` and `--anchor`) |
+| `morzedb-fsck` | `crates/fsck` | Cluster metadata/manifest integrity auditor and barrier-guarded orphan GC library |
+| `morzedb-bench` | `crates/bench` | Workload generator (`oltp-kv`, `range-scan`, `skip-scan`, `split-under-load`) |
+
+Vendored `turso_core 0.8.4` lives under `vendor/turso_core/` with a minimal
+`RowStorageEngine` hook that routes SQL table and index storage directly to
+`morze-lsm` column families.
+
+## Sans-IO Core vs. `mdnode` Shell
+
+- **Sans-IO core (`morze-lsm`, `morzedb-turso-lsm`, `morzedb-sql`):**
+  Pure state machines for key encoding, commit-batch framing/replay, SST and
+  manifest encoding, k-way merge compaction, and SQL execution. No threads,
+  sockets, or direct disk syscalls.
+- **`mdnode` lane/fiber shell (`morzedb-mdnode`):**
+  Runs shared-nothing lane threads (`mdnode-lane-*`) with pooled
+  `reactor::Fiber` handlers, lane-local route caches invalidated by a
+  generation counter, bounded TCP framing, `(shard_id, request_id)` dedupe,
+  CLOCK idle-shard eviction, short-TTL interactive transactions, and an isolated
+  host-lease renewal thread.
+- Synchronous disk/database calls (`pread64`, `pwrite64`, `fsync`, `fdatasync`)
+  are kept off steady-state lane reactor threads; `scripts/check-hotpath-syscalls.sh`
+  verifies this with `strace`.
+
+## Control Plane: `cnode` Raft Keys
+
+`cnode` Raft stores only minimal cluster topology, host session leases, and
+the root pointer to `Shard 0`. All keys are tenant-namespaced:
+
+- `morzedb/<tenant_id>/root_meta_shard` -- root pointer to `Shard 0`
+- `morzedb/<tenant_id>/lease/mdnode/<node_id>` -- host session lease
+- `morzedb/<tenant_id>/lease/mdnode/<node_id>/addr` -- owner address companion key
+- `morzedb/<tenant_id>/lease/shard0` -- `Shard 0` leader lease
+
+Per-shard routing, manifest pointers, shared SST refcounts, and DDL history
+never live in `cnode` Raft.
+
+## `Shard 0` Metadata Catalog
+
+`Shard 0` (`metadb_meta`) holds:
+
+- `sys_table_groups` -- group ID, name, shard strategy, DDL SQL, schema version
+- `sys_shards` -- shard ID, group ID, `[low_key, high_key)` bounds, owner node/lane/addr,
+  `host_lease_epoch`, `log_manifest_chunk_id`, `manifest_chunk_id`, `manifest_gen`,
+  `route_epoch`, `size_bytes`, `state`
+- `sys_shared_sst_refs` -- refcounts (`2 -> 1 -> 0`) for split-shared SST chunks
+- `sys_ddl_history` -- monotonic DDL sequence and SQL history
+- `log_manifests` -- pointers to each user shard's `LogManifest` (`ShardZeroLogManifestStore`)
+
+`Shard 0` snapshots are persisted as immutable chunks in `ClusterMetaStore`
+and referenced via CAS on `morzedb/<tenant_id>/root_meta_shard`.
+
+## Multi-CF `TABLE GROUP` Co-Location
+
+A `TABLE GROUP` is the unit of sharding, ownership, WAL, and splitting:
+
+- **Inlined (`INTERLEAVE IN PARENT`):** parent, child, and local index rows
+  share a column family and are stored physically adjacent in the same SST block.
+- **Co-located un-inlined (`IN TABLE GROUP`):** separate column families inside
+  the same shard manifest with zero block mixing, correlated zero-copy
+  `SPLIT AT`, shared single-shard ACID WAL, and `O(1)` `DROP TABLE` CF drop.
+- **Single-tablet (`SHARD BY NONE`):** multiple small tables co-located in one
+  unsharded tablet.
+
+## `SPLIT AT` State Machine
+
+Shards split on explicit `SPLIT AT` or when exceeding `split_threshold_bytes`
+using a median split-key selector:
+
+1. Flush pending memtable state and freeze a consistent manifest view.
+2. Create left (`[low_key, split_key)`) and right (`[split_key, high_key)`)
+   sibling manifests sharing immutable SST chunks via `clamp_low` / `clamp_high`
+   and `shared = true` (zero data copy during split).
+3. Record or increment `sys_shared_sst_refs` for shared SST chunks (`2 -> 1 -> 0`
+   as each sibling compacts or rewrites clamped SSTs).
+4. Atomically advance `Shard 0` routing metadata (`route_epoch`) so clients
+   observe the new shard bounds and retry stale-epoch requests cleanly.
+
+## Failover and `OP_POOL_SEAL`
+
+On owner failover, the new owner must seal the old shard WAL/chunk via
+`OP_POOL_SEAL` (`ClusterMetaStore::seal_chunk(chunk_id, epoch)`) to obtain the
+finalized length and fence further writes from the stale owner before replaying
+trailing `MDBC` v2 frames and resuming traffic under a higher lease/route epoch.
+
+## Exact-Once Outbox, `TempPin`, and Global Barrier GC
+
+- **Exact-once `OutboxDrainer`:** cross-shard updates (such as shared SST
+  refcount decrements) are queued per `(source_shard_id, target_shard_id)` in
+  ascending `outbox_seq` order. Source rows with `outbox_seq <= acked_seq` are
+  deleted only after the target shard durably acknowledges the batch. Retries
+  replay retained rows and are deduplicated by the target shard's watermark.
+- **Refcounted `TempPinTable`:** TTL-based pinning protects live snapshot
+  manifests and SST chunks (used by `morzedb-snapshot`) from compaction and
+  orphan GC until released or expired. Capacity is checked atomically before
+  inserting new pins.
+- **Global outbox-barrier GC:** orphan chunk reclamation (`gc_orphans_with_barrier`
+  in `morzedb-fsck`) refuses to delete candidate chunks unless the global outbox
+  is caught up (`OutboxBarrier`), preventing premature deletion of chunks still
+  referenced by in-flight outbox entries.

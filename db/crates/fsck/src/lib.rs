@@ -277,6 +277,41 @@ fn parse_u128_field(val: Option<&Value>) -> Option<u128> {
     serde_json::from_value::<u128>(v.clone()).ok()
 }
 
+/// Accept valid JSON `PersistedShard` snapshots produced by `mdnode` alongside
+/// binary `morze_lsm::LsmManifest` chunks. Rejects truncated/corrupt JSON or
+/// mismatched `shard_id`.
+fn try_parse_mdnode_shard_snapshot(
+    bytes: &[u8],
+    expected_shard_id: u64,
+    referenced_chunks: &mut BTreeSet<u128>,
+) -> bool {
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first != b'{' {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("shard_id").and_then(Value::as_u64) != Some(expected_shard_id) {
+        return false;
+    }
+    if let Some(arr) = obj.get("wal_frame_chunk_ids").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(cid) = parse_u128_field(Some(item)) {
+                if cid != 0 {
+                    referenced_chunks.insert(cid);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Audit cluster metadata, shard coverage, manifests, SST chunks, shared refcounts,
 /// outbox watermarks, and optional orphan chunks.
 pub fn audit_cluster(
@@ -423,12 +458,18 @@ fn audit_cluster_internal(
                             }
                         }
                         Err(err) => {
-                            metadata_incomplete = true;
-                            report.issues.push(FsckIssue::CorruptManifestChunk {
-                                shard_id: rec.shard_id,
-                                chunk_id: rec.manifest_chunk_id,
-                                err: err.to_string(),
-                            });
+                            if !try_parse_mdnode_shard_snapshot(
+                                &bytes,
+                                rec.shard_id,
+                                &mut referenced_chunks,
+                            ) {
+                                metadata_incomplete = true;
+                                report.issues.push(FsckIssue::CorruptManifestChunk {
+                                    shard_id: rec.shard_id,
+                                    chunk_id: rec.manifest_chunk_id,
+                                    err: err.to_string(),
+                                });
+                            }
                         }
                     },
                     Ok(None) => {
@@ -519,6 +560,9 @@ fn audit_cluster_internal(
         let manifest = match LsmManifest::decode(&bytes) {
             Ok(m) => m,
             Err(err) => {
+                if try_parse_mdnode_shard_snapshot(&bytes, rec.shard_id, &mut referenced_chunks) {
+                    continue;
+                }
                 metadata_incomplete = true;
                 report.issues.push(FsckIssue::CorruptManifestChunk {
                     shard_id: rec.shard_id,

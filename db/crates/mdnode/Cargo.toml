@@ -29,3 +29,6 @@ serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 rtrb.workspace = true
+
+[dev-dependencies]
+morzedb-fsck = { path = "../fsck" }

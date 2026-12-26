@@ -3,14 +3,24 @@
 A distributed, shared-nothing transactional SQL tablet database built on
 `morze` storage, logging, and reactor primitives.
 
+## Documentation
+
+- [Architecture](docs/architecture.md) -- crate layout, sans-IO core vs `mdnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox & GC
+- [Storage and Wire Formats](docs/storage-format.md) -- `MZMF` v2 manifest, `MZST` v2 SSTable, `memcomparable` keys, `MDBC` v2 WAL, `morzedb_rpc.capnp`
+- [Client, Snapshot Reader, and CLI](docs/client-and-cli.md) -- `morzedb-client`, `morzedb-snapshot`, `morzedb-cli` options and slash commands
+- [Operations Guide](docs/operations.md) -- `mdnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, syscall gate
+
 ## Architecture
 
 - **Storage engine (`morze-lsm` + `morzedb-turso-lsm`):**
   Pure-Rust `turso_core 0.8.4` wired through a minimal `RowStorageEngine`
   hook to store SQL rows directly in `morze-lsm` column families using
-  `memcomparable` keys (`NULL`, exact `i64`/`f64`, escaped `TEXT`/`NOCASE`,
-  `BLOB`, and `DESC`). Transactions write atomic `MDBC` commit batches to
-  `morze-log` with CRC32 validation before allocation and crash-tail replay.
+  `MZST` v2 SSTables (prefix-delta LEB128, LZ4 block compression, restart
+  points every 16 keys), `MZMF` v2 manifests, and `memcomparable` keys
+  (including compact `i64`/`bool` and `DESC` inversion). Transactions write
+  atomic `MDBC` v2 commit batches to `morze-log` with embedded
+  `request_id`/`tx_seq`/`rows_affected`, CRC32 validation before allocation,
+  and zero-copy crash-tail replay.
 - **Multi-CF table groups (`morzedb-sql`):**
   A `TABLE GROUP` is the unit of sharding, ownership, WAL, and splitting:
   - Inlined (`INTERLEAVE IN PARENT`): parent, child, and local index rows
@@ -20,30 +30,37 @@ A distributed, shared-nothing transactional SQL tablet database built on
     shared single-shard ACID WAL, and `O(1)` `DROP TABLE` CF drop.
   - Single-tablet (`SHARD BY NONE`): multiple small tables in one tablet.
 - **Control & data plane (`morzedb-proto`, `morzedb-mdnode`):**
-  - `cnode` Raft stores only cluster topology, one host session lease per
-    `mdnode`, and the root pointer to `Shard 0`.
+  - `cnode` Raft stores only tenant-namespaced cluster topology, host session
+    leases (`morzedb/<tenant_id>/...`), and the root pointer to `Shard 0`.
   - `Shard 0` holds table groups, shard bounds/owners/epochs, `LogManifest`
     pointers (`ShardZeroLogManifestStore`), and `sys_shared_sst_refs`.
   - `mdnode` runs shared-nothing lanes with pooled `reactor::Fiber` handlers,
-    lane-local route caches invalidated by generation counter, bounded TCP
-    framing (`4 MiB`), `(shard_id, request_id)` dedupe, CLOCK idle-shard
-    eviction, short-TTL interactive transactions, and an isolated host-lease
-    renewal thread.
-- **Dead-data cleanup & exact-once outbox:**
+    `ExecBatch`/`QueryOutbox`/`Drain` RPCs, lane-local route caches invalidated
+    by generation counter, bounded TCP framing, `(shard_id, request_id)` dedupe,
+    CLOCK idle-shard eviction, short-TTL interactive transactions, and an
+    isolated host-lease renewal thread.
+  - Observability and auth via `morze-metrics` (`/metrics`, `/metrics/lanes`,
+    `/healthz`, `/readyz`), `morze-logging` (zero-alloc `rtrb` ring,
+    `POST /debug/log-level`, `/debug/logs`), and `morze-auth`
+    (single-tenant `Principal.tenant_id` check).
+- **Dead-data cleanup, snapshots & exact-once outbox:**
   Streaming `BinaryHeap` k-way merge compaction, tombstone-ratio trigger,
   cold-sibling clamped-SST rewrite, `sys_shared_sst_refs` `2 -> 1 -> 0` GC,
-  `LogWriter::trim_before`, grace-delayed manifest GC, `TempPinTable`, and
-  watermark-deduped `OutboxDrainer`.
+  `LogWriter::trim_before`, grace-delayed manifest GC, `TempPinTable`,
+  watermark-deduped `OutboxDrainer`, and `morzedb-snapshot` direct-to-`snode`
+  pinned SST reads.
 - **Clients & tools:**
   - `morzedb-client`: typed Rust client with `params![]` / `try_params![]`,
-    `ToSql`/`FromSql`/`FromRow`, batched `tx()`, interactive `begin_tx()`
-    with savepoints and rollback-on-drop, delta-synced `ShardRouter`,
-    transparent retries, mid-scan-split-safe `scan_range`/`skip_scan_prefixes`,
-    and admin APIs.
+    `ToSql`/`FromSql`/`FromRow`, `exec_batch`, batched `tx()`, interactive
+    `begin_tx()` with savepoints and rollback-on-drop, delta-synced
+    `ShardRouter`, transparent retries, mid-scan-split-safe
+    `scan_range`/`skip_scan_prefixes`, parallel `fan_out_partitions`, and admin
+    APIs.
   - `morzedb-cli`: interactive REPL and scriptable CLI (`--local` and
-    `--anchor`) with `table|json|csv` output, `\timing`, and slash commands.
+    `--anchor`) with `table|json|csv` output, `\timing`, `\x`, `\i`, and slash
+    commands.
   - `morzedb-fsck`: cluster metadata, manifest CRC, shard coverage, shared
-    refcount, watermark, and age-guarded `--gc-orphans` auditor.
+    refcount, watermark auditor, and library `gc_orphans_with_barrier`.
   - `morzedb-bench`: generic workload generator (`oltp-kv`, `range-scan`,
     `skip-scan`, `split-under-load`).
 
@@ -51,17 +68,20 @@ A distributed, shared-nothing transactional SQL tablet database built on
 
 ```text
 proto/morzedb_rpc.capnp    # Cap'n Proto RPC schema
+docs/                      # Architecture, formats, client/CLI, operations docs
 scripts/capped.sh          # Hard MemoryMax cgroup test/bench wrapper
+scripts/check-hotpath-syscalls.sh # Lane reactor syscall gate
 scripts/gen-capnp.sh       # Cap'n Proto Rust codegen sync script
 vendor/turso_core/         # Vendored turso_core 0.8.4 with RowStorageEngine hook
 crates/
-  turso-lsm/               # memcomparable codec, MDBC WAL, overlay, CursorTrait
+  turso-lsm/               # memcomparable codec, MDBC v2 WAL, overlay, CursorTrait
   sql/                     # Extended DDL parser, catalog, UDFs, LocalTablet
   proto/                   # Bounded Cap'n Proto codecs + drift & fuzz tests
   mdnode/                  # Multi-lane server, cleanup, outbox, chaos tests
+  snapshot/                # Pinned immutable snapshots & direct snode reader
   client/                  # Ergonomic Rust client + live TCP integration tests
   cli/                     # morzedb-cli (--local and --anchor)
-  fsck/                    # morzedb-fsck integrity & orphan GC tool
+  fsck/                    # morzedb-fsck integrity & barrier-GC tool
   bench/                   # morzedb-bench generic workload generator
 ```
 
@@ -134,5 +154,6 @@ Useful REPL slash commands: `\groups`, `\tables`, `\schema [group]`,
 - No online `CREATE INDEX` backfill or online `ALTER TABLE` data rewrites.
 - No shard `MERGE`, automatic shard rebalancing, or follower reads.
 - Native Rust client and CLI only (no PostgreSQL/MySQL wire protocol).
-- No built-in authN/authZ, mTLS, backup/PITR, Prometheus HTTP exporter, or
-  multi-region WAN replication.
+- Single-tenant `Principal.tenant_id` check only; no full multi-tenant RBAC,
+  mTLS, backup/PITR, or multi-region WAN replication.
+- Standalone `morzedb-fsck --gc-orphans` requires a `ChunkInventory` backend.

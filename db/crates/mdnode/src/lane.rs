@@ -902,8 +902,16 @@ impl LaneState {
         let shard_ids: Vec<u64> = st.open_shards.shards.keys().copied().collect();
         let mut drained = 0u32;
         let mut ok = true;
+        if !st.lease_status.is_valid() {
+            return (0, true);
+        }
         let epoch = st.lease_status.epoch();
         for sid in shard_ids {
+            if let Some(rec) = st.shard_zero.get_shard(sid) {
+                if rec.owner_node_id != st.node_id {
+                    continue;
+                }
+            }
             match st.flush_shard(sid) {
                 Ok(()) => {
                     drained = drained.saturating_add(1);
@@ -1488,6 +1496,17 @@ impl LaneInner {
         0x1000_0000_0000_0000_0000_0000_0000_0000u128 | (shard_id as u128)
     }
 
+    fn shard_manifest_chunk_id(shard_id: u64, node_id: u64, manifest_gen: u64) -> u128 {
+        if manifest_gen == 0 {
+            Self::shard_chunk_id(shard_id)
+        } else {
+            0x1100_0000_0000_0000_0000_0000_0000_0000u128
+                | (((shard_id & 0xFFFF_FFFF) as u128) << 88)
+                | (((node_id & 0xFFFF_FFFF) as u128) << 56)
+                | ((manifest_gen & 0x00FF_FFFF_FFFF_FFFF) as u128)
+        }
+    }
+
     fn shard_wal_frame_chunk_id(shard_id: u64, tx_seq: u64) -> u128 {
         0x3000_0000_0000_0000_0000_0000_0000_0000u128
             | (((shard_id & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64)
@@ -1538,7 +1557,12 @@ impl LaneInner {
                 serde_json::to_vec(&snap).map_err(|e| format!("encode shard {shard_id}: {e}"))?;
             (bytes, snap.approx_bytes)
         };
-        let chunk_id = Self::shard_chunk_id(shard_id);
+        let next_gen = self
+            .shard_zero
+            .get_shard(shard_id)
+            .map(|r| r.manifest_gen.saturating_add(1))
+            .unwrap_or(1);
+        let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen);
 
         if std::fs::create_dir_all(&self.data_dir).is_ok() {
             let _ = std::fs::write(self.shard_file_path(shard_id), &bytes);
@@ -1566,11 +1590,24 @@ impl LaneInner {
             self.flush_shard(victim_id)?;
             let _ = self.open_shards.remove(victim_id);
         }
-        let chunk_id = Self::shard_chunk_id(shard_id);
-        let loaded_bytes = if let Ok(Some(b)) = self.cluster_store.get_chunk(chunk_id) {
-            Some(b)
+        let manifest_cid = self
+            .shard_zero
+            .get_shard(shard_id)
+            .map(|r| r.manifest_chunk_id)
+            .unwrap_or(0);
+        let legacy_cid = Self::shard_chunk_id(shard_id);
+        let (chunk_id, loaded_bytes) = if manifest_cid != 0 {
+            if let Ok(Some(b)) = self.cluster_store.get_chunk(manifest_cid) {
+                (manifest_cid, Some(b))
+            } else if let Ok(Some(b)) = self.cluster_store.get_chunk(legacy_cid) {
+                (legacy_cid, Some(b))
+            } else {
+                (manifest_cid, std::fs::read(self.shard_file_path(shard_id)).ok())
+            }
+        } else if let Ok(Some(b)) = self.cluster_store.get_chunk(legacy_cid) {
+            (legacy_cid, Some(b))
         } else {
-            std::fs::read(self.shard_file_path(shard_id)).ok()
+            (legacy_cid, std::fs::read(self.shard_file_path(shard_id)).ok())
         };
         let shard = if let Some(bytes) = loaded_bytes {
             let snap: PersistedShard = serde_json::from_slice(&bytes)
