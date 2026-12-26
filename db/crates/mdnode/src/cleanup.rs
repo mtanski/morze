@@ -207,20 +207,36 @@ fn execute_compaction_job(
     execute_compaction_job_with_pins(lsm, cf_id, job, store, shard_zero, next_chunk_id, None, 0)
 }
 
-/// Execute a compaction job, deferring deletion of any obsolete SST chunk that
-/// is actively pinned in `pins` at `now_ms`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_compaction_job_with_pins(
+/// Staged compaction output whose new SST chunks are persisted to `ClusterMetaStore`
+/// but not yet committed to `LsmEngine` or `ShardZero`.
+///
+/// Callers must either:
+/// 1. Persist `new_manifest`, CAS it into `ShardZero` via `update_shard_manifest_fenced`,
+///    commit into `LsmEngine`, and call [`finalize_compaction_release`], OR
+/// 2. Call [`discard_staged_compaction`] to clean up newly persisted SST chunks.
+#[derive(Debug, Clone)]
+pub struct StagedCompaction {
+    pub report: CompactionReport,
+    pub new_manifest: LsmManifest,
+    pub obsolete_ssts: Vec<SstMeta>,
+    pub live_chunks: BTreeSet<u128>,
+}
+
+/// Stage a compaction job by loading inputs, building output SSTs, and persisting all
+/// new SST chunks to `store`.
+///
+/// If persisting any new SST chunk fails, all already-written new chunks from this
+/// compaction are deleted before returning the error.
+///
+/// Does NOT call `commit_compaction_cf`, does NOT decrement `shard_zero.update_shared_ref`,
+/// and does NOT delete any obsolete SST chunk.
+pub fn stage_compaction_job(
     lsm: &mut LsmEngine,
     cf_id: u32,
     job: &CompactionJob,
     store: &dyn ClusterMetaStore,
-    shard_zero: &ShardZero,
     next_chunk_id: &mut u128,
-    pins: Option<&TempPinTable>,
-    now_ms: u64,
-) -> Result<CompactionReport, String> {
-
+) -> Result<StagedCompaction, String> {
     let mut inputs: HashMap<u64, Vec<u8>> = HashMap::with_capacity(job.input_ssts.len());
     for meta in &job.input_ssts {
         let cid = meta.chunk_id_128();
@@ -245,48 +261,96 @@ pub fn execute_compaction_job_with_pins(
     let mut persisted_new: BTreeSet<u128> = BTreeSet::new();
     for (meta, bytes) in &result.new_ssts {
         let cid = meta.chunk_id_128();
-        store.put_chunk(cid, bytes.clone())?;
+        if let Err(e) = store.put_chunk(cid, bytes.clone()) {
+            for &written in &report.new_chunks {
+                let _ = store.delete_chunk(written);
+            }
+            return Err(e);
+        }
         report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes.len() as u64);
         if persisted_new.insert(cid) {
             report.new_chunks.push(cid);
         }
     }
 
-    lsm.commit_compaction_cf(cf_id, result.new_manifest, &result.obsolete_ssts);
+    let live_chunks = result.new_manifest.all_live_chunk_ids_128();
+    Ok(StagedCompaction {
+        report,
+        new_manifest: result.new_manifest,
+        obsolete_ssts: result.obsolete_ssts,
+        live_chunks,
+    })
+}
 
-    // Release obsolete SST chunks safely after manifest commit.
-    let live_chunks = lsm.manifest().all_live_chunk_ids_128();
+/// Release obsolete SST chunks after a staged compaction's manifest has been durably
+/// committed. Decrements `shard_zero.update_shared_ref(cid, -1)` for `shared` obsolete
+/// SSTs and deletes unreferenced unpinned chunks (deferring pinned ones into
+/// `staged.report.deferred_chunks`).
+pub fn finalize_compaction_release(
+    staged: &mut StagedCompaction,
+    shard_zero: &ShardZero,
+    store: &dyn ClusterMetaStore,
+    pins: Option<&TempPinTable>,
+    now_ms: u64,
+) -> Result<(), String> {
     let mut deleted_set: BTreeSet<u128> = BTreeSet::new();
     let mut deferred_set: BTreeSet<u128> = BTreeSet::new();
     let is_pinned = |cid: u128| pins.is_some_and(|p| p.is_pinned(&cid.to_le_bytes(), now_ms));
-    for obs in &result.obsolete_ssts {
+    for obs in &staged.obsolete_ssts {
         let cid = obs.chunk_id_128();
         if obs.shared {
             let remaining = shard_zero.update_shared_ref(cid, -1);
-            report.shared_ref_updates.push((cid, remaining));
-            if remaining == 0 && !live_chunks.contains(&cid) {
+            staged.report.shared_ref_updates.push((cid, remaining));
+            if remaining == 0 && !staged.live_chunks.contains(&cid) {
                 if is_pinned(cid) {
                     if deferred_set.insert(cid) {
-                        report.deferred_chunks.push(cid);
+                        staged.report.deferred_chunks.push(cid);
                     }
                 } else if deleted_set.insert(cid) {
                     store.delete_chunk(cid)?;
-                    report.deleted_chunks.push(cid);
+                    staged.report.deleted_chunks.push(cid);
                 }
             }
-        } else if !live_chunks.contains(&cid) {
+        } else if !staged.live_chunks.contains(&cid) {
             if is_pinned(cid) {
                 if deferred_set.insert(cid) {
-                    report.deferred_chunks.push(cid);
+                    staged.report.deferred_chunks.push(cid);
                 }
             } else if deleted_set.insert(cid) {
                 store.delete_chunk(cid)?;
-                report.deleted_chunks.push(cid);
+                staged.report.deleted_chunks.push(cid);
             }
         }
     }
+    Ok(())
+}
 
-    Ok(report)
+/// Delete all newly persisted SST chunks from a staged compaction whose manifest
+/// persistence or fenced commit failed.
+pub fn discard_staged_compaction(staged: &StagedCompaction, store: &dyn ClusterMetaStore) {
+    for &cid in &staged.report.new_chunks {
+        let _ = store.delete_chunk(cid);
+    }
+}
+
+/// Execute a compaction job, deferring deletion of any obsolete SST chunk that
+/// is actively pinned in `pins` at `now_ms`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_compaction_job_with_pins(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    job: &CompactionJob,
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    next_chunk_id: &mut u128,
+    pins: Option<&TempPinTable>,
+    now_ms: u64,
+) -> Result<CompactionReport, String> {
+    let mut staged = stage_compaction_job(lsm, cf_id, job, store, next_chunk_id)?;
+    lsm.commit_compaction_cf(cf_id, staged.new_manifest.clone(), &staged.obsolete_ssts);
+    staged.live_chunks = lsm.manifest().all_live_chunk_ids_128();
+    finalize_compaction_release(&mut staged, shard_zero, store, pins, now_ms)?;
+    Ok(staged.report)
 }
 
 /// Trim WAL segments strictly before `checkpoint_lsn`.

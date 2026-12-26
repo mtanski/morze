@@ -102,6 +102,7 @@ pub fn drive_cursor_op<F>(
 where
     F: FnMut(&mut LsmCursor<'_>) -> Result<CursorStep, LsmError>,
 {
+    let mut last_need_block: Option<(u64, u64, u32)> = None;
     loop {
         let step = {
             let mut cursor = engine.cursor_cf(cf_id);
@@ -115,6 +116,7 @@ where
                 offset,
                 len,
             } => {
+                last_need_block = None;
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 engine
                     .on_meta_loaded(sst_id, &bytes)
@@ -126,6 +128,13 @@ where
                 offset,
                 len,
             } => {
+                let key = (sst_id, offset, len);
+                if last_need_block == Some(key) {
+                    return Err(format!(
+                        "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
+                    ));
+                }
+                last_need_block = Some(key);
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 engine
                     .on_block_loaded(sst_id, offset, &bytes)
@@ -153,6 +162,7 @@ pub fn drive_cursor_batch_forward(
     let mut resume_key = start_key.to_vec();
     let mut exhausted = false;
     let mut pushed = 0usize;
+    let mut last_need_block: Option<(u64, u64, u32)> = None;
     loop {
         let mut need_io = None;
         {
@@ -165,6 +175,7 @@ pub fn drive_cursor_batch_forward(
                         break;
                     }
                     CursorStep::Ready(Some((k, v))) => {
+                        last_need_block = None;
                         if pushed >= limit {
                             break;
                         }
@@ -205,6 +216,17 @@ pub fn drive_cursor_batch_forward(
         }
         match need_io {
             Some((is_meta, sst_id, chunk_id, offset, len)) => {
+                if is_meta {
+                    last_need_block = None;
+                } else {
+                    let key = (sst_id, offset, len);
+                    if last_need_block == Some(key) {
+                        return Err(format!(
+                            "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
+                        ));
+                    }
+                    last_need_block = Some(key);
+                }
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 if is_meta {
                     engine
@@ -238,6 +260,7 @@ pub fn drive_cursor_batch_backward(
     let mut resume_key = max_key.to_vec();
     let mut exhausted = false;
     let mut pushed = 0usize;
+    let mut last_need_block: Option<(u64, u64, u32)> = None;
     loop {
         let mut need_io = None;
         {
@@ -250,6 +273,7 @@ pub fn drive_cursor_batch_backward(
                         break;
                     }
                     CursorStep::Ready(Some((k, v))) => {
+                        last_need_block = None;
                         if pushed >= limit {
                             break;
                         }
@@ -289,6 +313,17 @@ pub fn drive_cursor_batch_backward(
         }
         match need_io {
             Some((is_meta, sst_id, chunk_id, offset, len)) => {
+                if is_meta {
+                    last_need_block = None;
+                } else {
+                    let key = (sst_id, offset, len);
+                    if last_need_block == Some(key) {
+                        return Err(format!(
+                            "SST block ({sst_id}, {offset}, {len}) could not be cached; aborting cursor loop"
+                        ));
+                    }
+                    last_need_block = Some(key);
+                }
                 let bytes = store.get_range(chunk_id, offset, len)?;
                 if is_meta {
                     engine

@@ -347,3 +347,56 @@ fn shard_zero_load_respects_multilevel_override_and_tombstone() {
     assert!(reloaded.get_shard(1).is_some());
     assert!(reloaded.get_shard(2).is_none());
 }
+
+#[test]
+fn shard_zero_concurrent_in_process_persists_serialize_and_remote_cas_fences() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let store = Arc::new(InMemoryClusterStore::new());
+    let sz = ShardZero::new().with_node_id(1);
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(store.as_ref()).unwrap();
+
+    // Concurrent save_snapshot / put_durable on clones of the same ShardZero serialize cleanly.
+    let threads = 6usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for i in 0..threads {
+        let sz_c = sz.clone();
+        let store_c = Arc::clone(&store);
+        let barrier_c = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier_c.wait();
+            for step in 0..10u64 {
+                if i % 2 == 0 {
+                    sz_c.ensure_shard((i as u64 + 1) * 100 + step, 1, 1, "127.0.0.1:9001", 1);
+                    sz_c.save_snapshot(store_c.as_ref()).unwrap();
+                } else {
+                    sz_c.log_manifest_store()
+                        .put_durable(
+                            1,
+                            0xDEAD_0000_u128 + ((i as u128) << 16) + step as u128,
+                            step + 1,
+                            store_c.as_ref(),
+                        )
+                        .unwrap();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread panicked");
+    }
+
+    // Two independent ShardZero handles sharing one store still enforce real CAS fencing.
+    let rival = ShardZero::load_or_new(store.as_ref()).unwrap().with_node_id(2);
+    rival.ensure_shard(999, 1, 2, "127.0.0.1:9002", 2);
+    rival.save_snapshot(store.as_ref()).unwrap();
+
+    let err = sz.save_snapshot(store.as_ref()).unwrap_err();
+    assert!(
+        err.contains("CAS failed: lost root pointer race"),
+        "expected remote CAS fencing error, got: {err}"
+    );
+}

@@ -6,10 +6,9 @@
 //! and temp-pin jobs are sent to the worker thread over a lock-free `rtrb`
 //! SPSC ring.
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZero;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -156,7 +155,7 @@ use morze_log::{
 use morze_logging::{
     LaneLogger, TAG_AUTH, TAG_COMPACT, TAG_LEASE, TAG_OUTBOX, TAG_SEAL, TAG_SLOW_QUERY, TAG_SPLIT,
 };
-use morze_lsm::{LsmConfig, LsmGet, LsmManifest, SstMeta};
+use morze_lsm::{LaneBlockCache, LsmConfig, LsmGet, LsmManifest, SstMeta};
 use morze_metrics::{LaneMetricsWriter, MetricDef};
 use morzedb_proto::{
     BatchStmt, BatchStmtResult, ErrorCode, KvPair, OutboxEntry, OutboxWatermark, RpcErrorPayload,
@@ -174,7 +173,6 @@ use morzedb_turso_lsm::wal::{
     decode_batch_ref, FLAG_HAS_OUTBOX_ROWS, RESP_DDL, RESP_EXEC, RESP_EXEC_BATCH, RESP_TX_COMMIT,
 };
 use morzedb_turso_lsm::{set_max_vm_steps, LaneDbHandle};
-use reactor::{Fiber, FiberApi, FiberStatus};
 use rtrb::Producer;
 use turso_core::{RowStorageEngine, Value};
 
@@ -343,6 +341,49 @@ pub enum BgJob {
     },
 }
 
+/// Control message sent to a lane from background tasks or the control plane.
+#[derive(Debug, Clone)]
+pub enum LaneControl {
+    ReloadManifest {
+        shard_id: u64,
+        manifest_chunk_id: u128,
+        manifest_gen: u64,
+    },
+    AutoSplit {
+        shard_id: u64,
+        split_key: Vec<u8>,
+    },
+    ApplyOutboxLocal {
+        target_shard_id: u64,
+        source_shard_id: u64,
+        entries: Vec<OutboxEntry>,
+    },
+}
+
+/// Non-blocking background offload request emitted by a lane fiber.
+#[derive(Debug, Clone)]
+pub struct BgOffloadReq {
+    pub token: u64,
+    pub job: BgJob,
+}
+
+/// Completion response returned from a background worker to a lane fiber.
+#[derive(Debug, Clone)]
+pub struct BgOffloadResp {
+    pub token: u64,
+    pub result: Result<u64, String>,
+}
+
+/// Outcome of executing a single request on a lane without blocking.
+#[derive(Debug, Clone)]
+pub enum LaneStepOutcome {
+    Done(RpcResponse),
+    OffloadBg(BgJob),
+}
+
+/// Maximum number of fibers queued on a single shard's cooperative lock.
+pub const MAX_LOCK_WAITERS: usize = 256;
+
 /// Single-threaded cooperative lock for a shard on a lane thread.
 #[derive(Default)]
 struct ShardLock {
@@ -362,13 +403,30 @@ impl ShardLock {
 
     fn release(&mut self) {
         self.locked = false;
-        let _ = self.waiters.pop_front();
     }
 
-    fn enqueue_waiter(&mut self, fiber_id: u64) {
-        if !self.waiters.contains(&fiber_id) {
-            self.waiters.push_back(fiber_id);
+    fn release_and_next_waiter(&mut self) -> Option<u64> {
+        self.locked = false;
+        self.waiters.pop_front()
+    }
+
+    fn pop_next_waiter(&mut self) -> Option<u64> {
+        self.waiters.pop_front()
+    }
+
+    fn remove_waiter(&mut self, fiber_id: u64) {
+        self.waiters.retain(|&id| id != fiber_id);
+    }
+
+    fn enqueue_waiter(&mut self, fiber_id: u64) -> bool {
+        if self.waiters.contains(&fiber_id) {
+            return true;
         }
+        if self.waiters.len() >= MAX_LOCK_WAITERS {
+            return false;
+        }
+        self.waiters.push_back(fiber_id);
+        true
     }
 }
 
@@ -477,54 +535,6 @@ impl DedupeRing {
         self.order.push_back(request_id);
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.map.insert(request_id, (resp, size));
-    }
-}
-
-/// Lane-local S3-FIFO-inspired block cache budget tracker.
-struct BlockCacheTracker {
-    budget_bytes: usize,
-    used_bytes: usize,
-    small: VecDeque<(u128, usize)>,
-    main: VecDeque<(u128, usize)>,
-    ghost: BTreeSet<u128>,
-}
-
-impl BlockCacheTracker {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes,
-            used_bytes: 0,
-            small: VecDeque::new(),
-            main: VecDeque::new(),
-            ghost: BTreeSet::new(),
-        }
-    }
-
-    fn record_access(&mut self, key: u128, bytes: usize) {
-        if self.budget_bytes == 0 || bytes > self.budget_bytes {
-            return;
-        }
-        if self.ghost.remove(&key) {
-            self.main.push_back((key, bytes));
-        } else {
-            self.small.push_back((key, bytes));
-        }
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        while self.used_bytes > self.budget_bytes {
-            if let Some((evicted_key, evicted_bytes)) = self.small.pop_front() {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
-                self.ghost.insert(evicted_key);
-                if self.ghost.len() > 1024 {
-                    if let Some(&first) = self.ghost.iter().next() {
-                        self.ghost.remove(&first);
-                    }
-                }
-            } else if let Some((_, evicted_bytes)) = self.main.pop_front() {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
-            } else {
-                break;
-            }
-        }
     }
 }
 
@@ -1172,6 +1182,7 @@ struct ShardState {
     next_lsn: u64,
     dirty: bool,
     clock_ref: bool,
+    pending_reload: Option<(u128, u64)>,
 }
 
 impl ShardState {
@@ -1242,6 +1253,7 @@ impl ShardState {
             next_lsn: 1,
             dirty: false,
             clock_ref: true,
+            pending_reload: None,
         })
     }
 
@@ -1620,7 +1632,7 @@ struct LaneInner {
     lease_status: Arc<LeaseStatus>,
     open_shards: OpenShardCache,
     tx_table: TxTable,
-    block_cache: BlockCacheTracker,
+    block_cache: LaneBlockCache,
     bg_tx: Producer<BgJob>,
     committed_seq: u64,
     next_sst_chunk_id: u128,
@@ -1648,7 +1660,10 @@ impl LaneState {
     ) -> Self {
         let lane_count = cfg.lanes.max(1);
         let lane_mem_budget = (cfg.memtable_budget_bytes / lane_count).max(1024);
-        let lane_bc_budget = (cfg.block_cache_bytes / lane_count).max(1024);
+        let lane_bc_budget = (cfg.block_cache_bytes / lane_count).max(4096);
+        // SAFETY: `LaneState` and all cloned `LaneBlockCache` handles inside its
+        // shards are owned and accessed exclusively on this single lane thread.
+        let block_cache = unsafe { LaneBlockCache::with_byte_limit(lane_bc_budget) };
         let max_wal_segment_bytes = cfg
             .split_threshold_bytes
             .max(64 * 1024)
@@ -1678,7 +1693,7 @@ impl LaneState {
                 lease_status,
                 open_shards: OpenShardCache::new(cfg.max_open_shards),
                 tx_table: TxTable::new(lane_idx),
-                block_cache: BlockCacheTracker::new(lane_bc_budget),
+                block_cache,
                 bg_tx,
                 committed_seq: 1,
                 next_sst_chunk_id: next_sst_chunk_base(cfg.node_id, lane_idx),
@@ -1703,12 +1718,326 @@ impl LaneState {
         &mut *self.inner.get()
     }
 
+    /// Return `(hits, misses, evictions, current_bytes)` for this lane's shared `LaneBlockCache`.
+    pub fn block_cache_stats(&self) -> (u64, u64, u64, usize) {
+        let st = unsafe { self.get_mut() };
+        (
+            st.block_cache.hits(),
+            st.block_cache.misses(),
+            st.block_cache.evictions(),
+            st.block_cache.current_bytes(),
+        )
+    }
+
+    /// Refresh cached monotonic timestamp once per event-loop round.
+    pub fn update_cached_ts(&self) {
+        let st = unsafe { self.get_mut() };
+        st.cached_ts_us = st.started_at.elapsed().as_micros() as u64;
+    }
+
+    /// Return `true` if `shard_id` is currently open and held by an active transaction.
+    pub fn is_shard_locked(&self, shard_id: u64) -> bool {
+        let st = unsafe { self.get_mut() };
+        st.open_shards
+            .shards
+            .get(&shard_id)
+            .map(|s| s.lock.locked)
+            .unwrap_or(false)
+    }
+
+    /// Try acquiring `shard_id`'s cooperative lock, or enqueue `fiber_id` FIFO if busy.
+    ///
+    /// Returns `false` if the lock is currently held (whether or not `fiber_id` fit
+    /// in the wait queue capped at [`MAX_LOCK_WAITERS`]).
+    pub fn try_acquire_shard_lock(&self, shard_id: u64, fiber_id: u64) -> bool {
+        let st = unsafe { self.get_mut() };
+        let Some(shard) = st.open_shards.shards.get_mut(&shard_id) else {
+            return false;
+        };
+        if shard.lock.try_acquire() {
+            true
+        } else {
+            let _ = shard.lock.enqueue_waiter(fiber_id);
+            false
+        }
+    }
+
+    /// Release `shard_id`'s cooperative lock, apply any deferred `ReloadManifest`,
+    /// and pop the next waiting `fiber_id` FIFO.
+    pub fn release_shard_lock_and_next_waiter(&self, shard_id: u64) -> Option<u64> {
+        let next = {
+            let st = unsafe { self.get_mut() };
+            let shard = st.open_shards.shards.get_mut(&shard_id)?;
+            shard.lock.release_and_next_waiter()
+        };
+        self.apply_pending_reloads();
+        next
+    }
+
+    /// Apply any deferred `ReloadManifest` updates on open shards that are now unlocked.
+    pub fn apply_pending_reloads(&self) {
+        let st = unsafe { self.get_mut() };
+        let pending: Vec<(u64, u128, u64)> = st
+            .open_shards
+            .shards
+            .iter_mut()
+            .filter_map(|(&sid, shard)| {
+                if shard.lock.locked {
+                    return None;
+                }
+                shard.pending_reload.take().map(|(cid, gen)| (sid, cid, gen))
+            })
+            .collect();
+        for (shard_id, manifest_chunk_id, manifest_gen) in pending {
+            if let Err(e) = st.apply_reload_manifest(shard_id, manifest_chunk_id, manifest_gen) {
+                st.logger.warn(
+                    st.cached_ts_us,
+                    TAG_COMPACT,
+                    0,
+                    shard_id,
+                    ErrorCode::IoError as i64,
+                    0,
+                    &format!("deferred reload manifest failed: {e}"),
+                );
+            }
+        }
+    }
+
+    /// Pop the next waiting `fiber_id` for `shard_id` FIFO without altering lock state.
+    pub fn pop_next_lock_waiter(&self, shard_id: u64) -> Option<u64> {
+        let st = unsafe { self.get_mut() };
+        let shard = st.open_shards.shards.get_mut(&shard_id)?;
+        shard.lock.pop_next_waiter()
+    }
+
+    /// Remove a cancelled or deadline-expired `fiber_id` from `shard_id`'s lock wait queue.
+    pub fn remove_lock_waiter(&self, shard_id: u64, fiber_id: u64) {
+        let st = unsafe { self.get_mut() };
+        if let Some(shard) = st.open_shards.shards.get_mut(&shard_id) {
+            shard.lock.remove_waiter(fiber_id);
+        }
+    }
+
+    /// Enforce `memtable_budget_bytes` by flushing the largest dirty unlocked shard.
+    ///
+    /// Returns `Ok(Some(shard_id))` if a shard was flushed, or `Ok(None)` if under
+    /// budget or no dirty unlocked shard is available.
+    pub fn enforce_memtable_budget(&self) -> Result<Option<u64>, String> {
+        let st = unsafe { self.get_mut() };
+        st.enforce_memtable_budget_inner()
+    }
+
+    /// Flush all dirty unlocked shards owned by this node on this lane.
+    pub fn flush_all_dirty_shards(&self) -> Result<u32, String> {
+        let st = unsafe { self.get_mut() };
+        if !st.lease_status.is_valid() {
+            return Err("host lease expired or invalid".to_string());
+        }
+        let victims: Vec<u64> = st
+            .open_shards
+            .shards
+            .iter()
+            .filter(|(_, s)| s.dirty && !s.lock.locked)
+            .map(|(&sid, _)| sid)
+            .collect();
+        let mut flushed = 0u32;
+        for sid in victims {
+            if let Some(rec) = st.shard_zero.get_shard(sid) {
+                if rec.owner_node_id != st.node_id {
+                    continue;
+                }
+            }
+            st.flush_shard(sid)?;
+            flushed = flushed.saturating_add(1);
+        }
+        Ok(flushed)
+    }
+
+    /// Pick a candidate split key from `shard_id`'s manifest (if open or persisted).
+    pub fn pick_auto_split_key(&self, shard_id: u64) -> Option<Vec<u8>> {
+        let st = unsafe { self.get_mut() };
+        if let Some(shard) = st.open_shards.shards.get(&shard_id) {
+            return shard
+                .db
+                .engine
+                .with_lsm(|lsm| crate::cleanup::pick_split_key(lsm.manifest()))
+                .ok()
+                .flatten();
+        }
+        let rec = st.shard_zero.get_shard(shard_id)?;
+        if rec.manifest_chunk_id == 0 {
+            return None;
+        }
+        let bytes = st.cluster_store.get_chunk(rec.manifest_chunk_id).ok().flatten()?;
+        let manifest = LsmManifest::decode(&bytes).ok()?;
+        crate::cleanup::pick_split_key(&manifest)
+    }
+
+    /// Read pending `morze_ref_outbox` entries from an open shard, grouped by `target_shard_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if the shard is not open, the table does not exist, or no rows are pending.
+    pub fn read_pending_outbox_entries(
+        &self,
+        source_shard_id: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Vec<OutboxEntry>)>, String> {
+        let st = unsafe { self.get_mut() };
+        let Some(shard) = st.open_shards.shards.get(&source_shard_id) else {
+            return Ok(Vec::new());
+        };
+        let cap = limit.clamp(1, MAX_ROWS_PER_PAGE);
+        let sql = format!(
+            "SELECT target_shard_id, outbox_seq, op_kind, target_hash, delta \
+             FROM morze_ref_outbox ORDER BY outbox_seq ASC LIMIT {cap}"
+        );
+        let rows = match shard.db.query_rows(&sql) {
+            Ok(r) => r,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut grouped: BTreeMap<u64, Vec<OutboxEntry>> = BTreeMap::new();
+        for row in rows {
+            if row.len() < 5 {
+                continue;
+            }
+            let Some(target_i64) = row[0].as_int() else {
+                continue;
+            };
+            let Some(seq_i64) = row[1].as_int() else {
+                continue;
+            };
+            let op_kind = row[2].to_text().unwrap_or("inc").to_string();
+            let target_hash = match &row[3] {
+                Value::Blob(b) => b.to_vec(),
+                Value::Text(t) => t.as_str().as_bytes().to_vec(),
+                _ => continue,
+            };
+            let delta = row[4].as_int().unwrap_or(0);
+            if target_i64 < 0 || seq_i64 < 0 {
+                continue;
+            }
+            grouped
+                .entry(target_i64 as u64)
+                .or_default()
+                .push(OutboxEntry {
+                    outbox_seq: seq_i64 as u64,
+                    op_kind,
+                    target_hash,
+                    delta,
+                });
+        }
+        Ok(grouped.into_iter().collect())
+    }
+
+    /// Apply a control message received from background tasks or the control plane.
+    pub fn apply_lane_control(&self, ctrl: LaneControl) -> Result<(), String> {
+        match ctrl {
+            LaneControl::ReloadManifest {
+                shard_id,
+                manifest_chunk_id,
+                manifest_gen,
+            } => {
+                let st = unsafe { self.get_mut() };
+                st.apply_reload_manifest(shard_id, manifest_chunk_id, manifest_gen)
+            }
+            LaneControl::AutoSplit {
+                shard_id,
+                split_key,
+            } => match handle_split(self, shard_id, split_key, 0) {
+                RpcResponse::Error(e) => Err(e.message),
+                _ => Ok(()),
+            },
+            LaneControl::ApplyOutboxLocal {
+                target_shard_id,
+                source_shard_id,
+                entries,
+            } => match handle_outbox_apply(self, target_shard_id, source_shard_id, entries) {
+                RpcResponse::Error(e) => Err(e.message),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Run deadline and authentication/authorization checks for `req` without
+    /// executing it (e.g. before flipping node-level `draining`/`ready` state for
+    /// `RpcRequest::Drain`).
+    pub fn authorize_request(
+        &self,
+        req: &RpcRequest,
+        deadline_ms: u64,
+        auth_token: &[u8],
+    ) -> Result<(), RpcResponse> {
+        let st = unsafe { self.get_mut() };
+        let now = now_ms();
+        let (req_id, req_shard_id) = request_id_and_shard(req);
+        if deadline_ms > 0 && now > deadline_ms {
+            st.metrics.inc_counter(M_CTR_DEADLINE_EXCEEDED);
+            return Err(rpc_err(
+                ErrorCode::Overloaded,
+                "request deadline exceeded",
+                st.shard_zero.latest_route_epoch(),
+                st.node_id,
+                st.owner_addr.clone(),
+            ));
+        }
+        if !matches!(req, RpcRequest::Health) {
+            let action = action_for_request(req);
+            st.check_auth(auth_token, action, req_id, req_shard_id, now)?;
+        }
+        Ok(())
+    }
+
+    /// Execute a single RPC envelope without blocking on background replies.
+    ///
+    /// For `RpcRequest::TempPin` (after auth, deadline, and lease checks), returns
+    /// [`LaneStepOutcome::OffloadBg`] so the fiber runtime can push it onto an
+    /// `rtrb` offload ring and resume cooperatively on completion.
+    pub fn handle_request_with_bg_offload(
+        &self,
+        req: RpcRequest,
+        deadline_ms: u64,
+        auth_token: &[u8],
+    ) -> LaneStepOutcome {
+        let req_start = Instant::now();
+        let (fiber_id, ts_us) = unsafe {
+            let st = self.get_mut();
+            let id = st.next_fiber_id;
+            st.next_fiber_id = st.next_fiber_id.saturating_add(1);
+            st.cached_ts_us = st.started_at.elapsed().as_micros() as u64;
+            (id, st.cached_ts_us)
+        };
+        let outcome = dispatch_request_inner(self, fiber_id, req, deadline_ms, auth_token, true);
+        let latency_us = req_start.elapsed().as_micros() as u64;
+        unsafe {
+            let st = self.get_mut();
+            st.cached_ts_us = ts_us.saturating_add(latency_us);
+            st.metrics.inc_counter(M_CTR_REQUESTS);
+            if matches!(outcome, LaneStepOutcome::Done(RpcResponse::Error(_))) {
+                st.metrics.inc_counter(M_CTR_ERRORS);
+            }
+            st.metrics
+                .observe_histogram_us(M_HIST_REQUEST_LATENCY_US, latency_us);
+            st.metrics
+                .set_gauge(M_GAUGE_OPEN_SHARDS, st.open_shards.shards.len() as u64);
+            st.metrics
+                .set_gauge(M_GAUGE_ACTIVE_TXS, st.tx_table.entries.len() as u64);
+            st.metrics
+                .set_gauge(M_GAUGE_SLOW_QUERIES, st.slow_queries_total);
+            st.reqs_since_metrics_flush = st.reqs_since_metrics_flush.saturating_add(1);
+            if st.reqs_since_metrics_flush >= METRICS_FLUSH_INTERVAL {
+                st.metrics.flush_to_shared();
+                st.reqs_since_metrics_flush = 0;
+            }
+            st.logger.flush_dropped();
+        }
+        outcome
+    }
+
     /// Execute a single RPC with default envelope metadata (no deadline, empty token).
     pub fn handle_request(&self, req: RpcRequest) -> RpcResponse {
         self.handle_request_with_envelope(req, 0, &[])
     }
 
-    /// Execute a single RPC envelope on a pooled `reactor::Fiber`.
+    /// Execute a single RPC envelope synchronously on this lane thread.
     pub fn handle_request_with_envelope(
         &self,
         req: RpcRequest,
@@ -1723,36 +2052,7 @@ impl LaneState {
             st.cached_ts_us = st.started_at.elapsed().as_micros() as u64;
             (id, st.cached_ts_us)
         };
-        let state_ptr = self as *const LaneState as usize;
-        let out: Rc<RefCell<Option<RpcResponse>>> = Rc::new(RefCell::new(None));
-        let out_slot = Rc::clone(&out);
-        let auth_token_owned = auth_token.to_vec();
-        let mut fiber = Fiber::new(move |api: &FiberApi<'_>| {
-            // SAFETY: Fiber runs exclusively on this lane thread and never yields
-            // while holding a borrow into `LaneInner`.
-            let lane = unsafe { &*(state_ptr as *const LaneState) };
-            let resp = dispatch_on_fiber(lane, fiber_id, req, deadline_ms, &auth_token_owned, api);
-            *out_slot.borrow_mut() = Some(resp);
-            Ok(())
-        });
-        let resp = loop {
-            match fiber.poll(now_ms()) {
-                FiberStatus::Done => {
-                    break out.borrow_mut().take().unwrap_or_else(|| {
-                        rpc_err(
-                            ErrorCode::IoError,
-                            "fiber finished without response",
-                            0,
-                            0,
-                            String::new(),
-                        )
-                    });
-                }
-                FiberStatus::Waiting(_) => {
-                    continue;
-                }
-            }
-        };
+        let resp = dispatch_request_sync(self, fiber_id, req, deadline_ms, auth_token);
         let latency_us = req_start.elapsed().as_micros() as u64;
         unsafe {
             let st = self.get_mut();
@@ -1782,24 +2082,34 @@ impl LaneState {
     /// Reclaim expired interactive transactions on this lane.
     pub fn reap_expired_txs(&self) {
         let now = now_ms();
-        let st = unsafe { self.get_mut() };
-        let expired = st.tx_table.take_expired(now);
-        for tx in expired {
-            if let Some(shard) = st.open_shards.get_mut(tx.shard_id) {
-                let _ = shard.db.execute("ROLLBACK");
-                let _ = shard.db.engine.rollback();
-                shard.lock.release();
+        let reaped_any = {
+            let st = unsafe { self.get_mut() };
+            let expired = st.tx_table.take_expired(now);
+            let any = !expired.is_empty();
+            for tx in expired {
+                if let Some(shard) = st.open_shards.get_mut(tx.shard_id) {
+                    let _ = shard.db.execute("ROLLBACK");
+                    let _ = shard.db.engine.rollback();
+                    shard.lock.release();
+                }
             }
-        }
-        if st.reqs_since_metrics_flush > 0 {
-            st.metrics.flush_to_shared();
-            st.reqs_since_metrics_flush = 0;
+            if st.reqs_since_metrics_flush > 0 {
+                st.metrics.flush_to_shared();
+                st.reqs_since_metrics_flush = 0;
+            }
+            any
+        };
+        if reaped_any {
+            self.apply_pending_reloads();
         }
     }
 
     /// Flush all open shards and seal their WAL chunks on this lane (used by `Drain` & shutdown).
     pub fn drain_shards(&self) -> (u32, bool) {
         let st = unsafe { self.get_mut() };
+        if st.open_shards.shards.is_empty() && st.tx_table.entries.is_empty() {
+            return (0, true);
+        }
         for tx in st.tx_table.remove_all() {
             if let Some(shard) = st.open_shards.get_mut(tx.shard_id) {
                 let _ = shard.db.execute("ROLLBACK");
@@ -1939,14 +2249,33 @@ fn request_id_and_shard(req: &RpcRequest) -> (u64, u64) {
     }
 }
 
-fn dispatch_on_fiber(
+fn dispatch_request_sync(
     lane: &LaneState,
     fiber_id: u64,
     req: RpcRequest,
     deadline_ms: u64,
     auth_token: &[u8],
-    _api: &FiberApi<'_>,
 ) -> RpcResponse {
+    match dispatch_request_inner(lane, fiber_id, req, deadline_ms, auth_token, false) {
+        LaneStepOutcome::Done(resp) => resp,
+        LaneStepOutcome::OffloadBg(_) => rpc_err(
+            ErrorCode::IoError,
+            "unexpected non-blocking bg offload in synchronous dispatch",
+            0,
+            0,
+            String::new(),
+        ),
+    }
+}
+
+fn dispatch_request_inner(
+    lane: &LaneState,
+    fiber_id: u64,
+    req: RpcRequest,
+    deadline_ms: u64,
+    auth_token: &[u8],
+    allow_bg_offload: bool,
+) -> LaneStepOutcome {
     let st = unsafe { lane.get_mut() };
     let now = now_ms();
     let (req_id, req_shard_id) = request_id_and_shard(&req);
@@ -1954,27 +2283,27 @@ fn dispatch_on_fiber(
     // 1. Deadline check before any work.
     if deadline_ms > 0 && now > deadline_ms {
         st.metrics.inc_counter(M_CTR_DEADLINE_EXCEEDED);
-        return rpc_err(
+        return LaneStepOutcome::Done(rpc_err(
             ErrorCode::Overloaded,
             "request deadline exceeded",
             st.shard_zero.latest_route_epoch(),
             st.node_id,
             st.owner_addr.clone(),
-        );
+        ));
     }
 
     // 2. Authentication & authorization via lane-local LaneAuthCache.
     if !matches!(req, RpcRequest::Health) {
         let action = action_for_request(&req);
         if let Err(err_resp) = st.check_auth(auth_token, action, req_id, req_shard_id, now) {
-            return err_resp;
+            return LaneStepOutcome::Done(err_resp);
         }
     }
 
     // Reap any expired interactive transactions before handling the request.
     lane.reap_expired_txs();
 
-    match req {
+    let resp = match req {
         RpcRequest::Exec {
             shard_id,
             route_epoch,
@@ -2064,7 +2393,27 @@ fn dispatch_on_fiber(
             target_hash,
             ttl_ms,
             request_id,
-        } => handle_temp_pin(lane, target_hash, ttl_ms, request_id),
+        } => {
+            if allow_bg_offload {
+                if let Err(resp) = st.check_lease_valid() {
+                    return LaneStepOutcome::Done(resp);
+                }
+                let effective_ttl = if ttl_ms == 0 {
+                    DEFAULT_TEMP_PIN_TTL_MS
+                } else {
+                    ttl_ms
+                }
+                .min(MAX_TEMP_PIN_TTL_MS);
+                let expires_at_ms = now.saturating_add(effective_ttl);
+                return LaneStepOutcome::OffloadBg(BgJob::TempPin {
+                    target_hash,
+                    ttl_ms: effective_ttl,
+                    expires_at_ms,
+                    reply: None,
+                });
+            }
+            handle_temp_pin(lane, target_hash, ttl_ms, request_id)
+        }
         RpcRequest::SyncRoutes {
             since_route_epoch,
             limit,
@@ -2074,7 +2423,8 @@ fn dispatch_on_fiber(
             let (drained_shards, ok) = lane.drain_shards();
             RpcResponse::Drain { drained_shards, ok }
         }
-    }
+    };
+    LaneStepOutcome::Done(resp)
 }
 
 fn rpc_err(
@@ -2419,10 +2769,8 @@ impl LaneInner {
                 ));
             }
         }
-        let next_gen = shard_meta
-            .as_ref()
-            .map(|r| r.manifest_gen.saturating_add(1))
-            .unwrap_or(1);
+        let expected_manifest_gen = shard_meta.as_ref().map(|r| r.manifest_gen).unwrap_or(0);
+        let next_gen = expected_manifest_gen.saturating_add(1);
         let expected_epoch = shard_meta.as_ref().map(|r| r.host_lease_epoch);
         let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen)?;
 
@@ -2451,6 +2799,7 @@ impl LaneInner {
                 shard_id,
                 self.node_id,
                 epoch,
+                expected_manifest_gen,
                 chunk_id,
                 size_bytes,
             ) {
@@ -2473,7 +2822,6 @@ impl LaneInner {
             let _ = shard.wal_sink.seal_active_segment();
             shard.dirty = false;
         }
-        self.block_cache.record_access(chunk_id, size_bytes as usize);
         let _ = self.bg_tx.push(BgJob::ShardFlushed {
             shard_id,
             manifest_chunk_id: chunk_id,
@@ -2527,6 +2875,13 @@ impl LaneInner {
             self.shard_zero.clone(),
         )?;
 
+        // Attach this lane's shared LaneBlockCache before any manifest install or reads.
+        let shared_bc = self.block_cache.clone();
+        let _ = shard
+            .db
+            .engine
+            .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
+
         // 1. Install binary LsmManifest if present.
         let mut checkpoint_lsn = 0u64;
         if manifest_cid != 0 {
@@ -2540,7 +2895,12 @@ impl LaneInner {
                     .engine
                     .install_manifest(manifest)
                     .map_err(|e| e.to_string())?;
-                self.block_cache.record_access(manifest_cid, bytes.len());
+                // Re-attach shared LaneBlockCache after install_manifest replaces LsmEngine.
+                let shared_bc = self.block_cache.clone();
+                let _ = shard
+                    .db
+                    .engine
+                    .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
             }
         }
 
@@ -2653,14 +3013,88 @@ impl LaneInner {
         Ok(self.open_shards.get_mut(shard_id).expect("just inserted"))
     }
 
+    fn pick_largest_dirty_unlocked_shard(&self) -> Option<u64> {
+        self.open_shards
+            .shards
+            .iter()
+            .filter(|(_, s)| s.dirty && !s.lock.locked)
+            .max_by_key(|(_, s)| s.estimate_memtable_bytes())
+            .map(|(&sid, _)| sid)
+    }
+
+    fn enforce_memtable_budget_inner(&mut self) -> Result<Option<u64>, String> {
+        if self.open_shards.total_memtable_bytes() <= self.memtable_budget_bytes {
+            return Ok(None);
+        }
+        let Some(victim_sid) = self.pick_largest_dirty_unlocked_shard() else {
+            return Ok(None);
+        };
+        self.flush_shard(victim_sid)?;
+        let _ = self.bg_tx.push(BgJob::Compact {
+            shard_id: victim_sid,
+            cf_id: None,
+            force_rewrite_clamped: false,
+        });
+        Ok(Some(victim_sid))
+    }
+
+    fn apply_reload_manifest(
+        &mut self,
+        shard_id: u64,
+        manifest_chunk_id: u128,
+        manifest_gen: u64,
+    ) -> Result<(), String> {
+        if let Some(rec) = self.shard_zero.get_shard(shard_id) {
+            if rec.manifest_gen > manifest_gen {
+                return Ok(());
+            }
+        }
+        let Some(shard) = self.open_shards.shards.get_mut(&shard_id) else {
+            return Ok(());
+        };
+        if shard.lock.locked {
+            let replace = match shard.pending_reload {
+                Some((_, existing_gen)) => manifest_gen >= existing_gen,
+                None => true,
+            };
+            if replace {
+                shard.pending_reload = Some((manifest_chunk_id, manifest_gen));
+            }
+            return Ok(());
+        }
+        let Some(bytes) = self.cluster_store.get_chunk(manifest_chunk_id)? else {
+            return Ok(());
+        };
+        let manifest = LsmManifest::decode(&bytes)
+            .map_err(|e| format!("decode shard {shard_id} LsmManifest: {e}"))?;
+        let checkpoint_lsn = manifest.wal_checkpoint_lsn;
+        let shared_bc = self.block_cache.clone();
+        shard
+            .db
+            .engine
+            .install_manifest(manifest)
+            .map_err(|e| e.to_string())?;
+        let _ = shard
+            .db
+            .engine
+            .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
+        shard.next_lsn = shard.next_lsn.max(checkpoint_lsn.saturating_add(1));
+        shard.recompute_approx_bytes();
+        sync_table_bindings(shard)?;
+        Ok(())
+    }
+
     fn maybe_hint_bg(&mut self, shard_id: u64) {
-        let mem_bytes = self.open_shards.total_memtable_bytes();
-        if mem_bytes > self.memtable_budget_bytes {
-            let _ = self.bg_tx.push(BgJob::Compact {
+        if let Err(e) = self.enforce_memtable_budget_inner() {
+            self.logger.warn(
+                self.cached_ts_us,
+                TAG_COMPACT,
+                0,
                 shard_id,
-                cf_id: None,
-                force_rewrite_clamped: false,
-            });
+                ErrorCode::IoError as i64,
+                0,
+                &format!("memtable budget flush failed: {e}"),
+            );
         }
         if let Some(shard) = self.open_shards.shards.get(&shard_id) {
             if should_auto_split(shard.approx_bytes, self.split_threshold_bytes) {
@@ -2706,7 +3140,7 @@ impl LaneInner {
 
 fn handle_exec(
     lane: &LaneState,
-    fiber_id: u64,
+    _fiber_id: u64,
     shard_id: u64,
     route_epoch: u64,
     request_id: u64,
@@ -2741,7 +3175,6 @@ fn handle_exec(
         return cached;
     }
     if !shard.lock.try_acquire() {
-        shard.lock.enqueue_waiter(fiber_id);
         return rpc_err(
             ErrorCode::Overloaded,
             format!("shard {shard_id} locked by active transaction"),
@@ -2870,7 +3303,7 @@ fn handle_exec(
 
 fn handle_exec_batch(
     lane: &LaneState,
-    fiber_id: u64,
+    _fiber_id: u64,
     shard_id: u64,
     route_epoch: u64,
     request_id: u64,
@@ -2916,7 +3349,6 @@ fn handle_exec_batch(
         return cached;
     }
     if !shard.lock.try_acquire() {
-        shard.lock.enqueue_waiter(fiber_id);
         return rpc_err(
             ErrorCode::Overloaded,
             format!("shard {shard_id} locked by active transaction"),
@@ -3097,7 +3529,7 @@ fn handle_query(
 
 fn handle_tx_begin(
     lane: &LaneState,
-    fiber_id: u64,
+    _fiber_id: u64,
     shard_id: u64,
     route_epoch: u64,
     ttl_ms: u64,
@@ -3123,7 +3555,6 @@ fn handle_tx_begin(
         }
     };
     if !shard.lock.try_acquire() {
-        shard.lock.enqueue_waiter(fiber_id);
         return rpc_err(
             ErrorCode::Overloaded,
             format!("shard {shard_id} busy with another transaction"),
@@ -3466,6 +3897,7 @@ fn handle_tx_rollback(lane: &LaneState, shard_id: u64, tx_id: u64) -> RpcRespons
         let _ = shard.db.engine.rollback();
         shard.lock.release();
     }
+    lane.apply_pending_reloads();
     RpcResponse::TxRollback
 }
 
@@ -3999,15 +4431,10 @@ fn handle_compact(
 ) -> RpcResponse {
     let st = unsafe { lane.get_mut() };
     st.metrics.inc_counter(M_CTR_COMPACTIONS);
-    let rec = st.shard_zero.ensure_shard(
-        shard_id,
-        1,
-        st.node_id,
-        &st.owner_addr,
-        st.lease_status.epoch(),
-    );
-    st.shard_zero
-        .set_owner_lane(shard_id, st.owner_lane_for(shard_id));
+    let rec = match st.check_shard_epoch(shard_id, 0, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let manifest_gen_before = st
         .shard_zero
         .get_shard(shard_id)
@@ -5558,5 +5985,342 @@ mod phase_b_tests {
                 schema_version: expected_ver
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod phase_c_lane_tests {
+    use super::*;
+    use crate::cluster::InMemoryClusterStore;
+    use morze_metrics::MetricsRegistry;
+
+    fn make_lane_with_cfg(
+        mut cfg: MdnodeConfig,
+        store: Arc<dyn ClusterMetaStore>,
+    ) -> (LaneState, ShardZero, rtrb::Consumer<BgJob>) {
+        cfg.lanes = 1;
+        cfg.node_id = 1;
+        let epoch = store
+            .acquire_or_renew_shard0_lease(1, &cfg.bind_addr.to_string(), 60_000, now_ms())
+            .expect("acquire shard0 lease");
+        let sz = ShardZero::new().with_node_id(1);
+        sz.set_leader_lease(epoch);
+        let lease = Arc::new(LeaseStatus::new(epoch, u64::MAX / 2, true));
+        let (bg_tx, bg_rx) = rtrb::RingBuffer::new(BG_RING_CAP);
+        let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {
+            num_lanes: 1,
+            output: morze_logging::LogOutput::None,
+            ..morze_logging::LoggerConfig::default()
+        })
+        .expect("start logger");
+        let registry = Arc::new(MetricsRegistry::new(
+            "mdnode",
+            METRIC_COUNTERS,
+            METRIC_GAUGES,
+            METRIC_HISTOGRAMS,
+            1,
+        ));
+        let metrics = registry.lane_writer(0);
+        let lane = LaneState::new(
+            0,
+            &cfg,
+            store,
+            sz.clone(),
+            lease,
+            bg_tx,
+            LaneAuth::default(),
+            loggers.remove(0),
+            metrics,
+        );
+        (lane, sz, bg_rx)
+    }
+
+    #[test]
+    fn lane_block_cache_shared_across_shards_and_evicts() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let mut cfg = MdnodeConfig::default();
+        // Byte limit large enough to hold individual SST blocks (~4KB) while
+        // forcing eviction once blocks from multiple SSTs across two shards load.
+        let bc_limit = 16 * 1024;
+        cfg.block_cache_bytes = bc_limit;
+        let (lane, _sz, _bg_rx) = make_lane_with_cfg(cfg, store.clone());
+
+        // Populate two shards with multiple small SST flushes each so every block
+        // fits in the cache individually but the total exceeds `bc_limit`.
+        let chunk_store = ClusterChunkStore {
+            store: store.clone(),
+        };
+        for sid in [1u64, 2u64] {
+            let st = unsafe { lane.get_mut() };
+            st.shard_zero.ensure_shard(sid, 1, 1, &st.owner_addr, 1);
+            for batch in 0..4u32 {
+                let shard = st.ensure_shard_open(sid, 1).unwrap();
+                shard
+                    .db
+                    .engine
+                    .with_lsm_mut(|lsm| {
+                        for i in 0..15u32 {
+                            let k = format!("s{sid}-b{batch}-k-{i:04}").into_bytes();
+                            let v = vec![b'x'; 200];
+                            lsm.put_cf(0, k, v, 1);
+                        }
+                    })
+                    .unwrap();
+                st.flush_shard(sid).unwrap();
+            }
+        }
+
+        // First read on shard 1 populates the shared LaneBlockCache (misses > 0).
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard1 = st.ensure_shard_open(1, 1).unwrap();
+            let _ = shard1
+                .db
+                .engine
+                .with_lsm_mut_no_bump(|lsm| {
+                    drive_cursor_op(lsm, 0, &chunk_store, |c| c.seek_ge(b"s1-b0-k-0000"))
+                })
+                .unwrap()
+                .unwrap();
+        }
+        let (_h0, misses_after_s1, _e0, bytes_after_s1) = lane.block_cache_stats();
+        assert!(misses_after_s1 > 0, "expected misses on first shard 1 read");
+        assert!(bytes_after_s1 <= bc_limit, "cache must respect byte limit");
+
+        // Second identical read on shard 1 must hit the cache.
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard1 = st.ensure_shard_open(1, 1).unwrap();
+            let _ = shard1
+                .db
+                .engine
+                .with_lsm_mut_no_bump(|lsm| {
+                    drive_cursor_op(lsm, 0, &chunk_store, |c| c.seek_ge(b"s1-b0-k-0000"))
+                })
+                .unwrap()
+                .unwrap();
+        }
+        let (hits_after_s1_repeat, _m1, _e1, _b1) = lane.block_cache_stats();
+        assert!(hits_after_s1_repeat > 0, "expected cache hit on repeated shard 1 read");
+
+        // Reading blocks across all flushes of shard 2 shares the same cache and
+        // drives evictions once total cached bytes exceed `bc_limit`.
+        {
+            let st = unsafe { lane.get_mut() };
+            let shard2 = st.ensure_shard_open(2, 1).unwrap();
+            for batch in 0..4u32 {
+                let probe = format!("s2-b{batch}-k-0000").into_bytes();
+                let _ = shard2
+                    .db
+                    .engine
+                    .with_lsm_mut_no_bump(|lsm| {
+                        drive_cursor_op(lsm, 0, &chunk_store, |c| c.seek_ge(&probe))
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        let (_h2, misses_after_s2, evictions_after_s2, bytes_after_s2) = lane.block_cache_stats();
+        assert!(misses_after_s2 > misses_after_s1, "shard 2 shares the same cache stats");
+        assert!(bytes_after_s2 <= bc_limit, "shared cache must remain within byte budget");
+        assert!(
+            evictions_after_s2 > 0,
+            "expected evictions after loading blocks from both shards beyond {bc_limit}B budget"
+        );
+    }
+
+    #[test]
+    fn enforce_memtable_budget_flushes_largest_dirty_unlocked_shard() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let mut cfg = MdnodeConfig::default();
+        // Low budget so enforce_memtable_budget triggers easily.
+        cfg.memtable_budget_bytes = 1024;
+        let (lane, _sz, mut bg_rx) = make_lane_with_cfg(cfg, store);
+
+        // Create shard 1 (small dirty unlocked), shard 2 (largest dirty LOCKED),
+        // shard 3 (medium-large dirty unlocked).
+        {
+            let st = unsafe { lane.get_mut() };
+            for sid in [1u64, 2u64, 3u64] {
+                st.shard_zero.ensure_shard(sid, 1, 1, &st.owner_addr, 1);
+                let s = st.ensure_shard_open(sid, 1).unwrap();
+                s.dirty = true;
+            }
+            // Seed byte counts directly via engine overlay/commit.
+            let s1 = st.open_shards.shards.get_mut(&1).unwrap();
+            s1.db.engine.stage_system_put(0, b"a".to_vec(), vec![1u8; 200]).unwrap();
+            s1.db.engine.commit().unwrap();
+
+            let s2 = st.open_shards.shards.get_mut(&2).unwrap();
+            s2.db.engine.stage_system_put(0, b"b".to_vec(), vec![2u8; 5000]).unwrap();
+            s2.db.engine.commit().unwrap();
+            s2.lock.locked = true; // Must be skipped!
+
+            let s3 = st.open_shards.shards.get_mut(&3).unwrap();
+            s3.db.engine.stage_system_put(0, b"c".to_vec(), vec![3u8; 2000]).unwrap();
+            s3.db.engine.commit().unwrap();
+        }
+
+        let flushed = lane.enforce_memtable_budget().expect("enforce budget");
+        assert_eq!(flushed, Some(3), "must flush largest dirty UNLOCKED shard (3), skipping locked shard (2)");
+        {
+            let st = unsafe { lane.get_mut() };
+            assert!(!st.open_shards.shards.get(&3).unwrap().dirty);
+            assert!(st.open_shards.shards.get(&2).unwrap().dirty);
+            assert!(st.open_shards.shards.get(&1).unwrap().dirty);
+        }
+
+        let mut saw_flushed = false;
+        let mut saw_compact = false;
+        while let Ok(job) = bg_rx.pop() {
+            match job {
+                BgJob::ShardFlushed { shard_id: 3, .. } => saw_flushed = true,
+                BgJob::Compact { shard_id: 3, .. } => saw_compact = true,
+                _ => {}
+            }
+        }
+        assert!(saw_flushed, "expected BgJob::ShardFlushed for shard 3");
+        assert!(saw_compact, "expected BgJob::Compact hint for shard 3");
+    }
+
+    #[test]
+    fn shard_lock_wait_queue_fifo_and_removal() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _sz, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+        {
+            let st = unsafe { lane.get_mut() };
+            st.shard_zero.ensure_shard(1, 1, 1, &st.owner_addr, 1);
+            let _ = st.ensure_shard_open(1, 1).unwrap();
+        }
+
+        assert!(lane.try_acquire_shard_lock(1, 10));
+        assert!(!lane.try_acquire_shard_lock(1, 20));
+        assert!(!lane.try_acquire_shard_lock(1, 30));
+        assert!(!lane.try_acquire_shard_lock(1, 40));
+        // Duplicate waiter is ignored.
+        assert!(!lane.try_acquire_shard_lock(1, 20));
+
+        // Remove middle waiter (expired deadline).
+        lane.remove_lock_waiter(1, 30);
+
+        assert_eq!(lane.release_shard_lock_and_next_waiter(1), Some(20));
+        assert_eq!(lane.pop_next_lock_waiter(1), Some(40));
+        assert_eq!(lane.pop_next_lock_waiter(1), None);
+    }
+
+    #[test]
+    fn apply_lane_control_reload_split_and_outbox() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, sz, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store.clone());
+
+        // Seed shard 1 with keys spanning 'a'..'z' and flush.
+        {
+            let st = unsafe { lane.get_mut() };
+            st.shard_zero.ensure_shard(1, 1, 1, &st.owner_addr, 1);
+            let shard = st.ensure_shard_open(1, 1).unwrap();
+            shard
+                .db
+                .engine
+                .with_lsm_mut(|lsm| {
+                    lsm.put_cf(0, b"a".to_vec(), b"1".to_vec(), 1);
+                    lsm.put_cf(0, b"z".to_vec(), b"2".to_vec(), 1);
+                })
+                .unwrap();
+            st.flush_shard(1).unwrap();
+        }
+
+        // ReloadManifest on unlocked shard succeeds and preserves shared block cache.
+        let rec = sz.get_shard(1).unwrap();
+        lane.apply_lane_control(LaneControl::ReloadManifest {
+            shard_id: 1,
+            manifest_chunk_id: rec.manifest_chunk_id,
+            manifest_gen: rec.manifest_gen,
+        })
+        .expect("reload manifest");
+
+        // ReloadManifest on locked shard defers safely until lock release.
+        assert!(lane.try_acquire_shard_lock(1, 1));
+        lane.apply_lane_control(LaneControl::ReloadManifest {
+            shard_id: 1,
+            manifest_chunk_id: rec.manifest_chunk_id,
+            manifest_gen: rec.manifest_gen,
+        })
+        .expect("reload manifest while locked should defer safely");
+        assert!(
+            unsafe { lane.get_mut() }
+                .open_shards
+                .shards
+                .get(&1)
+                .unwrap()
+                .pending_reload
+                .is_some(),
+            "expected deferred reload to be queued while locked"
+        );
+        assert_eq!(lane.release_shard_lock_and_next_waiter(1), None);
+        assert!(
+            unsafe { lane.get_mut() }
+                .open_shards
+                .shards
+                .get(&1)
+                .unwrap()
+                .pending_reload
+                .is_none(),
+            "expected deferred reload to apply on lock release"
+        );
+
+        // ApplyOutboxLocal applies refcount delta on shard 1.
+        lane.apply_lane_control(LaneControl::ApplyOutboxLocal {
+            target_shard_id: 1,
+            source_shard_id: 9,
+            entries: vec![OutboxEntry {
+                outbox_seq: 1,
+                op_kind: "inc".to_string(),
+                target_hash: b"ref-hash".to_vec(),
+                delta: 1,
+            }],
+        })
+        .expect("apply outbox local");
+
+        // AutoSplit splits shard 1 at key "m".
+        lane.apply_lane_control(LaneControl::AutoSplit {
+            shard_id: 1,
+            split_key: b"m".to_vec(),
+        })
+        .expect("auto split");
+        assert_eq!(sz.get_shard(1).unwrap().state, "split");
+    }
+
+    #[test]
+    fn handle_request_with_bg_offload_returns_offload_for_temp_pin() {
+        let store = Arc::new(InMemoryClusterStore::new());
+        let (lane, _sz, _bg_rx) = make_lane_with_cfg(MdnodeConfig::default(), store);
+
+        // TempPin must return OffloadBg immediately without blocking.
+        let step = lane.handle_request_with_bg_offload(
+            RpcRequest::TempPin {
+                target_hash: b"chunk-abc".to_vec(),
+                ttl_ms: 5_000,
+                request_id: 42,
+            },
+            0,
+            &[],
+        );
+        match step {
+            LaneStepOutcome::OffloadBg(BgJob::TempPin {
+                target_hash,
+                ttl_ms,
+                reply,
+                ..
+            }) => {
+                assert_eq!(target_hash, b"chunk-abc");
+                assert_eq!(ttl_ms, 5_000);
+                assert!(reply.is_none());
+            }
+            other => panic!("expected OffloadBg(TempPin), got {other:?}"),
+        }
+
+        // Health returns Done immediately.
+        let health = lane.handle_request_with_bg_offload(RpcRequest::Health, 0, &[]);
+        assert!(matches!(health, LaneStepOutcome::Done(RpcResponse::Health { .. })));
     }
 }

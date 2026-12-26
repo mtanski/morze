@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use morze_log::{decode_manifest, encode_manifest, LogManifest, SegmentMeta};
 use morze_lsm::{
@@ -868,6 +868,7 @@ fn persist_state(
 #[derive(Clone)]
 pub struct ShardZero {
     inner: Arc<RwLock<ShardZeroState>>,
+    persist_mu: Arc<Mutex<()>>,
     route_gen: Arc<AtomicU64>,
     snapshot_salt: u64,
 }
@@ -889,6 +890,7 @@ impl ShardZero {
                 snapshot_gen: 0,
                 ..ShardZeroState::default()
             })),
+            persist_mu: Arc::new(Mutex::new(())),
             route_gen: Arc::new(AtomicU64::new(1)),
             snapshot_salt: next_snapshot_salt(),
         }
@@ -953,6 +955,7 @@ impl ShardZero {
         };
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
+            persist_mu: Arc::new(Mutex::new(())),
             route_gen: Arc::new(AtomicU64::new(1)),
             snapshot_salt: next_snapshot_salt(),
         })
@@ -961,6 +964,10 @@ impl ShardZero {
     /// Persist a binary `morze-lsm` + `morze-log` snapshot of `Shard 0` into
     /// `ClusterMetaStore` and CAS-update `morzedb/<tenant_id>/root_meta_shard` (`MZR2`).
     pub fn save_snapshot(&self, store: &dyn ClusterMetaStore) -> Result<u128, String> {
+        let _persist_guard = self
+            .persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (expected, copy, next_gen) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
             let expected = st.last_persisted_ptr;
@@ -990,6 +997,10 @@ impl ShardZero {
     /// remote snapshot, `Ok(false)` when no root pointer exists or the remote snapshot
     /// is not newer than the local copy.
     pub fn reload_from_store(&self, store: &dyn ClusterMetaStore) -> Result<bool, String> {
+        let _persist_guard = self
+            .persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some((_ptr, mut remote)) = load_state_from_store(store)? else {
             return Ok(false);
         };
@@ -1205,17 +1216,19 @@ impl ShardZero {
         }
     }
 
-    /// Owner- and lease-epoch-guarded manifest pointer update.
+    /// Owner-, lease-epoch-, and manifest-generation-guarded manifest pointer update.
     ///
-    /// Returns `Ok(true)` if the shard exists and both `owner_node_id` and
-    /// `host_lease_epoch` match, updating the manifest pointer and bumping
-    /// `manifest_gen`. Returns `Ok(false)` if the shard is absent or fenced out
-    /// by a different owner or lease epoch.
+    /// Returns `Ok(true)` if the shard exists, is not `"split"`, and
+    /// `owner_node_id`, `host_lease_epoch`, and `manifest_gen` all match, updating
+    /// the manifest pointer and bumping `manifest_gen`. Returns `Ok(false)` if the
+    /// shard is absent, `"split"`, or fenced out by a different owner, lease epoch,
+    /// or manifest generation.
     pub fn update_shard_manifest_fenced(
         &self,
         shard_id: u64,
         expected_owner_node_id: u64,
         expected_lease_epoch: u64,
+        expected_manifest_gen: u64,
         manifest_chunk_id: u128,
         size_bytes: u64,
     ) -> Result<bool, String> {
@@ -1229,8 +1242,10 @@ impl ShardZero {
         let Some(rec) = st.sys_shards.get_mut(&shard_id) else {
             return Ok(false);
         };
-        if rec.owner_node_id != expected_owner_node_id
+        if rec.state == "split"
+            || rec.owner_node_id != expected_owner_node_id
             || rec.host_lease_epoch != expected_lease_epoch
+            || rec.manifest_gen != expected_manifest_gen
         {
             return Ok(false);
         }
@@ -1365,6 +1380,10 @@ impl ShardZero {
             );
         }
         let lc = lane_count.max(1);
+        let _persist_guard = self
+            .persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (expected, copy, next_gen, claimed) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
             // Validate all target shards before staging any mutation.
@@ -1607,6 +1626,11 @@ impl ShardZeroLogManifestStore {
         store: &dyn ClusterMetaStore,
     ) -> Result<u128, String> {
         let updated_at_ms = now_ms();
+        let _persist_guard = self
+            .shard_zero
+            .persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (expected, copy, next_gen) = {
             let st = self.shard_zero.inner.read().expect("shard 0 lock poisoned");
             let expected = st.last_persisted_ptr;

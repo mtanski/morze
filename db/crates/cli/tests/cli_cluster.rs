@@ -215,9 +215,9 @@ fn cluster_repl_slash_commands_via_stdin_pipe() {
 \\use 1 0
 \\scan 1 - + 10
 \\fsck
+\\compact 1 --major --rewrite-clamped
 \\split 1 500
 \\shards
-\\compact 1 --major --rewrite-clamped
 \\q
 ";
     let out = run_cli_stdin(&["--anchor", &addr], session);

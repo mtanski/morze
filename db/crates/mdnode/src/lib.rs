@@ -19,6 +19,10 @@ pub use cluster::{
     LeaseStatus, RealClusterStore, DEFAULT_TENANT_ID, ROOT_META_KEY,
 };
 pub use config::{default_lsm_config, validate_tenant_id, MdnodeConfig, MAX_TENANT_ID_LEN};
+pub use lane::{
+    BgJob, BgOffloadReq, BgOffloadResp, LaneAuth, LaneControl, LaneRequest, LaneState,
+    LaneStepOutcome, BG_RING_CAP, SYS_META_CF_ID,
+};
 pub use meta::{
     DdlHistoryRecord, LogManifestPointer, ShardRecord, ShardZero, ShardZeroLogManifestStore,
     SharedSstRefRecord, TableGroupRecord,

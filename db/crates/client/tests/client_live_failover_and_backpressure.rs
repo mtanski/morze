@@ -217,7 +217,7 @@ fn tiny_max_open_shards_multi_shard_torture() {
 
     let transport = TcpTransport::new();
     for sid in 1..=8u64 {
-        let _ = transport
+        let create_resp = transport
             .call(
                 &addr,
                 &RpcRequest::Exec {
@@ -230,7 +230,11 @@ fn tiny_max_open_shards_multi_shard_torture() {
                 Duration::from_secs(5),
             )
             .expect("create table on shard");
-        let _ = transport
+        assert!(
+            matches!(create_resp, RpcResponse::Exec { .. }),
+            "create table on shard {sid} failed: {create_resp:?}"
+        );
+        let ins_resp = transport
             .call(
                 &addr,
                 &RpcRequest::Exec {
@@ -243,6 +247,10 @@ fn tiny_max_open_shards_multi_shard_torture() {
                 Duration::from_secs(5),
             )
             .expect("insert on shard");
+        assert!(
+            matches!(ins_resp, RpcResponse::Exec { .. }),
+            "insert on shard {sid} failed: {ins_resp:?}"
+        );
     }
 
     for sid in 1..=8u64 {
