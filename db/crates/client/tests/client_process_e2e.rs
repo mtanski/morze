@@ -47,6 +47,7 @@ fn wait_for_health(addr: &str, timeout: Duration) -> MorzeDb {
             max_retries: 3,
             initial_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(50),
+            ..ClientConfig::default()
         }) {
             if let Ok(health) = db.cluster_health(addr) {
                 if health.status.eq_ignore_ascii_case("ok") {

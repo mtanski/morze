@@ -15,9 +15,17 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     ))
 }
 
-fn assert_valid_report(report: &morzedb_bench::BenchReport, expected: Workload) {
+fn assert_valid_report(
+    report: &morzedb_bench::BenchReport,
+    expected: Workload,
+    expected_ops: u64,
+) {
     assert_eq!(report.workload, expected);
-    assert!(report.ops_completed > 0, "expected ops_completed > 0");
+    assert_eq!(
+        report.ops_completed, expected_ops,
+        "expected ops_completed == {expected_ops}, got {}",
+        report.ops_completed
+    );
     assert_eq!(report.failed, 0, "expected zero failed ops");
     assert!(report.elapsed_ms > 0.0, "expected elapsed_ms > 0");
     assert!(report.ops_per_sec > 0.0, "expected ops_per_sec > 0");
@@ -56,7 +64,7 @@ fn smoke_oltp_kv() {
         json: false,
     })
     .expect("run oltp-kv bench");
-    assert_valid_report(&report, Workload::OltpKv);
+    assert_valid_report(&report, Workload::OltpKv, 24);
 }
 
 #[test]
@@ -72,7 +80,7 @@ fn smoke_range_scan() {
         json: false,
     })
     .expect("run range-scan bench");
-    assert_valid_report(&report, Workload::RangeScan);
+    assert_valid_report(&report, Workload::RangeScan, 16);
 }
 
 #[test]
@@ -88,7 +96,7 @@ fn smoke_skip_scan() {
         json: false,
     })
     .expect("run skip-scan bench");
-    assert_valid_report(&report, Workload::SkipScan);
+    assert_valid_report(&report, Workload::SkipScan, 16);
 }
 
 #[test]
@@ -104,7 +112,7 @@ fn smoke_split_under_load() {
         json: false,
     })
     .expect("run split-under-load bench");
-    assert_valid_report(&report, Workload::SplitUnderLoad);
+    assert_valid_report(&report, Workload::SplitUnderLoad, 24);
 }
 
 #[test]
@@ -142,7 +150,7 @@ fn caller_supplied_data_dir_is_not_wiped_or_deleted() {
         json: false,
     })
     .expect("run oltp-kv bench");
-    assert_valid_report(&report, Workload::OltpKv);
+    assert_valid_report(&report, Workload::OltpKv, 8);
     assert!(sentinel.exists(), "caller-supplied data_dir must not be wiped");
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"important");
 

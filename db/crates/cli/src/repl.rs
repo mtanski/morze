@@ -4,18 +4,21 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use morzedb_client::{ClientConfig, MorzeDb};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
-use crate::backend::{format_result, CliBackend, ClusterBackend, LocalBackend, OutputMode};
+use crate::backend::{
+    format_result_with_options, CliBackend, ClusterBackend, LocalBackend, OutputMode,
+};
 
 const DEFAULT_LOCAL_DIR: &str = "morzedb-data";
+const MAX_INCLUDE_DEPTH: usize = 16;
 
 /// Parsed command-line configuration for `morzedb-cli`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CliConfig {
     pub local_dir: Option<PathBuf>,
     pub anchor_addr: Option<String>,
@@ -23,7 +26,28 @@ pub struct CliConfig {
     pub file: Option<PathBuf>,
     pub mode: OutputMode,
     pub timing: bool,
+    pub timeout_ms: Option<u64>,
+    pub auth_token: Option<String>,
     pub show_help: bool,
+}
+
+impl std::fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("local_dir", &self.local_dir)
+            .field("anchor_addr", &self.anchor_addr)
+            .field("command", &self.command)
+            .field("file", &self.file)
+            .field("mode", &self.mode)
+            .field("timing", &self.timing)
+            .field("timeout_ms", &self.timeout_ms)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("show_help", &self.show_help)
+            .finish()
+    }
 }
 
 impl Default for CliConfig {
@@ -35,6 +59,8 @@ impl Default for CliConfig {
             file: None,
             mode: OutputMode::Table,
             timing: false,
+            timeout_ms: None,
+            auth_token: None,
             show_help: false,
         }
     }
@@ -57,6 +83,8 @@ OPTIONS:
     -c <sql>                 Execute SQL statement(s) and exit
     -f <file.sql>            Execute SQL statements from file and exit
     --mode table|json|csv    Output format mode (default: table)
+    --timeout-ms <ms>        RPC request timeout in milliseconds
+    --auth-token <token>     Authentication token for cluster RPCs
     --timing                 Print execution time after each command
     -h, --help               Show this help message
 "
@@ -69,14 +97,21 @@ Slash commands:
   \\help                                  Show this help
   \\quit, \\q                              Exit morzedb-cli
   \\mode table|json|csv                   Change output format mode
+  \\x                                     Toggle expanded vertical output mode
   \\timing on|off                         Toggle elapsed time reporting
+  \\i <file.sql>                          Execute SQL statements from file
   \\groups                                List table groups, strategy, schema version
   \\tables                                List tables, group, placement, parent
   \\schema [group]                        Show canonical normalized DDL
   \\shards [group]                        Show shard IDs, bounds, SST counts
+  \\use <group> <key>                     Set active group and routing key
+  \\shard <id>                            Set active shard ID
+  \\scan <group> <lo> <hi> [limit]        Range-scan raw KV pairs
+  \\skipscan <group> <plen> <start> [lim] Skip-scan distinct key prefixes
   \\explain route <group> <key>           Show target shard ID and hex routing key
   \\split <shard_id> <key>                Split a shard at the given key
-  \\compact <shard_id> [--rewrite-clamped] Trigger compaction on a shard
+  \\compact <shard_id> [--cf ID] [--major] [--rewrite-clamped]
+                                          Trigger compaction on a shard
   \\health                                 Show cluster node health
   \\outbox [shard_id]                      Show cross-shard outbox status
   \\fsck                                   Check shard bound contiguity and health
@@ -94,41 +129,59 @@ where
     let mut iter = args.into_iter().map(|s| s.as_ref().to_string());
 
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--local" => {
-                let val = iter
+        let (flag, inline_val) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (arg.as_str(), None),
+            }
+        } else {
+            (arg.as_str(), None)
+        };
+        let mut take_val = |name: &str| -> Result<String, String> {
+            match inline_val.clone() {
+                Some(v) => Ok(v),
+                None => iter
                     .next()
-                    .ok_or_else(|| "missing value for --local".to_string())?;
-                cfg.local_dir = Some(PathBuf::from(val));
+                    .ok_or_else(|| format!("missing value for {name}")),
+            }
+        };
+
+        match flag {
+            "--local" => {
+                cfg.local_dir = Some(PathBuf::from(take_val("--local")?));
             }
             "--anchor" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --anchor".to_string())?;
-                cfg.anchor_addr = Some(val);
+                cfg.anchor_addr = Some(take_val("--anchor")?);
             }
             "-c" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for -c".to_string())?;
-                cfg.command = Some(val);
+                cfg.command = Some(take_val("-c")?);
             }
             "-f" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for -f".to_string())?;
-                cfg.file = Some(PathBuf::from(val));
+                cfg.file = Some(PathBuf::from(take_val("-f")?));
             }
             "--mode" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --mode".to_string())?;
-                cfg.mode = OutputMode::from_str(&val)?;
+                cfg.mode = OutputMode::from_str(&take_val("--mode")?)?;
+            }
+            "--timeout-ms" => {
+                let raw = take_val("--timeout-ms")?;
+                let ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid value for --timeout-ms: '{raw}'"))?;
+                cfg.timeout_ms = Some(ms);
+            }
+            "--auth-token" => {
+                cfg.auth_token = Some(take_val("--auth-token")?);
             }
             "--timing" => {
+                if inline_val.is_some() {
+                    return Err("--timing does not accept a value".to_string());
+                }
                 cfg.timing = true;
             }
             "-h" | "--help" => {
+                if inline_val.is_some() {
+                    return Err(format!("{flag} does not accept a value"));
+                }
                 cfg.show_help = true;
             }
             other => {
@@ -163,11 +216,16 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
         if anchors.is_empty() {
             return Err("invalid --anchor value: at least one address is required".to_string());
         }
-        let db = MorzeDb::connect(ClientConfig {
+        let mut client_cfg = ClientConfig {
             anchor_addrs: anchors.clone(),
+            auth_token: cfg.auth_token.map(|t| t.into_bytes()),
             ..Default::default()
-        })
-        .map_err(|e| format!("failed to connect to cluster anchor(s) '{addr_list}': {e}"))?;
+        };
+        if let Some(ms) = cfg.timeout_ms {
+            client_cfg.request_timeout = Duration::from_millis(ms);
+        }
+        let db = MorzeDb::connect(client_cfg)
+            .map_err(|e| format!("failed to connect to cluster anchor(s) '{addr_list}': {e}"))?;
         let initial_route = db
             .list_shards(None)
             .ok()
@@ -227,11 +285,21 @@ fn exec_sql_and_print(
     mode: OutputMode,
     timing: bool,
 ) -> Result<(), String> {
+    exec_sql_and_print_with_options(backend, sql, mode, timing, false)
+}
+
+fn exec_sql_and_print_with_options(
+    backend: &mut dyn CliBackend,
+    sql: &str,
+    mode: OutputMode,
+    timing: bool,
+    expanded: bool,
+) -> Result<(), String> {
     let start = Instant::now();
     let results = backend.execute_sql(sql)?;
     let elapsed = start.elapsed();
     for res in results {
-        println!("{}", format_result(&res, mode));
+        println!("{}", format_result_with_options(&res, mode, expanded));
     }
     if timing {
         println!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
@@ -247,6 +315,7 @@ pub fn run_repl(
     history_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let mut sql_buf = String::new();
+    let mut expanded = false;
 
     if io::stdin().is_terminal() {
         let mut editor =
@@ -264,7 +333,15 @@ pub fn run_repl(
             match editor.readline(prompt) {
                 Ok(line) => {
                     let _ = editor.add_history_entry(&line);
-                    match handle_repl_line(backend, &mut sql_buf, &line, &mut mode, &mut timing) {
+                    match handle_repl_line(
+                        backend,
+                        &mut sql_buf,
+                        &line,
+                        &mut mode,
+                        &mut timing,
+                        &mut expanded,
+                        0,
+                    ) {
                         LineOutcome::Continue => {}
                         LineOutcome::Quit => break,
                         LineOutcome::Error(msg) => {
@@ -288,7 +365,15 @@ pub fn run_repl(
         let mut had_error = false;
         for line_res in stdin.lock().lines() {
             let line = line_res.map_err(|e| format!("failed reading stdin: {e}"))?;
-            match handle_repl_line(backend, &mut sql_buf, &line, &mut mode, &mut timing) {
+            match handle_repl_line(
+                backend,
+                &mut sql_buf,
+                &line,
+                &mut mode,
+                &mut timing,
+                &mut expanded,
+                0,
+            ) {
                 LineOutcome::Continue => {}
                 LineOutcome::Quit => break,
                 LineOutcome::Error(msg) => {
@@ -299,7 +384,7 @@ pub fn run_repl(
         }
         if !sql_buf.trim().is_empty() {
             let stmt = std::mem::take(&mut sql_buf);
-            if let Err(msg) = exec_sql_and_print(backend, &stmt, mode, timing) {
+            if let Err(msg) = exec_sql_and_print_with_options(backend, &stmt, mode, timing, expanded) {
                 return Err(msg);
             }
         }
@@ -310,7 +395,7 @@ pub fn run_repl(
     }
 
     if !sql_buf.trim().is_empty() {
-        if let Err(msg) = exec_sql_and_print(backend, &sql_buf, mode, timing) {
+        if let Err(msg) = exec_sql_and_print_with_options(backend, &sql_buf, mode, timing, expanded) {
             return Err(msg);
         }
     }
@@ -329,6 +414,8 @@ fn handle_repl_line(
     line: &str,
     mode: &mut OutputMode,
     timing: &mut bool,
+    expanded: &mut bool,
+    include_depth: usize,
 ) -> LineOutcome {
     let trimmed = line.trim();
     if sql_buf.trim().is_empty() {
@@ -336,7 +423,14 @@ fn handle_repl_line(
             return LineOutcome::Continue;
         }
         if trimmed.starts_with('\\') {
-            return handle_slash_command(backend, trimmed, mode, timing);
+            return handle_slash_command(
+                backend,
+                trimmed,
+                mode,
+                timing,
+                expanded,
+                include_depth,
+            );
         }
     }
 
@@ -347,11 +441,75 @@ fn handle_repl_line(
 
     if has_trailing_semicolon(sql_buf) {
         let stmt = std::mem::take(sql_buf);
-        if let Err(err) = exec_sql_and_print(backend, &stmt, *mode, *timing) {
+        if let Err(err) = exec_sql_and_print_with_options(backend, &stmt, *mode, *timing, *expanded) {
             return LineOutcome::Error(err);
         }
     }
     LineOutcome::Continue
+}
+
+/// Splits a slash command line into arguments, supporting `'single'`, `"double"`,
+/// and backslash-escaped spaces so keys with spaces can be passed directly.
+pub fn split_slash_args(line: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        return Err("trailing backslash in quoted argument".to_string());
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(&next) = chars.peek() {
+                        if next == '\'' || next == '"' || next == '\\' || next.is_whitespace() {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                other => {
+                    in_token = true;
+                    cur.push(other);
+                }
+            },
+        }
+    }
+
+    if let Some(q) = quote {
+        return Err(format!("unterminated quote ({q}) in command"));
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
 }
 
 fn handle_slash_command(
@@ -359,9 +517,17 @@ fn handle_slash_command(
     line: &str,
     mode: &mut OutputMode,
     timing: &mut bool,
+    expanded: &mut bool,
+    include_depth: usize,
 ) -> LineOutcome {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    let cmd = parts[0];
+    let parts = match split_slash_args(line) {
+        Ok(p) => p,
+        Err(e) => return LineOutcome::Error(e),
+    };
+    if parts.is_empty() {
+        return LineOutcome::Continue;
+    }
+    let cmd = parts[0].as_str();
     let start = Instant::now();
 
     let result = match cmd {
@@ -370,11 +536,79 @@ fn handle_slash_command(
             return LineOutcome::Continue;
         }
         "\\quit" | "\\q" => return LineOutcome::Quit,
+        "\\x" => {
+            if parts.len() == 1 {
+                *expanded = !*expanded;
+            } else if parts.len() == 2 {
+                match parts[1].to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => *expanded = true,
+                    "off" | "false" | "0" => *expanded = false,
+                    other => {
+                        return LineOutcome::Error(format!(
+                            "invalid \\x value '{other}': expected on or off"
+                        ));
+                    }
+                }
+            } else {
+                return LineOutcome::Error("usage: \\x [on|off]".to_string());
+            }
+            println!(
+                "Expanded display is {}.",
+                if *expanded { "on" } else { "off" }
+            );
+            return LineOutcome::Continue;
+        }
+        "\\i" => {
+            if parts.len() != 2 {
+                return LineOutcome::Error("usage: \\i <file.sql>".to_string());
+            }
+            if include_depth >= MAX_INCLUDE_DEPTH {
+                return LineOutcome::Error(format!(
+                    "include nesting depth exceeded (max {MAX_INCLUDE_DEPTH})"
+                ));
+            }
+            let path = &parts[1];
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    let mut include_sql_buf = String::new();
+                    for include_line in content.lines() {
+                        match handle_repl_line(
+                            backend,
+                            &mut include_sql_buf,
+                            include_line,
+                            mode,
+                            timing,
+                            expanded,
+                            include_depth + 1,
+                        ) {
+                            LineOutcome::Continue => {}
+                            LineOutcome::Quit => return LineOutcome::Quit,
+                            LineOutcome::Error(msg) => return LineOutcome::Error(msg),
+                        }
+                    }
+                    if !include_sql_buf.trim().is_empty() {
+                        if let Err(e) = exec_sql_and_print_with_options(
+                            backend,
+                            &include_sql_buf,
+                            *mode,
+                            *timing,
+                            *expanded,
+                        ) {
+                            return LineOutcome::Error(e);
+                        }
+                    }
+                    return LineOutcome::Continue;
+                }
+                Err(e) => {
+                    return LineOutcome::Error(format!("failed to read SQL file '{path}': {e}"));
+                }
+            }
+        }
         "\\mode" => {
             if parts.len() != 2 {
                 return LineOutcome::Error("usage: \\mode table|json|csv".to_string());
             }
-            match OutputMode::from_str(parts[1]) {
+            match OutputMode::from_str(&parts[1]) {
                 Ok(m) => {
                     *mode = m;
                     println!("mode: {m}");
@@ -407,11 +641,62 @@ fn handle_slash_command(
         }
         "\\groups" => backend.list_groups(),
         "\\tables" => backend.list_tables(),
-        "\\schema" => backend.show_schema(parts.get(1).copied()),
-        "\\shards" => backend.list_shards(parts.get(1).copied()),
+        "\\schema" => backend.show_schema(parts.get(1).map(String::as_str)),
+        "\\shards" => backend.list_shards(parts.get(1).map(String::as_str)),
+        "\\use" => {
+            if parts.len() != 3 {
+                Err("usage: \\use <group> <key>".to_string())
+            } else {
+                backend.use_route(&parts[1], &parts[2])
+            }
+        }
+        "\\shard" => {
+            if parts.len() != 2 {
+                Err("usage: \\shard <id>".to_string())
+            } else {
+                match parts[1].parse::<u64>() {
+                    Ok(id) => backend.use_shard(id),
+                    Err(_) => Err(format!("invalid shard_id '{}'", parts[1])),
+                }
+            }
+        }
+        "\\scan" => {
+            if parts.len() < 4 || parts.len() > 5 {
+                Err("usage: \\scan <group> <lo> <hi> [limit]".to_string())
+            } else {
+                let limit = match parts.get(4) {
+                    Some(raw) => match raw.parse::<u32>() {
+                        Ok(n) => n,
+                        Err(_) => return LineOutcome::Error(format!("invalid limit '{raw}'")),
+                    },
+                    None => 64,
+                };
+                backend.scan_range(&parts[1], &parts[2], &parts[3], limit)
+            }
+        }
+        "\\skipscan" => {
+            if parts.len() < 4 || parts.len() > 5 {
+                Err("usage: \\skipscan <group> <prefix_len> <start> [limit]".to_string())
+            } else {
+                let prefix_len = match parts[2].parse::<u32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return LineOutcome::Error(format!("invalid prefix_len '{}'", parts[2]))
+                    }
+                };
+                let limit = match parts.get(4) {
+                    Some(raw) => match raw.parse::<u32>() {
+                        Ok(n) => n,
+                        Err(_) => return LineOutcome::Error(format!("invalid limit '{raw}'")),
+                    },
+                    None => 64,
+                };
+                backend.skip_scan(&parts[1], prefix_len, &parts[3], limit)
+            }
+        }
         "\\explain" => {
             if parts.len() == 4 && parts[1].eq_ignore_ascii_case("route") {
-                backend.explain_route(parts[2], parts[3])
+                backend.explain_route(&parts[2], &parts[3])
             } else {
                 Err("usage: \\explain route <group> <key>".to_string())
             }
@@ -421,26 +706,12 @@ fn handle_slash_command(
                 Err("usage: \\split <shard_id> <key>".to_string())
             } else {
                 match parts[1].parse::<u64>() {
-                    Ok(shard_id) => backend.split_shard(shard_id, parts[2]),
+                    Ok(shard_id) => backend.split_shard(shard_id, &parts[2]),
                     Err(_) => Err(format!("invalid shard_id '{}'", parts[1])),
                 }
             }
         }
-        "\\compact" => {
-            if parts.len() < 2 || parts.len() > 3 {
-                Err("usage: \\compact <shard_id> [--rewrite-clamped]".to_string())
-            } else {
-                let rewrite_clamped = parts.get(2).map(|s| *s == "--rewrite-clamped").unwrap_or(false);
-                if parts.len() == 3 && !rewrite_clamped {
-                    Err(format!("unknown option '{}' for \\compact", parts[2]))
-                } else {
-                    match parts[1].parse::<u64>() {
-                        Ok(shard_id) => backend.compact_shard(shard_id, rewrite_clamped),
-                        Err(_) => Err(format!("invalid shard_id '{}'", parts[1])),
-                    }
-                }
-            }
-        }
+        "\\compact" => parse_compact_command(backend, &parts),
         "\\health" => backend.health(),
         "\\outbox" => {
             if parts.len() > 2 {
@@ -468,7 +739,7 @@ fn handle_slash_command(
                     });
                 let rendered = crate::backend::CliResult::Rows(table);
                 if has_error {
-                    println!("{}", format_result(&rendered, *mode));
+                    println!("{}", format_result_with_options(&rendered, *mode, *expanded));
                     return LineOutcome::Error("fsck reported one or more errors".to_string());
                 }
                 Ok(rendered)
@@ -480,7 +751,7 @@ fn handle_slash_command(
 
     match result {
         Ok(res) => {
-            println!("{}", format_result(&res, *mode));
+            println!("{}", format_result_with_options(&res, *mode, *expanded));
             if *timing {
                 println!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
             }
@@ -488,6 +759,60 @@ fn handle_slash_command(
         }
         Err(e) => LineOutcome::Error(e),
     }
+}
+
+fn parse_compact_command(
+    backend: &mut dyn CliBackend,
+    parts: &[String],
+) -> Result<crate::backend::CliResult, String> {
+    if parts.len() < 2 {
+        return Err("usage: \\compact <shard_id> [--cf ID] [--major] [--rewrite-clamped]".to_string());
+    }
+    let shard_id = parts[1]
+        .parse::<u64>()
+        .map_err(|_| format!("invalid shard_id '{}'", parts[1]))?;
+    let mut cf_id: Option<u32> = None;
+    let mut major = false;
+    let mut rewrite_clamped = false;
+    let mut i = 2;
+    while i < parts.len() {
+        match parts[i].as_str() {
+            "--major" => {
+                major = true;
+            }
+            "--rewrite-clamped" => {
+                rewrite_clamped = true;
+            }
+            "--cf" => {
+                if cf_id.is_some() {
+                    return Err("duplicate --cf option for \\compact".to_string());
+                }
+                i += 1;
+                let raw = parts
+                    .get(i)
+                    .ok_or_else(|| "missing value for --cf".to_string())?;
+                cf_id = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --cf value '{raw}'"))?,
+                );
+            }
+            other => {
+                if let Some(raw) = other.strip_prefix("--cf=") {
+                    if cf_id.is_some() {
+                        return Err("duplicate --cf option for \\compact".to_string());
+                    }
+                    cf_id = Some(
+                        raw.parse::<u32>()
+                            .map_err(|_| format!("invalid --cf value '{raw}'"))?,
+                    );
+                } else {
+                    return Err(format!("unknown option '{other}' for \\compact"));
+                }
+            }
+        }
+        i += 1;
+    }
+    backend.compact_shard_with_options(shard_id, cf_id, major, rewrite_clamped)
 }
 
 /// Returns `true` if `buf` ends with a semicolon outside quotes and line/block comments.

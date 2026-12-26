@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use morze_lsm::{LsmManifest, SstMeta};
-use morzedb_fsck::{audit_cluster, ChunkInventory, FsckIssue};
-use morzedb_mdnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero};
+use morzedb_fsck::{
+    audit_cluster, gc_orphans_with_barrier, ChunkInventory, FsckIssue, InMemoryChunkInventory,
+    OutboxBarrier,
+};
+use morzedb_mdnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable};
 
 fn make_sst(sst_id: u64, chunk_id: u128, min_key: &[u8], max_key: &[u8], shared: bool) -> SstMeta {
     SstMeta {
@@ -24,6 +27,7 @@ fn make_sst(sst_id: u64, chunk_id: u128, min_key: &[u8], max_key: &[u8], shared:
         clamp_high: None,
         shared,
         tombstone_count: 0,
+        pool_id: 1,
     }
 }
 
@@ -102,6 +106,7 @@ fn setup_split_cluster() -> (InMemoryClusterStore, ShardZero, u128, u128, u128) 
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: left_manifest_cid,
@@ -117,6 +122,7 @@ fn setup_split_cluster() -> (InMemoryClusterStore, ShardZero, u128, u128, u128) 
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: right_manifest_cid,
@@ -158,6 +164,7 @@ fn detects_overlapping_shards_and_gaps() {
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: 0,
@@ -173,6 +180,7 @@ fn detects_overlapping_shards_and_gaps() {
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: 0,
@@ -249,6 +257,7 @@ fn detects_missing_manifest_corrupt_crc_and_missing_sst() {
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: corrupt_manifest_cid,
@@ -264,6 +273,7 @@ fn detects_missing_manifest_corrupt_crc_and_missing_sst() {
         high_key: Vec::new(),
         owner_node_id: 1,
         owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
         host_lease_epoch: 1,
         log_manifest_chunk_id: 0,
         manifest_chunk_id: ok_manifest_with_missing_sst,
@@ -403,6 +413,15 @@ fn root_meta_load_error_disables_orphan_gc() {
         ) -> Result<Option<(String, u64, u64)>, String> {
             Ok(None)
         }
+        fn list_leases(&self, _now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+            Ok(Vec::new())
+        }
+        fn get_range(&self, _chunk_id: u128, _offset: u64, _len: u32) -> Result<Vec<u8>, String> {
+            Err("simulated range read error".to_string())
+        }
+        fn seal_chunk(&self, _chunk_id: u128, _epoch: u64) -> Result<u64, String> {
+            Err("simulated seal error".to_string())
+        }
     }
 
     let sz = ShardZero::new();
@@ -472,4 +491,255 @@ fn draining_shard_and_snapshot_ref_chunks_are_protected_from_gc() {
     let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![orphan_cid]);
+}
+
+#[test]
+fn gc_orphans_with_barrier_blocks_live_pin_and_lagging_outbox_and_deletes_safe_orphan() {
+    let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
+    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
+
+    let pinned_orphan = 0x9100_0001_u128;
+    let free_orphan = 0x9100_0002_u128;
+    let young_orphan = 0x9100_0003_u128;
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (shared_sst_cid, 9999),
+        (left_manifest_cid, 9999),
+        (right_manifest_cid, 9999),
+        (pinned_orphan, 9999),
+        (free_orphan, 9999),
+        (young_orphan, 10),
+    ]);
+
+    let mut pins = TempPinTable::new();
+    pins.pin(pinned_orphan.to_le_bytes().to_vec(), 60_000, 1_000)
+        .unwrap();
+
+    // 1. Lagging outbox barrier blocks ALL orphan deletion.
+    let lagging = OutboxBarrier::lagging(2_000);
+    let r1 = gc_orphans_with_barrier(&store, &sz, &[], &inv, &pins, &lagging, 3600);
+    assert_eq!(r1.reaped_orphans, 0);
+    assert!(inv.deleted().is_empty());
+    assert!(inv.contains(pinned_orphan));
+    assert!(inv.contains(free_orphan));
+
+    // 2. Caught-up barrier deletes unpinned zero-ref orphan past min_age_secs,
+    //    but MUST preserve live-pinned orphan and young orphan.
+    let caught_up = OutboxBarrier::caught_up(2_000);
+    let r2 = gc_orphans_with_barrier(&store, &sz, &[], &inv, &pins, &caught_up, 3600);
+    assert_eq!(r2.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![free_orphan]);
+    assert!(inv.contains(pinned_orphan));
+    assert!(inv.contains(young_orphan));
+
+    // 3. Once pin expires, caught-up barrier reaps the formerly pinned orphan.
+    let after_expiry = OutboxBarrier::caught_up(62_000);
+    let r3 = gc_orphans_with_barrier(&store, &sz, &[], &inv, &pins, &after_expiry, 3600);
+    assert_eq!(r3.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![free_orphan, pinned_orphan]);
+    assert!(!inv.contains(pinned_orphan));
+    assert!(inv.contains(young_orphan));
+}
+
+#[test]
+fn negative_ref_count_blocks_gc_and_protects_chunk() {
+    let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
+    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
+
+    let bad_chunk_cid = 0x7777_0001_u128;
+    let orphan_cid = 0x7777_9999_u128;
+
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shared_sst_refs"][bad_chunk_cid.to_string()] = serde_json::json!({
+        "chunk_id": bad_chunk_cid,
+        "ref_count": -1,
+    });
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (shared_sst_cid, 9999),
+        (left_manifest_cid, 9999),
+        (right_manifest_cid, 9999),
+        (bad_chunk_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    assert!(report.issues.contains(&FsckIssue::NegativeRefCount {
+        chunk_id: bad_chunk_cid,
+        value: -1,
+    }));
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(inv.deleted().is_empty());
+    assert!(inv.contains(bad_chunk_cid));
+    assert!(inv.contains(orphan_cid));
+}
+
+#[test]
+fn watermark_regression_blocks_gc() {
+    let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
+    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
+    let orphan_cid = 0x8888_9999_u128;
+
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (shared_sst_cid, 9999),
+        (left_manifest_cid, 9999),
+        (right_manifest_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+
+    let report = audit_cluster(&store, &sz, &[(2, 50, 40)], Some(&inv), true, 60);
+    assert!(report.issues.contains(&FsckIssue::WatermarkRegression {
+        source_shard_id: 2,
+        watermark: 50,
+        max_committed_seq: 40,
+    }));
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(inv.deleted().is_empty());
+    assert!(inv.contains(orphan_cid));
+}
+
+#[test]
+fn delete_chunk_error_is_reported() {
+    struct FailDeleteInventory(u128);
+
+    impl ChunkInventory for FailDeleteInventory {
+        fn list_chunks_with_age(&self) -> Vec<(u128, u64)> {
+            vec![(self.0, 9999)]
+        }
+
+        fn delete_chunk(&self, _chunk_id: u128) -> Result<(), String> {
+            Err("simulated delete failure".to_string())
+        }
+    }
+
+    let (store, sz, _, _, _) = setup_split_cluster();
+    let orphan_cid = 0x9999_0001_u128;
+    let inv = FailDeleteInventory(orphan_cid);
+
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(report.issues.contains(&FsckIssue::DeleteChunkError {
+        chunk_id: orphan_cid,
+        err: "simulated delete failure".to_string(),
+    }));
+}
+
+#[test]
+fn barrier_now_ms_u64_max_blocks_gc() {
+    let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
+    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
+    let orphan_cid = 0xAAAA_0001_u128;
+
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (shared_sst_cid, 9999),
+        (left_manifest_cid, 9999),
+        (right_manifest_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+
+    let pins = TempPinTable::new();
+    let skewed = OutboxBarrier::caught_up(u64::MAX);
+    let report = gc_orphans_with_barrier(&store, &sz, &[], &inv, &pins, &skewed, 60);
+    assert!(report.issues.contains(&FsckIssue::InvalidBarrierTimestamp {
+        now_ms: u64::MAX,
+    }));
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(inv.deleted().is_empty());
+    assert!(inv.contains(orphan_cid));
+}
+
+#[test]
+fn split_parent_shard_chunks_are_protected_from_gc() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("split_prot", "range", "CREATE TABLE split_prot (id INT)");
+
+    let parent_sst_cid = 0xBBBB_0001_u128;
+    let parent_manifest_cid = 0xBBBB_0002_u128;
+    let parent_log_cid = 0xBBBB_0003_u128;
+    let orphan_cid = 0xBBBB_9999_u128;
+
+    store.put_chunk(parent_sst_cid, b"parent-sst".to_vec()).unwrap();
+    store
+        .put_chunk(
+            parent_manifest_cid,
+            make_manifest_bytes(1, vec![make_sst(1, parent_sst_cid, b"a", b"z", false)]),
+        )
+        .unwrap();
+    store.put_chunk(parent_log_cid, b"parent-log".to_vec()).unwrap();
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.update_shard_manifest(1, parent_manifest_cid, 1);
+    let left = ShardRecord {
+        shard_id: 2,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: 0,
+        manifest_gen: 0,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    let right = ShardRecord {
+        shard_id: 3,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        owner_lane: 0,
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: 0,
+        manifest_gen: 0,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    sz.apply_split(1, b"m", left, right, &[]).unwrap();
+    sz.save_snapshot(&store).unwrap();
+
+    // Attach log_manifest_chunk_id to the split parent shard in the snapshot.
+    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(parent_log_cid);
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
+    assert_eq!(sz_reloaded.get_shard(1).unwrap().state, "split");
+
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (parent_sst_cid, 9999),
+        (parent_manifest_cid, 9999),
+        (parent_log_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+
+    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    assert_eq!(report.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![orphan_cid]);
+    assert!(inv.contains(parent_sst_cid));
+    assert!(inv.contains(parent_manifest_cid));
+    assert!(inv.contains(parent_log_cid));
 }

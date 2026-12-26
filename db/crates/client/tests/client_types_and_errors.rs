@@ -252,3 +252,79 @@ fn error_retryable_classification_and_rpc_mapping() {
     assert!(matches!(overloaded, MorzeDbError::Overloaded(_)));
     assert!(!overloaded.is_retryable());
 }
+
+#[test]
+fn u32_i16_uuid16_to_sql_and_from_sql_roundtrip_and_errors() {
+    let uuid: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let p = params![u32::MAX, -123_i16, uuid, &uuid];
+    assert_eq!(p[0], SqlValue::Int(i64::from(u32::MAX)));
+    assert_eq!(p[1], SqlValue::Int(-123));
+    assert_eq!(p[2], SqlValue::Blob(uuid.to_vec()));
+    assert_eq!(p[3], SqlValue::Blob(uuid.to_vec()));
+
+    assert_eq!(u32::from_sql("c", &SqlValue::Int(i64::from(u32::MAX))).unwrap(), u32::MAX);
+    assert!(matches!(
+        u32::from_sql("c", &SqlValue::Int(-1)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        u32::from_sql("c", &SqlValue::Int(i64::from(u32::MAX) + 1)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+
+    assert_eq!(i16::from_sql("c", &SqlValue::Int(-32768)).unwrap(), i16::MIN);
+    assert_eq!(i16::from_sql("c", &SqlValue::Int(32767)).unwrap(), i16::MAX);
+    assert!(matches!(
+        i16::from_sql("c", &SqlValue::Int(40000)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+
+    assert_eq!(<[u8; 16]>::from_sql("id", &SqlValue::Blob(uuid.to_vec())).unwrap(), uuid);
+    assert!(matches!(
+        <[u8; 16]>::from_sql("id", &SqlValue::Blob(vec![0; 15])),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        <[u8; 16]>::from_sql("id", &SqlValue::Text("nope".to_string())),
+        Err(MorzeDbError::TypeMismatch { expected: "BLOB", .. })
+    ));
+}
+
+#[test]
+fn unauthenticated_permission_denied_data_corruption_mapping() {
+    for (code, expected) in [
+        (ErrorCode::Unauthenticated, "unauthenticated"),
+        (ErrorCode::PermissionDenied, "permission denied"),
+        (ErrorCode::DataCorruption, "data corruption"),
+    ] {
+        let err = MorzeDbError::from_rpc_error(RpcErrorPayload {
+            code,
+            message: "detail".to_string(),
+            latest_route_epoch: 0,
+            owner_node_id: 0,
+            owner_addr: String::new(),
+        });
+        assert!(!err.is_retryable(), "expected non-retryable for {code:?}");
+        assert!(
+            err.to_string().contains(expected),
+            "expected '{expected}' in '{err}'"
+        );
+    }
+}
+
+#[test]
+fn client_config_debug_redacts_auth_token() {
+    let secret = b"super-secret-token-xyz";
+    let cfg = morzedb_client::ClientConfig {
+        anchor_addrs: vec!["127.0.0.1:9000".to_string()],
+        auth_token: Some(secret.to_vec()),
+        ..Default::default()
+    };
+    let rendered = format!("{cfg:?}");
+    assert!(rendered.contains("<redacted>"), "got: {rendered}");
+    assert!(!rendered.contains("super-secret-token-xyz"), "leaked secret: {rendered}");
+
+    let cfg_none = morzedb_client::ClientConfig::default();
+    let rendered_none = format!("{cfg_none:?}");
+    assert!(rendered_none.contains("auth_token: None"), "got: {rendered_none}");
+}

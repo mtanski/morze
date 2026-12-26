@@ -199,6 +199,7 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
                 split_threshold_bytes: 64 * 1024 * 1024,
                 tombstone_compaction_ratio: 0.25,
                 clamped_waste_threshold: 0.50,
+                ..MdnodeConfig::default()
             };
             let (srv, _store) = MdnodeServer::start_in_memory(server_cfg)?;
             let addr = srv.local_addr().to_string();
@@ -232,6 +233,7 @@ fn run_against_anchor(
         max_retries: 8,
         initial_backoff: Duration::from_millis(2),
         max_backoff: Duration::from_millis(50),
+        auth_token: None,
     })
     .map_err(|e| format!("failed to connect to {anchor_addr}: {e}"))?;
     db.register_group(DEFAULT_GROUP, DEFAULT_GROUP_ID);
@@ -348,7 +350,7 @@ fn seed_kv_entries(anchor_addr: &str, keys: usize, prefixes: usize) -> Result<()
 
     for i in 0..keys {
         let p = i % prefixes;
-        let raw_key = format!("p{p:04}/k{i:06}").into_bytes();
+        let raw_key = format!("p{p:05}/k{i:06}").into_bytes();
         batch.push(OutboxEntry {
             outbox_seq: seq,
             op_kind: "put".to_string(),
@@ -409,8 +411,8 @@ fn run_range_scan(
     let start = Instant::now();
     for i in 0..ops {
         let p = i % prefixes;
-        let low = format!("p{p:04}/");
-        let high = format!("p{:04}/", p + 1);
+        let low = format!("p{p:05}/");
+        let high = format!("p{:05}/", p + 1);
         let op_start = Instant::now();
         let mut bytes: u64 = 0;
         let mut scan_err: Option<MorzeDbError> = None;
@@ -468,13 +470,13 @@ fn run_skip_scan(
     let mut failed: u64 = 0;
     let mut stale_epoch_retries: u64 = 0;
     let mut overloaded: u64 = 0;
-    let prefix_len: u32 = 5; // "p0000"
+    let prefix_len: u32 = 6; // "p00000"
     let limit = prefixes.min(64) as u32;
 
     let start = Instant::now();
     for i in 0..ops {
         let start_p = i % prefixes;
-        let start_key = format!("p{start_p:04}/");
+        let start_key = format!("p{start_p:05}/");
         let op_start = Instant::now();
         let mut bytes: u64 = 0;
         let mut scan_err: Option<MorzeDbError> = None;
@@ -550,9 +552,15 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
     for i in 0..ops {
         if !split_done && i == split_at_op {
             split_done = true;
-            if let Ok(route) = db.explain_route(DEFAULT_GROUP, b"m") {
-                let _ = db.split_shard(route.shard_id, b"m");
-            }
+            let route = db
+                .explain_route(DEFAULT_GROUP, b"m")
+                .map_err(|e| format!("split-under-load explain_route failed: {e}"))?;
+            db.split_shard(route.shard_id, b"m").map_err(|e| {
+                format!(
+                    "split-under-load split_shard({}) failed: {e}",
+                    route.shard_id
+                )
+            })?;
         }
 
         let side = if i % 2 == 0 { 'a' } else { 'z' };

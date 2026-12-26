@@ -60,6 +60,15 @@ pub enum MorzeDbError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("unauthenticated: {0}")]
+    Unauthenticated(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("data corruption: {0}")]
+    DataCorruption(String),
+
     #[error("cluster error: {0}")]
     Cluster(String),
 }
@@ -83,6 +92,9 @@ impl MorzeDbError {
             | MorzeDbError::TooManyRows
             | MorzeDbError::NoRoute { .. }
             | MorzeDbError::Proto(_)
+            | MorzeDbError::Unauthenticated(_)
+            | MorzeDbError::PermissionDenied(_)
+            | MorzeDbError::DataCorruption(_)
             | MorzeDbError::Cluster(_) => false,
         }
     }
@@ -121,6 +133,9 @@ impl MorzeDbError {
                 message: payload.message,
             },
             ErrorCode::IoError => MorzeDbError::Cluster(format!("io error: {}", payload.message)),
+            ErrorCode::Unauthenticated => MorzeDbError::Unauthenticated(payload.message),
+            ErrorCode::PermissionDenied => MorzeDbError::PermissionDenied(payload.message),
+            ErrorCode::DataCorruption => MorzeDbError::DataCorruption(payload.message),
             ErrorCode::Ok => MorzeDbError::Cluster("unexpected OK error payload".to_string()),
         }
     }

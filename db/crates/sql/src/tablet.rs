@@ -68,6 +68,16 @@ impl SharedSstRefs {
     }
 }
 
+/// Typed cell value returned by [`LocalTablet::query_table_cells`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryCell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
 /// Result of executing a single statement through [`LocalTablet::execute_sql`].
 #[derive(Debug)]
 pub enum ExecResult {
@@ -663,6 +673,22 @@ impl LocalTablet {
         Ok(results)
     }
 
+    /// Execute a read-only SQL query and return `(column_names, typed_rows)`.
+    pub fn query_table_cells(
+        &mut self,
+        sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<QueryCell>>), SqlError> {
+        let db = self.ensure_sql_db()?;
+        let (cols, raw_rows) = db
+            .query_rows_with_columns(sql)
+            .map_err(|e| SqlError::Engine(e.to_string()))?;
+        let rows = raw_rows
+            .into_iter()
+            .map(|r| r.into_iter().map(value_to_query_cell).collect())
+            .collect();
+        Ok((cols, rows))
+    }
+
     /// Execute a read-only SQL query and return `(column_names, formatted_rows)`.
     pub fn query_table_strings(
         &mut self,
@@ -702,6 +728,16 @@ impl LocalTablet {
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn value_to_query_cell(value: Value) -> QueryCell {
+    match value {
+        Value::Null => QueryCell::Null,
+        Value::Numeric(turso_core::Numeric::Integer(i)) => QueryCell::Int(i),
+        Value::Numeric(turso_core::Numeric::Float(f)) => QueryCell::Real(f64::from(f)),
+        Value::Text(t) => QueryCell::Text(t.as_str().to_string()),
+        Value::Blob(b) => QueryCell::Blob(b),
+    }
 }
 
 fn format_sql_value(value: &Value) -> String {

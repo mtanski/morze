@@ -42,6 +42,18 @@ impl ToSql for i32 {
     }
 }
 
+impl ToSql for i16 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Int(i64::from(*self)))
+    }
+}
+
+impl ToSql for u32 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Int(i64::from(*self)))
+    }
+}
+
 impl ToSql for u64 {
     fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
         let v = i64::try_from(*self).map_err(|_| {
@@ -99,6 +111,18 @@ impl ToSql for &Vec<u8> {
     }
 }
 
+impl ToSql for [u8; 16] {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Blob(self.to_vec()))
+    }
+}
+
+impl ToSql for &[u8; 16] {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Blob(self.to_vec()))
+    }
+}
+
 impl<T: ToSql> ToSql for Option<T> {
     fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
         match self {
@@ -147,6 +171,40 @@ impl FromSql for i32 {
             SqlValue::Int(v) => i32::try_from(*v).map_err(|_| {
                 MorzeDbError::InvalidArgument(format!(
                     "column '{column}' value {v} out of range for i32"
+                ))
+            }),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "INT",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for i16 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Int(v) => i16::try_from(*v).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' value {v} out of range for i16"
+                ))
+            }),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "INT",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for u32 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Int(v) => u32::try_from(*v).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' value {v} out of range for u32"
                 ))
             }),
             other => Err(MorzeDbError::TypeMismatch {
@@ -223,6 +281,24 @@ impl FromSql for Vec<u8> {
     fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
         match value {
             SqlValue::Blob(b) => Ok(b.clone()),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "BLOB",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for [u8; 16] {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Blob(b) => <[u8; 16]>::try_from(b.as_slice()).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' expected 16-byte BLOB, got {} bytes",
+                    b.len()
+                ))
+            }),
             other => Err(MorzeDbError::TypeMismatch {
                 column: column.to_string(),
                 expected: "BLOB",

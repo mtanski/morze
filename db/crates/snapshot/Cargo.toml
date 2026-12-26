@@ -1,0 +1,11 @@
+[package]
+name = "morzedb-snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+morze-lsm.workspace = true
+morzedb-mdnode = { path = "../mdnode" }
+morzedb-turso-lsm = { path = "../turso-lsm" }
+thiserror.workspace = true

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use morzedb_client::{InteractiveTx, MorzeDb, MorzeDbError, Row, ShardRouteInfo, SqlValue};
 use morzedb_sql::ddl::{parse_statements, MorzeStmt};
-use morzedb_sql::{ExecResult, LocalTablet, ShardStrategy, TablePlacement};
+use morzedb_sql::{ExecResult, LocalTablet, QueryCell, ShardStrategy, TablePlacement};
 use morzedb_turso_lsm::memcmp::KeyCol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -50,20 +50,38 @@ impl fmt::Display for OutputMode {
 }
 
 /// Tabular result set with column headers and stringified cell values.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct QueryTable {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    #[serde(skip)]
+    pub typed_rows: Option<Vec<Vec<SqlValue>>>,
 }
 
 impl QueryTable {
     pub fn new(columns: Vec<String>, rows: Vec<Vec<String>>) -> Self {
-        Self { columns, rows }
+        Self {
+            columns,
+            rows,
+            typed_rows: None,
+        }
+    }
+
+    pub fn with_typed_rows(
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        typed_rows: Vec<Vec<SqlValue>>,
+    ) -> Self {
+        Self {
+            columns,
+            rows,
+            typed_rows: Some(typed_rows),
+        }
     }
 }
 
 /// Result produced by executing SQL or a slash command against a [`CliBackend`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliResult {
     Rows(QueryTable),
     Message(String),
@@ -80,6 +98,44 @@ pub trait CliBackend {
     fn explain_route(&self, group: &str, key: &str) -> Result<CliResult, String>;
     fn split_shard(&mut self, shard_id: u64, key: &str) -> Result<CliResult, String>;
     fn compact_shard(&mut self, shard_id: u64, rewrite_clamped: bool) -> Result<CliResult, String>;
+
+    fn compact_shard_with_options(
+        &mut self,
+        shard_id: u64,
+        _cf_id: Option<u32>,
+        _major: bool,
+        rewrite_clamped: bool,
+    ) -> Result<CliResult, String> {
+        self.compact_shard(shard_id, rewrite_clamped)
+    }
+
+    fn use_route(&mut self, _group: &str, _key: &str) -> Result<CliResult, String> {
+        Err("\\use is only supported in cluster mode (--anchor)".to_string())
+    }
+
+    fn use_shard(&mut self, _shard_id: u64) -> Result<CliResult, String> {
+        Err("\\shard is only supported in cluster mode (--anchor)".to_string())
+    }
+
+    fn scan_range(
+        &self,
+        _group: &str,
+        _lo: &str,
+        _hi: &str,
+        _limit: u32,
+    ) -> Result<CliResult, String> {
+        Err("\\scan is only supported in cluster mode (--anchor)".to_string())
+    }
+
+    fn skip_scan(
+        &self,
+        _group: &str,
+        _prefix_len: u32,
+        _start: &str,
+        _limit: u32,
+    ) -> Result<CliResult, String> {
+        Err("\\skipscan is only supported in cluster mode (--anchor)".to_string())
+    }
 
     fn health(&self) -> Result<CliResult, String> {
         Ok(CliResult::Message("local mode: ok".to_string()))
@@ -98,14 +154,56 @@ pub trait CliBackend {
 
 /// Format a [`CliResult`] according to `mode`.
 pub fn format_result(result: &CliResult, mode: OutputMode) -> String {
+    format_result_with_options(result, mode, false)
+}
+
+/// Format a [`CliResult`] according to `mode` and optional expanded vertical display.
+pub fn format_result_with_options(
+    result: &CliResult,
+    mode: OutputMode,
+    expanded: bool,
+) -> String {
     match result {
         CliResult::Rows(table) => match mode {
+            OutputMode::Table if expanded => format_expanded(table),
             OutputMode::Table => format_table(table),
             OutputMode::Json => format_json(table),
             OutputMode::Csv => format_csv(table),
         },
         CliResult::Message(msg) => msg.clone(),
     }
+}
+
+/// Format a [`QueryTable`] in expanded vertical mode (`\x`).
+pub fn format_expanded(table: &QueryTable) -> String {
+    if table.rows.is_empty() {
+        return "(0 rows)".to_string();
+    }
+    let key_width = table
+        .columns
+        .iter()
+        .map(|c| sanitize_table_cell(c).chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (r_idx, row) in table.rows.iter().enumerate() {
+        out.push_str(&format!("-[ RECORD {} ]-\n", r_idx + 1));
+        for (c_idx, col) in table.columns.iter().enumerate() {
+            let col_s = sanitize_table_cell(col);
+            let val_s = row
+                .get(c_idx)
+                .map(|v| sanitize_table_cell(v))
+                .unwrap_or_default();
+            out.push_str(&col_s);
+            for _ in col_s.chars().count()..key_width {
+                out.push(' ');
+            }
+            out.push_str(" | ");
+            out.push_str(&val_s);
+            out.push('\n');
+        }
+    }
+    out.trim_end_matches('\n').to_string()
 }
 
 fn sanitize_table_cell(cell: &str) -> String {
@@ -196,18 +294,54 @@ fn push_row(out: &mut String, cells: &[String], widths: &[usize]) {
     out.push('\n');
 }
 
-/// Format a [`QueryTable`] as a pretty-printed JSON array of objects.
+/// Format a [`QueryTable`] as a pretty-printed JSON array of objects using
+/// native JSON types (`null`, numbers, strings).
 pub fn format_json(table: &QueryTable) -> String {
     let mut arr = Vec::with_capacity(table.rows.len());
-    for row in &table.rows {
+    for (row_idx, row) in table.rows.iter().enumerate() {
         let mut obj = Map::with_capacity(table.columns.len());
+        let typed_row = table.typed_rows.as_ref().and_then(|rows| rows.get(row_idx));
         for (i, col) in table.columns.iter().enumerate() {
-            let val = row.get(i).cloned().unwrap_or_default();
-            obj.insert(col.clone(), JsonValue::String(val));
+            let json_val = if let Some(val) = typed_row.and_then(|r| r.get(i)) {
+                sql_value_to_json(val)
+            } else {
+                let raw = row.get(i).map(String::as_str).unwrap_or("");
+                cell_string_to_json(raw)
+            };
+            obj.insert(col.clone(), json_val);
         }
         arr.push(JsonValue::Object(obj));
     }
     serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn sql_value_to_json(val: &SqlValue) -> JsonValue {
+    match val {
+        SqlValue::Null => JsonValue::Null,
+        SqlValue::Int(i) => JsonValue::Number((*i).into()),
+        SqlValue::Real(f) => serde_json::Number::from_f64(*f)
+            .map(JsonValue::Number)
+            .unwrap_or_else(|| JsonValue::String(f.to_string())),
+        SqlValue::Text(s) => JsonValue::String(s.clone()),
+        SqlValue::Blob(b) => JsonValue::String(format!("0x{}", encode_hex(b))),
+    }
+}
+
+fn cell_string_to_json(raw: &str) -> JsonValue {
+    if raw == "NULL" {
+        return JsonValue::Null;
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return JsonValue::Number(i.into());
+    }
+    if raw.contains(['.', 'e', 'E']) {
+        if let Ok(f) = raw.parse::<f64>() {
+            if let Some(n) = serde_json::Number::from_f64(f) {
+                return JsonValue::Number(n);
+            }
+        }
+    }
+    JsonValue::String(raw.to_string())
 }
 
 /// Format a [`QueryTable`] as RFC 4180 CSV with proper quote/comma/newline escaping.
@@ -574,11 +708,32 @@ impl CliBackend for LocalBackend {
                 .unwrap_or(sql.trim());
             match stmt {
                 MorzeStmt::Sql(ref s) if is_query_sql(s) => {
-                    let (cols, rows) = self
+                    let (cols, cell_rows) = self
                         .tablet
-                        .query_table_strings(s)
+                        .query_table_cells(s)
                         .map_err(|e| e.to_string())?;
-                    results.push(CliResult::Rows(QueryTable::new(cols, rows)));
+                    let mut str_rows = Vec::with_capacity(cell_rows.len());
+                    let mut typed_rows = Vec::with_capacity(cell_rows.len());
+                    for row in cell_rows {
+                        let mut srow = Vec::with_capacity(row.len());
+                        let mut trow = Vec::with_capacity(row.len());
+                        for cell in row {
+                            let sql_val = match cell {
+                                QueryCell::Null => SqlValue::Null,
+                                QueryCell::Int(i) => SqlValue::Int(i),
+                                QueryCell::Real(f) => SqlValue::Real(f),
+                                QueryCell::Text(t) => SqlValue::Text(t),
+                                QueryCell::Blob(b) => SqlValue::Blob(b),
+                            };
+                            srow.push(sql_value_to_string(&sql_val));
+                            trow.push(sql_val);
+                        }
+                        str_rows.push(srow);
+                        typed_rows.push(trow);
+                    }
+                    results.push(CliResult::Rows(QueryTable::with_typed_rows(
+                        cols, str_rows, typed_rows,
+                    )));
                 }
                 MorzeStmt::SplitAt(sp) => {
                     let target_group = sp
@@ -870,6 +1025,16 @@ impl CliBackend for LocalBackend {
     }
 
     fn compact_shard(&mut self, shard_id: u64, rewrite_clamped: bool) -> Result<CliResult, String> {
+        self.compact_shard_with_options(shard_id, None, false, rewrite_clamped)
+    }
+
+    fn compact_shard_with_options(
+        &mut self,
+        shard_id: u64,
+        cf_id: Option<u32>,
+        major: bool,
+        rewrite_clamped: bool,
+    ) -> Result<CliResult, String> {
         let pos = self
             .shard_state
             .shards
@@ -879,23 +1044,26 @@ impl CliBackend for LocalBackend {
         let group = self.shard_state.shards[pos].group.clone();
         self.tablet.flush_all().map_err(|e| e.to_string())?;
 
-        let cf_ids: Vec<u32> = self
-            .tablet
-            .catalog()
-            .get_group(&group)
-            .map(|g| {
-                let mut ids: Vec<u32> = g.tables.values().map(|t| t.cf_id).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            })
-            .unwrap_or_default();
+        let cf_ids: Vec<u32> = if let Some(target_cf) = cf_id {
+            vec![target_cf]
+        } else {
+            self.tablet
+                .catalog()
+                .get_group(&group)
+                .map(|g| {
+                    let mut ids: Vec<u32> = g.tables.values().map(|t| t.cf_id).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                })
+                .unwrap_or_default()
+        };
 
         let mut jobs = 0usize;
-        for cf_id in cf_ids {
+        for cf in cf_ids {
             if self
                 .tablet
-                .compact_cf(cf_id, rewrite_clamped)
+                .compact_cf(cf, rewrite_clamped || major)
                 .map_err(|e| e.to_string())?
             {
                 jobs += 1;
@@ -907,7 +1075,7 @@ impl CliBackend for LocalBackend {
         self.persist_metadata()?;
 
         Ok(CliResult::Message(format!(
-            "compacted shard {shard_id} (group={group}, rewrite_clamped={rewrite_clamped}, jobs={jobs})"
+            "compacted shard {shard_id} (group={group}, major={major}, rewrite_clamped={rewrite_clamped}, jobs={jobs})"
         )))
     }
 
@@ -990,7 +1158,7 @@ const DEFAULT_CLUSTER_TX_TTL: Duration = Duration::from_secs(60);
 pub struct ClusterBackend<'a> {
     db: &'a MorzeDb,
     anchor_addrs: Vec<String>,
-    explicit_route: Option<(&'a str, &'a [u8])>,
+    explicit_route: Option<(String, Vec<u8>)>,
     active_tx: Option<InteractiveTx<'a>>,
 }
 
@@ -1006,8 +1174,8 @@ impl<'a> ClusterBackend<'a> {
     }
 
     /// Override the default group and routing key used for interactive transactions.
-    pub fn with_active_route(mut self, group: &'a str, key: &'a [u8]) -> Self {
-        self.explicit_route = Some((group, key));
+    pub fn with_active_route(mut self, group: &str, key: &[u8]) -> Self {
+        self.explicit_route = Some((group.to_string(), key.to_vec()));
         self
     }
 
@@ -1016,7 +1184,7 @@ impl<'a> ClusterBackend<'a> {
     }
 
     fn pick_active_route(&self) -> Result<ShardRouteInfo, String> {
-        if let Some((group, key)) = self.explicit_route {
+        if let Some((ref group, ref key)) = self.explicit_route {
             return self.db.explain_route(group, key).map_err(|e| e.to_string());
         }
         let routes: Vec<ShardRouteInfo> = self
@@ -1105,7 +1273,7 @@ impl CliBackend for ClusterBackend<'_> {
                         return Err("a transaction is already active".to_string());
                     }
                     let (group_owned, key_owned) = match self.explicit_route {
-                        Some((g, k)) => (g.to_string(), k.to_vec()),
+                        Some((ref g, ref k)) => (g.clone(), k.clone()),
                         None => {
                             let route = self.pick_active_route()?;
                             (route.group_id.to_string(), route.low_key)
@@ -1351,12 +1519,123 @@ impl CliBackend for ClusterBackend<'_> {
     }
 
     fn compact_shard(&mut self, shard_id: u64, rewrite_clamped: bool) -> Result<CliResult, String> {
-        let (files_compacted, bytes_rewritten) = self
+        self.compact_shard_with_options(shard_id, None, false, rewrite_clamped)
+    }
+
+    fn compact_shard_with_options(
+        &mut self,
+        shard_id: u64,
+        cf_id: Option<u32>,
+        major: bool,
+        rewrite_clamped: bool,
+    ) -> Result<CliResult, String> {
+        let res = self
             .db
-            .compact_shard(shard_id, None, rewrite_clamped)
+            .compact_shard_with_options(shard_id, cf_id, major, rewrite_clamped)
             .map_err(|e| e.to_string())?;
         Ok(CliResult::Message(format!(
-            "compacted shard {shard_id} (rewrite_clamped={rewrite_clamped}, files={files_compacted}, bytes={bytes_rewritten})"
+            "compacted shard {shard_id} (major={major}, rewrite_clamped={rewrite_clamped}, files={}, bytes={})",
+            res.files_compacted, res.bytes_rewritten
+        )))
+    }
+
+    fn use_route(&mut self, group: &str, key: &str) -> Result<CliResult, String> {
+        if self.active_tx.is_some() {
+            return Err(
+                "cannot switch active route with \\use while a transaction is active; COMMIT or ROLLBACK first"
+                    .to_string(),
+            );
+        }
+        let key_bytes = self.encode_cluster_routing_key(key)?;
+        let route = self
+            .db
+            .explain_route(group, &key_bytes)
+            .map_err(|e| e.to_string())?;
+        self.explicit_route = Some((group.to_string(), key_bytes));
+        Ok(CliResult::Message(format!(
+            "active route: group={group} shard_id={} owner={}",
+            route.shard_id, route.owner_addr
+        )))
+    }
+
+    fn use_shard(&mut self, shard_id: u64) -> Result<CliResult, String> {
+        if self.active_tx.is_some() {
+            return Err(
+                "cannot switch active shard with \\shard while a transaction is active; COMMIT or ROLLBACK first"
+                    .to_string(),
+            );
+        }
+        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        let route = routes
+            .into_iter()
+            .find(|r| r.shard_id == shard_id)
+            .ok_or_else(|| format!("unknown shard_id {shard_id}"))?;
+        let group_str = route.group_id.to_string();
+        self.explicit_route = Some((group_str, route.low_key));
+        Ok(CliResult::Message(format!(
+            "active shard: shard_id={} group_id={} owner={}",
+            route.shard_id, route.group_id, route.owner_addr
+        )))
+    }
+
+    fn scan_range(
+        &self,
+        group: &str,
+        lo: &str,
+        hi: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
+        let lo_bytes = if lo == "-" || lo == "-inf" {
+            Vec::new()
+        } else {
+            self.encode_cluster_routing_key(lo)?
+        };
+        let hi_bytes = if hi == "+" || hi == "+inf" {
+            Vec::new()
+        } else {
+            self.encode_cluster_routing_key(hi)?
+        };
+        let mut rows = Vec::new();
+        for item in self
+            .db
+            .scan_range(group, 0, &lo_bytes, &hi_bytes, limit.max(1))
+            .take(limit as usize)
+        {
+            let pair = item.map_err(|e| e.to_string())?;
+            rows.push(vec![
+                format!("0x{}", encode_hex(&pair.key)),
+                format!("0x{}", encode_hex(&pair.val)),
+            ]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec!["key_hex".to_string(), "val_hex".to_string()],
+            rows,
+        )))
+    }
+
+    fn skip_scan(
+        &self,
+        group: &str,
+        prefix_len: u32,
+        start: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
+        let start_bytes = if start == "-" || start == "-inf" {
+            Vec::new()
+        } else {
+            self.encode_cluster_routing_key(start)?
+        };
+        let mut rows = Vec::new();
+        for item in self
+            .db
+            .skip_scan_prefixes(group, 0, prefix_len, &start_bytes, limit)
+        {
+            let prefix = item.map_err(|e| e.to_string())?;
+            rows.push(vec![format!("0x{}", encode_hex(&prefix))]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec!["prefix_hex".to_string()],
+            rows,
         )))
     }
 
@@ -1398,26 +1677,41 @@ impl CliBackend for ClusterBackend<'_> {
                 return Err(format!("unknown shard_id {target}"));
             }
         }
-        let rows = filtered
-            .into_iter()
-            .map(|r| {
-                vec![
-                    r.shard_id.to_string(),
-                    r.group_id.to_string(),
-                    r.owner_addr,
-                    r.route_epoch.to_string(),
-                    "(untracked)".to_string(),
-                    "unavailable".to_string(),
-                ]
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(filtered.len());
+        for r in filtered {
+            match self.db.query_outbox(r.shard_id, 64) {
+                Ok(res) => {
+                    rows.push(vec![
+                        r.shard_id.to_string(),
+                        r.group_id.to_string(),
+                        r.owner_addr,
+                        res.pending_count.to_string(),
+                        res.max_outbox_seq.to_string(),
+                        res.watermarks.len().to_string(),
+                        "ok".to_string(),
+                    ]);
+                }
+                Err(e) => {
+                    rows.push(vec![
+                        r.shard_id.to_string(),
+                        r.group_id.to_string(),
+                        r.owner_addr,
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        format!("error: {e}"),
+                    ]);
+                }
+            }
+        }
         Ok(CliResult::Rows(QueryTable::new(
             vec![
                 "shard_id".to_string(),
                 "group_id".to_string(),
                 "owner_addr".to_string(),
-                "route_epoch".to_string(),
                 "pending".to_string(),
+                "max_outbox_seq".to_string(),
+                "watermarks".to_string(),
                 "status".to_string(),
             ],
             rows,
@@ -1542,7 +1836,8 @@ fn rows_to_query_table(rows: &[Row]) -> QueryTable {
         .iter()
         .map(|r| r.values().iter().map(sql_value_to_string).collect())
         .collect();
-    QueryTable::new(columns, str_rows)
+    let typed_rows = rows.iter().map(|r| r.values().to_vec()).collect();
+    QueryTable::with_typed_rows(columns, str_rows, typed_rows)
 }
 
 fn sql_value_to_string(val: &SqlValue) -> String {

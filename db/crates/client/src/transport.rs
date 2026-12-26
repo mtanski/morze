@@ -2,10 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morzedb_proto::{
-    decode_response, encode_request, ProtoError, RpcRequest, RpcResponse, MAX_FRAME_BYTES,
+    decode_response, encode_request_envelope, ProtoError, RequestEnvelope, RpcRequest, RpcResponse,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::error::MorzeDbError;
@@ -39,6 +40,7 @@ pub struct TcpTransport {
     pool: Mutex<HashMap<String, VecDeque<TcpStream>>>,
     max_idle_per_addr: usize,
     connect_timeout: Duration,
+    auth_token: Option<Vec<u8>>,
 }
 
 impl TcpTransport {
@@ -51,7 +53,14 @@ impl TcpTransport {
             pool: Mutex::new(HashMap::new()),
             max_idle_per_addr,
             connect_timeout,
+            auth_token: None,
         }
+    }
+
+    /// Configures an optional authentication token attached to every `RequestEnvelope`.
+    pub fn with_auth_token(mut self, auth_token: Option<Vec<u8>>) -> Self {
+        self.auth_token = auth_token;
+        self
     }
 
     fn take_idle(&self, addr: &str) -> Option<TcpStream> {
@@ -157,7 +166,18 @@ impl RpcTransport for TcpTransport {
         req: &RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, MorzeDbError> {
-        let frame = encode_request(req)?;
+        let deadline_ms = if timeout.is_zero() {
+            0
+        } else {
+            now_ms().saturating_add(timeout.as_millis().min(u128::from(u64::MAX)) as u64)
+        };
+        let env = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            deadline_ms,
+            auth_token: self.auth_token.clone().unwrap_or_default(),
+            request: req.clone(),
+        };
+        let frame = encode_request_envelope(&env)?;
         if frame.is_empty() || frame.len() > MAX_FRAME_BYTES {
             return Err(MorzeDbError::Proto(ProtoError::FrameTooLarge {
                 len: frame.len(),
@@ -188,7 +208,13 @@ impl RpcTransport for TcpTransport {
 }
 
 fn is_safe_to_replay_on_broken_conn(req: &RpcRequest) -> bool {
-    !matches!(req, RpcRequest::TxBegin { .. } | RpcRequest::TxStep { .. })
+    !matches!(
+        req,
+        RpcRequest::TxBegin { .. }
+            | RpcRequest::TxStep { .. }
+            | RpcRequest::Drain { .. }
+            | RpcRequest::Compact { .. }
+    )
 }
 
 fn is_broken_connection(err: &std::io::Error) -> bool {
@@ -200,6 +226,13 @@ fn is_broken_connection(err: &std::io::Error) -> bool {
             | ErrorKind::UnexpectedEof
             | ErrorKind::NotConnected
     )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn map_io_err(err: std::io::Error) -> MorzeDbError {

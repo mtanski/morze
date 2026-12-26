@@ -16,7 +16,7 @@ pub use ddl::{
     parse_statement, parse_statements, CompactShardStmt, CreateTableGroupStmt, CreateTableStmt,
     DropTableStmt, MorzeStmt, SplitAtStmt, TruncateTableStmt,
 };
-pub use tablet::{ExecResult, LocalTablet, SharedSstRefs};
+pub use tablet::{ExecResult, LocalTablet, QueryCell, SharedSstRefs};
 pub use udf::{morze_next_prefix, morze_u128_cmp, morze_u128_cmp_be, morze_u128_cmp_le, morze_xxh3};
 
 /// Errors produced by `morzedb-sql` parsing, catalog validation, or tablet execution.

@@ -92,9 +92,9 @@ fn command_mode_table_json_csv_and_escaping() {
         serde_json::from_str(json_stdout.trim()).expect("valid json output");
     let arr = parsed.as_array().expect("json array");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["tenant_id"], "1");
+    assert_eq!(arr[0]["tenant_id"], 1);
     assert_eq!(arr[0]["name"], "acme, \"inc\"");
-    assert_eq!(arr[1]["tenant_id"], "2");
+    assert_eq!(arr[1]["tenant_id"], 2);
     assert_eq!(arr[1]["name"], "beta");
 
     let out_csv = run_cli(&[
@@ -156,8 +156,8 @@ fn script_file_with_begin_savepoint_rollback_to_commit() {
         serde_json::from_str(&stdout[json_start..]).expect("parse json");
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 2, "savepoint rollback should discard row 20");
-    assert_eq!(arr[0]["order_id"], "10");
-    assert_eq!(arr[1]["order_id"], "30");
+    assert_eq!(arr[0]["order_id"], 10);
+    assert_eq!(arr[1]["order_id"], 30);
 
     // Reopen in a second invocation to confirm rolled-back row was NOT persisted.
     let reopen = run_cli(&[
@@ -173,8 +173,8 @@ fn script_file_with_begin_savepoint_rollback_to_commit() {
         serde_json::from_str(String::from_utf8_lossy(&reopen.stdout).trim()).expect("json");
     let arr2 = parsed2.as_array().expect("array");
     assert_eq!(arr2.len(), 2);
-    assert_eq!(arr2[0]["order_id"], "10");
-    assert_eq!(arr2[1]["order_id"], "30");
+    assert_eq!(arr2[0]["order_id"], 10);
+    assert_eq!(arr2[1]["order_id"], 30);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn persistence_across_invocations() {
         serde_json::from_str(String::from_utf8_lossy(&inv2.stdout).trim()).expect("valid json");
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["tenant_id"], "42");
+    assert_eq!(arr[0]["tenant_id"], 42);
     assert_eq!(arr[0]["name"], "persisted-tenant");
 }
 
@@ -319,8 +319,8 @@ fn block_comments_and_leading_comments_before_txn_keywords() {
         serde_json::from_str(&stdout[json_start..]).expect("parse json");
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["id"], "1");
-    assert_eq!(arr[1]["id"], "2");
+    assert_eq!(arr[0]["id"], 1);
+    assert_eq!(arr[1]["id"], 2);
 }
 
 #[test]
@@ -358,7 +358,7 @@ fn savepoint_outside_begin_persists_on_release_and_discards_on_rollback() {
         serde_json::from_str(String::from_utf8_lossy(&reopen.stdout).trim()).expect("json");
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["id"], "1");
+    assert_eq!(arr[0]["id"], 1);
     assert_eq!(arr[0]["v"], "committed");
 }
 
@@ -389,4 +389,138 @@ fn ddl_inside_begin_is_rejected() {
         stderr.contains("DDL statements are not allowed inside an explicit transaction"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[test]
+fn expanded_mode_include_file_compact_major_and_quoted_args() {
+    let dir = TempDir::new("phase5a");
+    let local = dir.path.to_str().unwrap();
+    let sql_file = dir.path.join("init.sql");
+    fs::write(
+        &sql_file,
+        "CREATE TABLE GROUP kv_range SHARD BY RANGE;\n\
+         CREATE TABLE items (id INT, note TEXT, PRIMARY KEY ((id))) IN TABLE GROUP kv_range;\n\
+         INSERT INTO items VALUES (1, 'hello world');\n\
+         INSERT INTO items VALUES (2, NULL);\n",
+    )
+    .expect("write init.sql");
+
+    let session = format!(
+        "\\i '{}'\n\\x\nSELECT id, note FROM items ORDER BY id;\n\\x\n\\mode json\nSELECT id, note FROM items ORDER BY id;\n\\compact 1 --major --rewrite-clamped\n\\explain route kv_range 'key with spaces'\n\\q\n",
+        sql_file.display()
+    );
+    let out = run_cli_stdin(&[&format!("--local={local}"), "--timeout-ms=5000", "--auth-token=tok"], &session);
+    assert!(
+        out.status.success(),
+        "phase5a session failed: stdout=\n{}\nstderr=\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Expanded display is on."), "got:\n{stdout}");
+    assert!(stdout.contains("-[ RECORD 1 ]-"), "got:\n{stdout}");
+    assert!(stdout.contains("Expanded display is off."), "got:\n{stdout}");
+    assert!(stdout.contains("major=true"), "got:\n{stdout}");
+    assert!(stdout.contains("key with spaces"), "got:\n{stdout}");
+
+    let json_start = stdout.find("[\n").expect("json array start");
+    let json_end = stdout[json_start..]
+        .find("\n]")
+        .map(|i| json_start + i + 2)
+        .expect("json array end");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout[json_start..json_end]).expect("parse json");
+    assert_eq!(parsed[0]["id"], 1);
+    assert_eq!(parsed[0]["note"], "hello world");
+    assert_eq!(parsed[1]["id"], 2);
+    assert!(parsed[1]["note"].is_null(), "expected JSON null, got {:?}", parsed[1]["note"]);
+}
+
+#[test]
+fn local_json_preserves_text_null_and_numeric_strings() {
+    let dir = TempDir::new("json_text_strings");
+    let local = dir.path.to_str().unwrap();
+    let out = run_cli(&[
+        "--local",
+        local,
+        "--mode",
+        "json",
+        "-c",
+        "CREATE TABLE GROUP g SHARD BY RANGE; \
+         CREATE TABLE t (id INT, s TEXT, PRIMARY KEY ((id))) IN TABLE GROUP g; \
+         INSERT INTO t VALUES (1, 'NULL'); \
+         INSERT INTO t VALUES (2, '123'); \
+         INSERT INTO t VALUES (3, NULL); \
+         SELECT id, s FROM t ORDER BY id;",
+    ]);
+    assert!(
+        out.status.success(),
+        "failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json_start = stdout.find("[\n").expect("json array start");
+    let json_end = stdout[json_start..]
+        .find("\n]")
+        .map(|i| json_start + i + 2)
+        .expect("json array end");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout[json_start..json_end]).expect("parse json");
+    assert_eq!(parsed[0]["s"], serde_json::Value::String("NULL".to_string()));
+    assert_eq!(parsed[1]["s"], serde_json::Value::String("123".to_string()));
+    assert!(parsed[2]["s"].is_null(), "expected SQL NULL -> JSON null");
+}
+
+#[test]
+fn include_file_dispatches_slash_commands_and_caps_recursion() {
+    let dir = TempDir::new("include_recursion");
+    let local = dir.path.to_str().unwrap();
+    let loop_file = dir.path.join("loop.sql");
+    fs::write(&loop_file, format!("\\i '{}'\n", loop_file.display())).expect("write loop.sql");
+
+    let session = format!("\\i '{}'\n\\q\n", loop_file.display());
+    let out = run_cli_stdin(&["--local", local], &session);
+    assert!(
+        !out.status.success(),
+        "expected recursive \\i to fail, stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("include nesting depth exceeded"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn compact_rejects_duplicate_cf_flag() {
+    let dir = TempDir::new("dup_cf");
+    let local = dir.path.to_str().unwrap();
+    let session = "\
+CREATE TABLE GROUP g SHARD BY RANGE;
+CREATE TABLE t (id INT, PRIMARY KEY ((id))) IN TABLE GROUP g;
+\\compact 1 --cf 1 --cf=2
+\\q
+";
+    let out = run_cli_stdin(&["--local", local], session);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("duplicate --cf"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_config_debug_redacts_auth_token_and_split_slash_args_backslashes() {
+    let cfg = morzedb_cli::CliConfig {
+        auth_token: Some("cli-secret-token".to_string()),
+        ..Default::default()
+    };
+    let rendered = format!("{cfg:?}");
+    assert!(rendered.contains("<redacted>"), "got: {rendered}");
+    assert!(!rendered.contains("cli-secret-token"), "leaked secret: {rendered}");
+
+    let args = morzedb_cli::repl::split_slash_args(r"\i C:\dir\file.sql foo\ bar 'a\b'").unwrap();
+    assert_eq!(args, vec![r"\i", r"C:\dir\file.sql", "foo bar", r"a\b"]);
 }

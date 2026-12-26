@@ -108,9 +108,9 @@ fn cluster_command_mode_table_json_csv() {
         serde_json::from_str(json_stdout.trim()).expect("valid json output");
     let arr = parsed.as_array().expect("json array");
     assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["tenant_id"], "1");
+    assert_eq!(arr[0]["tenant_id"], 1);
     assert_eq!(arr[0]["name"], "acme, \"inc\"");
-    assert_eq!(arr[1]["tenant_id"], "2");
+    assert_eq!(arr[1]["tenant_id"], 2);
     assert_eq!(arr[1]["name"], "beta");
 
     let out_csv = run_cli(&[
@@ -174,8 +174,8 @@ fn cluster_script_file_with_begin_savepoint_rollback_to_commit() {
         serde_json::from_str(&stdout[json_start..]).expect("parse json");
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 2, "savepoint rollback should discard row 20");
-    assert_eq!(arr[0]["order_id"], "10");
-    assert_eq!(arr[1]["order_id"], "30");
+    assert_eq!(arr[0]["order_id"], 10);
+    assert_eq!(arr[1]["order_id"], 30);
 
     // Verify in a separate CLI invocation that the committed state persists on the server.
     let check = run_cli(&[
@@ -195,8 +195,8 @@ fn cluster_script_file_with_begin_savepoint_rollback_to_commit() {
         serde_json::from_str(String::from_utf8_lossy(&check.stdout).trim()).expect("json");
     let arr2 = parsed2.as_array().expect("array");
     assert_eq!(arr2.len(), 2);
-    assert_eq!(arr2[0]["order_id"], "10");
-    assert_eq!(arr2[1]["order_id"], "30");
+    assert_eq!(arr2[0]["order_id"], 10);
+    assert_eq!(arr2[1]["order_id"], 30);
 
     server.shutdown();
 }
@@ -211,10 +211,13 @@ fn cluster_repl_slash_commands_via_stdin_pipe() {
 \\shards
 \\groups
 \\outbox
+\\outbox 1
+\\use 1 0
+\\scan 1 - + 10
 \\fsck
 \\split 1 500
 \\shards
-\\compact 1 --rewrite-clamped
+\\compact 1 --major --rewrite-clamped
 \\q
 ";
     let out = run_cli_stdin(&["--anchor", &addr], session);
@@ -231,13 +234,20 @@ fn cluster_repl_slash_commands_via_stdin_pipe() {
     assert!(stdout.contains("| node_id |"), "missing health:\n{stdout}");
     assert!(stdout.contains("| shard_id |"), "missing shards:\n{stdout}");
     assert!(stdout.contains("| group_id |"), "missing groups:\n{stdout}");
-    assert!(stdout.contains("pending") && stdout.contains("(untracked)"), "missing outbox:\n{stdout}");
-    assert!(stdout.contains("unavailable"), "missing outbox status:\n{stdout}");
+    assert!(
+        stdout.contains("max_outbox_seq") && stdout.contains("watermarks"),
+        "missing live outbox:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("(untracked)"),
+        "outbox should be live, not untracked:\n{stdout}"
+    );
+    assert!(stdout.contains("active route:"), "missing \\use:\n{stdout}");
     assert!(stdout.contains("| shard_bounds |"), "missing fsck:\n{stdout}");
     assert!(stdout.contains("split shard 1"), "missing split:\n{stdout}");
     assert!(
-        stdout.contains("compacted shard 1"),
-        "missing compact:\n{stdout}"
+        stdout.contains("compacted shard 1 (major=true"),
+        "missing compact --major:\n{stdout}"
     );
 
     server.shutdown();
@@ -259,4 +269,36 @@ fn cluster_unreachable_anchor_exits_nonzero() {
         stderr.contains("failed to connect") || stderr.contains("error"),
         "expected clear stderr error, got: {stderr}"
     );
+}
+
+#[test]
+fn cluster_use_and_shard_blocked_during_active_tx() {
+    let (mut server, _dir) = start_test_server("tx_switch_blocked");
+    let addr = server.local_addr().to_string();
+
+    let session = "\
+BEGIN;
+\\use 1 0
+\\shard 1
+ROLLBACK;
+\\use 1 0
+\\q
+";
+    let out = run_cli_stdin(&["--anchor", &addr], session);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot switch active route with \\use while a transaction is active"),
+        "missing \\use block error in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot switch active shard with \\shard while a transaction is active"),
+        "missing \\shard block error in stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("active route:"),
+        "expected \\use to succeed after ROLLBACK:\n{stdout}"
+    );
+
+    server.shutdown();
 }

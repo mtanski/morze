@@ -37,6 +37,7 @@ fn start_server(label: &str) -> (MdnodeServer, std::path::PathBuf) {
         split_threshold_bytes: 64 * 1024 * 1024,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
+        ..MdnodeConfig::default()
     };
     let (server, _store) = MdnodeServer::start_in_memory(cfg).expect("start mdnode server");
     (server, data_dir)
@@ -49,6 +50,7 @@ fn connect_client(addr: std::net::SocketAddr) -> MorzeDb {
         max_retries: 5,
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(50),
+        ..ClientConfig::default()
     })
     .expect("connect morzedb client");
     db.register_group("tenants", 1);

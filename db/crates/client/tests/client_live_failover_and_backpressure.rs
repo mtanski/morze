@@ -39,6 +39,7 @@ fn node_config(node_id: u64, data_dir: std::path::PathBuf) -> MdnodeConfig {
         split_threshold_bytes: 64 * 1024 * 1024,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
+        ..MdnodeConfig::default()
     }
 }
 
@@ -58,6 +59,7 @@ fn failover_node1_to_node2_shared_cluster_store() {
         max_retries: 5,
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(50),
+        ..ClientConfig::default()
     })
     .expect("connect node 1");
     db1.register_group("orders", 1);
@@ -102,6 +104,7 @@ fn failover_node1_to_node2_shared_cluster_store() {
         max_retries: 5,
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(50),
+        ..ClientConfig::default()
     })
     .expect("connect node 2");
     db2.register_group("orders", 1);
@@ -143,6 +146,7 @@ fn burst_overload_surfaces_overloaded_error() {
                 max_retries: 0,
                 initial_backoff: Duration::ZERO,
                 max_backoff: Duration::ZERO,
+                ..ClientConfig::default()
             }) {
                 Ok(d) => d,
                 Err(_) => return,
@@ -190,6 +194,7 @@ fn dead_anchor_returns_clean_error_without_hang() {
         max_retries: 1,
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(10),
+        ..ClientConfig::default()
     });
     assert!(
         matches!(err, Err(MorzeDbError::Io(_)) | Err(MorzeDbError::Timeout(_))),

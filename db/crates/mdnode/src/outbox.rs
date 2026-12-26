@@ -191,7 +191,7 @@ pub const MAX_TEMP_PIN_TTL_MS: u64 = 3_600_000;
 /// TTL-bounded temporary pin table preventing GC of in-flight referenced objects/chunks.
 #[derive(Debug, Clone, Default)]
 pub struct TempPinTable {
-    pins: BTreeMap<Vec<u8>, u64>,
+    pins: BTreeMap<Vec<u8>, (u64, u64)>,
 }
 
 impl TempPinTable {
@@ -202,8 +202,10 @@ impl TempPinTable {
     /// Pin `target_hash` until `now_ms + min(ttl_ms, MAX_TEMP_PIN_TTL_MS)`,
     /// returning the expiry timestamp.
     ///
-    /// Expired pins are reaped when the table is full; live unexpired pins are
-    /// never evicted.
+    /// Concurrent pins on the same key increment its refcount and extend its
+    /// expiry timestamp to `max(old, new)`. If an existing entry has already
+    /// expired at `now_ms`, its refcount resets to `1`. Expired pins are reaped
+    /// when the table is full; live unexpired pins are never evicted.
     pub fn pin(&mut self, target_hash: Vec<u8>, ttl_ms: u64, now_ms: u64) -> Result<u64, String> {
         let clamped_ttl = ttl_ms.min(MAX_TEMP_PIN_TTL_MS);
         let expires_at_ms = now_ms.saturating_add(clamped_ttl);
@@ -216,26 +218,50 @@ impl TempPinTable {
         let entry = self
             .pins
             .entry(target_hash)
-            .and_modify(|exp| {
-                if expires_at_ms > *exp {
+            .and_modify(|(exp, rc)| {
+                if *exp <= now_ms || *rc == 0 {
                     *exp = expires_at_ms;
+                    *rc = 1;
+                } else {
+                    if expires_at_ms > *exp {
+                        *exp = expires_at_ms;
+                    }
+                    *rc = rc.saturating_add(1);
                 }
             })
-            .or_insert(expires_at_ms);
-        Ok(*entry)
+            .or_insert((expires_at_ms, 1));
+        Ok(entry.0)
     }
 
     /// Return `true` if `target_hash` is currently pinned and unexpired at `now_ms`.
     pub fn is_pinned(&self, target_hash: &[u8], now_ms: u64) -> bool {
         self.pins
             .get(target_hash)
-            .is_some_and(|&exp| exp > now_ms)
+            .is_some_and(|&(exp, rc)| rc > 0 && exp > now_ms)
+    }
+
+    /// Decrement the pin refcount for `target_hash`, removing the entry only when
+    /// it reaches `0`. Returns `true` if the entry was removed.
+    pub fn unpin(&mut self, target_hash: &[u8]) -> bool {
+        let should_remove = match self.pins.get_mut(target_hash) {
+            Some((_, rc)) => {
+                *rc = rc.saturating_sub(1);
+                *rc == 0
+            }
+            None => return false,
+        };
+        if should_remove {
+            self.pins.remove(target_hash);
+            true
+        } else {
+            false
+        }
     }
 
     /// Remove all pins with `expires_at_ms <= now_ms`, returning the count reaped.
     pub fn reap_expired(&mut self, now_ms: u64) -> usize {
         let before = self.pins.len();
-        self.pins.retain(|_, exp| *exp > now_ms);
+        self.pins.retain(|_, (exp, rc)| *rc > 0 && *exp > now_ms);
         before - self.pins.len()
     }
 
@@ -260,7 +286,7 @@ impl TempPinTable {
         ref_count == 0 && global_outbox_caught_up && !self.is_pinned(target_hash, now_ms)
     }
 
-    /// Validate and serialize the pin table into a bounded, versioned binary format (`MTP1`).
+    /// Validate and serialize the pin table into a bounded, versioned binary format (`MTP2`).
     pub fn try_serialize(&self) -> Result<Vec<u8>, String> {
         let count = self.pins.len();
         if count > MAX_TEMP_PIN_ENTRIES {
@@ -268,10 +294,10 @@ impl TempPinTable {
                 "temp pin table entry count {count} exceeds max {MAX_TEMP_PIN_ENTRIES}"
             ));
         }
-        let mut out = Vec::with_capacity(8 + count * 24);
-        out.extend_from_slice(b"MTP1");
+        let mut out = Vec::with_capacity(8 + count * 32);
+        out.extend_from_slice(b"MTP2");
         out.extend_from_slice(&(count as u32).to_le_bytes());
-        for (key, &expires_at_ms) in &self.pins {
+        for (key, &(expires_at_ms, ref_count)) in &self.pins {
             if key.len() > morzedb_proto::MAX_KEY_BYTES {
                 return Err(format!(
                     "temp pin key length {} exceeds max {}",
@@ -282,18 +308,20 @@ impl TempPinTable {
             out.extend_from_slice(&(key.len() as u32).to_le_bytes());
             out.extend_from_slice(key);
             out.extend_from_slice(&expires_at_ms.to_le_bytes());
+            out.extend_from_slice(&ref_count.to_le_bytes());
         }
         Ok(out)
     }
 
-    /// Serialize the pin table into a bounded, versioned binary format (`MTP1`).
+    /// Serialize the pin table into a bounded, versioned binary format (`MTP2`).
     /// Panics if bounds are violated; prefer [`Self::try_serialize`] for fallible encoding.
     pub fn serialize(&self) -> Vec<u8> {
         self.try_serialize()
             .expect("temp pin table exceeds serialization bounds")
     }
 
-    /// Deserialize a pin table from bytes produced by [`Self::serialize`].
+    /// Deserialize a pin table from bytes produced by [`Self::serialize`] (`MTP2`)
+    /// or legacy `MTP1` (defaulting `ref_count` to `1`).
     pub fn deserialize(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 8 {
             return Err(format!(
@@ -301,15 +329,18 @@ impl TempPinTable {
                 bytes.len()
             ));
         }
-        if &bytes[..4] != b"MTP1" {
-            return Err("invalid temp pin table magic".to_string());
-        }
+        let has_ref_count = match &bytes[..4] {
+            b"MTP1" => false,
+            b"MTP2" => true,
+            _ => return Err("invalid temp pin table magic".to_string()),
+        };
         let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         if count > MAX_TEMP_PIN_ENTRIES {
             return Err(format!(
                 "temp pin table entry count {count} exceeds max {MAX_TEMP_PIN_ENTRIES}"
             ));
         }
+        let tail_bytes = if has_ref_count { 16usize } else { 8usize };
         let mut off = 8usize;
         let mut pins = BTreeMap::new();
         for _ in 0..count {
@@ -324,14 +355,24 @@ impl TempPinTable {
                     morzedb_proto::MAX_KEY_BYTES
                 ));
             }
-            if off.saturating_add(key_len).saturating_add(8) > bytes.len() {
+            if off.saturating_add(key_len).saturating_add(tail_bytes) > bytes.len() {
                 return Err("truncated temp pin entry".to_string());
             }
             let key = bytes[off..off + key_len].to_vec();
             off += key_len;
             let expires_at_ms = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             off += 8;
-            if pins.insert(key, expires_at_ms).is_some() {
+            let ref_count = if has_ref_count {
+                let rc = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                off += 8;
+                if rc == 0 {
+                    return Err("invalid zero temp pin ref_count".to_string());
+                }
+                rc
+            } else {
+                1
+            };
+            if pins.insert(key, (expires_at_ms, ref_count)).is_some() {
                 return Err("duplicate temp pin key".to_string());
             }
         }

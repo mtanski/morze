@@ -9,8 +9,8 @@ use morzedb_client::{
     params, ClientConfig, MorzeDb, MorzeDbError, RpcTransport, ShardRouteInfo, TcpTransport,
 };
 use morzedb_proto::{
-    decode_request, encode_response, ErrorCode, KvPair, RpcErrorPayload, RpcRequest, RpcResponse,
-    SavepointOp, MAX_FRAME_BYTES,
+    decode_request_envelope, encode_response, BatchStmtResult, ErrorCode, KvPair, OutboxWatermark,
+    RpcErrorPayload, RpcRequest, RpcResponse, SavepointOp, TableGroupInfo, MAX_FRAME_BYTES,
 };
 
 fn route(
@@ -33,6 +33,7 @@ fn route(
         route_epoch: epoch,
         size_bytes: 0,
         state: "ACTIVE".to_string(),
+        owner_lane: 0,
     }
 }
 
@@ -53,6 +54,7 @@ fn test_config(anchors: Vec<&str>) -> ClientConfig {
         max_retries: 5,
         initial_backoff: Duration::ZERO,
         max_backoff: Duration::ZERO,
+        auth_token: None,
     }
 }
 
@@ -126,6 +128,7 @@ impl RpcTransport for MockCluster {
                     routes: page,
                     latest_route_epoch: latest,
                     has_more,
+                    table_groups: Vec::new(),
                 })
             }
             RpcRequest::Exec { .. } => {
@@ -142,6 +145,28 @@ impl RpcTransport for MockCluster {
                 Ok(RpcResponse::Exec {
                     rows_affected: 1,
                     last_insert_rowid: 7,
+                })
+            }
+            RpcRequest::ExecBatch { statements, .. } => {
+                if let Some(err_resp) = {
+                    let mut q = self.tx_commit_failures.lock().unwrap();
+                    if q.is_empty() {
+                        None
+                    } else {
+                        Some(q.remove(0))
+                    }
+                } {
+                    return Ok(err_resp);
+                }
+                Ok(RpcResponse::ExecBatch {
+                    results: statements
+                        .iter()
+                        .map(|_| BatchStmtResult {
+                            rows_affected: 1,
+                            last_insert_rowid: 0,
+                        })
+                        .collect(),
+                    tx_seq: 55,
                 })
             }
             RpcRequest::TxBegin { .. } => {
@@ -413,7 +438,8 @@ fn tx_batch_retries_with_stable_commit_request_id() {
         .recorded_calls()
         .into_iter()
         .filter_map(|(_, req)| match req {
-            RpcRequest::TxCommit { request_id, .. } => Some(request_id),
+            RpcRequest::ExecBatch { request_id, .. }
+            | RpcRequest::TxCommit { request_id, .. } => Some(request_id),
             _ => None,
         })
         .collect();
@@ -554,8 +580,9 @@ fn tcp_transport_roundtrip_and_oversized_frame_rejected() {
         let req_len = u32::from_le_bytes(len_buf) as usize;
         let mut req_buf = vec![0u8; req_len];
         stream.read_exact(&mut req_buf).unwrap();
-        let req = decode_request(&req_buf).unwrap();
-        assert!(matches!(req, RpcRequest::Health));
+        let env = decode_request_envelope(&req_buf).unwrap();
+        assert_eq!(env.protocol_version, morzedb_proto::PROTOCOL_VERSION);
+        assert!(matches!(env.request, RpcRequest::Health));
 
         let resp_bytes = encode_response(&RpcResponse::Health {
             node_id: 42,
@@ -626,18 +653,21 @@ fn multi_page_sync_routes_fetches_all_pages_and_evicts_overlapping() {
                             routes: vec![route(1, 1, b"", b"m", 1, "n1:9000", 2)],
                             latest_route_epoch: 5,
                             has_more: true,
+                            table_groups: Vec::new(),
                         })
                     } else if *since_route_epoch == 2 {
                         Ok(RpcResponse::SyncRoutes {
                             routes: vec![route(2, 1, b"m", b"", 2, "n2:9000", 5)],
                             latest_route_epoch: 5,
                             has_more: false,
+                            table_groups: Vec::new(),
                         })
                     } else {
                         Ok(RpcResponse::SyncRoutes {
                             routes: Vec::new(),
                             latest_route_epoch: 5,
                             has_more: false,
+                            table_groups: Vec::new(),
                         })
                     }
                 }
@@ -682,6 +712,7 @@ fn skip_scan_multi_page_single_shard_advances_without_skipping() {
                     routes: vec![route(1, 9, b"", b"", 1, "n1:9000", 1)],
                     latest_route_epoch: 1,
                     has_more: false,
+                    table_groups: Vec::new(),
                 }),
                 RpcRequest::SkipScanPrefixes { start_key, .. } => {
                     self.start_keys.lock().unwrap().push(start_key.clone());
@@ -745,6 +776,7 @@ fn range_scan_duplicate_only_page_continues_same_shard() {
                     routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
                     latest_route_epoch: 1,
                     has_more: false,
+                    table_groups: Vec::new(),
                 }),
                 RpcRequest::ScanRange { .. } => {
                     let mut step = self.step.lock().unwrap();
@@ -815,6 +847,7 @@ fn list_and_describe_table_groups_retry_stale_epoch_and_paginate() {
                         routes: vec![route(0, 0, b"", b"", 1, "n1:9000", e)],
                         latest_route_epoch: e,
                         has_more: false,
+                        table_groups: Vec::new(),
                     })
                 }
                 RpcRequest::Query {
@@ -981,6 +1014,7 @@ fn multi_page_sync_does_not_advance_epoch_on_partial_failure() {
                             routes: vec![route(1, 1, b"", b"m", 1, "n1:9000", 2)],
                             latest_route_epoch: 5,
                             has_more: true,
+                            table_groups: Vec::new(),
                         })
                     } else if *self.fail_second_page.lock().unwrap() {
                         Err(MorzeDbError::Timeout("page 2 timed out".to_string()))
@@ -992,6 +1026,7 @@ fn multi_page_sync_does_not_advance_epoch_on_partial_failure() {
                             ],
                             latest_route_epoch: 5,
                             has_more: false,
+                            table_groups: Vec::new(),
                         })
                     }
                 }
@@ -1023,4 +1058,346 @@ fn multi_page_sync_does_not_advance_epoch_on_partial_failure() {
     assert_eq!(router.resolve_key("g", b"a").unwrap().shard_id, 1);
     assert_eq!(router.resolve_key("g", b"p").unwrap().shard_id, 2);
     assert_eq!(router.resolve_key("g", b"z").unwrap().shard_id, 3);
+}
+
+#[test]
+fn table_groups_auto_discovery_without_register_group() {
+    struct AutoGroupTransport;
+    impl RpcTransport for AutoGroupTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(10, 42, b"", b"", 1, "n1:9000", 3)],
+                    latest_route_epoch: 3,
+                    has_more: false,
+                    table_groups: vec![TableGroupInfo {
+                        group_id: 42,
+                        group_name: "Orders".to_string(),
+                        shard_strategy: "RANGE".to_string(),
+                        schema_version: 7,
+                        ddl_sql: "CREATE TABLE GROUP orders SHARD BY RANGE".to_string(),
+                    }],
+                }),
+                RpcRequest::Exec { shard_id, .. } => {
+                    assert_eq!(*shard_id, 10);
+                    Ok(RpcResponse::Exec {
+                        rows_affected: 1,
+                        last_insert_rowid: 1,
+                    })
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let db =
+        MorzeDb::with_transport(test_config(vec!["n1:9000"]), Arc::new(AutoGroupTransport)).unwrap();
+    // No manual register_group call.
+    assert_eq!(db.router().resolve_group_id("Orders"), Some(42));
+    assert_eq!(db.router().resolve_group_id("orders"), Some(42));
+    let info = db.router().table_group_info("orders").unwrap();
+    assert_eq!(info.shard_strategy, "RANGE");
+    assert_eq!(info.schema_version, 7);
+    let affected = db.partition("orders", b"k1").exec("INSERT 1", vec![]).unwrap();
+    assert_eq!(affected, 1);
+}
+
+#[test]
+fn exec_batch_and_pure_write_tx_use_single_rpc_with_dedupe() {
+    struct BatchTransport {
+        seen_req_ids: Mutex<Vec<u64>>,
+        saw_tx_begin: Mutex<bool>,
+    }
+    impl RpcTransport for BatchTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: vec![TableGroupInfo {
+                        group_id: 1,
+                        group_name: "g".to_string(),
+                        shard_strategy: "RANGE".to_string(),
+                        schema_version: 1,
+                        ddl_sql: String::new(),
+                    }],
+                }),
+                RpcRequest::ExecBatch {
+                    request_id,
+                    statements,
+                    ..
+                } => {
+                    self.seen_req_ids.lock().unwrap().push(*request_id);
+                    Ok(RpcResponse::ExecBatch {
+                        results: statements
+                            .iter()
+                            .enumerate()
+                            .map(|(i, _)| BatchStmtResult {
+                                rows_affected: 1,
+                                last_insert_rowid: (i as i64) + 1,
+                            })
+                            .collect(),
+                        tx_seq: 99,
+                    })
+                }
+            RpcRequest::TxBegin { .. } => {
+                    *self.saw_tx_begin.lock().unwrap() = true;
+                    Err(MorzeDbError::Cluster("unexpected TxBegin".to_string()))
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(BatchTransport {
+        seen_req_ids: Mutex::new(Vec::new()),
+        saw_tx_begin: Mutex::new(false),
+    });
+    let db = MorzeDb::with_transport(test_config(vec!["n1:9000"]), transport.clone()).unwrap();
+
+    let res = db
+        .partition("g", b"k1")
+        .exec_batch(
+            vec![
+                ("INSERT A".to_string(), vec![]),
+                ("INSERT B".to_string(), vec![]),
+            ],
+            777,
+        )
+        .unwrap();
+    assert_eq!(res.tx_seq, 99);
+    assert_eq!(res.results.len(), 2);
+
+    // Pure-write tx must also take the 1-RTT ExecBatch path.
+    db.partition("g", b"k1")
+        .tx(|b| {
+            b.exec("INSERT C", vec![]);
+            b.exec("INSERT D", vec![]);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!*transport.saw_tx_begin.lock().unwrap());
+    let ids = transport.seen_req_ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], 777);
+}
+
+#[test]
+fn query_outbox_drain_node_and_compact_major() {
+    struct AdminTransport {
+        saw_major: Mutex<Option<bool>>,
+    }
+    impl RpcTransport for AdminTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(5, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: Vec::new(),
+                }),
+                RpcRequest::QueryOutbox { shard_id, limit } => {
+                    assert_eq!(*shard_id, 5);
+                    assert_eq!(*limit, 16);
+                    Ok(RpcResponse::QueryOutbox {
+                        pending_count: 3,
+                        max_outbox_seq: 42,
+                        watermarks: vec![OutboxWatermark {
+                            source_shard_id: 2,
+                            applied_seq: 40,
+                        }],
+                    })
+                }
+                RpcRequest::Drain { timeout_ms } => {
+                    assert_eq!(*timeout_ms, 5000);
+                    Ok(RpcResponse::Drain {
+                        drained_shards: 2,
+                        ok: true,
+                    })
+                }
+                RpcRequest::Compact {
+                    shard_id,
+                    cf_id,
+                    force_rewrite_clamped,
+                    major,
+                } => {
+                    assert_eq!(*shard_id, 5);
+                    assert_eq!(*cf_id, Some(3));
+                    assert!(*force_rewrite_clamped);
+                    *self.saw_major.lock().unwrap() = Some(*major);
+                    Ok(RpcResponse::Compact {
+                        files_compacted: 4,
+                        bytes_rewritten: 1024,
+                    })
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(AdminTransport {
+        saw_major: Mutex::new(None),
+    });
+    let db = MorzeDb::with_transport(test_config(vec!["n1:9000"]), transport.clone()).unwrap();
+
+    let ob = db.query_outbox(5, 16).unwrap();
+    assert_eq!(ob.pending_count, 3);
+    assert_eq!(ob.max_outbox_seq, 42);
+    assert_eq!(ob.watermarks.len(), 1);
+
+    let dr = db.drain_node("n1:9000", 5000).unwrap();
+    assert_eq!(dr.drained_shards, 2);
+    assert!(dr.ok);
+
+    let cr = db.compact_shard_with_options(5, Some(3), true, true).unwrap();
+    assert_eq!(cr.files_compacted, 4);
+    assert_eq!(cr.bytes_rewritten, 1024);
+    assert_eq!(*transport.saw_major.lock().unwrap(), Some(true));
+}
+
+#[test]
+fn fan_out_partitions_runs_concurrently_across_owner_hosts() {
+    use morzedb_proto::{SqlRow, SqlValue};
+    use std::sync::Barrier;
+
+    struct BarrierTransport {
+        barrier: Barrier,
+    }
+    impl RpcTransport for BarrierTransport {
+        fn call(
+            &self,
+            addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![
+                        route(1, 1, b"", b"m", 1, "n1:9000", 1),
+                        route(2, 1, b"m", b"", 2, "n2:9000", 1),
+                    ],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: vec![TableGroupInfo {
+                        group_id: 1,
+                        group_name: "g".to_string(),
+                        shard_strategy: "RANGE".to_string(),
+                        schema_version: 1,
+                        ddl_sql: String::new(),
+                    }],
+                }),
+                RpcRequest::Query { .. } => {
+                    // Would deadlock if fan_out_partitions were sequential.
+                    self.barrier.wait();
+                    Ok(RpcResponse::Query {
+                        columns: vec!["addr".to_string()],
+                        rows: vec![SqlRow {
+                            values: vec![SqlValue::Text(addr.to_string())],
+                        }],
+                        next_cursor: Vec::new(),
+                        has_more: false,
+                    })
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(BarrierTransport {
+        barrier: Barrier::new(2),
+    });
+    let db = MorzeDb::with_transport(test_config(vec!["n1:9000"]), transport).unwrap();
+    let res = db
+        .fan_out_partitions("g", &[b"a", b"z"], "SELECT 1", vec![])
+        .unwrap();
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].as_ref().unwrap()[0].get::<String>(0).unwrap(), "n1:9000");
+    assert_eq!(res[1].as_ref().unwrap()[0].get::<String>(0).unwrap(), "n2:9000");
+}
+
+#[test]
+fn router_apply_table_groups_removes_previous_name_on_rename() {
+    struct NoopTransport;
+    impl RpcTransport for NoopTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            _req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            Err(MorzeDbError::Cluster("unused".to_string()))
+        }
+    }
+
+    let router = morzedb_client::ShardRouter::new(vec![], Arc::new(NoopTransport), Duration::from_secs(1));
+    router.apply_table_groups(&[TableGroupInfo {
+        group_id: 7,
+        group_name: "Users".to_string(),
+        shard_strategy: "RANGE".to_string(),
+        schema_version: 1,
+        ddl_sql: String::new(),
+    }]);
+    assert_eq!(router.resolve_group_id("Users"), Some(7));
+    assert_eq!(router.resolve_group_id("users"), Some(7));
+
+    // Rename with newer schema_version removes old name and lowercased alias.
+    router.apply_table_groups(&[TableGroupInfo {
+        group_id: 7,
+        group_name: "Accounts".to_string(),
+        shard_strategy: "RANGE".to_string(),
+        schema_version: 2,
+        ddl_sql: String::new(),
+    }]);
+    assert_eq!(router.resolve_group_id("Users"), None);
+    assert_eq!(router.resolve_group_id("users"), None);
+    assert_eq!(router.resolve_group_id("Accounts"), Some(7));
+    assert_eq!(router.resolve_group_id("accounts"), Some(7));
+
+    // Stale schema_version must not restore the old name.
+    router.apply_table_groups(&[TableGroupInfo {
+        group_id: 7,
+        group_name: "Users".to_string(),
+        shard_strategy: "RANGE".to_string(),
+        schema_version: 1,
+        ddl_sql: String::new(),
+    }]);
+    assert_eq!(router.resolve_group_id("Users"), None);
+    assert_eq!(router.resolve_group_id("Accounts"), Some(7));
+}
+
+#[test]
+fn exec_batch_rejects_zero_request_id() {
+    struct NoopTransport;
+    impl RpcTransport for NoopTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            _req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            Err(MorzeDbError::Cluster("should not be called".to_string()))
+        }
+    }
+    let db = MorzeDb::with_transport(test_config(vec![]), Arc::new(NoopTransport)).unwrap();
+    let err = db
+        .partition("g", b"k")
+        .exec_batch(vec![("INSERT 1".to_string(), vec![])], 0)
+        .unwrap_err();
+    assert!(matches!(err, MorzeDbError::InvalidArgument(_)));
 }

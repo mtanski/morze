@@ -1220,6 +1220,7 @@ dependencies = [
 name = "morzedb-fsck"
 version = "0.1.0"
 dependencies = [
+ "morze-cnode-proto",
  "morze-lsm",
  "morzedb-mdnode",
  "serde",
@@ -1257,6 +1258,16 @@ name = "morzedb-proto"
 version = "0.1.0"
 dependencies = [
  "capnp",
+ "thiserror",
+]
+
+[[package]]
+name = "morzedb-snapshot"
+version = "0.1.0"
+dependencies = [
+ "morze-lsm",
+ "morzedb-mdnode",
+ "morzedb-turso-lsm",
  "thiserror",
 ]
 

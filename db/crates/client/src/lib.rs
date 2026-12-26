@@ -11,11 +11,14 @@ pub mod transport;
 pub mod types;
 
 pub use client::{
-    ClientConfig, InteractiveTx, MorzeDb, PartitionHandle, PreparedStmt, RangeScanIter,
-    SavepointGuard, SkipScanIter, TxBatch,
+    ClientConfig, CompactResult, DrainResult, ExecBatchResult, InteractiveTx, MorzeDb,
+    PartitionHandle, PreparedStmt, QueryOutboxResult, RangeScanIter, SavepointGuard, SkipScanIter,
+    TxBatch,
 };
 pub use error::MorzeDbError;
-pub use morzedb_proto::{KvPair, ShardRouteInfo, SqlValue};
+pub use morzedb_proto::{
+    BatchStmtResult, KvPair, OutboxWatermark, ShardRouteInfo, SqlValue, TableGroupInfo,
+};
 pub use router::ShardRouter;
 pub use transport::{ClusterHealth, RpcTransport, TcpTransport};
 pub use types::{FromRow, FromSql, Row, ToSql};

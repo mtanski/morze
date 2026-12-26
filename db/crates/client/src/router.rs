@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use morzedb_proto::{RpcRequest, RpcResponse, ShardRouteInfo, MAX_ROUTES_PER_PAGE};
+use morzedb_proto::{
+    RpcRequest, RpcResponse, ShardRouteInfo, TableGroupInfo, MAX_ROUTES_PER_PAGE,
+};
 
 use crate::error::MorzeDbError;
 use crate::transport::RpcTransport;
@@ -12,6 +14,7 @@ use crate::transport::RpcTransport;
 struct RouterState {
     latest_route_epoch: u64,
     group_names: HashMap<String, u64>,
+    table_groups: HashMap<u64, TableGroupInfo>,
     by_shard_id: HashMap<u64, ShardRouteInfo>,
     by_group_id: HashMap<u64, BTreeMap<Vec<u8>, ShardRouteInfo>>,
 }
@@ -49,6 +52,63 @@ impl ShardRouter {
     pub fn register_group(&self, name: &str, group_id: u64) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.group_names.insert(name.to_string(), group_id);
+        state
+            .group_names
+            .insert(name.to_ascii_lowercase(), group_id);
+    }
+
+    /// Applies discovered table-group metadata from `SyncRoutesResponse.table_groups`.
+    pub fn apply_table_groups(&self, groups: &[TableGroupInfo]) {
+        if groups.is_empty() {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        for g in groups {
+            let should_update = state
+                .table_groups
+                .get(&g.group_id)
+                .is_none_or(|prev| g.schema_version >= prev.schema_version);
+            if should_update {
+                let new_lower = g.group_name.to_ascii_lowercase();
+                if let Some(prev_name) = state
+                    .table_groups
+                    .get(&g.group_id)
+                    .map(|p| p.group_name.clone())
+                {
+                    if prev_name != g.group_name
+                        && state.group_names.get(&prev_name) == Some(&g.group_id)
+                    {
+                        state.group_names.remove(&prev_name);
+                    }
+                    let prev_lower = prev_name.to_ascii_lowercase();
+                    if prev_lower != new_lower
+                        && state.group_names.get(&prev_lower) == Some(&g.group_id)
+                    {
+                        state.group_names.remove(&prev_lower);
+                    }
+                }
+                state
+                    .group_names
+                    .insert(g.group_name.clone(), g.group_id);
+                state.group_names.insert(new_lower, g.group_id);
+                state.table_groups.insert(g.group_id, g.clone());
+            }
+        }
+    }
+
+    /// Returns cached `TableGroupInfo` for a group name or numeric ID.
+    pub fn table_group_info(&self, group: &str) -> Option<TableGroupInfo> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let id = resolve_group_id_locked(&state, group)?;
+        state.table_groups.get(&id).cloned()
+    }
+
+    /// Lists all cached `TableGroupInfo` records sorted by `group_id`.
+    pub fn table_groups(&self) -> Vec<TableGroupInfo> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<TableGroupInfo> = state.table_groups.values().cloned().collect();
+        out.sort_by_key(|g| g.group_id);
+        out
     }
 
     /// Returns the highest `route_epoch` observed from route sync responses.
@@ -257,6 +317,7 @@ impl ShardRouter {
                     routes,
                     latest_route_epoch,
                     has_more,
+                    table_groups,
                 } => {
                     let prev_since = since;
                     let page_max = routes
@@ -265,6 +326,7 @@ impl ShardRouter {
                         .max()
                         .unwrap_or(prev_since);
                     if !has_more {
+                        self.apply_table_groups(&table_groups);
                         self.apply_routes_inner(&routes, latest_route_epoch, true);
                         return Ok(self.latest_route_epoch());
                     }
@@ -274,6 +336,7 @@ impl ShardRouter {
                         ));
                     }
                     // Only advance latest_route_epoch once the full multi-page sync completes.
+                    self.apply_table_groups(&table_groups);
                     self.apply_routes_inner(&routes, 0, false);
                     since = page_max;
                 }
@@ -296,6 +359,10 @@ fn routes_overlap(a: &ShardRouteInfo, b: &ShardRouteInfo) -> bool {
 
 fn resolve_group_id_locked(state: &RouterState, group: &str) -> Option<u64> {
     if let Some(&id) = state.group_names.get(group) {
+        return Some(id);
+    }
+    let lower = group.to_ascii_lowercase();
+    if let Some(&id) = state.group_names.get(&lower) {
         return Some(id);
     }
     group.parse::<u64>().ok()

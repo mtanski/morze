@@ -1,11 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use morzedb_proto::{
-    KvPair, RpcRequest, RpcResponse, SavepointOp, ShardRouteInfo, SqlValue, MAX_ROWS_PER_PAGE,
+    BatchStmt, BatchStmtResult, KvPair, OutboxWatermark, RpcRequest, RpcResponse, SavepointOp,
+    ShardRouteInfo, SqlValue, MAX_ROWS_PER_PAGE,
 };
 
 use crate::error::MorzeDbError;
@@ -13,14 +14,60 @@ use crate::router::ShardRouter;
 use crate::transport::{ClusterHealth, RpcTransport, TcpTransport};
 use crate::types::{FromRow, Row};
 
+/// Result returned by `PartitionHandle::exec_batch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecBatchResult {
+    pub results: Vec<BatchStmtResult>,
+    pub tx_seq: u64,
+}
+
+/// Result returned by `MorzeDb::query_outbox`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryOutboxResult {
+    pub pending_count: u64,
+    pub max_outbox_seq: u64,
+    pub watermarks: Vec<OutboxWatermark>,
+}
+
+/// Result returned by `MorzeDb::drain_node`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainResult {
+    pub drained_shards: u32,
+    pub ok: bool,
+}
+
+/// Result returned by `MorzeDb::compact_shard_with_options`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactResult {
+    pub files_compacted: u64,
+    pub bytes_rewritten: u64,
+}
+
 /// Configuration for `MorzeDb` clients.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub anchor_addrs: Vec<String>,
     pub request_timeout: Duration,
     pub max_retries: usize,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    pub auth_token: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("anchor_addrs", &self.anchor_addrs)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ClientConfig {
@@ -31,6 +78,7 @@ impl Default for ClientConfig {
             max_retries: 5,
             initial_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(500),
+            auth_token: None,
         }
     }
 }
@@ -59,7 +107,8 @@ pub struct MorzeDb {
 impl MorzeDb {
     /// Connects using `TcpTransport` and performs an initial route sync.
     pub fn connect(config: ClientConfig) -> Result<Self, MorzeDbError> {
-        let transport: Arc<dyn RpcTransport> = Arc::new(TcpTransport::new());
+        let transport: Arc<dyn RpcTransport> =
+            Arc::new(TcpTransport::new().with_auth_token(config.auth_token.clone()));
         Self::with_transport(config, transport)
     }
 
@@ -202,7 +251,8 @@ impl MorzeDb {
         }
     }
 
-    /// Executes a SQL query against each key's owning partition.
+    /// Executes a SQL query against each key's owning partition concurrently
+    /// across distinct owner hosts while preserving input key ordering.
     pub fn fan_out_partitions(
         &self,
         group: &str,
@@ -210,12 +260,78 @@ impl MorzeDb {
         sql: &str,
         params: Vec<SqlValue>,
     ) -> Result<Vec<Result<Vec<Row>, MorzeDbError>>, MorzeDbError> {
-        let mut results = Vec::with_capacity(keys.len());
-        for key in keys {
-            let res = self.partition(group, key).query(sql, params.clone());
-            results.push(res);
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(results)
+        let mut results: Vec<Option<Result<Vec<Row>, MorzeDbError>>> =
+            (0..keys.len()).map(|_| None).collect();
+        let mut by_owner: BTreeMap<String, Vec<(usize, &[u8])>> = BTreeMap::new();
+
+        for (idx, &key) in keys.iter().enumerate() {
+            match self.resolve_route_with_refresh(group, key) {
+                Ok(route) => {
+                    by_owner
+                        .entry(route.owner_addr)
+                        .or_default()
+                        .push((idx, key));
+                }
+                Err(err) => {
+                    results[idx] = Some(Err(err));
+                }
+            }
+        }
+
+        if by_owner.len() <= 1 {
+            for (_addr, group_keys) in by_owner {
+                for (idx, key) in group_keys {
+                    results[idx] = Some(self.partition(group, key).query(sql, params.clone()));
+                }
+            }
+        } else {
+            let chunk_results: Vec<Vec<(usize, Result<Vec<Row>, MorzeDbError>)>> =
+                thread::scope(|scope| {
+                    let handles: Vec<_> = by_owner
+                        .into_values()
+                        .map(|group_keys| {
+                            let params = &params;
+                            scope.spawn(move || {
+                                let mut local = Vec::with_capacity(group_keys.len());
+                                for (idx, key) in group_keys {
+                                    let res = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            self.partition(group, key).query(sql, params.clone())
+                                        }),
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        Err(MorzeDbError::Cluster(
+                                            "fan_out worker panicked".to_string(),
+                                        ))
+                                    });
+                                    local.push((idx, res));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| Vec::new())
+                        })
+                        .collect()
+                });
+
+            for batch in chunk_results {
+                for (idx, res) in batch {
+                    results[idx] = Some(res);
+                }
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(MorzeDbError::Cluster("fan_out worker panicked".to_string()))))
+            .collect())
     }
 
     /// Executes a DDL statement on an anchor node, returning the schema version.
@@ -359,25 +475,84 @@ impl MorzeDb {
         cf_id: Option<u32>,
         rewrite_clamped: bool,
     ) -> Result<(u64, u64), MorzeDbError> {
+        let res = self.compact_shard_with_options(shard_id, cf_id, false, rewrite_clamped)?;
+        Ok((res.files_compacted, res.bytes_rewritten))
+    }
+
+    /// Requests compaction of `shard_id` with full options including `major`.
+    pub fn compact_shard_with_options(
+        &self,
+        shard_id: u64,
+        cf_id: Option<u32>,
+        major: bool,
+        force_rewrite_clamped: bool,
+    ) -> Result<CompactResult, MorzeDbError> {
         self.retry_with_refresh(|| {
             let addr = self.resolve_shard_addr(shard_id)?;
             let req = RpcRequest::Compact {
                 shard_id,
                 cf_id,
-                force_rewrite_clamped: rewrite_clamped,
+                force_rewrite_clamped,
+                major,
             };
             let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
             match resp {
                 RpcResponse::Compact {
                     files_compacted,
                     bytes_rewritten,
-                } => Ok((files_compacted, bytes_rewritten)),
+                } => Ok(CompactResult {
+                    files_compacted,
+                    bytes_rewritten,
+                }),
                 RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
                 other => Err(MorzeDbError::Cluster(format!(
                     "unexpected response to Compact: {other:?}"
                 ))),
             }
         })
+    }
+
+    /// Queries outbox pending count and watermarks for `shard_id`.
+    pub fn query_outbox(
+        &self,
+        shard_id: u64,
+        limit: u32,
+    ) -> Result<QueryOutboxResult, MorzeDbError> {
+        self.retry_with_refresh(|| {
+            let addr = self.resolve_shard_addr(shard_id)?;
+            let req = RpcRequest::QueryOutbox { shard_id, limit };
+            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            match resp {
+                RpcResponse::QueryOutbox {
+                    pending_count,
+                    max_outbox_seq,
+                    watermarks,
+                } => Ok(QueryOutboxResult {
+                    pending_count,
+                    max_outbox_seq,
+                    watermarks,
+                }),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to QueryOutbox: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    /// Requests a graceful drain of all shards hosted by `addr`.
+    pub fn drain_node(&self, addr: &str, timeout_ms: u64) -> Result<DrainResult, MorzeDbError> {
+        let req = RpcRequest::Drain { timeout_ms };
+        let resp = self
+            .transport
+            .call(addr, &req, self.config.request_timeout)?;
+        match resp {
+            RpcResponse::Drain { drained_shards, ok } => Ok(DrainResult { drained_shards, ok }),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to Drain: {other:?}"
+            ))),
+        }
     }
 
     /// Queries the health endpoint of a specific node address.
@@ -692,8 +867,56 @@ impl<'a> PartitionHandle<'a> {
         self.query(stmt.sql(), params)
     }
 
+    /// Executes a batch of DML statements atomically in a single RPC round-trip
+    /// with idempotent deduplication keyed by `request_id`.
+    pub fn exec_batch(
+        &self,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+        request_id: u64,
+    ) -> Result<ExecBatchResult, MorzeDbError> {
+        if request_id == 0 {
+            return Err(MorzeDbError::InvalidArgument(
+                "request_id must be non-zero".to_string(),
+            ));
+        }
+        if stmts.is_empty() {
+            return Ok(ExecBatchResult {
+                results: Vec::new(),
+                tx_seq: 0,
+            });
+        }
+        let statements: Vec<BatchStmt> = stmts
+            .into_iter()
+            .map(|(sql, params)| BatchStmt { sql, params })
+            .collect();
+        self.db.retry_with_refresh(|| {
+            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let req = RpcRequest::ExecBatch {
+                shard_id: route.shard_id,
+                route_epoch: route.route_epoch,
+                request_id,
+                statements: statements.clone(),
+            };
+            let resp =
+                self.db
+                    .transport
+                    .call(&route.owner_addr, &req, self.db.config.request_timeout)?;
+            match resp {
+                RpcResponse::ExecBatch { results, tx_seq } => {
+                    Ok(ExecBatchResult { results, tx_seq })
+                }
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to ExecBatch: {other:?}"
+                ))),
+            }
+        })
+    }
+
     /// Runs a batched atomic single-shard transaction, retrying the full batch
     /// idempotently on stale routes, splits, lease loss, or transient I/O.
+    ///
+    /// Pure-write batches are sent in a single `ExecBatch` round-trip.
     pub fn tx<F, R>(&self, mut f: F) -> Result<R, MorzeDbError>
     where
         F: FnMut(&mut TxBatch) -> Result<R, MorzeDbError>,
@@ -705,6 +928,16 @@ impl<'a> PartitionHandle<'a> {
         }
 
         let commit_request_id = self.db.alloc_request_id();
+        if batch.ops.iter().all(|op| !op.is_query) {
+            let stmts = batch
+                .ops
+                .into_iter()
+                .map(|op| (op.sql, op.params))
+                .collect();
+            self.exec_batch(stmts, commit_request_id)?;
+            return Ok(result);
+        }
+
         let ttl_ms = self.db.config.request_timeout.as_millis().max(1000) as u64;
 
         self.db.retry_with_refresh(|| {
@@ -813,6 +1046,7 @@ impl<'a> PartitionHandle<'a> {
 struct TxBatchOp {
     sql: String,
     params: Vec<SqlValue>,
+    is_query: bool,
 }
 
 /// Accumulator for batched atomic single-shard transactions.
@@ -825,6 +1059,7 @@ impl TxBatch {
         self.ops.push(TxBatchOp {
             sql: sql.to_string(),
             params,
+            is_query: false,
         });
         self
     }
@@ -833,6 +1068,7 @@ impl TxBatch {
         self.ops.push(TxBatchOp {
             sql: sql.to_string(),
             params,
+            is_query: true,
         });
         self
     }

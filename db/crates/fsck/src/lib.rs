@@ -1,9 +1,10 @@
 //! Cluster consistency checker and age-guarded orphan chunk reaper for `morzedb`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use morze_lsm::LsmManifest;
-use morzedb_mdnode::{ClusterMetaStore, ShardRecord, ShardZero};
+use morzedb_mdnode::{ClusterMetaStore, ShardRecord, ShardZero, TempPinTable};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,6 +64,10 @@ pub enum FsckIssue {
     },
     /// A chunk exists in storage inventory without any live metadata reference.
     OrphanChunk { chunk_id: u128, age_secs: u64 },
+    /// Deleting an orphan chunk from storage inventory failed.
+    DeleteChunkError { chunk_id: u128, err: String },
+    /// Orphan GC barrier timestamp is invalid (e.g. `u64::MAX` clock skew).
+    InvalidBarrierTimestamp { now_ms: u64 },
 }
 
 /// Summary returned by [`audit_cluster`].
@@ -94,6 +99,109 @@ pub trait ChunkInventory {
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String>;
 }
 
+/// Thread-safe in-memory [`ChunkInventory`] for tests and offline verification.
+#[derive(Default)]
+pub struct InMemoryChunkInventory {
+    chunks: Mutex<BTreeMap<u128, u64>>,
+    deleted: Mutex<Vec<u128>>,
+}
+
+impl InMemoryChunkInventory {
+    /// Create a new inventory seeded with `(chunk_id, age_secs)` entries.
+    pub fn new(entries: impl IntoIterator<Item = (u128, u64)>) -> Self {
+        Self {
+            chunks: Mutex::new(entries.into_iter().collect()),
+            deleted: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Insert or update a chunk entry and its age in seconds.
+    pub fn insert(&self, chunk_id: u128, age_secs: u64) {
+        self.chunks
+            .lock()
+            .expect("inventory lock poisoned")
+            .insert(chunk_id, age_secs);
+    }
+
+    /// Return all chunk IDs deleted so far, in deletion order.
+    pub fn deleted(&self) -> Vec<u128> {
+        self.deleted
+            .lock()
+            .expect("inventory lock poisoned")
+            .clone()
+    }
+
+    /// Return whether `chunk_id` is still present in the inventory.
+    pub fn contains(&self, chunk_id: u128) -> bool {
+        self.chunks
+            .lock()
+            .expect("inventory lock poisoned")
+            .contains_key(&chunk_id)
+    }
+
+    /// Number of chunks currently present in the inventory.
+    pub fn len(&self) -> usize {
+        self.chunks.lock().expect("inventory lock poisoned").len()
+    }
+
+    /// Return `true` when the inventory holds no chunks.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ChunkInventory for InMemoryChunkInventory {
+    fn list_chunks_with_age(&self) -> Vec<(u128, u64)> {
+        self.chunks
+            .lock()
+            .expect("inventory lock poisoned")
+            .iter()
+            .map(|(&cid, &age)| (cid, age))
+            .collect()
+    }
+
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        self.chunks
+            .lock()
+            .expect("inventory lock poisoned")
+            .remove(&chunk_id);
+        self.deleted
+            .lock()
+            .expect("inventory lock poisoned")
+            .push(chunk_id);
+        Ok(())
+    }
+}
+
+/// Global outbox-barrier and timestamp context guarding orphan chunk GC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxBarrier {
+    /// True only when all global outbox consumers have caught up to their producers.
+    pub global_outbox_caught_up: bool,
+    /// Evaluation timestamp in milliseconds for `TempPinTable` expiry checks.
+    pub now_ms: u64,
+}
+
+impl OutboxBarrier {
+    /// Construct a new barrier state.
+    pub fn new(global_outbox_caught_up: bool, now_ms: u64) -> Self {
+        Self {
+            global_outbox_caught_up,
+            now_ms,
+        }
+    }
+
+    /// Convenience constructor representing a caught-up global outbox barrier.
+    pub fn caught_up(now_ms: u64) -> Self {
+        Self::new(true, now_ms)
+    }
+
+    /// Convenience constructor representing a lagging global outbox barrier.
+    pub fn lagging(now_ms: u64) -> Self {
+        Self::new(false, now_ms)
+    }
+}
+
 /// Inspect `Shard 0` JSON snapshot bytes for `sys_shared_sst_refs` and `log_manifests` references.
 fn parse_root_snapshot(
     data: &[u8],
@@ -122,6 +230,7 @@ fn parse_root_snapshot(
             if let Some(signed) = rc_val.as_i64() {
                 if signed < 0 {
                     negative_shared_refs.insert(chunk_id);
+                    referenced_chunks.insert(chunk_id);
                     issues.push(FsckIssue::NegativeRefCount {
                         chunk_id,
                         value: signed,
@@ -178,6 +287,53 @@ pub fn audit_cluster(
     gc_orphans: bool,
     min_age_secs: u64,
 ) -> FsckReport {
+    audit_cluster_internal(
+        store,
+        shard_zero,
+        outbox_watermarks,
+        inventory,
+        gc_orphans,
+        min_age_secs,
+        None,
+    )
+}
+
+/// Audit cluster metadata and reap unreferenced orphan chunks ONLY when every
+/// [`TempPinTable::can_gc_target`] precondition holds:
+/// - `ref_count == 0` in `ShardZero::shared_ref_count`
+/// - no unexpired pin exists in `pin_table` at `barrier.now_ms`
+/// - `barrier.global_outbox_caught_up` is `true`
+/// - chunk age is at least `min_age_secs`
+/// - root metadata and all shard manifests loaded cleanly.
+pub fn gc_orphans_with_barrier(
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    outbox_watermarks: &[(u64, u64, u64)],
+    inventory: &dyn ChunkInventory,
+    pin_table: &TempPinTable,
+    barrier: &OutboxBarrier,
+    min_age_secs: u64,
+) -> FsckReport {
+    audit_cluster_internal(
+        store,
+        shard_zero,
+        outbox_watermarks,
+        Some(inventory),
+        true,
+        min_age_secs,
+        Some((pin_table, barrier)),
+    )
+}
+
+fn audit_cluster_internal(
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    outbox_watermarks: &[(u64, u64, u64)],
+    inventory: Option<&dyn ChunkInventory>,
+    gc_orphans: bool,
+    min_age_secs: u64,
+    gc_guard: Option<(&TempPinTable, &OutboxBarrier)>,
+) -> FsckReport {
     let mut report = FsckReport::default();
     let mut referenced_chunks: BTreeSet<u128> = BTreeSet::new();
     let mut snapshot_shared_refs: BTreeSet<u128> = BTreeSet::new();
@@ -225,6 +381,9 @@ pub fn audit_cluster(
                         ) {
                             Ok(()) => {
                                 referenced_chunks.insert(root_chunk_id);
+                                if !negative_shared_refs.is_empty() {
+                                    metadata_incomplete = true;
+                                }
                             }
                             Err(err) => {
                                 metadata_incomplete = true;
@@ -245,7 +404,7 @@ pub fn audit_cluster(
         let Some(rec) = shard_zero.get_shard(shard_id) else {
             continue;
         };
-        if shard_id == 0 || rec.state == "draining" {
+        if shard_id == 0 || rec.state == "draining" || rec.state == "split" {
             if rec.log_manifest_chunk_id != 0 {
                 referenced_chunks.insert(rec.log_manifest_chunk_id);
             }
@@ -289,9 +448,6 @@ pub fn audit_cluster(
                     }
                 }
             }
-            continue;
-        }
-        if rec.state == "split" {
             continue;
         }
         if rec.log_manifest_chunk_id != 0 {
@@ -427,6 +583,7 @@ pub fn audit_cluster(
     // 6. Verify outbox watermark records do not exceed max_committed_seq.
     for &(source_shard_id, watermark, max_committed_seq) in outbox_watermarks {
         if watermark > max_committed_seq {
+            metadata_incomplete = true;
             report.issues.push(FsckIssue::WatermarkRegression {
                 source_shard_id,
                 watermark,
@@ -437,16 +594,38 @@ pub fn audit_cluster(
 
     // 7. Scan storage inventory for unreferenced orphans and optionally reap old ones.
     // Never delete chunks if root metadata or any shard manifest failed to load/decode.
+    if let Some((_, barrier)) = gc_guard {
+        if barrier.now_ms == u64::MAX {
+            metadata_incomplete = true;
+            report.issues.push(FsckIssue::InvalidBarrierTimestamp {
+                now_ms: barrier.now_ms,
+            });
+        }
+    }
     if let Some(inv) = inventory {
         for (chunk_id, age_secs) in inv.list_chunks_with_age() {
             if !referenced_chunks.contains(&chunk_id) {
                 report.issues.push(FsckIssue::OrphanChunk { chunk_id, age_secs });
-                if gc_orphans
-                    && !metadata_incomplete
-                    && age_secs >= min_age_secs
-                    && inv.delete_chunk(chunk_id).is_ok()
-                {
-                    report.reaped_orphans += 1;
+                let guard_allows = match gc_guard {
+                    None => true,
+                    Some((pin_table, barrier)) => {
+                        let ref_count = shard_zero.shared_ref_count(chunk_id);
+                        pin_table.can_gc_target(
+                            &chunk_id.to_le_bytes(),
+                            ref_count,
+                            barrier.now_ms,
+                            barrier.global_outbox_caught_up,
+                        )
+                    }
+                };
+                if gc_orphans && !metadata_incomplete && age_secs >= min_age_secs && guard_allows {
+                    match inv.delete_chunk(chunk_id) {
+                        Ok(()) => report.reaped_orphans += 1,
+                        Err(err) => report.issues.push(FsckIssue::DeleteChunkError {
+                            chunk_id,
+                            err,
+                        }),
+                    }
                 }
             }
         }

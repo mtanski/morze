@@ -9,6 +9,7 @@ members = [
     "crates/cli",
     "crates/fsck",
     "crates/bench",
+    "crates/snapshot",
 ]
 
 [workspace.package]
