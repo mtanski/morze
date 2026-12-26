@@ -526,7 +526,6 @@ impl LsmManifest {
                         right_levels[lvl_idx].push(meta.clone());
                     } else {
                         let mut left_meta = meta.clone();
-                        left_meta.shared = true;
                         let new_hi = match left_meta.clamp_high.as_deref() {
                             Some(old_hi) if old_hi < split_key => old_hi.to_vec(),
                             _ => split_key.to_vec(),
@@ -534,22 +533,27 @@ impl LsmManifest {
                         left_meta.clamp_high = Some(new_hi);
 
                         let mut right_meta = meta.clone();
-                        right_meta.shared = true;
                         let new_lo = match right_meta.clamp_low.as_deref() {
                             Some(old_lo) if old_lo > split_key => old_lo.to_vec(),
                             _ => split_key.to_vec(),
                         };
                         right_meta.clamp_low = Some(new_lo);
 
-                        if seen_shared.insert(meta.sst_id) {
-                            let mut shared_copy = meta.clone();
-                            shared_copy.shared = true;
-                            shared_ssts.push(shared_copy);
-                        }
-                        if !left_meta.is_empty_effective_range() {
+                        let left_non_empty = !left_meta.is_empty_effective_range();
+                        let right_non_empty = !right_meta.is_empty_effective_range();
+                        if left_non_empty && right_non_empty {
+                            left_meta.shared = true;
+                            right_meta.shared = true;
+                            if seen_shared.insert(meta.sst_id) {
+                                let mut shared_copy = meta.clone();
+                                shared_copy.shared = true;
+                                shared_ssts.push(shared_copy);
+                            }
                             left_levels[lvl_idx].push(left_meta);
-                        }
-                        if !right_meta.is_empty_effective_range() {
+                            right_levels[lvl_idx].push(right_meta);
+                        } else if left_non_empty {
+                            left_levels[lvl_idx].push(left_meta);
+                        } else if right_non_empty {
                             right_levels[lvl_idx].push(right_meta);
                         }
                     }
