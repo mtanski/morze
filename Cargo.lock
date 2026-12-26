@@ -861,6 +861,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-auth"
+version = "0.1.0"
+
+[[package]]
 name = "morze-cache"
 version = "0.1.0"
 dependencies = [

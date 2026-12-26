@@ -47,6 +47,7 @@ crate.from_cargo(
     cargo_lockfile = "//:Cargo.lock",
     manifests = [
         "//:Cargo.toml",
+        "//blocks/auth:Cargo.toml",
         "//blocks/cache:Cargo.toml",
         "//blocks/ec:Cargo.toml",
         "//blocks/http:Cargo.toml",
