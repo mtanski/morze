@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,12 @@ use morze_snode_client::SnodeClient;
 use rnode::{
     gc_completed_jobs, worker_key, CnodeRepairCoord, RepairCoord, RepairWorker, SnodeRepairStore,
 };
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
 
 const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new("ticks_total", "Total repair worker ticks executed."),
@@ -168,6 +175,17 @@ fn run(cli: Cli) -> Result<(), String> {
     let logger = Arc::new(logger_sys);
     let mut lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
 
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
+
     let registry = Arc::new(MetricsRegistry::new(
         "rnode",
         COUNTER_DEFS,
@@ -220,7 +238,7 @@ fn run(cli: Cli) -> Result<(), String> {
     );
 
     let mut loop_err: Option<String> = None;
-    loop {
+    while !STOP.load(Ordering::Acquire) {
         let now = now_ms();
         ticks_total = ticks_total.wrapping_add(1);
         registry.store_counter(0, CTR_TICKS, ticks_total);
@@ -289,7 +307,14 @@ fn run(cli: Cli) -> Result<(), String> {
         } else {
             cli.poll_ms
         };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        let deadline = Instant::now() + Duration::from_millis(sleep_ms);
+        while !STOP.load(Ordering::Acquire) {
+            let now_inst = Instant::now();
+            if now_inst >= deadline {
+                break;
+            }
+            std::thread::sleep((deadline - now_inst).min(Duration::from_millis(100)));
+        }
     }
 
     registry.set_ready(false);

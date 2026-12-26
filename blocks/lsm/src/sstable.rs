@@ -730,6 +730,12 @@ impl SstBlock {
                     return Err(SstError::InvalidEncoding("restart offsets not strictly ascending"));
                 }
             }
+            let mut cursor = off as usize;
+            if let Ok(shared) = get_varint(&raw[..data_end], &mut cursor) {
+                if shared != 0 {
+                    return Err(SstError::InvalidEncoding("restart entry shared prefix must be 0"));
+                }
+            }
             prev_off = Some(off);
             restarts.push(off);
         }

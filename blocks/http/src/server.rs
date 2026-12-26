@@ -386,7 +386,7 @@ fn handle_connection(
             }
         }
 
-        if head.expect_100_continue {
+        if head.expect_100_continue && (head.content_length.unwrap_or(0) > 0 || head.chunked) {
             write_buf.clear();
             write_100_continue(&mut write_buf);
             if stream.write_all(&write_buf).is_err() || stream.flush().is_err() {
@@ -398,6 +398,7 @@ fn handle_connection(
         body_buf.clear();
         if head.chunked {
             let mut dec = ChunkedDecoder::new(max_request_bytes);
+            let body_deadline = Instant::now() + read_timeout;
             loop {
                 match dec.decode(&read_buf, &mut body_buf) {
                     Ok(consumed) => {
@@ -429,7 +430,6 @@ fn handle_connection(
                         return;
                     }
                 }
-                let body_deadline = Instant::now() + read_timeout;
                 match read_with_shutdown(&mut stream, &mut scratch, body_deadline, shutdown) {
                     PollRead::Data(n) => read_buf.extend_from_slice(&scratch[..n]),
                     PollRead::Eof => {
@@ -457,7 +457,8 @@ fn handle_connection(
             }
         } else if let Some(cl) = head.content_length {
             let mut dec = ContentLengthDecoder::new(cl);
-            body_buf.reserve(cl as usize);
+            body_buf.reserve((cl as usize).min(64 * 1024));
+            let body_deadline = Instant::now() + read_timeout;
             loop {
                 let consumed = dec.feed(&read_buf, &mut body_buf);
                 if consumed > 0 {
@@ -467,7 +468,6 @@ fn handle_connection(
                     break;
                 }
                 let to_read = (dec.remaining() as usize).min(scratch.len());
-                let body_deadline = Instant::now() + read_timeout;
                 match read_with_shutdown(
                     &mut stream,
                     &mut scratch[..to_read],

@@ -8,6 +8,7 @@ description = "Sans-IO repair and rebalance engine for morze"
 [dependencies]
 capnp = { version = "0.28", features = ["unaligned"] }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 cnode = { package = "morze-cnode-proto", path = "../proto/cnode" }
 morze-cnode-client = { path = "../client/cnode" }
 morze-ec = { path = "../blocks/ec" }

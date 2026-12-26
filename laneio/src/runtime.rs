@@ -153,7 +153,7 @@ impl LaneHandle {
     /// Whether shutdown has been requested.
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Monotonic microsecond timestamp shared across lanes.
