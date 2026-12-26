@@ -60,6 +60,9 @@ pub struct LsmConfig {
     pub level_pool_ids: Vec<u32>,
     /// Optional per-level compression codecs (defaults to [`CompressionCodec::Lz4`]).
     pub level_compression: Vec<CompressionCodec>,
+    /// Optional default compression codec for L2+ levels when not overridden by
+    /// `level_compression` (defaults to `None`, which uses [`CompressionCodec::Lz4`]).
+    pub l2_compression: Option<CompressionCodec>,
     /// Number of L0 SSTables at which [`LsmEngine::is_l0_backpressured`] returns `true`.
     pub l0_backpressure_threshold: usize,
 }
@@ -81,6 +84,7 @@ impl Default for LsmConfig {
             clamped_waste_threshold: 0.50,
             level_pool_ids: Vec::new(),
             level_compression: Vec::new(),
+            l2_compression: None,
             l0_backpressure_threshold: 8,
         }
     }
@@ -93,13 +97,17 @@ impl LsmConfig {
         self.level_pool_ids.get(level).copied().unwrap_or(0)
     }
 
-    /// Return the configured [`CompressionCodec`] for `level` (default `Lz4`).
+    /// Return the configured [`CompressionCodec`] for `level` (default `Lz4`, or
+    /// `l2_compression` for `level >= 2` when not overridden in `level_compression`).
     #[inline]
     pub fn compression_for_level(&self, level: usize) -> CompressionCodec {
-        self.level_compression
-            .get(level)
-            .copied()
-            .unwrap_or(CompressionCodec::Lz4)
+        if let Some(codec) = self.level_compression.get(level).copied() {
+            codec
+        } else if level >= 2 {
+            self.l2_compression.unwrap_or(CompressionCodec::Lz4)
+        } else {
+            CompressionCodec::Lz4
+        }
     }
 }
 

@@ -26,6 +26,7 @@ pub use chunk_alloc::{
     chunk_instance_id, chunk_kind, chunk_placement_set_hint, chunk_seq, encode_chunk_id,
     AtomicChunkIdAllocator, ChunkIdAllocator, ChunkIdRange, ChunkKind,
 };
+pub use diskio::{DeviceClass, FlushPolicy};
 pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 
 pub use map::{

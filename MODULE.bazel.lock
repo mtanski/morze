@@ -1723,7 +1723,7 @@
         "bzlTransitiveDigest": "uVGyTIzdixx+cqBryVWln6MG7fVkcbp1+7WKXhr927A=",
         "usagesDigest": "QstCPiexp9g+YkMlJGYm4nXdnb33Yino2/p6RvqxjvM=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "c153cfb37e9f6a7fc76344a71abe684fbd1a8fea196760113eb577c89becdb38",
+          "@@//Cargo.lock": "dfbbc4b54ca36e8a9e877763c9a35c8054443a561847272c3107353af84cd984",
           "@@//Cargo.toml": "0df0fc9b31bbeea9a557f58d4a291d46f946e5d315e80cf48bc6671c55022484",
           "@@//blocks/auth/Cargo.toml": "5a29b0e38d4fbbfbe7b6a796e0c80cf82635cc32ffc6ae00fb35755ef6aedf53",
           "@@//blocks/coord/Cargo.toml": "82547a2987603352b0ff80389516fe89490d9ab7ae96b885093cd90113761724",
@@ -1731,7 +1731,7 @@
           "@@//blocks/http/Cargo.toml": "365c0ec1c1078f1ad69df2d73f7275ae893c768e35e0bf911c9aee141c29e9e5",
           "@@//blocks/log/Cargo.toml": "addf4aabcb63deec87d0d62793f6394e879a6c85419c9b7a1f99a2a057219ba8",
           "@@//blocks/logging/Cargo.toml": "19d94bfcf73a1e387b157dcd3a4f7bb2f8976eaa2e23aa5665157ab4300cb03c",
-          "@@//blocks/lsm/Cargo.toml": "b7cd4b82cb18235683b884c556aff04bef752b1795ec8550aaee8fccd61cc619",
+          "@@//blocks/lsm/Cargo.toml": "ce9c995f5e3c01a1ce8e9b0bcc08dff3f11292f2953c7ce049dc2dcfa779091b",
           "@@//blocks/mdb/Cargo.toml": "197c24a455b6329b1021a729d690be3abbcd458d822b82c0536047467a90f0ef",
           "@@//blocks/metrics/Cargo.toml": "e4d4e0392c4ea637ba7c131a0c9a5d5b53ed0621d647902d3a8df67ae2469b18",
           "@@//blocks/placement/Cargo.toml": "e92f5c32d57ddc8fcc14ce56c8de96e11e0459f8739e3229042f535b58257286",

@@ -306,16 +306,9 @@ impl<K: Copy + Eq + Hash> GenericBlockCache<K> {
             return;
         }
         let block_bytes = block.estimated_bytes();
-        if self.max_bytes > 0 && block_bytes > self.max_bytes {
-            // Single block exceeds the entire byte budget: drop any stale entry and do not retain.
-            if let Some(idx) = self.map.remove(&key) {
-                let bytes = self.nodes[idx].bytes;
-                self.current_bytes = self.current_bytes.saturating_sub(bytes);
-                self.free_node(idx);
-            }
-            return;
-        }
-
+        // If a single block exceeds `max_bytes`, fall through to evict all
+        // existing entries and retain this block as the sole cached entry so
+        // cursors waiting on `NeedBlock` always make forward progress.
         if let Some(&idx) = self.map.get(&key) {
             let old_bytes = self.nodes[idx].bytes;
             let queue = self.nodes[idx].queue;
@@ -1046,5 +1039,42 @@ mod tests {
 
         cache.insert((1, max_blocks as u64 * 4096), dummy_block(max_blocks as u64));
         assert_eq!(cache.len(), max_blocks);
+    }
+
+    #[test]
+    fn oversized_single_block_retained_then_evicted_on_next_insert() {
+        let small = dummy_block(1);
+        let small_bytes = small.estimated_bytes();
+
+        let big_entries = [(b"big".to_vec(), ValueEntry::Put(vec![b'z'; small_bytes * 2]))];
+        let mut big_buf = Vec::new();
+        SstBlock::encode_into(&big_entries, &mut big_buf);
+        let big = SstBlock::decode(&big_buf).unwrap();
+        let big_bytes = big.estimated_bytes();
+        assert!(big_bytes > small_bytes * 2);
+
+        let mut cache = BlockCache::with_byte_limit(small_bytes * 2);
+        cache.insert((1, 0), dummy_block(10));
+        cache.insert((1, 4096), dummy_block(11));
+        assert_eq!(cache.len(), 2);
+
+        // Inserting an oversized block must evict all existing entries and
+        // retain the oversized block as the sole cached entry so cursors
+        // waiting on `NeedBlock` make forward progress.
+        cache.insert((2, 0), big);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), big_bytes);
+        assert_eq!(cache.evictions(), 2);
+        assert!(cache.get_arc((2, 0)).is_some());
+        assert_eq!(cache.hits(), 1);
+
+        // Inserting a normal block next must evict the oversized block cleanly.
+        cache.insert((3, 0), small);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_bytes(), small_bytes);
+        assert!(cache.current_bytes() <= cache.max_bytes());
+        assert_eq!(cache.evictions(), 3);
+        assert!(cache.peek((2, 0)).is_none());
+        assert!(cache.get_arc((3, 0)).is_some());
     }
 }

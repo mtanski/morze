@@ -3,6 +3,10 @@
 load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
+_CAPNP_TOOL = Label("@capnp-cpp//src/capnp:capnp_tool")
+_CAPNPC_RUST = Label("//bazel:capnpc_rust")
+_DEFAULT_CAPNP_DEP = Label("@crates//:capnp")
+
 def capnp_rust_codegen(name, src, out, src_prefix = None):
     """Compile a .capnp schema into a Rust module using @capnp-cpp's capnp_tool."""
     if src_prefix:
@@ -14,22 +18,22 @@ def capnp_rust_codegen(name, src, out, src_prefix = None):
         srcs = [src],
         outs = [out],
         tools = [
-            "@capnp-cpp//src/capnp:capnp_tool",
-            "//bazel:capnpc_rust",
+            _CAPNP_TOOL,
+            _CAPNPC_RUST,
         ],
         cmd = (
             "OUTDIR=$$(mktemp -d) && " +
-            "$(location @capnp-cpp//src/capnp:capnp_tool) compile " +
+            "$(location %s) compile " % _CAPNP_TOOL +
             prefix_arg + " " +
             "-o- " +
             "$(location %s) " % src +
-            "| CAPNPC_OUT_DIR=$$OUTDIR $(location //bazel:capnpc_rust) && " +
+            "| CAPNPC_OUT_DIR=$$OUTDIR $(location %s) && " % _CAPNPC_RUST +
             "cp $$OUTDIR/*.rs $@ && " +
             "rm -rf $$OUTDIR"
         ),
     )
 
-def capnp_rust_library(name, src, crate_name = None, src_prefix = None, checked_in = None):
+def capnp_rust_library(name, src, crate_name = None, src_prefix = None, checked_in = None, capnp_dep = None):
     """Compile a .capnp schema on demand into a Bazel rust_library target."""
     gen_name = name + "_gen"
     mod_name = crate_name or name
@@ -69,5 +73,5 @@ def capnp_rust_library(name, src, crate_name = None, src_prefix = None, checked_
             "-Aunused_parens",
             "-Aunused_imports",
         ],
-        deps = ["@crates//:capnp"],
+        deps = [capnp_dep if capnp_dep != None else _DEFAULT_CAPNP_DEP],
     )

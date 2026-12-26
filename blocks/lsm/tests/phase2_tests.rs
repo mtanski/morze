@@ -964,3 +964,121 @@ fn shared_lane_block_cache_hits_and_evicts_across_shards() {
     assert_eq!(shared.hits(), 3);
     assert_eq!(shared.misses(), 2);
 }
+
+#[test]
+fn l2_compression_config_level_selection() {
+    let mut cfg = LsmConfig::default();
+    assert_eq!(cfg.l2_compression, None);
+    assert_eq!(cfg.compression_for_level(0), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(1), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(2), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(3), CompressionCodec::Lz4);
+
+    cfg.l2_compression = Some(CompressionCodec::Zstd);
+    assert_eq!(cfg.compression_for_level(0), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(1), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(2), CompressionCodec::Zstd);
+    assert_eq!(cfg.compression_for_level(5), CompressionCodec::Zstd);
+
+    // Explicit `level_compression` entry overrides `l2_compression`.
+    cfg.level_compression = vec![
+        CompressionCodec::None,
+        CompressionCodec::Lz4,
+        CompressionCodec::None,
+    ];
+    assert_eq!(cfg.compression_for_level(0), CompressionCodec::None);
+    assert_eq!(cfg.compression_for_level(1), CompressionCodec::Lz4);
+    assert_eq!(cfg.compression_for_level(2), CompressionCodec::None);
+    assert_eq!(cfg.compression_for_level(3), CompressionCodec::Zstd);
+}
+
+#[test]
+#[cfg(feature = "zstd")]
+fn zstd_block_round_trip_fallback_and_negative_cases() {
+    assert_eq!(
+        CompressionCodec::from_tag(CompressionCodec::Zstd as u8),
+        Ok(CompressionCodec::Zstd)
+    );
+
+    // 1. Compressible block uses Zstd tag and round-trips cleanly.
+    let mut entries = Vec::new();
+    for i in 0..64u32 {
+        entries.push((
+            format!("zstd/prefix/key/{i:06}").into_bytes(),
+            ValueEntry::Put(vec![b'a'; 256]),
+        ));
+    }
+    let mut encoded_zstd = Vec::new();
+    let mut encoded_none = Vec::new();
+    SstBlock::encode_into_compressed(&entries, CompressionCodec::Zstd, &mut encoded_zstd);
+    SstBlock::encode_into_compressed(&entries, CompressionCodec::None, &mut encoded_none);
+    assert_eq!(encoded_zstd[0], CompressionCodec::Zstd as u8);
+    assert!(
+        encoded_zstd.len() < encoded_none.len(),
+        "expected zstd ({}) < none ({})",
+        encoded_zstd.len(),
+        encoded_none.len()
+    );
+    let decoded = SstBlock::decode(&encoded_zstd).unwrap();
+    assert_eq!(decoded.to_entries(), entries);
+
+    // 2. Non-shrinking (high-entropy) block falls back cleanly to CompressionCodec::None.
+    let mut x = 0x1234_5678_9abc_def0u64;
+    let mut random_val = vec![0u8; 512];
+    for b in &mut random_val {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+    let rand_entries = vec![(b"rand".to_vec(), ValueEntry::Put(random_val))];
+    let mut encoded_rand = Vec::new();
+    SstBlock::encode_into_compressed(&rand_entries, CompressionCodec::Zstd, &mut encoded_rand);
+    assert_eq!(encoded_rand[0], CompressionCodec::None as u8);
+    assert_eq!(SstBlock::decode(&encoded_rand).unwrap().to_entries(), rand_entries);
+
+    // 3. Corrupt Zstd body with valid CRC is rejected.
+    let bad_zstd = wrap_framed(CompressionCodec::Zstd as u8, 64, &[0x28, 0xb5, 0x2f, 0xfd, 0xff]);
+    assert!(matches!(
+        SstBlock::decode(&bad_zstd),
+        Err(SstError::InvalidEncoding(_))
+    ));
+
+    // 4. Truncated Zstd frame is rejected.
+    let trunc_zstd = wrap_framed(CompressionCodec::Zstd as u8, 128, &[0x28, 0xb5]);
+    assert!(matches!(
+        SstBlock::decode(&trunc_zstd),
+        Err(SstError::InvalidEncoding(_))
+    ));
+
+    // 5. Oversized uncompressed length header (> MAX_DECOMPRESSED_BLOCK_BYTES) is rejected
+    // before decompression / allocation.
+    let huge_zstd = wrap_framed(CompressionCodec::Zstd as u8, u32::MAX, &[]);
+    assert!(matches!(
+        SstBlock::decode(&huge_zstd),
+        Err(SstError::InvalidEncoding("uncompressed block size exceeds limit"))
+    ));
+}
+
+#[test]
+#[cfg(not(feature = "zstd"))]
+fn zstd_disabled_feature_fallback_and_decode_error() {
+    assert_eq!(
+        CompressionCodec::from_tag(CompressionCodec::Zstd as u8),
+        Ok(CompressionCodec::Zstd)
+    );
+
+    // Encoding with Zstd without the feature enabled falls back cleanly to None.
+    let entries = vec![(b"k".to_vec(), ValueEntry::Put(vec![b'a'; 256]))];
+    let mut encoded = Vec::new();
+    SstBlock::encode_into_compressed(&entries, CompressionCodec::Zstd, &mut encoded);
+    assert_eq!(encoded[0], CompressionCodec::None as u8);
+    assert_eq!(SstBlock::decode(&encoded).unwrap().to_entries(), entries);
+
+    // Decoding tag 2 without the feature enabled returns InvalidEncoding.
+    let framed = wrap_framed(CompressionCodec::Zstd as u8, 16, &[0x28, 0xb5, 0x2f, 0xfd]);
+    assert!(matches!(
+        SstBlock::decode(&framed),
+        Err(SstError::InvalidEncoding("zstd feature not enabled"))
+    ));
+}

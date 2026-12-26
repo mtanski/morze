@@ -3,8 +3,8 @@
 //! Format v2 features:
 //! - Prefix-delta key encoding with unsigned LEB128 varints and restart points
 //!   every [`RESTART_INTERVAL`] entries.
-//! - Per-block compression (`None` or `Lz4`) with automatic fallback to `None`
-//!   when compression does not shrink the block.
+//! - Per-block compression (`None`, `Lz4`, or optional `Zstd`) with automatic
+//!   fallback to `None` when compression does not shrink the block.
 //! - Flat zero-copy [`SstBlock`] backed by `Arc<[u8]>` + `Arc<[u32]>` restart
 //!   offsets (no per-entry heap allocations).
 //! - Shortest-separator keys in [`SstIndex`].
@@ -45,6 +45,12 @@ pub enum CompressionCodec {
     None = 0,
     /// Pure-Rust LZ4 block compression via `lz4_flex`.
     Lz4 = 1,
+    /// Optional Zstd block compression via `zstd` (requires the `zstd` feature).
+    ///
+    /// When the `zstd` feature is disabled, encoding falls back cleanly to
+    /// [`CompressionCodec::None`] and decoding tag `2` returns
+    /// [`SstError::InvalidEncoding`].
+    Zstd = 2,
 }
 
 impl CompressionCodec {
@@ -53,6 +59,7 @@ impl CompressionCodec {
         match tag {
             0 => Ok(CompressionCodec::None),
             1 => Ok(CompressionCodec::Lz4),
+            2 => Ok(CompressionCodec::Zstd),
             _ => Err(SstError::InvalidEncoding("unknown compression codec tag")),
         }
     }
@@ -168,6 +175,32 @@ fn encode_framed_block(
                 out.extend_from_slice(raw);
             }
         }
+        CompressionCodec::Zstd => {
+            #[cfg(feature = "zstd")]
+            {
+                if let Ok(compressed) = zstd::bulk::compress(raw, 3) {
+                    if compressed.len() < raw.len() {
+                        out.push(CompressionCodec::Zstd as u8);
+                        out.extend_from_slice(&uncomp_len.to_le_bytes());
+                        out.extend_from_slice(&compressed);
+                    } else {
+                        out.push(CompressionCodec::None as u8);
+                        out.extend_from_slice(&uncomp_len.to_le_bytes());
+                        out.extend_from_slice(raw);
+                    }
+                } else {
+                    out.push(CompressionCodec::None as u8);
+                    out.extend_from_slice(&uncomp_len.to_le_bytes());
+                    out.extend_from_slice(raw);
+                }
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                out.push(CompressionCodec::None as u8);
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+                out.extend_from_slice(raw);
+            }
+        }
         CompressionCodec::None => {
             out.push(CompressionCodec::None as u8);
             out.extend_from_slice(&uncomp_len.to_le_bytes());
@@ -205,6 +238,22 @@ fn decode_framed_block(bytes: &[u8]) -> Result<Vec<u8>, SstError> {
                 return Err(SstError::InvalidEncoding("lz4 output length mismatch"));
             }
             Ok(decompressed)
+        }
+        CompressionCodec::Zstd => {
+            #[cfg(feature = "zstd")]
+            {
+                let decompressed = zstd::bulk::decompress(body, uncomp_len)
+                    .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
+                if decompressed.len() != uncomp_len {
+                    return Err(SstError::InvalidEncoding("zstd output length mismatch"));
+                }
+                Ok(decompressed)
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                let _ = body;
+                Err(SstError::InvalidEncoding("zstd feature not enabled"))
+            }
         }
     }
 }
