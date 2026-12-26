@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use morze_lsm::LsmEngine;
 
-use crate::wal::{WalBatch, WalOp};
+use crate::wal::{WalBatch, WalOp, RESP_EXEC};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayEntry {
@@ -196,6 +196,17 @@ impl TxnOverlay {
         request_id: u64,
         rows_affected: u64,
     ) -> WalBatch {
+        self.snapshot_to_wal_batch_with_kind(tx_seq, flags, request_id, rows_affected, RESP_EXEC)
+    }
+
+    pub fn snapshot_to_wal_batch_with_kind(
+        &self,
+        tx_seq: u64,
+        flags: u16,
+        request_id: u64,
+        rows_affected: u64,
+        response_kind: u8,
+    ) -> WalBatch {
         let mut ops = Vec::new();
         for &cf_id in &self.dropped_cfs {
             ops.push(WalOp::DropCf { cf_id });
@@ -217,6 +228,7 @@ impl TxnOverlay {
         }
         WalBatch {
             flags,
+            response_kind,
             request_id,
             tx_seq,
             rows_affected,
@@ -254,6 +266,7 @@ impl TxnOverlay {
         }
         WalBatch {
             flags,
+            response_kind: RESP_EXEC,
             request_id,
             tx_seq,
             rows_affected,

@@ -10,6 +10,13 @@ pub const MDBC_VERSION: u16 = 2;
 pub const FLAG_HAS_OUTBOX_ROWS: u16 = 1 << 0;
 pub const FLAG_DDL_BARRIER: u16 = 1 << 1;
 
+pub const RESP_EXEC: u8 = 0;
+pub const RESP_EXEC_BATCH: u8 = 1;
+pub const RESP_TX_COMMIT: u8 = 2;
+
+const RESP_KIND_SHIFT: u16 = 8;
+const RESP_KIND_MASK: u16 = 0xFF00;
+
 pub const MAX_OP_COUNT: u32 = 1_000_000;
 pub const MAX_KEY_LEN: u32 = 64 * 1024;
 pub const MAX_VAL_LEN: u32 = 16 * 1024 * 1024;
@@ -60,6 +67,7 @@ pub enum WalOpRef<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalBatch {
     pub flags: u16,
+    pub response_kind: u8,
     pub request_id: u64,
     pub tx_seq: u64,
     pub rows_affected: u64,
@@ -70,6 +78,7 @@ pub struct WalBatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalBatchRef<'a> {
     pub flags: u16,
+    pub response_kind: u8,
     pub request_id: u64,
     pub tx_seq: u64,
     pub rows_affected: u64,
@@ -82,6 +91,7 @@ pub struct DedupeEntry {
     pub request_id: u64,
     pub tx_seq: u64,
     pub rows_affected: u64,
+    pub response_kind: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +111,8 @@ pub enum WalError {
     BadMagic,
     #[error("unsupported MDBC version {0}")]
     UnsupportedVersion(u16),
+    #[error("invalid response_kind {0}")]
+    InvalidResponseKind(u8),
     #[error("op_count {0} exceeds maximum {MAX_OP_COUNT}")]
     TooManyOps(u32),
     #[error("invalid op tag {0}")]
@@ -116,13 +128,17 @@ pub enum WalError {
 }
 
 pub fn encode_batch(batch: &WalBatch) -> Result<Vec<u8>, WalError> {
+    if batch.response_kind > RESP_TX_COMMIT {
+        return Err(WalError::InvalidResponseKind(batch.response_kind));
+    }
     if batch.ops.len() > MAX_OP_COUNT as usize {
         return Err(WalError::TooManyOps(batch.ops.len() as u32));
     }
+    let wire_flags = (batch.flags & !RESP_KIND_MASK) | ((batch.response_kind as u16) << RESP_KIND_SHIFT);
     let mut out = Vec::with_capacity(HEADER_LEN + batch.ops.len() * 16 + CRC_LEN);
     out.extend_from_slice(&MDBC_MAGIC);
     out.extend_from_slice(&MDBC_VERSION.to_le_bytes());
-    out.extend_from_slice(&batch.flags.to_le_bytes());
+    out.extend_from_slice(&wire_flags.to_le_bytes());
     out.extend_from_slice(&batch.request_id.to_le_bytes());
     out.extend_from_slice(&batch.tx_seq.to_le_bytes());
     out.extend_from_slice(&batch.rows_affected.to_le_bytes());
@@ -239,7 +255,12 @@ pub fn decode_batch_ref(frame: &[u8]) -> Result<WalBatchRef<'_>, WalError> {
     if version != MDBC_VERSION {
         return Err(WalError::UnsupportedVersion(version));
     }
-    let flags = read_u16_le(payload, &mut pos)?;
+    let raw_flags = read_u16_le(payload, &mut pos)?;
+    let response_kind = ((raw_flags & RESP_KIND_MASK) >> RESP_KIND_SHIFT) as u8;
+    if response_kind > RESP_TX_COMMIT {
+        return Err(WalError::InvalidResponseKind(response_kind));
+    }
+    let flags = raw_flags & !RESP_KIND_MASK;
     let request_id = read_u64_le(payload, &mut pos)?;
     let tx_seq = read_u64_le(payload, &mut pos)?;
     let rows_affected = read_u64_le(payload, &mut pos)?;
@@ -335,6 +356,7 @@ pub fn decode_batch_ref(frame: &[u8]) -> Result<WalBatchRef<'_>, WalError> {
 
     Ok(WalBatchRef {
         flags,
+        response_kind,
         request_id,
         tx_seq,
         rows_affected,
@@ -363,6 +385,7 @@ pub fn decode_batch(frame: &[u8]) -> Result<WalBatch, WalError> {
         .collect();
     Ok(WalBatch {
         flags: borrowed.flags,
+        response_kind: borrowed.response_kind,
         request_id: borrowed.request_id,
         tx_seq: borrowed.tx_seq,
         rows_affected: borrowed.rows_affected,
@@ -427,6 +450,7 @@ pub fn replay_frames_into_lsm_with_dedupe(
                 request_id: batch.request_id,
                 tx_seq: batch.tx_seq,
                 rows_affected: batch.rows_affected,
+                response_kind: batch.response_kind,
             });
         }
         summary.frames_replayed += 1;

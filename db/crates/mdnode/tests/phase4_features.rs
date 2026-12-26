@@ -17,7 +17,8 @@ use morze_metrics::MetricsRegistry;
 use morzedb_mdnode::cluster::{now_ms, ClusterMetaStore, InMemoryClusterStore, LeaseStatus};
 use morzedb_mdnode::config::MdnodeConfig;
 use morzedb_mdnode::lane::{
-    LaneAuth, LaneState, BG_RING_CAP, METRIC_COUNTERS, METRIC_GAUGES, METRIC_HISTOGRAMS,
+    checked_shard_manifest_chunk_id, checked_shard_wal_frame_chunk_id, LaneAuth, LaneState,
+    BG_RING_CAP, METRIC_COUNTERS, METRIC_GAUGES, METRIC_HISTOGRAMS,
 };
 use morzedb_mdnode::meta::ShardZero;
 use morzedb_mdnode::outbox::{TempPinTable, MAX_TEMP_PIN_ENTRIES};
@@ -832,4 +833,272 @@ fn temp_pin_table_persists_and_rejects_when_full_of_live_pins() {
     assert_eq!(decoded.len(), MAX_TEMP_PIN_ENTRIES);
     assert!(decoded.is_pinned(&0u64.to_le_bytes(), now + 10));
     assert!(!decoded.is_pinned(b"overflow-key", now + 10));
+}
+
+#[test]
+fn exec_batch_and_tx_commit_preserve_exact_variant_after_reopen() {
+    let dir = unique_temp_dir("morzedb_p4_exact_dedupe_variants");
+    let store = Arc::new(InMemoryClusterStore::new());
+    let s0 = ShardZero::new().with_node_id(1);
+    let lease = Arc::new(LeaseStatus::new(1, now_ms() + 60_000, true));
+    let mut cfg = test_cfg(dir.clone());
+    cfg.lanes = 1;
+    cfg.max_open_shards = Some(1);
+
+    let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
+        num_lanes: 1,
+        level: LogLevel::Info,
+        format: LogFormat::Kv,
+        output: LogOutput::None,
+        ..LoggerConfig::default()
+    })
+    .unwrap();
+    let metrics = Arc::new(MetricsRegistry::new(
+        "mdnode",
+        METRIC_COUNTERS,
+        METRIC_GAUGES,
+        METRIC_HISTOGRAMS,
+        1,
+    ));
+    let (bg_tx, _bg_rx) = RingBuffer::new(BG_RING_CAP);
+    let lane = LaneState::new(
+        0,
+        &cfg,
+        store,
+        s0,
+        lease,
+        bg_tx,
+        LaneAuth::default(),
+        lane_loggers.remove(0),
+        metrics.lane_writer(0),
+    );
+
+    let ddl = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        route_epoch: 0,
+        request_id: 1,
+        sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)".to_string(),
+        params: vec![],
+    });
+    assert!(matches!(ddl, RpcResponse::Exec { .. }));
+
+    // Commit an ExecBatch (request_id = 500).
+    let batch_req = RpcRequest::ExecBatch {
+        shard_id: 1,
+        route_epoch: 0,
+        request_id: 500,
+        statements: vec![
+            BatchStmt {
+                sql: "INSERT INTO items (id, n) VALUES (1, 10)".to_string(),
+                params: vec![],
+            },
+            BatchStmt {
+                sql: "INSERT INTO items (id, n) VALUES (2, 20)".to_string(),
+                params: vec![],
+            },
+        ],
+    };
+    let batch_tx_seq = match lane.handle_request(batch_req.clone()) {
+        RpcResponse::ExecBatch { tx_seq, results } => {
+            assert_eq!(results.len(), 2);
+            tx_seq
+        }
+        other => panic!("expected ExecBatch, got {other:?}"),
+    };
+
+    // Commit an interactive TxCommit (request_id = 501).
+    let tx_id = match lane.handle_request(RpcRequest::TxBegin {
+        shard_id: 1,
+        route_epoch: 0,
+        ttl_ms: 5_000,
+    }) {
+        RpcResponse::TxBegin { tx_id, .. } => tx_id,
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+    let step = lane.handle_request(RpcRequest::TxStep {
+        shard_id: 1,
+        tx_id,
+        sql: "UPDATE items SET n = n + 5 WHERE id = 1".to_string(),
+        params: vec![],
+        savepoint_op: morzedb_proto::SavepointOp::None,
+    });
+    assert!(matches!(step, RpcResponse::TxStep { .. }));
+    let committed_seq = match lane.handle_request(RpcRequest::TxCommit {
+        shard_id: 1,
+        tx_id,
+        request_id: 501,
+    }) {
+        RpcResponse::TxCommit { committed_seq } => committed_seq,
+        other => panic!("expected TxCommit, got {other:?}"),
+    };
+
+    // Force flush + eviction of shard 1 by opening shard 2 (max_open_shards = 1).
+    let s2 = lane.handle_request(RpcRequest::Exec {
+        shard_id: 2,
+        route_epoch: 0,
+        request_id: 2,
+        sql: "CREATE TABLE other (id INTEGER)".to_string(),
+        params: vec![],
+    });
+    assert!(matches!(s2, RpcResponse::Exec { .. }));
+
+    // Retry ExecBatch on reopened shard 1: exact ExecBatch variant + tx_seq preserved.
+    match lane.handle_request(batch_req) {
+        RpcResponse::ExecBatch { tx_seq, .. } => assert_eq!(tx_seq, batch_tx_seq),
+        other => panic!("expected exact ExecBatch after reopen, got {other:?}"),
+    }
+
+    // Retry TxCommit on reopened shard 1: exact TxCommit variant + committed_seq preserved.
+    match lane.handle_request(RpcRequest::TxCommit {
+        shard_id: 1,
+        tx_id,
+        request_id: 501,
+    }) {
+        RpcResponse::TxCommit { committed_seq: got } => assert_eq!(got, committed_seq),
+        other => panic!("expected exact TxCommit after reopen, got {other:?}"),
+    }
+
+    drop(logger_sys);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn outbox_negative_delta_deferred_until_causal_increment() {
+    let dir = unique_temp_dir("morzedb_p4_outbox_defer");
+    let (mut server, _store) = MdnodeServer::start_in_memory(test_cfg(dir.clone())).unwrap();
+    let addr = server.local_addr();
+
+    // Source 9 sends seq 1 (+1 on h1), seq 2 (-1 on h2 with no prior +1).
+    // seq 1 must apply; seq 2 must be deferred without driving refcount < 0 or
+    // advancing the watermark past 1.
+    let first = send_rpc(
+        addr,
+        RpcRequest::OutboxApply {
+            target_shard_id: 1,
+            source_shard_id: 9,
+            entries: vec![
+                OutboxEntry {
+                    outbox_seq: 1,
+                    op_kind: "inc".to_string(),
+                    target_hash: b"h1".to_vec(),
+                    delta: 1,
+                },
+                OutboxEntry {
+                    outbox_seq: 2,
+                    op_kind: "dec".to_string(),
+                    target_hash: b"h2".to_vec(),
+                    delta: -1,
+                },
+            ],
+        },
+    );
+    assert!(
+        matches!(
+            first,
+            RpcResponse::OutboxApply {
+                applied_count: 1,
+                last_seq: 1
+            }
+        ),
+        "expected partial apply stopping before negative delta, got {first:?}"
+    );
+
+    // Confirm watermark stayed at 1.
+    let qo = send_rpc(
+        addr,
+        RpcRequest::QueryOutbox {
+            shard_id: 1,
+            limit: 10,
+        },
+    );
+    match qo {
+        RpcResponse::QueryOutbox { watermarks, .. } => {
+            assert_eq!(watermarks.len(), 1);
+            assert_eq!(watermarks[0].source_shard_id, 9);
+            assert_eq!(watermarks[0].applied_seq, 1);
+        }
+        other => panic!("expected QueryOutbox, got {other:?}"),
+    }
+
+    // Confirm h2 was NOT written with a negative refcount.
+    let scan = send_rpc(
+        addr,
+        RpcRequest::ScanRange {
+            shard_id: 1,
+            route_epoch: 0,
+            cf_id: 0,
+            low_key: b"h2".to_vec(),
+            high_key: b"h3".to_vec(),
+            limit: 10,
+        },
+    );
+    match scan {
+        RpcResponse::ScanRange { pairs, .. } => {
+            assert!(pairs.is_empty(), "deferred -1 must not write negative refcount: {pairs:?}");
+        }
+        other => panic!("expected ScanRange, got {other:?}"),
+    }
+
+    // Causal +1 for h2 arrives from source 10.
+    let inc_h2 = send_rpc(
+        addr,
+        RpcRequest::OutboxApply {
+            target_shard_id: 1,
+            source_shard_id: 10,
+            entries: vec![OutboxEntry {
+                outbox_seq: 1,
+                op_kind: "inc".to_string(),
+                target_hash: b"h2".to_vec(),
+                delta: 1,
+            }],
+        },
+    );
+    assert!(matches!(
+        inc_h2,
+        RpcResponse::OutboxApply {
+            applied_count: 1,
+            last_seq: 1
+        }
+    ));
+
+    // Retrying source 9's seq 2 (-1 on h2) now succeeds and advances watermark to 2.
+    let retry = send_rpc(
+        addr,
+        RpcRequest::OutboxApply {
+            target_shard_id: 1,
+            source_shard_id: 9,
+            entries: vec![OutboxEntry {
+                outbox_seq: 2,
+                op_kind: "dec".to_string(),
+                target_hash: b"h2".to_vec(),
+                delta: -1,
+            }],
+        },
+    );
+    assert!(matches!(
+        retry,
+        RpcResponse::OutboxApply {
+            applied_count: 1,
+            last_seq: 2
+        }
+    ));
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checked_chunk_ids_reject_overflow() {
+    // Valid boundary values succeed.
+    assert!(checked_shard_manifest_chunk_id(u32::MAX as u64, u32::MAX as u64, (1u64 << 56) - 1).is_ok());
+    assert!(checked_shard_wal_frame_chunk_id(u32::MAX as u64, u32::MAX as u64, (1u64 << 56) - 1).is_ok());
+
+    // Overflowing shard_id, node_id, manifest_gen, and tx_seq are rejected.
+    assert!(checked_shard_manifest_chunk_id(u32::MAX as u64 + 1, 1, 1).is_err());
+    assert!(checked_shard_manifest_chunk_id(1, u32::MAX as u64 + 1, 1).is_err());
+    assert!(checked_shard_manifest_chunk_id(1, 1, 1u64 << 56).is_err());
+
+    assert!(checked_shard_wal_frame_chunk_id(u32::MAX as u64 + 1, 1, 1).is_err());
+    assert!(checked_shard_wal_frame_chunk_id(1, u32::MAX as u64 + 1, 1).is_err());
+    assert!(checked_shard_wal_frame_chunk_id(1, 1, 1u64 << 56).is_err());
 }

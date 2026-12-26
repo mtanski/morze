@@ -394,16 +394,12 @@ fn two_mdnode_failover_seal_dedupe_snapshot_and_fsck() {
         }
     }
 
-    // Resend request_id = 42 on mdnode-2; DedupeRing rehydration must execute it ONCE.
-    // Note: MDBC v2 WalBatch does not currently tag ExecBatch separately, so rehydrated
-    // entries may return RpcResponse::Exec with the cached rows_affected count.
+    // Resend request_id = 42 on mdnode-2; DedupeRing rehydration must execute it ONCE
+    // and return the exact ExecBatch response variant tagged in MDBC v2.
     let dup = send_rpc(addr2, batch_req);
     assert!(
-        matches!(
-            dup,
-            RpcResponse::ExecBatch { .. } | RpcResponse::Exec { rows_affected: 2, .. }
-        ),
-        "deduped retry on mdnode-2: {dup:?}"
+        matches!(dup, RpcResponse::ExecBatch { .. }),
+        "deduped retry on mdnode-2 must preserve exact ExecBatch variant: {dup:?}"
     );
 
     let ctr_q = send_rpc(

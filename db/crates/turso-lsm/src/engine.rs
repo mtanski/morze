@@ -19,7 +19,9 @@ use crate::store::{
     drive_cursor_batch_backward, drive_cursor_batch_forward, drive_cursor_op, InMemoryChunkStore,
     InMemoryWalSink, SstChunkStore, WalSink,
 };
-use crate::wal::{encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary};
+use crate::wal::{
+    encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary, RESP_EXEC,
+};
 
 const COUNT_BATCH_SIZE: usize = 64;
 
@@ -68,6 +70,7 @@ pub struct EngineState {
     pub(crate) bindings: BTreeMap<i64, TableBinding>,
     pub(crate) next_tx_seq: u64,
     pub(crate) pending_flags: u16,
+    pub(crate) pending_response_kind: u8,
     pub(crate) pending_request_id: u64,
     pub(crate) pending_rows_affected: u64,
     pub(crate) mutation_epoch: u64,
@@ -82,6 +85,7 @@ impl EngineState {
             bindings: BTreeMap::new(),
             next_tx_seq: 1,
             pending_flags: 0,
+            pending_response_kind: RESP_EXEC,
             pending_request_id: 0,
             pending_rows_affected: 0,
             mutation_epoch: 0,
@@ -655,11 +659,16 @@ impl EngineState {
         }
         let tx_seq = self.next_tx_seq;
         let flags = self.pending_flags;
+        let response_kind = self.pending_response_kind;
         let request_id = self.pending_request_id;
         let rows_affected = self.pending_rows_affected;
-        let batch =
-            self.overlay
-                .snapshot_to_wal_batch_with_meta(tx_seq, flags, request_id, rows_affected);
+        let batch = self.overlay.snapshot_to_wal_batch_with_kind(
+            tx_seq,
+            flags,
+            request_id,
+            rows_affected,
+            response_kind,
+        );
         let frame = encode_batch(&batch).map_err(|e| LimboError::InternalError(e.to_string()))?;
         wal_sink
             .append(&frame)
@@ -667,6 +676,7 @@ impl EngineState {
         TxnOverlay::apply_to_lsm(&batch, &mut self.lsm);
         self.overlay.clear();
         self.pending_flags = 0;
+        self.pending_response_kind = RESP_EXEC;
         self.pending_request_id = 0;
         self.pending_rows_affected = 0;
         self.next_tx_seq = tx_seq.saturating_add(1);
@@ -677,6 +687,7 @@ impl EngineState {
     pub(crate) fn rollback_state(&mut self) {
         self.overlay.clear();
         self.pending_flags = 0;
+        self.pending_response_kind = RESP_EXEC;
         self.pending_request_id = 0;
         self.pending_rows_affected = 0;
         self.bump_epoch();
@@ -835,9 +846,19 @@ impl MorzeRowEngine {
     }
 
     pub fn set_pending_commit_meta(&self, request_id: u64, rows_affected: u64) {
+        self.set_pending_commit_meta_with_kind(request_id, rows_affected, RESP_EXEC);
+    }
+
+    pub fn set_pending_commit_meta_with_kind(
+        &self,
+        request_id: u64,
+        rows_affected: u64,
+        response_kind: u8,
+    ) {
         let mut guard = self.state.lock().expect("row engine lock poisoned");
         guard.pending_request_id = request_id;
         guard.pending_rows_affected = rows_affected;
+        guard.pending_response_kind = response_kind;
     }
 
     pub fn replay_wal(
@@ -999,9 +1020,19 @@ impl LaneRowEngine {
     }
 
     pub fn set_pending_commit_meta(&self, request_id: u64, rows_affected: u64) {
+        self.set_pending_commit_meta_with_kind(request_id, rows_affected, RESP_EXEC);
+    }
+
+    pub fn set_pending_commit_meta_with_kind(
+        &self,
+        request_id: u64,
+        rows_affected: u64,
+        response_kind: u8,
+    ) {
         let _ = self.state.with_state_mut(|s| {
             s.pending_request_id = request_id;
             s.pending_rows_affected = rows_affected;
+            s.pending_response_kind = response_kind;
         });
     }
 

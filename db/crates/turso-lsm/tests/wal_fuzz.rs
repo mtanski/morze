@@ -3,7 +3,7 @@ use morzedb_turso_lsm::{
     decode_batch, decode_batch_ref, encode_batch, replay_frames_into_lsm,
     replay_frames_into_lsm_with_dedupe, DedupeEntry, WalBatch, WalError, WalOp, WalOpRef,
     FLAG_DDL_BARRIER, FLAG_HAS_OUTBOX_ROWS, MAX_KEY_LEN, MAX_OP_COUNT, MAX_VAL_LEN, MDBC_MAGIC,
-    MDBC_VERSION,
+    MDBC_VERSION, RESP_EXEC, RESP_EXEC_BATCH, RESP_TX_COMMIT,
 };
 
 #[derive(Clone, Copy)]
@@ -45,48 +45,68 @@ fn header_v2(flags: u16, request_id: u64, tx_seq: u64, rows_affected: u64, op_co
 
 #[test]
 fn wal_round_trip_and_zero_copy_ref() {
-    let batch = WalBatch {
-        flags: FLAG_HAS_OUTBOX_ROWS | FLAG_DDL_BARRIER,
-        request_id: 9001,
-        tx_seq: 42,
-        rows_affected: 3,
-        ops: vec![
-            WalOp::Put {
+    for &response_kind in &[RESP_EXEC, RESP_EXEC_BATCH, RESP_TX_COMMIT] {
+        let batch = WalBatch {
+            flags: FLAG_HAS_OUTBOX_ROWS | FLAG_DDL_BARRIER,
+            response_kind,
+            request_id: 9001,
+            tx_seq: 42,
+            rows_affected: 3,
+            ops: vec![
+                WalOp::Put {
+                    cf_id: 0,
+                    key: b"alpha".to_vec(),
+                    val: b"111".to_vec(),
+                },
+                WalOp::Delete {
+                    cf_id: 2,
+                    key: b"beta".to_vec(),
+                },
+                WalOp::DropCf { cf_id: 7 },
+            ],
+        };
+        let encoded = encode_batch(&batch).expect("encode");
+        let borrowed = decode_batch_ref(&encoded).expect("decode_ref");
+        assert_eq!(borrowed.flags, batch.flags);
+        assert_eq!(borrowed.response_kind, response_kind);
+        assert_eq!(borrowed.request_id, 9001);
+        assert_eq!(borrowed.tx_seq, 42);
+        assert_eq!(borrowed.rows_affected, 3);
+        assert_eq!(
+            borrowed.ops[0],
+            WalOpRef::Put {
                 cf_id: 0,
-                key: b"alpha".to_vec(),
-                val: b"111".to_vec(),
-            },
-            WalOp::Delete {
-                cf_id: 2,
-                key: b"beta".to_vec(),
-            },
-            WalOp::DropCf { cf_id: 7 },
-        ],
-    };
-    let encoded = encode_batch(&batch).expect("encode");
-    let borrowed = decode_batch_ref(&encoded).expect("decode_ref");
-    assert_eq!(borrowed.flags, batch.flags);
-    assert_eq!(borrowed.request_id, 9001);
-    assert_eq!(borrowed.tx_seq, 42);
-    assert_eq!(borrowed.rows_affected, 3);
-    assert_eq!(
-        borrowed.ops[0],
-        WalOpRef::Put {
-            cf_id: 0,
-            key: b"alpha",
-            val: b"111",
+                key: b"alpha",
+                val: b"111",
+            }
+        );
+        // Borrowed key slice points directly inside `encoded` (zero copy).
+        if let WalOpRef::Put { key, val, .. } = borrowed.ops[0] {
+            let base = encoded.as_ptr() as usize;
+            let end = base + encoded.len();
+            assert!((key.as_ptr() as usize) >= base && (key.as_ptr() as usize) < end);
+            assert!((val.as_ptr() as usize) >= base && (val.as_ptr() as usize) < end);
         }
-    );
-    // Borrowed key slice points directly inside `encoded` (zero copy).
-    if let WalOpRef::Put { key, val, .. } = borrowed.ops[0] {
-        let base = encoded.as_ptr() as usize;
-        let end = base + encoded.len();
-        assert!((key.as_ptr() as usize) >= base && (key.as_ptr() as usize) < end);
-        assert!((val.as_ptr() as usize) >= base && (val.as_ptr() as usize) < end);
+
+        let decoded = decode_batch(&encoded).expect("decode");
+        assert_eq!(decoded, batch);
     }
 
-    let decoded = decode_batch(&encoded).expect("decode");
-    assert_eq!(decoded, batch);
+    // Invalid response_kind rejected on both encode and decode.
+    let bad = WalBatch {
+        flags: 0,
+        response_kind: 99,
+        request_id: 1,
+        tx_seq: 1,
+        rows_affected: 0,
+        ops: vec![],
+    };
+    assert_eq!(encode_batch(&bad), Err(WalError::InvalidResponseKind(99)));
+    let bad_frame = frame_with_crc(header_v2(99u16 << 8, 1, 1, 0, 0));
+    assert_eq!(
+        decode_batch(&bad_frame),
+        Err(WalError::InvalidResponseKind(99))
+    );
 }
 
 #[test]
@@ -148,6 +168,7 @@ fn wal_decode_fuzz_10k_no_panics() {
     let mut rng = Rng(0x1234_5678_9ABC_DEF0);
     let seed_batch = WalBatch {
         flags: FLAG_HAS_OUTBOX_ROWS,
+        response_kind: RESP_EXEC,
         request_id: 12345,
         tx_seq: 9,
         rows_affected: 2,
@@ -208,6 +229,7 @@ fn wal_decode_fuzz_10k_no_panics() {
 fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
     let f1 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_EXEC,
         request_id: 10,
         tx_seq: 1,
         rows_affected: 1,
@@ -220,6 +242,7 @@ fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
     .unwrap();
     let f2 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_EXEC_BATCH,
         request_id: 20,
         tx_seq: 2,
         rows_affected: 5,
@@ -232,6 +255,7 @@ fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
     .unwrap();
     let f3 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_TX_COMMIT,
         request_id: 30,
         tx_seq: 3,
         rows_affected: 1,
@@ -265,6 +289,7 @@ fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
             request_id: 20,
             tx_seq: 2,
             rows_affected: 5,
+            response_kind: RESP_EXEC_BATCH,
         }]
     );
 
@@ -280,6 +305,7 @@ fn wal_replay_skips_checkpoint_rehydrates_dedupe_and_ignores_truncated_tail() {
 fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     let f1 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_EXEC,
         request_id: 1,
         tx_seq: 1,
         rows_affected: 2,
@@ -299,6 +325,7 @@ fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     .unwrap();
     let f2 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_EXEC,
         request_id: 0,
         tx_seq: 2,
         rows_affected: 0,
@@ -307,6 +334,7 @@ fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
     .unwrap();
     let f3 = encode_batch(&WalBatch {
         flags: 0,
+        response_kind: RESP_TX_COMMIT,
         request_id: 3,
         tx_seq: 3,
         rows_affected: 1,
@@ -331,11 +359,13 @@ fn wal_replay_drop_cf_and_rejects_middle_corrupt_frame() {
                 request_id: 1,
                 tx_seq: 1,
                 rows_affected: 2,
+                response_kind: RESP_EXEC,
             },
             DedupeEntry {
                 request_id: 3,
                 tx_seq: 3,
                 rows_affected: 1,
+                response_kind: RESP_TX_COMMIT,
             },
         ]
     );

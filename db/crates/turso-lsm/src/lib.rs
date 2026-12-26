@@ -26,5 +26,5 @@ pub use wal::{
     decode_batch, decode_batch_ref, encode_batch, replay_frames_into_lsm,
     replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary, WalBatch, WalBatchRef,
     WalError, WalOp, WalOpRef, FLAG_DDL_BARRIER, FLAG_HAS_OUTBOX_ROWS, MAX_KEY_LEN, MAX_OP_COUNT,
-    MAX_VAL_LEN, MDBC_MAGIC, MDBC_VERSION,
+    MAX_VAL_LEN, MDBC_MAGIC, MDBC_VERSION, RESP_EXEC, RESP_EXEC_BATCH, RESP_TX_COMMIT,
 };

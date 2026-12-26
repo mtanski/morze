@@ -35,6 +35,7 @@ use morzedb_sql::Catalog;
 use morzedb_turso_lsm::store::{drive_cursor_op, SstChunkStore};
 use morzedb_turso_lsm::wal::{
     encode_batch, replay_frames_into_lsm_with_dedupe, WalBatch, WalOp, FLAG_HAS_OUTBOX_ROWS,
+    RESP_EXEC, RESP_EXEC_BATCH, RESP_TX_COMMIT,
 };
 use morzedb_turso_lsm::{set_max_vm_steps, MorzeDbLocal};
 use reactor::{Fiber, FiberApi, FiberStatus};
@@ -502,13 +503,20 @@ impl ShardState {
             {
                 lsn = lsn.max(summary.last_tx_seq.saturating_add(1));
                 for entry in dedupe_entries {
-                    st.dedupe.insert(
-                        entry.request_id,
-                        RpcResponse::Exec {
+                    let resp = match entry.response_kind {
+                        RESP_EXEC_BATCH => RpcResponse::ExecBatch {
+                            results: Vec::new(),
+                            tx_seq: entry.tx_seq,
+                        },
+                        RESP_TX_COMMIT => RpcResponse::TxCommit {
+                            committed_seq: entry.tx_seq,
+                        },
+                        _ => RpcResponse::Exec {
                             rows_affected: entry.rows_affected,
                             last_insert_rowid: 0,
                         },
-                    );
+                    };
+                    st.dedupe.insert(entry.request_id, resp);
                 }
             }
         }
@@ -1504,30 +1512,30 @@ impl LaneInner {
         0x1000_0000_0000_0000_0000_0000_0000_0000u128 | (shard_id as u128)
     }
 
-    fn shard_manifest_chunk_id(shard_id: u64, node_id: u64, manifest_gen: u64) -> u128 {
-        if manifest_gen == 0 {
-            Self::shard_chunk_id(shard_id)
-        } else {
-            0x1100_0000_0000_0000_0000_0000_0000_0000u128
-                | (((shard_id & 0xFFFF_FFFF) as u128) << 88)
-                | (((node_id & 0xFFFF_FFFF) as u128) << 56)
-                | ((manifest_gen & 0x00FF_FFFF_FFFF_FFFF) as u128)
-        }
+    fn shard_manifest_chunk_id(
+        shard_id: u64,
+        node_id: u64,
+        manifest_gen: u64,
+    ) -> Result<u128, String> {
+        checked_shard_manifest_chunk_id(shard_id, node_id, manifest_gen)
     }
 
-    fn shard_wal_frame_chunk_id(shard_id: u64, node_id: u64, tx_seq: u64) -> u128 {
-        0x3000_0000_0000_0000_0000_0000_0000_0000u128
-            | (((shard_id & 0xFFFF_FFFF) as u128) << 88)
-            | (((node_id & 0xFFFF_FFFF) as u128) << 56)
-            | ((tx_seq & 0x00FF_FFFF_FFFF_FFFF) as u128)
+    fn shard_wal_frame_chunk_id(
+        shard_id: u64,
+        node_id: u64,
+        tx_seq: u64,
+    ) -> Result<u128, String> {
+        checked_shard_wal_frame_chunk_id(shard_id, node_id, tx_seq)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persist_wal_frame(
         &mut self,
         shard_id: u64,
         request_id: u64,
         tx_seq: u64,
         rows_affected: u64,
+        response_kind: u8,
         has_outbox_rows: bool,
         payload_key: Vec<u8>,
         payload_val: Vec<u8>,
@@ -1539,6 +1547,7 @@ impl LaneInner {
         };
         let batch = WalBatch {
             flags,
+            response_kind,
             request_id,
             tx_seq,
             rows_affected,
@@ -1549,7 +1558,7 @@ impl LaneInner {
             }],
         };
         let frame = encode_batch(&batch).map_err(|e| format!("encode MDBC v2 frame: {e}"))?;
-        let wal_chunk_id = Self::shard_wal_frame_chunk_id(shard_id, self.node_id, tx_seq);
+        let wal_chunk_id = Self::shard_wal_frame_chunk_id(shard_id, self.node_id, tx_seq)?;
         self.cluster_store.put_chunk(wal_chunk_id, frame)?;
         self.metrics.inc_counter(M_CTR_WAL_COMMITS);
         Ok(wal_chunk_id)
@@ -1580,7 +1589,7 @@ impl LaneInner {
             .map(|r| r.manifest_gen.saturating_add(1))
             .unwrap_or(1);
         let expected_epoch = shard_meta.as_ref().map(|r| r.host_lease_epoch);
-        let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen);
+        let chunk_id = Self::shard_manifest_chunk_id(shard_id, self.node_id, next_gen)?;
 
         if std::fs::create_dir_all(&self.data_dir).is_ok() {
             let _ = std::fs::write(self.shard_file_path(shard_id), &bytes);
@@ -1769,8 +1778,11 @@ fn handle_exec(
         );
     }
 
+    let prev_ddl_len = shard.ddl_log.len();
+    let prev_replay_len = shard.sql_replay.len();
+    let prev_approx = shard.approx_bytes;
+    let use_tx = shard.sql_db.execute("BEGIN").is_ok();
     let exec_res = exec_sql_on_shard_bound(shard, &sql, &params, false, max_vm_steps);
-    shard.lock.release();
     let elapsed_us = t0.elapsed().as_micros() as u64;
     st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec");
 
@@ -1783,7 +1795,6 @@ fn handle_exec(
                     .map(|s| s.next_lsn)
                     .unwrap_or(1),
             );
-            st.committed_seq = tx_seq.saturating_add(1);
             let key = format!("wal:{shard_id}:{tx_seq}").into_bytes();
             let val = render_sql_with_params(&sql, &params).into_bytes();
             let has_outbox = sql.to_ascii_lowercase().contains("morze_ref_outbox");
@@ -1792,22 +1803,57 @@ fn handle_exec(
                 request_id,
                 tx_seq,
                 rows_affected,
+                RESP_EXEC,
                 has_outbox,
                 key,
                 val,
             ) {
                 Ok(cid) => cid,
                 Err(e) => {
+                    let shard = st.open_shards.get_mut(shard_id).expect("shard open");
+                    if use_tx {
+                        let _ = shard.sql_db.execute("ROLLBACK");
+                    } else if let Ok(rebuilt) = MorzeDbLocal::open_in_memory() {
+                        for ddl in &shard.ddl_log[..prev_ddl_len] {
+                            let _ = rebuilt.execute(ddl);
+                        }
+                        for s in &shard.sql_replay[..prev_replay_len] {
+                            let _ = rebuilt.execute(s);
+                        }
+                        shard.sql_db = rebuilt;
+                    }
+                    shard.ddl_log.truncate(prev_ddl_len);
+                    shard.sql_replay.truncate(prev_replay_len);
+                    shard.approx_bytes = prev_approx;
+                    shard.lock.release();
                     return rpc_err(
                         ErrorCode::IoError,
                         e,
                         rec.route_epoch,
                         st.node_id,
                         st.owner_addr.clone(),
-                    )
+                    );
                 }
             };
+            st.committed_seq = tx_seq.saturating_add(1);
             let shard = st.open_shards.get_mut(shard_id).expect("shard open");
+            if use_tx {
+                if let Err(e) = shard.sql_db.execute("COMMIT") {
+                    let _ = shard.sql_db.execute("ROLLBACK");
+                    shard.ddl_log.truncate(prev_ddl_len);
+                    shard.sql_replay.truncate(prev_replay_len);
+                    shard.approx_bytes = prev_approx;
+                    shard.lock.release();
+                    return rpc_err(
+                        ErrorCode::SqlError,
+                        e.to_string(),
+                        rec.route_epoch,
+                        st.node_id,
+                        st.owner_addr.clone(),
+                    );
+                }
+            }
+            shard.lock.release();
             shard.next_lsn = shard.next_lsn.max(tx_seq.saturating_add(1));
             shard.push_wal_frame_chunk_id(wal_cid);
             shard.dirty = true;
@@ -1819,13 +1865,23 @@ fn handle_exec(
             st.maybe_hint_bg(shard_id);
             r
         }
-        Err(e) => rpc_err(
-            ErrorCode::SqlError,
-            e,
-            rec.route_epoch,
-            st.node_id,
-            st.owner_addr.clone(),
-        ),
+        Err(e) => {
+            let shard = st.open_shards.get_mut(shard_id).expect("shard open");
+            if use_tx {
+                let _ = shard.sql_db.execute("ROLLBACK");
+            }
+            shard.ddl_log.truncate(prev_ddl_len);
+            shard.sql_replay.truncate(prev_replay_len);
+            shard.approx_bytes = prev_approx;
+            shard.lock.release();
+            rpc_err(
+                ErrorCode::SqlError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
     }
 }
 
@@ -1929,6 +1985,45 @@ fn handle_exec_batch(
         }
     }
 
+    let elapsed_us = t0.elapsed().as_micros() as u64;
+    st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec_batch");
+
+    let tx_seq = st.committed_seq.max(
+        st.open_shards
+            .shards
+            .get(&shard_id)
+            .map(|s| s.next_lsn)
+            .unwrap_or(1),
+    );
+    let key = format!("wal:{shard_id}:{tx_seq}").into_bytes();
+    let val = replay_batch.join("; ").into_bytes();
+    let wal_cid = match st.persist_wal_frame(
+        shard_id,
+        request_id,
+        tx_seq,
+        total_rows,
+        RESP_EXEC_BATCH,
+        has_outbox,
+        key,
+        val,
+    ) {
+        Ok(cid) => cid,
+        Err(e) => {
+            let shard = st.open_shards.get_mut(shard_id).expect("shard open");
+            let _ = shard.sql_db.execute("ROLLBACK");
+            shard.lock.release();
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
+    };
+
+    st.committed_seq = tx_seq.saturating_add(1);
+    let shard = st.open_shards.get_mut(shard_id).expect("shard open");
     if let Err(e) = shard.sql_db.execute("COMMIT") {
         let _ = shard.sql_db.execute("ROLLBACK");
         shard.lock.release();
@@ -1941,41 +2036,6 @@ fn handle_exec_batch(
         );
     }
     shard.lock.release();
-    let elapsed_us = t0.elapsed().as_micros() as u64;
-    st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec_batch");
-
-    let tx_seq = st.committed_seq.max(
-        st.open_shards
-            .shards
-            .get(&shard_id)
-            .map(|s| s.next_lsn)
-            .unwrap_or(1),
-    );
-    st.committed_seq = tx_seq.saturating_add(1);
-    let key = format!("wal:{shard_id}:{tx_seq}").into_bytes();
-    let val = replay_batch.join("; ").into_bytes();
-    let wal_cid = match st.persist_wal_frame(
-        shard_id,
-        request_id,
-        tx_seq,
-        total_rows,
-        has_outbox,
-        key,
-        val,
-    ) {
-        Ok(cid) => cid,
-        Err(e) => {
-            return rpc_err(
-                ErrorCode::IoError,
-                e,
-                rec.route_epoch,
-                st.node_id,
-                st.owner_addr.clone(),
-            )
-        }
-    };
-
-    let shard = st.open_shards.get_mut(shard_id).expect("shard open");
     let added_bytes: u64 = replay_batch.iter().map(|s| s.len() as u64).sum();
     shard.sql_replay.extend(replay_batch);
     shard.approx_bytes = shard.approx_bytes.saturating_add(added_bytes);
@@ -2358,50 +2418,52 @@ fn handle_tx_commit(lane: &LaneState, shard_id: u64, tx_id: u64, request_id: u64
         .get_shard(shard_id)
         .map(|r| r.group_id)
         .unwrap_or(1);
-    let shard = match st.ensure_shard_open(shard_id, group_id) {
-        Ok(s) => s,
+    if let Err(e) = st.ensure_shard_open(shard_id, group_id) {
+        return rpc_err(
+            ErrorCode::IoError,
+            e,
+            st.shard_zero.latest_route_epoch(),
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
+    let rows_affected = tx.redo_sql_log.len() as u64;
+    let has_outbox = tx
+        .redo_sql_log
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("morze_ref_outbox"));
+    let val = tx.redo_sql_log.join("; ").into_bytes();
+    let key = format!("wal:{shard_id}:{seq}").into_bytes();
+    let wal_cid = match st.persist_wal_frame(
+        shard_id,
+        request_id,
+        seq,
+        rows_affected,
+        RESP_TX_COMMIT,
+        has_outbox,
+        key,
+        val,
+    ) {
+        Ok(cid) => cid,
         Err(e) => {
+            if let Some(shard) = st.open_shards.get_mut(shard_id) {
+                let _ = shard.sql_db.execute("ROLLBACK");
+                shard.lock.release();
+            }
             return rpc_err(
                 ErrorCode::IoError,
                 e,
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
-            )
+            );
         }
     };
+    let shard = st.open_shards.get_mut(shard_id).expect("shard open");
     let res = shard.sql_db.execute("COMMIT");
     shard.lock.release();
     match res {
         Ok(()) => {
-            let rows_affected = tx.redo_sql_log.len() as u64;
-            let has_outbox = tx
-                .redo_sql_log
-                .iter()
-                .any(|s| s.to_ascii_lowercase().contains("morze_ref_outbox"));
-            let val = tx.redo_sql_log.join("; ").into_bytes();
-            let key = format!("wal:{shard_id}:{seq}").into_bytes();
-            let wal_cid = match st.persist_wal_frame(
-                shard_id,
-                request_id,
-                seq,
-                rows_affected,
-                has_outbox,
-                key,
-                val,
-            ) {
-                Ok(cid) => cid,
-                Err(e) => {
-                    return rpc_err(
-                        ErrorCode::IoError,
-                        e,
-                        st.shard_zero.latest_route_epoch(),
-                        st.node_id,
-                        st.owner_addr.clone(),
-                    )
-                }
-            };
-            let shard = st.open_shards.get_mut(shard_id).expect("shard open");
             let added_sql_bytes: u64 = tx.redo_sql_log.iter().map(|s| s.len() as u64).sum();
             shard.sql_replay.extend(tx.redo_sql_log);
             shard.approx_bytes = shard.approx_bytes.saturating_add(added_sql_bytes);
@@ -2413,13 +2475,16 @@ fn handle_tx_commit(lane: &LaneState, shard_id: u64, tx_id: u64, request_id: u64
             st.committed_seq = seq.saturating_add(1);
             resp
         }
-        Err(e) => rpc_err(
-            ErrorCode::SqlError,
-            e.to_string(),
-            st.shard_zero.latest_route_epoch(),
-            st.node_id,
-            st.owner_addr.clone(),
-        ),
+        Err(e) => {
+            let _ = shard.sql_db.execute("ROLLBACK");
+            rpc_err(
+                ErrorCode::SqlError,
+                e.to_string(),
+                st.shard_zero.latest_route_epoch(),
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
     }
 }
 
@@ -3122,6 +3187,13 @@ fn handle_outbox_apply(
             .map(|v| i64::from_le_bytes(v[..8].try_into().unwrap()))
             .unwrap_or(0);
         let updated = existing.saturating_add(entry.delta);
+        if updated < 0 {
+            // Defer negative delta when it would drive the target refcount below
+            // zero. Do not apply it or advance the watermark past the last
+            // contiguous applied sequence so the source retries once the causal
+            // +1 arrives.
+            break;
+        }
         let val = updated.to_le_bytes().to_vec();
         shard.record_kv_put(0, key, val);
         shard.outbox_applied.push(OutboxEntrySer {
@@ -3444,6 +3516,52 @@ fn turso_value_to_proto(v: &Value) -> SqlValue {
         Value::Text(t) => SqlValue::Text(t.as_str().to_string()),
         Value::Blob(b) => SqlValue::Blob(b.to_vec()),
     }
+}
+
+/// Checked manifest chunk ID encoder rejecting silent bit-mask truncation.
+pub fn checked_shard_manifest_chunk_id(
+    shard_id: u64,
+    node_id: u64,
+    manifest_gen: u64,
+) -> Result<u128, String> {
+    if shard_id > u32::MAX as u64 {
+        return Err(format!("shard_id {shard_id} exceeds u32::MAX"));
+    }
+    if node_id > u32::MAX as u64 {
+        return Err(format!("node_id {node_id} exceeds u32::MAX"));
+    }
+    if manifest_gen >= (1u64 << 56) {
+        return Err(format!("manifest_gen {manifest_gen} exceeds 56-bit range"));
+    }
+    if manifest_gen == 0 {
+        Ok(0x1000_0000_0000_0000_0000_0000_0000_0000u128 | (shard_id as u128))
+    } else {
+        Ok(0x1100_0000_0000_0000_0000_0000_0000_0000u128
+            | ((shard_id as u128) << 88)
+            | ((node_id as u128) << 56)
+            | (manifest_gen as u128))
+    }
+}
+
+/// Checked WAL frame chunk ID encoder rejecting silent bit-mask truncation.
+pub fn checked_shard_wal_frame_chunk_id(
+    shard_id: u64,
+    node_id: u64,
+    tx_seq: u64,
+) -> Result<u128, String> {
+    if shard_id > u32::MAX as u64 {
+        return Err(format!("shard_id {shard_id} exceeds u32::MAX"));
+    }
+    if node_id > u32::MAX as u64 {
+        return Err(format!("node_id {node_id} exceeds u32::MAX"));
+    }
+    if tx_seq >= (1u64 << 56) {
+        return Err(format!("tx_seq {tx_seq} exceeds 56-bit range"));
+    }
+    Ok(0x3000_0000_0000_0000_0000_0000_0000_0000u128
+        | ((shard_id as u128) << 88)
+        | ((node_id as u128) << 56)
+        | (tx_seq as u128))
 }
 
 /// Validate a SQLite savepoint identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 64 chars).
