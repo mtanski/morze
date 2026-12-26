@@ -1821,6 +1821,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "morzedb-proto"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnpc",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "morzedb-sql"
 version = "0.1.0"
 dependencies = [

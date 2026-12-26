@@ -22,6 +22,7 @@ members = [
     "client/morze-ctl",
     "client/snode",
     "cnode",
+    "db/crates/proto",
     "db/crates/sql",
     "db/crates/turso-lsm",
     "diskio",
@@ -41,6 +42,7 @@ version = "0.1.0"
 license = "LicenseRef-BUSL-1.1-NoAI"
 
 [workspace.dependencies]
+capnp = { version = "0.28", features = ["unaligned"] }
 crc32fast = "1"
 laneio = { path = "laneio" }
 morze-auth = { path = "blocks/auth" }
