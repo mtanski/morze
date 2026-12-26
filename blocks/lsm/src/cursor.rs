@@ -42,85 +42,140 @@ pub enum CursorStep {
 /// L0 SSTables, and L1..Lk SSTables for a single column family.
 ///
 /// Strictly enforces per-SST `[clamp_low, clamp_high)` bounds, deduplicates
-/// identical keys (newest source wins), and skips tombstones.
+/// identical keys (newest source wins), skips tombstones, and bumps S3-FIFO
+/// `freq` on every block cache hit via `get_arc`.
 pub struct LsmCursor<'a> {
-    engine: &'a LsmEngine,
+    engine: &'a mut LsmEngine,
     cf_id: u32,
     current_key: Vec<u8>,
     scratch_key: Vec<u8>,
     bound_key: Vec<u8>,
     valid: bool,
-    sst_snapshot: Vec<&'a SstMeta>,
+    sst_snapshot: Vec<SstMeta>,
 }
 
-enum BestCandidate<'a> {
+enum BestCandidate {
     None,
     Found {
-        key: &'a [u8],
+        key: Vec<u8>,
         rank: usize,
-        entry: &'a ValueEntry,
+        entry: ValueEntry,
     },
 }
 
-impl<'a> BestCandidate<'a> {
+impl BestCandidate {
     #[inline]
-    fn key(&self) -> Option<&'a [u8]> {
+    fn key(&self) -> Option<&[u8]> {
         match self {
             BestCandidate::None => None,
-            BestCandidate::Found { key, .. } => Some(*key),
+            BestCandidate::Found { key, .. } => Some(key.as_slice()),
         }
     }
 
     #[inline]
-    fn consider_forward(&mut self, key: &'a [u8], rank: usize, entry: &'a ValueEntry) {
+    fn consider_forward(&mut self, key: &[u8], rank: usize, entry: &ValueEntry) {
         let replace = match self {
             BestCandidate::None => true,
             BestCandidate::Found {
                 key: best_k,
                 rank: best_r,
                 ..
-            } => match key.cmp(*best_k) {
+            } => match key.cmp(best_k.as_slice()) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => rank < *best_r,
                 std::cmp::Ordering::Greater => false,
             },
         };
         if replace {
-            *self = BestCandidate::Found { key, rank, entry };
+            *self = BestCandidate::Found {
+                key: key.to_vec(),
+                rank,
+                entry: entry.clone(),
+            };
         }
     }
 
     #[inline]
-    fn consider_reverse(&mut self, key: &'a [u8], rank: usize, entry: &'a ValueEntry) {
+    fn consider_forward_owned(&mut self, key: &[u8], rank: usize, entry: ValueEntry) {
         let replace = match self {
             BestCandidate::None => true,
             BestCandidate::Found {
                 key: best_k,
                 rank: best_r,
                 ..
-            } => match key.cmp(*best_k) {
+            } => match key.cmp(best_k.as_slice()) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => rank < *best_r,
+                std::cmp::Ordering::Greater => false,
+            },
+        };
+        if replace {
+            *self = BestCandidate::Found {
+                key: key.to_vec(),
+                rank,
+                entry,
+            };
+        }
+    }
+
+    #[inline]
+    fn consider_reverse(&mut self, key: &[u8], rank: usize, entry: &ValueEntry) {
+        let replace = match self {
+            BestCandidate::None => true,
+            BestCandidate::Found {
+                key: best_k,
+                rank: best_r,
+                ..
+            } => match key.cmp(best_k.as_slice()) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Equal => rank < *best_r,
                 std::cmp::Ordering::Less => false,
             },
         };
         if replace {
-            *self = BestCandidate::Found { key, rank, entry };
+            *self = BestCandidate::Found {
+                key: key.to_vec(),
+                rank,
+                entry: entry.clone(),
+            };
+        }
+    }
+
+    #[inline]
+    fn consider_reverse_owned(&mut self, key: &[u8], rank: usize, entry: ValueEntry) {
+        let replace = match self {
+            BestCandidate::None => true,
+            BestCandidate::Found {
+                key: best_k,
+                rank: best_r,
+                ..
+            } => match key.cmp(best_k.as_slice()) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => rank < *best_r,
+                std::cmp::Ordering::Less => false,
+            },
+        };
+        if replace {
+            *self = BestCandidate::Found {
+                key: key.to_vec(),
+                rank,
+                entry,
+            };
         }
     }
 }
 
 impl<'a> LsmCursor<'a> {
-    pub(crate) fn new(engine: &'a LsmEngine, cf_id: u32) -> Self {
+    pub(crate) fn new(engine: &'a mut LsmEngine, cf_id: u32) -> Self {
         let mut sst_snapshot = Vec::new();
         if let Some(levels) = engine.manifest().cf_levels(cf_id) {
             if let Some(l0) = levels.first() {
-                let mut l0_sorted: Vec<&'a SstMeta> = l0.iter().collect();
+                let mut l0_sorted: Vec<SstMeta> = l0.clone();
                 l0_sorted.sort_by_key(|a| std::cmp::Reverse(a.sst_id));
                 sst_snapshot.extend(l0_sorted);
             }
             for level in levels.iter().skip(1) {
-                sst_snapshot.extend(level.iter());
+                sst_snapshot.extend(level.iter().cloned());
             }
         }
         Self {
@@ -200,6 +255,7 @@ impl<'a> LsmCursor<'a> {
         mut has_bound: bool,
         mut is_excluded: bool,
     ) -> Result<CursorStep, LsmError> {
+        let mut candidate_key = Vec::new();
         loop {
             let bound: Bound<&[u8]> = if !has_bound {
                 Bound::Unbounded
@@ -251,7 +307,6 @@ impl<'a> LsmCursor<'a> {
                         continue;
                     }
                 }
-                // Prune SSTs whose effective min is already strictly greater than best key.
                 if let Some(best_k) = best.key() {
                     if meta.effective_min() > best_k {
                         rank += 1;
@@ -259,7 +314,8 @@ impl<'a> LsmCursor<'a> {
                     }
                 }
 
-                let Some(cached_meta) = self.engine.cached_meta(meta.sst_id) else {
+                // Clone index lookup plan via cached Arc metadata (bumps meta freq).
+                let Some(cached_meta) = self.engine.cached_meta_arc(meta.sst_id) else {
                     let (offset, len) = meta.meta_region();
                     return Ok(CursorStep::NeedMeta {
                         sst_id: meta.sst_id,
@@ -294,7 +350,8 @@ impl<'a> LsmCursor<'a> {
                         }
                     }
                     let ie = &entries[idx];
-                    let Some(block) = self.engine.block_cache().peek((meta.sst_id, ie.offset))
+                    // Use get_arc so S3-FIFO freq is bumped on every cursor block hit.
+                    let Some(block) = self.engine.block_cache_mut().get_arc((meta.sst_id, ie.offset))
                     else {
                         return Ok(CursorStep::NeedBlock {
                             sst_id: meta.sst_id,
@@ -303,8 +360,13 @@ impl<'a> LsmCursor<'a> {
                             len: ie.len,
                         });
                     };
-                    if let Some((k, v)) = first_in_block(block.entries(), bound, meta) {
-                        best.consider_forward(k.as_slice(), rank, v);
+                    if let Some(entry) = block.first_entry_ge(
+                        bound,
+                        meta.clamp_low.as_deref(),
+                        meta.clamp_high.as_deref(),
+                        &mut candidate_key,
+                    ) {
+                        best.consider_forward_owned(candidate_key.as_slice(), rank, entry);
                         break;
                     }
                 }
@@ -321,8 +383,7 @@ impl<'a> LsmCursor<'a> {
                     entry: ValueEntry::Tombstone,
                     ..
                 } => {
-                    self.bound_key.clear();
-                    self.bound_key.extend_from_slice(key);
+                    self.bound_key = key;
                     has_bound = true;
                     is_excluded = true;
                 }
@@ -332,9 +393,9 @@ impl<'a> LsmCursor<'a> {
                     ..
                 } => {
                     self.current_key.clear();
-                    self.current_key.extend_from_slice(key);
+                    self.current_key.extend_from_slice(&key);
                     self.valid = true;
-                    return Ok(CursorStep::Ready(Some((key.to_vec(), value.clone()))));
+                    return Ok(CursorStep::Ready(Some((key, value))));
                 }
             }
         }
@@ -345,6 +406,7 @@ impl<'a> LsmCursor<'a> {
         mut has_bound: bool,
         mut is_excluded: bool,
     ) -> Result<CursorStep, LsmError> {
+        let mut candidate_key = Vec::new();
         loop {
             let bound: Bound<&[u8]> = if !has_bound {
                 Bound::Unbounded
@@ -392,7 +454,6 @@ impl<'a> LsmCursor<'a> {
                         continue;
                     }
                 }
-                // Prune SSTs whose effective max is already strictly less than best key.
                 if let Some(best_k) = best.key() {
                     if meta.max_key.as_slice() < best_k {
                         rank += 1;
@@ -404,7 +465,7 @@ impl<'a> LsmCursor<'a> {
                     }
                 }
 
-                let Some(cached_meta) = self.engine.cached_meta(meta.sst_id) else {
+                let Some(cached_meta) = self.engine.cached_meta_arc(meta.sst_id) else {
                     let (offset, len) = meta.meta_region();
                     return Ok(CursorStep::NeedMeta {
                         sst_id: meta.sst_id,
@@ -454,7 +515,7 @@ impl<'a> LsmCursor<'a> {
                             break;
                         }
                     }
-                    let Some(block) = self.engine.block_cache().peek((meta.sst_id, ie.offset))
+                    let Some(block) = self.engine.block_cache_mut().get_arc((meta.sst_id, ie.offset))
                     else {
                         return Ok(CursorStep::NeedBlock {
                             sst_id: meta.sst_id,
@@ -463,8 +524,13 @@ impl<'a> LsmCursor<'a> {
                             len: ie.len,
                         });
                     };
-                    if let Some((k, v)) = last_in_block(block.entries(), bound, meta) {
-                        best.consider_reverse(k.as_slice(), rank, v);
+                    if let Some(entry) = block.last_entry_le(
+                        bound,
+                        meta.clamp_low.as_deref(),
+                        meta.clamp_high.as_deref(),
+                        &mut candidate_key,
+                    ) {
+                        best.consider_reverse_owned(candidate_key.as_slice(), rank, entry);
                         break;
                     }
                     if idx == 0 {
@@ -485,8 +551,7 @@ impl<'a> LsmCursor<'a> {
                     entry: ValueEntry::Tombstone,
                     ..
                 } => {
-                    self.bound_key.clear();
-                    self.bound_key.extend_from_slice(key);
+                    self.bound_key = key;
                     has_bound = true;
                     is_excluded = true;
                 }
@@ -496,9 +561,9 @@ impl<'a> LsmCursor<'a> {
                     ..
                 } => {
                     self.current_key.clear();
-                    self.current_key.extend_from_slice(key);
+                    self.current_key.extend_from_slice(&key);
                     self.valid = true;
-                    return Ok(CursorStep::Ready(Some((key.to_vec(), value.clone()))));
+                    return Ok(CursorStep::Ready(Some((key, value))));
                 }
             }
         }
@@ -517,48 +582,4 @@ fn last_in_btree<'a>(
     bound: Bound<&[u8]>,
 ) -> Option<(&'a Vec<u8>, &'a ValueEntry)> {
     map.range::<[u8], _>((Bound::Unbounded, bound)).next_back()
-}
-
-fn first_in_block<'a>(
-    entries: &'a [(Vec<u8>, ValueEntry)],
-    bound: Bound<&[u8]>,
-    meta: &SstMeta,
-) -> Option<(&'a Vec<u8>, &'a ValueEntry)> {
-    let start_key = match bound {
-        Bound::Included(k) | Bound::Excluded(k) if k > meta.effective_min() => k,
-        _ => meta.effective_min(),
-    };
-    let idx = entries.partition_point(|(k, _)| match bound {
-        Bound::Excluded(bk) if bk == start_key => k.as_slice() <= start_key,
-        _ => k.as_slice() < start_key,
-    });
-    let (k, v) = entries.get(idx)?;
-    if !meta.is_in_bounds(k.as_slice()) {
-        return None;
-    }
-    Some((k, v))
-}
-
-fn last_in_block<'a>(
-    entries: &'a [(Vec<u8>, ValueEntry)],
-    bound: Bound<&[u8]>,
-    meta: &SstMeta,
-) -> Option<(&'a Vec<u8>, &'a ValueEntry)> {
-    let end = match bound {
-        Bound::Unbounded => entries.len(),
-        Bound::Excluded(bk) => entries.partition_point(|(k, _)| k.as_slice() < bk),
-        Bound::Included(bk) => entries.partition_point(|(k, _)| k.as_slice() <= bk),
-    };
-    let end = match meta.clamp_high.as_deref() {
-        Some(hi) => end.min(entries.partition_point(|(k, _)| k.as_slice() < hi)),
-        None => end,
-    };
-    if end == 0 {
-        return None;
-    }
-    let (k, v) = &entries[end - 1];
-    if !meta.is_in_bounds(k.as_slice()) {
-        return None;
-    }
-    Some((k, v))
 }

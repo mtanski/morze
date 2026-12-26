@@ -98,6 +98,8 @@ pub struct SstMeta {
     pub shared: bool,
     /// Number of tombstone entries contained in this SSTable (v2).
     pub tombstone_count: u64,
+    /// Storage pool identifier for per-level media tiering (default `0`).
+    pub pool_id: u32,
 }
 
 impl SstMeta {
@@ -270,6 +272,7 @@ impl SstMeta {
         encode_opt_bytes(&self.clamp_high, out);
         out.push(if self.shared { 1 } else { 0 });
         out.extend_from_slice(&self.tombstone_count.to_le_bytes());
+        out.extend_from_slice(&self.pool_id.to_le_bytes());
     }
 
     fn decode_from(buf: &[u8], cursor: &mut usize, version: u16) -> Result<Self, ManifestError> {
@@ -285,8 +288,8 @@ impl SstMeta {
         let index_len = read_u32(buf, cursor)?;
         let bloom_off = read_u64(buf, cursor)?;
         let bloom_len = read_u32(buf, cursor)?;
-        let (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count) = if version == 1 {
-            (0, None, None, false, 0)
+        let (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count, pool_id) = if version == 1 {
+            (0, None, None, false, 0, 0)
         } else {
             let chunk_id_hi = read_u64(buf, cursor)?;
             let clamp_low = read_opt_bytes(buf, cursor)?;
@@ -298,7 +301,8 @@ impl SstMeta {
                 _ => return Err(ManifestError::InvalidEncoding("invalid shared flag byte")),
             };
             let tombstone_count = read_u64(buf, cursor)?;
-            (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count)
+            let pool_id = read_u32(buf, cursor)?;
+            (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count, pool_id)
         };
         Ok(Self {
             sst_id,
@@ -318,6 +322,7 @@ impl SstMeta {
             clamp_high,
             shared,
             tombstone_count,
+            pool_id,
         })
     }
 }

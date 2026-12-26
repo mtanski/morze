@@ -7,4 +7,5 @@ description = "Sans-IO LSM storage engine for immutable snode chunks and cnode m
 
 [dependencies]
 crc32fast = "1.5"
+lz4_flex = "0.14"
 rustc-hash = "2"

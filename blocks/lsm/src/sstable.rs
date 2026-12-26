@@ -1,7 +1,18 @@
-//! Immutable MZST SSTable builder and sans-IO decoder.
+//! Immutable MZST v2 SSTable builder and sans-IO decoder.
+//!
+//! Format v2 features:
+//! - Prefix-delta key encoding with unsigned LEB128 varints and restart points
+//!   every [`RESTART_INTERVAL`] entries.
+//! - Per-block compression (`None` or `Lz4`) with automatic fallback to `None`
+//!   when compression does not shrink the block.
+//! - Flat zero-copy [`SstBlock`] backed by `Arc<[u8]>` + `Arc<[u32]>` restart
+//!   offsets (no per-entry heap allocations).
+//! - Shortest-separator keys in [`SstIndex`].
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Bound;
+use std::sync::Arc;
 
 use crc32fast::Hasher as Crc32Hasher;
 
@@ -11,13 +22,41 @@ use crate::bloom::{BloomError, BloomFilter, DEFAULT_BITS_PER_KEY};
 pub const SST_MAGIC: [u8; 4] = *b"MZST";
 
 /// Current on-disk SSTable format version.
-pub const SST_VERSION: u16 = 1;
+pub const SST_VERSION: u16 = 2;
 
 /// Fixed footer size in bytes.
 pub const SST_FOOTER_SIZE: usize = 64;
 
 /// Default target uncompressed data block size (16 KiB).
 pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
+
+/// Number of entries between prefix-delta restart points.
+pub const RESTART_INTERVAL: usize = 16;
+
+/// Upper bound on uncompressed block size accepted during decode (64 MiB).
+pub const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Per-block compression codec stored as a 1-byte tag before each block payload.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompressionCodec {
+    /// Raw uncompressed bytes.
+    #[default]
+    None = 0,
+    /// Pure-Rust LZ4 block compression via `lz4_flex`.
+    Lz4 = 1,
+}
+
+impl CompressionCodec {
+    /// Decode a compression codec tag byte.
+    pub fn from_tag(tag: u8) -> Result<Self, SstError> {
+        match tag {
+            0 => Ok(CompressionCodec::None),
+            1 => Ok(CompressionCodec::Lz4),
+            _ => Err(SstError::InvalidEncoding("unknown compression codec tag")),
+        }
+    }
+}
 
 /// Entry stored inside a MemTable or SSTable data block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +98,11 @@ impl fmt::Display for SstError {
             SstError::UnsupportedVersion(v) => write!(f, "unsupported SSTable version: {}", v),
             SstError::Truncated => write!(f, "SSTable data truncated"),
             SstError::ChecksumMismatch { expected, actual } => {
-                write!(f, "SSTable CRC32 mismatch: expected {:#010x}, actual {:#010x}", expected, actual)
+                write!(
+                    f,
+                    "SSTable CRC32 mismatch: expected {:#010x}, actual {:#010x}",
+                    expected, actual
+                )
             }
             SstError::InvalidEncoding(msg) => write!(f, "invalid SSTable encoding: {}", msg),
             SstError::UnsortedKeys => write!(f, "SSTable keys must be strictly sorted"),
@@ -102,139 +145,643 @@ fn verify_crc_trailer(bytes: &[u8]) -> Result<&[u8], SstError> {
     Ok(payload)
 }
 
-/// Decoded SSTable data block containing sorted `(key, ValueEntry)` pairs.
+/// Compress `raw` with `codec`, prepend `[codec: u8][uncomp_len: u32 LE]`, and
+/// append a CRC32 trailer covering the tag, length, and body bytes.
+fn encode_framed_block(raw: &[u8], codec: CompressionCodec, out: &mut Vec<u8>) {
+    let start = out.len();
+    let uncomp_len = u32::try_from(raw.len()).expect("block exceeds 4 GiB");
+    match codec {
+        CompressionCodec::Lz4 => {
+            let compressed = lz4_flex::compress(raw);
+            if compressed.len() < raw.len() {
+                out.push(CompressionCodec::Lz4 as u8);
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+                out.extend_from_slice(&compressed);
+            } else {
+                out.push(CompressionCodec::None as u8);
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+                out.extend_from_slice(raw);
+            }
+        }
+        CompressionCodec::None => {
+            out.push(CompressionCodec::None as u8);
+            out.extend_from_slice(&uncomp_len.to_le_bytes());
+            out.extend_from_slice(raw);
+        }
+    }
+    let sum = crc32(&out[start..]);
+    out.extend_from_slice(&sum.to_le_bytes());
+}
+
+/// Verify CRC32 trailer, parse `[codec: u8][uncomp_len: u32 LE]`, and decompress.
+fn decode_framed_block(bytes: &[u8]) -> Result<Vec<u8>, SstError> {
+    let payload = verify_crc_trailer(bytes)?;
+    if payload.len() < 5 {
+        return Err(SstError::Truncated);
+    }
+    let codec = CompressionCodec::from_tag(payload[0])?;
+    let uncomp_len = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    if uncomp_len > MAX_DECOMPRESSED_BLOCK_BYTES {
+        return Err(SstError::InvalidEncoding("uncompressed block size exceeds limit"));
+    }
+    let body = &payload[5..];
+    match codec {
+        CompressionCodec::None => {
+            if body.len() != uncomp_len {
+                return Err(SstError::InvalidEncoding("uncompressed block length mismatch"));
+            }
+            Ok(body.to_vec())
+        }
+        CompressionCodec::Lz4 => {
+            let decompressed = lz4_flex::decompress(body, uncomp_len)
+                .map_err(|_| SstError::InvalidEncoding("lz4 decompress failed"))?;
+            if decompressed.len() != uncomp_len {
+                return Err(SstError::InvalidEncoding("lz4 output length mismatch"));
+            }
+            Ok(decompressed)
+        }
+    }
+}
+
+#[inline]
+fn put_varint(mut val: u64, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push(((val as u8) & 0x7f) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+#[inline]
+fn get_varint(data: &[u8], cursor: &mut usize) -> Result<usize, SstError> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *cursor >= data.len() {
+            return Err(SstError::Truncated);
+        }
+        let byte = data[*cursor];
+        *cursor += 1;
+        let low = (byte & 0x7f) as u64;
+        if shift == 63 && low > 1 {
+            return Err(SstError::InvalidEncoding("varint overflow"));
+        }
+        val |= low << shift;
+        if (byte & 0x80) == 0 {
+            return usize::try_from(val)
+                .map_err(|_| SstError::InvalidEncoding("varint exceeds usize"));
+        }
+        shift += 7;
+        if shift >= 70 {
+            return Err(SstError::InvalidEncoding("varint too long"));
+        }
+    }
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut i = 0;
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Compute the shortest byte string `sep` satisfying `a <= sep < b` when `a < b`.
+///
+/// Used for compact [`SstIndex`] separator keys between adjacent data blocks.
+pub fn find_shortest_separator(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let min_len = a.len().min(b.len());
+    let mut diff = 0usize;
+    while diff < min_len && a[diff] == b[diff] {
+        diff += 1;
+    }
+    if diff >= min_len {
+        return a.to_vec();
+    }
+    let byte_a = a[diff];
+    if byte_a < u8::MAX && byte_a + 1 < b[diff] {
+        let mut sep = a[..=diff].to_vec();
+        sep[diff] = byte_a + 1;
+        return sep;
+    }
+    a.to_vec()
+}
+
+/// Raw decoded entry slice triple `(shared_len, unshared_key, value_opt)` with next offset.
+#[inline]
+fn decode_raw_entry(data: &[u8], mut cursor: usize) -> Result<(usize, &[u8], Option<&[u8]>, usize), SstError> {
+    let shared_len = get_varint(data, &mut cursor)?;
+    let unshared_len = get_varint(data, &mut cursor)?;
+    let val_len_plus_1 = get_varint(data, &mut cursor)?;
+    let key_end = cursor
+        .checked_add(unshared_len)
+        .ok_or(SstError::InvalidEncoding("key length overflow"))?;
+    if key_end > data.len() {
+        return Err(SstError::Truncated);
+    }
+    let unshared_key = &data[cursor..key_end];
+    cursor = key_end;
+    let val_opt = if val_len_plus_1 == 0 {
+        None
+    } else {
+        let val_len = val_len_plus_1 - 1;
+        let val_end = cursor
+            .checked_add(val_len)
+            .ok_or(SstError::InvalidEncoding("value length overflow"))?;
+        if val_end > data.len() {
+            return Err(SstError::Truncated);
+        }
+        let slice = &data[cursor..val_end];
+        cursor = val_end;
+        Some(slice)
+    };
+    Ok((shared_len, unshared_key, val_opt, cursor))
+}
+
+/// Flat zero-copy decoded SSTable data block backed by a single contiguous byte buffer.
+///
+/// Entries are prefix-delta encoded with unsigned LEB128 varints and restart
+/// points every [`RESTART_INTERVAL`] entries, avoiding per-entry heap allocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SstBlock {
-    entries: Vec<(Vec<u8>, ValueEntry)>,
+    data: Arc<[u8]>,
+    restarts: Arc<[u32]>,
+    num_entries: u32,
+}
+
+/// Forward iterator over a flat [`SstBlock`].
+pub struct SstBlockIter<'a> {
+    block: &'a SstBlock,
+    cursor: usize,
+    idx: u32,
+    key_buf: Vec<u8>,
+}
+
+impl<'a> SstBlockIter<'a> {
+    /// Advance and return a borrowed view `(&key_buf, Option<&val>)` reusing `key_buf`.
+    pub fn next_borrowed(&mut self) -> Option<(&[u8], Option<&[u8]>)> {
+        if self.idx >= self.block.num_entries {
+            return None;
+        }
+        let (shared, unshared, val_opt, next_cur) =
+            decode_raw_entry(&self.block.data, self.cursor).ok()?;
+        if shared > self.key_buf.len() {
+            return None;
+        }
+        self.key_buf.truncate(shared);
+        self.key_buf.extend_from_slice(unshared);
+        self.cursor = next_cur;
+        self.idx += 1;
+        Some((&self.key_buf, val_opt))
+    }
+
+    /// Advance and return an owned `(Vec<u8>, ValueEntry)`.
+    pub fn next_entry(&mut self) -> Option<(Vec<u8>, ValueEntry)> {
+        let (k, v_opt) = self.next_borrowed()?;
+        let entry = match v_opt {
+            Some(val) => ValueEntry::Put(val.to_vec()),
+            None => ValueEntry::Tombstone,
+        };
+        Some((k.to_vec(), entry))
+    }
+}
+
+impl<'a> Iterator for SstBlockIter<'a> {
+    type Item = (Vec<u8>, ValueEntry);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry()
+    }
 }
 
 impl SstBlock {
-    /// Borrow all sorted entries in the block.
-    pub fn entries(&self) -> &[(Vec<u8>, ValueEntry)] {
-        &self.entries
+    /// Number of entries in this block.
+    #[inline]
+    pub fn num_entries(&self) -> u32 {
+        self.num_entries
     }
 
-    /// Consume the block and return its owned sorted entries.
-    pub fn into_entries(self) -> Vec<(Vec<u8>, ValueEntry)> {
-        self.entries
+    /// Return `true` if the block contains zero entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_entries == 0
     }
 
-    /// Binary search for `key` inside this block.
-    pub fn get(&self, key: &[u8]) -> Option<&ValueEntry> {
-        let idx = self
-            .entries
-            .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-            .ok()?;
-        Some(&self.entries[idx].1)
+    /// Estimated heap memory footprint in bytes (used for byte-weighted caching).
+    #[inline]
+    pub fn estimated_bytes(&self) -> usize {
+        self.data.len() + self.restarts.len() * std::mem::size_of::<u32>() + std::mem::size_of::<Self>()
     }
 
-    /// Encode sorted entries into a CRC32-protected data block appended to `out`.
-    pub fn encode_into(entries: &[(Vec<u8>, ValueEntry)], out: &mut Vec<u8>) {
-        let start = out.len();
-        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (key, value) in entries {
-            match value {
-                ValueEntry::Tombstone => {
-                    out.push(0);
-                    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(key);
-                }
-                ValueEntry::Put(val) => {
-                    out.push(1);
-                    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&(val.len() as u32).to_le_bytes());
-                    out.extend_from_slice(key);
-                    out.extend_from_slice(val);
-                }
+    /// Raw contiguous entry bytes (for inspection/diagnostics).
+    #[inline]
+    pub fn raw_data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Restart offset table.
+    #[inline]
+    pub fn restart_offsets(&self) -> &[u32] {
+        &self.restarts
+    }
+
+    /// Forward iterator over all entries in sorted order.
+    #[inline]
+    pub fn iter(&self) -> SstBlockIter<'_> {
+        SstBlockIter {
+            block: self,
+            cursor: 0,
+            idx: 0,
+            key_buf: Vec::new(),
+        }
+    }
+
+    /// Decode a single entry at `(cursor, idx)`, updating `key_buf` in place.
+    /// Returns `(next_cursor, val_opt)` on success.
+    pub fn decode_entry_at(
+        &self,
+        cursor: usize,
+        idx: u32,
+        key_buf: &mut Vec<u8>,
+    ) -> Option<(usize, Option<&[u8]>)> {
+        if idx >= self.num_entries {
+            return None;
+        }
+        let (shared, unshared, val_opt, next_cur) =
+            decode_raw_entry(&self.data, cursor).ok()?;
+        if shared > key_buf.len() {
+            return None;
+        }
+        key_buf.truncate(shared);
+        key_buf.extend_from_slice(unshared);
+        Some((next_cur, val_opt))
+    }
+
+    /// Materialize all entries into a `Vec` (intended for tests and diagnostics).
+    pub fn to_entries(&self) -> Vec<(Vec<u8>, ValueEntry)> {
+        self.iter().collect()
+    }
+
+    /// Read the full key stored at restart point `restart_idx` (zero-copy slice).
+    #[inline]
+    fn key_at_restart(&self, restart_idx: usize) -> Option<&[u8]> {
+        let off = *self.restarts.get(restart_idx)? as usize;
+        let (shared, unshared, _, _) = decode_raw_entry(&self.data, off).ok()?;
+        if shared != 0 {
+            return None;
+        }
+        Some(unshared)
+    }
+
+    /// Return the largest restart index whose key is `<= key` (or `0` if none).
+    fn find_restart_for_key(&self, key: &[u8]) -> usize {
+        let n = self.restarts.len();
+        if n <= 1 {
+            return 0;
+        }
+        let mut left = 0usize;
+        let mut right = n - 1;
+        while left < right {
+            let mid = (left + right + 1) / 2;
+            match self.key_at_restart(mid) {
+                Some(rk) if rk <= key => left = mid,
+                _ => right = mid - 1,
             }
         }
-        let sum = crc32(&out[start..]);
-        out.extend_from_slice(&sum.to_le_bytes());
+        left
     }
 
-    /// Decode a data block and verify its CRC32 trailer.
+    /// Zero-copy borrowed lookup for `key`, reusing `key_buf` for prefix reconstruction.
+    ///
+    /// Returns:
+    /// - `None` if the key is absent.
+    /// - `Some(None)` if the key is a tombstone.
+    /// - `Some(Some(val_slice))` if the key is a live value.
+    pub fn get_into<'a>(&'a self, key: &[u8], key_buf: &mut Vec<u8>) -> Option<Option<&'a [u8]>> {
+        if self.num_entries == 0 || self.restarts.is_empty() {
+            return None;
+        }
+        let r_idx = self.find_restart_for_key(key);
+        let mut cursor = self.restarts[r_idx] as usize;
+        let end_cursor = self.data.len();
+        key_buf.clear();
+
+        while cursor < end_cursor {
+            let (shared, unshared, val_opt, next_cur) =
+                decode_raw_entry(&self.data, cursor).ok()?;
+            if shared > key_buf.len() {
+                return None;
+            }
+            key_buf.truncate(shared);
+            key_buf.extend_from_slice(unshared);
+            match key_buf.as_slice().cmp(key) {
+                Ordering::Equal => return Some(val_opt),
+                Ordering::Greater => return None,
+                Ordering::Less => {}
+            }
+            cursor = next_cur;
+        }
+        None
+    }
+
+    /// Binary-search restart points and scan for `key` inside this block.
+    pub fn get(&self, key: &[u8]) -> Option<ValueEntry> {
+        let mut key_buf = Vec::new();
+        self.get_into(key, &mut key_buf).map(|v_opt| match v_opt {
+            Some(v) => ValueEntry::Put(v.to_vec()),
+            None => ValueEntry::Tombstone,
+        })
+    }
+
+    /// Return the first entry matching `bound` and `[clamp_low, clamp_high)`.
+    /// Writes the winning key into `key_out` (reusing its allocation).
+    pub fn first_entry_ge(
+        &self,
+        bound: Bound<&[u8]>,
+        clamp_low: Option<&[u8]>,
+        clamp_high: Option<&[u8]>,
+        key_out: &mut Vec<u8>,
+    ) -> Option<ValueEntry> {
+        if self.num_entries == 0 || self.restarts.is_empty() {
+            return None;
+        }
+        let seek_key: Option<&[u8]> = match (bound, clamp_low) {
+            (Bound::Included(bk) | Bound::Excluded(bk), Some(lo)) => {
+                Some(if lo > bk { lo } else { bk })
+            }
+            (Bound::Included(bk) | Bound::Excluded(bk), None) => Some(bk),
+            (Bound::Unbounded, Some(lo)) => Some(lo),
+            (Bound::Unbounded, None) => None,
+        };
+        let r_idx = match seek_key {
+            Some(sk) => self.find_restart_for_key(sk),
+            None => 0,
+        };
+        let mut cursor = self.restarts[r_idx] as usize;
+        let end_cursor = self.data.len();
+        key_out.clear();
+
+        while cursor < end_cursor {
+            let (shared, unshared, val_opt, next_cur) =
+                decode_raw_entry(&self.data, cursor).ok()?;
+            if shared > key_out.len() {
+                return None;
+            }
+            key_out.truncate(shared);
+            key_out.extend_from_slice(unshared);
+            let k = key_out.as_slice();
+            if let Some(hi) = clamp_high {
+                if k >= hi {
+                    return None;
+                }
+            }
+            let ok_clamp = clamp_low.is_none_or(|lo| k >= lo);
+            let ok_bound = match bound {
+                Bound::Unbounded => true,
+                Bound::Included(bk) => k >= bk,
+                Bound::Excluded(bk) => k > bk,
+            };
+            if ok_clamp && ok_bound {
+                let entry = match val_opt {
+                    Some(v) => ValueEntry::Put(v.to_vec()),
+                    None => ValueEntry::Tombstone,
+                };
+                return Some(entry);
+            }
+            cursor = next_cur;
+        }
+        None
+    }
+
+    /// Return the last entry matching `bound` and `[clamp_low, clamp_high)`.
+    /// Writes the winning key into `key_out` (reusing its allocation).
+    pub fn last_entry_le(
+        &self,
+        bound: Bound<&[u8]>,
+        clamp_low: Option<&[u8]>,
+        clamp_high: Option<&[u8]>,
+        key_out: &mut Vec<u8>,
+    ) -> Option<ValueEntry> {
+        if self.num_entries == 0 || self.restarts.is_empty() {
+            return None;
+        }
+        let bound_key: Option<&[u8]> = match bound {
+            Bound::Unbounded => None,
+            Bound::Included(bk) | Bound::Excluded(bk) => Some(bk),
+        };
+        let upper_hint: Option<&[u8]> = match (bound_key, clamp_high) {
+            (Some(bk), Some(hi)) => Some(if hi < bk { hi } else { bk }),
+            (Some(bk), None) => Some(bk),
+            (None, Some(hi)) => Some(hi),
+            (None, None) => None,
+        };
+        let start_r = match upper_hint {
+            Some(uh) => self.find_restart_for_key(uh),
+            None => self.restarts.len() - 1,
+        };
+
+        let mut r = start_r;
+        let mut scan_key = Vec::new();
+        loop {
+            let seg_start = self.restarts[r] as usize;
+            let seg_end = if r + 1 < self.restarts.len() {
+                self.restarts[r + 1] as usize
+            } else {
+                self.data.len()
+            };
+            let mut cursor = seg_start;
+            scan_key.clear();
+            let mut best_val: Option<Option<&[u8]>> = None;
+
+            while cursor < seg_end {
+                let (shared, unshared, val_opt, next_cur) =
+                    decode_raw_entry(&self.data, cursor).ok()?;
+                if shared > scan_key.len() {
+                    return None;
+                }
+                scan_key.truncate(shared);
+                scan_key.extend_from_slice(unshared);
+                let k = scan_key.as_slice();
+                if let Some(hi) = clamp_high {
+                    if k >= hi {
+                        break;
+                    }
+                }
+                let ok_bound = match bound {
+                    Bound::Unbounded => true,
+                    Bound::Included(bk) => k <= bk,
+                    Bound::Excluded(bk) => k < bk,
+                };
+                if !ok_bound {
+                    break;
+                }
+                if clamp_low.is_none_or(|lo| k >= lo) {
+                    key_out.clear();
+                    key_out.extend_from_slice(k);
+                    best_val = Some(val_opt);
+                }
+                cursor = next_cur;
+            }
+
+            if let Some(best_v) = best_val {
+                let entry = match best_v {
+                    Some(v) => ValueEntry::Put(v.to_vec()),
+                    None => ValueEntry::Tombstone,
+                };
+                return Some(entry);
+            }
+
+            if r == 0 {
+                return None;
+            }
+            if let Some(lo) = clamp_low {
+                if let Some(rk) = self.key_at_restart(r) {
+                    if rk < lo {
+                        return None;
+                    }
+                }
+            }
+            r -= 1;
+        }
+    }
+
+    /// Encode sorted entries using prefix-delta + restart points with no compression.
+    pub fn encode_into(entries: &[(Vec<u8>, ValueEntry)], out: &mut Vec<u8>) {
+        Self::encode_into_compressed(entries, CompressionCodec::None, out);
+    }
+
+    /// Encode sorted entries using prefix-delta + restart points and `codec`.
+    pub fn encode_into_compressed(
+        entries: &[(Vec<u8>, ValueEntry)],
+        codec: CompressionCodec,
+        out: &mut Vec<u8>,
+    ) {
+        let mut raw = Vec::new();
+        let mut restarts = Vec::with_capacity(entries.len().div_ceil(RESTART_INTERVAL).max(1));
+        let mut prev_key: &[u8] = &[];
+
+        for (i, (key, value)) in entries.iter().enumerate() {
+            let shared = if i % RESTART_INTERVAL == 0 {
+                restarts.push(raw.len() as u32);
+                0
+            } else {
+                common_prefix_len(prev_key, key)
+            };
+            let unshared = &key[shared..];
+            let val_len_plus_1: u64 = match value {
+                ValueEntry::Tombstone => 0,
+                ValueEntry::Put(val) => (val.len() as u64) + 1,
+            };
+            put_varint(shared as u64, &mut raw);
+            put_varint(unshared.len() as u64, &mut raw);
+            put_varint(val_len_plus_1, &mut raw);
+            raw.extend_from_slice(unshared);
+            if let ValueEntry::Put(val) = value {
+                raw.extend_from_slice(val);
+            }
+            prev_key = key.as_slice();
+        }
+
+        for off in &restarts {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        raw.extend_from_slice(&(restarts.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+
+        encode_framed_block(&raw, codec, out);
+    }
+
+    /// Decode a framed (CRC32 + codec header) prefix-delta data block.
     pub fn decode(bytes: &[u8]) -> Result<Self, SstError> {
-        let payload = verify_crc_trailer(bytes)?;
-        if payload.len() < 4 {
+        let raw = decode_framed_block(bytes)?;
+        if raw.len() < 8 {
             return Err(SstError::Truncated);
         }
-        let count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        let mut cursor = 4usize;
-        let mut entries = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            if cursor + 9 > payload.len() {
-                return Err(SstError::Truncated);
-            }
-            let tag = payload[cursor];
-            let key_len = u32::from_le_bytes([
-                payload[cursor + 1],
-                payload[cursor + 2],
-                payload[cursor + 3],
-                payload[cursor + 4],
-            ]) as usize;
-            let val_len = u32::from_le_bytes([
-                payload[cursor + 5],
-                payload[cursor + 6],
-                payload[cursor + 7],
-                payload[cursor + 8],
-            ]) as usize;
-            cursor += 9;
+        let n = raw.len();
+        let restart_count = u32::from_le_bytes([raw[n - 8], raw[n - 7], raw[n - 6], raw[n - 5]]) as usize;
+        let num_entries = u32::from_le_bytes([raw[n - 4], raw[n - 3], raw[n - 2], raw[n - 1]]);
 
-            let end_key = cursor
-                .checked_add(key_len)
-                .ok_or(SstError::InvalidEncoding("key length overflow"))?;
-            let end_val = end_key
-                .checked_add(val_len)
-                .ok_or(SstError::InvalidEncoding("value length overflow"))?;
-            if end_val > payload.len() {
-                return Err(SstError::Truncated);
+        let restarts_bytes = restart_count
+            .checked_mul(4)
+            .ok_or(SstError::InvalidEncoding("restart count overflow"))?;
+        let trailer_bytes = restarts_bytes
+            .checked_add(8)
+            .ok_or(SstError::InvalidEncoding("restart trailer overflow"))?;
+        if trailer_bytes > n {
+            return Err(SstError::Truncated);
+        }
+
+        let data_end = n - trailer_bytes;
+        let mut restarts = Vec::with_capacity(restart_count);
+        let mut prev_off: Option<u32> = None;
+        for i in 0..restart_count {
+            let p = data_end + i * 4;
+            let off = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+            if (off as usize) >= data_end {
+                return Err(SstError::InvalidEncoding("restart offset out of bounds"));
             }
-            let key = payload[cursor..end_key].to_vec();
-            let entry = match tag {
-                0 => {
-                    if val_len != 0 {
-                        return Err(SstError::InvalidEncoding("tombstone with non-zero value"));
-                    }
-                    ValueEntry::Tombstone
+            if i == 0 && off != 0 {
+                return Err(SstError::InvalidEncoding("first restart offset must be 0"));
+            }
+            if let Some(prev) = prev_off {
+                if off <= prev {
+                    return Err(SstError::InvalidEncoding("restart offsets not strictly ascending"));
                 }
-                1 => ValueEntry::Put(payload[end_key..end_val].to_vec()),
-                _ => return Err(SstError::InvalidEncoding("unknown entry tag")),
-            };
-            entries.push((key, entry));
-            cursor = end_val;
+            }
+            prev_off = Some(off);
+            restarts.push(off);
         }
-        if cursor != payload.len() {
-            return Err(SstError::InvalidEncoding("trailing bytes in data block"));
+
+        if num_entries > 0 && restarts.is_empty() {
+            return Err(SstError::InvalidEncoding("non-empty block missing restart points"));
         }
-        Ok(Self { entries })
+        if num_entries == 0 && data_end != 0 {
+            return Err(SstError::InvalidEncoding("empty block has trailing data"));
+        }
+
+        let data: Arc<[u8]> = Arc::from(&raw[..data_end]);
+        let restarts: Arc<[u32]> = Arc::from(restarts);
+        Ok(Self {
+            data,
+            restarts,
+            num_entries,
+        })
     }
 }
 
 /// Single entry inside an SSTable index block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
-    /// Highest key present in the referenced data block.
+    /// Shortest separator key `>= block.last_key` and `< next_block.first_key`
+    /// (for the final block, equals `block.last_key`).
     pub last_key: Vec<u8>,
     /// Byte offset of the data block within the SSTable.
     pub offset: u64,
-    /// Byte length of the data block including its CRC32 trailer.
+    /// On-disk byte length of the data block including codec header and CRC32 trailer.
     pub len: u32,
 }
 
-/// Decoded SSTable index block mapping `last_key -> (offset, len)`.
+/// Decoded SSTable index block mapping `separator_key -> (offset, len)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SstIndex {
     entries: Vec<IndexEntry>,
 }
 
 impl SstIndex {
-    /// Borrow all index entries in sorted `last_key` order.
+    /// Borrow all index entries in sorted separator order.
     pub fn entries(&self) -> &[IndexEntry] {
         &self.entries
     }
 
-    /// Find the index of the first data block whose `last_key >= key`.
+    /// Approximate heap memory footprint in bytes (for byte-weighted meta cache).
+    pub fn estimated_bytes(&self) -> usize {
+        let keys_bytes: usize = self.entries.iter().map(|e| e.last_key.len()).sum();
+        keys_bytes + self.entries.len() * std::mem::size_of::<IndexEntry>() + std::mem::size_of::<Self>()
+    }
+
+    /// Find the index of the first data block whose separator `>= key`.
     pub fn find_block_idx(&self, key: &[u8]) -> Option<usize> {
         let idx = self
             .entries
@@ -246,7 +793,7 @@ impl SstIndex {
         }
     }
 
-    /// Find the first data block whose `last_key >= key`.
+    /// Find the first data block whose separator `>= key`.
     pub fn find_block(&self, key: &[u8]) -> Option<&IndexEntry> {
         self.find_block_idx(key).map(|idx| &self.entries[idx])
     }
@@ -270,23 +817,31 @@ impl SstIndex {
         &self.entries[start..end]
     }
 
-    /// Encode the index block with a CRC32 trailer.
+    /// Encode the index block with no compression and a CRC32 trailer.
     pub fn encode_into(entries: &[IndexEntry], out: &mut Vec<u8>) {
-        let start = out.len();
-        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for entry in entries {
-            out.extend_from_slice(&(entry.last_key.len() as u32).to_le_bytes());
-            out.extend_from_slice(&entry.last_key);
-            out.extend_from_slice(&entry.offset.to_le_bytes());
-            out.extend_from_slice(&entry.len.to_le_bytes());
-        }
-        let sum = crc32(&out[start..]);
-        out.extend_from_slice(&sum.to_le_bytes());
+        Self::encode_into_compressed(entries, CompressionCodec::None, out);
     }
 
-    /// Decode an index block and verify its CRC32 trailer.
+    /// Encode the index block with `codec` and a CRC32 trailer.
+    pub fn encode_into_compressed(
+        entries: &[IndexEntry],
+        codec: CompressionCodec,
+        out: &mut Vec<u8>,
+    ) {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            raw.extend_from_slice(&(entry.last_key.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&entry.last_key);
+            raw.extend_from_slice(&entry.offset.to_le_bytes());
+            raw.extend_from_slice(&entry.len.to_le_bytes());
+        }
+        encode_framed_block(&raw, codec, out);
+    }
+
+    /// Decode a framed (CRC32 + codec header) index block.
     pub fn decode(bytes: &[u8]) -> Result<Self, SstError> {
-        let payload = verify_crc_trailer(bytes)?;
+        let payload = decode_framed_block(bytes)?;
         if payload.len() < 4 {
             return Err(SstError::Truncated);
         }
@@ -446,14 +1001,16 @@ pub struct SstBuildResult {
     pub bloom_len: u32,
 }
 
-/// Incremental builder for immutable `MZST` SSTables.
+/// Incremental builder for immutable `MZST` v2 SSTables.
 pub struct SstBuilder {
     block_size: usize,
     bits_per_key: usize,
+    codec: CompressionCodec,
     buf: Vec<u8>,
     current_block: Vec<(Vec<u8>, ValueEntry)>,
     current_block_bytes: usize,
     index_entries: Vec<IndexEntry>,
+    pending_index_entry: Option<(Vec<u8>, u64, u32)>,
     key_hashes: Vec<(u64, u64)>,
     min_key: Option<Vec<u8>>,
     last_key: Option<Vec<u8>>,
@@ -462,20 +1019,27 @@ pub struct SstBuilder {
 }
 
 impl SstBuilder {
-    /// Create a new builder targeting `block_size` bytes per data block.
+    /// Create a new builder targeting `block_size` bytes per data block (uncompressed).
     pub fn new(block_size: usize) -> Self {
-        Self::with_bloom(block_size, DEFAULT_BITS_PER_KEY)
+        Self::with_options(block_size, DEFAULT_BITS_PER_KEY, CompressionCodec::None)
     }
 
     /// Create a new builder with explicit data block size and Bloom bits per key.
     pub fn with_bloom(block_size: usize, bits_per_key: usize) -> Self {
+        Self::with_options(block_size, bits_per_key, CompressionCodec::None)
+    }
+
+    /// Create a new builder with explicit block size, Bloom bits per key, and compression codec.
+    pub fn with_options(block_size: usize, bits_per_key: usize, codec: CompressionCodec) -> Self {
         Self {
             block_size: block_size.max(64),
             bits_per_key: bits_per_key.max(1),
+            codec,
             buf: Vec::new(),
             current_block: Vec::new(),
             current_block_bytes: 0,
             index_entries: Vec::new(),
+            pending_index_entry: None,
             key_hashes: Vec::new(),
             min_key: None,
             last_key: None,
@@ -494,7 +1058,7 @@ impl SstBuilder {
         self.num_entries
     }
 
-    /// Approximate encoded byte size accumulated so far.
+    /// Actual compressed bytes emitted so far plus the unflushed block estimate.
     pub fn estimated_bytes(&self) -> usize {
         self.buf.len() + self.current_block_bytes + SST_FOOTER_SIZE
     }
@@ -517,11 +1081,21 @@ impl SstBuilder {
                 0
             }
         };
-        let entry_size = 9 + key.len() + val_bytes;
+        let entry_size = 3 + key.len() + val_bytes;
 
         if !self.current_block.is_empty() && self.current_block_bytes + entry_size > self.block_size
         {
             self.flush_current_block();
+        }
+
+        // If the previous block just flushed, finalize its shortest separator using this new key.
+        if let Some((prev_last, offset, len)) = self.pending_index_entry.take() {
+            let sep = find_shortest_separator(&prev_last, &key);
+            self.index_entries.push(IndexEntry {
+                last_key: sep,
+                offset,
+                len,
+            });
         }
 
         self.last_key = Some(key.clone());
@@ -543,13 +1117,9 @@ impl SstBuilder {
             .expect("current_block checked non-empty")
             .0
             .clone();
-        SstBlock::encode_into(&self.current_block, &mut self.buf);
+        SstBlock::encode_into_compressed(&self.current_block, self.codec, &mut self.buf);
         let len = (self.buf.len() as u64 - offset) as u32;
-        self.index_entries.push(IndexEntry {
-            last_key,
-            offset,
-            len,
-        });
+        self.pending_index_entry = Some((last_key, offset, len));
         self.current_block.clear();
         self.current_block_bytes = 0;
     }
@@ -560,9 +1130,16 @@ impl SstBuilder {
             return Err(SstError::InvalidEncoding("cannot build empty SSTable"));
         }
         self.flush_current_block();
+        if let Some((last_key, offset, len)) = self.pending_index_entry.take() {
+            self.index_entries.push(IndexEntry {
+                last_key,
+                offset,
+                len,
+            });
+        }
 
         let index_off = self.buf.len() as u64;
-        SstIndex::encode_into(&self.index_entries, &mut self.buf);
+        SstIndex::encode_into_compressed(&self.index_entries, self.codec, &mut self.buf);
         let index_len = (self.buf.len() as u64 - index_off) as u32;
 
         let mut bloom = BloomFilter::new(self.key_hashes.len(), self.bits_per_key);

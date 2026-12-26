@@ -11,6 +11,7 @@ rust_library(
     crate_name = "morze_lsm",
     deps = [
         "@crates//:crc32fast",
+        "@crates//:lz4_flex",
         "@crates//:rustc-hash",
     ],
 )
@@ -29,6 +30,15 @@ rust_test(
 rust_test(
     name = "manifest_cursor_compaction_tests",
     srcs = ["tests/manifest_cursor_compaction_tests.rs"],
+    deps = [
+        ":lsm",
+        "@crates//:crc32fast",
+    ],
+)
+
+rust_test(
+    name = "phase2_tests",
+    srcs = ["tests/phase2_tests.rs"],
     deps = [
         ":lsm",
         "@crates//:crc32fast",

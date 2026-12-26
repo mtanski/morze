@@ -235,6 +235,7 @@ fn manifest_v1_compat_v2_roundtrip_and_negative_tests() {
         clamp_high: Some(b"yyy".to_vec()),
         shared: true,
         tombstone_count: 3,
+        pool_id: 0,
     };
 
     // 1. Hand-crafted v1 bytes decode cleanly to CF 0 with default v2 fields.
@@ -540,6 +541,7 @@ fn tombstone_ratio_and_clamped_rewrite_triggers() {
         bits_per_key: 10,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config.clone());
     let mut store = ChunkStore::new();
@@ -745,6 +747,7 @@ fn streaming_compaction_low_rss() {
             clamp_high: None,
             shared: false,
             tombstone_count: built.tombstone_count,
+            pool_id: 0,
         };
         inputs.insert(meta.sst_id, built.bytes);
         job_ssts.push(meta);
@@ -801,6 +804,7 @@ fn streaming_compaction_low_rss() {
             clamp_high: None,
             shared: false,
             tombstone_count: built.tombstone_count,
+            pool_id: 0,
         };
         (meta, built.bytes)
     };
@@ -975,6 +979,7 @@ fn clamped_rewrite_no_resurrection_with_newer_l0_shadow() {
         bits_per_key: 10,
         tombstone_compaction_ratio: 0.99,
         clamped_waste_threshold: 0.50,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config.clone());
     let mut store = ChunkStore::new();
@@ -1057,6 +1062,7 @@ fn overlaps_range_bound_returns_false_for_empty_other_or_self() {
         clamp_high: None,
         shared: false,
         tombstone_count: 0,
+        pool_id: 0,
     };
 
     // Empty half-open range [d, d) and inverted [e, c) must never overlap.

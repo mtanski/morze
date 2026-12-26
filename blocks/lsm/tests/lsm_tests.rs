@@ -183,7 +183,7 @@ fn sstable_round_trip_and_crc() {
         } else {
             ValueEntry::Put(format!("value-{:04}-payload", i).into_bytes())
         };
-        assert_eq!(block.get(&key), Some(&expected));
+        assert_eq!(block.get(&key), Some(expected));
     }
 
     // Corrupt a single byte in the first data block and verify CRC failure.
