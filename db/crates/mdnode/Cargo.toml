@@ -13,6 +13,7 @@ morzedb-proto = { path = "../proto" }
 morzedb-sql = { path = "../sql" }
 morzedb-turso-lsm = { path = "../turso-lsm" }
 morze-lsm.workspace = true
+morze-log.workspace = true
 morze-cnode-proto.workspace = true
 morze-cnode-client.workspace = true
 morze-snode-client.workspace = true

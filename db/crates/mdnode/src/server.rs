@@ -14,7 +14,8 @@ use morzedb_proto::{
 };
 use rtrb::{Consumer, RingBuffer};
 
-use crate::cluster::{ClusterMetaStore, HostLeaseManager, InMemoryClusterStore, LeaseStatus};
+use crate::cleanup::{PendingManifestGc, DEFAULT_MANIFEST_GC_GRACE_MS};
+use crate::cluster::{now_ms, ClusterMetaStore, HostLeaseManager, InMemoryClusterStore, LeaseStatus};
 use crate::config::MdnodeConfig;
 use crate::lane::{BgJob, LaneRequest, LaneState, BG_RING_CAP};
 use crate::meta::ShardZero;
@@ -138,26 +139,34 @@ impl MdnodeServer {
         // Background worker draining rtrb SPSC rings from all lanes.
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
+        let bg_store = Arc::clone(&cluster_store);
         let bg_handle = thread::Builder::new()
             .name(format!("mdnode-bg-{}", cfg.node_id))
             .spawn(move || {
+                let mut pending_gc = PendingManifestGc::new(DEFAULT_MANIFEST_GC_GRACE_MS);
                 while !bg_stop.load(Ordering::Acquire) {
                     let mut did_work = false;
                     for cons in &mut bg_consumers {
-                        while let Ok(_job) = cons.pop() {
+                        while let Ok(job) = cons.pop() {
+                            process_bg_job(job, &mut pending_gc, bg_store.as_ref());
                             bg_count.fetch_add(1, Ordering::Relaxed);
                             did_work = true;
                         }
+                    }
+                    if !pending_gc.is_empty() {
+                        let _ = pending_gc.drain_ready(now_ms(), bg_store.as_ref());
                     }
                     if !did_work {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
                 for cons in &mut bg_consumers {
-                    while let Ok(_job) = cons.pop() {
+                    while let Ok(job) = cons.pop() {
+                        process_bg_job(job, &mut pending_gc, bg_store.as_ref());
                         bg_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                let _ = pending_gc.drain_ready(now_ms(), bg_store.as_ref());
             })
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
 
@@ -297,6 +306,30 @@ impl MdnodeServer {
 impl Drop for MdnodeServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn process_bg_job(
+    job: BgJob,
+    pending_gc: &mut PendingManifestGc,
+    store: &dyn ClusterMetaStore,
+) {
+    match job {
+        BgJob::Compact { .. } | BgJob::AutoSplit { .. } | BgJob::DrainOutbox { .. } => {
+            let _ = pending_gc.drain_ready(now_ms(), store);
+        }
+        BgJob::GcManifests {
+            obsolete_chunk_id,
+            obsolete_at_ms,
+        } => {
+            if let Some(cid) = obsolete_chunk_id {
+                pending_gc.enqueue(cid, obsolete_at_ms);
+            }
+            let _ = pending_gc.drain_ready(now_ms(), store);
+        }
+        BgJob::ShardFlushed { .. } => {
+            let _ = pending_gc.drain_ready(now_ms(), store);
+        }
     }
 }
 

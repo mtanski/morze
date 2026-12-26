@@ -1,0 +1,474 @@
+//! Five-layer dead-data cleanup and size-based auto-split helpers.
+//!
+//! 1. Tombstone-ratio compaction & cold-sibling clamped SST rewrite.
+//! 2. Shared SST reference decrement (`2 -> 1 -> 0`) on obsolete split chunks.
+//! 3. WAL segment trim ordered strictly after `LogManifest` commit.
+//! 4. Grace-delayed GC for superseded manifest chunks.
+//! 5. Size-based auto-split detection and median split-key selection.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use morze_log::LogManifest;
+use morze_lsm::{CompactionJob, LsmEngine, LsmManifest, SstMeta};
+
+use crate::cluster::ClusterMetaStore;
+use crate::meta::{ShardZero, ShardZeroLogManifestStore};
+use crate::outbox::TempPinTable;
+
+/// Default grace window before obsolete manifest chunks are deleted (30s).
+pub const DEFAULT_MANIFEST_GC_GRACE_MS: u64 = 30_000;
+
+/// Summary of a single compaction or clamped-rewrite execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionReport {
+    /// Number of input SSTables compacted.
+    pub files_compacted: u64,
+    /// Total bytes written across newly produced SSTable chunks.
+    pub bytes_rewritten: u64,
+    /// Chunk IDs newly persisted to `ClusterMetaStore`.
+    pub new_chunks: Vec<u128>,
+    /// Obsolete chunk IDs deleted from `ClusterMetaStore`.
+    pub deleted_chunks: Vec<u128>,
+    /// Shared obsolete chunks with their remaining refcount after decrement.
+    pub shared_ref_updates: Vec<(u128, u64)>,
+}
+
+/// Summary of a single WAL segment trim operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalTrimReport {
+    /// Chunk ID of the newly committed `LogManifest`.
+    pub manifest_chunk_id: u128,
+    /// Monotonic generation recorded in `ShardZeroLogManifestStore`.
+    pub generation: u64,
+    /// Effective `trimmed_lsn` after the trim.
+    pub trimmed_lsn: u64,
+    /// Sealed segment chunk IDs deleted after manifest commit.
+    pub deleted_chunks: Vec<u128>,
+    /// Number of segments remaining in the manifest.
+    pub retained_segments: usize,
+}
+
+/// Freeze `cf_id`'s active memtable, build an L0 SSTable, persist it to `store`,
+/// and commit the flush into `lsm`.
+pub fn flush_memtable_to_store(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    checkpoint_lsn: u64,
+    store: &dyn ClusterMetaStore,
+    next_chunk_id: &mut u128,
+) -> Result<Option<SstMeta>, String> {
+    lsm.freeze_memtable_cf(cf_id);
+    let chunk_id = *next_chunk_id;
+    let chunk_lo = chunk_id as u64;
+    let chunk_hi = (chunk_id >> 64) as u64;
+    let Some((meta, bytes)) = lsm.build_l0_sst_cf(cf_id, chunk_lo, chunk_hi) else {
+        return Ok(None);
+    };
+    *next_chunk_id = next_chunk_id.saturating_add(1);
+    store.put_chunk(meta.chunk_id_128(), bytes)?;
+    lsm.commit_flush_cf(cf_id, meta.clone(), checkpoint_lsn);
+    Ok(Some(meta))
+}
+
+/// Build a forced rewrite job for the first `shared == true` clamped SST in `cf_id`
+/// even if its estimated waste is below `clamped_waste_threshold`.
+fn pick_forced_clamped_job(lsm: &LsmEngine, cf_id: u32) -> Option<CompactionJob> {
+    let levels = lsm.manifest().cf_levels(cf_id)?;
+    for (lvl_idx, level) in levels.iter().enumerate() {
+        for meta in level {
+            if !meta.shared || (meta.clamp_low.is_none() && meta.clamp_high.is_none()) {
+                continue;
+            }
+            if lvl_idx == 0 {
+                if levels.len() < 2 {
+                    return Some(CompactionJob {
+                        source_level: 0,
+                        target_level: 0,
+                        input_ssts: levels[0].clone(),
+                        is_bottom_level: true,
+                    });
+                }
+                let mut inputs: Vec<SstMeta> = levels[0].clone();
+                let (min_k, max_k) = range_of_ssts(&inputs)?;
+                for other in &levels[1] {
+                    if other.overlaps_range(&min_k, &max_k) {
+                        inputs.push(other.clone());
+                    }
+                }
+                let (full_min, full_max) = range_of_ssts(&inputs)?;
+                let is_bottom_level = !has_overlap_below(levels, 1, &full_min, &full_max);
+                return Some(CompactionJob {
+                    source_level: 0,
+                    target_level: 1,
+                    input_ssts: inputs,
+                    is_bottom_level,
+                });
+            }
+            let min_k = meta.effective_min().to_vec();
+            let max_k = meta.max_key.clone();
+            let is_bottom_level = !has_overlap_below(levels, lvl_idx, &min_k, &max_k);
+            return Some(CompactionJob {
+                source_level: lvl_idx,
+                target_level: lvl_idx,
+                input_ssts: vec![meta.clone()],
+                is_bottom_level,
+            });
+        }
+    }
+    None
+}
+
+fn range_of_ssts(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let first = ssts.first()?;
+    let mut min_k = first.effective_min();
+    let mut max_k = first.max_key.as_slice();
+    for meta in ssts.iter().skip(1) {
+        let em = meta.effective_min();
+        if em < min_k {
+            min_k = em;
+        }
+        if meta.max_key.as_slice() > max_k {
+            max_k = meta.max_key.as_slice();
+        }
+    }
+    Some((min_k.to_vec(), max_k.to_vec()))
+}
+
+fn has_overlap_below(
+    levels: &[Vec<SstMeta>],
+    level: usize,
+    min_key: &[u8],
+    max_key: &[u8],
+) -> bool {
+    for deeper in levels.iter().skip(level + 1) {
+        if deeper.iter().any(|m| m.overlaps_range(min_key, max_key)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Execute compaction or clamped-sibling rewrite for `cf_id`:
+///
+/// 1. Select job via `pick_clamped_rewrite_cf` (or forced clamped rewrite) / `pick_compaction_cf`.
+/// 2. Load input SST chunks from `store`.
+/// 3. Build output SSTs via `build_compaction_cf`.
+/// 4. Persist new SST chunks to `store` BEFORE committing the manifest.
+/// 5. Commit via `commit_compaction_cf`.
+/// 6. Decrement `sys_shared_sst_refs` for `shared == true` obsolete SSTs (deleting
+///    the chunk only on the `1 -> 0` transition) and delete unshared obsolete SSTs
+///    immediately (unless still referenced by a live SST).
+pub fn run_compaction_cf(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    next_chunk_id: &mut u128,
+    force_rewrite_clamped: bool,
+) -> Result<CompactionReport, String> {
+    let job = if force_rewrite_clamped {
+        lsm.pick_clamped_rewrite_cf(cf_id)
+            .or_else(|| pick_forced_clamped_job(lsm, cf_id))
+            .or_else(|| lsm.pick_compaction_cf(cf_id))
+    } else {
+        lsm.pick_compaction_cf(cf_id)
+            .or_else(|| lsm.pick_clamped_rewrite_cf(cf_id))
+    };
+    let Some(job) = job else {
+        return Ok(CompactionReport::default());
+    };
+
+    let mut inputs: HashMap<u64, Vec<u8>> = HashMap::with_capacity(job.input_ssts.len());
+    for meta in &job.input_ssts {
+        let cid = meta.chunk_id_128();
+        let bytes = store
+            .get_chunk(cid)?
+            .ok_or_else(|| format!("missing compaction input chunk {cid} for sst {}", meta.sst_id))?;
+        inputs.insert(meta.sst_id, bytes);
+    }
+
+    let out_chunk_id = *next_chunk_id;
+    *next_chunk_id = next_chunk_id.saturating_add(1);
+    let result = lsm
+        .build_compaction_cf(cf_id, &job, &inputs, out_chunk_id)
+        .map_err(|e| format!("build_compaction_cf failed: {e}"))?;
+
+    let mut report = CompactionReport {
+        files_compacted: job.input_ssts.len() as u64,
+        ..CompactionReport::default()
+    };
+
+    // Persist all new SST chunks BEFORE committing the new manifest.
+    let mut persisted_new: BTreeSet<u128> = BTreeSet::new();
+    for (meta, bytes) in &result.new_ssts {
+        let cid = meta.chunk_id_128();
+        store.put_chunk(cid, bytes.clone())?;
+        report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes.len() as u64);
+        if persisted_new.insert(cid) {
+            report.new_chunks.push(cid);
+        }
+    }
+
+    lsm.commit_compaction_cf(cf_id, result.new_manifest, &result.obsolete_ssts);
+
+    // Release obsolete SST chunks safely after manifest commit.
+    let live_chunks = lsm.manifest().all_live_chunk_ids_128();
+    let mut deleted_set: BTreeSet<u128> = BTreeSet::new();
+    for obs in &result.obsolete_ssts {
+        let cid = obs.chunk_id_128();
+        if obs.shared {
+            let remaining = shard_zero.update_shared_ref(cid, -1);
+            report.shared_ref_updates.push((cid, remaining));
+            if remaining == 0 && !live_chunks.contains(&cid) && deleted_set.insert(cid) {
+                store.delete_chunk(cid)?;
+                report.deleted_chunks.push(cid);
+            }
+        } else if !live_chunks.contains(&cid) && deleted_set.insert(cid) {
+            store.delete_chunk(cid)?;
+            report.deleted_chunks.push(cid);
+        }
+    }
+
+    Ok(report)
+}
+
+/// Trim WAL segments strictly before `checkpoint_lsn`.
+///
+/// Ordering invariant:
+/// 1. Persist updated `LogManifest` chunk to `store`.
+/// 2. Commit updated pointer via `ShardZeroLogManifestStore`.
+/// 3. ONLY THEN delete sealed segment chunks with `end_lsn < checkpoint_lsn`.
+pub fn trim_wal_before(
+    shard_id: u64,
+    store: &dyn ClusterMetaStore,
+    log_manifest_store: &ShardZeroLogManifestStore,
+    log_manifest: &mut LogManifest,
+    checkpoint_lsn: u64,
+    next_chunk_id: &mut u128,
+) -> Result<WalTrimReport, String> {
+    let mut retained = Vec::with_capacity(log_manifest.segments.len());
+    let mut to_delete: Vec<u128> = Vec::new();
+    for seg in log_manifest.segments.drain(..) {
+        let can_trim = seg.sealed && seg.end_lsn.is_some_and(|end| end < checkpoint_lsn);
+        if can_trim {
+            to_delete.push(seg.chunk_id);
+        } else {
+            retained.push(seg);
+        }
+    }
+
+    let next_trimmed = log_manifest.trimmed_lsn.max(checkpoint_lsn);
+    log_manifest.trimmed_lsn = next_trimmed;
+    log_manifest.segments = retained;
+
+    let manifest_chunk_id = *next_chunk_id;
+    *next_chunk_id = next_chunk_id.saturating_add(1);
+    let encoded = serde_json::to_vec(&*log_manifest)
+        .map_err(|e| format!("encode LogManifest failed: {e}"))?;
+
+    // Step 1: persist updated LogManifest chunk.
+    store.put_chunk(manifest_chunk_id, encoded)?;
+
+    // Step 2: commit pointer in Shard 0 FIRST.
+    let next_gen = log_manifest_store
+        .get(shard_id)
+        .map(|p| p.generation.saturating_add(1))
+        .unwrap_or(1);
+    log_manifest_store.put(shard_id, manifest_chunk_id, next_gen);
+
+    // Step 3: delete obsolete sealed segments strictly after commit.
+    let mut deleted_chunks = Vec::with_capacity(to_delete.len());
+    for cid in to_delete {
+        store.delete_chunk(cid)?;
+        deleted_chunks.push(cid);
+    }
+
+    Ok(WalTrimReport {
+        manifest_chunk_id,
+        generation: next_gen,
+        trimmed_lsn: next_trimmed,
+        deleted_chunks,
+        retained_segments: log_manifest.segments.len(),
+    })
+}
+
+/// Queue holding superseded manifest chunk IDs until `manifest_gc_grace_ms` elapses.
+#[derive(Debug, Clone)]
+pub struct PendingManifestGc {
+    grace_ms: u64,
+    queue: VecDeque<(u128, u64)>,
+}
+
+impl Default for PendingManifestGc {
+    fn default() -> Self {
+        Self::new(DEFAULT_MANIFEST_GC_GRACE_MS)
+    }
+}
+
+impl PendingManifestGc {
+    pub fn new(grace_ms: u64) -> Self {
+        Self {
+            grace_ms,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub fn grace_ms(&self) -> u64 {
+        self.grace_ms
+    }
+
+    pub fn enqueue(&mut self, chunk_id: u128, obsolete_at_ms: u64) {
+        self.queue.push_back((chunk_id, obsolete_at_ms));
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Delete all queued manifest chunks whose grace window has elapsed as of `now_ms`.
+    pub fn drain_ready(
+        &mut self,
+        now_ms: u64,
+        store: &dyn ClusterMetaStore,
+    ) -> Result<Vec<u128>, String> {
+        self.drain_ready_with_pins(now_ms, store, None)
+    }
+
+    /// Delete queued manifest chunks whose grace window has elapsed and that are not
+    /// currently held by `pins`.
+    pub fn drain_ready_with_pins(
+        &mut self,
+        now_ms: u64,
+        store: &dyn ClusterMetaStore,
+        pins: Option<&TempPinTable>,
+    ) -> Result<Vec<u128>, String> {
+        let mut deleted = Vec::new();
+        let mut keep = VecDeque::new();
+        while let Some((chunk_id, obsolete_at_ms)) = self.queue.pop_front() {
+            let elapsed = now_ms.saturating_sub(obsolete_at_ms);
+            let pinned = pins.is_some_and(|p| p.is_pinned(&chunk_id.to_le_bytes(), now_ms));
+            if elapsed >= self.grace_ms && !pinned {
+                store.delete_chunk(chunk_id)?;
+                deleted.push(chunk_id);
+            } else {
+                keep.push_back((chunk_id, obsolete_at_ms));
+            }
+        }
+        self.queue = keep;
+        Ok(deleted)
+    }
+}
+
+/// Return `true` if a shard should trigger an automatic split.
+#[inline]
+pub fn should_auto_split(shard_size_bytes: u64, split_threshold_bytes: u64) -> bool {
+    split_threshold_bytes > 0 && shard_size_bytes >= split_threshold_bytes
+}
+
+/// Pick a median split key across all levels and column families of `manifest`,
+/// guaranteed to lie strictly inside `(clamp_low, clamp_high)` when bounds exist.
+pub fn pick_split_key(manifest: &LsmManifest) -> Option<Vec<u8>> {
+    let mut all_keys: Vec<Vec<u8>> = Vec::new();
+    let mut clamp_low: Option<&[u8]> = None;
+    let mut clamp_high: Option<&[u8]> = None;
+
+    for meta in manifest.iter_all_ssts() {
+        if meta.is_empty_effective_range() {
+            continue;
+        }
+        if let Some(lo) = meta.clamp_low.as_deref() {
+            clamp_low = match clamp_low {
+                None => Some(lo),
+                Some(cur) if lo < cur => Some(lo),
+                Some(cur) => Some(cur),
+            };
+        }
+        if let Some(hi) = meta.clamp_high.as_deref() {
+            clamp_high = match clamp_high {
+                None => Some(hi),
+                Some(cur) if hi > cur => Some(hi),
+                Some(cur) => Some(cur),
+            };
+        }
+        all_keys.push(meta.effective_min().to_vec());
+        all_keys.push(meta.max_key.clone());
+    }
+
+    if all_keys.is_empty() {
+        return None;
+    }
+    all_keys.sort();
+    all_keys.dedup();
+
+    // Filter strictly inside (clamp_low, clamp_high).
+    let in_bounds: Vec<Vec<u8>> = all_keys
+        .iter()
+        .filter(|k| {
+            let gt_low = clamp_low.is_none_or(|lo| k.as_slice() > lo);
+            let lt_high = clamp_high.is_none_or(|hi| k.as_slice() < hi);
+            gt_low && lt_high
+        })
+        .cloned()
+        .collect();
+
+    if in_bounds.len() >= 3 {
+        // Interior median strictly between overall min and max.
+        let interior = &in_bounds[1..in_bounds.len() - 1];
+        return Some(interior[interior.len() / 2].clone());
+    }
+    if in_bounds.len() == 2 {
+        // Prefer midpoint if distinct, otherwise the upper key (still strictly < clamp_high).
+        if let Some(mid) = midpoint_key(&in_bounds[0], &in_bounds[1]) {
+            let gt_low = clamp_low.is_none_or(|lo| mid.as_slice() > lo);
+            let lt_high = clamp_high.is_none_or(|hi| mid.as_slice() < hi);
+            if gt_low && lt_high {
+                return Some(mid);
+            }
+        }
+        return Some(in_bounds[1].clone());
+    }
+    if in_bounds.len() == 1 {
+        return Some(in_bounds[0].clone());
+    }
+
+    // Fallback: compute midpoint strictly between clamp_low and clamp_high if present.
+    if let (Some(lo), Some(hi)) = (clamp_low, clamp_high) {
+        return midpoint_key(lo, hi);
+    }
+    None
+}
+
+fn midpoint_key(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    if a >= b {
+        return None;
+    }
+    let max_len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(max_len + 1);
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        if ba == bb {
+            out.push(ba);
+        } else {
+            let mid = ba + ((bb - ba) / 2);
+            out.push(mid);
+            if out.as_slice() > a && out.as_slice() < b {
+                return Some(out);
+            }
+            // Need one extra byte strictly between a and b.
+            let next_a = a.get(i + 1).copied().unwrap_or(0);
+            let fill = next_a.saturating_add((u8::MAX - next_a) / 2).max(1);
+            out.push(fill);
+            return if out.as_slice() > a && out.as_slice() < b {
+                Some(out)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}

@@ -1117,6 +1117,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-log"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "crc32fast",
+ "morze-cnode-proto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "morze-lsm"
 version = "0.1.0"
 dependencies = [
@@ -1154,6 +1165,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "morzedb-bench"
+version = "0.1.0"
+dependencies = [
+ "morzedb-client",
+ "morzedb-mdnode",
+ "morzedb-proto",
+ "morzedb-sql",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "morzedb-cli"
 version = "0.1.0"
 dependencies = [
@@ -1176,11 +1199,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "morzedb-fsck"
+version = "0.1.0"
+dependencies = [
+ "morze-lsm",
+ "morzedb-mdnode",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "morzedb-mdnode"
 version = "0.1.0"
 dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
+ "morze-log",
  "morze-lsm",
  "morze-snode-client",
  "morzedb-proto",

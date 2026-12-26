@@ -1,0 +1,21 @@
+[package]
+name = "morzedb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "morzedb_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "morzedb-bench"
+path = "src/main.rs"
+
+[dependencies]
+morzedb-client = { path = "../client" }
+morzedb-mdnode = { path = "../mdnode" }
+morzedb-proto = { path = "../proto" }
+morzedb-sql = { path = "../sql" }
+serde.workspace = true
+serde_json.workspace = true

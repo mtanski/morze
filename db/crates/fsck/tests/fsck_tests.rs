@@ -1,0 +1,361 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use morze_lsm::{LsmManifest, SstMeta};
+use morzedb_fsck::{audit_cluster, ChunkInventory, FsckIssue};
+use morzedb_mdnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero};
+
+fn make_sst(sst_id: u64, chunk_id: u128, min_key: &[u8], max_key: &[u8], shared: bool) -> SstMeta {
+    SstMeta {
+        sst_id,
+        chunk_id: chunk_id as u64,
+        chunk_id_hi: (chunk_id >> 64) as u64,
+        level: 0,
+        size_bytes: 1024,
+        min_key: min_key.to_vec(),
+        max_key: max_key.to_vec(),
+        num_entries: 10,
+        footer_off: 960,
+        index_off: 512,
+        index_len: 128,
+        bloom_off: 640,
+        bloom_len: 64,
+        clamp_low: None,
+        clamp_high: None,
+        shared,
+        tombstone_count: 0,
+    }
+}
+
+fn make_manifest_bytes(manifest_gen: u64, ssts: Vec<SstMeta>) -> Vec<u8> {
+    let mut m = LsmManifest::new(1);
+    m.manifest_gen = manifest_gen;
+    m.levels[0] = ssts;
+    m.encode()
+}
+
+struct MockInventory {
+    chunks: Mutex<BTreeMap<u128, u64>>,
+    deleted: Mutex<Vec<u128>>,
+}
+
+impl MockInventory {
+    fn new(entries: impl IntoIterator<Item = (u128, u64)>) -> Self {
+        Self {
+            chunks: Mutex::new(entries.into_iter().collect()),
+            deleted: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn deleted(&self) -> Vec<u128> {
+        self.deleted.lock().expect("lock").clone()
+    }
+}
+
+impl ChunkInventory for MockInventory {
+    fn list_chunks_with_age(&self) -> Vec<(u128, u64)> {
+        self.chunks
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(&cid, &age)| (cid, age))
+            .collect()
+    }
+
+    fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+        self.chunks.lock().expect("lock").remove(&chunk_id);
+        self.deleted.lock().expect("lock").push(chunk_id);
+        Ok(())
+    }
+}
+
+fn setup_split_cluster() -> (InMemoryClusterStore, ShardZero, u128, u128, u128) {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("orders", "range", "CREATE TABLE orders (id INT)");
+
+    let parent_id = 1u64;
+    sz.ensure_shard(parent_id, grp.group_id, 1, "127.0.0.1:9001", 1);
+
+    let shared_sst_cid = 0x1000_0000_0000_0001_u128;
+    store.put_chunk(shared_sst_cid, b"sst-data".to_vec()).unwrap();
+
+    let left_manifest_cid = 0x2000_0000_0000_0001_u128;
+    let right_manifest_cid = 0x2000_0000_0000_0002_u128;
+    store
+        .put_chunk(
+            left_manifest_cid,
+            make_manifest_bytes(1, vec![make_sst(1, shared_sst_cid, b"a", b"m", true)]),
+        )
+        .unwrap();
+    store
+        .put_chunk(
+            right_manifest_cid,
+            make_manifest_bytes(1, vec![make_sst(1, shared_sst_cid, b"a", b"m", true)]),
+        )
+        .unwrap();
+
+    let left = ShardRecord {
+        shard_id: 2,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: left_manifest_cid,
+        manifest_gen: 1,
+        route_epoch: 1,
+        size_bytes: 1024,
+        state: "active".to_string(),
+    };
+    let right = ShardRecord {
+        shard_id: 3,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: right_manifest_cid,
+        manifest_gen: 1,
+        route_epoch: 1,
+        size_bytes: 1024,
+        state: "active".to_string(),
+    };
+    sz.apply_split(parent_id, b"m", left, right, &[shared_sst_cid])
+        .unwrap();
+    assert_eq!(sz.shared_ref_count(shared_sst_cid), 2);
+    sz.save_snapshot(&store).unwrap();
+
+    (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid)
+}
+
+#[test]
+fn clean_cluster_with_split_siblings_reports_zero_issues() {
+    let (store, sz, _, _, _) = setup_split_cluster();
+    let report = audit_cluster(&store, &sz, &[(2, 10, 12), (3, 5, 5)], None, false, 3600);
+    assert!(report.is_clean(), "expected clean report, got: {:?}", report.issues);
+    assert_eq!(report.checked_shards, 2);
+    assert_eq!(report.checked_ssts, 2);
+    assert_eq!(report.reaped_orphans, 0);
+}
+
+#[test]
+fn detects_overlapping_shards_and_gaps() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("items", "range", "CREATE TABLE items (id INT)");
+
+    // Overlap: parent [a, k), child [g, m)
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    let left = ShardRecord {
+        shard_id: 2,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: 0,
+        manifest_gen: 0,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    let right = ShardRecord {
+        shard_id: 3,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: 0,
+        manifest_gen: 0,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    sz.apply_split(1, b"m", left, right, &[]).unwrap();
+
+    // Inject an overlapping shard via a second split snapshot by patching JSON.
+    sz.save_snapshot(&store).unwrap();
+    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shards"]["2"]["high_key"] = serde_json::json!(b"p".to_vec());
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let sz_overlap = ShardZero::load_or_new(&store).unwrap();
+    let report = audit_cluster(&store, &sz_overlap, &[], None, false, 3600);
+    assert!(report.issues.contains(&FsckIssue::OverlappingShards {
+        group_id: grp.group_id,
+        shard_a: 2,
+        shard_b: 3,
+    }));
+
+    // Gap: shard 2 ends at "f", shard 3 starts at "m".
+    json["sys_shards"]["2"]["high_key"] = serde_json::json!(b"f".to_vec());
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let sz_gap = ShardZero::load_or_new(&store).unwrap();
+    let report = audit_cluster(&store, &sz_gap, &[], None, false, 3600);
+    assert!(report.issues.contains(&FsckIssue::GapBetweenShards {
+        group_id: grp.group_id,
+        expected_low: b"f".to_vec(),
+        actual_low: b"m".to_vec(),
+    }));
+}
+
+#[test]
+fn detects_missing_manifest_corrupt_crc_and_missing_sst() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("t", "range", "CREATE TABLE t (id INT)");
+
+    // Shard 1: missing manifest chunk.
+    let missing_manifest_cid = 0x3001_u128;
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.update_shard_manifest(1, missing_manifest_cid, 10);
+
+    // Split shard 1 into 2 (corrupt CRC manifest) and 3 (missing SST).
+    let corrupt_manifest_cid = 0x3002_u128;
+    let mut bad_bytes = make_manifest_bytes(1, vec![]);
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0xFF;
+    store.put_chunk(corrupt_manifest_cid, bad_bytes).unwrap();
+
+    let missing_sst_cid = 0x4001_u128;
+    let ok_manifest_with_missing_sst = 0x3003_u128;
+    store
+        .put_chunk(
+            ok_manifest_with_missing_sst,
+            make_manifest_bytes(1, vec![make_sst(7, missing_sst_cid, b"m", b"z", false)]),
+        )
+        .unwrap();
+
+    let left = ShardRecord {
+        shard_id: 2,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: corrupt_manifest_cid,
+        manifest_gen: 1,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    let right = ShardRecord {
+        shard_id: 3,
+        group_id: grp.group_id,
+        low_key: Vec::new(),
+        high_key: Vec::new(),
+        owner_node_id: 1,
+        owner_addr: "127.0.0.1:9001".to_string(),
+        host_lease_epoch: 1,
+        log_manifest_chunk_id: 0,
+        manifest_chunk_id: ok_manifest_with_missing_sst,
+        manifest_gen: 1,
+        route_epoch: 1,
+        size_bytes: 0,
+        state: "active".to_string(),
+    };
+    sz.apply_split(1, b"m", left, right, &[]).unwrap();
+    sz.save_snapshot(&store).unwrap();
+
+    let report = audit_cluster(&store, &sz, &[], None, false, 3600);
+    assert!(report.issues.iter().any(|i| matches!(
+        i,
+        FsckIssue::CorruptManifestChunk { shard_id: 2, chunk_id, .. }
+        if *chunk_id == corrupt_manifest_cid
+    )));
+    assert!(report.issues.contains(&FsckIssue::MissingSstChunk {
+        shard_id: 3,
+        sst_id: 7,
+        chunk_id: missing_sst_cid,
+    }));
+
+    // Now test MissingManifestChunk directly on shard 2.
+    store.delete_chunk(corrupt_manifest_cid).unwrap();
+    let report2 = audit_cluster(&store, &sz, &[], None, false, 3600);
+    assert!(report2.issues.contains(&FsckIssue::MissingManifestChunk {
+        shard_id: 2,
+        chunk_id: corrupt_manifest_cid,
+    }));
+}
+
+#[test]
+fn detects_shared_ref_count_mismatch_too_low_and_too_high() {
+    let (store, sz, shared_sst_cid, _, _) = setup_split_cluster();
+
+    // Too low (recorded 1, actual 2).
+    sz.update_shared_ref(shared_sst_cid, -1);
+    let low_report = audit_cluster(&store, &sz, &[], None, false, 3600);
+    assert!(low_report.issues.contains(&FsckIssue::SharedRefCountMismatch {
+        chunk_id: shared_sst_cid,
+        recorded: 1,
+        actual: 2,
+    }));
+
+    // Too high (recorded 3, actual 2).
+    sz.update_shared_ref(shared_sst_cid, 2);
+    let high_report = audit_cluster(&store, &sz, &[], None, false, 3600);
+    assert!(high_report.issues.contains(&FsckIssue::SharedRefCountMismatch {
+        chunk_id: shared_sst_cid,
+        recorded: 3,
+        actual: 2,
+    }));
+}
+
+#[test]
+fn detects_watermark_regression() {
+    let (store, sz, _, _, _) = setup_split_cluster();
+    let report = audit_cluster(&store, &sz, &[(2, 25, 20)], None, false, 3600);
+    assert!(report.issues.contains(&FsckIssue::WatermarkRegression {
+        source_shard_id: 2,
+        watermark: 25,
+        max_committed_seq: 20,
+    }));
+}
+
+#[test]
+fn gc_orphans_respects_min_age_and_preserves_live_chunks() {
+    let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
+    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
+
+    let young_orphan = 0x9000_0001_u128;
+    let old_orphan = 0x9000_0002_u128;
+    let inv = MockInventory::new([
+        (root_cid, 9999),
+        (shared_sst_cid, 9999),
+        (left_manifest_cid, 9999),
+        (right_manifest_cid, 9999),
+        (young_orphan, 100),
+        (old_orphan, 7200),
+    ]);
+
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 3600);
+    assert_eq!(report.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![old_orphan]);
+    assert!(report.issues.contains(&FsckIssue::OrphanChunk {
+        chunk_id: young_orphan,
+        age_secs: 100,
+    }));
+    assert!(report.issues.contains(&FsckIssue::OrphanChunk {
+        chunk_id: old_orphan,
+        age_secs: 7200,
+    }));
+}

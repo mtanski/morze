@@ -1,0 +1,15 @@
+[package]
+name = "morzedb-fsck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "morzedb-fsck"
+path = "src/main.rs"
+
+[dependencies]
+morzedb-mdnode = { path = "../mdnode" }
+morze-lsm.workspace = true
+serde.workspace = true
+serde_json.workspace = true

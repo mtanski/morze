@@ -7,6 +7,8 @@ members = [
     "crates/mdnode",
     "crates/client",
     "crates/cli",
+    "crates/fsck",
+    "crates/bench",
 ]
 
 [workspace.package]

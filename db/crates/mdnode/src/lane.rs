@@ -28,9 +28,11 @@ use rtrb::Producer;
 use serde::{Deserialize, Serialize};
 use turso_core::Value;
 
+use crate::cleanup::{flush_memtable_to_store, run_compaction_cf, should_auto_split};
 use crate::cluster::{now_ms, ClusterMetaStore, LeaseStatus};
 use crate::config::MdnodeConfig;
 use crate::meta::{ShardRecord, ShardZero};
+use crate::outbox::TempPinTable;
 
 /// Maximum number of deduplicated `(shard_id, request_id)` entries retained per shard.
 const DEDUPE_RING_CAP: usize = 256;
@@ -52,14 +54,22 @@ pub struct LaneRequest {
 /// Background job emitted by a lane to the background worker over `rtrb`.
 #[derive(Debug, Clone)]
 pub enum BgJob {
-    CompactHint {
+    Compact {
         shard_id: u64,
         cf_id: Option<u32>,
         force_rewrite_clamped: bool,
     },
-    SplitHint {
+    AutoSplit {
         shard_id: u64,
         size_bytes: u64,
+    },
+    DrainOutbox {
+        source_shard_id: u64,
+        target_shard_id: u64,
+    },
+    GcManifests {
+        obsolete_chunk_id: Option<u128>,
+        obsolete_at_ms: u64,
     },
     ShardFlushed {
         shard_id: u64,
@@ -540,7 +550,8 @@ struct LaneInner {
     block_cache: BlockCacheTracker,
     bg_tx: Producer<BgJob>,
     committed_seq: u64,
-    temp_pins_global: BTreeMap<Vec<u8>, u64>,
+    next_sst_chunk_id: u128,
+    temp_pins_global: TempPinTable,
     next_fiber_id: u64,
 }
 
@@ -573,7 +584,11 @@ impl LaneState {
                 block_cache: BlockCacheTracker::new(lane_bc_budget),
                 bg_tx,
                 committed_seq: 1,
-                temp_pins_global: BTreeMap::new(),
+                next_sst_chunk_id: 0x2000_0000_0000_0000_0000_0000_0000_0000u128
+                    | ((cfg.node_id as u128) << 64)
+                    | ((lane_idx as u128) << 48)
+                    | 1,
+                temp_pins_global: TempPinTable::new(),
                 next_fiber_id: 1,
             }),
         }
@@ -911,15 +926,15 @@ impl LaneInner {
     fn maybe_hint_bg(&mut self, shard_id: u64) {
         let mem_bytes = self.open_shards.total_memtable_bytes();
         if mem_bytes > self.memtable_budget_bytes {
-            let _ = self.bg_tx.push(BgJob::CompactHint {
+            let _ = self.bg_tx.push(BgJob::Compact {
                 shard_id,
                 cf_id: None,
                 force_rewrite_clamped: false,
             });
         }
         if let Some(shard) = self.open_shards.shards.get(&shard_id) {
-            if shard.approx_bytes >= self.split_threshold_bytes && self.split_threshold_bytes > 0 {
-                let _ = self.bg_tx.push(BgJob::SplitHint {
+            if should_auto_split(shard.approx_bytes, self.split_threshold_bytes) {
+                let _ = self.bg_tx.push(BgJob::AutoSplit {
                     shard_id,
                     size_bytes: shard.approx_bytes,
                 });
@@ -1677,19 +1692,79 @@ fn handle_compact(
         &st.owner_addr,
         st.lease_status.epoch(),
     );
+    let mut next_chunk_id = st.next_sst_chunk_id;
+    let store = Arc::clone(&st.cluster_store);
+    let shard_zero = st.shard_zero.clone();
     let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
         Ok(s) => s,
-        Err(e) => return rpc_err(ErrorCode::IoError, e, rec.route_epoch, st.node_id, st.owner_addr.clone()),
+        Err(e) => {
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
     };
     let cf = cf_id.unwrap_or(0);
-    shard.lsm.freeze_memtable_cf(cf);
-    let bytes_rewritten = shard.approx_bytes;
-    let files_compacted = if force_rewrite_clamped { 2 } else { 1 };
-    let _ = st.bg_tx.push(BgJob::CompactHint {
+    let mut files_compacted = 0u64;
+    let mut bytes_rewritten = 0u64;
+    let flushed_meta = match flush_memtable_to_store(
+        &mut shard.lsm,
+        cf,
+        shard.next_lsn,
+        store.as_ref(),
+        &mut next_chunk_id,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
+    };
+    if let Some(ref meta) = flushed_meta {
+        files_compacted = files_compacted.saturating_add(1);
+        bytes_rewritten = bytes_rewritten.saturating_add(meta.size_bytes);
+    }
+    let report = match run_compaction_cf(
+        &mut shard.lsm,
+        cf,
+        store.as_ref(),
+        &shard_zero,
+        &mut next_chunk_id,
+        force_rewrite_clamped,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
+    };
+    files_compacted = files_compacted.saturating_add(report.files_compacted);
+    bytes_rewritten = bytes_rewritten.saturating_add(report.bytes_rewritten);
+    st.next_sst_chunk_id = next_chunk_id;
+    let _ = st.bg_tx.push(BgJob::Compact {
         shard_id,
         cf_id,
         force_rewrite_clamped,
     });
+    if !report.deleted_chunks.is_empty() {
+        let _ = st.bg_tx.push(BgJob::GcManifests {
+            obsolete_chunk_id: None,
+            obsolete_at_ms: now_ms(),
+        });
+    }
     let _ = st.flush_shard(shard_id);
     RpcResponse::Compact {
         files_compacted,
@@ -1872,6 +1947,10 @@ fn handle_outbox_apply(
     }
     shard.outbox_watermarks.insert(source_shard_id, watermark);
     shard.dirty = true;
+    let _ = st.bg_tx.push(BgJob::DrainOutbox {
+        source_shard_id,
+        target_shard_id,
+    });
     RpcResponse::OutboxApply {
         applied_count,
         last_seq: watermark,
@@ -1889,14 +1968,13 @@ fn handle_temp_pin(
         return resp;
     }
     let now = now_ms();
-    st.temp_pins_global.retain(|_, exp| *exp > now);
+    st.temp_pins_global.reap_expired(now);
     let effective_ttl = if ttl_ms == 0 {
         DEFAULT_TEMP_PIN_TTL_MS
     } else {
         ttl_ms
     };
-    let expires_at_ms = now.saturating_add(effective_ttl);
-    st.temp_pins_global.insert(target_hash, expires_at_ms);
+    let expires_at_ms = st.temp_pins_global.pin(target_hash, effective_ttl, now);
     RpcResponse::TempPin { expires_at_ms }
 }
 

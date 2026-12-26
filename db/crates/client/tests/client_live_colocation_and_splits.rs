@@ -275,11 +275,11 @@ fn admin_apis_end_to_end() {
     let route = db.explain_route("orders", b"k1").expect("explain_route");
     assert_eq!(route.shard_id, 1);
 
-    // compact_shard
+    // compact_shard on an empty shard reports 0 files compacted.
     let (files_compacted, _bytes) = db
         .compact_shard(1, Some(0), true)
         .expect("compact_shard");
-    assert!(files_compacted >= 1);
+    assert_eq!(files_compacted, 0);
 
     // cluster_health
     let health = db.cluster_health(&addr).expect("cluster_health");
