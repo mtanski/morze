@@ -463,11 +463,32 @@ fn split_reader_propagates_get_range_errors() {
         fn put_chunk(&self, _chunk_id: u128, _data: Vec<u8>) -> Result<(), String> {
             Ok(())
         }
+        fn append_chunk(&self, _chunk_id: u128, _offset: u64, _bytes: &[u8]) -> Result<u64, String> {
+            Err("unsupported".to_string())
+        }
         fn get_chunk(&self, _chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
             Ok(None)
         }
         fn delete_chunk(&self, _chunk_id: u128) -> Result<(), String> {
             Ok(())
+        }
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            _owner_node_id: u64,
+            _owner_addr: &str,
+            _ttl_ms: u64,
+            _now_ms: u64,
+        ) -> Result<u64, String> {
+            Ok(1)
+        }
+        fn release_shard0_lease(&self, _epoch: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_shard0_lease(&self, _now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            Ok(None)
+        }
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            Ok(1)
         }
         fn acquire_or_renew_lease(
             &self,

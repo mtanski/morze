@@ -640,7 +640,17 @@ fn reconcile_dead_leases_seals_and_claims_orphaned_shard() {
 
     store.put_chunk(manifest_cid, b"manifest-data".to_vec()).unwrap();
     store
-        .put_chunk(log_manifest_cid, b"log-manifest-data".to_vec())
+        .put_chunk(
+            log_manifest_cid,
+            morze_log::encode_manifest(&morze_log::LogManifest {
+                log_name: "orphan-42".to_string(),
+                epoch: 1,
+                next_seg_id: 1,
+                trimmed_lsn: 0,
+                segments: Vec::new(),
+            })
+            .unwrap(),
+        )
         .unwrap();
 
     s0.ensure_shard(orphan_shard_id, 1, dead_node_id, "127.0.0.1:9999", 1);

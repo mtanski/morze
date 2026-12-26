@@ -51,6 +51,16 @@ pub fn shard0_lease_key(tenant_id: &str) -> String {
     format!("morzedb/{tenant_id}/lease/shard0")
 }
 
+/// Tenant-namespaced companion KV key storing the owner address for `shard0_lease_key(tenant_id)`.
+pub fn shard0_lease_addr_key(tenant_id: &str) -> String {
+    format!("morzedb/{tenant_id}/lease/shard0/addr")
+}
+
+/// Tenant-namespaced `cnode` Raft KV key storing the strictly monotonic cluster epoch sequence.
+pub fn epoch_seq_key(tenant_id: &str) -> String {
+    format!("morzedb/{tenant_id}/epoch_seq")
+}
+
 /// Current wall-clock timestamp in milliseconds since UNIX_EPOCH.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -118,6 +128,9 @@ pub trait ClusterMetaStore: Send + Sync {
     /// Persist an immutable chunk (backed by `snode` in cluster mode).
     fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String>;
 
+    /// Append bytes at exact `offset` to an unsealed chunk and return the new total length.
+    fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String>;
+
     /// Load an immutable chunk by ID.
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String>;
 
@@ -139,6 +152,24 @@ pub trait ClusterMetaStore: Send + Sync {
 
     /// Delete an immutable chunk by ID.
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String>;
+
+    /// Acquire or renew the `Shard 0` leader lease and return its epoch.
+    fn acquire_or_renew_shard0_lease(
+        &self,
+        owner_node_id: u64,
+        owner_addr: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, String>;
+
+    /// Release the `Shard 0` leader lease held at `epoch`.
+    fn release_shard0_lease(&self, epoch: u64) -> Result<(), String>;
+
+    /// Read the active (unexpired) `Shard 0` leader lease as `(owner_addr, lease_epoch, expires_at_ms)`.
+    fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String>;
+
+    /// Mint a strictly monotonic cluster-wide fencing epoch (`>= 1`).
+    fn next_cluster_epoch(&self) -> Result<u64, String>;
 }
 
 #[derive(Debug, Clone)]
@@ -148,9 +179,19 @@ struct MemLease {
     expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct MemShard0Lease {
+    owner_node_id: u64,
+    owner_addr: String,
+    epoch: u64,
+    expires_at_ms: u64,
+}
+
 #[derive(Default)]
 struct InMemoryState {
     leases: BTreeMap<u64, MemLease>,
+    shard0_lease: Option<MemShard0Lease>,
+    epoch_seq: u64,
     root_meta: Option<Vec<u8>>,
     chunks: BTreeMap<u128, Vec<u8>>,
     sealed_chunks: BTreeMap<u128, u64>,
@@ -174,11 +215,17 @@ impl InMemoryClusterStore {
         st.fault_lease_renew = fail;
     }
 
-    /// Force an existing lease to appear expired immediately.
+    /// Force an existing lease (and any `Shard 0` leader lease held by `node_id`)
+    /// to appear expired immediately.
     pub fn expire_lease_now(&self, node_id: u64) {
         let mut st = self.inner.lock().expect("in-memory store poisoned");
         if let Some(rec) = st.leases.get_mut(&node_id) {
             rec.expires_at_ms = 0;
+        }
+        if let Some(s0) = st.shard0_lease.as_mut() {
+            if s0.owner_node_id == node_id {
+                s0.expires_at_ms = 0;
+            }
         }
     }
 
@@ -294,6 +341,22 @@ impl ClusterMetaStore for InMemoryClusterStore {
         Ok(())
     }
 
+    fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        if st.sealed_chunks.contains_key(&chunk_id) {
+            return Err(format!("chunk {chunk_id} is sealed and immutable"));
+        }
+        let buf = st.chunks.entry(chunk_id).or_default();
+        let current_len = buf.len() as u64;
+        if offset != current_len {
+            return Err(format!(
+                "chunk {chunk_id} append offset mismatch: expected {current_len}, got {offset}"
+            ));
+        }
+        buf.extend_from_slice(bytes);
+        Ok(buf.len() as u64)
+    }
+
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
         let st = self.inner.lock().expect("in-memory store poisoned");
         Ok(st.chunks.get(&chunk_id).cloned())
@@ -344,6 +407,69 @@ impl ClusterMetaStore for InMemoryClusterStore {
         st.chunks.remove(&chunk_id);
         st.sealed_chunks.remove(&chunk_id);
         Ok(())
+    }
+
+    fn acquire_or_renew_shard0_lease(
+        &self,
+        owner_node_id: u64,
+        owner_addr: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        if let Some(rec) = st.shard0_lease.as_mut() {
+            if rec.expires_at_ms > now_ms {
+                if rec.owner_node_id == owner_node_id && rec.owner_addr == owner_addr {
+                    rec.expires_at_ms = rec.expires_at_ms.max(expires_at_ms);
+                    return Ok(rec.epoch);
+                }
+                return Err(format!(
+                    "shard0 lease held by node {} until {}",
+                    rec.owner_node_id, rec.expires_at_ms
+                ));
+            }
+            let next_epoch = rec.epoch.saturating_add(1).max(1);
+            rec.owner_node_id = owner_node_id;
+            rec.owner_addr = owner_addr.to_string();
+            rec.epoch = next_epoch;
+            rec.expires_at_ms = expires_at_ms;
+            return Ok(next_epoch);
+        }
+        st.shard0_lease = Some(MemShard0Lease {
+            owner_node_id,
+            owner_addr: owner_addr.to_string(),
+            epoch: 1,
+            expires_at_ms,
+        });
+        Ok(1)
+    }
+
+    fn release_shard0_lease(&self, epoch: u64) -> Result<(), String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        if let Some(rec) = st.shard0_lease.as_mut() {
+            if rec.epoch == epoch {
+                rec.expires_at_ms = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+        let st = self.inner.lock().expect("in-memory store poisoned");
+        let Some(rec) = st.shard0_lease.as_ref() else {
+            return Ok(None);
+        };
+        if rec.expires_at_ms <= now_ms {
+            return Ok(None);
+        }
+        Ok(Some((rec.owner_addr.clone(), rec.epoch, rec.expires_at_ms)))
+    }
+
+    fn next_cluster_epoch(&self) -> Result<u64, String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        st.epoch_seq = st.epoch_seq.saturating_add(1).max(1);
+        Ok(st.epoch_seq)
     }
 }
 
@@ -623,6 +749,16 @@ impl ClusterMetaStore for RealClusterStore {
             .map_err(|e| e.to_string())
     }
 
+    fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
+        let pool_id = self.pool_id;
+        let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
+        let spec = Self::protection_for(snode, pool_id)?;
+        snode
+            .append_replicated(pool_id, chunk_id, offset, bytes, &spec)
+            .map_err(|e| e.to_string())
+    }
+
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
         let mut guard = self.snode.lock().expect("real snode client poisoned");
         let pool_id = self.pool_id;
@@ -684,9 +820,150 @@ impl ClusterMetaStore for RealClusterStore {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    fn acquire_or_renew_shard0_lease(
+        &self,
+        owner_node_id: u64,
+        owner_addr: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let lkey = shard0_lease_key(&self.tenant_id);
+        let akey = shard0_lease_addr_key(&self.tenant_id);
+        let lease_until_ms = now_ms.saturating_add(ttl_ms);
+
+        cnode
+            .propose(&CnodeCommand::AcquireLease {
+                key: lkey.clone(),
+                owner: owner_node_id,
+                lease_until_ms,
+                now_ms,
+            })
+            .map_err(|e| {
+                if is_cnode_cas_rejection(&e) {
+                    format!("shard0 lease rejected for node {owner_node_id}: {e}")
+                } else {
+                    format!("shard0 lease transport error for node {owner_node_id}: {e}")
+                }
+            })?;
+
+        let rec = cnode
+            .lease_get(&lkey)
+            .map_err(|e| format!("shard0 lease_get transport error: {e}"))?
+            .ok_or_else(|| "shard0 lease missing after acquire".to_string())?;
+
+        if let Err(e) = cnode.propose(&CnodeCommand::KvTxn {
+            compares: vec![KvCompare::LeaseEpochEq {
+                lease_key: lkey.clone(),
+                epoch: rec.lease_epoch,
+            }],
+            ops: vec![KvOp::Put {
+                key: akey,
+                value: owner_addr.as_bytes().to_vec(),
+                lease_key: Some(lkey.clone()),
+            }],
+        }) {
+            let _ = cnode.release_lease(lkey, owner_node_id, rec.lease_epoch);
+            return Err(if is_cnode_cas_rejection(&e) {
+                format!("shard0 lease addr CAS rejected for node {owner_node_id}: {e}")
+            } else {
+                format!("shard0 lease addr transport error for node {owner_node_id}: {e}")
+            });
+        }
+
+        Ok(rec.lease_epoch)
+    }
+
+    fn release_shard0_lease(&self, epoch: u64) -> Result<(), String> {
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let lkey = shard0_lease_key(&self.tenant_id);
+        let Some(rec) = cnode.lease_get(&lkey).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let Some(owner) = rec.owner else {
+            return Ok(());
+        };
+        if rec.lease_epoch != epoch {
+            return Ok(());
+        }
+        cnode
+            .release_lease(lkey, owner, epoch)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let Some(rec) = cnode
+            .lease_get(&shard0_lease_key(&self.tenant_id))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if rec.owner.is_none() || rec.lease_until_ms <= now_ms {
+            return Ok(None);
+        }
+        let addr = match cnode
+            .kv_get(&shard0_lease_addr_key(&self.tenant_id))
+            .map_err(|e| e.to_string())?
+        {
+            Some(e) => String::from_utf8(e.value)
+                .map_err(|err| format!("invalid UTF-8 shard0 lease addr: {err}"))?,
+            None => String::new(),
+        };
+        Ok(Some((addr, rec.lease_epoch, rec.lease_until_ms)))
+    }
+
+    fn next_cluster_epoch(&self) -> Result<u64, String> {
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let key = epoch_seq_key(&self.tenant_id);
+        for _ in 0..32 {
+            let current = cnode.kv_get(&key).map_err(|e| e.to_string())?;
+            let (compares, next_val) = match &current {
+                None => (vec![KvCompare::NotExists(key.clone())], 1u64),
+                Some(entry) => {
+                    if entry.value.len() != 8 {
+                        return Err(format!(
+                            "invalid epoch_seq length: {} bytes (expected 8)",
+                            entry.value.len()
+                        ));
+                    }
+                    let prev = u64::from_le_bytes(entry.value[..8].try_into().unwrap());
+                    let next = prev.max(entry.version).saturating_add(1).max(1);
+                    (
+                        vec![KvCompare::VersionEq {
+                            key: key.clone(),
+                            version: entry.version,
+                        }],
+                        next,
+                    )
+                }
+            };
+            match cnode.propose(&CnodeCommand::KvTxn {
+                compares,
+                ops: vec![KvOp::Put {
+                    key: key.clone(),
+                    value: next_val.to_le_bytes().to_vec(),
+                    lease_key: None,
+                }],
+            }) {
+                Ok(_) => return Ok(next_val),
+                Err(e) if is_cnode_cas_rejection(&e) => continue,
+                Err(e) => return Err(format!("next_cluster_epoch transport error: {e}")),
+            }
+        }
+        Err("next_cluster_epoch exceeded CAS retry budget".to_string())
+    }
 }
 
 /// Shared read-only lease state published by [`HostLeaseManager`] to lanes.
+///
+/// `host_lease_epoch` tracks the `cnode` host session lease epoch verified by
+/// [`HostLeaseManager`]'s renewal loop. `fencing_epoch` tracks the highest
+/// cluster-wide fencing epoch observed or minted by this node (e.g. via
+/// [`ClusterMetaStore::next_cluster_epoch`] during failover) so advancing the
+/// fencing epoch never triggers false lease-loss self-invalidation.
 ///
 /// Fencing invariant: once `lease_lost` latches `true` (on renewal failure,
 /// expiry, unexpected epoch change, or explicit invalidation), it NEVER reverts
@@ -694,6 +971,7 @@ impl ClusterMetaStore for RealClusterStore {
 /// Callers must drop and re-claim shards through a fresh [`HostLeaseManager`].
 pub struct LeaseStatus {
     pub host_lease_epoch: AtomicU64,
+    pub fencing_epoch: AtomicU64,
     pub is_lease_valid: AtomicBool,
     pub lease_expires_at_ms: AtomicU64,
     pub lease_lost: AtomicBool,
@@ -703,14 +981,28 @@ impl LeaseStatus {
     pub fn new(epoch: u64, expires_at_ms: u64, valid: bool) -> Self {
         Self {
             host_lease_epoch: AtomicU64::new(epoch),
+            fencing_epoch: AtomicU64::new(epoch),
             is_lease_valid: AtomicBool::new(valid),
             lease_expires_at_ms: AtomicU64::new(expires_at_ms),
             lease_lost: AtomicBool::new(!valid),
         }
     }
 
+    /// Return the `cnode` host session lease epoch.
     pub fn epoch(&self) -> u64 {
         self.host_lease_epoch.load(Ordering::Acquire)
+    }
+
+    /// Return the highest cluster-wide fencing epoch minted/observed by this node.
+    pub fn fencing_epoch(&self) -> u64 {
+        self.fencing_epoch.load(Ordering::Acquire)
+    }
+
+    /// Monotonically advance `fencing_epoch` via `fetch_max`.
+    /// Does NOT touch `host_lease_epoch` and NEVER reverts `lease_lost`.
+    pub fn advance_epoch(&self, new_epoch: u64) -> u64 {
+        let prev = self.fencing_epoch.fetch_max(new_epoch, Ordering::AcqRel);
+        prev.max(new_epoch)
     }
 
     /// Return `true` if this lease has permanently lost validity.

@@ -359,7 +359,7 @@ fn round_trip_all_15_rpcs() {
             route_epoch: initial_epoch,
             cf_id: 0,
             prefix_len: 2,
-            start_key: vec![],
+            start_key: b"a".to_vec(),
             limit: 10,
         },
     ) {
@@ -851,8 +851,15 @@ fn live_split_rejects_stale_parent_and_routes_children() {
         },
     ) {
         RpcResponse::ScanRange { pairs, .. } => {
-            assert_eq!(pairs.len(), 1);
-            assert_eq!(pairs[0].key, b"a1");
+            assert!(
+                pairs.iter().any(|p| p.key == b"a1"),
+                "expected a1 in left child, got {:?}",
+                pairs.iter().map(|p| &p.key).collect::<Vec<_>>()
+            );
+            assert!(
+                pairs.iter().all(|p| p.key.as_slice() < b"m".as_slice()),
+                "left child must only contain keys < b\"m\""
+            );
         }
         other => panic!("unexpected left scan: {other:?}"),
     }

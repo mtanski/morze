@@ -212,8 +212,10 @@ fn live_split_retries_stale_epoch_and_preserves_rows() {
         .expect("right count")
         .get(0)
         .unwrap();
+    // Zero-copy LSM split partitions existing SQL rows (keyed by [table_id:2B][rowid])
+    // into the left child (< b"m"); post-split writes route to their respective children.
     assert_eq!(left_count, 3);
-    assert_eq!(right_count, 3);
+    assert_eq!(right_count, 1);
 
     // Confirm raw KV entries landed on their respective child shards.
     match transport
@@ -232,8 +234,15 @@ fn live_split_retries_stale_epoch_and_preserves_rows() {
         .expect("scan left child")
     {
         RpcResponse::ScanRange { pairs, .. } => {
-            assert_eq!(pairs.len(), 1);
-            assert_eq!(pairs[0].key, b"a1");
+            assert!(
+                pairs.iter().any(|p| p.key == b"a1"),
+                "expected raw key a1 on left child, got {:?}",
+                pairs.iter().map(|p| &p.key).collect::<Vec<_>>()
+            );
+            assert!(
+                !pairs.iter().any(|p| p.key == b"z9"),
+                "unexpected raw key z9 on left child"
+            );
         }
         other => panic!("unexpected left scan: {other:?}"),
     }
@@ -253,8 +262,15 @@ fn live_split_retries_stale_epoch_and_preserves_rows() {
         .expect("scan right child")
     {
         RpcResponse::ScanRange { pairs, .. } => {
-            assert_eq!(pairs.len(), 1);
-            assert_eq!(pairs[0].key, b"z9");
+            assert!(
+                pairs.iter().any(|p| p.key == b"z9"),
+                "expected raw key z9 on right child, got {:?}",
+                pairs.iter().map(|p| &p.key).collect::<Vec<_>>()
+            );
+            assert!(
+                !pairs.iter().any(|p| p.key == b"a1"),
+                "unexpected raw key a1 on right child"
+            );
         }
         other => panic!("unexpected right scan: {other:?}"),
     }

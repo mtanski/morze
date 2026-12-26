@@ -218,7 +218,8 @@ fn fan_out_partitions_across_split_shards() {
         .map(|r| r.get::<String>(0).unwrap())
         .collect();
     assert_eq!(left_names, vec!["shared", "left-only"]);
-    assert_eq!(right_names, vec!["shared", "right-only"]);
+    // Zero-copy LSM split places pre-split key [table_id:2B][rowid] (< b"m") in left only.
+    assert_eq!(right_names, vec!["right-only"]);
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use morze_lsm::{LsmConfig, LsmEngine};
+use morze_lsm::{LsmConfig, LsmEngine, LsmManifest};
 use turso_core::{
     Connection, CursorTrait, Database, DatabaseOpts, LimboError, MemoryIO, OpenOptions, Pager,
     Result, RowStorageEngine, SavepointAction, SqliteDialect,
@@ -20,7 +20,7 @@ use crate::store::{
     InMemoryWalSink, SstChunkStore, WalSink,
 };
 use crate::wal::{
-    encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary, RESP_EXEC,
+    encode_batch, replay_frames_into_lsm_with_dedupe, DedupeEntry, ReplaySummary, WalOp, RESP_EXEC,
 };
 
 const COUNT_BATCH_SIZE: usize = 64;
@@ -68,6 +68,7 @@ pub struct EngineState {
     pub(crate) lsm: LsmEngine,
     pub(crate) overlay: TxnOverlay,
     pub(crate) bindings: BTreeMap<i64, TableBinding>,
+    pub(crate) cf_memtable_bytes: BTreeMap<u32, usize>,
     pub(crate) next_tx_seq: u64,
     pub(crate) pending_flags: u16,
     pub(crate) pending_response_kind: u8,
@@ -83,6 +84,7 @@ impl EngineState {
             lsm: LsmEngine::new(config),
             overlay: TxnOverlay::new(),
             bindings: BTreeMap::new(),
+            cf_memtable_bytes: BTreeMap::new(),
             next_tx_seq: 1,
             pending_flags: 0,
             pending_response_kind: RESP_EXEC,
@@ -654,6 +656,7 @@ impl EngineState {
 
     pub(crate) fn commit_with_sink(&mut self, wal_sink: &dyn WalSink) -> Result<()> {
         if self.overlay.is_empty() && self.pending_flags == 0 && self.pending_request_id == 0 {
+            self.pending_response_kind = RESP_EXEC;
             self.pending_rows_affected = 0;
             return Ok(());
         }
@@ -674,6 +677,21 @@ impl EngineState {
             .append(&frame)
             .map_err(LimboError::InternalError)?;
         TxnOverlay::apply_to_lsm(&batch, &mut self.lsm);
+        for op in &batch.ops {
+            match op {
+                WalOp::Put { cf_id, key, val } => {
+                    let entry = self.cf_memtable_bytes.entry(*cf_id).or_insert(0);
+                    *entry = entry.saturating_add(key.len()).saturating_add(val.len());
+                }
+                WalOp::Delete { cf_id, key } => {
+                    let entry = self.cf_memtable_bytes.entry(*cf_id).or_insert(0);
+                    *entry = entry.saturating_add(key.len());
+                }
+                WalOp::DropCf { cf_id } => {
+                    self.cf_memtable_bytes.remove(cf_id);
+                }
+            }
+        }
         self.overlay.clear();
         self.pending_flags = 0;
         self.pending_response_kind = RESP_EXEC;
@@ -708,6 +726,11 @@ impl EngineState {
         .map_err(|e| LimboError::InternalError(e.to_string()))?;
         if summary.last_tx_seq >= self.next_tx_seq {
             self.next_tx_seq = summary.last_tx_seq.saturating_add(1);
+        }
+        if summary.frames_replayed > 0 {
+            let replayed_bytes: usize = frames.iter().map(|f| f.len()).sum();
+            let entry = self.cf_memtable_bytes.entry(0).or_insert(0);
+            *entry = entry.saturating_add(replayed_bytes);
         }
         self.bump_epoch();
         Ok((summary, dedupe))
@@ -1061,6 +1084,99 @@ impl LaneRowEngine {
     pub fn manifest_bytes(&self) -> Result<Vec<u8>> {
         self.state.with_state(|s| s.lsm.manifest().encode())
     }
+
+    pub fn with_lsm<R>(&self, f: impl FnOnce(&LsmEngine) -> R) -> Result<R> {
+        self.state.with_state(|s| f(&s.lsm))
+    }
+
+    pub fn with_lsm_mut<R>(&self, f: impl FnOnce(&mut LsmEngine) -> R) -> Result<R> {
+        self.state.with_state_mut(|s| {
+            let out = f(&mut s.lsm);
+            s.bump_epoch();
+            out
+        })
+    }
+
+    /// Borrow the underlying `LsmEngine` mutably for read-only cache/cursor
+    /// operations without bumping `mutation_epoch`.
+    pub fn with_lsm_mut_no_bump<R>(&self, f: impl FnOnce(&mut LsmEngine) -> R) -> Result<R> {
+        self.state.with_state_mut(|s| f(&mut s.lsm))
+    }
+
+    pub fn install_manifest(&self, manifest: LsmManifest) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            let cfg = s.lsm.config().clone();
+            s.lsm = LsmEngine::open(cfg, manifest);
+            s.overlay.clear();
+            s.cf_memtable_bytes.clear();
+            s.pending_flags = 0;
+            s.pending_response_kind = RESP_EXEC;
+            s.pending_request_id = 0;
+            s.pending_rows_affected = 0;
+            s.bump_epoch();
+        })
+    }
+
+    /// Estimated bytes written to active/frozen memtables since the last
+    /// manifest install. (`morze_lsm::LsmEngine` does not expose per-CF
+    /// memtable byte counters directly, so this is tracked per CF in
+    /// `EngineState`.)
+    pub fn lsm_memtable_bytes(&self) -> Result<usize> {
+        self.state
+            .with_state(|s| s.cf_memtable_bytes.values().copied().fold(0usize, usize::saturating_add))
+    }
+
+    pub fn stage_system_put(&self, cf_id: u32, key: Vec<u8>, val: Vec<u8>) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.overlay.put(cf_id, key, val);
+            s.bump_epoch();
+        })
+    }
+
+    pub fn stage_system_delete(&self, cf_id: u32, key: Vec<u8>) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.overlay.delete(cf_id, key);
+            s.bump_epoch();
+        })
+    }
+
+    pub fn drop_cf_in_overlay(&self, cf_id: u32) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.overlay.drop_cf(cf_id);
+            s.bump_epoch();
+        })
+    }
+
+    pub fn clear_bindings(&self) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.bindings.clear();
+        })
+    }
+
+    pub fn next_tx_seq(&self) -> Result<u64> {
+        self.state.with_state(|s| s.next_tx_seq)
+    }
+
+    pub fn set_next_tx_seq(&self, seq: u64) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.next_tx_seq = seq;
+        })
+    }
+
+    pub fn drain_overlay_is_empty(&self) -> Result<bool> {
+        self.state.with_state(|s| s.overlay.is_empty())
+    }
+
+    pub fn dirty_cf_ids(&self) -> Result<Vec<u32>> {
+        self.state
+            .with_state(|s| s.cf_memtable_bytes.keys().copied().collect())
+    }
+
+    pub fn reset_cf_memtable_bytes(&self, cf_id: u32) -> Result<()> {
+        self.state.with_state_mut(|s| {
+            s.cf_memtable_bytes.remove(&cf_id);
+        })
+    }
 }
 
 impl RowStorageEngine for LaneRowEngine {
@@ -1109,6 +1225,121 @@ pub fn set_max_vm_steps(conn: &Connection, max_vm_steps: Option<u64>) {
     match max_vm_steps {
         Some(limit) if limit > 0 => conn.set_progress_handler(limit, Some(Box::new(|| true))),
         _ => conn.set_progress_handler(0, None),
+    }
+}
+
+/// Convenience handle bundling an in-memory `sqlite_schema` `Database` with a
+/// lock-free single-lane [`LaneRowEngine`].
+///
+/// # Safety
+/// Must be created, used, and dropped on a single owning lane thread.
+pub struct LaneDbHandle {
+    pub db: Arc<Database>,
+    pub conn: Arc<Connection>,
+    pub engine: Arc<LaneRowEngine>,
+    pub chunk_store: Arc<dyn SstChunkStore>,
+    pub wal_sink: Arc<dyn WalSink>,
+}
+
+impl LaneDbHandle {
+    /// Open a new single-lane [`LaneDbHandle`] with explicit `LsmConfig`,
+    /// `SstChunkStore`, and `WalSink`.
+    ///
+    /// # Safety
+    /// Caller MUST keep this handle and every object derived from it strictly
+    /// on a single owning lane thread.
+    pub unsafe fn open(
+        config: LsmConfig,
+        chunk_store: Arc<dyn SstChunkStore>,
+        wal_sink: Arc<dyn WalSink>,
+    ) -> Result<Self> {
+        Self::open_with_opts(config, DatabaseOpts::default(), chunk_store, wal_sink)
+    }
+
+    /// Open a new single-lane [`LaneDbHandle`] with explicit `DatabaseOpts`.
+    ///
+    /// # Safety
+    /// Caller MUST keep this handle and every object derived from it strictly
+    /// on a single owning lane thread.
+    pub unsafe fn open_with_opts(
+        config: LsmConfig,
+        opts: DatabaseOpts,
+        chunk_store: Arc<dyn SstChunkStore>,
+        wal_sink: Arc<dyn WalSink>,
+    ) -> Result<Self> {
+        let engine = Arc::new(LaneRowEngine::new(
+            config,
+            chunk_store.clone(),
+            wal_sink.clone(),
+        ));
+        let io = Arc::new(MemoryIO::new());
+        let options = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(opts);
+        let db = Database::open_with_row_engine(io, ":memory:", options, engine.clone())?;
+        let conn = db.connect()?;
+        engine.set_pager(conn.get_pager());
+        Ok(Self {
+            db,
+            conn,
+            engine,
+            chunk_store,
+            wal_sink,
+        })
+    }
+
+    /// Open an in-memory single-lane [`LaneDbHandle`] using default config and
+    /// in-memory chunk store / WAL sink.
+    ///
+    /// # Safety
+    /// Caller MUST keep this handle and every object derived from it strictly
+    /// on a single owning lane thread.
+    pub unsafe fn open_in_memory() -> Result<Self> {
+        Self::open(
+            LsmConfig::default(),
+            Arc::new(InMemoryChunkStore::new()),
+            Arc::new(InMemoryWalSink::new()),
+        )
+    }
+
+    /// Install or clear a cooperative VDBE step budget for queries on this handle.
+    pub fn set_max_vm_steps(&self, max_vm_steps: Option<u64>) {
+        set_max_vm_steps(&self.conn, max_vm_steps);
+    }
+
+    pub fn execute(&self, sql: &str) -> Result<()> {
+        let mut runner = self.conn.query_runner(sql.as_bytes());
+        while let Some(res) = runner.next() {
+            if let Some(mut stmt) = res? {
+                stmt.run_ignore_rows()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn query_rows(&self, sql: &str) -> Result<Vec<Vec<turso_core::Value>>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect());
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Execute a query and return `(column_names, rows)`.
+    pub fn query_rows_with_columns(
+        &self,
+        sql: &str,
+    ) -> Result<(Vec<String>, Vec<Vec<turso_core::Value>>)> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let cols: Vec<String> = (0..stmt.num_columns())
+            .map(|i| stmt.get_column_name(i).into_owned())
+            .collect();
+        let mut rows = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect());
+            Ok(())
+        })?;
+        Ok((cols, rows))
     }
 }
 
@@ -1301,5 +1532,193 @@ mod tests {
         assert_eq!(dedupe.len(), 1);
         assert_eq!(dedupe[0].request_id, 777);
         assert_eq!(dedupe[0].rows_affected, 128);
+    }
+
+    struct ToggleWalSink {
+        fail: std::sync::atomic::AtomicBool,
+        frames: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl ToggleWalSink {
+        fn new() -> Self {
+            Self {
+                fail: std::sync::atomic::AtomicBool::new(false),
+                frames: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl WalSink for ToggleWalSink {
+        fn append(&self, frame: &[u8]) -> std::result::Result<(), String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("injected wal append failure".to_string());
+            }
+            self.frames.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lane_db_handle_wal_failure_rolls_back_overlay_and_schema() {
+        let store = Arc::new(InMemoryChunkStore::new());
+        let wal = Arc::new(ToggleWalSink::new());
+        // SAFETY: Strictly single-threaded test.
+        let handle = unsafe { LaneDbHandle::open(LsmConfig::default(), store, wal.clone()) }.unwrap();
+
+        handle
+            .execute("CREATE TABLE keep(id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        handle
+            .execute("INSERT INTO keep VALUES (1, 'ok');")
+            .unwrap();
+        let seq_before_fail = handle.engine.next_tx_seq().unwrap();
+        let bytes_before_fail = handle.engine.lsm_memtable_bytes().unwrap();
+
+        // Inject WAL failure during a transaction with DDL + DML.
+        wal.set_fail(true);
+        handle
+            .execute("BEGIN; CREATE TABLE doomed(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO doomed VALUES (1, 'bad');")
+            .unwrap();
+        let err = handle.execute("COMMIT;").expect_err("COMMIT must fail on WAL error");
+        assert!(
+            err.to_string().contains("injected wal append failure"),
+            "unexpected error: {err}"
+        );
+        // Commit failure is non-destructive and retryable: LSM / tx_seq / memtable bytes
+        // are unchanged, and overlay stays staged until retry or explicit ROLLBACK.
+        assert!(!handle.engine.drain_overlay_is_empty().unwrap());
+        assert_eq!(handle.engine.next_tx_seq().unwrap(), seq_before_fail);
+        assert_eq!(handle.engine.lsm_memtable_bytes().unwrap(), bytes_before_fail);
+
+        // turso_core already exits the SQL transaction on COMMIT failure, so SQL
+        // ROLLBACK reports no active transaction; callers explicitly roll back the
+        // row engine overlay (which stays preserved on commit error for retry).
+        assert!(handle.execute("ROLLBACK;").is_err());
+        handle.engine.rollback().unwrap();
+        assert!(handle.engine.drain_overlay_is_empty().unwrap());
+        let tables = handle
+            .query_rows("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;")
+            .unwrap();
+        let table_names: Vec<String> = tables
+            .iter()
+            .map(|r| r[0].to_text().unwrap().to_string())
+            .collect();
+        assert_eq!(table_names, vec!["keep".to_string()]);
+        assert!(handle.query_rows("SELECT * FROM doomed;").is_err());
+
+        // Subsequent commit succeeds cleanly without leaking anything from `doomed`.
+        wal.set_fail(false);
+        handle
+            .execute("CREATE TABLE after_fail(id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        handle
+            .execute("INSERT INTO after_fail VALUES (2, 'good');")
+            .unwrap();
+        let rows = handle.query_rows("SELECT id, v FROM keep;").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_int(), Some(1));
+        assert_eq!(rows[0][1].to_text(), Some("ok"));
+        let rows2 = handle.query_rows("SELECT id, v FROM after_fail;").unwrap();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0][0].as_int(), Some(2));
+        assert_eq!(rows2[0][1].to_text(), Some("good"));
+    }
+
+    #[test]
+    fn lane_db_handle_system_put_drop_cf_install_manifest_and_replay() {
+        let store = Arc::new(InMemoryChunkStore::new());
+        let wal = Arc::new(InMemoryWalSink::new());
+        // SAFETY: Strictly single-threaded test.
+        let handle =
+            unsafe { LaneDbHandle::open(LsmConfig::default(), store.clone(), wal.clone()) }.unwrap();
+
+        handle.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+        // Stage system KV + DropCf(7) in the same overlay as DML.
+        handle
+            .engine
+            .with_lsm_mut(|lsm| {
+                lsm.put_cf(7, b"old_cf_key".to_vec(), b"old_cf_val".to_vec(), 1);
+            })
+            .unwrap();
+        handle
+            .engine
+            .stage_system_put(0, b"__sys/k1".to_vec(), b"v1".to_vec())
+            .unwrap();
+        handle
+            .engine
+            .stage_system_put(0, b"__sys/tmp".to_vec(), b"gone".to_vec())
+            .unwrap();
+        handle
+            .engine
+            .stage_system_delete(0, b"__sys/tmp".to_vec())
+            .unwrap();
+        handle.engine.drop_cf_in_overlay(7).unwrap();
+        assert!(!handle.engine.drain_overlay_is_empty().unwrap());
+
+        handle.execute("INSERT INTO t VALUES (10, 'hello');").unwrap();
+        assert!(handle.engine.drain_overlay_is_empty().unwrap());
+        assert!(handle.engine.lsm_memtable_bytes().unwrap() > 0);
+
+        let (cols, rows) = handle
+            .query_rows_with_columns("SELECT id, v FROM t;")
+            .unwrap();
+        assert_eq!(cols, vec!["id".to_string(), "v".to_string()]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_int(), Some(10));
+
+        // Verify system put applied and CF 7 was dropped.
+        let sys_val = handle
+            .engine
+            .with_lsm_mut(|lsm| lsm.get_cf(0, b"__sys/k1"))
+            .unwrap();
+        assert!(matches!(sys_val, morze_lsm::LsmGet::Hit(Some(ref v)) if v == b"v1"));
+        let cf7_val = handle
+            .engine
+            .with_lsm_mut(|lsm| lsm.get_cf(7, b"old_cf_key"))
+            .unwrap();
+        assert!(matches!(cf7_val, morze_lsm::LsmGet::Hit(None)));
+
+        // Replay WAL frames into a fresh LaneDbHandle.
+        let frames = wal.snapshot_frames();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let has_drop_cf = frames.iter().any(|f| {
+            crate::wal::decode_batch(f)
+                .map(|b| b.ops.iter().any(|op| matches!(op, WalOp::DropCf { cf_id: 7 })))
+                .unwrap_or(false)
+        });
+        assert!(has_drop_cf, "expected WalOp::DropCf {{ cf_id: 7 }} in WAL");
+
+        // SAFETY: Strictly single-threaded test.
+        let replayed = unsafe { LaneDbHandle::open_in_memory() }.unwrap();
+        let summary = replayed.engine.replay_wal(&refs, 0, true).unwrap();
+        assert_eq!(summary.frames_replayed, frames.len());
+        let replayed_sys = replayed
+            .engine
+            .with_lsm_mut(|lsm| lsm.get_cf(0, b"__sys/k1"))
+            .unwrap();
+        assert!(matches!(replayed_sys, morze_lsm::LsmGet::Hit(Some(ref v)) if v == b"v1"));
+
+        // install_manifest replaces LsmEngine, preserves config, clears overlay & memtable bytes.
+        let cfg_before = handle.engine.with_lsm(|lsm| lsm.config().max_cached_blocks).unwrap();
+        handle
+            .engine
+            .stage_system_put(0, b"__sys/pending".to_vec(), b"drop_me".to_vec())
+            .unwrap();
+        let fresh_manifest = LsmManifest::new(handle.engine.with_lsm(|lsm| lsm.config().num_levels).unwrap());
+        handle.engine.install_manifest(fresh_manifest).unwrap();
+        assert!(handle.engine.drain_overlay_is_empty().unwrap());
+        assert_eq!(handle.engine.lsm_memtable_bytes().unwrap(), 0);
+        let cfg_after = handle.engine.with_lsm(|lsm| lsm.config().max_cached_blocks).unwrap();
+        assert_eq!(cfg_before, cfg_after);
+
+        handle.engine.clear_bindings().unwrap();
+        handle.engine.set_next_tx_seq(42).unwrap();
+        assert_eq!(handle.engine.next_tx_seq().unwrap(), 42);
+        handle.set_max_vm_steps(Some(100_000));
+        handle.set_max_vm_steps(None);
     }
 }

@@ -49,12 +49,6 @@ pub fn temp_pins_chunk_id(tenant_id: &str, node_id: u64) -> u128 {
         | (node_id as u128)
 }
 
-#[derive(serde::Deserialize)]
-struct ShardSnapshotWalIds {
-    #[serde(default)]
-    wal_frame_chunk_ids: Vec<u128>,
-}
-
 struct ConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ConnGuard {
@@ -153,6 +147,7 @@ impl MdnodeServer {
                     default_per_lane: cfg.metrics_per_lane,
                     log_control: Some(Arc::clone(&log_control)),
                     debug_logs_fn: Some(debug_fn),
+                    debug_trace_fn: None,
                 },
             )
             .map_err(|e| format!("failed to start metrics server on {bind_addr}: {e}"))?;
@@ -171,20 +166,33 @@ impl MdnodeServer {
         )?;
         let lease_status = Arc::clone(lease_mgr.status());
 
-        // Load or initialize Shard 0 metadata.
+        // Load or initialize Shard 0 metadata and enforce leader lease on MZR2 writes.
         let shard_zero = ShardZero::load_or_new(cluster_store.as_ref())?.with_node_id(cfg.node_id);
-        if shard_zero.get_shard(1).is_none() {
-            shard_zero.ensure_shard(
-                1,
-                1,
+        shard_zero.require_leader_lease(true);
+        let won_shard0_lease = shard_zero
+            .try_acquire_shard0_lease(
+                cluster_store.as_ref(),
                 cfg.node_id,
                 &local_addr.to_string(),
-                lease_status.epoch(),
-            );
-            shard_zero.set_owner_lane(1, (1usize % cfg.lanes.max(1)) as u16);
-            if shard_zero.save_snapshot(cluster_store.as_ref()).is_err() {
-                let _ = shard_zero.reload_from_store(cluster_store.as_ref());
+                cfg.lease_ttl_ms,
+            )
+            .is_ok();
+        if won_shard0_lease {
+            if shard_zero.get_shard(1).is_none() {
+                shard_zero.ensure_shard(
+                    1,
+                    1,
+                    cfg.node_id,
+                    &local_addr.to_string(),
+                    lease_status.epoch(),
+                );
+                shard_zero.set_owner_lane(1, (1usize % cfg.lanes.max(1)) as u16);
+                if shard_zero.save_snapshot(cluster_store.as_ref()).is_err() {
+                    let _ = shard_zero.reload_from_store(cluster_store.as_ref());
+                }
             }
+        } else {
+            let _ = shard_zero.reload_from_store(cluster_store.as_ref());
         }
 
         let stopping = Arc::new(AtomicBool::new(false));
@@ -265,6 +273,7 @@ impl MdnodeServer {
         let bg_shutdown_errors = Arc::clone(&shutdown_errors);
         let bg_store = Arc::clone(&cluster_store);
         let bg_grace_ms = cfg.manifest_gc_grace_ms;
+        let bg_lease_ttl_ms = cfg.lease_ttl_ms;
         let bg_node_id = cfg.node_id;
         let bg_addr = local_addr.to_string();
         let bg_lanes = cfg.lanes;
@@ -285,10 +294,26 @@ impl MdnodeServer {
                 let mut pins_dirty = false;
                 let mut shard_zero_dirty = false;
                 let mut last_failover_check = Instant::now();
+                let renew_interval = Duration::from_millis((bg_lease_ttl_ms / 3).clamp(50, 5_000));
+                let mut last_s0_lease_renew = Instant::now();
 
                 while !bg_stop.load(Ordering::Acquire) {
                     let mut did_work = false;
                     let ts_us = bg_start.elapsed().as_micros() as u64;
+                    if bg_lease.is_valid() && last_s0_lease_renew.elapsed() >= renew_interval {
+                        last_s0_lease_renew = Instant::now();
+                        match bg_s0.try_acquire_shard0_lease(
+                            bg_store.as_ref(),
+                            bg_node_id,
+                            &bg_addr,
+                            bg_lease_ttl_ms,
+                        ) {
+                            Ok(_) => {}
+                            Err(_) => {
+                                bg_s0.clear_leader_lease();
+                            }
+                        }
+                    }
                     for cons in &mut bg_consumers {
                         while let Ok(job) = cons.pop() {
                             if matches!(job, BgJob::ShardFlushed { .. }) {
@@ -310,7 +335,9 @@ impl MdnodeServer {
                         }
                     }
                     if shard_zero_dirty {
-                        if bg_s0.save_snapshot(bg_store.as_ref()).is_ok() {
+                        if bg_s0.leader_lease_epoch().is_some()
+                            && bg_s0.save_snapshot(bg_store.as_ref()).is_ok()
+                        {
                             shard_zero_dirty = false;
                         } else if matches!(bg_s0.reload_from_store(bg_store.as_ref()), Ok(true)) {
                             shard_zero_dirty = false;
@@ -340,6 +367,7 @@ impl MdnodeServer {
                             bg_node_id,
                             &bg_addr,
                             bg_lanes,
+                            bg_lease_ttl_ms,
                             bg_store.as_ref(),
                             &bg_s0,
                             &bg_lease,
@@ -574,6 +602,7 @@ impl MdnodeServer {
             self.cfg.node_id,
             &self.local_addr.to_string(),
             self.cfg.lanes,
+            self.cfg.lease_ttl_ms,
             self.cluster_store.as_ref(),
             &self.shard_zero,
             &self.lease_status,
@@ -601,19 +630,23 @@ impl MdnodeServer {
         if let Some(mut ms) = self.metrics_server.take() {
             ms.shutdown();
         }
-        if let Err(e) = self.shard_zero.save_snapshot(self.cluster_store.as_ref()) {
-            self.shutdown_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(ref mut logger) = self.lifecycle_logger {
-                logger.error(
-                    0,
-                    TAG_LIFECYCLE,
-                    0,
-                    0,
-                    ErrorCode::IoError as i64,
-                    0,
-                    &format!("shutdown save_snapshot failed: {e}"),
-                );
+        if let Some(s0_epoch) = self.shard_zero.leader_lease_epoch() {
+            if let Err(e) = self.shard_zero.save_snapshot(self.cluster_store.as_ref()) {
+                self.shutdown_errors.fetch_add(1, Ordering::Relaxed);
+                if let Some(ref mut logger) = self.lifecycle_logger {
+                    logger.error(
+                        0,
+                        TAG_LIFECYCLE,
+                        0,
+                        0,
+                        ErrorCode::IoError as i64,
+                        0,
+                        &format!("shutdown save_snapshot failed: {e}"),
+                    );
+                }
             }
+            let _ = self.cluster_store.release_shard0_lease(s0_epoch);
+            self.shard_zero.clear_leader_lease();
         }
         if let Some(mut lm) = self.lease_mgr.take() {
             lm.shutdown();
@@ -635,6 +668,7 @@ fn reconcile_dead_leases_with(
     my_id: u64,
     my_addr: &str,
     lanes: usize,
+    lease_ttl_ms: u64,
     cluster_store: &dyn ClusterMetaStore,
     shard_zero: &ShardZero,
     lease_status: &LeaseStatus,
@@ -642,96 +676,160 @@ fn reconcile_dead_leases_with(
     if !lease_status.is_valid() {
         return Err("cannot reconcile dead leases: local host lease invalid".to_string());
     }
-    shard_zero.reload_from_store(cluster_store)?;
-    let now = now_ms();
-    let active_leases = cluster_store.list_leases(now)?;
-    let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
-
-    let my_epoch = lease_status.epoch();
     let lane_count = lanes.max(1);
+    let mut last_err = None;
 
-    let all_shards: Vec<ShardRecord> = shard_zero
-        .all_shard_ids()
-        .into_iter()
-        .filter_map(|sid| shard_zero.get_shard(sid))
-        .collect();
-
-    let mut dead_nodes = BTreeSet::new();
-    for rec in &all_shards {
-        if rec.state != "split"
-            && rec.owner_node_id != my_id
-            && !live_nodes.contains(&rec.owner_node_id)
-        {
-            dead_nodes.insert(rec.owner_node_id);
+    'retry: for _attempt in 0..4 {
+        if !lease_status.is_valid() {
+            return Err("cannot reconcile dead leases: local host lease invalid".to_string());
         }
-    }
+        shard_zero.reload_from_store(cluster_store)?;
+        let now = now_ms();
+        let active_leases = cluster_store.list_leases(now)?;
+        let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
 
-    let mut claimed_all = Vec::new();
-    for dead_id in dead_nodes {
-        // Fence stale writers by sealing all active manifest, log, and WAL
-        // frame chunks of the dead owner's shards BEFORE claiming ownership.
-        for rec in all_shards
-            .iter()
-            .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
-        {
-            for &cid in &[rec.manifest_chunk_id, rec.log_manifest_chunk_id] {
-                if cid == 0 {
-                    continue;
+        let mut claim_epoch = lease_status.fencing_epoch().max(lease_status.epoch());
+
+        let all_shards: Vec<ShardRecord> = shard_zero
+            .all_shard_ids()
+            .into_iter()
+            .filter_map(|sid| shard_zero.get_shard(sid))
+            .collect();
+
+        let mut dead_nodes = BTreeSet::new();
+        for rec in &all_shards {
+            if rec.state != "split"
+                && rec.owner_node_id != my_id
+                && !live_nodes.contains(&rec.owner_node_id)
+            {
+                dead_nodes.insert(rec.owner_node_id);
+            }
+        }
+        if dead_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if shard_zero.leader_lease_epoch().is_none() {
+            shard_zero.try_acquire_shard0_lease(cluster_store, my_id, my_addr, lease_ttl_ms)?;
+        }
+
+        let mut claimed_all = Vec::new();
+        for dead_id in dead_nodes {
+            let max_dead_shard_epoch = all_shards
+                .iter()
+                .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
+                .map(|r| r.host_lease_epoch)
+                .max()
+                .unwrap_or(0);
+
+            if claim_epoch <= max_dead_shard_epoch {
+                for _ in 0..16 {
+                    let minted = cluster_store.next_cluster_epoch()?;
+                    claim_epoch = claim_epoch.max(minted);
+                    if claim_epoch > max_dead_shard_epoch {
+                        break;
+                    }
                 }
-                if let Err(e) = cluster_store.seal_chunk_opt(cid, my_epoch) {
+                if claim_epoch <= max_dead_shard_epoch {
                     return Err(format!(
-                        "failed to seal chunk {cid:#x} for dead node {dead_id} shard {}: {e}",
-                        rec.shard_id
+                        "failed to mint fencing epoch > {max_dead_shard_epoch} for dead node {dead_id}"
                     ));
                 }
+                if lease_status.was_lost() {
+                    return Err(
+                        "cannot reconcile dead leases: local host lease lost while minting epoch"
+                            .to_string(),
+                    );
+                }
+                lease_status.advance_epoch(claim_epoch);
             }
-            if rec.manifest_chunk_id != 0 {
-                match cluster_store.get_chunk(rec.manifest_chunk_id) {
-                    Ok(Some(bytes)) => {
-                        if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
-                            for wal_cid in snap.wal_frame_chunk_ids {
-                                if wal_cid == 0 {
+
+            // Fence stale writers by sealing all active manifest, log manifest,
+            // and active/unsealed morze-log segment chunks BEFORE claiming ownership.
+            for rec in all_shards
+                .iter()
+                .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
+            {
+                let lm_cid = if rec.log_manifest_chunk_id != 0 {
+                    rec.log_manifest_chunk_id
+                } else {
+                    shard_zero
+                        .log_manifest_store()
+                        .get(rec.shard_id)
+                        .map(|p| p.chunk_id)
+                        .unwrap_or(0)
+                };
+                for &cid in &[rec.manifest_chunk_id, lm_cid] {
+                    if cid == 0 {
+                        continue;
+                    }
+                    if let Err(e) = cluster_store.seal_chunk_opt(cid, claim_epoch) {
+                        return Err(format!(
+                            "failed to seal chunk {cid:#x} for dead node {dead_id} shard {}: {e}",
+                            rec.shard_id
+                        ));
+                    }
+                }
+                if lm_cid != 0 {
+                    match cluster_store.get_chunk(lm_cid) {
+                        Ok(Some(bytes)) => {
+                            let log_manifest = morze_log::decode_manifest(&bytes).map_err(|e| {
+                                format!(
+                                    "failed to decode log manifest chunk {lm_cid:#x} for dead node {dead_id} shard {}: {e}",
+                                    rec.shard_id
+                                )
+                            })?;
+                            for seg in log_manifest.segments {
+                                if seg.chunk_id == 0 {
                                     continue;
                                 }
-                                if let Err(e) = cluster_store.seal_chunk_opt(wal_cid, my_epoch) {
+                                if let Err(e) =
+                                    cluster_store.seal_chunk_opt(seg.chunk_id, claim_epoch)
+                                {
                                     return Err(format!(
-                                        "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
-                                        rec.shard_id
+                                        "failed to seal wal segment {:#x} for dead node {dead_id} shard {}: {e}",
+                                        seg.chunk_id, rec.shard_id
                                     ));
                                 }
                             }
                         }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(format!(
-                            "failed to read manifest chunk {:#x} for dead node {dead_id} shard {}: {e}",
-                            rec.manifest_chunk_id, rec.shard_id
-                        ));
+                        Ok(None) => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to read log manifest chunk {lm_cid:#x} for dead node {dead_id} shard {}: {e}",
+                                rec.shard_id
+                            ));
+                        }
                     }
                 }
             }
-        }
 
-        if !lease_status.is_valid() {
-            return Err(
-                "cannot claim orphaned shards: local host lease lost during seal".to_string(),
-            );
-        }
+            if !lease_status.is_valid() {
+                return Err(
+                    "cannot claim orphaned shards: local host lease lost during seal".to_string(),
+                );
+            }
 
-        let claimed =
-            shard_zero.claim_orphaned_shards(dead_id, my_id, my_addr, 0, my_epoch)?;
-        for mut rec in claimed {
-            let owner_lane = (rec.shard_id as usize % lane_count) as u16;
-            shard_zero.set_owner_lane(rec.shard_id, owner_lane);
-            rec.owner_lane = owner_lane;
-            claimed_all.push(rec);
+            match shard_zero.claim_orphaned_shards_durable(
+                dead_id,
+                my_id,
+                my_addr,
+                lane_count,
+                claim_epoch,
+                cluster_store,
+            ) {
+                Ok(claimed) => claimed_all.extend(claimed),
+                Err(e) if e.contains("CAS failed: lost root pointer race") => {
+                    let _ = shard_zero.reload_from_store(cluster_store);
+                    last_err = Some(e);
+                    continue 'retry;
+                }
+                Err(e) => return Err(e),
+            }
         }
+        return Ok(claimed_all);
     }
-    if !claimed_all.is_empty() {
-        shard_zero.save_snapshot(cluster_store)?;
-    }
-    Ok(claimed_all)
+    Err(last_err.unwrap_or_else(|| "shard 0 snapshot CAS failed after retries".to_string()))
 }
 
 fn load_persisted_pins(
@@ -1125,4 +1223,48 @@ fn write_frame(stream: &mut TcpStream, resp: &RpcResponse) -> io::Result<()> {
     stream.write_all(&len.to_le_bytes())?;
     stream.write_all(&bytes)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_dead_leases_aborts_on_corrupt_log_manifest() {
+        let store = InMemoryClusterStore::new();
+        let sz = ShardZero::new().with_node_id(1);
+        let dead_node_id = 10u64;
+        let my_node_id = 20u64;
+        let lm_cid = 0xDEAD_1001_u128;
+
+        store
+            .put_chunk(lm_cid, b"not-a-valid-log-manifest".to_vec())
+            .unwrap();
+        sz.ensure_shard(1, 1, dead_node_id, "127.0.0.1:9010", 1);
+        sz.log_manifest_store().put(1, lm_cid, 1);
+        sz.save_snapshot(&store).unwrap();
+
+        let my_epoch = store
+            .acquire_or_renew_lease(my_node_id, "127.0.0.1:9020", 30_000, now_ms())
+            .unwrap();
+        let lease_status = LeaseStatus::new(my_epoch, u64::MAX / 2, true);
+        let local_sz = ShardZero::load_or_new(&store).unwrap().with_node_id(my_node_id);
+
+        let err = reconcile_dead_leases_with(
+            my_node_id,
+            "127.0.0.1:9020",
+            2,
+            30_000,
+            &store,
+            &local_sz,
+            &lease_status,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("failed to decode log manifest"),
+            "unexpected err: {err}"
+        );
+        // Shard must NOT have been claimed after corrupt log manifest error.
+        assert_eq!(local_sz.get_shard(1).unwrap().owner_node_id, dead_node_id);
+    }
 }

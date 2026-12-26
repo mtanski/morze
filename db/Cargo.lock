@@ -1075,6 +1075,7 @@ version = "0.1.0"
 name = "morze-client-core"
 version = "0.1.0"
 dependencies = [
+ "laneio",
  "shinkansen",
  "thiserror",
 ]
@@ -1176,10 +1177,12 @@ name = "morze-snode-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "laneio",
  "morze-client-core",
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
+ "reactor",
  "shinkansen",
  "thiserror",
 ]
@@ -1223,6 +1226,7 @@ name = "morzedb-fsck"
 version = "0.1.0"
 dependencies = [
  "morze-cnode-proto",
+ "morze-log",
  "morze-lsm",
  "morzedb-mdnode",
  "serde",

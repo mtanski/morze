@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 morzedb-mdnode = { path = "../mdnode" }
 morze-cnode-proto.workspace = true
+morze-log.workspace = true
 morze-lsm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

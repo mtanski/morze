@@ -3,10 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use morze_lsm::LsmManifest;
+use morze_log::decode_manifest;
+use morze_lsm::{LsmManifest, ValueEntry};
+use morzedb_mdnode::meta::{
+    decode_log_manifest_pointer, decode_shard_record, decode_shared_sst_ref_record,
+    read_sst_entries, RootMetaPointer, CF_LOG_MANIFESTS, CF_SHARDS, CF_SHARED_SST_REFS,
+};
 use morzedb_mdnode::{ClusterMetaStore, ShardRecord, ShardZero, TempPinTable};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Consistency issue discovered while auditing a `morzedb` cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,140 +213,133 @@ impl OutboxBarrier {
     }
 }
 
-/// Inspect `Shard 0` JSON snapshot bytes for `sys_shards`, `sys_shared_sst_refs`,
-/// and `log_manifests` references so GC never relies solely on an in-memory `ShardZero`.
-fn parse_root_snapshot(
-    data: &[u8],
+fn read_cf_live_entries(
+    store: &dyn ClusterMetaStore,
+    manifest: &LsmManifest,
+    cf_id: u32,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, String> {
+    let mut out = BTreeMap::new();
+    let Some(levels) = manifest.cf_levels(cf_id) else {
+        return Ok(out);
+    };
+    // Iterate oldest level -> newest L0 so newer puts and tombstones win.
+    for level in levels.iter().rev() {
+        for sst in level {
+            let cid = sst.chunk_id_128();
+            let bytes = store
+                .get_chunk(cid)?
+                .ok_or_else(|| format!("missing shard 0 SST chunk {cid:#x}"))?;
+            for (k, v) in read_sst_entries(&bytes)? {
+                match v {
+                    ValueEntry::Put(val) => {
+                        out.insert(k, val);
+                    }
+                    ValueEntry::Tombstone => {
+                        out.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn validate_shard_log_manifest(
+    store: &dyn ClusterMetaStore,
+    shard_id: u64,
+    lm_chunk_id: u128,
+    validated: &mut BTreeSet<u128>,
+    referenced_chunks: &mut BTreeSet<u128>,
+    metadata_incomplete: &mut bool,
+    issues: &mut Vec<FsckIssue>,
+) {
+    if lm_chunk_id == 0 || !validated.insert(lm_chunk_id) {
+        return;
+    }
+    referenced_chunks.insert(lm_chunk_id);
+    match store.get_chunk(lm_chunk_id) {
+        Ok(Some(bytes)) => match decode_manifest(&bytes) {
+            Ok(lm) => {
+                for seg in lm.segments {
+                    if seg.chunk_id != 0 {
+                        referenced_chunks.insert(seg.chunk_id);
+                    }
+                }
+            }
+            Err(err) => {
+                *metadata_incomplete = true;
+                issues.push(FsckIssue::CorruptManifestChunk {
+                    shard_id,
+                    chunk_id: lm_chunk_id,
+                    err: format!("decode log manifest: {err}"),
+                });
+            }
+        },
+        Ok(None) => {
+            *metadata_incomplete = true;
+            issues.push(FsckIssue::MissingManifestChunk {
+                shard_id,
+                chunk_id: lm_chunk_id,
+            });
+        }
+        Err(err) => {
+            *metadata_incomplete = true;
+            issues.push(FsckIssue::CorruptManifestChunk {
+                shard_id,
+                chunk_id: lm_chunk_id,
+                err,
+            });
+        }
+    }
+}
+
+/// Inspect a binary `Shard 0` `LsmManifest` tablet for `CF_SHARDS`, `CF_SHARED_SST_REFS`,
+/// and `CF_LOG_MANIFESTS` references so GC never relies solely on an in-memory `ShardZero`.
+fn parse_binary_root_manifest(
+    store: &dyn ClusterMetaStore,
+    manifest: &LsmManifest,
     referenced_chunks: &mut BTreeSet<u128>,
     snapshot_shared_refs: &mut BTreeSet<u128>,
-    negative_shared_refs: &mut BTreeSet<u128>,
     persisted_shard_manifests: &mut BTreeSet<(u64, u128)>,
-    issues: &mut Vec<FsckIssue>,
+    persisted_log_manifests: &mut BTreeSet<(u64, u128)>,
 ) -> Result<(), String> {
-    let val: Value =
-        serde_json::from_slice(data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "shard 0 snapshot root is not a JSON object".to_string())?;
+    // Collect all SST chunks referenced by the Shard 0 manifest itself.
+    for sst in manifest.iter_all_ssts() {
+        referenced_chunks.insert(sst.chunk_id_128());
+    }
 
-    if let Some(shards_val) = obj.get("sys_shards") {
-        let shards_map = shards_val
-            .as_object()
-            .ok_or_else(|| "sys_shards is not a JSON object".to_string())?;
-        for (k, entry) in shards_map {
-            let shard_id = entry
-                .get("shard_id")
-                .and_then(Value::as_u64)
-                .or_else(|| k.parse::<u64>().ok())
-                .ok_or_else(|| format!("invalid sys_shards key '{k}'"))?;
-            if let Some(lm_cid) = parse_u128_field(entry.get("log_manifest_chunk_id")) {
-                if lm_cid != 0 {
-                    referenced_chunks.insert(lm_cid);
-                }
-            }
-            if let Some(manifest_cid) = parse_u128_field(entry.get("manifest_chunk_id")) {
-                if manifest_cid != 0 {
-                    referenced_chunks.insert(manifest_cid);
-                    persisted_shard_manifests.insert((shard_id, manifest_cid));
-                }
-            }
+    // CF 2: sys_shards.
+    for val in read_cf_live_entries(store, manifest, CF_SHARDS)?.into_values() {
+        let rec = decode_shard_record(&val)?;
+        if rec.log_manifest_chunk_id != 0 {
+            referenced_chunks.insert(rec.log_manifest_chunk_id);
+            persisted_log_manifests.insert((rec.shard_id, rec.log_manifest_chunk_id));
+        }
+        if rec.manifest_chunk_id != 0 {
+            referenced_chunks.insert(rec.manifest_chunk_id);
+            persisted_shard_manifests.insert((rec.shard_id, rec.manifest_chunk_id));
         }
     }
 
-    if let Some(refs_val) = obj.get("sys_shared_sst_refs") {
-        let refs_map = refs_val
-            .as_object()
-            .ok_or_else(|| "sys_shared_sst_refs is not a JSON object".to_string())?;
-        for (k, entry) in refs_map {
-            let chunk_id = k
-                .parse::<u128>()
-                .map_err(|e| format!("invalid sys_shared_sst_refs key '{k}': {e}"))?;
-            let rc_val = entry
-                .get("ref_count")
-                .ok_or_else(|| format!("missing ref_count for shared chunk {chunk_id}"))?;
-            if let Some(signed) = rc_val.as_i64() {
-                if signed < 0 {
-                    negative_shared_refs.insert(chunk_id);
-                    referenced_chunks.insert(chunk_id);
-                    issues.push(FsckIssue::NegativeRefCount {
-                        chunk_id,
-                        value: signed,
-                    });
-                } else if signed > 0 {
-                    snapshot_shared_refs.insert(chunk_id);
-                    referenced_chunks.insert(chunk_id);
-                }
-            } else if let Some(unsigned) = rc_val.as_u64() {
-                if unsigned > 0 {
-                    snapshot_shared_refs.insert(chunk_id);
-                    referenced_chunks.insert(chunk_id);
-                }
-            } else {
-                return Err(format!("invalid ref_count for shared chunk {chunk_id}"));
-            }
+    // CF 3: sys_shared_sst_refs.
+    for val in read_cf_live_entries(store, manifest, CF_SHARED_SST_REFS)?.into_values() {
+        let rec = decode_shared_sst_ref_record(&val)?;
+        if rec.ref_count > 0 {
+            snapshot_shared_refs.insert(rec.chunk_id);
+            referenced_chunks.insert(rec.chunk_id);
         }
     }
 
-    if let Some(lm_val) = obj.get("log_manifests") {
-        let lm_map = lm_val
-            .as_object()
-            .ok_or_else(|| "log_manifests is not a JSON object".to_string())?;
-        for entry in lm_map.values() {
-            if let Some(cid) = parse_u128_field(entry.get("chunk_id")) {
-                if cid != 0 {
-                    referenced_chunks.insert(cid);
-                }
-            }
+    // CF 5: log_manifests.
+    for val in read_cf_live_entries(store, manifest, CF_LOG_MANIFESTS)?.into_values() {
+        let rec = decode_log_manifest_pointer(&val)?;
+        if rec.chunk_id != 0 {
+            referenced_chunks.insert(rec.chunk_id);
+            persisted_log_manifests.insert((rec.shard_id, rec.chunk_id));
         }
     }
 
     Ok(())
-}
-
-fn parse_u128_field(val: Option<&Value>) -> Option<u128> {
-    let v = val?;
-    if let Some(u) = v.as_u64() {
-        return Some(u as u128);
-    }
-    if let Some(s) = v.as_str() {
-        return s.parse::<u128>().ok();
-    }
-    serde_json::from_value::<u128>(v.clone()).ok()
-}
-
-/// Accept valid JSON `PersistedShard` snapshots produced by `mdnode` alongside
-/// binary `morze_lsm::LsmManifest` chunks. Rejects truncated/corrupt JSON or
-/// mismatched `shard_id`.
-fn try_parse_mdnode_shard_snapshot(
-    bytes: &[u8],
-    expected_shard_id: u64,
-    referenced_chunks: &mut BTreeSet<u128>,
-) -> bool {
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if first != b'{' {
-        return false;
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    if obj.get("shard_id").and_then(Value::as_u64) != Some(expected_shard_id) {
-        return false;
-    }
-    if let Some(arr) = obj.get("wal_frame_chunk_ids").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(cid) = parse_u128_field(Some(item)) {
-                if cid != 0 {
-                    referenced_chunks.insert(cid);
-                }
-            }
-        }
-    }
-    true
 }
 
 /// Audit cluster metadata, shard coverage, manifests, SST chunks, shared refcounts,
@@ -405,12 +402,13 @@ fn audit_cluster_internal(
     let mut report = FsckReport::default();
     let mut referenced_chunks: BTreeSet<u128> = BTreeSet::new();
     let mut snapshot_shared_refs: BTreeSet<u128> = BTreeSet::new();
-    let mut negative_shared_refs: BTreeSet<u128> = BTreeSet::new();
     let mut persisted_shard_manifests: BTreeSet<(u64, u128)> = BTreeSet::new();
+    let mut persisted_log_manifests: BTreeSet<(u64, u128)> = BTreeSet::new();
     let mut decoded_manifests: BTreeSet<u128> = BTreeSet::new();
+    let mut validated_log_manifests: BTreeSet<u128> = BTreeSet::new();
     let mut metadata_incomplete = false;
 
-    // 1. Validate Shard 0 root metadata pointer and snapshot chunk.
+    // 1. Validate Shard 0 binary `MZR2` root metadata pointer, `LsmManifest`, and `LogManifest`.
     match store.get_root_meta_pointer() {
         Err(err) => {
             metadata_incomplete = true;
@@ -420,17 +418,14 @@ fn audit_cluster_internal(
             metadata_incomplete = true;
             report.issues.push(FsckIssue::MissingRootMetaPointer);
         }
-        Ok(Some(ptr_bytes)) => {
-            if ptr_bytes.len() < 16 {
+        Ok(Some(ptr_bytes)) => match RootMetaPointer::decode(&ptr_bytes) {
+            Err(err) => {
                 metadata_incomplete = true;
-                report.issues.push(FsckIssue::CorruptRootMeta {
-                    err: format!("root meta pointer too short: {} bytes", ptr_bytes.len()),
-                });
-            } else {
-                let mut id_bytes = [0u8; 16];
-                id_bytes.copy_from_slice(&ptr_bytes[..16]);
-                let root_chunk_id = u128::from_le_bytes(id_bytes);
-                match store.get_chunk(root_chunk_id) {
+                report.issues.push(FsckIssue::CorruptRootMeta { err });
+            }
+            Ok(ptr) => {
+                // Verify paired `morze-log` binary manifest chunk is present and non-empty.
+                match store.get_chunk(ptr.log_manifest_chunk_id) {
                     Err(err) => {
                         metadata_incomplete = true;
                         report.issues.push(FsckIssue::CorruptRootMeta { err });
@@ -438,33 +433,82 @@ fn audit_cluster_internal(
                     Ok(None) => {
                         metadata_incomplete = true;
                         report.issues.push(FsckIssue::CorruptRootMeta {
-                            err: format!("root meta snapshot chunk {root_chunk_id:#x} not found"),
+                            err: format!(
+                                "root meta log manifest chunk {:#x} not found",
+                                ptr.log_manifest_chunk_id
+                            ),
                         });
                     }
-                    Ok(Some(data)) => {
-                        match parse_root_snapshot(
-                            &data,
-                            &mut referenced_chunks,
-                            &mut snapshot_shared_refs,
-                            &mut negative_shared_refs,
-                            &mut persisted_shard_manifests,
-                            &mut report.issues,
-                        ) {
-                            Ok(()) => {
-                                referenced_chunks.insert(root_chunk_id);
-                                if !negative_shared_refs.is_empty() {
-                                    metadata_incomplete = true;
+                    Ok(Some(lm_bytes)) if lm_bytes.is_empty() => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptRootMeta {
+                            err: format!(
+                                "root meta log manifest chunk {:#x} is empty",
+                                ptr.log_manifest_chunk_id
+                            ),
+                        });
+                    }
+                    Ok(Some(lm_bytes)) => match decode_manifest(&lm_bytes) {
+                        Ok(lm) => {
+                            referenced_chunks.insert(ptr.log_manifest_chunk_id);
+                            for seg in lm.segments {
+                                if seg.chunk_id != 0 {
+                                    referenced_chunks.insert(seg.chunk_id);
                                 }
                             }
-                            Err(err) => {
+                        }
+                        Err(err) => {
+                            metadata_incomplete = true;
+                            report.issues.push(FsckIssue::CorruptRootMeta {
+                                err: format!(
+                                    "decode root meta log manifest chunk {:#x}: {err}",
+                                    ptr.log_manifest_chunk_id
+                                ),
+                            });
+                        }
+                    },
+                }
+
+                // Decode and validate the binary `LsmManifest` chunk and its CF SSTs.
+                match store.get_chunk(ptr.manifest_chunk_id) {
+                    Err(err) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptRootMeta { err });
+                    }
+                    Ok(None) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptRootMeta {
+                            err: format!(
+                                "root meta manifest chunk {:#x} not found",
+                                ptr.manifest_chunk_id
+                            ),
+                        });
+                    }
+                    Ok(Some(manifest_bytes)) => match LsmManifest::decode(&manifest_bytes) {
+                        Err(err) => {
+                            metadata_incomplete = true;
+                            report.issues.push(FsckIssue::CorruptRootMeta {
+                                err: format!("decode shard 0 LsmManifest: {err}"),
+                            });
+                        }
+                        Ok(manifest) => {
+                            referenced_chunks.insert(ptr.manifest_chunk_id);
+                            if let Err(err) = parse_binary_root_manifest(
+                                store,
+                                &manifest,
+                                &mut referenced_chunks,
+                                &mut snapshot_shared_refs,
+                                &mut persisted_shard_manifests,
+                                &mut persisted_log_manifests,
+                            ) {
                                 metadata_incomplete = true;
                                 report.issues.push(FsckIssue::CorruptRootMeta { err });
                             }
                         }
-                    }
+                    },
                 }
             }
-        }
+        },
     }
 
     // 2. Gather active user shards (protecting Shard 0 and draining shard chunks from GC).
@@ -477,11 +521,27 @@ fn audit_cluster_internal(
         };
         if shard_id == 0 || rec.state == "draining" || rec.state == "split" {
             if rec.log_manifest_chunk_id != 0 {
-                referenced_chunks.insert(rec.log_manifest_chunk_id);
+                validate_shard_log_manifest(
+                    store,
+                    rec.shard_id,
+                    rec.log_manifest_chunk_id,
+                    &mut validated_log_manifests,
+                    &mut referenced_chunks,
+                    &mut metadata_incomplete,
+                    &mut report.issues,
+                );
             }
             if let Some(lm_ptr) = log_store.get(shard_id) {
                 if lm_ptr.chunk_id != 0 {
-                    referenced_chunks.insert(lm_ptr.chunk_id);
+                    validate_shard_log_manifest(
+                        store,
+                        shard_id,
+                        lm_ptr.chunk_id,
+                        &mut validated_log_manifests,
+                        &mut referenced_chunks,
+                        &mut metadata_incomplete,
+                        &mut report.issues,
+                    );
                 }
             }
             if rec.manifest_chunk_id != 0 {
@@ -495,18 +555,12 @@ fn audit_cluster_internal(
                             }
                         }
                         Err(err) => {
-                            if !try_parse_mdnode_shard_snapshot(
-                                &bytes,
-                                rec.shard_id,
-                                &mut referenced_chunks,
-                            ) {
-                                metadata_incomplete = true;
-                                report.issues.push(FsckIssue::CorruptManifestChunk {
-                                    shard_id: rec.shard_id,
-                                    chunk_id: rec.manifest_chunk_id,
-                                    err: err.to_string(),
-                                });
-                            }
+                            metadata_incomplete = true;
+                            report.issues.push(FsckIssue::CorruptManifestChunk {
+                                shard_id: rec.shard_id,
+                                chunk_id: rec.manifest_chunk_id,
+                                err: err.to_string(),
+                            });
                         }
                     },
                     Ok(None) => {
@@ -529,11 +583,27 @@ fn audit_cluster_internal(
             continue;
         }
         if rec.log_manifest_chunk_id != 0 {
-            referenced_chunks.insert(rec.log_manifest_chunk_id);
+            validate_shard_log_manifest(
+                store,
+                rec.shard_id,
+                rec.log_manifest_chunk_id,
+                &mut validated_log_manifests,
+                &mut referenced_chunks,
+                &mut metadata_incomplete,
+                &mut report.issues,
+            );
         }
         if let Some(lm_ptr) = log_store.get(shard_id) {
             if lm_ptr.chunk_id != 0 {
-                referenced_chunks.insert(lm_ptr.chunk_id);
+                validate_shard_log_manifest(
+                    store,
+                    shard_id,
+                    lm_ptr.chunk_id,
+                    &mut validated_log_manifests,
+                    &mut referenced_chunks,
+                    &mut metadata_incomplete,
+                    &mut report.issues,
+                );
             }
         }
         by_group
@@ -618,9 +688,6 @@ fn audit_cluster_internal(
         let manifest = match LsmManifest::decode(&bytes) {
             Ok(m) => m,
             Err(err) => {
-                if try_parse_mdnode_shard_snapshot(&bytes, rec.shard_id, &mut referenced_chunks) {
-                    continue;
-                }
                 metadata_incomplete = true;
                 report.issues.push(FsckIssue::CorruptManifestChunk {
                     shard_id: rec.shard_id,
@@ -664,8 +731,19 @@ fn audit_cluster_internal(
         }
     }
 
-    // 4b. Protect SST/WAL chunks referenced by sys_shards in the persisted root snapshot
-    // even if the caller passed a stale or empty in-memory ShardZero.
+    // 4b. Protect SST/WAL chunks referenced by sys_shards and log_manifests in the persisted
+    // root snapshot even if the caller passed a stale or empty in-memory ShardZero.
+    for (shard_id, lm_chunk_id) in persisted_log_manifests {
+        validate_shard_log_manifest(
+            store,
+            shard_id,
+            lm_chunk_id,
+            &mut validated_log_manifests,
+            &mut referenced_chunks,
+            &mut metadata_incomplete,
+            &mut report.issues,
+        );
+    }
     for (shard_id, manifest_chunk_id) in persisted_shard_manifests {
         if decoded_manifests.contains(&manifest_chunk_id) {
             continue;
@@ -680,14 +758,12 @@ fn audit_cluster_internal(
                     }
                 }
                 Err(err) => {
-                    if !try_parse_mdnode_shard_snapshot(&bytes, shard_id, &mut referenced_chunks) {
-                        metadata_incomplete = true;
-                        report.issues.push(FsckIssue::CorruptManifestChunk {
-                            shard_id,
-                            chunk_id: manifest_chunk_id,
-                            err: err.to_string(),
-                        });
-                    }
+                    metadata_incomplete = true;
+                    report.issues.push(FsckIssue::CorruptManifestChunk {
+                        shard_id,
+                        chunk_id: manifest_chunk_id,
+                        err: err.to_string(),
+                    });
                 }
             },
             Ok(None) => {
@@ -712,9 +788,6 @@ fn audit_cluster_internal(
     let mut all_shared_ids: BTreeSet<u128> = actual_shared_counts.keys().copied().collect();
     all_shared_ids.extend(snapshot_shared_refs.iter().copied());
     for cid in all_shared_ids {
-        if negative_shared_refs.contains(&cid) {
-            continue;
-        }
         let recorded = shard_zero.shared_ref_count(cid);
         let actual = actual_shared_counts.get(&cid).copied().unwrap_or(0);
         if recorded != actual {

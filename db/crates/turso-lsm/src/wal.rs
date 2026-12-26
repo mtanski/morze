@@ -13,6 +13,7 @@ pub const FLAG_DDL_BARRIER: u16 = 1 << 1;
 pub const RESP_EXEC: u8 = 0;
 pub const RESP_EXEC_BATCH: u8 = 1;
 pub const RESP_TX_COMMIT: u8 = 2;
+pub const RESP_DDL: u8 = 3;
 
 const RESP_KIND_SHIFT: u16 = 8;
 const RESP_KIND_MASK: u16 = 0xFF00;
@@ -128,7 +129,7 @@ pub enum WalError {
 }
 
 pub fn encode_batch(batch: &WalBatch) -> Result<Vec<u8>, WalError> {
-    if batch.response_kind > RESP_TX_COMMIT {
+    if batch.response_kind > RESP_DDL {
         return Err(WalError::InvalidResponseKind(batch.response_kind));
     }
     if batch.ops.len() > MAX_OP_COUNT as usize {
@@ -257,7 +258,7 @@ pub fn decode_batch_ref(frame: &[u8]) -> Result<WalBatchRef<'_>, WalError> {
     }
     let raw_flags = read_u16_le(payload, &mut pos)?;
     let response_kind = ((raw_flags & RESP_KIND_MASK) >> RESP_KIND_SHIFT) as u8;
-    if response_kind > RESP_TX_COMMIT {
+    if response_kind > RESP_DDL {
         return Err(WalError::InvalidResponseKind(response_kind));
     }
     let flags = raw_flags & !RESP_KIND_MASK;

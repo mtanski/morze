@@ -1,12 +1,88 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use morze_lsm::{LsmManifest, SstMeta};
+use morze_lsm::{LsmConfig, LsmEngine, LsmManifest, SstMeta, ValueEntry};
 use morzedb_fsck::{
     audit_cluster, gc_orphans_with_barrier, ChunkInventory, FsckIssue, InMemoryChunkInventory,
     OutboxBarrier,
 };
+use morzedb_mdnode::meta::{
+    decode_shard_record, read_sst_entries, RootMetaPointer, CF_SHARDS,
+};
 use morzedb_mdnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable};
+
+fn collect_root_chunks(store: &InMemoryClusterStore) -> Vec<u128> {
+    let ptr_bytes = store.get_root_meta_pointer().unwrap().unwrap();
+    let ptr = RootMetaPointer::decode(&ptr_bytes).unwrap();
+    let mut out = vec![ptr.manifest_chunk_id, ptr.log_manifest_chunk_id];
+    let manifest_bytes = store.get_chunk(ptr.manifest_chunk_id).unwrap().unwrap();
+    let manifest = LsmManifest::decode(&manifest_bytes).unwrap();
+    for sst in manifest.iter_all_ssts() {
+        out.push(sst.chunk_id_128());
+    }
+    out
+}
+
+fn encode_test_shard_record(rec: &ShardRecord) -> Vec<u8> {
+    let put_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&rec.shard_id.to_le_bytes());
+    out.extend_from_slice(&rec.group_id.to_le_bytes());
+    put_bytes(&mut out, &rec.low_key);
+    put_bytes(&mut out, &rec.high_key);
+    out.extend_from_slice(&rec.owner_node_id.to_le_bytes());
+    put_bytes(&mut out, rec.owner_addr.as_bytes());
+    out.extend_from_slice(&rec.owner_lane.to_le_bytes());
+    out.extend_from_slice(&rec.host_lease_epoch.to_le_bytes());
+    out.extend_from_slice(&rec.log_manifest_chunk_id.to_le_bytes());
+    out.extend_from_slice(&rec.manifest_chunk_id.to_le_bytes());
+    out.extend_from_slice(&rec.manifest_gen.to_le_bytes());
+    out.extend_from_slice(&rec.route_epoch.to_le_bytes());
+    out.extend_from_slice(&rec.size_bytes.to_le_bytes());
+    put_bytes(&mut out, rec.state.as_bytes());
+    out
+}
+
+fn patch_root_shard(
+    store: &InMemoryClusterStore,
+    target_shard_id: u64,
+    f: impl FnOnce(&mut ShardRecord),
+) {
+    let ptr_bytes = store.get_root_meta_pointer().unwrap().unwrap();
+    let ptr = RootMetaPointer::decode(&ptr_bytes).unwrap();
+    let manifest_bytes = store.get_chunk(ptr.manifest_chunk_id).unwrap().unwrap();
+    let mut manifest = LsmManifest::decode(&manifest_bytes).unwrap();
+    let sst_meta = manifest.cf_levels(CF_SHARDS).unwrap()[0][0].clone();
+    let sst_cid = sst_meta.chunk_id_128();
+    let sst_bytes = store.get_chunk(sst_cid).unwrap().unwrap();
+
+    let mut eng = LsmEngine::new(LsmConfig::default());
+    let mut f = Some(f);
+    for (k, v) in read_sst_entries(&sst_bytes).unwrap() {
+        if let ValueEntry::Put(val) = v {
+            let mut rec = decode_shard_record(&val).unwrap();
+            if rec.shard_id == target_shard_id {
+                if let Some(func) = f.take() {
+                    func(&mut rec);
+                }
+            }
+            eng.put_cf(CF_SHARDS, k, encode_test_shard_record(&rec), 99);
+        }
+    }
+    eng.freeze_memtable_cf(CF_SHARDS);
+    let new_sst_cid = sst_cid ^ 0x0010_0000_0000_0000;
+    let (new_meta, new_sst_bytes) = eng
+        .build_l0_sst_cf(CF_SHARDS, new_sst_cid as u64, (new_sst_cid >> 64) as u64)
+        .unwrap();
+    store.put_chunk(new_sst_cid, new_sst_bytes).unwrap();
+    manifest.cf_levels_mut(CF_SHARDS, 4)[0] = vec![new_meta];
+    store
+        .put_chunk(ptr.manifest_chunk_id, manifest.encode())
+        .unwrap();
+}
 
 fn make_sst(sst_id: u64, chunk_id: u128, min_key: &[u8], max_key: &[u8], shared: bool) -> SstMeta {
     SstMeta {
@@ -191,16 +267,9 @@ fn detects_overlapping_shards_and_gaps() {
     };
     sz.apply_split(1, b"m", left, right, &[]).unwrap();
 
-    // Inject an overlapping shard via a second split snapshot by patching JSON.
+    // Inject an overlapping shard by patching the binary CF_SHARDS SST.
     sz.save_snapshot(&store).unwrap();
-    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shards"]["2"]["high_key"] = serde_json::json!(b"p".to_vec());
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    patch_root_shard(&store, 2, |rec| rec.high_key = b"p".to_vec());
     let sz_overlap = ShardZero::load_or_new(&store).unwrap();
     let report = audit_cluster(&store, &sz_overlap, &[], None, false, 3600);
     assert!(report.issues.contains(&FsckIssue::OverlappingShards {
@@ -210,10 +279,7 @@ fn detects_overlapping_shards_and_gaps() {
     }));
 
     // Gap: shard 2 ends at "f", shard 3 starts at "m".
-    json["sys_shards"]["2"]["high_key"] = serde_json::json!(b"f".to_vec());
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    patch_root_shard(&store, 2, |rec| rec.high_key = b"f".to_vec());
     let sz_gap = ShardZero::load_or_new(&store).unwrap();
     let report = audit_cluster(&store, &sz_gap, &[], None, false, 3600);
     assert!(report.issues.contains(&FsckIssue::GapBetweenShards {
@@ -343,19 +409,20 @@ fn detects_watermark_regression() {
 #[test]
 fn gc_orphans_respects_min_age_and_preserves_live_chunks() {
     let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
-    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
-
     let young_orphan = 0x9000_0001_u128;
     let old_orphan = 0x9000_0002_u128;
-    let inv = MockInventory::new([
-        (root_cid, 9999),
+    let mut entries: Vec<(u128, u64)> = collect_root_chunks(&store)
+        .into_iter()
+        .map(|cid| (cid, 9999))
+        .collect();
+    entries.extend([
         (shared_sst_cid, 9999),
         (left_manifest_cid, 9999),
         (right_manifest_cid, 9999),
         (young_orphan, 100),
         (old_orphan, 7200),
     ]);
+    let inv = MockInventory::new(entries);
 
     let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 3600);
     assert_eq!(report.reaped_orphans, 1);
@@ -422,6 +489,27 @@ fn root_meta_load_error_disables_orphan_gc() {
         fn seal_chunk(&self, _chunk_id: u128, _epoch: u64) -> Result<u64, String> {
             Err("simulated seal error".to_string())
         }
+        fn append_chunk(&self, _chunk_id: u128, _offset: u64, _bytes: &[u8]) -> Result<u64, String> {
+            Err("simulated append error".to_string())
+        }
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            _owner_node_id: u64,
+            _owner_addr: &str,
+            _ttl_ms: u64,
+            _now_ms: u64,
+        ) -> Result<u64, String> {
+            Ok(1)
+        }
+        fn release_shard0_lease(&self, _epoch: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_shard0_lease(&self, _now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            Ok(None)
+        }
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            Ok(1)
+        }
     }
 
     let sz = ShardZero::new();
@@ -462,31 +550,42 @@ fn draining_shard_and_snapshot_ref_chunks_are_protected_from_gc() {
             make_manifest_bytes(1, vec![make_sst(1, draining_sst_cid, b"a", b"z", false)]),
         )
         .unwrap();
-    store.put_chunk(draining_log_cid, b"log".to_vec()).unwrap();
+    store
+        .put_chunk(
+            draining_log_cid,
+            morze_log::encode_manifest(&morze_log::LogManifest {
+                log_name: "draining".to_string(),
+                epoch: 1,
+                next_seg_id: 1,
+                trimmed_lsn: 0,
+                segments: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
     sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
     sz.update_shard_manifest(1, draining_manifest_cid, 1);
     sz.save_snapshot(&store).unwrap();
 
-    // Mark shard 1 as draining and attach a log_manifest_chunk_id in the persisted snapshot.
-    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shards"]["1"]["state"] = serde_json::json!("draining");
-    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(draining_log_cid);
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    // Mark shard 1 as draining and attach a log_manifest_chunk_id in the persisted binary snapshot.
+    patch_root_shard(&store, 1, |rec| {
+        rec.state = "draining".to_string();
+        rec.log_manifest_chunk_id = draining_log_cid;
+    });
     let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
 
-    let inv = MockInventory::new([
-        (root_cid, 9999),
+    let mut entries: Vec<(u128, u64)> = collect_root_chunks(&store)
+        .into_iter()
+        .map(|cid| (cid, 9999))
+        .collect();
+    entries.extend([
         (draining_sst_cid, 9999),
         (draining_manifest_cid, 9999),
         (draining_log_cid, 9999),
         (orphan_cid, 9999),
     ]);
+    let inv = MockInventory::new(entries);
 
     let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
     assert_eq!(report.reaped_orphans, 1);
@@ -496,14 +595,15 @@ fn draining_shard_and_snapshot_ref_chunks_are_protected_from_gc() {
 #[test]
 fn gc_orphans_with_barrier_blocks_live_pin_and_lagging_outbox_and_deletes_safe_orphan() {
     let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
-    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
 
     let pinned_orphan = 0x9100_0001_u128;
     let free_orphan = 0x9100_0002_u128;
     let young_orphan = 0x9100_0003_u128;
-    let inv = InMemoryChunkInventory::new([
-        (root_cid, 9999),
+    let mut entries: Vec<(u128, u64)> = collect_root_chunks(&store)
+        .into_iter()
+        .map(|cid| (cid, 9999))
+        .collect();
+    entries.extend([
         (shared_sst_cid, 9999),
         (left_manifest_cid, 9999),
         (right_manifest_cid, 9999),
@@ -511,6 +611,7 @@ fn gc_orphans_with_barrier_blocks_live_pin_and_lagging_outbox_and_deletes_safe_o
         (free_orphan, 9999),
         (young_orphan, 10),
     ]);
+    let inv = InMemoryChunkInventory::new(entries);
 
     let mut pins = TempPinTable::new();
     pins.pin(pinned_orphan.to_le_bytes().to_vec(), 60_000, 1_000)
@@ -543,41 +644,35 @@ fn gc_orphans_with_barrier_blocks_live_pin_and_lagging_outbox_and_deletes_safe_o
 }
 
 #[test]
-fn negative_ref_count_blocks_gc_and_protects_chunk() {
+fn corrupt_root_pointer_crc_blocks_gc_and_protects_chunks() {
     let (store, sz, shared_sst_cid, left_manifest_cid, right_manifest_cid) = setup_split_cluster();
-    let root_ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(root_ptr[..16].try_into().unwrap());
-
-    let bad_chunk_cid = 0x7777_0001_u128;
-    let orphan_cid = 0x7777_9999_u128;
-
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shared_sst_refs"][bad_chunk_cid.to_string()] = serde_json::json!({
-        "chunk_id": bad_chunk_cid,
-        "ref_count": -1,
-    });
+    let root_chunks = collect_root_chunks(&store);
+    let mut bad_ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    // Flip a bit in the CRC32 trailer of the MZR2 root pointer.
+    let last = bad_ptr.len() - 1;
+    bad_ptr[last] ^= 0xFF;
+    let orig_ptr = store.get_root_meta_pointer().unwrap().unwrap();
     store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .cas_root_meta_pointer(Some(&orig_ptr), &bad_ptr)
         .unwrap();
 
-    let inv = InMemoryChunkInventory::new([
-        (root_cid, 9999),
+    let orphan_cid = 0x7777_9999_u128;
+    let mut entries: Vec<(u128, u64)> = root_chunks.into_iter().map(|cid| (cid, 9999)).collect();
+    entries.extend([
         (shared_sst_cid, 9999),
         (left_manifest_cid, 9999),
         (right_manifest_cid, 9999),
-        (bad_chunk_cid, 9999),
         (orphan_cid, 9999),
     ]);
+    let inv = InMemoryChunkInventory::new(entries);
 
     let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
-    assert!(report.issues.contains(&FsckIssue::NegativeRefCount {
-        chunk_id: bad_chunk_cid,
-        value: -1,
-    }));
+    assert!(report
+        .issues
+        .iter()
+        .any(|i| matches!(i, FsckIssue::CorruptRootMeta { err } if err.contains("CRC32"))));
     assert_eq!(report.reaped_orphans, 0);
     assert!(inv.deleted().is_empty());
-    assert!(inv.contains(bad_chunk_cid));
     assert!(inv.contains(orphan_cid));
 }
 
@@ -677,7 +772,19 @@ fn split_parent_shard_chunks_are_protected_from_gc() {
             make_manifest_bytes(1, vec![make_sst(1, parent_sst_cid, b"a", b"z", false)]),
         )
         .unwrap();
-    store.put_chunk(parent_log_cid, b"parent-log".to_vec()).unwrap();
+    store
+        .put_chunk(
+            parent_log_cid,
+            morze_log::encode_manifest(&morze_log::LogManifest {
+                log_name: "parent".to_string(),
+                epoch: 1,
+                next_seg_id: 1,
+                trimmed_lsn: 0,
+                segments: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
     sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
     sz.update_shard_manifest(1, parent_manifest_cid, 1);
@@ -716,25 +823,22 @@ fn split_parent_shard_chunks_are_protected_from_gc() {
     sz.apply_split(1, b"m", left, right, &[]).unwrap();
     sz.save_snapshot(&store).unwrap();
 
-    // Attach log_manifest_chunk_id to the split parent shard in the snapshot.
-    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(parent_log_cid);
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    // Attach log_manifest_chunk_id to the split parent shard in the binary snapshot.
+    patch_root_shard(&store, 1, |rec| rec.log_manifest_chunk_id = parent_log_cid);
     let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
     assert_eq!(sz_reloaded.get_shard(1).unwrap().state, "split");
 
-    let inv = InMemoryChunkInventory::new([
-        (root_cid, 9999),
+    let mut entries: Vec<(u128, u64)> = collect_root_chunks(&store)
+        .into_iter()
+        .map(|cid| (cid, 9999))
+        .collect();
+    entries.extend([
         (parent_sst_cid, 9999),
         (parent_manifest_cid, 9999),
         (parent_log_cid, 9999),
         (orphan_cid, 9999),
     ]);
+    let inv = InMemoryChunkInventory::new(entries);
 
     let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
     assert_eq!(report.reaped_orphans, 1);
@@ -754,15 +858,10 @@ fn detects_missing_unbounded_outer_shard_coverage() {
     sz.save_snapshot(&store).unwrap();
 
     // Patch sole active shard to cover ["a", "z"] instead of (-inf, +inf).
-    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shards"]["1"]["low_key"] = serde_json::json!(b"a".to_vec());
-    json["sys_shards"]["1"]["high_key"] = serde_json::json!(b"z".to_vec());
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    patch_root_shard(&store, 1, |rec| {
+        rec.low_key = b"a".to_vec();
+        rec.high_key = b"z".to_vec();
+    });
     let sz_bounded = ShardZero::load_or_new(&store).unwrap();
 
     let report = audit_cluster(&store, &sz_bounded, &[], None, false, 3600);
@@ -798,33 +897,41 @@ fn gc_orphans_with_barrier_protects_persisted_root_snapshot_shard_missing_from_s
             make_manifest_bytes(1, vec![make_sst(1, live_sst_cid, b"a", b"z", false)]),
         )
         .unwrap();
-    store.put_chunk(live_log_cid, b"live-log".to_vec()).unwrap();
+    store
+        .put_chunk(
+            live_log_cid,
+            morze_log::encode_manifest(&morze_log::LogManifest {
+                log_name: "live".to_string(),
+                epoch: 1,
+                next_seg_id: 1,
+                trimmed_lsn: 0,
+                segments: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
     sz_live.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
     sz_live.update_shard_manifest(1, live_manifest_cid, 1);
     sz_live.save_snapshot(&store).unwrap();
 
-    // Attach log_manifest_chunk_id to shard 1 in the persisted root snapshot.
-    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
-    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
-    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(live_log_cid);
-    store
-        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
-        .unwrap();
+    // Attach log_manifest_chunk_id to shard 1 in the persisted binary root snapshot.
+    patch_root_shard(&store, 1, |rec| rec.log_manifest_chunk_id = live_log_cid);
 
     // Pass a completely stale/empty ShardZero missing shard 1.
     let stale_sz = ShardZero::new();
     assert!(stale_sz.get_shard(1).is_none());
 
-    let inv = InMemoryChunkInventory::new([
-        (root_cid, 9999),
+    let root_chunks = collect_root_chunks(&store);
+    let root_cid = root_chunks[0];
+    let mut entries: Vec<(u128, u64)> = root_chunks.into_iter().map(|cid| (cid, 9999)).collect();
+    entries.extend([
         (live_sst_cid, 9999),
         (live_manifest_cid, 9999),
         (live_log_cid, 9999),
         (orphan_cid, 9999),
     ]);
+    let inv = InMemoryChunkInventory::new(entries);
     let pins = TempPinTable::new();
     let barrier = OutboxBarrier::caught_up(2_000);
 
@@ -835,4 +942,128 @@ fn gc_orphans_with_barrier_protects_persisted_root_snapshot_shard_missing_from_s
     assert!(inv.contains(live_manifest_cid));
     assert!(inv.contains(live_log_cid));
     assert!(inv.contains(root_cid));
+}
+
+#[test]
+fn gc_orphans_protects_live_wal_segments_from_shard_log_manifest() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("wal_gc", "range", "CREATE TABLE wal_gc (id INT)");
+
+    let lm_cid = 0xDDDD_0001_u128;
+    let wal_seg_cid = 0xDDDD_0002_u128;
+    let orphan_cid = 0xDDDD_9999_u128;
+
+    let lm_bytes = morze_log::encode_manifest(&morze_log::LogManifest {
+        log_name: "shard-1".to_string(),
+        epoch: 1,
+        next_seg_id: 2,
+        trimmed_lsn: 0,
+        segments: vec![morze_log::SegmentMeta {
+            seg_id: 1,
+            pool_id: 0,
+            chunk_id: wal_seg_cid,
+            start_lsn: 1,
+            end_lsn: Some(10),
+            byte_len: 512,
+            sealed: true,
+        }],
+    })
+    .unwrap();
+    store.put_chunk(lm_cid, lm_bytes).unwrap();
+    store.put_chunk(wal_seg_cid, b"wal-data".to_vec()).unwrap();
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.log_manifest_store().put(1, lm_cid, 1);
+    sz.save_snapshot(&store).unwrap();
+
+    let mut entries: Vec<(u128, u64)> = collect_root_chunks(&store)
+        .into_iter()
+        .map(|cid| (cid, 9999))
+        .collect();
+    entries.extend([
+        (lm_cid, 9999),
+        (wal_seg_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+    let inv = InMemoryChunkInventory::new(entries);
+
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    assert_eq!(report.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![orphan_cid]);
+    assert!(inv.contains(lm_cid));
+    assert!(inv.contains(wal_seg_cid));
+}
+
+#[test]
+fn corrupt_root_log_manifest_flags_corrupt_root_meta_and_blocks_gc() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(&store).unwrap();
+
+    let ptr_bytes = store.get_root_meta_pointer().unwrap().unwrap();
+    let ptr = RootMetaPointer::decode(&ptr_bytes).unwrap();
+    store
+        .put_chunk(ptr.log_manifest_chunk_id, b"corrupt-root-lm".to_vec())
+        .unwrap();
+
+    let orphan_cid = 0xEEEE_9999_u128;
+    let inv = InMemoryChunkInventory::new(vec![(orphan_cid, 9999)]);
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    assert!(report
+        .issues
+        .iter()
+        .any(|i| matches!(i, FsckIssue::CorruptRootMeta { err } if err.contains("log manifest"))));
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(inv.contains(orphan_cid));
+}
+
+#[test]
+fn parse_binary_root_manifest_honors_l0_tombstone_over_l1() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("tomb", "range", "CREATE TABLE tomb (id INT)");
+
+    let stale_log_cid = 0xF000_0001_u128;
+    let orphan_cid = 0xF000_9999_u128;
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.ensure_shard(2, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(&store).unwrap();
+
+    // Point shard 2 at a stale/missing log manifest in the persisted snapshot.
+    patch_root_shard(&store, 2, |rec| rec.log_manifest_chunk_id = stale_log_cid);
+
+    let ptr_bytes = store.get_root_meta_pointer().unwrap().unwrap();
+    let ptr = RootMetaPointer::decode(&ptr_bytes).unwrap();
+    let manifest_bytes = store.get_chunk(ptr.manifest_chunk_id).unwrap().unwrap();
+    let mut manifest = LsmManifest::decode(&manifest_bytes).unwrap();
+
+    // Move shard SST to L1 and add an L0 tombstone for shard 2.
+    let old_l0 = std::mem::take(&mut manifest.cf_levels_mut(CF_SHARDS, 4)[0]);
+    manifest.cf_levels_mut(CF_SHARDS, 4)[1] = old_l0;
+
+    let mut eng = LsmEngine::new(LsmConfig::default());
+    eng.delete_cf(CF_SHARDS, 2u64.to_be_bytes().to_vec(), 999);
+    eng.freeze_memtable_cf(CF_SHARDS);
+    let tomb_cid = 0xF000_0002_u128;
+    let (tomb_meta, tomb_bytes) = eng
+        .build_l0_sst_cf(CF_SHARDS, tomb_cid as u64, (tomb_cid >> 64) as u64)
+        .unwrap();
+    store.put_chunk(tomb_cid, tomb_bytes).unwrap();
+    manifest.cf_levels_mut(CF_SHARDS, 4)[0].push(tomb_meta);
+    store
+        .put_chunk(ptr.manifest_chunk_id, manifest.encode())
+        .unwrap();
+
+    // Because shard 2 is tombstoned in L0, stale_log_cid must NOT be treated as live/missing.
+    let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
+    let inv = InMemoryChunkInventory::new(vec![(orphan_cid, 9999)]);
+    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    assert!(!report.issues.iter().any(|i| matches!(
+        i,
+        FsckIssue::MissingManifestChunk { chunk_id, .. } if *chunk_id == stale_log_cid
+    )));
+    assert_eq!(report.reaped_orphans, 1);
 }

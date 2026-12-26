@@ -680,6 +680,28 @@ fn pending_manifest_gc_retains_remaining_entries_on_delete_error() {
             }
             self.inner.delete_chunk(chunk_id)
         }
+        fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+            self.inner.append_chunk(chunk_id, offset, bytes)
+        }
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            owner_node_id: u64,
+            owner_addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner
+                .acquire_or_renew_shard0_lease(owner_node_id, owner_addr, ttl_ms, now_ms)
+        }
+        fn release_shard0_lease(&self, epoch: u64) -> Result<(), String> {
+            self.inner.release_shard0_lease(epoch)
+        }
+        fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_shard0_lease(now_ms)
+        }
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            self.inner.next_cluster_epoch()
+        }
     }
 
     let store = FailOnceDeleteStore {
@@ -829,15 +851,44 @@ fn handle_split_populates_shared_sst_refs_from_live_split_manifests() {
         split_key: b"m".to_vec(),
         request_id: 42,
     });
-    assert!(matches!(split_resp, RpcResponse::Split { .. }));
+    let (left_shard_id, right_shard_id) = match split_resp {
+        RpcResponse::Split {
+            left_shard_id,
+            right_shard_id,
+            ..
+        } => (left_shard_id, right_shard_id),
+        other => panic!("expected Split response, got {other:?}"),
+    };
 
-    // The first SST chunk allocated by lane 0 on node 1 has ref_count == 2 (shared by left & right).
-    let sst_chunk_id = 0x2000_0000_0000_0000_0000_0000_0000_0000u128 | (1u128 << 64) | 1;
-    assert_eq!(
-        s0.shared_ref_count(sst_chunk_id),
-        2,
-        "split must register live shared SST chunk IDs in Shard 0 sys_shared_sst_refs"
-    );
+    let left_rec = s0.get_shard(left_shard_id).expect("left shard record");
+    let right_rec = s0.get_shard(right_shard_id).expect("right shard record");
+    let left_manifest_bytes = store
+        .get_chunk(left_rec.manifest_chunk_id)
+        .unwrap()
+        .expect("left manifest chunk");
+    let right_manifest_bytes = store
+        .get_chunk(right_rec.manifest_chunk_id)
+        .unwrap()
+        .expect("right manifest chunk");
+    let left_manifest = morze_lsm::LsmManifest::decode(&left_manifest_bytes)
+        .expect("decode left binary LsmManifest");
+    let right_manifest = morze_lsm::LsmManifest::decode(&right_manifest_bytes)
+        .expect("decode right binary LsmManifest");
+
+    let shared_cids: BTreeSet<u128> = left_manifest
+        .iter_all_ssts()
+        .chain(right_manifest.iter_all_ssts())
+        .filter(|m| m.shared)
+        .map(|m| m.chunk_id_128())
+        .collect();
+    assert!(!shared_cids.is_empty(), "expected at least one shared SST across split children");
+    for cid in shared_cids {
+        assert_eq!(
+            s0.shared_ref_count(cid),
+            2,
+            "split must register live shared SST chunk ID {cid:#x} in Shard 0 sys_shared_sst_refs"
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
