@@ -1242,6 +1242,7 @@ dependencies = [
  "morze-lsm",
  "morze-metrics",
  "morze-snode-client",
+ "morzedb-client",
  "morzedb-fsck",
  "morzedb-proto",
  "morzedb-sql",
