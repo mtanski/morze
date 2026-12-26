@@ -48,6 +48,7 @@ crate.from_cargo(
     manifests = [
         "//:Cargo.toml",
         "//blocks/auth:Cargo.toml",
+        "//blocks/coord:Cargo.toml",
         "//blocks/ec:Cargo.toml",
         "//blocks/http:Cargo.toml",
         "//blocks/log:Cargo.toml",

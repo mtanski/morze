@@ -271,6 +271,7 @@ impl PaddedAtomicU64 {
 pub struct LogControl {
     level: PaddedAtomicU8,
     dropped_per_lane: Box<[PaddedAtomicU64]>,
+    drained_total: AtomicU64,
     written_total: AtomicU64,
     write_errors: AtomicU64,
 }
@@ -285,6 +286,7 @@ impl LogControl {
         Self {
             level: PaddedAtomicU8::new(level as u8),
             dropped_per_lane: slots,
+            drained_total: AtomicU64::new(0),
             written_total: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
         }
@@ -320,6 +322,12 @@ impl LogControl {
 
     /// Return the total number of events drained by the background writer.
     #[inline]
+    pub fn drained_count(&self) -> u64 {
+        self.drained_total.load(Ordering::Relaxed)
+    }
+
+    /// Return the total number of events written by the background writer.
+    #[inline]
     pub fn written_count(&self) -> u64 {
         self.written_total.load(Ordering::Relaxed)
     }
@@ -335,6 +343,11 @@ impl LogControl {
         if let Some(slot) = self.dropped_per_lane.get(lane_idx) {
             slot.0.store(count, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    fn add_drained(&self, n: u64) {
+        self.drained_total.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
@@ -707,7 +720,13 @@ impl LoggerSystem {
         self.control.dropped_count()
     }
 
-    /// Return total events drained and processed by the background writer.
+    /// Return total events drained by the background writer.
+    #[inline]
+    pub fn drained_count(&self) -> u64 {
+        self.control.drained_count()
+    }
+
+    /// Return total events successfully written by the background writer.
     #[inline]
     pub fn written_count(&self) -> u64 {
         self.control.written_count()
@@ -839,17 +858,28 @@ fn process_batch(
         guard.push_batch(batch);
     }
 
-    if let Some(w) = writer.as_mut() {
+    let write_ok = if let Some(w) = writer.as_mut() {
         scratch.clear();
         for ev in batch {
             ev.format_into(format, scratch);
         }
-        if !scratch.is_empty() && w.write_all(scratch).is_err() {
+        if scratch.is_empty() {
+            true
+        } else if w.write_all(scratch).is_err() {
             control.add_write_error();
+            false
+        } else {
+            true
         }
-    }
+    } else {
+        true
+    };
 
-    control.add_written(batch.len() as u64);
+    let n = batch.len() as u64;
+    control.add_drained(n);
+    if write_ok {
+        control.add_written(n);
+    }
 }
 
 fn flush_output(writer: &mut Option<Box<dyn Write + Send>>, control: &LogControl) {

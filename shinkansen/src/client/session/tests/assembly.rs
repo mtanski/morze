@@ -333,3 +333,108 @@ fn r38_handle_limit_zero_clamps_to_one() {
     client.handle_limit(&body);
     assert_eq!(client.advertised_smalls, 1);
 }
+
+#[test]
+fn storage_pressure_scales_credits_with_nonzero_floor() {
+    let mut s = Session::server(NullBearer, Budget::new(64, 4096));
+
+    // At 0% and 50%, full credits are preserved.
+    s.set_storage_pressure_pct(0);
+    assert_eq!(s.storage_pressure_pct(), 0);
+    assert_eq!(s.apply_storage_pressure(64, 1), 64);
+
+    s.set_storage_pressure_pct(50);
+    assert_eq!(s.storage_pressure_pct(), 50);
+    assert_eq!(s.apply_storage_pressure(64, 1), 64);
+
+    // At 75%, halfway between base (64) and floor (1).
+    s.set_storage_pressure_pct(75);
+    let mid = s.apply_storage_pressure(64, 1);
+    assert!(mid > 1 && mid < 64, "expected throttled credit, got {mid}");
+    assert_eq!(mid, 33);
+
+    // At 100% (and clamped above 100%), minimum non-zero floor.
+    s.set_storage_pressure_pct(100);
+    assert_eq!(s.apply_storage_pressure(64, 1), 1);
+    assert_eq!(s.apply_storage_pressure(64, 0), 1);
+
+    s.set_storage_pressure_pct(250);
+    assert_eq!(s.storage_pressure_pct(), 100);
+    assert_eq!(s.apply_storage_pressure(64, 4), 4);
+}
+
+#[test]
+fn regrant_stays_capped_at_effective_len_under_100pct_pressure() {
+    use crate::client::session::stream_types::StreamReceive;
+    use crate::client::session::wire::{FRAME_FLAG_FIRST, FRAME_FLAG_UNIT_END, REPLY_HEADER_LEN};
+    use crate::rpc::codec::encode_frame;
+    use crate::rpc::dispatch::STATUS_OK;
+    use crate::rpc::frame::{Frame, FRAME_TYPE_DATA};
+    use crate::rpc::header::{Header, HeaderSpec, CLASS_BLK, HEADER_LEN, VER};
+    use crate::rpc::wire::encode_datagram;
+
+    let mut client = Session::client(NullBearer, Budget::new(64, 65536), 1u32);
+    client.handshake = HandshakeState::Established;
+    client.id = 1;
+    client.set_storage_pressure_pct(100);
+
+    let request_id = 42u64;
+    let mut recv = StreamReceive::new(Default::default());
+    recv.grant_len = 16;
+    recv.granted_units = 8;
+    recv.delivered_to = 0;
+    client.receiving.insert(request_id, recv);
+
+    let make_unit = |seq: u32| -> Vec<u8> {
+        let mut msg = vec![0u8; REPLY_HEADER_LEN + 4];
+        msg[0] = STATUS_OK;
+        msg[3..11].copy_from_slice(&request_id.to_le_bytes());
+        msg[REPLY_HEADER_LEN..].copy_from_slice(b"data");
+        let frame = Frame::Data {
+            stream_id: 0,
+            message_seq: seq,
+            offset: 0,
+            flags: FRAME_FLAG_FIRST | FRAME_FLAG_UNIT_END,
+            size: msg.len() as u32,
+        };
+        let mut body = Vec::new();
+        encode_frame(&frame, &msg, &mut body);
+        let h = Header::new(HeaderSpec {
+            ver: VER,
+            type_: FRAME_TYPE_DATA,
+            flags: 0,
+            length: body.len() as u32,
+            class: CLASS_BLK,
+            hlen: HEADER_LEN as u8,
+            session_id: 1,
+            packet_number: seq as u64,
+        });
+        let mut dg = Vec::new();
+        encode_datagram(&h, &body, &mut dg);
+        dg
+    };
+
+    let mut events = Vec::new();
+    // Units 1..=7 arrive while 8 were previously granted. Under 100% pressure,
+    // effective_len is 1, so re-grant must NOT fire and granted_units stays 8.
+    for seq in 1..=7u32 {
+        let dg = make_unit(seq);
+        let _ = client.handle_reply_path(&dg, seq as u64, 100, &mut events, None);
+        assert_eq!(
+            client.receiving.get(&request_id).unwrap().granted_units,
+            8,
+            "re-grant must stay throttled at seq={seq}"
+        );
+        assert_eq!(
+            client.grants_sent, 0,
+            "must not send re-grant while above effective_len at seq={seq}"
+        );
+    }
+
+    // When unit 8 arrives, remaining granted window hits 0, so a single
+    // forward-progress grant of 1 unit is sent (9 total, never growing to 16).
+    let dg = make_unit(8);
+    let _ = client.handle_reply_path(&dg, 8, 100, &mut events, None);
+    assert_eq!(client.receiving.get(&request_id).unwrap().granted_units, 9);
+    assert_eq!(client.grants_sent, 1);
+}

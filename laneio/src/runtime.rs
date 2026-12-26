@@ -147,6 +147,9 @@ pub struct LaneHandle {
     pub lane_id: usize,
     pub ring: Arc<Ring>,
     pub stopped: Arc<AtomicBool>,
+    /// True if `pin_cores` was requested and `reactor::pin_current_thread`
+    /// returned an error on this lane thread.
+    pub pin_failed: bool,
 }
 
 impl LaneHandle {
@@ -200,9 +203,11 @@ impl LaneRuntime {
             let handle = match std::thread::Builder::new()
                 .name(format!("lane-{lane_id}"))
                 .spawn(move || {
-                    if pin_cores {
-                        let _ = reactor::pin_current_thread(lane_id);
-                    }
+                    let pin_failed = if pin_cores {
+                        !reactor::pin_current_thread(lane_id)
+                    } else {
+                        false
+                    };
                     let ring = match Ring::new(ring_sq, ring_cq) {
                         Ok(r) => Arc::new(r),
                         Err(e) => {
@@ -216,6 +221,7 @@ impl LaneRuntime {
                             lane_id,
                             ring,
                             stopped: lane_stopped,
+                            pin_failed,
                         },
                         arg,
                     );

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -134,7 +134,7 @@ fn is_idempotent_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
-fn resolve_authority(authority: &str) -> Result<std::net::SocketAddr, HttpClientError> {
+fn resolve_authority(authority: &str) -> Result<Vec<SocketAddr>, HttpClientError> {
     let has_port = if let Some(after_bracket) = authority.strip_prefix('[') {
         after_bracket
             .split_once("]:")
@@ -148,10 +148,29 @@ fn resolve_authority(authority: &str) -> Result<std::net::SocketAddr, HttpClient
     } else {
         format!("{authority}:80")
     };
-    host_port
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| HttpClientError::InvalidUrl(authority.to_string()))
+    let mut addrs: Vec<SocketAddr> = host_port.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(HttpClientError::InvalidUrl(authority.to_string()));
+    }
+    // Prefer IPv6 addresses first and fall back to IPv4 on failure, preserving
+    // DNS order within each address family.
+    addrs.sort_by_key(|a| if a.is_ipv6() { 0u8 } else { 1u8 });
+    Ok(addrs)
+}
+
+/// Attempt `TcpStream::connect_timeout` across `addrs` in order, returning the
+/// first connected stream or the last error encountered.
+pub fn connect_addrs(addrs: &[SocketAddr], connect_timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_err: Option<io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, connect_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no socket addresses to connect")
+    }))
 }
 
 fn is_retryable_stale_error(err: &HttpClientError) -> bool {
@@ -281,8 +300,8 @@ impl HttpClient {
     }
 
     fn connect(&self, authority: &str) -> Result<TcpStream, HttpClientError> {
-        let addr = resolve_authority(authority)?;
-        let stream = TcpStream::connect_timeout(&addr, self.config.connect_timeout)?;
+        let addrs = resolve_authority(authority)?;
+        let stream = connect_addrs(&addrs, self.config.connect_timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.config.read_timeout))?;
         stream.set_write_timeout(Some(self.config.write_timeout))?;

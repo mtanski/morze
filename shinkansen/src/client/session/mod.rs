@@ -406,6 +406,11 @@ pub struct Session<B: Bearer> {
     /// recomputed from window occupancy (dynamic threshold) --
     /// there is no shared balance to drift between peers.
     advertised_smalls: usize,
+    /// Lane-local storage write pressure (`0..=100`). At `<= 50`,
+    /// advertised limits and bulk grant credits stay at full value;
+    /// above `50`, they ramp linearly down to a minimum non-zero floor
+    /// at `100` so forward progress continues without deadlock.
+    storage_pressure_pct: u8,
     /// Cumulative nanoseconds spent per poll stage (design.md, N24
     /// follow-up profiling): (bearer drain incl. handle_datagram,
     /// server pump, client timers, flush). Reset with the accessors.
@@ -423,9 +428,9 @@ pub struct Session<B: Bearer> {
     last_stall_scan_us: u64,
     /// Optional microsecond clock for sub-ms RTT sampling and
     /// resend timing (see `set_clock_us`); None = millisecond
-    /// stamps scaled ×1000.
+    /// stamps scaled x1000.
     clock_us: Option<fn() -> u64>,
-    /// µs stamp of the most recent HELLO send (RTT seed sample).
+    /// us stamp of the most recent HELLO send (RTT seed sample).
     hello_sent_us: u64,
     /// Single-entry peer-key cache: lanes serve one peer at a time
     /// for long stretches, and the key hash ran 2x per request
@@ -600,6 +605,7 @@ impl<B: Bearer> Session<B> {
             rtt: RttEstimator::unseeded(),
             small_in_flight: 0,
             advertised_smalls: usize::MAX,
+            storage_pressure_pct: 0,
             stage_ns: [0; 6],
             stage_timing: false,
             last_stall_scan_ms: 0,
@@ -659,8 +665,8 @@ impl<B: Bearer> Session<B> {
         self.id = lane_id as u32;
     }
 
-    /// Current µs stamp: the wired clock, else the poll stamp
-    /// scaled (keeps µs-typed fields coherent without a clock).
+    /// Current us stamp: the wired clock, else the poll stamp
+    /// scaled (keeps us-typed fields coherent without a clock).
     fn stamp_us(&self, now_ms: u64) -> u64 {
         match self.clock_us {
             Some(clock) => clock(),
@@ -716,6 +722,44 @@ impl<B: Bearer> Session<B> {
     /// The path MTU this session sizes its frames against.
     pub fn path_mtu(&self) -> u32 {
         self.link.path_mtu()
+    }
+
+    /// Set the lane-local storage pressure percentage (`0..=100`).
+    ///
+    /// Full credits are advertised at `<= 50%`; above `50%`,
+    /// `advertised_smalls` and bulk `GRANT` credits ramp linearly down
+    /// to a non-zero floor at `100%`. Lock-free plain `u8` field on
+    /// the owning lane's session.
+    #[inline]
+    pub fn set_storage_pressure_pct(&mut self, pct: u8) {
+        self.storage_pressure_pct = pct.min(100);
+    }
+
+    /// Current lane-local storage pressure percentage (`0..=100`).
+    #[inline]
+    pub fn storage_pressure_pct(&self) -> u8 {
+        self.storage_pressure_pct
+    }
+
+    /// Scale a credit or limit value down linearly when
+    /// `storage_pressure_pct > 50`, keeping at least `floor.max(1)`.
+    #[inline]
+    pub(in crate::client::session) fn apply_storage_pressure(
+        &self,
+        base: usize,
+        floor: usize,
+    ) -> usize {
+        let min_val = floor.max(1);
+        let pct = self.storage_pressure_pct;
+        if pct <= 50 || base <= min_val {
+            return base.max(min_val);
+        }
+        if pct >= 100 {
+            return min_val;
+        }
+        let excess = (pct - 50) as usize;
+        let reducible = base - min_val;
+        base - (reducible * excess) / 50
     }
 
     /// The frame payload cap in bytes: the largest fragment body the

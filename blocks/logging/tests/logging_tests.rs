@@ -354,6 +354,7 @@ fn edge_cases_off_zero_caps_failing_writer_i64_min_and_double_shutdown() {
     lanes[0].info(1, TAG_RPC, 1, 1, i64::MIN, 1, "fail");
     sys.shutdown();
     assert!(sys.write_error_count() >= 1);
+    assert!(sys.drained_count() > 0 && sys.written_count() == 0);
 
     // i64::MIN formatting check.
     let ev = LogEvent::new(1, LogLevel::Error, 0, TAG_RPC, 0, 0, i64::MIN, 0, "min");

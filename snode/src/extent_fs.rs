@@ -346,6 +346,14 @@ impl FsBackend for ExtentFs {
         (st.registry.len() + st.ready.len()) as u64
     }
 
+    fn storage_pressure_pct(&self) -> u8 {
+        // SAFETY: accessed solely by the owning lane thread.
+        let st = unsafe { &*self.state.get() };
+        let count_pct = st.pending_puts.len().saturating_mul(100) / ADMISSION_QUEUE_CAP;
+        let bytes_pct = st.pending_put_bytes.saturating_mul(100) / ADMISSION_QUEUE_BYTES_CAP;
+        count_pct.max(bytes_pct).min(100) as u8
+    }
+
     fn put(&self, id: &[u8; 16], body: &[u8]) -> io::Result<()> {
         let (shard, cid) = self.shard_for(id);
         let st = self.state_mut();

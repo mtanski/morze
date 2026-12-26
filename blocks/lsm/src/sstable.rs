@@ -147,9 +147,14 @@ fn verify_crc_trailer(bytes: &[u8]) -> Result<&[u8], SstError> {
 
 /// Compress `raw` with `codec`, prepend `[codec: u8][uncomp_len: u32 LE]`, and
 /// append a CRC32 trailer covering the tag, length, and body bytes.
-fn encode_framed_block(raw: &[u8], codec: CompressionCodec, out: &mut Vec<u8>) {
+fn encode_framed_block(
+    raw: &[u8],
+    codec: CompressionCodec,
+    out: &mut Vec<u8>,
+) -> Result<(), SstError> {
     let start = out.len();
-    let uncomp_len = u32::try_from(raw.len()).expect("block exceeds 4 GiB");
+    let uncomp_len = u32::try_from(raw.len())
+        .map_err(|_| SstError::InvalidEncoding("block exceeds 4 GiB"))?;
     match codec {
         CompressionCodec::Lz4 => {
             let compressed = lz4_flex::compress(raw);
@@ -171,6 +176,7 @@ fn encode_framed_block(raw: &[u8], codec: CompressionCodec, out: &mut Vec<u8>) {
     }
     let sum = crc32(&out[start..]);
     out.extend_from_slice(&sum.to_le_bytes());
+    Ok(())
 }
 
 /// Verify CRC32 trailer, parse `[codec: u8][uncomp_len: u32 LE]`, and decompress.
@@ -564,6 +570,20 @@ impl SstBlock {
         clamp_high: Option<&[u8]>,
         key_out: &mut Vec<u8>,
     ) -> Option<ValueEntry> {
+        let mut scan_key = Vec::new();
+        self.last_entry_le_into(bound, clamp_low, clamp_high, &mut scan_key, key_out)
+    }
+
+    /// Return the last entry matching `bound` and `[clamp_low, clamp_high)`,
+    /// reusing caller-supplied `scan_key` and `key_out` scratch buffers.
+    pub fn last_entry_le_into(
+        &self,
+        bound: Bound<&[u8]>,
+        clamp_low: Option<&[u8]>,
+        clamp_high: Option<&[u8]>,
+        scan_key: &mut Vec<u8>,
+        key_out: &mut Vec<u8>,
+    ) -> Option<ValueEntry> {
         if self.num_entries == 0 || self.restarts.is_empty() {
             return None;
         }
@@ -583,7 +603,6 @@ impl SstBlock {
         };
 
         let mut r = start_r;
-        let mut scan_key = Vec::new();
         loop {
             let seg_start = self.restarts[r] as usize;
             let seg_end = if r + 1 < self.restarts.len() {
@@ -658,6 +677,16 @@ impl SstBlock {
         codec: CompressionCodec,
         out: &mut Vec<u8>,
     ) {
+        Self::try_encode_into_compressed(entries, codec, out).expect("block exceeds 4 GiB");
+    }
+
+    /// Encode sorted entries using prefix-delta + restart points and `codec`,
+    /// returning an error if the uncompressed block exceeds `u32::MAX` bytes.
+    pub fn try_encode_into_compressed(
+        entries: &[(Vec<u8>, ValueEntry)],
+        codec: CompressionCodec,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SstError> {
         let mut raw = Vec::new();
         let mut restarts = Vec::with_capacity(entries.len().div_ceil(RESTART_INTERVAL).max(1));
         let mut prev_key: &[u8] = &[];
@@ -690,7 +719,7 @@ impl SstBlock {
         raw.extend_from_slice(&(restarts.len() as u32).to_le_bytes());
         raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
-        encode_framed_block(&raw, codec, out);
+        encode_framed_block(&raw, codec, out)
     }
 
     /// Decode a framed (CRC32 + codec header) prefix-delta data block.
@@ -731,10 +760,9 @@ impl SstBlock {
                 }
             }
             let mut cursor = off as usize;
-            if let Ok(shared) = get_varint(&raw[..data_end], &mut cursor) {
-                if shared != 0 {
-                    return Err(SstError::InvalidEncoding("restart entry shared prefix must be 0"));
-                }
+            let shared = get_varint(&raw[..data_end], &mut cursor)?;
+            if shared != 0 {
+                return Err(SstError::InvalidEncoding("restart entry shared prefix must be 0"));
             }
             prev_off = Some(off);
             restarts.push(off);
@@ -834,6 +862,16 @@ impl SstIndex {
         codec: CompressionCodec,
         out: &mut Vec<u8>,
     ) {
+        Self::try_encode_into_compressed(entries, codec, out).expect("index block exceeds 4 GiB");
+    }
+
+    /// Encode the index block with `codec` and a CRC32 trailer, returning an
+    /// error if the uncompressed index exceeds `u32::MAX` bytes.
+    pub fn try_encode_into_compressed(
+        entries: &[IndexEntry],
+        codec: CompressionCodec,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SstError> {
         let mut raw = Vec::new();
         raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for entry in entries {
@@ -842,7 +880,7 @@ impl SstIndex {
             raw.extend_from_slice(&entry.offset.to_le_bytes());
             raw.extend_from_slice(&entry.len.to_le_bytes());
         }
-        encode_framed_block(&raw, codec, out);
+        encode_framed_block(&raw, codec, out)
     }
 
     /// Decode a framed (CRC32 + codec header) index block.
@@ -1091,7 +1129,7 @@ impl SstBuilder {
 
         if !self.current_block.is_empty() && self.current_block_bytes + entry_size > self.block_size
         {
-            self.flush_current_block();
+            self.flush_current_block()?;
         }
 
         // If the previous block just flushed, finalize its shortest separator using this new key.
@@ -1112,9 +1150,9 @@ impl SstBuilder {
         Ok(())
     }
 
-    fn flush_current_block(&mut self) {
+    fn flush_current_block(&mut self) -> Result<(), SstError> {
         if self.current_block.is_empty() {
-            return;
+            return Ok(());
         }
         let offset = self.buf.len() as u64;
         let last_key = self
@@ -1123,11 +1161,12 @@ impl SstBuilder {
             .expect("current_block checked non-empty")
             .0
             .clone();
-        SstBlock::encode_into_compressed(&self.current_block, self.codec, &mut self.buf);
+        SstBlock::try_encode_into_compressed(&self.current_block, self.codec, &mut self.buf)?;
         let len = (self.buf.len() as u64 - offset) as u32;
         self.pending_index_entry = Some((last_key, offset, len));
         self.current_block.clear();
         self.current_block_bytes = 0;
+        Ok(())
     }
 
     /// Finalize the SSTable, appending the index block, Bloom filter, and 64-byte footer.
@@ -1135,7 +1174,7 @@ impl SstBuilder {
         if self.num_entries == 0 {
             return Err(SstError::InvalidEncoding("cannot build empty SSTable"));
         }
-        self.flush_current_block();
+        self.flush_current_block()?;
         if let Some((last_key, offset, len)) = self.pending_index_entry.take() {
             self.index_entries.push(IndexEntry {
                 last_key,
@@ -1145,7 +1184,7 @@ impl SstBuilder {
         }
 
         let index_off = self.buf.len() as u64;
-        SstIndex::encode_into_compressed(&self.index_entries, self.codec, &mut self.buf);
+        SstIndex::try_encode_into_compressed(&self.index_entries, self.codec, &mut self.buf)?;
         let index_len = (self.buf.len() as u64 - index_off) as u32;
 
         let mut bloom = BloomFilter::new(self.key_hashes.len(), self.bits_per_key);

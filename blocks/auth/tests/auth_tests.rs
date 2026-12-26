@@ -89,6 +89,21 @@ fn static_token_auth_cases() {
         Err(AuthError::InvalidCredential)
     );
 
+    // Oversized tokens (> MAX_STATIC_TOKEN_LEN) rejected cleanly.
+    let oversized = vec![b'a'; morze_auth::MAX_STATIC_TOKEN_LEN + 1];
+    assert_eq!(
+        auth.authenticate(&oversized, 500),
+        Err(AuthError::InvalidCredential)
+    );
+    let oversized_auth = StaticTokenAuth::new().with_token(
+        oversized.clone(),
+        make_principal("t1", "dave", &["reader"], None),
+    );
+    assert_eq!(
+        oversized_auth.authenticate(&oversized, 500),
+        Err(AuthError::InvalidCredential)
+    );
+
     // Expiring token succeeds before expiry, fails at expiry and u64::MAX.
     assert!(auth.authenticate(b"tok-beta", 999).is_ok());
     assert_eq!(

@@ -199,6 +199,13 @@ pub trait FsBackend: Send + Sync + 'static {
         String::new()
     }
 
+    /// Lane-local storage write pressure (`0..=100`) used once per
+    /// reactor round to drive lock-free `shinkansen` credit/limit
+    /// backpressure. Default: `0` (no throttling).
+    fn storage_pressure_pct(&self) -> u8 {
+        0
+    }
+
     /// Device-level I/O counters (see `diskio::device::IoCounters`):
     /// bytes/ops as submitted to the raw device since its open --
     /// segment padding, commit blocks, metadata writes, and read
@@ -1759,6 +1766,10 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         // spinning; an idle round may nap. The events buffer is
         // reused across rounds (poll_into): the lane only reads
         // its emptiness.
+        // Propagate lane-local storage write pressure into
+        // shinkansen's advertised limit / grant backpressure (zero locks).
+        self.server
+            .set_storage_pressure_pct(self.fs.storage_pressure_pct());
         self.events_buf.clear();
         self.server.poll_into(now, &mut self.events_buf);
         // The round's pump (REVIEW.md R8): datagrams the bearer

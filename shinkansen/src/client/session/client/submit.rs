@@ -474,7 +474,8 @@ impl<B: Bearer> Session<B> {
         // be on the wire before its outbox can pump. The unit is
         // `UNIT_BYTES` at every MTU (decision D6), so the same byte
         // budget names the same number of units whatever the path.
-        let granted = self.link.initial_grant_units(self.limits.grant_bytes_max);
+        let base_granted = self.link.initial_grant_units(self.limits.grant_bytes_max) as usize;
+        let granted = self.apply_storage_pressure(base_granted, 1) as u16;
         self.send_grant(request_id, 1, granted, 0);
         let recv = self.receiving.get_mut(&request_id).unwrap();
         recv.granted_units = granted as u32;

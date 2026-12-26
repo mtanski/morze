@@ -235,6 +235,16 @@ impl TcpSource {
         self.ring.push_for(DOMAIN_TCP, entry)
     }
 
+    /// Queue an `ASYNC_CANCEL` SQE targeting the in-flight `DOMAIN_TCP`
+    /// SQE tagged with `target_token`. The cancel SQE itself completes
+    /// with `token`. Returns `false` if the SQ is full.
+    pub fn queue_cancel(&mut self, target_token: u64, token: u64) -> bool {
+        let entry = opcode::AsyncCancel::new(encode_user_data(target_token))
+            .build()
+            .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
     /// Drain all parked `DOMAIN_TCP` completions from the lane ring
     /// into `out`, decoding each `user_data` into its 48-bit token.
     pub fn drain_completions(&mut self, out: &mut Vec<TcpCompletion>) {
@@ -244,6 +254,41 @@ impl TcpSource {
             token: ud & TCP_TOKEN_MASK,
             result,
         }));
+    }
+
+    /// Drain already-parked `DOMAIN_TCP` completions and reap raw CQEs
+    /// directly from the ring into `out`, parking any non-TCP CQEs back
+    /// into their own domain inboxes so nothing is lost.
+    pub fn drain_all_for_drop(&mut self, out: &mut Vec<TcpCompletion>) {
+        self.drain_completions(out);
+        let ring = self.ring.clone();
+        self.scratch.clear();
+        ring.with(|r| {
+            let cq = r.completion();
+            self.scratch
+                .extend(cq.map(|cqe| (cqe.user_data(), cqe.result())));
+        });
+        for (ud, result) in self.scratch.drain(..) {
+            if domain_of(ud) == DOMAIN_TCP {
+                out.push(TcpCompletion {
+                    token: ud & TCP_TOKEN_MASK,
+                    result,
+                });
+            } else {
+                ring.park(ud, result);
+            }
+        }
+    }
+
+    /// Synchronously close a raw file descriptor that has no in-flight
+    /// `io_uring` operations referencing it.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be owned by the caller and no SQE referencing it may
+    /// remain in flight in the kernel.
+    pub unsafe fn close_fd_sync(fd: RawFd) {
+        libc::close(fd);
     }
 }
 

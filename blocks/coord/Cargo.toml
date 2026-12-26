@@ -1,0 +1,8 @@
+[package]
+name = "morze-coord"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Sans-IO coordination primitives: HLC timestamps, epoch IDs, and lease-fenced job state machine"
+
+[dependencies]

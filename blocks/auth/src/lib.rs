@@ -170,10 +170,38 @@ impl Authorizer for AllowAllAuth {
     }
 }
 
+/// Fixed comparison window size in bytes for [`StaticTokenAuth`].
+pub const MAX_STATIC_TOKEN_LEN: usize = 256;
+
+/// Constant-iteration equality over a fixed [`MAX_STATIC_TOKEN_LEN`]-byte window.
+///
+/// Always iterates across all [`MAX_STATIC_TOKEN_LEN`] positions without early
+/// exit or branching on matched bytes, avoiding length leakage for tokens
+/// within the fixed window. Returns `1` on exact match and `0` otherwise.
+#[inline]
+fn ct_eq_fixed_256(a: &[u8], b: &[u8]) -> u64 {
+    let mut diff: usize = a.len() ^ b.len();
+    diff |= usize::from(a.len() > MAX_STATIC_TOKEN_LEN);
+    diff |= usize::from(b.len() > MAX_STATIC_TOKEN_LEN);
+
+    let mut i = 0usize;
+    while i < MAX_STATIC_TOKEN_LEN {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(x ^ y);
+        i += 1;
+    }
+
+    let d = black_box(diff);
+    let is_nonzero = (d | d.wrapping_neg()) >> (usize::BITS - 1);
+    (is_nonzero ^ 1) as u64
+}
+
 /// Authenticator backed by an in-memory list of static bearer tokens.
 ///
-/// Scans all configured entries using [`ct_eq`] without early exit so match
-/// position is not leaked through timing.
+/// Scans all configured entries using fixed-window constant-iteration
+/// comparisons and branchless index selection so neither match position nor
+/// token length (within [`MAX_STATIC_TOKEN_LEN`]) is leaked through timing.
 #[derive(Debug, Clone, Default)]
 pub struct StaticTokenAuth {
     tokens: Vec<(Vec<u8>, Principal)>,
@@ -207,20 +235,24 @@ impl Authenticator for StaticTokenAuth {
         if credential.is_empty() {
             return Err(AuthError::MissingCredential);
         }
-
-        let mut matched_idx: Option<usize> = None;
-        for (idx, (token, _)) in self.tokens.iter().enumerate() {
-            let is_match = ct_eq(token, credential);
-            if is_match {
-                matched_idx = Some(idx);
-            }
+        if credential.len() > MAX_STATIC_TOKEN_LEN {
+            return Err(AuthError::InvalidCredential);
         }
 
-        let Some(idx) = matched_idx else {
-            return Err(AuthError::InvalidCredential);
-        };
+        let mut matched: u64 = 0;
+        let mut matched_idx: usize = 0;
+        for (idx, (token, _)) in self.tokens.iter().enumerate() {
+            let is_match = ct_eq_fixed_256(token, credential);
+            let mask = 0usize.wrapping_sub(is_match as usize);
+            matched_idx = (matched_idx & !mask) | (idx & mask);
+            matched |= is_match;
+        }
 
-        let principal = &self.tokens[idx].1;
+        if black_box(matched) == 0 {
+            return Err(AuthError::InvalidCredential);
+        }
+
+        let principal = &self.tokens[matched_idx].1;
         if principal.is_expired(now_ms) {
             return Err(AuthError::Expired {
                 expires_at_ms: principal.expires_at_ms.unwrap_or(0),

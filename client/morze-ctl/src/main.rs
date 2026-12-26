@@ -186,6 +186,39 @@ enum EcAction {
         #[command(flatten)]
         topo: TopoArgs,
     },
+    /// Search Pareto-optimal RS / UniformLRC shapes meeting a durability target
+    Search(SearchArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+struct SearchArgs {
+    /// Drive size in TB
+    #[arg(long, default_value_t = 16.0)]
+    drive_size_tb: f64,
+    /// Drive rebuild bandwidth in MB/s
+    #[arg(long, default_value_t = 200.0)]
+    rebuild_bw_mbps: f64,
+    /// Minimum permanent durability in nines
+    #[arg(long, default_value_t = 11.0)]
+    min_dur_nines: f64,
+    /// Number of failure domains (racks/hosts)
+    #[arg(long, default_value_t = 40)]
+    domains: u32,
+    /// Annualized drive failure rate (AFR)
+    #[arg(long, default_value_t = 0.02)]
+    drive_afr: f64,
+    /// Annualized failure-domain outage rate
+    #[arg(long, default_value_t = 0.005)]
+    domain_afr: f64,
+    /// Failure-domain MTTR in hours
+    #[arg(long, default_value_t = 2.0)]
+    domain_mttr_hours: f64,
+    /// Placement group count for cluster-level annual loss probability
+    #[arg(long, default_value_t = 1024)]
+    pg_count: u64,
+    /// Per-shard unavailability/loss rate for read amplification modeling
+    #[arg(long, default_value_t = 0.01)]
+    loss_rate: f64,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -1920,8 +1953,124 @@ fn run_ec(action: &EcAction, json: bool) -> Result<(), String> {
                 print_ec_compare(&reports, &params);
             }
         }
+        EcAction::Search(args) => {
+            let params = TopologyParams {
+                domains: args.domains,
+                drives_per_domain: 12,
+                drive_size_tb: args.drive_size_tb,
+                drive_afr: args.drive_afr,
+                domain_afr: args.domain_afr,
+                domain_mttr_hours: args.domain_mttr_hours,
+                rebuild_bw_mbps: args.rebuild_bw_mbps,
+                mttr_hours_override: None,
+                chunk_bytes: 4 * 1024 * 1024,
+                loss_rate: args.loss_rate,
+                pg_count: args.pg_count,
+                layers: Vec::new(),
+            };
+            let frontier = ec_search(&params, args.min_dur_nines);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&frontier).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_ec_search(&frontier, &params, args.min_dur_nines);
+            }
+        }
     }
     Ok(())
+}
+
+fn ec_search(topo: &TopologyParams, min_dur_nines: f64) -> Vec<CalcReport> {
+    let mut candidates = Vec::new();
+    // Candidate RS(k, m) shapes
+    for &k in &[4u8, 6, 8, 10, 12, 16, 20, 24] {
+        for m in 1u8..=4 {
+            let scheme = CalcScheme::Rs { k, m };
+            if scheme.total_shards() > topo.domains {
+                continue;
+            }
+            if let Ok(r) = calculate(scheme, topo) {
+                if r.permanent_durability_nines >= min_dur_nines {
+                    candidates.push(r);
+                }
+            }
+        }
+    }
+    // Candidate UniformLrc(k, l, g) shapes
+    for &k in &[8u8, 12, 16, 20, 24, 32] {
+        for &l in &[2u8, 3, 4] {
+            for &g in &[2u8, 3, 4] {
+                let scheme = CalcScheme::UniformLrc { k, l, g };
+                if scheme.total_shards() > topo.domains {
+                    continue;
+                }
+                if let Ok(r) = calculate(scheme, topo) {
+                    if r.permanent_durability_nines >= min_dur_nines {
+                        candidates.push(r);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pareto filter minimizing (effective_storage_overhead, single_shard_repair_amp).
+    let mut frontier = Vec::new();
+    for (i, a) in candidates.iter().enumerate() {
+        let dominated = candidates.iter().enumerate().any(|(j, b)| {
+            if i == j {
+                return false;
+            }
+            let le_ovhd = b.effective_storage_overhead <= a.effective_storage_overhead;
+            let le_rep = b.single_shard_repair_amp <= a.single_shard_repair_amp;
+            let strict = b.effective_storage_overhead < a.effective_storage_overhead
+                || b.single_shard_repair_amp < a.single_shard_repair_amp;
+            le_ovhd && le_rep && strict
+        });
+        if !dominated {
+            frontier.push(a.clone());
+        }
+    }
+    frontier.sort_by(|a, b| {
+        a.effective_storage_overhead
+            .total_cmp(&b.effective_storage_overhead)
+            .then_with(|| a.single_shard_repair_amp.total_cmp(&b.single_shard_repair_amp))
+            .then_with(|| a.scheme_label.cmp(&b.scheme_label))
+    });
+    frontier
+}
+
+fn print_ec_search(reports: &[CalcReport], topo: &TopologyParams, min_dur_nines: f64) {
+    println!(
+        "ec search: drive={:.1}TB, rebuild={:.0}MB/s, domains={}, min_dur_nines={:.2}",
+        topo.drive_size_tb, topo.rebuild_bw_mbps, topo.domains, min_dur_nines
+    );
+    if reports.is_empty() {
+        println!("no candidate RS or UniformLRC shape met the durability target");
+        return;
+    }
+    println!(
+        "{:<14} {:>4} {:>7} {:>7} {:>7} {:>8} {:>8}",
+        "SCHEME", "N", "MIN/MAX", "OVHD", "REPAIR", "DUR_9S", "AVAIL_9S"
+    );
+    for r in reports {
+        let tol = if r.min_fault_tolerance == r.max_fault_tolerance {
+            format!("{}", r.min_fault_tolerance)
+        } else {
+            format!("{}/{}", r.min_fault_tolerance, r.max_fault_tolerance)
+        };
+        println!(
+            "{:<14} {:>4} {:>7} {:>7.3} {:>7.1} {:>8} {:>8}",
+            r.scheme_label,
+            r.total_shards,
+            tol,
+            r.effective_storage_overhead,
+            r.single_shard_repair_amp,
+            format_nines(r.permanent_durability_nines),
+            format_nines(r.availability_nines)
+        );
+    }
 }
 
 fn print_ec_report(r: &CalcReport, topo: &TopologyParams) {
@@ -2166,5 +2315,34 @@ mod tests {
         assert!(parse_protection_spec("ulrc:16:2:0").is_err());
         assert!(parse_protection_spec("ulrc:16:2:3:3000").is_err());
         assert!(parse_protection_spec("ulrc:16:2").is_err());
+    }
+
+    #[test]
+    fn ec_search_returns_sorted_pareto_frontier() {
+        let topo = TopologyParams {
+            domains: 40,
+            drive_size_tb: 16.0,
+            rebuild_bw_mbps: 200.0,
+            ..TopologyParams::default()
+        };
+        let min_nines = 9.0;
+        let frontier = ec_search(&topo, min_nines);
+        assert!(!frontier.is_empty(), "expected Pareto-optimal candidates");
+        for w in frontier.windows(2) {
+            assert!(
+                w[0].effective_storage_overhead <= w[1].effective_storage_overhead,
+                "frontier must be ordered by overhead: {} > {}",
+                w[0].effective_storage_overhead,
+                w[1].effective_storage_overhead
+            );
+            assert!(
+                w[0].single_shard_repair_amp >= w[1].single_shard_repair_amp,
+                "Pareto frontier must trade lower overhead against higher/equal repair amp"
+            );
+        }
+        for r in &frontier {
+            assert!(r.permanent_durability_nines >= min_nines);
+            assert!(r.total_shards <= topo.domains);
+        }
     }
 }

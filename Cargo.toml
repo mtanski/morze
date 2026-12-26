@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "blocks/auth",
+    "blocks/coord",
     "blocks/ec",
     "blocks/http",
     "blocks/log",

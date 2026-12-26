@@ -9,6 +9,8 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "morze_http",
     deps = [
+        "//laneio",
+        "//reactor",
         "@crates//:httparse",
     ],
 )
@@ -21,5 +23,8 @@ rust_test(
 rust_test(
     name = "http_tests",
     srcs = ["tests/http_tests.rs"],
-    deps = [":http"],
+    deps = [
+        ":http",
+        "//reactor",
+    ],
 )

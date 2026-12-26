@@ -640,15 +640,17 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
         Err(SstError::Truncated) | Err(SstError::InvalidEncoding(_))
     ));
 
-    // Truncated / overflowing varint inside valid restart framing stops iteration cleanly.
+    // Truncated / overflowing varint at a restart offset is rejected strictly on decode.
     let mut bad_varint = Vec::new();
     bad_varint.extend_from_slice(&[0x80; 11]); // 11 continuation bytes -> varint too long
     bad_varint.extend_from_slice(&0u32.to_le_bytes()); // restarts[0] = 0
     bad_varint.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
     bad_varint.extend_from_slice(&1u32.to_le_bytes()); // num_entries = 1
     let framed = wrap_framed(0, bad_varint.len() as u32, &bad_varint);
-    let blk = SstBlock::decode(&framed).expect("framing is valid");
-    assert!(blk.iter().next_borrowed().is_none());
+    assert!(matches!(
+        SstBlock::decode(&framed),
+        Err(SstError::InvalidEncoding("varint too long"))
+    ));
 
     // Wrong footer version.
     let footer = SstFooter {

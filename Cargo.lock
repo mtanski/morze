@@ -1047,6 +1047,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-coord"
+version = "0.1.0"
+
+[[package]]
 name = "morze-ctl"
 version = "0.1.0"
 dependencies = [
@@ -1125,6 +1129,8 @@ name = "morze-http"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "laneio",
+ "reactor",
 ]
 
 [[package]]

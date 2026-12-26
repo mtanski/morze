@@ -244,11 +244,19 @@ impl SstMeta {
 
     /// Combined `(offset, len)` byte span covering both the index block and Bloom filter.
     pub fn meta_region(&self) -> (u64, u32) {
+        self.try_meta_region().expect("meta region exceeds u32::MAX")
+    }
+
+    /// Checked variant of [`Self::meta_region`] that returns an error instead
+    /// of truncating if the combined span exceeds `u32::MAX`.
+    pub fn try_meta_region(&self) -> Result<(u64, u32), ManifestError> {
         let start = self.index_off.min(self.bloom_off);
         let end_index = self.index_off.saturating_add(self.index_len as u64);
         let end_bloom = self.bloom_off.saturating_add(self.bloom_len as u64);
         let end = end_index.max(end_bloom);
-        (start, end.saturating_sub(start) as u32)
+        let len = u32::try_from(end.saturating_sub(start))
+            .map_err(|_| ManifestError::InvalidEncoding("meta region exceeds u32::MAX"))?;
+        Ok((start, len))
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {

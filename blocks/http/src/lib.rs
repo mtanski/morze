@@ -1,4 +1,5 @@
 pub mod client;
+pub mod fiber_server;
 pub mod server;
 
 use std::fmt;

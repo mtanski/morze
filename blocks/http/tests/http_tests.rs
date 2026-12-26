@@ -691,3 +691,126 @@ fn deterministic_seeded_fuzz_parsers() {
         let _ = parse_response_head(&buf);
     }
 }
+
+#[test]
+fn client_connect_addrs_falls_back_to_reachable_addr() {
+    use morze_http::client::connect_addrs;
+    use std::net::SocketAddr;
+
+    // Bind an ephemeral listener, then grab a closed port to force fallback.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+
+    // First address refuses connection, second succeeds.
+    let addrs = [closed_addr, live_addr];
+    let stream = connect_addrs(&addrs, Duration::from_secs(1)).expect("should fall back to live");
+    assert_eq!(stream.peer_addr().unwrap(), live_addr);
+    let (_accepted, _) = live_listener.accept().unwrap();
+
+    // Empty slice fails cleanly.
+    let empty: [SocketAddr; 0] = [];
+    assert!(connect_addrs(&empty, Duration::from_secs(1)).is_err());
+
+    // All failing addresses return the last error.
+    assert!(connect_addrs(&[closed_addr], Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn fiber_server_http11_framing_roundtrip() {
+    use morze_http::fiber_server::{spawn_http_conn_fiber, FiberHttpConfig, HttpConnOp};
+    use reactor::GenericFiberStatus;
+    use std::rc::Rc;
+
+    fn drive_fiber(
+        cfg: FiberHttpConfig,
+        handler: morze_http::fiber_server::FiberHttpHandler,
+        input: &[u8],
+        chunk_size: usize,
+    ) -> Vec<u8> {
+        let mut fiber = spawn_http_conn_fiber(cfg, handler);
+        let mut cursor = 0usize;
+        let mut output = Vec::new();
+        let mut status = fiber.start();
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            assert!(steps < 10_000, "fiber did not terminate");
+            match status {
+                GenericFiberStatus::Waiting(HttpConnOp::Recv { ptr, len }) => {
+                    let avail = input.len().saturating_sub(cursor);
+                    let take = avail.min(len as usize).min(chunk_size);
+                    if take > 0 {
+                        // SAFETY: `fiber` is suspended with `ptr` valid for `len` bytes.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                input[cursor..cursor + take].as_ptr(),
+                                ptr,
+                                take,
+                            );
+                        }
+                        cursor += take;
+                    }
+                    status = fiber.resume(take as i32);
+                }
+                GenericFiberStatus::Waiting(HttpConnOp::Send { ptr, len }) => {
+                    // SAFETY: `fiber` is suspended with `ptr` valid for `len` bytes.
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                    output.extend_from_slice(slice);
+                    status = fiber.resume(len as i32);
+                }
+                GenericFiberStatus::Waiting(HttpConnOp::Close) | GenericFiberStatus::Done(()) => {
+                    break;
+                }
+            }
+        }
+        output
+    }
+
+    let handler: morze_http::fiber_server::FiberHttpHandler =
+        Rc::new(|req: &morze_http::HttpRequestHead, body: &[u8]| match req.path.as_str() {
+            "/ping" => HttpResponseData::text(200, "OK", b"pong".to_vec()),
+            "/echo" => HttpResponseData::ok("application/octet-stream", body.to_vec()),
+            "/chunked-out" => {
+                let mut r = HttpResponseData::ok("text/plain", b"streamed".to_vec());
+                r.chunked = true;
+                r
+            }
+            _ => HttpResponseData::empty(404, "Not Found"),
+        });
+
+    let cfg = FiberHttpConfig {
+        max_request_bytes: 128,
+        max_conns: 8,
+    };
+
+    // Keep-alive GET + POST Content-Length + chunked POST + HEAD + close.
+    let wire = concat!(
+        "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello",
+        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        "HEAD /ping HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /chunked-out HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    // Feed in tiny 5-byte chunks to exercise incremental parsing and streaming decoders.
+    let out = drive_fiber(cfg, Rc::clone(&handler), wire.as_bytes(), 5);
+    let out_str = std::str::from_utf8(&out).unwrap();
+    assert!(out_str.contains("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong"));
+    assert!(out_str.contains("HTTP/1.1 100 Continue\r\n\r\n"));
+    assert!(out_str.contains("Content-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"));
+    assert!(out_str.contains("Content-Length: 5\r\nConnection: keep-alive\r\n\r\nabcde"));
+    assert!(out_str.contains("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nstreamed\r\n0\r\n\r\n"));
+
+    // Malformed request -> 400.
+    let bad = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let bad_out = drive_fiber(cfg, Rc::clone(&handler), bad, 64);
+    assert!(bad_out.starts_with(b"HTTP/1.1 400 Bad Request"));
+
+    // Oversized Content-Length -> 413.
+    let big = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 999\r\n\r\n";
+    let big_out = drive_fiber(cfg, handler, big, 64);
+    assert!(big_out.starts_with(b"HTTP/1.1 413 Payload Too Large"));
+}

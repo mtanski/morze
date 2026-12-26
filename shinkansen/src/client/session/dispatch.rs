@@ -384,9 +384,10 @@ impl<B: Bearer> Session<B> {
         let peer_key = self.peer_key_cached(peer);
         let occupied_peer = self.dedup.occupied_for(peer_key);
         let free = ceiling.saturating_sub(self.dedup.occupied());
-        let cap = (occupied_peer + self.allowance().max(free))
+        let base_cap = (occupied_peer + self.allowance().max(free))
             .min(ceiling)
             .max(1);
+        let cap = self.apply_storage_pressure(base_cap, 1);
         // get_mut, never entry: this runs BEFORE the door's
         // admission bound (admit_datagram), so creating state
         // here would track peers past max_tracked_peers. An

@@ -399,6 +399,10 @@ impl Fiber {
     /// is resumed with [`FiberResult::TimedOut`]; a fiber waiting on a
     /// Send is left alone (the driving task decides when the send is
     /// performed).
+    ///
+    /// Callers that only need to inspect a parked fiber should prefer
+    /// [`Self::peek_waiting`] / [`Self::is_waiting`] to avoid cloning
+    /// [`FiberOp`] payloads (such as `Vec<u8>` buffers).
     pub fn poll(&mut self, now: u64) -> FiberStatus {
         match std::mem::replace(&mut self.state, FiberState::Finished) {
             FiberState::Fresh => {
@@ -471,6 +475,18 @@ impl Fiber {
             FiberState::Waiting(op) => Some(op),
             _ => None,
         }
+    }
+
+    /// Borrow the op a parked fiber is waiting on without cloning it.
+    #[inline]
+    pub fn peek_waiting(&self) -> Option<&FiberOp> {
+        self.pending_op()
+    }
+
+    /// Whether the fiber is currently parked waiting on an op.
+    #[inline]
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.state, FiberState::Waiting(_))
     }
 
     /// Whether the body has returned.
@@ -912,5 +928,26 @@ mod tests {
             resume_after.is_err(),
             "resuming a panicked/done fiber must panic"
         );
+    }
+
+    #[test]
+    fn fiber_peek_waiting_avoids_payload_clone() {
+        let mut f = Fiber::new(|fiber| {
+            let _ = fiber.send(peer(), vec![42u8; 64])?;
+            Ok(())
+        });
+        assert!(!f.is_waiting());
+        assert!(f.peek_waiting().is_none());
+
+        let _ = f.poll(0);
+        assert!(f.is_waiting());
+        match f.peek_waiting() {
+            Some(FiberOp::Send { data, .. }) => assert_eq!(data.len(), 64),
+            other => panic!("expected waiting Send op, got {other:?}"),
+        }
+
+        assert_eq!(f.resume_with(FiberResult::Sent(64)), FiberStatus::Done);
+        assert!(!f.is_waiting());
+        assert!(f.peek_waiting().is_none());
     }
 }

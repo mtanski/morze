@@ -1,0 +1,23 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "coord",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_coord",
+    deps = [],
+)
+
+rust_test(
+    name = "morze_coord_unit_test",
+    crate = ":coord",
+)
+
+rust_test(
+    name = "coord_tests",
+    srcs = ["tests/coord_tests.rs"],
+    deps = [":coord"],
+)

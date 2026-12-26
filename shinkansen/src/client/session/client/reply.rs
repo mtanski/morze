@@ -405,11 +405,19 @@ impl<B: Bearer> Session<B> {
                 (r.granted_units, r.grant_len)
             };
             let outstanding = granted.saturating_sub(delivered_before);
+            let effective_len = if grant_len > 0 {
+                self.apply_storage_pressure(grant_len as usize, 1) as u32
+            } else {
+                0
+            };
             if !is_last
-                && grant_len > 0
-                && outstanding * GRANT_AHEAD_DEN as u32 <= grant_len * GRANT_AHEAD_NUM as u32
+                && effective_len > 0
+                && (outstanding == 0
+                    || granted.saturating_sub(seq) == 0
+                    || outstanding * GRANT_AHEAD_DEN as u32
+                        <= effective_len * GRANT_AHEAD_NUM as u32)
             {
-                let n = grant_len.saturating_sub(outstanding).max(1);
+                let n = effective_len.saturating_sub(outstanding).max(1);
                 // The delivered frontier rides this GRANT: one
                 // datagram now does the window top-up and the
                 // release the separate CREDIT frame used to send.
