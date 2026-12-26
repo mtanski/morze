@@ -52,6 +52,7 @@ fn smoke_oltp_kv() {
         prefixes: 4,
         anchor_addr: None,
         data_dir: temp_dir("oltp-kv"),
+        cleanup_data_dir: true,
         json: false,
     })
     .expect("run oltp-kv bench");
@@ -67,6 +68,7 @@ fn smoke_range_scan() {
         prefixes: 4,
         anchor_addr: None,
         data_dir: temp_dir("range-scan"),
+        cleanup_data_dir: true,
         json: false,
     })
     .expect("run range-scan bench");
@@ -82,6 +84,7 @@ fn smoke_skip_scan() {
         prefixes: 8,
         anchor_addr: None,
         data_dir: temp_dir("skip-scan"),
+        cleanup_data_dir: true,
         json: false,
     })
     .expect("run skip-scan bench");
@@ -97,8 +100,51 @@ fn smoke_split_under_load() {
         prefixes: 4,
         anchor_addr: None,
         data_dir: temp_dir("split-under-load"),
+        cleanup_data_dir: true,
         json: false,
     })
     .expect("run split-under-load bench");
     assert_valid_report(&report, Workload::SplitUnderLoad);
+}
+
+#[test]
+fn rejects_zero_keys_and_zero_prefixes() {
+    let err_keys = run_bench(BenchConfig {
+        keys: 0,
+        ..BenchConfig::default()
+    })
+    .unwrap_err();
+    assert!(err_keys.contains("keys"), "{err_keys}");
+
+    let err_prefixes = run_bench(BenchConfig {
+        prefixes: 0,
+        ..BenchConfig::default()
+    })
+    .unwrap_err();
+    assert!(err_prefixes.contains("prefixes"), "{err_prefixes}");
+}
+
+#[test]
+fn caller_supplied_data_dir_is_not_wiped_or_deleted() {
+    let dir = temp_dir("preserve-caller");
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let sentinel = dir.join("keep.txt");
+    std::fs::write(&sentinel, b"important").expect("write sentinel");
+
+    let report = run_bench(BenchConfig {
+        workload: Workload::OltpKv,
+        ops: 8,
+        keys: 4,
+        prefixes: 2,
+        anchor_addr: None,
+        data_dir: dir.clone(),
+        cleanup_data_dir: false,
+        json: false,
+    })
+    .expect("run oltp-kv bench");
+    assert_valid_report(&report, Workload::OltpKv);
+    assert!(sentinel.exists(), "caller-supplied data_dir must not be wiped");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"important");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -450,7 +450,23 @@ impl CursorTrait for MorzeLsmCursor {
     }
 
     fn set_root_page(&mut self, root_page: i64) {
-        self.root_page = root_page;
+        if self.root_page != root_page {
+            let new_binding = self.state.lock().ok().and_then(|mut guard| {
+                guard
+                    .get_or_register_binding(
+                        root_page,
+                        self.binding.is_index,
+                        self.binding.has_rowid,
+                    )
+                    .ok()
+            });
+            if let Some(binding) = new_binding {
+                self.root_page = root_page;
+                self.prefix = binding.full_prefix();
+                self.binding = binding;
+                self.set_current(None);
+            }
+        }
     }
 
     fn rewind(&mut self) -> IOResultOr<()> {

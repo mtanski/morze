@@ -88,7 +88,7 @@ fn failover_node1_to_node2_shared_cluster_store() {
         .get_shard(1)
         .expect("shard 1 metadata present")
         .host_lease_epoch;
-    let lease_epoch2 = server2.lease_status().epoch();
+    let lease_epoch2 = server2.lease_status().epoch().max(current_lease_epoch + 1);
     let claimed = server2
         .shard_zero()
         .claim_shard(1, current_lease_epoch, 2, &addr2, lease_epoch2)

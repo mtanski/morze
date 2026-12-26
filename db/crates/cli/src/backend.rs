@@ -1016,7 +1016,16 @@ impl<'a> ClusterBackend<'a> {
     }
 
     fn pick_active_route(&self) -> Result<ShardRouteInfo, String> {
-        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        if let Some((group, key)) = self.explicit_route {
+            return self.db.explain_route(group, key).map_err(|e| e.to_string());
+        }
+        let routes: Vec<ShardRouteInfo> = self
+            .db
+            .list_shards(None)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.shard_id != 0)
+            .collect();
         if routes.is_empty() {
             return Err("no active shards available in cluster".to_string());
         }
@@ -1047,17 +1056,30 @@ impl<'a> ClusterBackend<'a> {
             .map_err(|e| e.to_string())
     }
 
-    fn encode_cluster_routing_key(&self, key: &str) -> Vec<u8> {
-        let trimmed = key.trim().trim_matches('\'').trim_matches('"');
-        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-            if let Ok(bytes) = decode_hex(hex) {
-                return bytes;
+    fn encode_cluster_routing_key(&self, key: &str) -> Result<Vec<u8>, String> {
+        let raw = key.trim();
+        let was_quoted = (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+            || (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2);
+        let unquoted = if was_quoted {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        if let Some(hex) = unquoted
+            .strip_prefix("0x")
+            .or_else(|| unquoted.strip_prefix("0X"))
+        {
+            return decode_hex(hex);
+        }
+        if !was_quoted {
+            if let Ok(int_val) = unquoted.parse::<i64>() {
+                return Ok(morzedb_turso_lsm::memcmp::encode_key(
+                    &[KeyCol::Int(int_val)],
+                    &[],
+                ));
             }
         }
-        if let Ok(int_val) = trimmed.parse::<i64>() {
-            return int_val.to_be_bytes().to_vec();
-        }
-        trimmed.as_bytes().to_vec()
+        Ok(unquoted.as_bytes().to_vec())
     }
 }
 
@@ -1139,7 +1161,7 @@ impl CliBackend for ClusterBackend<'_> {
                             .first()
                             .ok_or_else(|| "SPLIT AT requires at least one split key".to_string())?;
                         let shard_id = if let Some(ref target) = sp.target {
-                            let split_bytes = self.encode_cluster_routing_key(split_key);
+                            let split_bytes = self.encode_cluster_routing_key(split_key)?;
                             self.db
                                 .explain_route(target, &split_bytes)
                                 .map_err(|e| e.to_string())?
@@ -1291,7 +1313,7 @@ impl CliBackend for ClusterBackend<'_> {
     }
 
     fn explain_route(&self, group: &str, key: &str) -> Result<CliResult, String> {
-        let key_bytes = self.encode_cluster_routing_key(key);
+        let key_bytes = self.encode_cluster_routing_key(key)?;
         let route = self
             .db
             .explain_route(group, &key_bytes)
@@ -1317,7 +1339,7 @@ impl CliBackend for ClusterBackend<'_> {
     }
 
     fn split_shard(&mut self, shard_id: u64, key: &str) -> Result<CliResult, String> {
-        let split_bytes = self.encode_cluster_routing_key(key);
+        let split_bytes = self.encode_cluster_routing_key(key)?;
         let (left_id, right_id, route_epoch) = self
             .db
             .split_shard(shard_id, &split_bytes)
@@ -1371,8 +1393,10 @@ impl CliBackend for ClusterBackend<'_> {
                 .collect(),
             None => routes,
         };
-        if shard_id.is_some() && filtered.is_empty() {
-            return Err(format!("unknown shard_id {}", shard_id.unwrap()));
+        if let Some(target) = shard_id {
+            if filtered.is_empty() {
+                return Err(format!("unknown shard_id {target}"));
+            }
         }
         let rows = filtered
             .into_iter()
@@ -1428,8 +1452,12 @@ impl CliBackend for ClusterBackend<'_> {
         let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
         let mut by_group: BTreeMap<u64, Vec<&ShardRouteInfo>> = BTreeMap::new();
         for r in &routes {
+            if r.shard_id == 0 {
+                continue;
+            }
             by_group.entry(r.group_id).or_default().push(r);
         }
+        let has_user_groups = !by_group.is_empty();
         for (group_id, mut shards) in by_group {
             shards.sort_by(|a, b| a.low_key.cmp(&b.low_key));
             let (status, detail) = check_cluster_shard_bounds(&shards);
@@ -1440,7 +1468,7 @@ impl CliBackend for ClusterBackend<'_> {
                 detail,
             ]);
         }
-        if routes.is_empty() {
+        if !has_user_groups {
             rows.push(vec![
                 "shard_bounds".to_string(),
                 "-".to_string(),
@@ -1618,7 +1646,7 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("invalid hex string length: '{s}'"));
     }
     let mut out = Vec::with_capacity(s.len() / 2);

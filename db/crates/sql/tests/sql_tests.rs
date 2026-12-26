@@ -836,9 +836,36 @@ fn truncate_interleaved_parent_leaves_children_intact() {
         other => panic!("expected DroppedChunks, got {other:?}"),
     }
 
+    let (tenants, _) = tablet
+        .scan_table("app", "tenants", &[KeyCol::Int(1)])
+        .unwrap();
+    assert!(
+        tenants.is_empty(),
+        "truncating an interleaved parent must delete its rows from LSM"
+    );
+
     let (orders, _) = tablet
         .scan_table("app", "orders", &[KeyCol::Int(1)])
         .unwrap();
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].1, b"ord-10");
+}
+
+#[test]
+fn flat_composite_pk_preserves_order_after_desc_column() {
+    let stmts = parse_statements(
+        "CREATE TABLE events (a INT, b INT, c INT, PRIMARY KEY (a, b DESC, c));",
+    )
+    .unwrap();
+    assert_eq!(stmts.len(), 1);
+    match &stmts[0] {
+        MorzeStmt::CreateTable(ct) => {
+            assert_eq!(ct.partition_cols, vec!["a".to_string()]);
+            assert_eq!(
+                ct.clustering_cols,
+                vec![("b".to_string(), true), ("c".to_string(), false)]
+            );
+        }
+        other => panic!("expected CreateTable, got {other:?}"),
+    }
 }

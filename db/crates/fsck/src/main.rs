@@ -80,6 +80,13 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if cfg.gc_orphans {
+        eprintln!(
+            "morzedb-fsck: --gc-orphans is not supported without a ChunkInventory backend"
+        );
+        return ExitCode::from(2);
+    }
+
     let store = match RealClusterStore::connect(cfg.cnode_peers, 1) {
         Ok(s) => s,
         Err(e) => {

@@ -68,6 +68,7 @@ pub struct BenchConfig {
     pub prefixes: usize,
     pub anchor_addr: Option<String>,
     pub data_dir: PathBuf,
+    pub cleanup_data_dir: bool,
     pub json: bool,
 }
 
@@ -80,6 +81,7 @@ impl Default for BenchConfig {
             prefixes: 16,
             anchor_addr: None,
             data_dir: default_tmpfs_dir(),
+            cleanup_data_dir: true,
             json: false,
         }
     }
@@ -162,14 +164,23 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
     if config.ops == 0 {
         return Err("ops must be > 0".to_string());
     }
-    let keys = config.keys.max(1);
-    let prefixes = config.prefixes.max(1);
+    if config.keys == 0 {
+        return Err("keys must be > 0".to_string());
+    }
+    if config.prefixes == 0 {
+        return Err("prefixes must be > 0".to_string());
+    }
+    let keys = config.keys;
+    let prefixes = config.prefixes;
 
     let (server, anchor_addr, cleanup_dir) = match &config.anchor_addr {
         Some(addr) => (None, addr.clone(), None),
         None => {
             let dir = config.data_dir.clone();
-            let _ = std::fs::remove_dir_all(&dir);
+            let auto_cleanup = config.cleanup_data_dir;
+            if auto_cleanup {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("failed to create data_dir {}: {e}", dir.display()))?;
             let server_cfg = MdnodeConfig {
@@ -191,7 +202,8 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
             };
             let (srv, _store) = MdnodeServer::start_in_memory(server_cfg)?;
             let addr = srv.local_addr().to_string();
-            (Some(srv), addr, Some(dir))
+            let cleanup = if auto_cleanup { Some(dir) } else { None };
+            (Some(srv), addr, cleanup)
         }
     };
 
@@ -539,9 +551,7 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
         if !split_done && i == split_at_op {
             split_done = true;
             if let Ok(route) = db.explain_route(DEFAULT_GROUP, b"m") {
-                if db.split_shard(route.shard_id, b"m").is_ok() {
-                    stale_epoch_retries += 1;
-                }
+                let _ = db.split_shard(route.shard_id, b"m");
             }
         }
 

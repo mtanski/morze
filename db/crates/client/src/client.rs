@@ -1117,9 +1117,9 @@ impl RangeScanIter<'_> {
     }
 
     fn advance_to_next_shard(&mut self, route: &ShardRouteInfo) {
-        if route.high_key.is_empty() {
-            self.done = true;
-        } else if !self.high_key.is_empty() && route.high_key >= self.high_key {
+        if route.high_key.is_empty()
+            || (!self.high_key.is_empty() && route.high_key >= self.high_key)
+        {
             self.done = true;
         } else {
             self.cursor = route.high_key.clone();
@@ -1211,15 +1211,13 @@ impl SkipScanIter<'_> {
                     match next_prefix_after(&last) {
                         Some(next) if route.high_key.is_empty() || next < route.high_key => {
                             self.cursor = next;
+                            continue;
                         }
-                        _ => self.advance_to_next_shard(&route),
+                        _ => {}
                     }
-                } else {
-                    self.advance_to_next_shard(&route);
                 }
-            } else {
-                self.advance_to_next_shard(&route);
             }
+            self.advance_to_next_shard(&route);
         }
         Ok(())
     }

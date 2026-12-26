@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use crate::cluster::{now_ms, ClusterMetaStore, HostLeaseManager, InMemoryCluster
 use crate::config::MdnodeConfig;
 use crate::lane::{BgJob, LaneRequest, LaneState, BG_RING_CAP};
 use crate::meta::ShardZero;
+use crate::outbox::TempPinTable;
 
 /// Maximum concurrent client TCP connections accepted by an `mdnode` server.
 const MAX_CONNECTIONS: usize = 256;
@@ -90,6 +91,7 @@ impl MdnodeServer {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let bg_jobs_processed = Arc::new(AtomicU64::new(0));
+        let shared_temp_pins = Arc::new(Mutex::new(TempPinTable::new()));
 
         let mut lane_senders = Vec::with_capacity(cfg.lanes);
         let mut lane_handles = Vec::with_capacity(cfg.lanes);
@@ -107,12 +109,20 @@ impl MdnodeServer {
             let lane_s0 = shard_zero.clone();
             let lane_lease = Arc::clone(&lease_status);
             let lane_stop = Arc::clone(&stopping);
+            let lane_pins = Arc::clone(&shared_temp_pins);
 
             let handle = thread::Builder::new()
                 .name(format!("mdnode-lane-{}-{lane_idx}", cfg.node_id))
                 .spawn(move || {
-                    let state =
-                        LaneState::new(lane_idx, &lane_cfg, lane_store, lane_s0, lane_lease, bg_tx);
+                    let state = LaneState::new(
+                        lane_idx,
+                        &lane_cfg,
+                        lane_store,
+                        lane_s0,
+                        lane_lease,
+                        bg_tx,
+                        lane_pins,
+                    );
                     while !lane_stop.load(Ordering::Acquire) {
                         match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(req) => {
@@ -140,6 +150,8 @@ impl MdnodeServer {
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
         let bg_store = Arc::clone(&cluster_store);
+        let bg_pins = Arc::clone(&shared_temp_pins);
+        let bg_node_id = cfg.node_id;
         let bg_handle = thread::Builder::new()
             .name(format!("mdnode-bg-{}", cfg.node_id))
             .spawn(move || {
@@ -148,13 +160,19 @@ impl MdnodeServer {
                     let mut did_work = false;
                     for cons in &mut bg_consumers {
                         while let Ok(job) = cons.pop() {
-                            process_bg_job(job, &mut pending_gc, bg_store.as_ref());
+                            process_bg_job(
+                                bg_node_id,
+                                job,
+                                &mut pending_gc,
+                                bg_store.as_ref(),
+                                &bg_pins,
+                            );
                             bg_count.fetch_add(1, Ordering::Relaxed);
                             did_work = true;
                         }
                     }
                     if !pending_gc.is_empty() {
-                        let _ = pending_gc.drain_ready(now_ms(), bg_store.as_ref());
+                        drain_gc_with_pins(bg_node_id, &mut pending_gc, bg_store.as_ref(), &bg_pins);
                     }
                     if !did_work {
                         thread::sleep(Duration::from_millis(10));
@@ -162,11 +180,17 @@ impl MdnodeServer {
                 }
                 for cons in &mut bg_consumers {
                     while let Ok(job) = cons.pop() {
-                        process_bg_job(job, &mut pending_gc, bg_store.as_ref());
+                        process_bg_job(
+                            bg_node_id,
+                            job,
+                            &mut pending_gc,
+                            bg_store.as_ref(),
+                            &bg_pins,
+                        );
                         bg_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                let _ = pending_gc.drain_ready(now_ms(), bg_store.as_ref());
+                drain_gc_with_pins(bg_node_id, &mut pending_gc, bg_store.as_ref(), &bg_pins);
             })
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
 
@@ -309,14 +333,39 @@ impl Drop for MdnodeServer {
     }
 }
 
+fn drain_gc_with_pins(
+    node_id: u64,
+    pending_gc: &mut PendingManifestGc,
+    store: &dyn ClusterMetaStore,
+    shared_pins: &Mutex<TempPinTable>,
+) {
+    let now = now_ms();
+    {
+        let mut pins = shared_pins.lock().expect("temp pins lock poisoned");
+        pins.reap_expired(now);
+    }
+    let res = pending_gc.drain_ready_checked(now, store, |chunk_id, ts| {
+        let pins = shared_pins.lock().expect("temp pins lock poisoned");
+        pins.is_pinned(&chunk_id.to_le_bytes(), ts)
+    });
+    if let Err(e) = res {
+        eprintln!("mdnode {node_id}: manifest GC drain error: {e}");
+    }
+}
+
 fn process_bg_job(
+    node_id: u64,
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
     store: &dyn ClusterMetaStore,
+    shared_pins: &Mutex<TempPinTable>,
 ) {
     match job {
-        BgJob::Compact { .. } | BgJob::AutoSplit { .. } | BgJob::DrainOutbox { .. } => {
-            let _ = pending_gc.drain_ready(now_ms(), store);
+        BgJob::Compact { .. }
+        | BgJob::AutoSplit { .. }
+        | BgJob::DrainOutbox { .. }
+        | BgJob::ShardFlushed { .. } => {
+            drain_gc_with_pins(node_id, pending_gc, store, shared_pins);
         }
         BgJob::GcManifests {
             obsolete_chunk_id,
@@ -325,10 +374,7 @@ fn process_bg_job(
             if let Some(cid) = obsolete_chunk_id {
                 pending_gc.enqueue(cid, obsolete_at_ms);
             }
-            let _ = pending_gc.drain_ready(now_ms(), store);
-        }
-        BgJob::ShardFlushed { .. } => {
-            let _ = pending_gc.drain_ready(now_ms(), store);
+            drain_gc_with_pins(node_id, pending_gc, store, shared_pins);
         }
     }
 }

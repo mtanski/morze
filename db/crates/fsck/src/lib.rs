@@ -40,6 +40,13 @@ pub enum FsckIssue {
         sst_id: u64,
         chunk_id: u128,
     },
+    /// An SSTable referenced by a live manifest could not be read due to a store error.
+    SstReadError {
+        shard_id: u64,
+        sst_id: u64,
+        chunk_id: u128,
+        err: String,
+    },
     /// Recorded `sys_shared_sst_refs` count differs from active manifest references.
     SharedRefCountMismatch {
         chunk_id: u128,
@@ -94,7 +101,6 @@ fn parse_root_snapshot(
     snapshot_shared_refs: &mut BTreeSet<u128>,
     negative_shared_refs: &mut BTreeSet<u128>,
     issues: &mut Vec<FsckIssue>,
-    shard_zero: &ShardZero,
 ) -> Result<(), String> {
     let val: Value =
         serde_json::from_slice(data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
@@ -122,16 +128,12 @@ fn parse_root_snapshot(
                     });
                 } else if signed > 0 {
                     snapshot_shared_refs.insert(chunk_id);
-                    if shard_zero.shared_ref_count(chunk_id) > 0 {
-                        referenced_chunks.insert(chunk_id);
-                    }
+                    referenced_chunks.insert(chunk_id);
                 }
             } else if let Some(unsigned) = rc_val.as_u64() {
                 if unsigned > 0 {
                     snapshot_shared_refs.insert(chunk_id);
-                    if shard_zero.shared_ref_count(chunk_id) > 0 {
-                        referenced_chunks.insert(chunk_id);
-                    }
+                    referenced_chunks.insert(chunk_id);
                 }
             } else {
                 return Err(format!("invalid ref_count for shared chunk {chunk_id}"));
@@ -180,13 +182,21 @@ pub fn audit_cluster(
     let mut referenced_chunks: BTreeSet<u128> = BTreeSet::new();
     let mut snapshot_shared_refs: BTreeSet<u128> = BTreeSet::new();
     let mut negative_shared_refs: BTreeSet<u128> = BTreeSet::new();
+    let mut metadata_incomplete = false;
 
     // 1. Validate Shard 0 root metadata pointer and snapshot chunk.
     match store.get_root_meta_pointer() {
-        Err(err) => report.issues.push(FsckIssue::CorruptRootMeta { err }),
-        Ok(None) => report.issues.push(FsckIssue::MissingRootMetaPointer),
+        Err(err) => {
+            metadata_incomplete = true;
+            report.issues.push(FsckIssue::CorruptRootMeta { err });
+        }
+        Ok(None) => {
+            metadata_incomplete = true;
+            report.issues.push(FsckIssue::MissingRootMetaPointer);
+        }
         Ok(Some(ptr_bytes)) => {
             if ptr_bytes.len() < 16 {
+                metadata_incomplete = true;
                 report.issues.push(FsckIssue::CorruptRootMeta {
                     err: format!("root meta pointer too short: {} bytes", ptr_bytes.len()),
                 });
@@ -195,10 +205,16 @@ pub fn audit_cluster(
                 id_bytes.copy_from_slice(&ptr_bytes[..16]);
                 let root_chunk_id = u128::from_le_bytes(id_bytes);
                 match store.get_chunk(root_chunk_id) {
-                    Err(err) => report.issues.push(FsckIssue::CorruptRootMeta { err }),
-                    Ok(None) => report.issues.push(FsckIssue::CorruptRootMeta {
-                        err: format!("root meta snapshot chunk {root_chunk_id:#x} not found"),
-                    }),
+                    Err(err) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptRootMeta { err });
+                    }
+                    Ok(None) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptRootMeta {
+                            err: format!("root meta snapshot chunk {root_chunk_id:#x} not found"),
+                        });
+                    }
                     Ok(Some(data)) => {
                         match parse_root_snapshot(
                             &data,
@@ -206,12 +222,14 @@ pub fn audit_cluster(
                             &mut snapshot_shared_refs,
                             &mut negative_shared_refs,
                             &mut report.issues,
-                            shard_zero,
                         ) {
                             Ok(()) => {
                                 referenced_chunks.insert(root_chunk_id);
                             }
-                            Err(err) => report.issues.push(FsckIssue::CorruptRootMeta { err }),
+                            Err(err) => {
+                                metadata_incomplete = true;
+                                report.issues.push(FsckIssue::CorruptRootMeta { err });
+                            }
                         }
                     }
                 }
@@ -219,18 +237,61 @@ pub fn audit_cluster(
         }
     }
 
-    // 2. Gather active user shards (excluding Shard 0 and split/draining parents).
+    // 2. Gather active user shards (protecting Shard 0 and draining shard chunks from GC).
     let log_store = shard_zero.log_manifest_store();
     let mut by_group: BTreeMap<u64, Vec<ShardRecord>> = BTreeMap::new();
     let mut active_shards: Vec<ShardRecord> = Vec::new();
     for shard_id in shard_zero.all_shard_ids() {
-        if shard_id == 0 {
-            continue;
-        }
         let Some(rec) = shard_zero.get_shard(shard_id) else {
             continue;
         };
-        if rec.state == "split" || rec.state == "draining" {
+        if shard_id == 0 || rec.state == "draining" {
+            if rec.log_manifest_chunk_id != 0 {
+                referenced_chunks.insert(rec.log_manifest_chunk_id);
+            }
+            if let Some(lm_ptr) = log_store.get(shard_id) {
+                if lm_ptr.chunk_id != 0 {
+                    referenced_chunks.insert(lm_ptr.chunk_id);
+                }
+            }
+            if rec.manifest_chunk_id != 0 {
+                referenced_chunks.insert(rec.manifest_chunk_id);
+                match store.get_chunk(rec.manifest_chunk_id) {
+                    Ok(Some(bytes)) => match LsmManifest::decode(&bytes) {
+                        Ok(manifest) => {
+                            for sst in manifest.iter_all_ssts() {
+                                referenced_chunks.insert(sst.chunk_id_128());
+                            }
+                        }
+                        Err(err) => {
+                            metadata_incomplete = true;
+                            report.issues.push(FsckIssue::CorruptManifestChunk {
+                                shard_id: rec.shard_id,
+                                chunk_id: rec.manifest_chunk_id,
+                                err: err.to_string(),
+                            });
+                        }
+                    },
+                    Ok(None) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::MissingManifestChunk {
+                            shard_id: rec.shard_id,
+                            chunk_id: rec.manifest_chunk_id,
+                        });
+                    }
+                    Err(err) => {
+                        metadata_incomplete = true;
+                        report.issues.push(FsckIssue::CorruptManifestChunk {
+                            shard_id: rec.shard_id,
+                            chunk_id: rec.manifest_chunk_id,
+                            err,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if rec.state == "split" {
             continue;
         }
         if rec.log_manifest_chunk_id != 0 {
@@ -280,6 +341,7 @@ pub fn audit_cluster(
         referenced_chunks.insert(rec.manifest_chunk_id);
         let bytes = match store.get_chunk(rec.manifest_chunk_id) {
             Err(err) => {
+                metadata_incomplete = true;
                 report.issues.push(FsckIssue::CorruptManifestChunk {
                     shard_id: rec.shard_id,
                     chunk_id: rec.manifest_chunk_id,
@@ -288,6 +350,7 @@ pub fn audit_cluster(
                 continue;
             }
             Ok(None) => {
+                metadata_incomplete = true;
                 report.issues.push(FsckIssue::MissingManifestChunk {
                     shard_id: rec.shard_id,
                     chunk_id: rec.manifest_chunk_id,
@@ -300,6 +363,7 @@ pub fn audit_cluster(
         let manifest = match LsmManifest::decode(&bytes) {
             Ok(m) => m,
             Err(err) => {
+                metadata_incomplete = true;
                 report.issues.push(FsckIssue::CorruptManifestChunk {
                     shard_id: rec.shard_id,
                     chunk_id: rec.manifest_chunk_id,
@@ -316,11 +380,19 @@ pub fn audit_cluster(
             referenced_chunks.insert(cid);
             match store.get_chunk(cid) {
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     report.issues.push(FsckIssue::MissingSstChunk {
                         shard_id: rec.shard_id,
                         sst_id: sst.sst_id,
                         chunk_id: cid,
+                    });
+                }
+                Err(err) => {
+                    report.issues.push(FsckIssue::SstReadError {
+                        shard_id: rec.shard_id,
+                        sst_id: sst.sst_id,
+                        chunk_id: cid,
+                        err,
                     });
                 }
             }
@@ -364,11 +436,16 @@ pub fn audit_cluster(
     }
 
     // 7. Scan storage inventory for unreferenced orphans and optionally reap old ones.
+    // Never delete chunks if root metadata or any shard manifest failed to load/decode.
     if let Some(inv) = inventory {
         for (chunk_id, age_secs) in inv.list_chunks_with_age() {
             if !referenced_chunks.contains(&chunk_id) {
                 report.issues.push(FsckIssue::OrphanChunk { chunk_id, age_secs });
-                if gc_orphans && age_secs >= min_age_secs && inv.delete_chunk(chunk_id).is_ok() {
+                if gc_orphans
+                    && !metadata_incomplete
+                    && age_secs >= min_age_secs
+                    && inv.delete_chunk(chunk_id).is_ok()
+                {
                     report.reaped_orphans += 1;
                 }
             }

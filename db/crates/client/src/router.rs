@@ -135,6 +135,15 @@ impl ShardRouter {
 
     /// Applies a batch of routes directly into the cache.
     pub fn apply_routes(&self, routes: &[ShardRouteInfo], latest_route_epoch: u64) {
+        self.apply_routes_inner(routes, latest_route_epoch, true);
+    }
+
+    fn apply_routes_inner(
+        &self,
+        routes: &[ShardRouteInfo],
+        latest_route_epoch: u64,
+        advance_epoch: bool,
+    ) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         for route in routes {
             let prev = state.by_shard_id.get(&route.shard_id).cloned();
@@ -203,11 +212,11 @@ impl ShardRouter {
                 .or_default()
                 .insert(route.low_key.clone(), route.clone());
             state.by_shard_id.insert(route.shard_id, route.clone());
-            if route.route_epoch > state.latest_route_epoch {
+            if advance_epoch && route.route_epoch > state.latest_route_epoch {
                 state.latest_route_epoch = route.route_epoch;
             }
         }
-        if latest_route_epoch > state.latest_route_epoch {
+        if advance_epoch && latest_route_epoch > state.latest_route_epoch {
             state.latest_route_epoch = latest_route_epoch;
         }
     }
@@ -255,11 +264,17 @@ impl ShardRouter {
                         .map(|r| r.route_epoch)
                         .max()
                         .unwrap_or(prev_since);
-                    if !has_more || routes.is_empty() || page_max <= prev_since {
-                        self.apply_routes(&routes, latest_route_epoch);
+                    if !has_more {
+                        self.apply_routes_inner(&routes, latest_route_epoch, true);
                         return Ok(self.latest_route_epoch());
                     }
-                    self.apply_routes(&routes, 0);
+                    if routes.is_empty() || page_max <= prev_since {
+                        return Err(MorzeDbError::Cluster(
+                            "paginated sync_routes stalled without progress".to_string(),
+                        ));
+                    }
+                    // Only advance latest_route_epoch once the full multi-page sync completes.
+                    self.apply_routes_inner(&routes, 0, false);
                     since = page_max;
                 }
                 RpcResponse::Error(payload) => return Err(MorzeDbError::from_rpc_error(payload)),

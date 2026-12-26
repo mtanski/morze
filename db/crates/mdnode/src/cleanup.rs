@@ -248,33 +248,41 @@ pub fn trim_wal_before(
 ) -> Result<WalTrimReport, String> {
     let mut retained = Vec::with_capacity(log_manifest.segments.len());
     let mut to_delete: Vec<u128> = Vec::new();
-    for seg in log_manifest.segments.drain(..) {
+    for seg in &log_manifest.segments {
         let can_trim = seg.sealed && seg.end_lsn.is_some_and(|end| end < checkpoint_lsn);
         if can_trim {
             to_delete.push(seg.chunk_id);
         } else {
-            retained.push(seg);
+            retained.push(seg.clone());
         }
     }
 
     let next_trimmed = log_manifest.trimmed_lsn.max(checkpoint_lsn);
-    log_manifest.trimmed_lsn = next_trimmed;
-    log_manifest.segments = retained;
+    let updated_manifest = LogManifest {
+        log_name: log_manifest.log_name.clone(),
+        epoch: log_manifest.epoch,
+        next_seg_id: log_manifest.next_seg_id,
+        trimmed_lsn: next_trimmed,
+        segments: retained,
+    };
 
     let manifest_chunk_id = *next_chunk_id;
-    *next_chunk_id = next_chunk_id.saturating_add(1);
-    let encoded = serde_json::to_vec(&*log_manifest)
+    let encoded = serde_json::to_vec(&updated_manifest)
         .map_err(|e| format!("encode LogManifest failed: {e}"))?;
 
-    // Step 1: persist updated LogManifest chunk.
+    // Step 1: persist updated LogManifest chunk before mutating caller state.
     store.put_chunk(manifest_chunk_id, encoded)?;
+    *next_chunk_id = next_chunk_id.saturating_add(1);
 
-    // Step 2: commit pointer in Shard 0 FIRST.
+    // Step 2: commit pointer durably in Shard 0 FIRST.
     let next_gen = log_manifest_store
         .get(shard_id)
         .map(|p| p.generation.saturating_add(1))
         .unwrap_or(1);
-    log_manifest_store.put(shard_id, manifest_chunk_id, next_gen);
+    log_manifest_store.put_durable(shard_id, manifest_chunk_id, next_gen, store)?;
+
+    // Commit caller's manifest view only after durable pointer commit.
+    *log_manifest = updated_manifest;
 
     // Step 3: delete obsolete sealed segments strictly after commit.
     let mut deleted_chunks = Vec::with_capacity(to_delete.len());
@@ -346,13 +354,36 @@ impl PendingManifestGc {
         store: &dyn ClusterMetaStore,
         pins: Option<&TempPinTable>,
     ) -> Result<Vec<u128>, String> {
+        self.drain_ready_checked(now_ms, store, |chunk_id, ts| {
+            pins.is_some_and(|p| p.is_pinned(&chunk_id.to_le_bytes(), ts))
+        })
+    }
+
+    /// Delete queued manifest chunks whose grace window has elapsed and for which
+    /// `is_pinned(chunk_id, now_ms)` returns `false`.
+    ///
+    /// Allows callers holding a pin table behind a lock to check pins without holding
+    /// the lock across `store.delete_chunk` I/O.
+    pub fn drain_ready_checked<F>(
+        &mut self,
+        now_ms: u64,
+        store: &dyn ClusterMetaStore,
+        mut is_pinned: F,
+    ) -> Result<Vec<u128>, String>
+    where
+        F: FnMut(u128, u64) -> bool,
+    {
         let mut deleted = Vec::new();
         let mut keep = VecDeque::new();
         while let Some((chunk_id, obsolete_at_ms)) = self.queue.pop_front() {
             let elapsed = now_ms.saturating_sub(obsolete_at_ms);
-            let pinned = pins.is_some_and(|p| p.is_pinned(&chunk_id.to_le_bytes(), now_ms));
-            if elapsed >= self.grace_ms && !pinned {
-                store.delete_chunk(chunk_id)?;
+            if elapsed >= self.grace_ms && !is_pinned(chunk_id, now_ms) {
+                if let Err(e) = store.delete_chunk(chunk_id) {
+                    keep.push_back((chunk_id, obsolete_at_ms));
+                    keep.append(&mut self.queue);
+                    self.queue = keep;
+                    return Err(e);
+                }
                 deleted.push(chunk_id);
             } else {
                 keep.push_back((chunk_id, obsolete_at_ms));

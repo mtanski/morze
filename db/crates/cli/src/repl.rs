@@ -454,7 +454,27 @@ fn handle_slash_command(
                 backend.outbox(None)
             }
         }
-        "\\fsck" => backend.fsck(),
+        "\\fsck" => match backend.fsck() {
+            Ok(crate::backend::CliResult::Rows(table)) => {
+                let has_error = table
+                    .columns
+                    .iter()
+                    .position(|c| c == "status")
+                    .is_some_and(|col| {
+                        table.rows.iter().any(|r| {
+                            r.get(col)
+                                .is_some_and(|v| v.eq_ignore_ascii_case("error"))
+                        })
+                    });
+                let rendered = crate::backend::CliResult::Rows(table);
+                if has_error {
+                    println!("{}", format_result(&rendered, *mode));
+                    return LineOutcome::Error("fsck reported one or more errors".to_string());
+                }
+                Ok(rendered)
+            }
+            other => other,
+        },
         other => Err(format!("unknown command '{other}' (try \\help)")),
     };
 

@@ -5,7 +5,7 @@
 # group: a runaway process is killed there and nothing outside it
 # (this shell, the editor, the session) is touched. Without this, a
 # test binary that grew to 23 GiB took the whole session down
-# (2026-12-16; REVIEW.md R18). Every test, benchmark and server run
+# (2026-12-16). Every test, benchmark and server run
 # goes through this script.
 #
 # usage: scripts/capped.sh [-m <limit>] [-n <name>] [--] <command> [args...]

@@ -359,3 +359,117 @@ fn gc_orphans_respects_min_age_and_preserves_live_chunks() {
         age_secs: 7200,
     }));
 }
+
+#[test]
+fn root_meta_load_error_disables_orphan_gc() {
+    struct ErrRootStore;
+
+    impl ClusterMetaStore for ErrRootStore {
+        fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
+            Err("simulated root meta read error".to_string())
+        }
+        fn cas_root_meta_pointer(
+            &self,
+            _expected: Option<&[u8]>,
+            _new_val: &[u8],
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn put_chunk(&self, _chunk_id: u128, _data: Vec<u8>) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_chunk(&self, _chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn delete_chunk(&self, _chunk_id: u128) -> Result<(), String> {
+            Ok(())
+        }
+        fn acquire_or_renew_lease(
+            &self,
+            _node_id: u64,
+            _addr: &str,
+            _ttl_ms: u64,
+            _now_ms: u64,
+        ) -> Result<u64, String> {
+            Ok(1)
+        }
+        fn release_lease(&self, _node_id: u64, _epoch: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_lease(
+            &self,
+            _node_id: u64,
+            _now_ms: u64,
+        ) -> Result<Option<(String, u64, u64)>, String> {
+            Ok(None)
+        }
+    }
+
+    let sz = ShardZero::new();
+    let candidate_chunk = 0xDEAD_BEEF_u128;
+    let inv = MockInventory::new([(candidate_chunk, 9999)]);
+
+    let report = audit_cluster(&ErrRootStore, &sz, &[], Some(&inv), true, 60);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::CorruptRootMeta { .. })),
+        "expected CorruptRootMeta, got: {:?}",
+        report.issues
+    );
+    assert_eq!(report.reaped_orphans, 0, "GC must be disabled on root-meta error");
+    assert!(
+        inv.deleted().is_empty(),
+        "no chunk may be deleted when root-meta failed to load"
+    );
+}
+
+#[test]
+fn draining_shard_and_snapshot_ref_chunks_are_protected_from_gc() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("draining_tbl", "range", "CREATE TABLE draining_tbl (id INT)");
+
+    let draining_sst_cid = 0x5000_0001_u128;
+    let draining_manifest_cid = 0x5000_0002_u128;
+    let draining_log_cid = 0x5000_0003_u128;
+    let orphan_cid = 0x5000_9999_u128;
+
+    store.put_chunk(draining_sst_cid, b"sst".to_vec()).unwrap();
+    store
+        .put_chunk(
+            draining_manifest_cid,
+            make_manifest_bytes(1, vec![make_sst(1, draining_sst_cid, b"a", b"z", false)]),
+        )
+        .unwrap();
+    store.put_chunk(draining_log_cid, b"log".to_vec()).unwrap();
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz.update_shard_manifest(1, draining_manifest_cid, 1);
+    sz.save_snapshot(&store).unwrap();
+
+    // Mark shard 1 as draining and attach a log_manifest_chunk_id in the persisted snapshot.
+    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shards"]["1"]["state"] = serde_json::json!("draining");
+    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(draining_log_cid);
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
+
+    let inv = MockInventory::new([
+        (root_cid, 9999),
+        (draining_sst_cid, 9999),
+        (draining_manifest_cid, 9999),
+        (draining_log_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+
+    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    assert_eq!(report.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![orphan_cid]);
+}

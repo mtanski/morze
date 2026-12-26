@@ -182,6 +182,11 @@ impl OutboxDrainer {
     }
 }
 
+/// Maximum number of entries retained in [`TempPinTable`].
+pub const MAX_TEMP_PIN_ENTRIES: usize = 10_000;
+/// Maximum TTL allowed for a single temporary pin (1 hour).
+pub const MAX_TEMP_PIN_TTL_MS: u64 = 3_600_000;
+
 /// TTL-bounded temporary pin table preventing GC of in-flight referenced objects/chunks.
 #[derive(Debug, Clone, Default)]
 pub struct TempPinTable {
@@ -193,9 +198,24 @@ impl TempPinTable {
         Self::default()
     }
 
-    /// Pin `target_hash` until `now_ms + ttl_ms`, returning the expiry timestamp.
+    /// Pin `target_hash` until `now_ms + min(ttl_ms, MAX_TEMP_PIN_TTL_MS)`,
+    /// returning the expiry timestamp.
     pub fn pin(&mut self, target_hash: Vec<u8>, ttl_ms: u64, now_ms: u64) -> u64 {
-        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        let clamped_ttl = ttl_ms.min(MAX_TEMP_PIN_TTL_MS);
+        let expires_at_ms = now_ms.saturating_add(clamped_ttl);
+        if !self.pins.contains_key(&target_hash) && self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
+            self.reap_expired(now_ms);
+            if self.pins.len() >= MAX_TEMP_PIN_ENTRIES {
+                if let Some(oldest_key) = self
+                    .pins
+                    .iter()
+                    .min_by_key(|(_, &exp)| exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.pins.remove(&oldest_key);
+                }
+            }
+        }
         let entry = self
             .pins
             .entry(target_hash)

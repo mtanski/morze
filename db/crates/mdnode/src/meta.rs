@@ -16,12 +16,22 @@ use crate::cluster::{now_ms, ClusterMetaStore};
 const SHARD_ZERO_SNAPSHOT_TAG: u128 = 0xFFFF_0000_0000_0000_0000_0000_0000_0000;
 /// Process-local monotonic salt generator so multiple nodes/instances do not collide.
 static SNAPSHOT_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Monotonic per-attempt counter so concurrent snapshot writes never collide on chunk ID.
+static SNAPSHOT_ATTEMPT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_snapshot_salt() -> u64 {
     let seq = SNAPSHOT_SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id() as u64;
     let mixed = pid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     mixed & 0x0000_FFFF_FFFF_FFFF
+}
+
+fn next_snapshot_chunk_id(salt: u64, next_gen: u64) -> u128 {
+    let attempt = SNAPSHOT_ATTEMPT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed_hi = (salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ attempt.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        & 0x0000_FFFF_FFFF_FFFF;
+    SHARD_ZERO_SNAPSHOT_TAG | ((mixed_hi as u128) << 64) | (next_gen as u128)
 }
 
 /// Record stored in `sys_table_groups`.
@@ -119,6 +129,7 @@ struct ShardZeroState {
 #[derive(Clone)]
 pub struct ShardZero {
     inner: Arc<RwLock<ShardZeroState>>,
+    route_gen: Arc<AtomicU64>,
     snapshot_salt: u64,
 }
 
@@ -139,6 +150,7 @@ impl ShardZero {
                 snapshot_gen: 0,
                 ..ShardZeroState::default()
             })),
+            route_gen: Arc::new(AtomicU64::new(1)),
             snapshot_salt: next_snapshot_salt(),
         }
     }
@@ -168,39 +180,38 @@ impl ShardZero {
             serde_json::from_slice(&data).map_err(|e| format!("decode shard 0 snapshot: {e}"))?;
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
+            route_gen: Arc::new(AtomicU64::new(1)),
             snapshot_salt: next_snapshot_salt(),
         })
     }
 
     /// Persist a snapshot of `Shard 0` into `ClusterMetaStore` and update `metadb/root_meta_shard`.
     pub fn save_snapshot(&self, store: &dyn ClusterMetaStore) -> Result<u128, String> {
+        let expected = store.get_root_meta_pointer()?;
         let (bytes, next_gen, chunk_id) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
             let next_gen = st.snapshot_gen.saturating_add(1);
             let mut copy = st.clone();
             copy.snapshot_gen = next_gen;
-            let chunk_id = SHARD_ZERO_SNAPSHOT_TAG
-                | ((self.snapshot_salt as u128) << 64)
-                | (next_gen as u128);
+            let chunk_id = next_snapshot_chunk_id(self.snapshot_salt, next_gen);
             let bytes =
                 serde_json::to_vec(&copy).map_err(|e| format!("encode shard 0 snapshot: {e}"))?;
             (bytes, next_gen, chunk_id)
         };
         store.put_chunk(chunk_id, bytes)?;
-        {
-            let mut st = self.inner.write().expect("shard 0 lock poisoned");
-            st.snapshot_gen = st.snapshot_gen.max(next_gen);
-        }
-        let expected = store.get_root_meta_pointer()?;
         let ptr = chunk_id.to_le_bytes();
         let won = store.cas_root_meta_pointer(expected.as_deref(), &ptr)?;
         if !won {
             return Err("shard 0 snapshot CAS failed: lost root pointer race".to_string());
         }
+        {
+            let mut st = self.inner.write().expect("shard 0 lock poisoned");
+            st.snapshot_gen = st.snapshot_gen.max(next_gen);
+        }
         Ok(chunk_id)
     }
 
-    /// Return `(routes, latest_route_epoch, has_more)` ordered by numeric `shard_id`.
+    /// Return `(routes, latest_route_epoch, has_more)` ordered by `(route_epoch, shard_id)` ascending.
     pub fn sync_routes(&self, since_route_epoch: u64, limit: u32) -> (Vec<ShardRouteInfo>, u64, bool) {
         let st = self.inner.read().expect("shard 0 lock poisoned");
         let cap = if limit == 0 {
@@ -208,17 +219,18 @@ impl ShardZero {
         } else {
             (limit as usize).min(morzedb_proto::MAX_ROUTES_PER_PAGE)
         };
-        let mut routes = Vec::new();
-        let mut has_more = false;
-        for rec in st.sys_shards.values() {
-            if rec.route_epoch > since_route_epoch {
-                if routes.len() >= cap {
-                    has_more = true;
-                    break;
-                }
-                routes.push(rec.to_route_info());
-            }
-        }
+        let mut matching: Vec<&ShardRecord> = st
+            .sys_shards
+            .values()
+            .filter(|rec| rec.route_epoch > since_route_epoch)
+            .collect();
+        matching.sort_by_key(|rec| (rec.route_epoch, rec.shard_id));
+        let has_more = matching.len() > cap;
+        let routes = matching
+            .into_iter()
+            .take(cap)
+            .map(ShardRecord::to_route_info)
+            .collect();
         (routes, st.latest_route_epoch, has_more)
     }
 
@@ -298,6 +310,8 @@ impl ShardZero {
             state: "active".to_string(),
         };
         st.sys_shards.insert(shard_id, rec.clone());
+        drop(st);
+        self.route_gen.fetch_add(1, Ordering::Release);
         rec
     }
 
@@ -319,6 +333,12 @@ impl ShardZero {
         let id = st.next_shard_id;
         st.next_shard_id = st.next_shard_id.saturating_add(1);
         id
+    }
+
+    /// Current lock-free route-change generation counter.
+    #[inline]
+    pub fn route_gen(&self) -> u64 {
+        self.route_gen.load(Ordering::Acquire)
     }
 
     /// Current global route epoch.
@@ -350,6 +370,11 @@ impl ShardZero {
         new_owner_addr: &str,
         new_epoch: u64,
     ) -> Result<ShardRecord, String> {
+        if new_epoch <= expected_epoch {
+            return Err(format!(
+                "claim rejected: new_epoch {new_epoch} must be > expected_epoch {expected_epoch}"
+            ));
+        }
         let mut st = self.inner.write().expect("shard 0 lock poisoned");
         let next_route = st.latest_route_epoch.saturating_add(1);
         let rec = st
@@ -368,6 +393,8 @@ impl ShardZero {
         rec.route_epoch = next_route;
         let out = rec.clone();
         st.latest_route_epoch = next_route;
+        drop(st);
+        self.route_gen.fetch_add(1, Ordering::Release);
         Ok(out)
     }
 
@@ -418,6 +445,9 @@ impl ShardZero {
             });
             entry.ref_count = entry.ref_count.saturating_add(1);
         }
+
+        drop(st);
+        self.route_gen.fetch_add(1, Ordering::Release);
 
         Ok(next_epoch)
     }
@@ -505,6 +535,65 @@ impl ShardZeroLogManifestStore {
         if let Some(rec) = st.sys_shards.get_mut(&shard_id) {
             rec.log_manifest_chunk_id = chunk_id;
         }
+    }
+
+    /// Persist the updated log manifest pointer in a durable `Shard 0` snapshot first,
+    /// committing the in-memory update only after the root-pointer CAS succeeds.
+    pub fn put_durable(
+        &self,
+        shard_id: u64,
+        chunk_id: u128,
+        generation: u64,
+        store: &dyn ClusterMetaStore,
+    ) -> Result<u128, String> {
+        let updated_at_ms = now_ms();
+        let expected = store.get_root_meta_pointer()?;
+        let (bytes, next_gen, snap_chunk_id) = {
+            let st = self.shard_zero.inner.read().expect("shard 0 lock poisoned");
+            let next_gen = st.snapshot_gen.saturating_add(1);
+            let mut copy = st.clone();
+            copy.snapshot_gen = next_gen;
+            copy.log_manifests.insert(
+                shard_id,
+                LogManifestPointer {
+                    shard_id,
+                    chunk_id,
+                    generation,
+                    updated_at_ms,
+                },
+            );
+            if let Some(rec) = copy.sys_shards.get_mut(&shard_id) {
+                rec.log_manifest_chunk_id = chunk_id;
+            }
+            let snap_chunk_id =
+                next_snapshot_chunk_id(self.shard_zero.snapshot_salt, next_gen);
+            let bytes =
+                serde_json::to_vec(&copy).map_err(|e| format!("encode shard 0 snapshot: {e}"))?;
+            (bytes, next_gen, snap_chunk_id)
+        };
+        store.put_chunk(snap_chunk_id, bytes)?;
+        let ptr = snap_chunk_id.to_le_bytes();
+        let won = store.cas_root_meta_pointer(expected.as_deref(), &ptr)?;
+        if !won {
+            return Err("shard 0 snapshot CAS failed: lost root pointer race".to_string());
+        }
+        {
+            let mut st = self.shard_zero.inner.write().expect("shard 0 lock poisoned");
+            st.snapshot_gen = st.snapshot_gen.max(next_gen);
+            st.log_manifests.insert(
+                shard_id,
+                LogManifestPointer {
+                    shard_id,
+                    chunk_id,
+                    generation,
+                    updated_at_ms,
+                },
+            );
+            if let Some(rec) = st.sys_shards.get_mut(&shard_id) {
+                rec.log_manifest_chunk_id = chunk_id;
+            }
+        }
+        Ok(snap_chunk_id)
     }
 
     pub fn get(&self, shard_id: u64) -> Option<LogManifestPointer> {

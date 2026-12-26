@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use morze_lsm::{LsmConfig, LsmEngine};
@@ -20,9 +20,9 @@ use morzedb_proto::{
 };
 use morzedb_sql::ddl::{parse_statements, MorzeStmt};
 use morzedb_sql::udf::morze_next_prefix;
-use morzedb_sql::{Catalog, SharedSstRefs};
-use morzedb_turso_lsm::store::drive_cursor_op;
-use morzedb_turso_lsm::{InMemoryChunkStore, MorzeDbLocal};
+use morzedb_sql::Catalog;
+use morzedb_turso_lsm::store::{drive_cursor_op, SstChunkStore};
+use morzedb_turso_lsm::MorzeDbLocal;
 use reactor::{Fiber, FiberApi, FiberStatus};
 use rtrb::Producer;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,37 @@ const DEFAULT_TX_TTL_MS: u64 = 5_000;
 const MAX_TX_TTL_MS: u64 = 60_000;
 /// Default temp-pin TTL if the client passes `0`.
 const DEFAULT_TEMP_PIN_TTL_MS: u64 = 10_000;
+/// Maximum number of recently applied outbox records retained per shard.
+const MAX_OUTBOX_APPLIED: usize = 1_024;
+
+/// Adapter exposing [`ClusterMetaStore`] as an [`SstChunkStore`] for LSM cursor scans.
+struct ClusterChunkStore {
+    store: Arc<dyn ClusterMetaStore>,
+}
+
+impl SstChunkStore for ClusterChunkStore {
+    fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+        let bytes = self
+            .store
+            .get_chunk(chunk_id)?
+            .ok_or_else(|| format!("missing SST chunk {chunk_id}"))?;
+        let start = offset as usize;
+        let end = start
+            .checked_add(len as usize)
+            .ok_or_else(|| "chunk range overflow".to_string())?;
+        if end > bytes.len() {
+            return Err(format!(
+                "chunk {chunk_id} range {start}..{end} out of bounds (len {})",
+                bytes.len()
+            ));
+        }
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn put_chunk(&self, chunk_id: u128, data: Vec<u8>) -> Result<(), String> {
+        self.store.put_chunk(chunk_id, data)
+    }
+}
 
 /// One request dispatched from the TCP ingress loop to a lane thread.
 pub struct LaneRequest {
@@ -134,8 +165,8 @@ impl DedupeRing {
         if request_id == 0 {
             return;
         }
-        if self.map.contains_key(&request_id) {
-            self.map.insert(request_id, resp);
+        if let Some(existing) = self.map.get_mut(&request_id) {
+            *existing = resp;
             return;
         }
         if self.order.len() >= self.cap {
@@ -302,8 +333,6 @@ struct ShardState {
     dedupe: DedupeRing,
     catalog: Catalog,
     lsm: LsmEngine,
-    chunk_store: InMemoryChunkStore,
-    shared_refs: SharedSstRefs,
     sql_db: MorzeDbLocal,
     ddl_log: Vec<String>,
     sql_replay: Vec<String>,
@@ -318,7 +347,7 @@ struct ShardState {
 }
 
 impl ShardState {
-    fn open_new(shard_id: u64, group_id: u64) -> Result<Self, String> {
+    fn open_new(shard_id: u64, group_id: u64, lsm_cfg: LsmConfig) -> Result<Self, String> {
         let sql_db = MorzeDbLocal::open_in_memory().map_err(|e| e.to_string())?;
         if shard_id == 0 {
             sql_db
@@ -340,9 +369,7 @@ impl ShardState {
             lock: ShardLock::default(),
             dedupe: DedupeRing::new(DEDUPE_RING_CAP),
             catalog: Catalog::new(),
-            lsm: LsmEngine::new(LsmConfig::default()),
-            chunk_store: InMemoryChunkStore::new(),
-            shared_refs: SharedSstRefs::new(),
+            lsm: LsmEngine::new(lsm_cfg),
             sql_db,
             ddl_log: Vec::new(),
             sql_replay: Vec::new(),
@@ -357,8 +384,8 @@ impl ShardState {
         })
     }
 
-    fn from_snapshot(snap: PersistedShard) -> Result<Self, String> {
-        let mut st = Self::open_new(snap.shard_id, snap.group_id)?;
+    fn from_snapshot(snap: PersistedShard, lsm_cfg: LsmConfig) -> Result<Self, String> {
+        let mut st = Self::open_new(snap.shard_id, snap.group_id, lsm_cfg)?;
         for ddl in &snap.ddl_log {
             let _ = st.sql_db.execute(ddl);
         }
@@ -375,6 +402,10 @@ impl ShardState {
         st.sql_replay = snap.sql_replay;
         st.outbox_watermarks = snap.outbox_watermarks;
         st.outbox_applied = snap.outbox_applied;
+        if st.outbox_applied.len() > MAX_OUTBOX_APPLIED {
+            let excess = st.outbox_applied.len() - MAX_OUTBOX_APPLIED;
+            st.outbox_applied.drain(..excess);
+        }
         st.temp_pins = snap.temp_pins;
         st.approx_bytes = snap.approx_bytes;
         st.next_lsn = snap.next_lsn.max(lsn);
@@ -411,10 +442,14 @@ impl ShardState {
 
     fn record_kv_put(&mut self, cf_id: u32, key: Vec<u8>, val: Vec<u8>) {
         let lsn = self.alloc_lsn();
-        let added = key.len() + val.len();
+        let new_len = (key.len() + val.len()) as u64;
         self.lsm.put_cf(cf_id, key.clone(), val.clone(), lsn);
-        self.kv_live.insert((cf_id, key), val);
-        self.approx_bytes = self.approx_bytes.saturating_add(added as u64);
+        let old_len = self
+            .kv_live
+            .insert((cf_id, key.clone()), val)
+            .map(|prev| (key.len() + prev.len()) as u64)
+            .unwrap_or(0);
+        self.approx_bytes = self.approx_bytes.saturating_sub(old_len).saturating_add(new_len);
         self.dirty = true;
     }
 
@@ -542,8 +577,11 @@ struct LaneInner {
     data_dir: PathBuf,
     split_threshold_bytes: u64,
     memtable_budget_bytes: usize,
+    tombstone_compaction_ratio: f64,
+    clamped_waste_threshold: f64,
     cluster_store: Arc<dyn ClusterMetaStore>,
     shard_zero: ShardZero,
+    shard_route_cache: BTreeMap<u64, (u64, ShardRecord)>,
     lease_status: Arc<LeaseStatus>,
     open_shards: OpenShardCache,
     tx_table: TxTable,
@@ -551,7 +589,7 @@ struct LaneInner {
     bg_tx: Producer<BgJob>,
     committed_seq: u64,
     next_sst_chunk_id: u128,
-    temp_pins_global: TempPinTable,
+    shared_temp_pins: Arc<Mutex<TempPinTable>>,
     next_fiber_id: u64,
 }
 
@@ -564,6 +602,7 @@ impl LaneState {
         shard_zero: ShardZero,
         lease_status: Arc<LeaseStatus>,
         bg_tx: Producer<BgJob>,
+        shared_temp_pins: Arc<Mutex<TempPinTable>>,
     ) -> Self {
         let lane_mem_budget = (cfg.memtable_budget_bytes / cfg.lanes.max(1)).max(1024);
         let lane_bc_budget = (cfg.block_cache_bytes / cfg.lanes.max(1)).max(1024);
@@ -576,8 +615,11 @@ impl LaneState {
                 data_dir: cfg.data_dir.clone(),
                 split_threshold_bytes: cfg.split_threshold_bytes,
                 memtable_budget_bytes: lane_mem_budget,
+                tombstone_compaction_ratio: cfg.tombstone_compaction_ratio,
+                clamped_waste_threshold: cfg.clamped_waste_threshold,
                 cluster_store,
                 shard_zero,
+                shard_route_cache: BTreeMap::new(),
                 lease_status,
                 open_shards: OpenShardCache::new(cfg.max_open_shards),
                 tx_table: TxTable::new(lane_idx),
@@ -588,7 +630,7 @@ impl LaneState {
                     | ((cfg.node_id as u128) << 64)
                     | ((lane_idx as u128) << 48)
                     | 1,
-                temp_pins_global: TempPinTable::new(),
+                shared_temp_pins,
                 next_fiber_id: 1,
             }),
         }
@@ -664,7 +706,12 @@ impl LaneState {
         }
         let shard_ids: Vec<u64> = st.open_shards.shards.keys().copied().collect();
         for sid in shard_ids {
-            let _ = st.flush_shard(sid);
+            if let Err(e) = st.flush_shard(sid) {
+                eprintln!(
+                    "mdnode {}: failed to flush shard {sid} during shutdown: {e}",
+                    st.node_id
+                );
+            }
         }
     }
 }
@@ -798,22 +845,53 @@ impl LaneInner {
         Ok(())
     }
 
+    fn lsm_config(&self) -> LsmConfig {
+        LsmConfig {
+            tombstone_compaction_ratio: self.tombstone_compaction_ratio,
+            clamped_waste_threshold: self.clamped_waste_threshold,
+            ..LsmConfig::default()
+        }
+    }
+
     fn check_shard_epoch(
-        &self,
+        &mut self,
         shard_id: u64,
         route_epoch: u64,
         require_owner: bool,
     ) -> Result<ShardRecord, RpcResponse> {
-        let existing = self.shard_zero.get_shard(shard_id);
-        let rec = match existing {
-            Some(r) => r,
-            None => self.shard_zero.ensure_shard(
-                shard_id,
-                1,
-                self.node_id,
-                &self.owner_addr,
-                self.lease_status.epoch(),
-            ),
+        let cur_gen = self.shard_zero.route_gen();
+        let rec = if let Some((seen_gen, cached)) = self.shard_route_cache.get(&shard_id) {
+            if *seen_gen == cur_gen {
+                cached.clone()
+            } else {
+                let fresh = match self.shard_zero.get_shard(shard_id) {
+                    Some(r) => r,
+                    None => self.shard_zero.ensure_shard(
+                        shard_id,
+                        1,
+                        self.node_id,
+                        &self.owner_addr,
+                        self.lease_status.epoch(),
+                    ),
+                };
+                self.shard_route_cache
+                    .insert(shard_id, (cur_gen, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = match self.shard_zero.get_shard(shard_id) {
+                Some(r) => r,
+                None => self.shard_zero.ensure_shard(
+                    shard_id,
+                    1,
+                    self.node_id,
+                    &self.owner_addr,
+                    self.lease_status.epoch(),
+                ),
+            };
+            self.shard_route_cache
+                .insert(shard_id, (cur_gen, fresh.clone()));
+            fresh
         };
         if require_owner && rec.owner_node_id != self.node_id {
             return Err(rpc_err(
@@ -915,9 +993,9 @@ impl LaneInner {
             let snap: PersistedShard = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("decode shard {shard_id}: {e}"))?;
             self.block_cache.record_access(chunk_id, bytes.len());
-            ShardState::from_snapshot(snap)?
+            ShardState::from_snapshot(snap, self.lsm_config())?
         } else {
-            ShardState::open_new(shard_id, group_id)?
+            ShardState::open_new(shard_id, group_id, self.lsm_config())?
         };
         self.open_shards.insert(shard);
         Ok(self.open_shards.get_mut(shard_id).expect("just inserted"))
@@ -1013,10 +1091,9 @@ fn handle_exec(
     let exec_res = exec_sql_on_shard(shard, &rendered, false);
     shard.lock.release();
 
-    let resp = match exec_res {
+    match exec_res {
         Ok((rows_affected, last_insert_rowid)) => {
             shard.dirty = true;
-            shard.recompute_approx_bytes();
             let r = RpcResponse::Exec {
                 rows_affected,
                 last_insert_rowid,
@@ -1032,8 +1109,7 @@ fn handle_exec(
             st.node_id,
             st.owner_addr.clone(),
         ),
-    };
-    resp
+    }
 }
 
 fn handle_query(
@@ -1388,9 +1464,10 @@ fn handle_tx_commit(lane: &LaneState, shard_id: u64, tx_id: u64, request_id: u64
     shard.lock.release();
     match res {
         Ok(()) => {
+            let added_sql_bytes: u64 = tx.redo_sql_log.iter().map(|s| s.len() as u64).sum();
             shard.sql_replay.extend(tx.redo_sql_log);
+            shard.approx_bytes = shard.approx_bytes.saturating_add(added_sql_bytes);
             shard.dirty = true;
-            shard.recompute_approx_bytes();
             let resp = RpcResponse::TxCommit { committed_seq: seq };
             shard.dedupe.insert(request_id, resp.clone());
             st.committed_seq = st.committed_seq.saturating_add(1);
@@ -1544,17 +1621,37 @@ fn handle_split(
                 right_kv.insert((*cf, k.clone()), v.clone());
             }
         }
+        let mut shared_set = BTreeSet::new();
+        if let Ok(split_res) = parent.lsm.manifest().split_manifest(&split_key) {
+            for meta in split_res
+                .left
+                .iter_all_ssts()
+                .chain(split_res.right.iter_all_ssts())
+            {
+                if meta.shared {
+                    shared_set.insert(meta.chunk_id_128());
+                }
+            }
+        } else {
+            for meta in parent.lsm.manifest().iter_all_ssts() {
+                if meta.shared {
+                    shared_set.insert(meta.chunk_id_128());
+                }
+            }
+        }
+        let shared_ssts: Vec<u128> = shared_set.into_iter().collect();
         (
             left_kv,
             right_kv,
             parent.ddl_log.clone(),
             parent.sql_replay.clone(),
-            parent.shared_refs.iter().map(|(&cid, _)| cid).collect::<Vec<u128>>(),
+            shared_ssts,
         )
     };
 
     let left_id = st.shard_zero.alloc_shard_id();
     let right_id = st.shard_zero.alloc_shard_id();
+    let child_lsm_cfg = st.lsm_config();
 
     // Materialize and persist BOTH child shards BEFORE mutating Shard 0 routing.
     let materialize_child = |child_id: u64,
@@ -1562,7 +1659,7 @@ fn handle_split(
                              ddl: &[String],
                              replay: &[String]|
      -> Result<(u128, u64), String> {
-        let mut child = ShardState::open_new(child_id, parent_rec.group_id)?;
+        let mut child = ShardState::open_new(child_id, parent_rec.group_id, child_lsm_cfg.clone())?;
         for s in ddl {
             child.sql_db.execute(s).map_err(|e| e.to_string())?;
         }
@@ -1666,6 +1763,15 @@ fn handle_split(
         .update_shard_manifest(left_id, left_cid, left_size);
     st.shard_zero
         .update_shard_manifest(right_id, right_cid, right_size);
+    // Invalidate parent and refresh cached child route entries.
+    let cache_gen = st.shard_zero.route_gen();
+    st.shard_route_cache.remove(&shard_id);
+    if let Some(lr) = st.shard_zero.get_shard(left_id) {
+        st.shard_route_cache.insert(left_id, (cache_gen, lr));
+    }
+    if let Some(rr) = st.shard_zero.get_shard(right_id) {
+        st.shard_route_cache.insert(right_id, (cache_gen, rr));
+    }
 
     let resp = RpcResponse::Split {
         left_shard_id: left_id,
@@ -1786,6 +1892,9 @@ fn handle_scan_range(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let chunk_store = ClusterChunkStore {
+        store: Arc::clone(&st.cluster_store),
+    };
     let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
         Ok(s) => s,
         Err(e) => return rpc_err(ErrorCode::IoError, e, rec.route_epoch, st.node_id, st.owner_addr.clone()),
@@ -1799,11 +1908,21 @@ fn handle_scan_range(
     let mut has_more = false;
     let mut probe = low_key;
     loop {
-        let next = drive_cursor_op(&mut shard.lsm, cf_id, &shard.chunk_store, |c| {
+        let next = drive_cursor_op(&mut shard.lsm, cf_id, &chunk_store, |c| {
             c.seek_ge(&probe)
         });
-        let Ok(Some((k, v))) = next else {
-            break;
+        let (k, v) = match next {
+            Ok(Some(kv)) => kv,
+            Ok(None) => break,
+            Err(e) => {
+                return rpc_err(
+                    ErrorCode::IoError,
+                    e,
+                    rec.route_epoch,
+                    st.node_id,
+                    st.owner_addr.clone(),
+                );
+            }
         };
         if !high_key.is_empty() && k.as_slice() >= high_key.as_slice() {
             break;
@@ -1842,6 +1961,9 @@ fn handle_skip_scan(
             st.owner_addr.clone(),
         );
     }
+    let chunk_store = ClusterChunkStore {
+        store: Arc::clone(&st.cluster_store),
+    };
     let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
         Ok(s) => s,
         Err(e) => return rpc_err(ErrorCode::IoError, e, rec.route_epoch, st.node_id, st.owner_addr.clone()),
@@ -1856,11 +1978,21 @@ fn handle_skip_scan(
     let mut has_more = false;
     let mut probe = start_key;
     loop {
-        let next = drive_cursor_op(&mut shard.lsm, cf_id, &shard.chunk_store, |c| {
+        let next = drive_cursor_op(&mut shard.lsm, cf_id, &chunk_store, |c| {
             c.seek_ge(&probe)
         });
-        let Ok(Some((k, _))) = next else {
-            break;
+        let (k, _) = match next {
+            Ok(Some(kv)) => kv,
+            Ok(None) => break,
+            Err(e) => {
+                return rpc_err(
+                    ErrorCode::IoError,
+                    e,
+                    rec.route_epoch,
+                    st.node_id,
+                    st.owner_addr.clone(),
+                );
+            }
         };
         if k.len() < plen {
             let mut next_probe = k;
@@ -1942,6 +2074,10 @@ fn handle_outbox_apply(
             target_hash: entry.target_hash,
             delta: entry.delta,
         });
+        if shard.outbox_applied.len() > MAX_OUTBOX_APPLIED {
+            let excess = shard.outbox_applied.len() - MAX_OUTBOX_APPLIED;
+            shard.outbox_applied.drain(..excess);
+        }
         watermark = entry.outbox_seq;
         applied_count = applied_count.saturating_add(1);
     }
@@ -1968,13 +2104,16 @@ fn handle_temp_pin(
         return resp;
     }
     let now = now_ms();
-    st.temp_pins_global.reap_expired(now);
     let effective_ttl = if ttl_ms == 0 {
         DEFAULT_TEMP_PIN_TTL_MS
     } else {
         ttl_ms
     };
-    let expires_at_ms = st.temp_pins_global.pin(target_hash, effective_ttl, now);
+    let expires_at_ms = {
+        let mut pins = st.shared_temp_pins.lock().expect("temp pins lock poisoned");
+        pins.reap_expired(now);
+        pins.pin(target_hash, effective_ttl, now)
+    };
     RpcResponse::TempPin { expires_at_ms }
 }
 
@@ -2041,11 +2180,13 @@ fn exec_sql_on_shard(
                     MorzeStmt::TruncateTable(tt) => {
                         let del = format!("DELETE FROM {}", quote_ident(&tt.name));
                         shard.sql_db.execute(&del).map_err(|e| e.to_string())?;
+                        shard.approx_bytes = shard.approx_bytes.saturating_add(del.len() as u64);
                         shard.sql_replay.push(del);
                     }
                     MorzeStmt::SplitAt(_) | MorzeStmt::CompactShard(_) => {}
                     MorzeStmt::Sql(s) => {
                         shard.sql_db.execute(&s).map_err(|e| e.to_string())?;
+                        shard.approx_bytes = shard.approx_bytes.saturating_add(s.len() as u64);
                         if is_ddl {
                             shard.ddl_log.push(s);
                         } else {
@@ -2059,6 +2200,7 @@ fn exec_sql_on_shard(
         }
         Err(_) => {
             shard.sql_db.execute(sql).map_err(|e| e.to_string())?;
+            shard.approx_bytes = shard.approx_bytes.saturating_add(sql.len() as u64);
             if is_ddl {
                 shard.ddl_log.push(sql.to_string());
                 Ok((0, 0))

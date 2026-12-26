@@ -1546,7 +1546,7 @@ impl ProgramState {
                 self.uses_subjournal = true;
             }
             if let Some(engine) = connection.db.row_engine() {
-                engine.savepoint(crate::SavepointAction::Begin("__stmt__".to_string()))?;
+                engine.savepoint(crate::SavepointAction::BeginStmt)?;
                 self.has_row_engine_stmt_savepoint = true;
             }
         }
@@ -1599,7 +1599,7 @@ impl ProgramState {
                 let row_engine_res = if self.has_row_engine_stmt_savepoint {
                     self.has_row_engine_stmt_savepoint = false;
                     if let Some(engine) = connection.db.row_engine() {
-                        engine.savepoint(crate::SavepointAction::Release("__stmt__".to_string()))
+                        engine.savepoint(crate::SavepointAction::ReleaseStmt)
                     } else {
                         Ok(())
                     }
@@ -1634,12 +1634,8 @@ impl ProgramState {
                     self.has_row_engine_stmt_savepoint = false;
                     if let Some(engine) = connection.db.row_engine() {
                         engine
-                            .savepoint(crate::SavepointAction::RollbackTo("__stmt__".to_string()))
-                            .and_then(|()| {
-                                engine.savepoint(crate::SavepointAction::Release(
-                                    "__stmt__".to_string(),
-                                ))
-                            })
+                            .savepoint(crate::SavepointAction::RollbackStmt)
+                            .and_then(|()| engine.savepoint(crate::SavepointAction::ReleaseStmt))
                             .err()
                     } else {
                         None
@@ -1709,8 +1705,8 @@ impl ProgramState {
         if self.uses_subjournal {
             pager.stop_use_subjournal();
             self.uses_subjournal = false;
-        self.has_row_engine_stmt_savepoint = false;
         }
+        self.has_row_engine_stmt_savepoint = false;
         for p in &attached_pagers {
             p.stop_use_subjournal();
         }

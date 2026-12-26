@@ -312,6 +312,9 @@ impl FromRow for Row {
 
 /// Builds a `Vec<SqlValue>` from heterogeneous parameters implementing `ToSql`.
 ///
+/// Panics if any parameter fails `ToSql::to_sql` (for example `u64` values
+/// greater than `i64::MAX`). Use [`try_params!`] for fallible conversion.
+///
 /// ```
 /// use morzedb_client::params;
 /// let p = params![42_i64, "hello", true];
@@ -331,5 +334,29 @@ macro_rules! params {
             );
         )+
         __params
+    }};
+}
+
+/// Builds a `Result<Vec<SqlValue>, MorzeDbError>` from heterogeneous parameters
+/// implementing `ToSql`, returning an error instead of panicking on failure.
+///
+/// ```
+/// use morzedb_client::try_params;
+/// let p = try_params![42_i64, "hello", true].unwrap();
+/// assert_eq!(p.len(), 3);
+/// ```
+#[macro_export]
+macro_rules! try_params {
+    () => {
+        Ok::<Vec<$crate::SqlValue>, $crate::MorzeDbError>(Vec::new())
+    };
+    ($($val:expr),+ $(,)?) => {{
+        (|| -> Result<Vec<$crate::SqlValue>, $crate::MorzeDbError> {
+            let mut __params = Vec::<$crate::SqlValue>::new();
+            $(
+                __params.push($crate::ToSql::to_sql(&$val)?);
+            )+
+            Ok(__params)
+        })()
     }};
 }

@@ -367,6 +367,44 @@ pub fn decode_key(input: &[u8], specs: &[KeySpec]) -> Result<Vec<OwnedKeyCol>, K
     Ok(out)
 }
 
+/// Return the exact byte length consumed by `num_cols` ascending memcomparable
+/// key columns at the start of `input`.
+pub fn encoded_key_prefix_len(input: &[u8], num_cols: usize) -> Result<usize, KeyError> {
+    let mut pos = 0usize;
+    for _ in 0..num_cols {
+        if pos >= input.len() {
+            return Err(KeyError::Truncated);
+        }
+        let tag = input[pos];
+        pos += 1;
+        match tag {
+            TAG_NULL => {}
+            TAG_NUM => {
+                if pos >= input.len() {
+                    return Err(KeyError::Truncated);
+                }
+                let sub = input[pos];
+                pos += 1;
+                match sub {
+                    NUM_NEG_INF | NUM_ZERO | NUM_POS_INF => {}
+                    NUM_NEG_FINITE | NUM_POS_FINITE => {
+                        if pos + 10 > input.len() {
+                            return Err(KeyError::Truncated);
+                        }
+                        pos += 10;
+                    }
+                    other => return Err(KeyError::InvalidNumeric(other)),
+                }
+            }
+            TAG_TEXT | TAG_BLOB => {
+                let _ = decode_escaped_bytes(input, &mut pos, false)?;
+            }
+            other => return Err(KeyError::InvalidTag(other)),
+        }
+    }
+    Ok(pos)
+}
+
 /// 8-byte big-endian `XXH3-64` hash prefix for `HASH`-sharded groups.
 #[inline]
 pub fn xxh3_64_be(data: &[u8]) -> [u8; 8] {

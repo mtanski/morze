@@ -1,6 +1,6 @@
 use std::io;
 
-use morzedb_client::{params, FromRow, FromSql, MorzeDbError, Row, SqlValue, ToSql};
+use morzedb_client::{params, try_params, FromRow, FromSql, MorzeDbError, Row, SqlValue, ToSql};
 use morzedb_proto::{ErrorCode, RpcErrorPayload};
 
 #[derive(Debug, PartialEq)]
@@ -68,6 +68,20 @@ fn u64_overflow_returns_invalid_argument() {
     let err = too_big.to_sql().unwrap_err();
     assert!(matches!(err, MorzeDbError::InvalidArgument(_)));
     assert!(!err.is_retryable());
+}
+
+#[test]
+fn try_params_macro_handles_empty_valid_and_overflow() {
+    assert!(try_params![].unwrap().is_empty());
+
+    let ok = try_params![1_i64, "two", true].unwrap();
+    assert_eq!(ok.len(), 3);
+    assert_eq!(ok[0], SqlValue::Int(1));
+    assert_eq!(ok[1], SqlValue::Text("two".to_string()));
+    assert_eq!(ok[2], SqlValue::Int(1));
+
+    let err = try_params![1_i64, u64::MAX].unwrap_err();
+    assert!(matches!(err, MorzeDbError::InvalidArgument(_)));
 }
 
 #[test]

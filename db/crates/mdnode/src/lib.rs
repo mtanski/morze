@@ -22,5 +22,8 @@ pub use meta::{
     DdlHistoryRecord, LogManifestPointer, ShardRecord, ShardZero, ShardZeroLogManifestStore,
     SharedSstRefRecord, TableGroupRecord,
 };
-pub use outbox::{DrainResult, OutboxBatchItem, OutboxDrainer, TempPinTable};
+pub use outbox::{
+    DrainResult, OutboxBatchItem, OutboxDrainer, TempPinTable, MAX_TEMP_PIN_ENTRIES,
+    MAX_TEMP_PIN_TTL_MS,
+};
 pub use server::MdnodeServer;

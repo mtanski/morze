@@ -72,6 +72,9 @@ pub enum SavepointAction {
     Begin(String),
     Release(String),
     RollbackTo(String),
+    BeginStmt,
+    ReleaseStmt,
+    RollbackStmt,
 }
 
 /// Optional row-storage engine override for main-database tables and indexes

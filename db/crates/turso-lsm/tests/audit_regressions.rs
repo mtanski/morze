@@ -55,14 +55,18 @@ fn nested_savepoints_release_inner_rollback_outer_and_missing_error() {
     engine
         .savepoint(SavepointAction::Begin("outer".to_string()))
         .unwrap();
-    cur.insert(&BTreeKey::TableRowId((1, Some(&rec))))
-        .unwrap();
+    done(
+        cur.insert(&BTreeKey::TableRowId((1, Some(&rec))))
+            .unwrap(),
+    );
 
     engine
         .savepoint(SavepointAction::Begin("inner".to_string()))
         .unwrap();
-    cur.insert(&BTreeKey::TableRowId((2, Some(&rec))))
-        .unwrap();
+    done(
+        cur.insert(&BTreeKey::TableRowId((2, Some(&rec))))
+            .unwrap(),
+    );
     engine
         .savepoint(SavepointAction::Release("inner".to_string()))
         .unwrap();
@@ -92,8 +96,10 @@ fn wal_append_failure_is_non_destructive_and_retryable() {
     engine.set_pending_flags(0x04);
     let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
     let rec = ImmutableRecord::from_values(&[Value::from_i64(42)], 1).unwrap();
-    cur.insert(&BTreeKey::TableRowId((1, Some(&rec))))
-        .unwrap();
+    done(
+        cur.insert(&BTreeKey::TableRowId((1, Some(&rec))))
+            .unwrap(),
+    );
 
     // First commit fails during WAL append.
     assert!(engine.commit().is_err());
@@ -109,8 +115,10 @@ fn wal_append_failure_is_non_destructive_and_retryable() {
 
     // Clear via rollback when a subsequent failure occurs.
     sink.fail.store(true, Ordering::SeqCst);
-    cur.insert(&BTreeKey::TableRowId((2, Some(&rec))))
-        .unwrap();
+    done(
+        cur.insert(&BTreeKey::TableRowId((2, Some(&rec))))
+            .unwrap(),
+    );
     assert!(engine.commit().is_err());
     engine.rollback().unwrap();
     assert_eq!(done(cur.count().unwrap()), 1);
@@ -184,4 +192,111 @@ fn table_binding_and_clear_table_reject_invalid_inputs() {
 
     let engine = MorzeRowEngine::in_memory();
     assert!(engine.clear_table(99).is_err());
+}
+
+#[test]
+fn concurrent_commit_and_insert_never_loses_writes() {
+    let engine = Arc::new(MorzeRowEngine::in_memory());
+    let total = 200i64;
+
+    let writer_engine = engine.clone();
+    let writer = std::thread::spawn(move || {
+        let mut cur = writer_engine.open_cursor(2, false, true, 1, true).unwrap();
+        for i in 1..=total {
+            let rec = ImmutableRecord::from_values(&[Value::from_i64(i * 10)], 1).unwrap();
+            done(
+                cur.insert(&BTreeKey::TableRowId((i, Some(&rec))))
+                    .unwrap(),
+            );
+            if i % 5 == 0 {
+                std::thread::yield_now();
+            }
+        }
+    });
+
+    let committer_engine = engine.clone();
+    let committer = std::thread::spawn(move || {
+        for _ in 0..total {
+            committer_engine.commit().unwrap();
+            std::thread::yield_now();
+        }
+    });
+
+    writer.join().unwrap();
+    committer.join().unwrap();
+    engine.commit().unwrap();
+
+    let mut cur = engine.open_cursor(2, false, false, 1, true).unwrap();
+    assert_eq!(done(cur.count().unwrap()), total as usize);
+}
+
+#[test]
+fn set_root_page_refreshes_binding_prefix_and_clears_current() {
+    let engine = MorzeRowEngine::in_memory();
+    let mut c2 = engine.open_cursor(2, false, true, 1, true).unwrap();
+    let mut c3 = engine.open_cursor(3, false, true, 1, true).unwrap();
+
+    let r2 = ImmutableRecord::from_values(&[Value::from_i64(200)], 1).unwrap();
+    let r3 = ImmutableRecord::from_values(&[Value::from_i64(300)], 1).unwrap();
+    done(c2.insert(&BTreeKey::TableRowId((1, Some(&r2)))).unwrap());
+    done(c3.insert(&BTreeKey::TableRowId((1, Some(&r3)))).unwrap());
+    engine.commit().unwrap();
+
+    assert_eq!(done(c2.rowid().unwrap()), Some(1));
+    assert!(c2.has_record());
+
+    // Switching root page must clear current position and switch prefix.
+    c2.set_root_page(3);
+    assert_eq!(c2.root_page(), 3);
+    assert_eq!(done(c2.rowid().unwrap()), None);
+    assert!(!c2.has_record());
+
+    done(c2.rewind().unwrap());
+    let rec = done(c2.record().unwrap()).expect("row on root_page 3");
+    let vals = rec.get_values().unwrap();
+    assert!(matches!(
+        vals.first(),
+        Some(turso_core::ValueRef::Numeric(turso_core::Numeric::Integer(300)))
+    ));
+}
+
+#[test]
+fn user_savepoint_named_stmt_does_not_collide_with_internal_stmt_savepoint() {
+    let db = MorzeDbLocal::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL);")
+        .unwrap();
+
+    db.execute("BEGIN;").unwrap();
+    db.execute("SAVEPOINT __stmt__;").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a');").unwrap();
+    // Aborted statement uses internal BeginStmt/RollbackStmt/ReleaseStmt.
+    assert!(db.execute("INSERT INTO t VALUES (2, 'b'), (3, 'a');").is_err());
+    // User savepoint `__stmt__` must still exist and be releasable.
+    db.execute("RELEASE SAVEPOINT __stmt__;").unwrap();
+    db.execute("COMMIT;").unwrap();
+
+    let rows = db.query_rows("SELECT id, code FROM t ORDER BY id ASC;").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(int_val(&rows[0][0]), 1);
+    assert_eq!(text_val(&rows[0][1]), "a");
+}
+
+#[test]
+fn set_root_page_invalid_leaves_cursor_unchanged() {
+    let engine = MorzeRowEngine::in_memory();
+    let mut cur = engine.open_cursor(2, false, true, 1, true).unwrap();
+    let rec = ImmutableRecord::from_values(&[Value::from_i64(777)], 1).unwrap();
+    done(cur.insert(&BTreeKey::TableRowId((1, Some(&rec)))).unwrap());
+    engine.commit().unwrap();
+
+    // Invalid root page (negative and > u16::MAX) must fail without desyncing cursor state.
+    cur.set_root_page(-1);
+    assert_eq!(cur.root_page(), 2);
+    assert_eq!(done(cur.rowid().unwrap()), Some(1));
+    assert!(cur.has_record());
+
+    cur.set_root_page(u16::MAX as i64 + 1);
+    assert_eq!(cur.root_page(), 2);
+    assert_eq!(done(cur.rowid().unwrap()), Some(1));
+    assert!(cur.has_record());
 }

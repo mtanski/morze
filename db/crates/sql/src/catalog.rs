@@ -422,9 +422,28 @@ fn validate_interleave_prefix(
     }
     for (i, parent_col) in parent.partition_cols.iter().enumerate() {
         let child_col = norm(&child_part_cols[i]);
-        let p_ty = parent.col_types.get(parent_col).map(|s| s.as_str()).unwrap_or("");
-        let c_ty = child_col_types.get(&child_col).map(|s| s.as_str()).unwrap_or("");
-        if !p_ty.is_empty() && !c_ty.is_empty() && !types_compatible(p_ty, c_ty) {
+        let p_ty = parent
+            .col_types
+            .get(parent_col)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SqlError::Catalog(format!(
+                    "cannot interleave '{child_name}' in parent '{}': parent partition column '{parent_col}' is missing a declared type",
+                    parent.name
+                ))
+            })?;
+        let c_ty = child_col_types
+            .get(&child_col)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SqlError::Catalog(format!(
+                    "cannot interleave '{child_name}' in parent '{}': child partition column '{child_col}' is missing a declared type",
+                    parent.name
+                ))
+            })?;
+        if !types_compatible(p_ty, c_ty) {
             return Err(SqlError::Catalog(format!(
                 "cannot interleave '{child_name}' in parent '{}': partition column {i} type mismatch ('{c_ty}' vs '{p_ty}')",
                 parent.name

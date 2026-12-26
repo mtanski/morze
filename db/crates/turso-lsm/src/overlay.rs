@@ -26,9 +26,15 @@ enum UndoEntry {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SavepointKey {
+    User(String),
+    Stmt,
+}
+
 #[derive(Debug)]
 struct SavepointFrame {
-    name: String,
+    key: SavepointKey,
     undo_len: usize,
 }
 
@@ -91,13 +97,28 @@ impl TxnOverlay {
 
     pub fn begin_savepoint(&mut self, name: String) {
         self.savepoints.push(SavepointFrame {
-            name,
+            key: SavepointKey::User(name),
+            undo_len: self.undo.len(),
+        });
+    }
+
+    pub fn begin_stmt_savepoint(&mut self) {
+        self.savepoints.push(SavepointFrame {
+            key: SavepointKey::Stmt,
             undo_len: self.undo.len(),
         });
     }
 
     pub fn release_savepoint(&mut self, name: &str) -> bool {
-        let Some(pos) = self.savepoints.iter().rposition(|sp| sp.name == name) else {
+        self.release_savepoint_key(&SavepointKey::User(name.to_string()))
+    }
+
+    pub fn release_stmt_savepoint(&mut self) -> bool {
+        self.release_savepoint_key(&SavepointKey::Stmt)
+    }
+
+    fn release_savepoint_key(&mut self, key: &SavepointKey) -> bool {
+        let Some(pos) = self.savepoints.iter().rposition(|sp| &sp.key == key) else {
             return false;
         };
         self.savepoints.truncate(pos);
@@ -108,7 +129,15 @@ impl TxnOverlay {
     }
 
     pub fn rollback_to_savepoint(&mut self, name: &str) -> bool {
-        let Some(pos) = self.savepoints.iter().rposition(|sp| sp.name == name) else {
+        self.rollback_to_savepoint_key(&SavepointKey::User(name.to_string()))
+    }
+
+    pub fn rollback_to_stmt_savepoint(&mut self) -> bool {
+        self.rollback_to_savepoint_key(&SavepointKey::Stmt)
+    }
+
+    fn rollback_to_savepoint_key(&mut self, key: &SavepointKey) -> bool {
+        let Some(pos) = self.savepoints.iter().rposition(|sp| &sp.key == key) else {
             return false;
         };
         let target_len = self.savepoints[pos].undo_len;

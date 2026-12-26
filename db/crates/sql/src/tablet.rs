@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use morze_lsm::{LsmConfig, LsmEngine, SstMeta};
-use morzedb_turso_lsm::memcmp::{encode_key, KeyCol, KeySpec};
+use morzedb_turso_lsm::memcmp::{encode_key, encoded_key_prefix_len, KeyCol, KeySpec};
 use morzedb_turso_lsm::store::drive_cursor_op;
 use morzedb_turso_lsm::{InMemoryChunkStore, MorzeDbLocal, SstChunkStore};
 use turso_core::Value;
 
-use crate::catalog::{Catalog, TablePlacement};
+use crate::catalog::{Catalog, ShardStrategy, TablePlacement};
 use crate::ddl::{parse_statements, CompactShardStmt, MorzeStmt, SplitAtStmt};
 use crate::udf::morze_next_prefix;
 use crate::SqlError;
@@ -544,10 +544,11 @@ impl LocalTablet {
                             dt.name
                         )));
                     }
+                    let quoted_name = quote_ident(&dt.name);
                     let drop_sql = if dt.if_exists {
-                        format!("DROP TABLE IF EXISTS {}", dt.name)
+                        format!("DROP TABLE IF EXISTS {quoted_name}")
                     } else {
-                        format!("DROP TABLE {}", dt.name)
+                        format!("DROP TABLE {quoted_name}")
                     };
                     let db = self.ensure_sql_db()?;
                     db.execute(&drop_sql)
@@ -556,22 +557,62 @@ impl LocalTablet {
                 }
                 MorzeStmt::TruncateTable(tt) => {
                     let mut dropped_chunks = Vec::new();
-                    let target = self
-                        .catalog
-                        .find_table(&tt.name)
-                        .map(|(g, m)| (g.to_string(), m.placement.clone()));
-                    if let Some((group, placement)) = target {
-                        if let TablePlacement::ColocatedCf { cf_id } = placement {
-                            if !self.catalog.is_cf_inlined(&group, cf_id) {
-                                let removed = self.lsm.drop_cf(cf_id);
-                                let mut seen = BTreeSet::new();
-                                let mut refs =
-                                    self.shared_refs.lock().expect("shared_refs lock poisoned");
-                                for s in removed {
-                                    let cid = s.chunk_id_128();
-                                    if seen.insert(cid) && refs.release(cid) {
-                                        dropped_chunks.push(cid);
-                                    }
+                    let target = self.catalog.find_table(&tt.name).map(|(g, m)| {
+                        let strategy = self
+                            .catalog
+                            .get_group(g)
+                            .map(|gm| gm.strategy)
+                            .unwrap_or(ShardStrategy::None);
+                        (
+                            g.to_string(),
+                            strategy,
+                            m.cf_id,
+                            m.table_id,
+                            m.partition_cols.len(),
+                            m.placement.clone(),
+                        )
+                    });
+                    if let Some((group, strategy, cf_id, table_id, part_col_count, placement)) =
+                        target
+                    {
+                        let is_inlined = matches!(placement, TablePlacement::Inlined { .. })
+                            || self.catalog.is_cf_inlined(&group, cf_id);
+                        if is_inlined {
+                            let existing = self.scan_cf_forward(cf_id)?;
+                            let hash_prefix_len = match strategy {
+                                ShardStrategy::Hash => 8usize,
+                                ShardStrategy::Range | ShardStrategy::None => 0usize,
+                            };
+                            let mut to_delete = Vec::new();
+                            for (k, _) in existing {
+                                if k.len() < hash_prefix_len + 2 {
+                                    continue;
+                                }
+                                let Ok(part_len) =
+                                    encoded_key_prefix_len(&k[hash_prefix_len..], part_col_count)
+                                else {
+                                    continue;
+                                };
+                                let tid_off = hash_prefix_len + part_len;
+                                if k.len() >= tid_off + 2
+                                    && u16::from_be_bytes([k[tid_off], k[tid_off + 1]]) == table_id
+                                {
+                                    to_delete.push(k);
+                                }
+                            }
+                            for k in to_delete {
+                                let lsn = self.alloc_lsn();
+                                self.lsm.delete_cf(cf_id, k, lsn);
+                            }
+                        } else if let TablePlacement::ColocatedCf { cf_id } = placement {
+                            let removed = self.lsm.drop_cf(cf_id);
+                            let mut seen = BTreeSet::new();
+                            let mut refs =
+                                self.shared_refs.lock().expect("shared_refs lock poisoned");
+                            for s in removed {
+                                let cid = s.chunk_id_128();
+                                if seen.insert(cid) && refs.release(cid) {
+                                    dropped_chunks.push(cid);
                                 }
                             }
                         }
@@ -582,7 +623,8 @@ impl LocalTablet {
                         )));
                     }
                     let db = self.ensure_sql_db()?;
-                    db.execute(&format!("DELETE FROM {}", tt.name))
+                    let quoted_name = quote_ident(&tt.name);
+                    db.execute(&format!("DELETE FROM {quoted_name}"))
                         .map_err(|e| SqlError::Engine(e.to_string()))?;
                     results.push(ExecResult::DroppedChunks(dropped_chunks));
                 }
@@ -650,6 +692,10 @@ impl LocalTablet {
         *guard = guard.saturating_add(1);
         id
     }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn format_sql_value(value: &Value) -> String {

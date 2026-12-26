@@ -956,3 +956,71 @@ fn tcp_transport_empty_response_frame_returns_clean_error() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn multi_page_sync_does_not_advance_epoch_on_partial_failure() {
+    struct PartialFailSync {
+        fail_second_page: Mutex<bool>,
+        calls: Mutex<Vec<u64>>,
+    }
+
+    impl RpcTransport for PartialFailSync {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes {
+                    since_route_epoch, ..
+                } => {
+                    self.calls.lock().unwrap().push(*since_route_epoch);
+                    if *since_route_epoch == 0 {
+                        Ok(RpcResponse::SyncRoutes {
+                            routes: vec![route(1, 1, b"", b"m", 1, "n1:9000", 2)],
+                            latest_route_epoch: 5,
+                            has_more: true,
+                        })
+                    } else if *self.fail_second_page.lock().unwrap() {
+                        Err(MorzeDbError::Timeout("page 2 timed out".to_string()))
+                    } else {
+                        Ok(RpcResponse::SyncRoutes {
+                            routes: vec![
+                                route(2, 1, b"m", b"t", 2, "n2:9000", 2),
+                                route(3, 1, b"t", b"", 3, "n3:9000", 5),
+                            ],
+                            latest_route_epoch: 5,
+                            has_more: false,
+                        })
+                    }
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    let transport = Arc::new(PartialFailSync {
+        fail_second_page: Mutex::new(true),
+        calls: Mutex::new(Vec::new()),
+    });
+    let router = morzedb_client::ShardRouter::new(
+        vec!["n1:9000".to_string()],
+        transport.clone(),
+        Duration::from_secs(2),
+    );
+    router.register_group("g", 1);
+
+    // First refresh fails on page 2 -> latest_route_epoch must stay 0!
+    assert!(router.refresh().is_err());
+    assert_eq!(router.latest_route_epoch(), 0);
+
+    // Second refresh succeeds and completes the full sync -> advances to 5.
+    *transport.fail_second_page.lock().unwrap() = false;
+    let epoch = router.refresh().unwrap();
+    assert_eq!(epoch, 5);
+    assert_eq!(router.latest_route_epoch(), 5);
+    assert_eq!(router.resolve_key("g", b"a").unwrap().shard_id, 1);
+    assert_eq!(router.resolve_key("g", b"p").unwrap().shard_id, 2);
+    assert_eq!(router.resolve_key("g", b"z").unwrap().shard_id, 3);
+}

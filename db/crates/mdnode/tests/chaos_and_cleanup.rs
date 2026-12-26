@@ -1,6 +1,8 @@
 //! Chaos, cleanup, outbox, and auto-split fault-injection test suite for `morzedb-mdnode`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use morze_log::{LogManifest, SegmentMeta};
 use morze_lsm::{LsmConfig, LsmEngine, LsmGet, SstMeta};
@@ -8,9 +10,15 @@ use morzedb_mdnode::cleanup::{
     flush_memtable_to_store, pick_split_key, run_compaction_cf, should_auto_split,
     trim_wal_before, PendingManifestGc,
 };
-use morzedb_mdnode::cluster::{ClusterMetaStore, InMemoryClusterStore};
+use morzedb_mdnode::cluster::{ClusterMetaStore, InMemoryClusterStore, LeaseStatus};
+use morzedb_mdnode::config::MdnodeConfig;
+use morzedb_mdnode::lane::{LaneState, BG_RING_CAP};
 use morzedb_mdnode::meta::{ShardRecord, ShardZero};
-use morzedb_mdnode::outbox::{OutboxBatchItem, OutboxDrainer, TempPinTable};
+use morzedb_mdnode::outbox::{
+    OutboxBatchItem, OutboxDrainer, TempPinTable, MAX_TEMP_PIN_ENTRIES, MAX_TEMP_PIN_TTL_MS,
+};
+use morzedb_proto::{OutboxEntry, RpcRequest, RpcResponse};
+use rtrb::RingBuffer;
 
 /// Helper to read a key synchronously from `LsmEngine` backed by `ClusterMetaStore`.
 fn lsm_get_sync(lsm: &mut LsmEngine, cf_id: u32, key: &[u8], store: &dyn ClusterMetaStore) -> Option<Vec<u8>> {
@@ -609,4 +617,232 @@ fn temp_pin_blocks_gc_until_ttl_expires() {
         .expect("drain after pin expiry");
     assert_eq!(deleted, vec![chunk_id]);
     assert!(store.get_chunk(chunk_id).unwrap().is_none());
+}
+
+#[test]
+fn pending_manifest_gc_retains_remaining_entries_on_delete_error() {
+    struct FailOnceDeleteStore {
+        inner: InMemoryClusterStore,
+        fail_chunk: u128,
+        should_fail: AtomicBool,
+    }
+
+    impl ClusterMetaStore for FailOnceDeleteStore {
+        fn acquire_or_renew_lease(
+            &self,
+            node_id: u64,
+            addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner.acquire_or_renew_lease(node_id, addr, ttl_ms, now_ms)
+        }
+        fn release_lease(&self, node_id: u64, epoch: u64) -> Result<(), String> {
+            self.inner.release_lease(node_id, epoch)
+        }
+        fn get_lease(&self, node_id: u64, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_lease(node_id, now_ms)
+        }
+        fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_root_meta_pointer()
+        }
+        fn cas_root_meta_pointer(
+            &self,
+            expected: Option<&[u8]>,
+            new_val: &[u8],
+        ) -> Result<bool, String> {
+            self.inner.cas_root_meta_pointer(expected, new_val)
+        }
+        fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
+            self.inner.put_chunk(chunk_id, bytes)
+        }
+        fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_chunk(chunk_id)
+        }
+        fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+            if chunk_id == self.fail_chunk && self.should_fail.swap(false, Ordering::AcqRel) {
+                return Err("injected delete failure".to_string());
+            }
+            self.inner.delete_chunk(chunk_id)
+        }
+    }
+
+    let store = FailOnceDeleteStore {
+        inner: InMemoryClusterStore::new(),
+        fail_chunk: 2,
+        should_fail: AtomicBool::new(true),
+    };
+    for cid in [1u128, 2, 3] {
+        store.put_chunk(cid, b"manifest".to_vec()).unwrap();
+    }
+
+    let mut gc = PendingManifestGc::new(100);
+    gc.enqueue(1, 0);
+    gc.enqueue(2, 0);
+    gc.enqueue(3, 0);
+
+    let err = gc.drain_ready_with_pins(500, &store, None);
+    assert!(err.is_err());
+    // Chunk 1 was deleted, chunks 2 and 3 MUST remain queued.
+    assert!(store.get_chunk(1).unwrap().is_none());
+    assert!(store.get_chunk(2).unwrap().is_some());
+    assert!(store.get_chunk(3).unwrap().is_some());
+    assert_eq!(gc.len(), 2);
+
+    // Next drain deletes both retained chunks cleanly.
+    let deleted = gc.drain_ready_with_pins(500, &store, None).expect("retry drain");
+    assert_eq!(deleted, vec![2, 3]);
+    assert!(gc.is_empty());
+    assert!(store.get_chunk(2).unwrap().is_none());
+    assert!(store.get_chunk(3).unwrap().is_none());
+}
+
+#[test]
+fn temp_pin_table_enforces_max_entries_and_max_ttl() {
+    let mut pins = TempPinTable::new();
+    let now = 1_000u64;
+
+    // TTL above MAX_TEMP_PIN_TTL_MS must be clamped.
+    let exp = pins.pin(b"huge-ttl".to_vec(), MAX_TEMP_PIN_TTL_MS.saturating_mul(10), now);
+    assert_eq!(exp, now + MAX_TEMP_PIN_TTL_MS);
+
+    // Insert beyond MAX_TEMP_PIN_ENTRIES: table length must stay capped.
+    for i in 0..(MAX_TEMP_PIN_ENTRIES + 25) {
+        let key = format!("pin-{i:05}").into_bytes();
+        pins.pin(key, 60_000, now + (i as u64));
+    }
+    assert_eq!(pins.len(), MAX_TEMP_PIN_ENTRIES);
+}
+
+#[test]
+fn handle_split_populates_shared_sst_refs_from_live_split_manifests() {
+    let store = Arc::new(InMemoryClusterStore::new());
+    let s0 = ShardZero::new();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "morzedb-mdnode-split-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cfg = MdnodeConfig {
+        data_dir: tmp_dir.clone(),
+        ..MdnodeConfig::default()
+    };
+    let lease = Arc::new(LeaseStatus::new(1, u64::MAX / 2, true));
+    let (bg_tx, _bg_rx) = RingBuffer::new(BG_RING_CAP);
+    let pins = Arc::new(Mutex::new(TempPinTable::new()));
+    let lane = LaneState::new(0, &cfg, store.clone(), s0.clone(), lease, bg_tx, pins);
+
+    // Seed parent shard 1 via OutboxApply with keys spanning split key "m".
+    let apply_resp = lane.handle_request(RpcRequest::OutboxApply {
+        target_shard_id: 1,
+        source_shard_id: 99,
+        entries: vec![
+            OutboxEntry {
+                outbox_seq: 1,
+                op_kind: "inc".to_string(),
+                target_hash: b"alpha".to_vec(),
+                delta: 1,
+            },
+            OutboxEntry {
+                outbox_seq: 2,
+                op_kind: "inc".to_string(),
+                target_hash: b"zeta".to_vec(),
+                delta: 2,
+            },
+        ],
+    });
+    assert!(matches!(apply_resp, RpcResponse::OutboxApply { applied_count: 2, .. }));
+
+    // Compact flushes memtable to an L0 SST stored in `store` spanning "alpha".."zeta".
+    let compact_resp = lane.handle_request(RpcRequest::Compact {
+        shard_id: 1,
+        cf_id: Some(0),
+        force_rewrite_clamped: false,
+    });
+    match compact_resp {
+        RpcResponse::Compact { files_compacted, .. } => assert!(files_compacted >= 1),
+        other => panic!("expected Compact response, got {other:?}"),
+    }
+
+    // Verify ScanRange reads from `cluster_store` (not an empty local chunk store).
+    let scan_resp = lane.handle_request(RpcRequest::ScanRange {
+        shard_id: 1,
+        route_epoch: 0,
+        cf_id: 0,
+        low_key: vec![],
+        high_key: vec![],
+        limit: 10,
+    });
+    match scan_resp {
+        RpcResponse::Query { .. } => panic!("unexpected Query response"),
+        RpcResponse::ScanRange { pairs, .. } => {
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[0].key, b"alpha");
+            assert_eq!(pairs[1].key, b"zeta");
+        }
+        other => panic!("expected ScanRange response, got {other:?}"),
+    }
+
+    // Split parent shard 1 at "m": the SST spanning "alpha".."zeta" must be recorded in sys_shared_sst_refs.
+    let split_resp = lane.handle_request(RpcRequest::Split {
+        shard_id: 1,
+        split_key: b"m".to_vec(),
+        request_id: 42,
+    });
+    assert!(matches!(split_resp, RpcResponse::Split { .. }));
+
+    // The first SST chunk allocated by lane 0 on node 1 has ref_count == 2 (shared by left & right).
+    let sst_chunk_id = 0x2000_0000_0000_0000_0000_0000_0000_0000u128 | (1u128 << 64) | 1;
+    assert_eq!(
+        s0.shared_ref_count(sst_chunk_id),
+        2,
+        "split must register live shared SST chunk IDs in Shard 0 sys_shared_sst_refs"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sync_routes_paginates_by_route_epoch_then_shard_id() {
+    let s0 = ShardZero::new();
+    let s1 = s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 1);
+    let s2 = s0.ensure_shard(2, 1, 1, "127.0.0.1:9400", 1);
+    let s3 = s0.ensure_shard(3, 1, 1, "127.0.0.1:9400", 1);
+    let s4 = s0.ensure_shard(4, 1, 1, "127.0.0.1:9400", 1);
+
+    // Bump shard 1 epoch so its route_epoch is now HIGHER than shards 2, 3, 4.
+    let s1_bumped = s0
+        .claim_shard(1, 1, 2, "127.0.0.1:9401", 2)
+        .expect("claim shard 1");
+    assert!(s1_bumped.route_epoch > s4.route_epoch);
+    assert!(s1_bumped.route_epoch > s1.route_epoch);
+
+    let (page1, latest1, has_more1) = s0.sync_routes(0, 2);
+    assert!(has_more1);
+    assert_eq!(
+        page1.iter().map(|r| r.shard_id).collect::<Vec<_>>(),
+        vec![s2.shard_id, s3.shard_id]
+    );
+    let cursor_epoch = page1.last().unwrap().route_epoch;
+
+    let (page2, latest2, has_more2) = s0.sync_routes(cursor_epoch, 2);
+    assert!(!has_more2);
+    assert_eq!(latest1, latest2);
+    assert_eq!(
+        page2.iter().map(|r| r.shard_id).collect::<Vec<_>>(),
+        vec![s4.shard_id, s1_bumped.shard_id]
+    );
+}
+
+#[test]
+fn claim_shard_rejects_non_increasing_epoch() {
+    let s0 = ShardZero::new();
+    s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 5);
+
+    assert!(s0.claim_shard(1, 5, 2, "127.0.0.1:9401", 5).is_err());
+    assert!(s0.claim_shard(1, 5, 2, "127.0.0.1:9401", 4).is_err());
+    let claimed = s0
+        .claim_shard(1, 5, 2, "127.0.0.1:9401", 6)
+        .expect("strictly greater epoch succeeds");
+    assert_eq!(claimed.host_lease_epoch, 6);
+    assert_eq!(claimed.owner_node_id, 2);
 }

@@ -2,11 +2,37 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use morzedb_mdnode::{InMemoryClusterStore, MdnodeConfig, MdnodeServer, RealClusterStore};
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
 
 fn parse_args() -> Result<MdnodeConfig, String> {
     let mut cfg = MdnodeConfig::default();
@@ -106,10 +132,11 @@ fn main() {
         }
     };
 
+    install_signal_handlers();
     println!("mdnode listening on {}", server.local_addr());
 
-    loop {
-        thread::sleep(Duration::from_secs(60));
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(250));
         if !server.lease_status().is_valid() {
             break;
         }

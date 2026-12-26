@@ -378,7 +378,7 @@ impl MorzeRowEngine {
         )
         .map_err(|e| LimboError::InternalError(e.to_string()))?;
         if summary.last_tx_seq >= guard.next_tx_seq {
-            guard.next_tx_seq = summary.last_tx_seq + 1;
+            guard.next_tx_seq = summary.last_tx_seq.saturating_add(1);
         }
         Ok(summary)
     }
@@ -447,36 +447,46 @@ impl RowStorageEngine for MorzeRowEngine {
                     )));
                 }
             }
+            SavepointAction::BeginStmt => {
+                guard.overlay.begin_stmt_savepoint();
+            }
+            SavepointAction::ReleaseStmt => {
+                if !guard.overlay.release_stmt_savepoint() {
+                    return Err(LimboError::InternalError(
+                        "no active statement savepoint".to_string(),
+                    ));
+                }
+            }
+            SavepointAction::RollbackStmt => {
+                if !guard.overlay.rollback_to_stmt_savepoint() {
+                    return Err(LimboError::InternalError(
+                        "no active statement savepoint".to_string(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 
     fn commit(&self) -> Result<()> {
-        let (tx_seq, batch) = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
-            if guard.overlay.is_empty() && guard.pending_flags == 0 {
-                return Ok(());
-            }
-            let tx_seq = guard.next_tx_seq;
-            let flags = guard.pending_flags;
-            let batch = guard.overlay.snapshot_to_wal_batch(tx_seq, flags);
-            (tx_seq, batch)
-        };
-        let frame = encode_batch(&batch).map_err(|e| LimboError::InternalError(e.to_string()))?;
-        self.wal_sink
-            .append(&frame)
-            .map_err(LimboError::InternalError)?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| LimboError::InternalError("row engine lock poisoned".to_string()))?;
+        if guard.overlay.is_empty() && guard.pending_flags == 0 {
+            return Ok(());
+        }
+        let tx_seq = guard.next_tx_seq;
+        let flags = guard.pending_flags;
+        let batch = guard.overlay.snapshot_to_wal_batch(tx_seq, flags);
+        let frame = encode_batch(&batch).map_err(|e| LimboError::InternalError(e.to_string()))?;
+        self.wal_sink
+            .append(&frame)
+            .map_err(LimboError::InternalError)?;
         TxnOverlay::apply_to_lsm(&batch, &mut guard.lsm);
         guard.overlay.clear();
         guard.pending_flags = 0;
-        guard.next_tx_seq = tx_seq + 1;
+        guard.next_tx_seq = tx_seq.saturating_add(1);
         Ok(())
     }
 
@@ -587,8 +597,10 @@ mod tests {
         for (idx, rowids) in [[1i64, 4, 7], [2, 5, 8], [3, 6, 9]].iter().enumerate() {
             for &rowid in rowids {
                 let rec = ImmutableRecord::from_values(&[Value::from_i64(rowid * 10)], 1).unwrap();
-                cur.insert(&BTreeKey::TableRowId((rowid, Some(&rec))))
-                    .unwrap();
+                done(
+                    cur.insert(&BTreeKey::TableRowId((rowid, Some(&rec))))
+                        .unwrap(),
+                );
             }
             engine.commit().unwrap();
             let mut guard = engine.state.lock().unwrap();
@@ -608,17 +620,17 @@ mod tests {
         assert!(matches!(res, SeekResult::Found));
         assert_eq!(done(cur.rowid().unwrap()), Some(5));
 
-        cur.next().unwrap();
+        done(cur.next().unwrap());
         assert_eq!(done(cur.rowid().unwrap()), Some(6));
 
-        cur.prev().unwrap();
+        done(cur.prev().unwrap());
         assert_eq!(done(cur.rowid().unwrap()), Some(5));
 
-        cur.delete().unwrap();
-        cur.next().unwrap();
+        done(cur.delete().unwrap());
+        done(cur.next().unwrap());
         assert_eq!(done(cur.rowid().unwrap()), Some(6));
 
-        cur.prev().unwrap();
+        done(cur.prev().unwrap());
         assert_eq!(done(cur.rowid().unwrap()), Some(4));
     }
 }

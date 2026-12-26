@@ -212,19 +212,20 @@ impl ClusterMetaStore for InMemoryClusterStore {
     }
 }
 
-struct RealClients {
-    cnode: CnodeClient,
-    snode: Option<SnodeClient>,
+struct SnodeState {
+    client: Option<SnodeClient>,
     anchor: Anchor,
     pool_id: PoolId,
 }
 
 /// Real cluster [`ClusterMetaStore`] backed by `morze-cnode-client` and `morze-snode-client`.
 ///
+/// Separate locks keep slow `snode` chunk I/O from stalling `cnode` lease renewals.
 /// Only invoked by the isolated host-lease thread, control-plane operations,
 /// and background workers -- never on lane hot paths.
 pub struct RealClusterStore {
-    clients: Mutex<RealClients>,
+    cnode: Mutex<CnodeClient>,
+    snode: Mutex<SnodeState>,
 }
 
 impl RealClusterStore {
@@ -245,21 +246,21 @@ impl RealClusterStore {
         };
         let cnode = CnodeClient::from_peers(peers).map_err(|e| e.to_string())?;
         Ok(Self {
-            clients: Mutex::new(RealClients {
-                cnode,
-                snode: None,
+            cnode: Mutex::new(cnode),
+            snode: Mutex::new(SnodeState {
+                client: None,
                 anchor,
                 pool_id,
             }),
         })
     }
 
-    fn ensure_snode(clients: &mut RealClients) -> Result<&mut SnodeClient, String> {
-        if clients.snode.is_none() {
-            let client = SnodeClient::from_anchor(&clients.anchor).map_err(|e| e.to_string())?;
-            clients.snode = Some(client);
+    fn ensure_snode(state: &mut SnodeState) -> Result<&mut SnodeClient, String> {
+        if state.client.is_none() {
+            let client = SnodeClient::from_anchor(&state.anchor).map_err(|e| e.to_string())?;
+            state.client = Some(client);
         }
-        Ok(clients.snode.as_mut().expect("snode initialized"))
+        Ok(state.client.as_mut().expect("snode initialized"))
     }
 }
 
@@ -271,11 +272,10 @@ impl ClusterMetaStore for RealClusterStore {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<u64, String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
         let lkey = lease_key(node_id);
         let lease_until_ms = now_ms.saturating_add(ttl_ms);
-        guard
-            .cnode
+        cnode
             .propose(&CnodeCommand::AcquireLease {
                 key: lkey.clone(),
                 owner: node_id,
@@ -283,13 +283,11 @@ impl ClusterMetaStore for RealClusterStore {
                 now_ms,
             })
             .map_err(|e| e.to_string())?;
-        let rec = guard
-            .cnode
+        let rec = cnode
             .lease_get(&lkey)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "lease missing after acquire".to_string())?;
-        guard
-            .cnode
+        cnode
             .propose(&CnodeCommand::KvTxn {
                 compares: vec![KvCompare::LeaseEpochEq {
                     lease_key: lkey.clone(),
@@ -306,18 +304,16 @@ impl ClusterMetaStore for RealClusterStore {
     }
 
     fn release_lease(&self, node_id: u64, epoch: u64) -> Result<(), String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
-        guard
-            .cnode
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        cnode
             .release_lease(lease_key(node_id), node_id, epoch)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
     fn get_lease(&self, node_id: u64, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
-        let Some(rec) = guard
-            .cnode
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let Some(rec) = cnode
             .lease_get(&lease_key(node_id))
             .map_err(|e| e.to_string())?
         else {
@@ -326,8 +322,7 @@ impl ClusterMetaStore for RealClusterStore {
         if rec.owner.is_none() || rec.lease_until_ms <= now_ms {
             return Ok(None);
         }
-        let addr = match guard
-            .cnode
+        let addr = match cnode
             .kv_get(&lease_addr_key(node_id))
             .map_err(|e| e.to_string())?
         {
@@ -339,9 +334,8 @@ impl ClusterMetaStore for RealClusterStore {
     }
 
     fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
-        Ok(guard
-            .cnode
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        Ok(cnode
             .kv_get(ROOT_META_KEY)
             .map_err(|e| e.to_string())?
             .map(|e| e.value))
@@ -352,11 +346,8 @@ impl ClusterMetaStore for RealClusterStore {
         expected: Option<&[u8]>,
         new_val: &[u8],
     ) -> Result<bool, String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
-        let current = guard
-            .cnode
-            .kv_get(ROOT_META_KEY)
-            .map_err(|e| e.to_string())?;
+        let mut cnode = self.cnode.lock().expect("real cnode client poisoned");
+        let current = cnode.kv_get(ROOT_META_KEY).map_err(|e| e.to_string())?;
         let compares = match (expected, &current) {
             (None, None) => vec![KvCompare::NotExists(ROOT_META_KEY.to_string())],
             (Some(exp), Some(cur)) if cur.value.as_slice() == exp => {
@@ -367,8 +358,7 @@ impl ClusterMetaStore for RealClusterStore {
             }
             _ => return Ok(false),
         };
-        guard
-            .cnode
+        cnode
             .propose(&CnodeCommand::KvTxn {
                 compares,
                 ops: vec![KvOp::Put {
@@ -382,14 +372,14 @@ impl ClusterMetaStore for RealClusterStore {
     }
 
     fn put_chunk(&self, chunk_id: u128, bytes: Vec<u8>) -> Result<(), String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
         let pool_id = guard.pool_id;
         let snode = Self::ensure_snode(&mut guard)?;
         let spec = snode
             .map()
             .pools
             .get(&pool_id)
-            .map(|p| p.policy.default_protection.clone())
+            .map(|p| p.policy.default_protection)
             .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
         snode
             .put_protected(pool_id, chunk_id, &bytes, &spec)
@@ -398,14 +388,14 @@ impl ClusterMetaStore for RealClusterStore {
     }
 
     fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
         let pool_id = guard.pool_id;
         let snode = Self::ensure_snode(&mut guard)?;
         let spec = snode
             .map()
             .pools
             .get(&pool_id)
-            .map(|p| p.policy.default_protection.clone())
+            .map(|p| p.policy.default_protection)
             .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
         match snode.get_protected(pool_id, chunk_id, &spec) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -421,14 +411,14 @@ impl ClusterMetaStore for RealClusterStore {
     }
 
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
-        let mut guard = self.clients.lock().expect("real cluster store poisoned");
+        let mut guard = self.snode.lock().expect("real snode client poisoned");
         let pool_id = guard.pool_id;
         let snode = Self::ensure_snode(&mut guard)?;
         let spec = snode
             .map()
             .pools
             .get(&pool_id)
-            .map(|p| p.policy.default_protection.clone())
+            .map(|p| p.policy.default_protection)
             .unwrap_or(ProtectionSpec::Replicate { n: 1, w: 1 });
         snode
             .delete_protected(pool_id, chunk_id, &spec)

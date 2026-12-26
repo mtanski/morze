@@ -75,6 +75,7 @@ where
                     .next()
                     .ok_or_else(|| "missing value for --data-dir".to_string())?;
                 cfg.data_dir = PathBuf::from(val);
+                cfg.cleanup_data_dir = false;
             }
             "--json" => {
                 cfg.json = true;
@@ -111,6 +112,9 @@ fn main() {
                 }
             } else {
                 println!("{}", report.format_human());
+            }
+            if report.failed > 0 {
+                process::exit(1);
             }
         }
         Err(err) => {

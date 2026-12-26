@@ -689,14 +689,21 @@ fn parse_pk_spec(
             }
         }
     } else {
+        let mut seen_desc = false;
         for item in split_top_level_commas(inner) {
             if item.is_empty() {
                 continue;
             }
             let (col, is_desc) = parse_pk_col_order(item)?;
-            partition_cols.push(col.clone());
             if is_desc {
-                clustering_cols.push((col.clone(), true));
+                seen_desc = true;
+            }
+            if seen_desc {
+                clustering_cols.push((col.clone(), is_desc));
+            } else {
+                partition_cols.push(col.clone());
+            }
+            if is_desc {
                 flat_cols.push(format!("{col} DESC"));
             } else {
                 flat_cols.push(col);

@@ -1,6 +1,14 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn morzedb_capnp_drift_test() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -20,11 +28,15 @@ fn morzedb_capnp_drift_test() {
         .unwrap_or_else(|| morze_dir.join("bazel-bin/bazel/capnpc_rust"));
 
     if !capnp_tool.exists() || !capnpc_rust.exists() {
-        eprintln!(
-            "skipping morzedb_capnp_drift_test: missing tool(s) ({}, {})",
+        let msg = format!(
+            "missing capnp drift tool(s) ({}, {})",
             capnp_tool.display(),
             capnpc_rust.display()
         );
+        if std::env::var_os("CI").is_some() || std::env::var_os("REQUIRE_CAPNP_DRIFT").is_some() {
+            panic!("morzedb_capnp_drift_test failed: {msg}");
+        }
+        eprintln!("skipping morzedb_capnp_drift_test: {msg}");
         return;
     }
 
@@ -35,6 +47,7 @@ fn morzedb_capnp_drift_test() {
     let tmp_dir = std::env::temp_dir().join(format!("morzedb_capnp_drift_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
 
     let capnp_out = Command::new(&capnp_tool)
         .arg("compile")
@@ -77,7 +90,6 @@ fn morzedb_capnp_drift_test() {
     let generated_path = tmp_dir.join("morzedb_rpc_capnp.rs");
     let generated = std::fs::read(&generated_path).expect("read generated rs");
     let checked_in_bytes = std::fs::read(&checked_in).expect("read checked-in rs");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     assert_eq!(
         generated, checked_in_bytes,
