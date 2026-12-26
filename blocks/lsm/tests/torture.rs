@@ -136,6 +136,7 @@ fn differential_torture_50k_ops() {
         target_sst_bytes: 2048,
         max_cached_blocks: 8,
         bits_per_key: 10,
+        ..LsmConfig::default()
     };
 
     let mut rng = Rng(0x00c0_ffee_dead_beef);

@@ -244,6 +244,7 @@ fn flush_compaction_and_tombstone_gc() {
         target_sst_bytes: 2048,
         max_cached_blocks: 16,
         bits_per_key: 10,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config.clone());
     let mut store = MemChunkStore::new();
@@ -314,6 +315,7 @@ fn prefix_scan_readdir_and_tight_lru_eviction() {
         target_sst_bytes: 4096,
         max_cached_blocks: 4, // Tight LRU cache.
         bits_per_key: 10,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config);
     let mut store = MemChunkStore::new();
@@ -383,6 +385,7 @@ fn build_compaction_is_pure_and_commit_compaction_evicts_obsolete() {
         target_sst_bytes: 4096,
         max_cached_blocks: 16,
         bits_per_key: 10,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config);
     let mut store = MemChunkStore::new();

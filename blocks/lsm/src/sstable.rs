@@ -114,6 +114,11 @@ impl SstBlock {
         &self.entries
     }
 
+    /// Consume the block and return its owned sorted entries.
+    pub fn into_entries(self) -> Vec<(Vec<u8>, ValueEntry)> {
+        self.entries
+    }
+
     /// Binary search for `key` inside this block.
     pub fn get(&self, key: &[u8]) -> Option<&ValueEntry> {
         let idx = self
@@ -229,12 +234,21 @@ impl SstIndex {
         &self.entries
     }
 
-    /// Find the first data block whose `last_key >= key`.
-    pub fn find_block(&self, key: &[u8]) -> Option<&IndexEntry> {
+    /// Find the index of the first data block whose `last_key >= key`.
+    pub fn find_block_idx(&self, key: &[u8]) -> Option<usize> {
         let idx = self
             .entries
             .partition_point(|e| e.last_key.as_slice() < key);
-        self.entries.get(idx)
+        if idx < self.entries.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Find the first data block whose `last_key >= key`.
+    pub fn find_block(&self, key: &[u8]) -> Option<&IndexEntry> {
+        self.find_block_idx(key).map(|idx| &self.entries[idx])
     }
 
     /// Return index entries whose key range may overlap keys starting with `prefix`.
@@ -423,6 +437,8 @@ pub struct SstBuildResult {
     pub max_key: Vec<u8>,
     /// Total entries stored (puts + tombstones).
     pub num_entries: u64,
+    /// Total tombstone entries stored.
+    pub tombstone_count: u64,
     /// Offset of the 64-byte footer within `bytes`.
     pub footer_off: u64,
     /// Offset of the index block within `bytes`.
@@ -443,10 +459,11 @@ pub struct SstBuilder {
     current_block: Vec<(Vec<u8>, ValueEntry)>,
     current_block_bytes: usize,
     index_entries: Vec<IndexEntry>,
-    all_keys: Vec<Vec<u8>>,
+    key_hashes: Vec<(u64, u64)>,
     min_key: Option<Vec<u8>>,
     last_key: Option<Vec<u8>>,
     num_entries: u64,
+    tombstone_count: u64,
 }
 
 impl SstBuilder {
@@ -464,10 +481,11 @@ impl SstBuilder {
             current_block: Vec::new(),
             current_block_bytes: 0,
             index_entries: Vec::new(),
-            all_keys: Vec::new(),
+            key_hashes: Vec::new(),
             min_key: None,
             last_key: None,
             num_entries: 0,
+            tombstone_count: 0,
         }
     }
 
@@ -499,7 +517,10 @@ impl SstBuilder {
 
         let val_bytes = match &value {
             ValueEntry::Put(v) => v.len(),
-            ValueEntry::Tombstone => 0,
+            ValueEntry::Tombstone => {
+                self.tombstone_count += 1;
+                0
+            }
         };
         let entry_size = 9 + key.len() + val_bytes;
 
@@ -509,7 +530,7 @@ impl SstBuilder {
         }
 
         self.last_key = Some(key.clone());
-        self.all_keys.push(key.clone());
+        self.key_hashes.push(BloomFilter::key_hash(&key));
         self.current_block.push((key, value));
         self.current_block_bytes += entry_size;
         self.num_entries += 1;
@@ -549,10 +570,10 @@ impl SstBuilder {
         SstIndex::encode_into(&self.index_entries, &mut self.buf);
         let index_len = (self.buf.len() as u64 - index_off) as u32;
 
-        let bloom = BloomFilter::from_keys(
-            self.all_keys.iter().map(|k| k.as_slice()),
-            self.bits_per_key,
-        );
+        let mut bloom = BloomFilter::new(self.key_hashes.len(), self.bits_per_key);
+        for (h1, h2) in &self.key_hashes {
+            bloom.insert_hash(*h1, *h2);
+        }
         let bloom_off = self.buf.len() as u64;
         bloom.encode_into(&mut self.buf);
         let bloom_len = (self.buf.len() as u64 - bloom_off) as u32;
@@ -574,6 +595,7 @@ impl SstBuilder {
             min_key: self.min_key.expect("non-empty SSTable has min_key"),
             max_key: self.last_key.expect("non-empty SSTable has max_key"),
             num_entries: self.num_entries,
+            tombstone_count: self.tombstone_count,
             footer_off,
             index_off,
             index_len,

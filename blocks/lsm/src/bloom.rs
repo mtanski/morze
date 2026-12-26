@@ -65,9 +65,15 @@ impl BloomFilter {
         filter
     }
 
-    /// Insert a key into the filter.
-    pub fn insert(&mut self, key: &[u8]) {
-        let (h1, h2) = double_hash(key);
+    /// Compute the deterministic double hash `(h1, h2)` for `key`.
+    #[inline]
+    pub fn key_hash(key: &[u8]) -> (u64, u64) {
+        double_hash(key)
+    }
+
+    /// Insert a precomputed `(h1, h2)` hash pair into the filter.
+    #[inline]
+    pub fn insert_hash(&mut self, h1: u64, h2: u64) {
         let m = self.num_bits as u64;
         for i in 0..(self.num_hashes as u64) {
             let bit_idx = (h1.wrapping_add(i.wrapping_mul(h2)) % m) as usize;
@@ -75,12 +81,18 @@ impl BloomFilter {
         }
     }
 
+    /// Insert a key into the filter.
+    pub fn insert(&mut self, key: &[u8]) {
+        let (h1, h2) = Self::key_hash(key);
+        self.insert_hash(h1, h2);
+    }
+
     /// Return `false` if the key is definitely absent, or `true` if it may be present.
     pub fn may_contain(&self, key: &[u8]) -> bool {
         if self.num_bits == 0 {
             return true;
         }
-        let (h1, h2) = double_hash(key);
+        let (h1, h2) = Self::key_hash(key);
         let m = self.num_bits as u64;
         for i in 0..(self.num_hashes as u64) {
             let bit_idx = (h1.wrapping_add(i.wrapping_mul(h2)) % m) as usize;

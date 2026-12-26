@@ -5,17 +5,23 @@
 
 pub mod bloom;
 pub mod cache;
+pub mod cursor;
 pub mod manifest;
 pub mod sstable;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 
 use rustc_hash::FxHashMap;
 
 pub use bloom::{BloomError, BloomFilter, DEFAULT_BITS_PER_KEY};
 pub use cache::{BlockCache, BlockKey};
-pub use manifest::{LsmManifest, ManifestError, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION};
+pub use cursor::{CursorStep, LsmCursor};
+pub use manifest::{
+    LsmManifest, ManifestError, SplitManifestResult, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION,
+    MAX_CFS, MAX_KEY_BYTES, MAX_LEVELS, MAX_SSTS_PER_LEVEL,
+};
 pub use sstable::{
     IndexEntry, SstBlock, SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntry,
     DEFAULT_BLOCK_SIZE, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
@@ -40,6 +46,10 @@ pub struct LsmConfig {
     pub max_cached_blocks: usize,
     /// Bloom filter bits per key for newly built SSTables.
     pub bits_per_key: usize,
+    /// Tombstone ratio (`tombstone_count / num_entries`) that triggers SST compaction.
+    pub tombstone_compaction_ratio: f64,
+    /// Estimated dead fraction outside `[clamp_low, clamp_high)` that triggers rewriting a shared SST.
+    pub clamped_waste_threshold: f64,
 }
 
 impl Default for LsmConfig {
@@ -53,6 +63,8 @@ impl Default for LsmConfig {
             target_sst_bytes: 2 * 1024 * 1024,
             max_cached_blocks: 256,
             bits_per_key: DEFAULT_BITS_PER_KEY,
+            tombstone_compaction_ratio: 0.25,
+            clamped_waste_threshold: 0.50,
         }
     }
 }
@@ -107,7 +119,7 @@ impl From<ManifestError> for LsmError {
     }
 }
 
-/// Result of a sans-IO point lookup via [`LsmEngine::get`].
+/// Result of a sans-IO point lookup via [`LsmEngine::get`] or [`LsmEngine::get_cf`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LsmGet {
     /// Lookup resolved (`Some(value)` if live, `None` if absent or deleted).
@@ -117,8 +129,8 @@ pub enum LsmGet {
     NeedMeta {
         /// SSTable identifier.
         sst_id: u64,
-        /// Hosting `snode` chunk identifier.
-        chunk_id: u64,
+        /// Hosting `snode` chunk identifier (full 128-bit).
+        chunk_id: u128,
         /// Byte offset within the chunk/SSTable.
         offset: u64,
         /// Byte length to read.
@@ -129,8 +141,8 @@ pub enum LsmGet {
     NeedBlock {
         /// SSTable identifier.
         sst_id: u64,
-        /// Hosting `snode` chunk identifier.
-        chunk_id: u64,
+        /// Hosting `snode` chunk identifier (full 128-bit).
+        chunk_id: u128,
         /// Byte offset within the chunk/SSTable.
         offset: u64,
         /// Byte length to read.
@@ -148,8 +160,8 @@ pub enum LsmScan {
     NeedMeta {
         /// SSTable identifier.
         sst_id: u64,
-        /// Hosting `snode` chunk identifier.
-        chunk_id: u64,
+        /// Hosting `snode` chunk identifier (full 128-bit).
+        chunk_id: u128,
         /// Byte offset within the chunk/SSTable.
         offset: u64,
         /// Byte length to read.
@@ -160,8 +172,8 @@ pub enum LsmScan {
     NeedBlock {
         /// SSTable identifier.
         sst_id: u64,
-        /// Hosting `snode` chunk identifier.
-        chunk_id: u64,
+        /// Hosting `snode` chunk identifier (full 128-bit).
+        chunk_id: u128,
         /// Byte offset within the chunk/SSTable.
         offset: u64,
         /// Byte length to read.
@@ -174,7 +186,7 @@ pub enum LsmScan {
 pub struct CompactionJob {
     /// Source LSM level.
     pub source_level: usize,
-    /// Target LSM level (`source_level + 1`).
+    /// Target LSM level (`source_level + 1`, or equal for self-rewrite).
     pub target_level: usize,
     /// All input SSTables participating in the merge (source + overlapping target).
     pub input_ssts: Vec<SstMeta>,
@@ -183,10 +195,10 @@ pub struct CompactionJob {
     pub is_bottom_level: bool,
 }
 
-/// Output produced by [`LsmEngine::build_compaction`].
+/// Output produced by [`LsmEngine::build_compaction`] or [`LsmEngine::build_compaction_cf`].
 #[derive(Debug, Clone)]
 pub struct CompactionResult {
-    /// Newly built immutable SSTables `(meta, bytes)` to persist to `new_chunk_id`.
+    /// Newly built immutable SSTables `(meta, bytes)` to persist to the target chunk.
     pub new_ssts: Vec<(SstMeta, Vec<u8>)>,
     /// Old SSTables superseded by this compaction (safe to GC after manifest CAS).
     pub obsolete_ssts: Vec<SstMeta>,
@@ -195,14 +207,21 @@ pub struct CompactionResult {
 }
 
 #[derive(Debug, Clone)]
-struct MemTable {
-    entries: BTreeMap<Vec<u8>, ValueEntry>,
-    max_lsn: u64,
+pub(crate) struct MemTable {
+    pub(crate) entries: BTreeMap<Vec<u8>, ValueEntry>,
+    pub(crate) max_lsn: u64,
 }
 
-struct CachedSstMeta {
-    index: SstIndex,
-    bloom: BloomFilter,
+#[derive(Debug, Default)]
+struct CfMemTables {
+    active: BTreeMap<Vec<u8>, ValueEntry>,
+    active_max_lsn: u64,
+    frozen: VecDeque<MemTable>,
+}
+
+pub(crate) struct CachedSstMeta {
+    pub(crate) index: SstIndex,
+    pub(crate) bloom: BloomFilter,
 }
 
 struct ScanState {
@@ -219,14 +238,15 @@ struct ScanState {
 /// Maximum number of decoded SSTable metadata entries kept in `LsmEngine.meta_cache`.
 const MAX_CACHED_META: usize = 16_384;
 
-/// Sans-IO LSM storage engine managing MemTables, SSTable metadata/block caches,
-/// point lookups, prefix scans, flushes, and leveled compaction.
+/// Sans-IO LSM storage engine managing MemTables, column families, SSTable metadata/block
+/// caches, point lookups, bidirectional cursors, prefix scans, flushes, and leveled compaction.
 pub struct LsmEngine {
     config: LsmConfig,
     manifest: LsmManifest,
     active_memtable: BTreeMap<Vec<u8>, ValueEntry>,
     active_max_lsn: u64,
     frozen_memtables: VecDeque<MemTable>,
+    extra_cf_memtables: BTreeMap<u32, CfMemTables>,
     block_cache: BlockCache,
     meta_cache: FxHashMap<u64, CachedSstMeta>,
     meta_order: VecDeque<u64>,
@@ -243,9 +263,12 @@ impl LsmEngine {
     /// Open an engine from an existing durable [`LsmManifest`].
     pub fn open(config: LsmConfig, mut manifest: LsmManifest) -> Self {
         if manifest.levels.len() < config.num_levels {
-            manifest
-                .levels
-                .resize_with(config.num_levels, Vec::new);
+            manifest.levels.resize_with(config.num_levels, Vec::new);
+        }
+        for levels in manifest.extra_cfs.values_mut() {
+            if levels.len() < config.num_levels {
+                levels.resize_with(config.num_levels, Vec::new);
+            }
         }
         let cache_cap = config.max_cached_blocks.max(1);
         Self {
@@ -254,6 +277,7 @@ impl LsmEngine {
             active_memtable: BTreeMap::new(),
             active_max_lsn: 0,
             frozen_memtables: VecDeque::new(),
+            extra_cf_memtables: BTreeMap::new(),
             block_cache: BlockCache::new(cache_cap),
             meta_cache: FxHashMap::default(),
             meta_order: VecDeque::new(),
@@ -271,60 +295,148 @@ impl LsmEngine {
         &self.manifest
     }
 
-    /// Borrow the bounded LRU block cache for inspection or stats.
+    /// Borrow the bounded S3-FIFO block cache for inspection or stats.
     pub fn block_cache(&self) -> &BlockCache {
         &self.block_cache
     }
 
-    /// Number of entries currently in the active MemTable.
+    pub(crate) fn cached_meta(&self, sst_id: u64) -> Option<&CachedSstMeta> {
+        self.meta_cache.get(&sst_id)
+    }
+
+    pub(crate) fn active_memtable_for_cf(&self, cf_id: u32) -> Option<&BTreeMap<Vec<u8>, ValueEntry>> {
+        if cf_id == 0 {
+            Some(&self.active_memtable)
+        } else {
+            self.extra_cf_memtables.get(&cf_id).map(|m| &m.active)
+        }
+    }
+
+    pub(crate) fn frozen_memtables_for_cf(&self, cf_id: u32) -> Option<&VecDeque<MemTable>> {
+        if cf_id == 0 {
+            Some(&self.frozen_memtables)
+        } else {
+            self.extra_cf_memtables.get(&cf_id).map(|m| &m.frozen)
+        }
+    }
+
+    /// Create a bidirectional sans-IO cursor over column family `0`.
+    pub fn cursor(&self) -> LsmCursor<'_> {
+        self.cursor_cf(0)
+    }
+
+    /// Create a bidirectional sans-IO cursor over `cf_id`.
+    pub fn cursor_cf(&self, cf_id: u32) -> LsmCursor<'_> {
+        LsmCursor::new(self, cf_id)
+    }
+
+    /// Number of entries currently in the active MemTable for CF `0`.
     pub fn active_memtable_len(&self) -> usize {
         self.active_memtable.len()
     }
 
-    /// Number of frozen MemTables awaiting flush.
+    /// Number of frozen MemTables awaiting flush for CF `0`.
     pub fn frozen_memtable_count(&self) -> usize {
         self.frozen_memtables.len()
     }
 
-    /// Insert or overwrite a key in the active MemTable.
+    /// Insert or overwrite a key in CF `0`'s active MemTable.
     pub fn put(&mut self, key: Vec<u8>, val: Vec<u8>, lsn: u64) {
-        self.active_memtable.insert(key, ValueEntry::Put(val));
-        if lsn > self.active_max_lsn {
-            self.active_max_lsn = lsn;
-        }
-        self.scan_state = None;
+        self.put_cf(0, key, val, lsn);
     }
 
-    /// Record a tombstone for `key` in the active MemTable.
+    /// Insert or overwrite a key in `cf_id`'s active MemTable.
+    pub fn put_cf(&mut self, cf_id: u32, key: Vec<u8>, val: Vec<u8>, lsn: u64) {
+        if cf_id == 0 {
+            self.active_memtable.insert(key, ValueEntry::Put(val));
+            if lsn > self.active_max_lsn {
+                self.active_max_lsn = lsn;
+            }
+            self.scan_state = None;
+        } else {
+            let cf = self.extra_cf_memtables.entry(cf_id).or_default();
+            cf.active.insert(key, ValueEntry::Put(val));
+            if lsn > cf.active_max_lsn {
+                cf.active_max_lsn = lsn;
+            }
+        }
+    }
+
+    /// Record a tombstone for `key` in CF `0`'s active MemTable.
     pub fn delete(&mut self, key: Vec<u8>, lsn: u64) {
-        self.active_memtable.insert(key, ValueEntry::Tombstone);
-        if lsn > self.active_max_lsn {
-            self.active_max_lsn = lsn;
-        }
-        self.scan_state = None;
+        self.delete_cf(0, key, lsn);
     }
 
-    /// Move the active MemTable into the frozen queue if non-empty.
+    /// Record a tombstone for `key` in `cf_id`'s active MemTable.
+    pub fn delete_cf(&mut self, cf_id: u32, key: Vec<u8>, lsn: u64) {
+        if cf_id == 0 {
+            self.active_memtable.insert(key, ValueEntry::Tombstone);
+            if lsn > self.active_max_lsn {
+                self.active_max_lsn = lsn;
+            }
+            self.scan_state = None;
+        } else {
+            let cf = self.extra_cf_memtables.entry(cf_id).or_default();
+            cf.active.insert(key, ValueEntry::Tombstone);
+            if lsn > cf.active_max_lsn {
+                cf.active_max_lsn = lsn;
+            }
+        }
+    }
+
+    /// Move all non-empty active MemTables (CF `0` and all extra CFs) into their frozen queues.
     pub fn freeze_memtable(&mut self) {
-        if self.active_memtable.is_empty() {
-            return;
+        self.freeze_memtable_cf(0);
+        let cf_ids: Vec<u32> = self.extra_cf_memtables.keys().copied().collect();
+        for cf_id in cf_ids {
+            self.freeze_memtable_cf(cf_id);
         }
-        let entries = std::mem::take(&mut self.active_memtable);
-        let max_lsn = std::mem::take(&mut self.active_max_lsn);
-        self.frozen_memtables.push_back(MemTable { entries, max_lsn });
-        self.scan_state = None;
     }
 
-    /// Highest LSN in the oldest frozen MemTable, if one exists.
+    /// Move `cf_id`'s active MemTable into its frozen queue if non-empty.
+    pub fn freeze_memtable_cf(&mut self, cf_id: u32) {
+        if cf_id == 0 {
+            if self.active_memtable.is_empty() {
+                return;
+            }
+            let entries = std::mem::take(&mut self.active_memtable);
+            let max_lsn = std::mem::take(&mut self.active_max_lsn);
+            self.frozen_memtables.push_back(MemTable { entries, max_lsn });
+            self.scan_state = None;
+        } else if let Some(cf) = self.extra_cf_memtables.get_mut(&cf_id) {
+            if cf.active.is_empty() {
+                return;
+            }
+            let entries = std::mem::take(&mut cf.active);
+            let max_lsn = std::mem::take(&mut cf.active_max_lsn);
+            cf.frozen.push_back(MemTable { entries, max_lsn });
+        }
+    }
+
+    /// Highest LSN in the oldest frozen MemTable for CF `0`, if one exists.
     pub fn oldest_frozen_lsn(&self) -> Option<u64> {
         self.frozen_memtables.front().map(|m| m.max_lsn)
     }
 
-    /// Build an L0 SSTable from the oldest frozen MemTable without committing it.
-    ///
-    /// Call [`LsmEngine::commit_flush`] only after the returned bytes are durable.
+    /// Build an L0 SSTable from CF `0`'s oldest frozen MemTable without committing it.
     pub fn build_l0_sst(&mut self, chunk_id: u64) -> Option<(SstMeta, Vec<u8>)> {
-        let frozen = self.frozen_memtables.front()?;
+        self.build_l0_sst_cf(0, chunk_id, 0)
+    }
+
+    /// Build an L0 SSTable from `cf_id`'s oldest frozen MemTable without committing it.
+    ///
+    /// Call [`LsmEngine::commit_flush_cf`] only after the returned bytes are durable.
+    pub fn build_l0_sst_cf(
+        &mut self,
+        cf_id: u32,
+        chunk_id: u64,
+        chunk_id_hi: u64,
+    ) -> Option<(SstMeta, Vec<u8>)> {
+        let frozen = if cf_id == 0 {
+            self.frozen_memtables.front()?
+        } else {
+            self.extra_cf_memtables.get(&cf_id)?.frozen.front()?
+        };
         if frozen.entries.is_empty() {
             return None;
         }
@@ -351,27 +463,53 @@ impl LsmEngine {
             index_len: built.index_len,
             bloom_off: built.bloom_off,
             bloom_len: built.bloom_len,
+            chunk_id_hi,
+            clamp_low: None,
+            clamp_high: None,
+            shared: false,
+            tombstone_count: built.tombstone_count,
         };
         Some((meta, built.bytes))
     }
 
-    /// Commit a flushed L0 SSTable into the manifest and advance `wal_checkpoint_lsn`.
+    /// Commit a flushed L0 SSTable into CF `0` and advance `wal_checkpoint_lsn`.
     pub fn commit_flush(&mut self, meta: SstMeta, checkpoint_lsn: u64) -> LsmManifest {
-        if !self.frozen_memtables.is_empty() {
-            self.frozen_memtables.pop_front();
+        self.commit_flush_cf(0, meta, checkpoint_lsn)
+    }
+
+    /// Commit a flushed L0 SSTable into `cf_id` and advance `wal_checkpoint_lsn`.
+    pub fn commit_flush_cf(
+        &mut self,
+        cf_id: u32,
+        meta: SstMeta,
+        checkpoint_lsn: u64,
+    ) -> LsmManifest {
+        if cf_id == 0 {
+            if !self.frozen_memtables.is_empty() {
+                self.frozen_memtables.pop_front();
+            }
+            self.scan_state = None;
+        } else if let Some(cf) = self.extra_cf_memtables.get_mut(&cf_id) {
+            if !cf.frozen.is_empty() {
+                cf.frozen.pop_front();
+            }
+            if cf.active.is_empty() && cf.frozen.is_empty() {
+                self.extra_cf_memtables.remove(&cf_id);
+            }
         }
         if meta.sst_id >= self.manifest.next_sst_id {
             self.manifest.next_sst_id = meta.sst_id + 1;
         }
-        if self.manifest.levels.is_empty() {
-            self.manifest.levels.push(Vec::new());
+        let levels = self.manifest.cf_levels_mut(cf_id, self.config.num_levels);
+        levels[0].push(meta);
+        let l0_len = levels[0].len();
+        if l0_len >= 2 && levels[0][l0_len - 2].sst_id > levels[0][l0_len - 1].sst_id {
+            levels[0].sort_by_key(|m| m.sst_id);
         }
-        self.manifest.levels[0].push(meta);
         self.manifest.manifest_gen += 1;
         if checkpoint_lsn > self.manifest.wal_checkpoint_lsn {
             self.manifest.wal_checkpoint_lsn = checkpoint_lsn;
         }
-        self.scan_state = None;
         self.manifest.clone()
     }
 
@@ -432,22 +570,43 @@ impl LsmEngine {
         Ok(())
     }
 
-    /// Perform a sans-IO point lookup for `key`.
+    /// Perform a sans-IO point lookup for `key` in CF `0`.
     pub fn get(&mut self, key: &[u8]) -> LsmGet {
-        // 1. Active MemTable (newest).
-        if let Some(entry) = self.active_memtable.get(key) {
-            return LsmGet::Hit(entry_to_opt(entry));
-        }
+        self.get_cf(0, key)
+    }
 
-        // 2. Frozen MemTables (newest to oldest).
-        for frozen in self.frozen_memtables.iter().rev() {
-            if let Some(entry) = frozen.entries.get(key) {
+    /// Perform a sans-IO point lookup for `key` in `cf_id`, respecting `[clamp_low, clamp_high)`.
+    pub fn get_cf(&mut self, cf_id: u32, key: &[u8]) -> LsmGet {
+        // 1. Active MemTable (newest).
+        if let Some(active) = if cf_id == 0 {
+            Some(&self.active_memtable)
+        } else {
+            self.extra_cf_memtables.get(&cf_id).map(|m| &m.active)
+        } {
+            if let Some(entry) = active.get(key) {
                 return LsmGet::Hit(entry_to_opt(entry));
             }
         }
 
+        // 2. Frozen MemTables (newest to oldest).
+        if let Some(frozen_list) = if cf_id == 0 {
+            Some(&self.frozen_memtables)
+        } else {
+            self.extra_cf_memtables.get(&cf_id).map(|m| &m.frozen)
+        } {
+            for frozen in frozen_list.iter().rev() {
+                if let Some(entry) = frozen.entries.get(key) {
+                    return LsmGet::Hit(entry_to_opt(entry));
+                }
+            }
+        }
+
+        let Some(levels) = self.manifest.cf_levels(cf_id) else {
+            return LsmGet::Hit(None);
+        };
+
         // 3. L0 SSTables (newest sst_id to oldest sst_id; may overlap).
-        if let Some(l0) = self.manifest.levels.first() {
+        if let Some(l0) = levels.first() {
             for meta in l0.iter().rev().filter(|m| m.overlaps_key(key)) {
                 match lookup_in_sst(&self.meta_cache, &mut self.block_cache, meta, key) {
                     SstLookup::Miss => continue,
@@ -455,7 +614,7 @@ impl LsmEngine {
                     SstLookup::NeedMeta { offset, len } => {
                         return LsmGet::NeedMeta {
                             sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id,
+                            chunk_id: meta.chunk_id_128(),
                             offset,
                             len,
                         };
@@ -463,7 +622,7 @@ impl LsmEngine {
                     SstLookup::NeedBlock { offset, len } => {
                         return LsmGet::NeedBlock {
                             sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id,
+                            chunk_id: meta.chunk_id_128(),
                             offset,
                             len,
                         };
@@ -473,7 +632,7 @@ impl LsmEngine {
         }
 
         // 4. L1..Ln SSTables (non-overlapping within each level).
-        for level in self.manifest.levels.iter().skip(1) {
+        for level in levels.iter().skip(1) {
             let idx = level.partition_point(|m| m.max_key.as_slice() < key);
             if let Some(meta) = level.get(idx) {
                 if !meta.overlaps_key(key) {
@@ -485,7 +644,7 @@ impl LsmEngine {
                     SstLookup::NeedMeta { offset, len } => {
                         return LsmGet::NeedMeta {
                             sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id,
+                            chunk_id: meta.chunk_id_128(),
                             offset,
                             len,
                         };
@@ -493,7 +652,7 @@ impl LsmEngine {
                     SstLookup::NeedBlock { offset, len } => {
                         return LsmGet::NeedBlock {
                             sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id,
+                            chunk_id: meta.chunk_id_128(),
                             offset,
                             len,
                         };
@@ -505,11 +664,7 @@ impl LsmEngine {
         LsmGet::Hit(None)
     }
 
-    /// Perform a sans-IO prefix scan (e.g., `readdir`) starting strictly after `cursor`.
-    ///
-    /// Performs a priority merge across active MemTable, frozen MemTables, L0, and L1..Ln,
-    /// suppressing tombstones and shadowed keys. Progresses cleanly even when `max_cached_blocks`
-    /// is smaller than the number of overlapping SSTables.
+    /// Perform a sans-IO prefix scan (e.g., `readdir`) starting strictly after `cursor` in CF `0`.
     pub fn scan_prefix(
         &mut self,
         prefix: &[u8],
@@ -552,16 +707,16 @@ impl LsmEngine {
                 if !k.starts_with(prefix) {
                     break;
                 }
-                if key_matches_scan(k, prefix, cursor) {
-                    if !maybe_insert_merged(
+                if key_matches_scan(k, prefix, cursor)
+                    && !maybe_insert_merged(
                         &mut state.merged,
                         state.limit,
                         &mut state.cutoff,
                         k,
                         v,
-                    ) {
-                        break;
-                    }
+                    )
+                {
+                    break;
                 }
             }
             for frozen in self.frozen_memtables.iter().rev() {
@@ -569,16 +724,16 @@ impl LsmEngine {
                     if !k.starts_with(prefix) {
                         break;
                     }
-                    if key_matches_scan(k, prefix, cursor) {
-                        if !maybe_insert_merged(
+                    if key_matches_scan(k, prefix, cursor)
+                        && !maybe_insert_merged(
                             &mut state.merged,
                             state.limit,
                             &mut state.cutoff,
                             k,
                             v,
-                        ) {
-                            break;
-                        }
+                        )
+                    {
+                        break;
                     }
                 }
             }
@@ -593,7 +748,7 @@ impl LsmEngine {
                 .filter(|m| m.overlaps_prefix(prefix))
                 .cloned()
                 .collect();
-            l0_hits.sort_by_key(|a| std::cmp::Reverse(a.sst_id));
+            l0_hits.sort_by_key(|a| Reverse(a.sst_id));
             ssts.extend(l0_hits);
         }
         for level in self.manifest.levels.iter().skip(1) {
@@ -613,7 +768,7 @@ impl LsmEngine {
                 self.scan_state = Some(state);
                 return LsmScan::NeedMeta {
                     sst_id: meta.sst_id,
-                    chunk_id: meta.chunk_id,
+                    chunk_id: meta.chunk_id_128(),
                     offset,
                     len,
                 };
@@ -636,22 +791,25 @@ impl LsmEngine {
                     self.scan_state = Some(state);
                     return LsmScan::NeedBlock {
                         sst_id: meta.sst_id,
-                        chunk_id: meta.chunk_id,
+                        chunk_id: meta.chunk_id_128(),
                         offset: block_off,
                         len: block_len,
                     };
                 };
                 for (k, v) in block.entries() {
-                    if key_matches_scan(k, prefix, cursor) {
-                        if !maybe_insert_merged(
+                    if !meta.is_in_bounds(k) {
+                        continue;
+                    }
+                    if key_matches_scan(k, prefix, cursor)
+                        && !maybe_insert_merged(
                             &mut state.merged,
                             state.limit,
                             &mut state.cutoff,
                             k,
                             v,
-                        ) {
-                            break;
-                        }
+                        )
+                    {
+                        break;
                     }
                 }
                 idx += 1;
@@ -672,25 +830,31 @@ impl LsmEngine {
         LsmScan::Done(results)
     }
 
-    /// Select a compaction job if L0 exceeds its trigger or any non-bottom level exceeds
-    /// its target byte budget.
+    /// Select a compaction job for CF `0`.
     pub fn pick_compaction(&self) -> Option<CompactionJob> {
-        let num_levels = self.manifest.levels.len();
+        self.pick_compaction_cf(0)
+    }
+
+    /// Select a compaction job for `cf_id` if L0 exceeds its trigger, any non-bottom
+    /// level exceeds its byte budget, or any SST meets `tombstone_compaction_ratio`.
+    pub fn pick_compaction_cf(&self, cf_id: u32) -> Option<CompactionJob> {
+        let levels = self.manifest.cf_levels(cf_id)?;
+        let num_levels = levels.len();
         if num_levels < 2 {
             return None;
         }
 
         // Priority 1: L0 -> L1 when L0 reaches the trigger count.
-        if self.manifest.levels[0].len() >= self.config.l0_compaction_trigger {
-            let mut inputs: Vec<SstMeta> = self.manifest.levels[0].clone();
+        if levels[0].len() >= self.config.l0_compaction_trigger {
+            let mut inputs: Vec<SstMeta> = levels[0].clone();
             let (min_k, max_k) = range_of(&inputs)?;
-            for meta in &self.manifest.levels[1] {
+            for meta in &levels[1] {
                 if meta.overlaps_range(&min_k, &max_k) {
                     inputs.push(meta.clone());
                 }
             }
             let (full_min, full_max) = range_of(&inputs)?;
-            let is_bottom_level = !self.has_overlap_below(1, &full_min, &full_max);
+            let is_bottom_level = !has_overlap_below(levels, 1, &full_min, &full_max);
             return Some(CompactionJob {
                 source_level: 0,
                 target_level: 1,
@@ -701,23 +865,20 @@ impl LsmEngine {
 
         // Priority 2: L1..L(n-2) size-triggered compaction into L(level + 1).
         for level in 1..(num_levels - 1) {
-            let total_bytes: u64 = self.manifest.levels[level]
-                .iter()
-                .map(|m| m.size_bytes)
-                .sum();
+            let total_bytes: u64 = levels[level].iter().map(|m| m.size_bytes).sum();
             let exp = (level - 1) as u32;
             let mult = self.config.level_size_multiplier.saturating_pow(exp);
             let threshold = self.config.level_size_base_bytes.saturating_mul(mult);
-            if total_bytes > threshold && !self.manifest.levels[level].is_empty() {
-                let seed = self.manifest.levels[level][0].clone();
+            if total_bytes > threshold && !levels[level].is_empty() {
+                let seed = levels[level][0].clone();
                 let mut inputs = vec![seed.clone()];
-                for meta in &self.manifest.levels[level + 1] {
+                for meta in &levels[level + 1] {
                     if meta.overlaps_range(&seed.min_key, &seed.max_key) {
                         inputs.push(meta.clone());
                     }
                 }
                 let (full_min, full_max) = range_of(&inputs)?;
-                let is_bottom_level = !self.has_overlap_below(level + 1, &full_min, &full_max);
+                let is_bottom_level = !has_overlap_below(levels, level + 1, &full_min, &full_max);
                 return Some(CompactionJob {
                     source_level: level,
                     target_level: level + 1,
@@ -727,34 +888,167 @@ impl LsmEngine {
             }
         }
 
+        // Priority 3: tombstone-ratio triggered compaction.
+        if self.config.tombstone_compaction_ratio > 0.0 {
+            for (lvl_idx, level) in levels.iter().enumerate() {
+                for meta in level {
+                    if meta.num_entries > 0
+                        && meta.tombstone_ratio() >= self.config.tombstone_compaction_ratio
+                    {
+                        let target_level = (lvl_idx + 1).min(num_levels - 1);
+                        let mut inputs = vec![meta.clone()];
+                        if lvl_idx == 0 && target_level != 0 {
+                            // Include all L0 SSTs so an older L0 SST can never remain above
+                            // a newer compacted key in L1.
+                            for other in &levels[0] {
+                                if other.sst_id != meta.sst_id {
+                                    inputs.push(other.clone());
+                                }
+                            }
+                            let (min_k, max_k) = range_of(&inputs)?;
+                            for other in &levels[target_level] {
+                                if other.overlaps_range(&min_k, &max_k) {
+                                    inputs.push(other.clone());
+                                }
+                            }
+                        } else if target_level != lvl_idx {
+                            for other in &levels[target_level] {
+                                if other.overlaps_range(meta.effective_min(), &meta.max_key) {
+                                    inputs.push(other.clone());
+                                }
+                            }
+                        }
+                        let (full_min, full_max) = range_of(&inputs)?;
+                        let is_bottom_level =
+                            !has_overlap_below(levels, target_level, &full_min, &full_max);
+                        return Some(CompactionJob {
+                            source_level: lvl_idx,
+                            target_level,
+                            input_ssts: inputs,
+                            is_bottom_level,
+                        });
+                    }
+                }
+            }
+        }
+
         None
     }
 
-    fn has_overlap_below(&self, level: usize, min_key: &[u8], max_key: &[u8]) -> bool {
-        for deeper in self.manifest.levels.iter().skip(level + 1) {
-            if deeper.iter().any(|m| m.overlaps_range(min_key, max_key)) {
-                return true;
+    /// Select a rewrite job for a `shared == true` SSTable in `cf_id` whose
+    /// estimated dead fraction outside `[clamp_low, clamp_high)` exceeds
+    /// `config.clamped_waste_threshold`.
+    ///
+    /// For L0 SSTs, this compacts all L0 SSTs plus overlapping L1 SSTs into L1 so
+    /// newer L0 entries can never be shadowed by an older L0 SST.
+    pub fn pick_clamped_rewrite_cf(&self, cf_id: u32) -> Option<CompactionJob> {
+        let levels = self.manifest.cf_levels(cf_id)?;
+        for (lvl_idx, level) in levels.iter().enumerate() {
+            for meta in level {
+                if !meta.shared || (meta.clamp_low.is_none() && meta.clamp_high.is_none()) {
+                    continue;
+                }
+                let waste = self.estimate_clamped_waste(meta);
+                if waste > self.config.clamped_waste_threshold {
+                    if lvl_idx == 0 {
+                        if levels.len() < 2 {
+                            return None;
+                        }
+                        let mut inputs: Vec<SstMeta> = levels[0].clone();
+                        let (min_k, max_k) = range_of(&inputs)?;
+                        for other in &levels[1] {
+                            if other.overlaps_range(&min_k, &max_k) {
+                                inputs.push(other.clone());
+                            }
+                        }
+                        let (full_min, full_max) = range_of(&inputs)?;
+                        let is_bottom_level =
+                            !has_overlap_below(levels, 1, &full_min, &full_max);
+                        return Some(CompactionJob {
+                            source_level: 0,
+                            target_level: 1,
+                            input_ssts: inputs,
+                            is_bottom_level,
+                        });
+                    }
+                    let (min_k, max_k) = (meta.effective_min().to_vec(), meta.max_key.clone());
+                    let is_bottom_level = !has_overlap_below(levels, lvl_idx, &min_k, &max_k);
+                    return Some(CompactionJob {
+                        source_level: lvl_idx,
+                        target_level: lvl_idx,
+                        input_ssts: vec![meta.clone()],
+                        is_bottom_level,
+                    });
+                }
             }
         }
-        false
+        None
     }
 
-    /// Build a compaction result from raw input SSTable bytes without mutating
+    fn estimate_clamped_waste(&self, meta: &SstMeta) -> f64 {
+        if meta.is_empty_effective_range() {
+            return 1.0;
+        }
+        // Prefer exact block-level estimate when index is cached.
+        if let Some(cached) = self.meta_cache.get(&meta.sst_id) {
+            let entries = cached.index.entries();
+            if !entries.is_empty() {
+                let mut dead = 0usize;
+                for (idx, ie) in entries.iter().enumerate() {
+                    let below_lo = meta
+                        .clamp_low
+                        .as_deref()
+                        .is_some_and(|lo| ie.last_key.as_slice() < lo);
+                    let above_hi = idx > 0
+                        && meta
+                            .clamp_high
+                            .as_deref()
+                            .is_some_and(|hi| entries[idx - 1].last_key.as_slice() >= hi);
+                    if below_lo || above_hi {
+                        dead += 1;
+                    }
+                }
+                return dead as f64 / entries.len() as f64;
+            }
+        }
+        // Fallback: byte-span estimate over common-prefix-stripped [min_key, max_key].
+        estimate_key_span_waste(
+            &meta.min_key,
+            &meta.max_key,
+            meta.clamp_low.as_deref(),
+            meta.clamp_high.as_deref(),
+        )
+    }
+
+    /// Build a compaction result for CF `0` from raw input SSTable bytes without mutating
     /// `self.manifest`, caches, or scan state.
-    ///
-    /// Call [`LsmEngine::commit_compaction`] only after the new SSTable chunks
-    /// are durable and the manifest CAS succeeds.
     pub fn build_compaction(
         &self,
         job: &CompactionJob,
         sst_bytes: &[(u64, &[u8])],
         new_chunk_id: u64,
     ) -> Result<CompactionResult, LsmError> {
-        let byte_map: HashMap<u64, &[u8]> = sst_bytes.iter().copied().collect();
+        let mut owned: HashMap<u64, Vec<u8>> = HashMap::with_capacity(sst_bytes.len());
+        for &(id, bytes) in sst_bytes {
+            owned.insert(id, bytes.to_vec());
+        }
+        self.build_compaction_cf(0, job, &owned, new_chunk_id as u128)
+    }
 
+    /// Build a compaction result for `cf_id` using a streaming `BinaryHeap` k-way merge
+    /// that reads one data block per input SSTable at a time.
+    ///
+    /// Strictly filters emitted keys against each input SST's `[clamp_low, clamp_high)`.
+    pub fn build_compaction_cf(
+        &self,
+        cf_id: u32,
+        job: &CompactionJob,
+        inputs: &HashMap<u64, Vec<u8>>,
+        next_chunk_id: u128,
+    ) -> Result<CompactionResult, LsmError> {
         // Sort input SSTs from newest to oldest:
         // - Lower level beats higher level.
-        // - Within L0, higher sst_id beats lower sst_id.
+        // - Within the same level, higher sst_id beats lower sst_id.
         let mut ordered_inputs = job.input_ssts.clone();
         ordered_inputs.sort_by(|a, b| {
             a.level
@@ -762,58 +1056,67 @@ impl LsmEngine {
                 .then_with(|| b.sst_id.cmp(&a.sst_id))
         });
 
-        let mut merged: BTreeMap<Vec<u8>, ValueEntry> = BTreeMap::new();
-        for meta in &ordered_inputs {
-            let bytes = byte_map
-                .get(&meta.sst_id)
-                .copied()
-                .ok_or(LsmError::MissingCompactionInput(meta.sst_id))?;
-            let entries = decode_all_entries(bytes)?;
-            for (k, v) in entries {
-                merged.entry(k).or_insert(v);
-            }
-        }
+        let mut readers: Vec<StreamingSstReader<'_>> = Vec::with_capacity(ordered_inputs.len());
+        let mut heap: BinaryHeap<Reverse<MergeHeapItem>> = BinaryHeap::new();
 
-        if job.is_bottom_level {
-            merged.retain(|_, v| !matches!(v, ValueEntry::Tombstone));
+        for (rank, meta) in ordered_inputs.iter().enumerate() {
+            let bytes = inputs
+                .get(&meta.sst_id)
+                .map(|v| v.as_slice())
+                .ok_or(LsmError::MissingCompactionInput(meta.sst_id))?;
+            let mut reader = StreamingSstReader::new(
+                bytes,
+                meta.clamp_low.as_deref(),
+                meta.clamp_high.as_deref(),
+            )?;
+            if let Some((key, value)) = reader.next_in_bounds()? {
+                heap.push(Reverse(MergeHeapItem { key, rank, value }));
+            }
+            readers.push(reader);
         }
 
         let target_bytes = self.config.target_sst_bytes.max(1024) as usize;
+        let chunk_lo = next_chunk_id as u64;
+        let chunk_hi = (next_chunk_id >> 64) as u64;
         let mut new_ssts: Vec<(SstMeta, Vec<u8>)> = Vec::new();
         let mut next_id = self.manifest.next_sst_id;
+        let mut builder = SstBuilder::with_bloom(self.config.block_size, self.config.bits_per_key);
 
-        if !merged.is_empty() {
-            let mut builder =
-                SstBuilder::with_bloom(self.config.block_size, self.config.bits_per_key);
-            for (k, v) in merged {
-                builder.add(k, v)?;
-                if builder.estimated_bytes() >= target_bytes {
-                    let built = builder.finish()?;
-                    let meta = SstMeta {
-                        sst_id: next_id,
-                        chunk_id: new_chunk_id,
-                        level: job.target_level as u32,
-                        size_bytes: built.bytes.len() as u64,
-                        min_key: built.min_key,
-                        max_key: built.max_key,
-                        num_entries: built.num_entries,
-                        footer_off: built.footer_off,
-                        index_off: built.index_off,
-                        index_len: built.index_len,
-                        bloom_off: built.bloom_off,
-                        bloom_len: built.bloom_len,
-                    };
-                    next_id += 1;
-                    new_ssts.push((meta, built.bytes));
-                    builder =
-                        SstBuilder::with_bloom(self.config.block_size, self.config.bits_per_key);
+        while let Some(Reverse(winner)) = heap.pop() {
+            // Advance winning reader.
+            if let Some((next_k, next_v)) = readers[winner.rank].next_in_bounds()? {
+                heap.push(Reverse(MergeHeapItem {
+                    key: next_k,
+                    rank: winner.rank,
+                    value: next_v,
+                }));
+            }
+
+            // Discard older duplicates for the exact same key and advance their readers.
+            while let Some(Reverse(peeked)) = heap.peek() {
+                if peeked.key != winner.key {
+                    break;
+                }
+                let Reverse(dup) = heap.pop().expect("peeked item exists");
+                if let Some((next_k, next_v)) = readers[dup.rank].next_in_bounds()? {
+                    heap.push(Reverse(MergeHeapItem {
+                        key: next_k,
+                        rank: dup.rank,
+                        value: next_v,
+                    }));
                 }
             }
-            if !builder.is_empty() {
+
+            if job.is_bottom_level && matches!(winner.value, ValueEntry::Tombstone) {
+                continue;
+            }
+
+            builder.add(winner.key, winner.value)?;
+            if builder.estimated_bytes() >= target_bytes {
                 let built = builder.finish()?;
                 let meta = SstMeta {
                     sst_id: next_id,
-                    chunk_id: new_chunk_id,
+                    chunk_id: chunk_lo,
                     level: job.target_level as u32,
                     size_bytes: built.bytes.len() as u64,
                     min_key: built.min_key,
@@ -824,20 +1127,59 @@ impl LsmEngine {
                     index_len: built.index_len,
                     bloom_off: built.bloom_off,
                     bloom_len: built.bloom_len,
+                    chunk_id_hi: chunk_hi,
+                    clamp_low: None,
+                    clamp_high: None,
+                    shared: false,
+                    tombstone_count: built.tombstone_count,
                 };
                 next_id += 1;
                 new_ssts.push((meta, built.bytes));
+                builder = SstBuilder::with_bloom(self.config.block_size, self.config.bits_per_key);
             }
+        }
+
+        if !builder.is_empty() {
+            let built = builder.finish()?;
+            let meta = SstMeta {
+                sst_id: next_id,
+                chunk_id: chunk_lo,
+                level: job.target_level as u32,
+                size_bytes: built.bytes.len() as u64,
+                min_key: built.min_key,
+                max_key: built.max_key,
+                num_entries: built.num_entries,
+                footer_off: built.footer_off,
+                index_off: built.index_off,
+                index_len: built.index_len,
+                bloom_off: built.bloom_off,
+                bloom_len: built.bloom_len,
+                chunk_id_hi: chunk_hi,
+                clamp_low: None,
+                clamp_high: None,
+                shared: false,
+                tombstone_count: built.tombstone_count,
+            };
+            next_id += 1;
+            new_ssts.push((meta, built.bytes));
         }
 
         let obsolete_ids: BTreeSet<u64> = job.input_ssts.iter().map(|m| m.sst_id).collect();
         let mut new_manifest = self.manifest.clone();
-        new_manifest.levels[job.source_level].retain(|m| !obsolete_ids.contains(&m.sst_id));
-        new_manifest.levels[job.target_level].retain(|m| !obsolete_ids.contains(&m.sst_id));
-        for (meta, _) in &new_ssts {
-            new_manifest.levels[job.target_level].push(meta.clone());
+        let min_levels = job.source_level.max(job.target_level) + 1;
+        let levels = new_manifest.cf_levels_mut(cf_id, min_levels);
+        levels[job.source_level].retain(|m| !obsolete_ids.contains(&m.sst_id));
+        if job.target_level != job.source_level {
+            levels[job.target_level].retain(|m| !obsolete_ids.contains(&m.sst_id));
         }
-        new_manifest.levels[job.target_level].sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        for (meta, _) in &new_ssts {
+            levels[job.target_level].push(meta.clone());
+        }
+        if job.target_level == 0 {
+            levels[0].sort_by_key(|m| m.sst_id);
+        } else {
+            levels[job.target_level].sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        }
         new_manifest.next_sst_id = next_id;
         new_manifest.manifest_gen += 1;
 
@@ -848,16 +1190,169 @@ impl LsmEngine {
         })
     }
 
-    /// Commit a compaction whose new SSTables are durable and whose manifest
-    /// CAS has succeeded. Replaces `self.manifest`, evicts obsolete SSTs from
-    /// the block and metadata caches, and invalidates any in-flight scan.
+    /// Commit a compaction for CF `0` whose new SSTables are durable and whose manifest
+    /// CAS has succeeded.
     pub fn commit_compaction(&mut self, new_manifest: LsmManifest, obsolete_ssts: &[SstMeta]) {
+        self.commit_compaction_cf(0, new_manifest, obsolete_ssts);
+    }
+
+    /// Commit a compaction for `cf_id`, evicting obsolete SSTs from caches.
+    pub fn commit_compaction_cf(
+        &mut self,
+        cf_id: u32,
+        new_manifest: LsmManifest,
+        obsolete_ssts: &[SstMeta],
+    ) {
         self.manifest = new_manifest;
         for meta in obsolete_ssts {
             self.block_cache.evict_sst(meta.sst_id);
             self.meta_cache.remove(&meta.sst_id);
         }
-        self.scan_state = None;
+        if self.meta_order.len() > self.meta_cache.len().saturating_mul(2) {
+            self.meta_order.retain(|id| self.meta_cache.contains_key(id));
+        }
+        if cf_id == 0 {
+            self.scan_state = None;
+        }
+    }
+
+    /// Drop a column family's memtables, manifest SST entries, and cached blocks/meta.
+    ///
+    /// Returns the removed [`SstMeta`] entries for garbage collection.
+    pub fn drop_cf(&mut self, cf_id: u32) -> Vec<SstMeta> {
+        if cf_id == 0 {
+            self.active_memtable.clear();
+            self.active_max_lsn = 0;
+            self.frozen_memtables.clear();
+            self.scan_state = None;
+        } else {
+            self.extra_cf_memtables.remove(&cf_id);
+        }
+        let removed = self.manifest.drop_cf(cf_id);
+        for meta in &removed {
+            self.block_cache.evict_sst(meta.sst_id);
+            self.meta_cache.remove(&meta.sst_id);
+        }
+        if self.meta_order.len() > self.meta_cache.len().saturating_mul(2) {
+            self.meta_order.retain(|id| self.meta_cache.contains_key(id));
+        }
+        removed
+    }
+}
+
+struct MergeHeapItem {
+    key: Vec<u8>,
+    rank: usize,
+    value: ValueEntry,
+}
+
+impl PartialEq for MergeHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.rank == other.rank
+    }
+}
+
+impl Eq for MergeHeapItem {}
+
+impl PartialOrd for MergeHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MergeHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.rank.cmp(&other.rank))
+    }
+}
+
+struct StreamingSstReader<'a> {
+    bytes: &'a [u8],
+    footer_start: usize,
+    index: SstIndex,
+    next_block_idx: usize,
+    current_entries: std::vec::IntoIter<(Vec<u8>, ValueEntry)>,
+    clamp_low: Option<&'a [u8]>,
+    clamp_high: Option<&'a [u8]>,
+    done: bool,
+}
+
+impl<'a> StreamingSstReader<'a> {
+    fn new(
+        bytes: &'a [u8],
+        clamp_low: Option<&'a [u8]>,
+        clamp_high: Option<&'a [u8]>,
+    ) -> Result<Self, LsmError> {
+        if bytes.len() < SST_FOOTER_SIZE {
+            return Err(LsmError::Sst(SstError::Truncated));
+        }
+        let footer_start = bytes.len() - SST_FOOTER_SIZE;
+        let footer = SstFooter::decode(&bytes[footer_start..])?;
+        let idx_start = footer.index_off as usize;
+        let idx_end = idx_start
+            .checked_add(footer.index_len as usize)
+            .ok_or(LsmError::Sst(SstError::Truncated))?;
+        if idx_end > footer_start {
+            return Err(LsmError::Sst(SstError::Truncated));
+        }
+        let index = SstIndex::decode(&bytes[idx_start..idx_end])?;
+        let next_block_idx = match clamp_low {
+            Some(lo) => index.find_block_idx(lo).unwrap_or(index.entries().len()),
+            None => 0,
+        };
+        Ok(Self {
+            bytes,
+            footer_start,
+            index,
+            next_block_idx,
+            current_entries: Vec::new().into_iter(),
+            clamp_low,
+            clamp_high,
+            done: false,
+        })
+    }
+
+    fn next_in_bounds(&mut self) -> Result<Option<(Vec<u8>, ValueEntry)>, LsmError> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            for (k, v) in self.current_entries.by_ref() {
+                if let Some(hi) = self.clamp_high {
+                    if k.as_slice() >= hi {
+                        self.done = true;
+                        self.current_entries = Vec::new().into_iter();
+                        return Ok(None);
+                    }
+                }
+                if let Some(lo) = self.clamp_low {
+                    if k.as_slice() < lo {
+                        continue;
+                    }
+                }
+                return Ok(Some((k, v)));
+            }
+
+            let idx_entries = self.index.entries();
+            if self.next_block_idx >= idx_entries.len() {
+                self.done = true;
+                return Ok(None);
+            }
+            let ie = &idx_entries[self.next_block_idx];
+            self.next_block_idx += 1;
+            let b_start = ie.offset as usize;
+            let b_end = b_start
+                .checked_add(ie.len as usize)
+                .ok_or(LsmError::Sst(SstError::Truncated))?;
+            if b_end > self.footer_start {
+                return Err(LsmError::Sst(SstError::Truncated));
+            }
+            self.current_entries = SstBlock::decode(&self.bytes[b_start..b_end])?
+                .into_entries()
+                .into_iter();
+        }
     }
 }
 
@@ -959,13 +1454,28 @@ fn prune_merged(merged: &mut BTreeMap<Vec<u8>, ValueEntry>, limit: usize) -> Opt
     cutoff
 }
 
+fn has_overlap_below(
+    levels: &[Vec<SstMeta>],
+    level: usize,
+    min_key: &[u8],
+    max_key: &[u8],
+) -> bool {
+    for deeper in levels.iter().skip(level + 1) {
+        if deeper.iter().any(|m| m.overlaps_range(min_key, max_key)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn range_of(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
     let first = ssts.first()?;
-    let mut min_k = first.min_key.as_slice();
+    let mut min_k = first.effective_min();
     let mut max_k = first.max_key.as_slice();
     for meta in ssts.iter().skip(1) {
-        if meta.min_key.as_slice() < min_k {
-            min_k = meta.min_key.as_slice();
+        let em = meta.effective_min();
+        if em < min_k {
+            min_k = em;
         }
         if meta.max_key.as_slice() > max_k {
             max_k = meta.max_key.as_slice();
@@ -974,31 +1484,46 @@ fn range_of(ssts: &[SstMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((min_k.to_vec(), max_k.to_vec()))
 }
 
-fn decode_all_entries(bytes: &[u8]) -> Result<Vec<(Vec<u8>, ValueEntry)>, LsmError> {
-    if bytes.len() < SST_FOOTER_SIZE {
-        return Err(LsmError::Sst(SstError::Truncated));
+fn key_to_u64_prefix(key: &[u8], common_prefix_len: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    let slice = if common_prefix_len < key.len() {
+        &key[common_prefix_len..]
+    } else {
+        &[]
+    };
+    let n = slice.len().min(8);
+    buf[..n].copy_from_slice(&slice[..n]);
+    u64::from_be_bytes(buf)
+}
+
+fn estimate_key_span_waste(
+    min_key: &[u8],
+    max_key: &[u8],
+    clamp_low: Option<&[u8]>,
+    clamp_high: Option<&[u8]>,
+) -> f64 {
+    let mut common = 0usize;
+    let max_common = min_key.len().min(max_key.len());
+    while common < max_common && min_key[common] == max_key[common] {
+        common += 1;
     }
-    let footer_start = bytes.len() - SST_FOOTER_SIZE;
-    let footer = SstFooter::decode(&bytes[footer_start..])?;
-    let idx_start = footer.index_off as usize;
-    let idx_end = idx_start
-        .checked_add(footer.index_len as usize)
-        .ok_or(LsmError::Sst(SstError::Truncated))?;
-    if idx_end > footer_start {
-        return Err(LsmError::Sst(SstError::Truncated));
+    let full_lo = key_to_u64_prefix(min_key, common);
+    let full_hi = key_to_u64_prefix(max_key, common);
+    if full_hi <= full_lo {
+        return 0.0;
     }
-    let index = SstIndex::decode(&bytes[idx_start..idx_end])?;
-    let mut out = Vec::with_capacity(footer.num_entries.min(100_000) as usize);
-    for entry in index.entries() {
-        let b_start = entry.offset as usize;
-        let b_end = b_start
-            .checked_add(entry.len as usize)
-            .ok_or(LsmError::Sst(SstError::Truncated))?;
-        if b_end > footer_start {
-            return Err(LsmError::Sst(SstError::Truncated));
-        }
-        let block = SstBlock::decode(&bytes[b_start..b_end])?;
-        out.extend_from_slice(block.entries());
+    let eff_lo = match clamp_low {
+        Some(lo) if lo > min_key => key_to_u64_prefix(lo, common).clamp(full_lo, full_hi),
+        _ => full_lo,
+    };
+    let eff_hi = match clamp_high {
+        Some(hi) if hi <= max_key => key_to_u64_prefix(hi, common).clamp(full_lo, full_hi),
+        _ => full_hi,
+    };
+    if eff_hi <= eff_lo {
+        return 1.0;
     }
-    Ok(out)
+    let full_span = (full_hi - full_lo) as f64;
+    let live_span = (eff_hi - eff_lo) as f64;
+    (1.0 - (live_span / full_span)).clamp(0.0, 1.0)
 }

@@ -20,6 +20,7 @@ fn main() {
         target_sst_bytes: 8 * 1024 * 1024,
         max_cached_blocks: 1024,
         bits_per_key: DEFAULT_BITS_PER_KEY,
+        ..LsmConfig::default()
     };
     let mut engine = LsmEngine::new(config.clone());
 

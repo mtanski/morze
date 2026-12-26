@@ -1,6 +1,6 @@
-//! Compact binary manifest encoding for LSM levels and SST metadata.
+//! Compact binary manifest encoding for LSM levels, column families, and SST metadata.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crc32fast::Hasher as Crc32Hasher;
@@ -11,9 +11,21 @@ use crate::sstable::next_prefix;
 pub const MANIFEST_MAGIC: [u8; 4] = *b"MZMF";
 
 /// Current manifest wire version.
-pub const MANIFEST_VERSION: u16 = 1;
+pub const MANIFEST_VERSION: u16 = 2;
 
-/// Errors returned when decoding an `LsmManifest`.
+/// Maximum key byte length accepted when decoding a manifest.
+pub const MAX_KEY_BYTES: usize = 64 * 1024;
+
+/// Maximum number of column families accepted when decoding a manifest.
+pub const MAX_CFS: usize = 1024;
+
+/// Maximum number of levels per column family accepted when decoding a manifest.
+pub const MAX_LEVELS: usize = 64;
+
+/// Maximum number of SSTables per level accepted when decoding a manifest.
+pub const MAX_SSTS_PER_LEVEL: usize = 65_536;
+
+/// Errors returned when decoding or splitting an `LsmManifest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
     /// Magic bytes did not match `MZMF`.
@@ -54,7 +66,7 @@ impl std::error::Error for ManifestError {}
 pub struct SstMeta {
     /// Monotonically increasing unique SSTable identifier.
     pub sst_id: u64,
-    /// Immutable `snode` chunk hosting this SSTable.
+    /// Lower 64 bits of the immutable `snode` chunk hosting this SSTable.
     pub chunk_id: u64,
     /// LSM level index (`0` = L0, `1` = L1, ...).
     pub level: u32,
@@ -76,26 +88,110 @@ pub struct SstMeta {
     pub bloom_off: u64,
     /// Byte length of the Bloom filter block.
     pub bloom_len: u32,
+    /// Upper 64 bits of the immutable `snode` chunk identifier (v2).
+    pub chunk_id_hi: u64,
+    /// Optional inclusive lower key bound applied during shard splits (v2).
+    pub clamp_low: Option<Vec<u8>>,
+    /// Optional exclusive upper key bound applied during shard splits (v2).
+    pub clamp_high: Option<Vec<u8>>,
+    /// True when this SSTable is shared between split siblings (v2).
+    pub shared: bool,
+    /// Number of tombstone entries contained in this SSTable (v2).
+    pub tombstone_count: u64,
 }
 
 impl SstMeta {
-    /// Return `true` if `key` lies within `[min_key, max_key]`.
+    /// Combine `chunk_id_hi` and `chunk_id` into a full 128-bit chunk identifier.
+    #[inline]
+    pub fn chunk_id_128(&self) -> u128 {
+        ((self.chunk_id_hi as u128) << 64) | (self.chunk_id as u128)
+    }
+
+    /// Return `true` if `key` satisfies `[clamp_low, clamp_high)`.
+    #[inline]
+    pub fn is_in_bounds(&self, key: &[u8]) -> bool {
+        if let Some(lo) = self.clamp_low.as_deref() {
+            if key < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = self.clamp_high.as_deref() {
+            if key >= hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Ratio of tombstones to total entries in this SSTable.
+    #[inline]
+    pub fn tombstone_ratio(&self) -> f64 {
+        self.tombstone_count as f64 / self.num_entries.max(1) as f64
+    }
+
+    /// Effective inclusive minimum key respecting `clamp_low`.
+    #[inline]
+    pub fn effective_min(&self) -> &[u8] {
+        match self.clamp_low.as_deref() {
+            Some(lo) if lo > self.min_key.as_slice() => lo,
+            _ => self.min_key.as_slice(),
+        }
+    }
+
+    /// Return `true` if the effective clamped range is empty.
+    #[inline]
+    pub fn is_empty_effective_range(&self) -> bool {
+        let eff_min = self.effective_min();
+        if eff_min > self.max_key.as_slice() {
+            return true;
+        }
+        if let Some(hi) = self.clamp_high.as_deref() {
+            if eff_min >= hi || self.min_key.as_slice() >= hi {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return `true` if `key` lies within `[min_key, max_key]` and `[clamp_low, clamp_high)`.
     pub fn overlaps_key(&self, key: &[u8]) -> bool {
-        key >= self.min_key.as_slice() && key <= self.max_key.as_slice()
+        self.is_in_bounds(key)
+            && key >= self.min_key.as_slice()
+            && key <= self.max_key.as_slice()
     }
 
-    /// Return `true` if `[min_key, max_key]` intersects `[other_min, other_max]`.
+    /// Return `true` if the effective clamped key range intersects `[other_min, other_max]`.
     pub fn overlaps_range(&self, other_min: &[u8], other_max: &[u8]) -> bool {
-        self.min_key.as_slice() <= other_max && self.max_key.as_slice() >= other_min
+        if self.is_empty_effective_range() {
+            return false;
+        }
+        let eff_min = self.effective_min();
+        if eff_min > other_max || self.max_key.as_slice() < other_min {
+            return false;
+        }
+        if let Some(hi) = self.clamp_high.as_deref() {
+            if other_min >= hi {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Return `true` if any key starting with `prefix` could lie in `[min_key, max_key]`.
+    /// Return `true` if any key starting with `prefix` could lie within the effective range.
     pub fn overlaps_prefix(&self, prefix: &[u8]) -> bool {
+        if self.is_empty_effective_range() {
+            return false;
+        }
         if self.max_key.as_slice() < prefix {
             return false;
         }
+        if let Some(hi) = self.clamp_high.as_deref() {
+            if prefix >= hi {
+                return false;
+            }
+        }
         if let Some(upper) = next_prefix(prefix) {
-            if self.min_key.as_slice() >= upper.as_slice() {
+            if self.effective_min() >= upper.as_slice() {
                 return false;
             }
         }
@@ -126,9 +222,15 @@ impl SstMeta {
         out.extend_from_slice(&self.index_len.to_le_bytes());
         out.extend_from_slice(&self.bloom_off.to_le_bytes());
         out.extend_from_slice(&self.bloom_len.to_le_bytes());
+        // v2 fields
+        out.extend_from_slice(&self.chunk_id_hi.to_le_bytes());
+        encode_opt_bytes(&self.clamp_low, out);
+        encode_opt_bytes(&self.clamp_high, out);
+        out.push(if self.shared { 1 } else { 0 });
+        out.extend_from_slice(&self.tombstone_count.to_le_bytes());
     }
 
-    fn decode_from(buf: &[u8], cursor: &mut usize) -> Result<Self, ManifestError> {
+    fn decode_from(buf: &[u8], cursor: &mut usize, version: u16) -> Result<Self, ManifestError> {
         let sst_id = read_u64(buf, cursor)?;
         let chunk_id = read_u64(buf, cursor)?;
         let level = read_u32(buf, cursor)?;
@@ -141,6 +243,21 @@ impl SstMeta {
         let index_len = read_u32(buf, cursor)?;
         let bloom_off = read_u64(buf, cursor)?;
         let bloom_len = read_u32(buf, cursor)?;
+        let (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count) = if version == 1 {
+            (0, None, None, false, 0)
+        } else {
+            let chunk_id_hi = read_u64(buf, cursor)?;
+            let clamp_low = read_opt_bytes(buf, cursor)?;
+            let clamp_high = read_opt_bytes(buf, cursor)?;
+            let shared_tag = read_u8(buf, cursor)?;
+            let shared = match shared_tag {
+                0 => false,
+                1 => true,
+                _ => return Err(ManifestError::InvalidEncoding("invalid shared flag byte")),
+            };
+            let tombstone_count = read_u64(buf, cursor)?;
+            (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count)
+        };
         Ok(Self {
             sst_id,
             chunk_id,
@@ -154,8 +271,24 @@ impl SstMeta {
             index_len,
             bloom_off,
             bloom_len,
+            chunk_id_hi,
+            clamp_low,
+            clamp_high,
+            shared,
+            tombstone_count,
         })
     }
+}
+
+/// Result of splitting an [`LsmManifest`] across a key boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitManifestResult {
+    /// Left sibling manifest covering keys strictly `< split_key`.
+    pub left: LsmManifest,
+    /// Right sibling manifest covering keys `>= split_key`.
+    pub right: LsmManifest,
+    /// SSTables shared between `left` and `right` (with `shared = true`).
+    pub shared_ssts: Vec<SstMeta>,
 }
 
 /// Complete durable manifest state persisted via `cnode` CAS.
@@ -167,22 +300,58 @@ pub struct LsmManifest {
     pub wal_checkpoint_lsn: u64,
     /// Next SSTable identifier to allocate.
     pub next_sst_id: u64,
-    /// Per-level SSTable lists (`levels[0]` = L0, `levels[1]` = L1, ...).
+    /// Per-level SSTable lists for column family `0` (`levels[0]` = L0, `levels[1]` = L1, ...).
     pub levels: Vec<Vec<SstMeta>>,
+    /// Per-level SSTable lists for non-zero column families (`cf_id >= 1`).
+    pub extra_cfs: BTreeMap<u32, Vec<Vec<SstMeta>>>,
 }
 
 impl LsmManifest {
-    /// Create an empty manifest with `num_levels` levels (minimum 1).
+    /// Create an empty manifest with `num_levels` levels (minimum 1) for CF `0`.
     pub fn new(num_levels: usize) -> Self {
         Self {
             manifest_gen: 0,
             wal_checkpoint_lsn: 0,
             next_sst_id: 1,
             levels: vec![Vec::new(); num_levels.max(1)],
+            extra_cfs: BTreeMap::new(),
         }
     }
 
-    /// Encode the manifest into a compact binary frame with CRC32 trailer.
+    /// Borrow levels for `cf_id`, if present.
+    pub fn cf_levels(&self, cf_id: u32) -> Option<&[Vec<SstMeta>]> {
+        if cf_id == 0 {
+            Some(&self.levels)
+        } else {
+            self.extra_cfs.get(&cf_id).map(|v| v.as_slice())
+        }
+    }
+
+    /// Mutably borrow levels for `cf_id`, creating the CF and resizing to `min_levels` if needed.
+    pub fn cf_levels_mut(&mut self, cf_id: u32, min_levels: usize) -> &mut Vec<Vec<SstMeta>> {
+        let min_l = min_levels.max(1);
+        let levels = if cf_id == 0 {
+            &mut self.levels
+        } else {
+            self.extra_cfs
+                .entry(cf_id)
+                .or_insert_with(|| vec![Vec::new(); min_l])
+        };
+        if levels.len() < min_l {
+            levels.resize_with(min_l, Vec::new);
+        }
+        levels
+    }
+
+    /// Return sorted column family identifiers (always includes `0`).
+    pub fn cf_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(1 + self.extra_cfs.len());
+        ids.push(0);
+        ids.extend(self.extra_cfs.keys().copied());
+        ids
+    }
+
+    /// Encode the manifest in v2 binary format with CRC32 trailer.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MANIFEST_MAGIC);
@@ -191,13 +360,20 @@ impl LsmManifest {
         out.extend_from_slice(&self.manifest_gen.to_le_bytes());
         out.extend_from_slice(&self.wal_checkpoint_lsn.to_le_bytes());
         out.extend_from_slice(&self.next_sst_id.to_le_bytes());
-        out.extend_from_slice(&(self.levels.len() as u32).to_le_bytes());
-        for level in &self.levels {
-            out.extend_from_slice(&(level.len() as u32).to_le_bytes());
-            for meta in level {
-                meta.encode_into(&mut out);
-            }
+
+        let num_cfs = 1usize + self.extra_cfs.len();
+        out.extend_from_slice(&(num_cfs as u32).to_le_bytes());
+
+        // CF 0 first.
+        out.extend_from_slice(&0u32.to_le_bytes());
+        encode_levels(&self.levels, &mut out);
+
+        // Non-zero CFs in sorted order.
+        for (&cf_id, levels) in &self.extra_cfs {
+            out.extend_from_slice(&cf_id.to_le_bytes());
+            encode_levels(levels, &mut out);
         }
+
         let mut hasher = Crc32Hasher::new();
         hasher.update(&out);
         let sum = hasher.finalize();
@@ -205,7 +381,7 @@ impl LsmManifest {
         out
     }
 
-    /// Decode a manifest frame and verify its CRC32 trailer.
+    /// Decode a v1 or v2 manifest frame and verify its CRC32 trailer.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
         if bytes.len() < 4 + 2 + 2 + 8 + 8 + 8 + 4 + 4 {
             return Err(ManifestError::Truncated);
@@ -228,7 +404,7 @@ impl LsmManifest {
             return Err(ManifestError::InvalidMagic);
         }
         let version = u16::from_le_bytes([payload[4], payload[5]]);
-        if version != MANIFEST_VERSION {
+        if version != 1 && version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(version));
         }
 
@@ -236,19 +412,33 @@ impl LsmManifest {
         let manifest_gen = read_u64(payload, &mut cursor)?;
         let wal_checkpoint_lsn = read_u64(payload, &mut cursor)?;
         let next_sst_id = read_u64(payload, &mut cursor)?;
-        let num_levels = read_u32(payload, &mut cursor)? as usize;
-        if num_levels == 0 {
-            return Err(ManifestError::InvalidEncoding("manifest must have at least one level"));
-        }
-        let mut levels = Vec::with_capacity(num_levels.min(64));
-        for _ in 0..num_levels {
-            let count = read_u32(payload, &mut cursor)? as usize;
-            let mut ssts = Vec::with_capacity(count.min(4096));
-            for _ in 0..count {
-                ssts.push(SstMeta::decode_from(payload, &mut cursor)?);
+
+        let (levels, extra_cfs) = if version == 1 {
+            let levels = decode_levels(payload, &mut cursor, 1)?;
+            (levels, BTreeMap::new())
+        } else {
+            let num_cfs = read_u32(payload, &mut cursor)? as usize;
+            if num_cfs == 0 || num_cfs > MAX_CFS {
+                return Err(ManifestError::InvalidEncoding("num_cfs out of bounds"));
             }
-            levels.push(ssts);
-        }
+            let mut cf0: Option<Vec<Vec<SstMeta>>> = None;
+            let mut extra_cfs: BTreeMap<u32, Vec<Vec<SstMeta>>> = BTreeMap::new();
+            for _ in 0..num_cfs {
+                let cf_id = read_u32(payload, &mut cursor)?;
+                let cf_levels = decode_levels(payload, &mut cursor, 2)?;
+                if cf_id == 0 {
+                    if cf0.is_some() {
+                        return Err(ManifestError::InvalidEncoding("duplicate cf 0"));
+                    }
+                    cf0 = Some(cf_levels);
+                } else if extra_cfs.insert(cf_id, cf_levels).is_some() {
+                    return Err(ManifestError::InvalidEncoding("duplicate column family id"));
+                }
+            }
+            let levels = cf0.ok_or(ManifestError::InvalidEncoding("manifest missing cf 0"))?;
+            (levels, extra_cfs)
+        };
+
         if cursor != payload.len() {
             return Err(ManifestError::InvalidEncoding("trailing bytes in manifest"));
         }
@@ -257,40 +447,197 @@ impl LsmManifest {
             wal_checkpoint_lsn,
             next_sst_id,
             levels,
+            extra_cfs,
         })
     }
 
-    /// Return the set of all live `sst_id`s referenced across all levels.
+    /// Iterate over all live SSTables across CF `0` and all extra column families.
+    pub fn iter_all_ssts(&self) -> impl Iterator<Item = &SstMeta> {
+        self.levels
+            .iter()
+            .chain(self.extra_cfs.values().flat_map(|levels| levels.iter()))
+            .flat_map(|level| level.iter())
+    }
+
+    /// Return the set of all live `sst_id`s referenced across all column families and levels.
     pub fn all_live_sst_ids(&self) -> BTreeSet<u64> {
-        let mut ids = BTreeSet::new();
-        for level in &self.levels {
-            for meta in level {
-                ids.insert(meta.sst_id);
-            }
-        }
-        ids
+        self.iter_all_ssts().map(|m| m.sst_id).collect()
     }
 
-    /// Return the set of all live `chunk_id`s referenced across all levels.
+    /// Return the set of all live lower-64-bit `chunk_id`s across all column families and levels.
     pub fn all_live_chunk_ids(&self) -> BTreeSet<u64> {
-        let mut ids = BTreeSet::new();
-        for level in &self.levels {
-            for meta in level {
-                ids.insert(meta.chunk_id);
-            }
-        }
-        ids
+        self.iter_all_ssts().map(|m| m.chunk_id).collect()
     }
 
-    /// Look up metadata for a live SSTable by `sst_id`.
+    /// Return the set of all live 128-bit chunk IDs across all column families and levels.
+    pub fn all_live_chunk_ids_128(&self) -> BTreeSet<u128> {
+        self.iter_all_ssts().map(|m| m.chunk_id_128()).collect()
+    }
+
+    /// Look up metadata for a live SSTable by `sst_id` across all column families.
     pub fn find_sst(&self, sst_id: u64) -> Option<&SstMeta> {
-        for level in &self.levels {
-            if let Some(meta) = level.iter().find(|m| m.sst_id == sst_id) {
-                return Some(meta);
+        self.iter_all_ssts().find(|m| m.sst_id == sst_id)
+    }
+
+    /// Partition all column families simultaneously at `split_key` without copying SST bytes.
+    ///
+    /// - `left` receives keys strictly `< split_key`.
+    /// - `right` receives keys `>= split_key`.
+    /// - SSTs spanning `split_key` are placed into both siblings with `shared = true`
+    ///   and tightened `[clamp_low, clamp_high)` bounds.
+    pub fn split_manifest(&self, split_key: &[u8]) -> Result<SplitManifestResult, ManifestError> {
+        if split_key.is_empty() {
+            return Err(ManifestError::InvalidEncoding("split_key must not be empty"));
+        }
+
+        let mut left = LsmManifest {
+            manifest_gen: self.manifest_gen.saturating_add(1),
+            wal_checkpoint_lsn: self.wal_checkpoint_lsn,
+            next_sst_id: self.next_sst_id,
+            levels: vec![Vec::new(); self.levels.len().max(1)],
+            extra_cfs: BTreeMap::new(),
+        };
+        let mut right = LsmManifest {
+            manifest_gen: self.manifest_gen.saturating_add(1),
+            wal_checkpoint_lsn: self.wal_checkpoint_lsn,
+            next_sst_id: self.next_sst_id,
+            levels: vec![Vec::new(); self.levels.len().max(1)],
+            extra_cfs: BTreeMap::new(),
+        };
+        let mut shared_ssts: Vec<SstMeta> = Vec::new();
+        let mut seen_shared: BTreeSet<u64> = BTreeSet::new();
+
+        for cf_id in self.cf_ids() {
+            let src_levels = self.cf_levels(cf_id).expect("cf_id from cf_ids()");
+            let left_levels = left.cf_levels_mut(cf_id, src_levels.len());
+            let right_levels = right.cf_levels_mut(cf_id, src_levels.len());
+            for (lvl_idx, level) in src_levels.iter().enumerate() {
+                for meta in level {
+                    if meta.is_empty_effective_range() {
+                        continue;
+                    }
+                    let max_strictly_below = meta.max_key.as_slice() < split_key
+                        || meta.clamp_high.as_deref().is_some_and(|hi| hi <= split_key);
+                    let min_at_or_above = meta.effective_min() >= split_key;
+
+                    if max_strictly_below {
+                        left_levels[lvl_idx].push(meta.clone());
+                    } else if min_at_or_above {
+                        right_levels[lvl_idx].push(meta.clone());
+                    } else {
+                        let mut left_meta = meta.clone();
+                        left_meta.shared = true;
+                        let new_hi = match left_meta.clamp_high.as_deref() {
+                            Some(old_hi) if old_hi < split_key => old_hi.to_vec(),
+                            _ => split_key.to_vec(),
+                        };
+                        left_meta.clamp_high = Some(new_hi);
+
+                        let mut right_meta = meta.clone();
+                        right_meta.shared = true;
+                        let new_lo = match right_meta.clamp_low.as_deref() {
+                            Some(old_lo) if old_lo > split_key => old_lo.to_vec(),
+                            _ => split_key.to_vec(),
+                        };
+                        right_meta.clamp_low = Some(new_lo);
+
+                        if seen_shared.insert(meta.sst_id) {
+                            let mut shared_copy = meta.clone();
+                            shared_copy.shared = true;
+                            shared_ssts.push(shared_copy);
+                        }
+                        if !left_meta.is_empty_effective_range() {
+                            left_levels[lvl_idx].push(left_meta);
+                        }
+                        if !right_meta.is_empty_effective_range() {
+                            right_levels[lvl_idx].push(right_meta);
+                        }
+                    }
+                }
             }
         }
-        None
+
+        Ok(SplitManifestResult {
+            left,
+            right,
+            shared_ssts,
+        })
     }
+
+    /// Remove all SSTables belonging to `cf_id` and return them for GC.
+    ///
+    /// For `cf_id == 0`, clears `self.levels` while preserving the level count.
+    /// For `cf_id > 0`, removes `cf_id` from `self.extra_cfs`.
+    pub fn drop_cf(&mut self, cf_id: u32) -> Vec<SstMeta> {
+        let mut removed = Vec::new();
+        if cf_id == 0 {
+            for level in &mut self.levels {
+                removed.append(level);
+            }
+        } else if let Some(levels) = self.extra_cfs.remove(&cf_id) {
+            for mut level in levels {
+                removed.append(&mut level);
+            }
+        }
+        if !removed.is_empty() {
+            self.manifest_gen = self.manifest_gen.saturating_add(1);
+        }
+        removed
+    }
+}
+
+fn encode_levels(levels: &[Vec<SstMeta>], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+    for level in levels {
+        out.extend_from_slice(&(level.len() as u32).to_le_bytes());
+        for meta in level {
+            meta.encode_into(out);
+        }
+    }
+}
+
+fn decode_levels(
+    payload: &[u8],
+    cursor: &mut usize,
+    version: u16,
+) -> Result<Vec<Vec<SstMeta>>, ManifestError> {
+    let num_levels = read_u32(payload, cursor)? as usize;
+    if num_levels == 0 || num_levels > MAX_LEVELS {
+        return Err(ManifestError::InvalidEncoding("num_levels out of bounds"));
+    }
+    let mut levels = Vec::with_capacity(num_levels);
+    for _ in 0..num_levels {
+        let count = read_u32(payload, cursor)? as usize;
+        if count > MAX_SSTS_PER_LEVEL {
+            return Err(ManifestError::InvalidEncoding("sst count per level out of bounds"));
+        }
+        let mut ssts = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            ssts.push(SstMeta::decode_from(payload, cursor, version)?);
+        }
+        levels.push(ssts);
+    }
+    Ok(levels)
+}
+
+fn encode_opt_bytes(opt: &Option<Vec<u8>>, out: &mut Vec<u8>) {
+    match opt {
+        None => out.push(0),
+        Some(bytes) => {
+            out.push(1);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+    }
+}
+
+fn read_u8(buf: &[u8], cursor: &mut usize) -> Result<u8, ManifestError> {
+    if *cursor >= buf.len() {
+        return Err(ManifestError::Truncated);
+    }
+    let val = buf[*cursor];
+    *cursor += 1;
+    Ok(val)
 }
 
 fn read_u32(buf: &[u8], cursor: &mut usize) -> Result<u32, ManifestError> {
@@ -333,6 +680,9 @@ fn read_u64(buf: &[u8], cursor: &mut usize) -> Result<u64, ManifestError> {
 
 fn read_bytes(buf: &[u8], cursor: &mut usize) -> Result<Vec<u8>, ManifestError> {
     let len = read_u32(buf, cursor)? as usize;
+    if len > MAX_KEY_BYTES {
+        return Err(ManifestError::InvalidEncoding("key length exceeds MAX_KEY_BYTES"));
+    }
     let end = cursor
         .checked_add(len)
         .ok_or(ManifestError::InvalidEncoding("byte slice overflow"))?;
@@ -342,4 +692,13 @@ fn read_bytes(buf: &[u8], cursor: &mut usize) -> Result<Vec<u8>, ManifestError> 
     let out = buf[*cursor..end].to_vec();
     *cursor = end;
     Ok(out)
+}
+
+fn read_opt_bytes(buf: &[u8], cursor: &mut usize) -> Result<Option<Vec<u8>>, ManifestError> {
+    let tag = read_u8(buf, cursor)?;
+    match tag {
+        0 => Ok(None),
+        1 => Ok(Some(read_bytes(buf, cursor)?)),
+        _ => Err(ManifestError::InvalidEncoding("invalid option tag byte")),
+    }
 }

@@ -299,6 +299,7 @@ fn make_config(shard_id: u64, sst_prot: ProtectionSpec, max_cached_blocks: usize
         target_sst_bytes: 16 * 1024 * 1024,
         max_cached_blocks,
         bits_per_key: 10,
+        ..LsmConfig::default()
     };
     cfg
 }

@@ -26,6 +26,15 @@ rust_test(
     deps = [":lsm"],
 )
 
+rust_test(
+    name = "step0_tests",
+    srcs = ["tests/step0_tests.rs"],
+    deps = [
+        ":lsm",
+        "@crates//:crc32fast",
+    ],
+)
+
 morze_integration_test(
     name = "torture",
     srcs = ["tests/torture.rs"],

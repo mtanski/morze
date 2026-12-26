@@ -920,7 +920,7 @@ impl LsmMetadataStore {
                 } => {
                     let bytes = store.get_range_protected(
                         pool_id,
-                        u128::from(chunk_id),
+                        chunk_id,
                         offset,
                         len as usize,
                         &prot,
@@ -937,7 +937,7 @@ impl LsmMetadataStore {
                 } => {
                     let bytes = store.get_range_protected(
                         pool_id,
-                        u128::from(chunk_id),
+                        chunk_id,
                         offset,
                         len as usize,
                         &prot,
@@ -975,7 +975,7 @@ impl LsmMetadataStore {
                 } => {
                     let bytes = store.get_range_protected(
                         pool_id,
-                        u128::from(chunk_id),
+                        chunk_id,
                         offset,
                         len as usize,
                         &prot,
@@ -992,7 +992,7 @@ impl LsmMetadataStore {
                 } => {
                     let bytes = store.get_range_protected(
                         pool_id,
-                        u128::from(chunk_id),
+                        chunk_id,
                         offset,
                         len as usize,
                         &prot,
