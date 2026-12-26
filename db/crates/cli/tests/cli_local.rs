@@ -524,3 +524,40 @@ fn cli_config_debug_redacts_auth_token_and_split_slash_args_backslashes() {
     let args = morzedb_cli::repl::split_slash_args(r"\i C:\dir\file.sql foo\ bar 'a\b'").unwrap();
     assert_eq!(args, vec![r"\i", r"C:\dir\file.sql", "foo bar", r"a\b"]);
 }
+
+#[test]
+fn timeout_ms_zero_is_rejected() {
+    let out = run_cli(&["--timeout-ms=0", "-c", "SELECT 1;"]);
+    assert!(!out.status.success(), "expected --timeout-ms=0 to fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("must be greater than 0"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn local_stats_and_metrics_commands_print_tablet_stats() {
+    let dir = TempDir::new("stats");
+    let local = dir.path.to_str().unwrap();
+
+    let session = "\
+CREATE TABLE GROUP kv_range SHARD BY RANGE;
+CREATE TABLE tenants (tenant_id INT, name TEXT, PRIMARY KEY ((tenant_id))) IN TABLE GROUP kv_range;
+\\stats
+\\metrics
+\\q
+";
+    let out = run_cli_stdin(&["--local", local], session);
+    assert!(
+        out.status.success(),
+        "stats failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("metric"), "got:\n{stdout}");
+    assert!(stdout.contains("local"), "got:\n{stdout}");
+    assert!(stdout.contains("groups"), "got:\n{stdout}");
+    assert!(stdout.contains("shards"), "got:\n{stdout}");
+    assert!(stdout.contains("sst_count"), "got:\n{stdout}");
+}

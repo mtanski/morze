@@ -127,6 +127,17 @@ pub trait CliBackend {
         Err("\\scan is only supported in cluster mode (--anchor)".to_string())
     }
 
+    fn scan_range_cf(
+        &self,
+        group: &str,
+        _cf_id: u32,
+        lo: &str,
+        hi: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
+        self.scan_range(group, lo, hi, limit)
+    }
+
     fn skip_scan(
         &self,
         _group: &str,
@@ -137,8 +148,23 @@ pub trait CliBackend {
         Err("\\skipscan is only supported in cluster mode (--anchor)".to_string())
     }
 
+    fn skip_scan_cf(
+        &self,
+        group: &str,
+        _cf_id: u32,
+        prefix_len: u32,
+        start: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
+        self.skip_scan(group, prefix_len, start, limit)
+    }
+
     fn health(&self) -> Result<CliResult, String> {
         Ok(CliResult::Message("local mode: ok".to_string()))
+    }
+
+    fn stats(&self) -> Result<CliResult, String> {
+        self.health()
     }
 
     fn outbox(&self, _shard_id: Option<u64>) -> Result<CliResult, String> {
@@ -1079,6 +1105,39 @@ impl CliBackend for LocalBackend {
         )))
     }
 
+    fn stats(&self) -> Result<CliResult, String> {
+        let groups = self.tablet.catalog().groups().count();
+        let tables: usize = self
+            .tablet
+            .catalog()
+            .groups()
+            .map(|g| g.tables.len())
+            .sum();
+        let shards = self.shard_state.shards.len();
+        let sst_count: usize = self.shard_state.shards.iter().map(|s| s.sst_count).sum();
+        let clamped_ssts: usize = self
+            .shard_state
+            .shards
+            .iter()
+            .map(|s| s.clamped_sst_count)
+            .sum();
+        let size_bytes: u64 = self.shard_state.shards.iter().map(|s| s.size_bytes).sum();
+        let compactions: u64 = self.shard_state.shards.iter().map(|s| s.compactions).sum();
+        Ok(CliResult::Rows(QueryTable::new(
+            vec!["metric".to_string(), "value".to_string()],
+            vec![
+                vec!["mode".to_string(), "local".to_string()],
+                vec!["groups".to_string(), groups.to_string()],
+                vec!["tables".to_string(), tables.to_string()],
+                vec!["shards".to_string(), shards.to_string()],
+                vec!["sst_count".to_string(), sst_count.to_string()],
+                vec!["clamped_ssts".to_string(), clamped_ssts.to_string()],
+                vec!["size_bytes".to_string(), size_bytes.to_string()],
+                vec!["compactions".to_string(), compactions.to_string()],
+            ],
+        )))
+    }
+
     fn fsck(&self) -> Result<CliResult, String> {
         let mut by_group: BTreeMap<&str, Vec<&LocalShardMeta>> = BTreeMap::new();
         for s in &self.shard_state.shards {
@@ -1585,6 +1644,17 @@ impl CliBackend for ClusterBackend<'_> {
         hi: &str,
         limit: u32,
     ) -> Result<CliResult, String> {
+        self.scan_range_cf(group, 0, lo, hi, limit)
+    }
+
+    fn scan_range_cf(
+        &self,
+        group: &str,
+        cf_id: u32,
+        lo: &str,
+        hi: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
         let lo_bytes = if lo == "-" || lo == "-inf" {
             Vec::new()
         } else {
@@ -1598,7 +1668,7 @@ impl CliBackend for ClusterBackend<'_> {
         let mut rows = Vec::new();
         for item in self
             .db
-            .scan_range(group, 0, &lo_bytes, &hi_bytes, limit.max(1))
+            .scan_range(group, cf_id, &lo_bytes, &hi_bytes, limit.max(1))
             .take(limit as usize)
         {
             let pair = item.map_err(|e| e.to_string())?;
@@ -1620,6 +1690,17 @@ impl CliBackend for ClusterBackend<'_> {
         start: &str,
         limit: u32,
     ) -> Result<CliResult, String> {
+        self.skip_scan_cf(group, 0, prefix_len, start, limit)
+    }
+
+    fn skip_scan_cf(
+        &self,
+        group: &str,
+        cf_id: u32,
+        prefix_len: u32,
+        start: &str,
+        limit: u32,
+    ) -> Result<CliResult, String> {
         let start_bytes = if start == "-" || start == "-inf" {
             Vec::new()
         } else {
@@ -1628,7 +1709,7 @@ impl CliBackend for ClusterBackend<'_> {
         let mut rows = Vec::new();
         for item in self
             .db
-            .skip_scan_prefixes(group, 0, prefix_len, &start_bytes, limit)
+            .skip_scan_prefixes(group, cf_id, prefix_len, &start_bytes, limit)
         {
             let prefix = item.map_err(|e| e.to_string())?;
             rows.push(vec![format!("0x{}", encode_hex(&prefix))]);
@@ -1663,6 +1744,42 @@ impl CliBackend for ClusterBackend<'_> {
         )))
     }
 
+    fn stats(&self) -> Result<CliResult, String> {
+        let route_epoch = self.db.router().latest_route_epoch();
+        let cached_shards = self.db.router().list_shards(None).len();
+        let table_groups = self.db.router().table_groups().len();
+        let mut rows = Vec::with_capacity(self.anchor_addrs.len());
+        for addr in &self.anchor_addrs {
+            let h = self.db.cluster_health(addr).map_err(|e| e.to_string())?;
+            let overloaded = h.status.to_ascii_lowercase().contains("overload");
+            rows.push(vec![
+                addr.clone(),
+                h.node_id.to_string(),
+                h.shard_count.to_string(),
+                h.uptime_ms.to_string(),
+                route_epoch.to_string(),
+                cached_shards.to_string(),
+                table_groups.to_string(),
+                if overloaded { "true" } else { "false" }.to_string(),
+                h.status,
+            ]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "addr".to_string(),
+                "node_id".to_string(),
+                "open_shards".to_string(),
+                "uptime_ms".to_string(),
+                "route_epoch".to_string(),
+                "cached_shards".to_string(),
+                "table_groups".to_string(),
+                "overloaded".to_string(),
+                "status".to_string(),
+            ],
+            rows,
+        )))
+    }
+
     fn outbox(&self, shard_id: Option<u64>) -> Result<CliResult, String> {
         let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
         let filtered: Vec<ShardRouteInfo> = match shard_id {
@@ -1687,7 +1804,7 @@ impl CliBackend for ClusterBackend<'_> {
                         r.owner_addr,
                         res.pending_count.to_string(),
                         res.max_outbox_seq.to_string(),
-                        res.watermarks.len().to_string(),
+                        format_outbox_watermarks(&res.watermarks),
                         "ok".to_string(),
                     ]);
                 }
@@ -1781,6 +1898,17 @@ impl CliBackend for ClusterBackend<'_> {
             rows,
         )))
     }
+}
+
+fn format_outbox_watermarks(watermarks: &[morzedb_client::OutboxWatermark]) -> String {
+    if watermarks.is_empty() {
+        return "-".to_string();
+    }
+    watermarks
+        .iter()
+        .map(|w| format!("{}->{}", w.source_shard_id, w.applied_seq))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn check_cluster_shard_bounds(shards: &[&ShardRouteInfo]) -> (String, String) {
@@ -2107,5 +2235,21 @@ mod tests {
         assert_eq!(stmts, vec!["/* c1 */ SELECT 1"]);
         assert_eq!(strip_leading_comments("/* a */ -- b\nBEGIN"), "BEGIN");
         assert_eq!(first_keywords("/* comment */ -- line\nBEGIN;"), vec!["BEGIN"]);
+    }
+
+    #[test]
+    fn format_outbox_watermarks_renders_source_to_seq_rows() {
+        assert_eq!(format_outbox_watermarks(&[]), "-");
+        let wms = vec![
+            morzedb_client::OutboxWatermark {
+                source_shard_id: 2,
+                applied_seq: 41,
+            },
+            morzedb_client::OutboxWatermark {
+                source_shard_id: 5,
+                applied_seq: 99,
+            },
+        ];
+        assert_eq!(format_outbox_watermarks(&wms), "2->41, 5->99");
     }
 }

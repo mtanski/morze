@@ -1401,3 +1401,103 @@ fn exec_batch_rejects_zero_request_id() {
         .unwrap_err();
     assert!(matches!(err, MorzeDbError::InvalidArgument(_)));
 }
+
+#[test]
+fn partition_handle_exposes_cached_owner_lane_and_updates_on_refresh() {
+    let mut r1 = route(1, 7, b"", b"", 1, "n1:9000", 1);
+    r1.owner_lane = 5;
+    let cluster = MockCluster::new(vec![r1], 1);
+
+    let db = MorzeDb::with_transport(test_config(vec!["n1:9000"]), Arc::new(cluster.clone()))
+        .unwrap();
+    db.register_group("orders", 7);
+
+    assert_eq!(db.partition("orders", b"k1").owner_lane(), Some(5));
+    assert_eq!(db.explain_route("orders", b"k1").unwrap().owner_lane, 5);
+    assert_eq!(db.partition("missing_group", b"k1").owner_lane(), None);
+
+    let mut r2 = route(1, 7, b"", b"", 2, "n2:9000", 2);
+    r2.owner_lane = 11;
+    cluster.set_routes(vec![r2], 2);
+    db.router().refresh().unwrap();
+
+    assert_eq!(db.partition("orders", b"k1").owner_lane(), Some(11));
+    assert_eq!(db.explain_route("orders", b"k1").unwrap().owner_lane, 11);
+}
+
+#[test]
+fn tx_step_failure_uses_capped_fast_rollback_timeout() {
+    struct TimeoutRecordingTransport {
+        rollbacks: Mutex<Vec<Duration>>,
+    }
+    impl RpcTransport for TimeoutRecordingTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            req: &RpcRequest,
+            timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            match req {
+                RpcRequest::SyncRoutes { .. } => Ok(RpcResponse::SyncRoutes {
+                    routes: vec![route(1, 1, b"", b"", 1, "n1:9000", 1)],
+                    latest_route_epoch: 1,
+                    has_more: false,
+                    table_groups: Vec::new(),
+                }),
+                RpcRequest::TxBegin { .. } => Ok(RpcResponse::TxBegin {
+                    tx_id: 9,
+                    expires_at_ms: 99_999,
+                }),
+                RpcRequest::TxStep { .. } => Ok(rpc_err(
+                    ErrorCode::SqlError,
+                    "boom",
+                    1,
+                    1,
+                    "n1:9000",
+                )),
+                RpcRequest::TxRollback { .. } => {
+                    self.rollbacks.lock().unwrap().push(timeout);
+                    Ok(RpcResponse::TxRollback)
+                }
+                other => Err(MorzeDbError::Cluster(format!("unexpected: {other:?}"))),
+            }
+        }
+    }
+
+    // With 30s request_timeout, rollback timeout must be capped at 2s.
+    let t_long = Arc::new(TimeoutRecordingTransport {
+        rollbacks: Mutex::new(Vec::new()),
+    });
+    let mut cfg = test_config(vec!["n1:9000"]);
+    cfg.request_timeout = Duration::from_secs(30);
+    let db = MorzeDb::with_transport(cfg, t_long.clone()).unwrap();
+    db.register_group("g", 1);
+
+    let err = db
+        .partition("g", b"k")
+        .tx(|b| {
+            b.query("SELECT 1", vec![]);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, MorzeDbError::SqlError { .. }));
+    assert_eq!(*t_long.rollbacks.lock().unwrap(), vec![Duration::from_secs(2)]);
+
+    // With 500ms request_timeout, rollback timeout must not exceed 500ms.
+    let t_short = Arc::new(TimeoutRecordingTransport {
+        rollbacks: Mutex::new(Vec::new()),
+    });
+    let mut cfg_short = test_config(vec!["n1:9000"]);
+    cfg_short.request_timeout = Duration::from_millis(500);
+    let db_short = MorzeDb::with_transport(cfg_short, t_short.clone()).unwrap();
+    db_short.register_group("g", 1);
+
+    let _ = db_short.partition("g", b"k").tx(|b| {
+        b.query("SELECT 1", vec![]);
+        Ok(())
+    });
+    assert_eq!(
+        *t_short.rollbacks.lock().unwrap(),
+        vec![Duration::from_millis(500)]
+    );
+}

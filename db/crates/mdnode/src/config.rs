@@ -55,6 +55,9 @@ pub struct MdnodeConfig {
     pub reply_timeout_ms: u64,
     pub dedupe_ring_cap: usize,
     pub manifest_gc_grace_ms: u64,
+    /// Interval in milliseconds for the autonomous dead-lease failover watchdog.
+    /// `0` disables background polling (default for deterministic unit tests).
+    pub failover_poll_ms: u64,
     pub lsm: LsmConfig,
 }
 
@@ -88,6 +91,7 @@ impl Default for MdnodeConfig {
             reply_timeout_ms: 10_000,
             dedupe_ring_cap: 1024,
             manifest_gc_grace_ms: 5_000,
+            failover_poll_ms: 0,
             lsm: default_lsm_config(),
         }
     }
@@ -191,6 +195,7 @@ struct MdnodeConfigToml {
     reply_timeout_ms: Option<u64>,
     dedupe_ring_cap: Option<usize>,
     manifest_gc_grace_ms: Option<u64>,
+    failover_poll_ms: Option<u64>,
     lsm: Option<LsmConfigToml>,
 }
 
@@ -337,6 +342,9 @@ impl MdnodeConfig {
         }
         if let Some(v) = parsed.manifest_gc_grace_ms {
             cfg.manifest_gc_grace_ms = v;
+        }
+        if let Some(v) = parsed.failover_poll_ms {
+            cfg.failover_poll_ms = v;
         }
         let lsm_has_tombstone = parsed
             .lsm

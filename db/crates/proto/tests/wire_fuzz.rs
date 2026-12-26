@@ -6,8 +6,10 @@ use morzedb_proto::{
     encode_request_envelope, encode_response, BatchStmt, BatchStmtResult, ErrorCode, KvPair,
     OutboxEntry, OutboxWatermark, ProtoError, RequestEnvelope, RpcErrorPayload, RpcRequest,
     RpcResponse, SavepointOp, ShardRouteInfo, SqlRow, SqlValue, TableGroupInfo,
-    MAX_AUTH_TOKEN_BYTES, MAX_BATCH_STMTS, MAX_FRAME_BYTES, MAX_OUTBOX_BATCH, MAX_PARAMS,
-    MAX_SQL_BYTES, MAX_TABLE_GROUPS, MAX_WATERMARKS, PROTOCOL_VERSION,
+    MAX_AUTH_TOKEN_BYTES, MAX_BATCH_STMTS, MAX_COLUMNS, MAX_FRAME_BYTES, MAX_KEY_BYTES,
+    MAX_OUTBOX_BATCH, MAX_PARAMS, MAX_PREFIXES_PER_SKIP_SCAN, MAX_ROUTES_PER_PAGE,
+    MAX_ROWS_PER_PAGE, MAX_SQL_BYTES, MAX_TABLE_GROUPS, MAX_TEXT_FIELD_BYTES, MAX_VAL_BYTES,
+    MAX_WATERMARKS, PROTOCOL_VERSION,
 };
 
 struct SplitMix64(u64);
@@ -624,6 +626,193 @@ fn cap_violation_negative_tests() {
         }
     }
     assert!(saw_err, "expected at least one invalid tag to yield NotInSchema");
+}
+
+#[test]
+fn remaining_cap_and_trailing_bytes_negative_tests() {
+    // > MAX_COLUMNS on encode & decode
+    let resp = RpcResponse::Query {
+        columns: vec!["c".to_string(); MAX_COLUMNS + 1],
+        rows: vec![],
+        next_cursor: vec![],
+        has_more: false,
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg.init_root::<rpc_response::Builder<'_>>().init_query();
+    let _ = b.init_columns((MAX_COLUMNS + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_ROWS_PER_PAGE on encode & decode
+    let resp = RpcResponse::Query {
+        columns: vec![],
+        rows: vec![SqlRow { values: vec![] }; MAX_ROWS_PER_PAGE + 1],
+        next_cursor: vec![],
+        has_more: false,
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg.init_root::<rpc_response::Builder<'_>>().init_query();
+    let _ = b.init_rows((MAX_ROWS_PER_PAGE + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_ROUTES_PER_PAGE on encode & decode
+    let resp = RpcResponse::SyncRoutes {
+        routes: vec![
+            ShardRouteInfo {
+                shard_id: 1,
+                group_id: 1,
+                low_key: vec![],
+                high_key: vec![],
+                owner_node_id: 1,
+                owner_addr: "127.0.0.1:1".to_string(),
+                host_lease_epoch: 1,
+                route_epoch: 1,
+                size_bytes: 0,
+                state: "ACTIVE".to_string(),
+                owner_lane: 0,
+            };
+            MAX_ROUTES_PER_PAGE + 1
+        ],
+        latest_route_epoch: 1,
+        has_more: false,
+        table_groups: vec![],
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg
+        .init_root::<rpc_response::Builder<'_>>()
+        .init_sync_routes();
+    let _ = b.init_routes((MAX_ROUTES_PER_PAGE + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_PREFIXES_PER_SKIP_SCAN on encode & decode
+    let resp = RpcResponse::SkipScanPrefixes {
+        prefixes: vec![vec![1]; MAX_PREFIXES_PER_SKIP_SCAN + 1],
+        has_more: false,
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let b = msg
+        .init_root::<rpc_response::Builder<'_>>()
+        .init_skip_scan_prefixes();
+    let _ = b.init_prefixes((MAX_PREFIXES_PER_SKIP_SCAN + 1) as u32);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_response(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_KEY_BYTES on encode & decode
+    let req = RpcRequest::Split {
+        shard_id: 1,
+        split_key: vec![0x42; MAX_KEY_BYTES + 1],
+        request_id: 1,
+    };
+    assert!(matches!(
+        encode_request(&req),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let mut b = msg.init_root::<rpc_request::Builder<'_>>().init_split();
+    b.set_split_key(&vec![0x42; MAX_KEY_BYTES + 1]);
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_VAL_BYTES on encode
+    let req = RpcRequest::Exec {
+        shard_id: 1,
+        route_epoch: 1,
+        request_id: 1,
+        sql: "INSERT INTO t VALUES (?)".to_string(),
+        params: vec![SqlValue::Blob(vec![0x77; MAX_VAL_BYTES + 1])],
+    };
+    assert!(matches!(
+        encode_request(&req),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let resp = RpcResponse::ScanRange {
+        pairs: vec![KvPair {
+            key: vec![1],
+            val: vec![0x77; MAX_VAL_BYTES + 1],
+        }],
+        has_more: false,
+    };
+    assert!(matches!(
+        encode_response(&resp),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // > MAX_TEXT_FIELD_BYTES on encode & decode
+    let req = RpcRequest::Ddl {
+        group_name: "g".repeat(MAX_TEXT_FIELD_BYTES + 1),
+        ddl_sql: "CREATE TABLE t (id INT)".to_string(),
+        request_id: 1,
+    };
+    assert!(matches!(
+        encode_request(&req),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+    let mut msg = Builder::new_default();
+    let mut b = msg.init_root::<rpc_request::Builder<'_>>().init_ddl();
+    b.set_group_name(&"g".repeat(MAX_TEXT_FIELD_BYTES + 1));
+    let raw = serialize::write_message_to_words(&msg);
+    let bytes: Vec<u8> = raw.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(matches!(
+        decode_request(&bytes),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    // TrailingBytes on request & response decode
+    let mut req_bytes = encode_request(&RpcRequest::Health).expect("encode health");
+    req_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    assert!(matches!(
+        decode_request(&req_bytes),
+        Err(ProtoError::TrailingBytes { trailing: 4 })
+    ));
+    assert!(matches!(
+        decode_request_envelope(&req_bytes),
+        Err(ProtoError::TrailingBytes { trailing: 4 })
+    ));
+
+    let mut resp_bytes = encode_response(&RpcResponse::TxRollback).expect("encode rollback");
+    resp_bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(matches!(
+        decode_response(&resp_bytes),
+        Err(ProtoError::TrailingBytes { trailing: 8 })
+    ));
 }
 
 #[test]

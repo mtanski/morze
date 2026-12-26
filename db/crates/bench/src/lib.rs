@@ -540,7 +540,6 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
     }
 
     let split_at_op = (ops / 2).max(1);
-    let mut split_done = false;
     let mut latencies_us = Vec::with_capacity(ops);
     let mut ops_completed: u64 = 0;
     let mut total_bytes: u64 = 0;
@@ -548,60 +547,74 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
     let mut stale_epoch_retries: u64 = 0;
     let mut overloaded: u64 = 0;
 
-    let start = Instant::now();
-    for i in 0..ops {
-        if !split_done && i == split_at_op {
-            split_done = true;
-            let route = db
-                .explain_route(DEFAULT_GROUP, b"m")
-                .map_err(|e| format!("split-under-load explain_route failed: {e}"))?;
-            db.split_shard(route.shard_id, b"m").map_err(|e| {
-                format!(
-                    "split-under-load split_shard({}) failed: {e}",
-                    route.shard_id
-                )
-            })?;
-        }
+    let (total_elapsed, split_result) = std::thread::scope(|scope| {
+        let mut split_handle: Option<std::thread::ScopedJoinHandle<'_, Result<(), String>>> = None;
+        let start = Instant::now();
+        for i in 0..ops {
+            if split_handle.is_none() && i == split_at_op {
+                split_handle = Some(scope.spawn(|| -> Result<(), String> {
+                    let route = db
+                        .explain_route(DEFAULT_GROUP, b"m")
+                        .map_err(|e| format!("split-under-load explain_route failed: {e}"))?;
+                    db.split_shard(route.shard_id, b"m").map_err(|e| {
+                        format!(
+                            "split-under-load split_shard({}) failed: {e}",
+                            route.shard_id
+                        )
+                    })?;
+                    Ok(())
+                }));
+            }
 
-        let side = if i % 2 == 0 { 'a' } else { 'z' };
-        let id = (i % keys) as i64;
-        let key = format!("{side}{id:05}");
-        let val = make_value_string(i, DEFAULT_VALUE_LEN);
-        let bytes = (key.len() + val.len() + 8) as u64;
-        let op_start = Instant::now();
-        let res = if i % 3 == 0 {
-            db.partition(DEFAULT_GROUP, key.as_bytes())
-                .query("SELECT k, v FROM kv_items WHERE id = ?", params![id])
-                .map(|rows| {
-                    rows.iter()
-                        .map(|r| {
-                            let k = r.get::<String>(0).unwrap_or_default();
-                            let v = r.get::<String>(1).unwrap_or_default();
-                            (k.len() + v.len()) as u64
-                        })
-                        .sum()
-                })
-        } else {
-            db.partition(DEFAULT_GROUP, key.as_bytes())
-                .exec(
-                    "INSERT OR REPLACE INTO kv_items (id, k, v) VALUES (?, ?, ?)",
-                    params![id, key, val],
-                )
-                .map(|_| bytes)
-        };
-        let elapsed_us = op_start.elapsed().as_micros() as u64;
-        match res {
-            Ok(b) => {
-                latencies_us.push(elapsed_us);
-                ops_completed += 1;
-                total_bytes += b;
-            }
-            Err(err) => {
-                classify_error(&err, &mut failed, &mut stale_epoch_retries, &mut overloaded);
+            let side = if i % 2 == 0 { 'a' } else { 'z' };
+            let id = (i % keys) as i64;
+            let key = format!("{side}{id:05}");
+            let val = make_value_string(i, DEFAULT_VALUE_LEN);
+            let bytes = (key.len() + val.len() + 8) as u64;
+            let op_start = Instant::now();
+            let res = if i % 3 == 0 {
+                db.partition(DEFAULT_GROUP, key.as_bytes())
+                    .query("SELECT k, v FROM kv_items WHERE id = ?", params![id])
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| {
+                                let k = r.get::<String>(0).unwrap_or_default();
+                                let v = r.get::<String>(1).unwrap_or_default();
+                                (k.len() + v.len()) as u64
+                            })
+                            .sum()
+                    })
+            } else {
+                db.partition(DEFAULT_GROUP, key.as_bytes())
+                    .exec(
+                        "INSERT OR REPLACE INTO kv_items (id, k, v) VALUES (?, ?, ?)",
+                        params![id, key, val],
+                    )
+                    .map(|_| bytes)
+            };
+            let elapsed_us = op_start.elapsed().as_micros() as u64;
+            match res {
+                Ok(b) => {
+                    latencies_us.push(elapsed_us);
+                    ops_completed += 1;
+                    total_bytes += b;
+                }
+                Err(err) => {
+                    classify_error(&err, &mut failed, &mut stale_epoch_retries, &mut overloaded);
+                }
             }
         }
-    }
-    let total_elapsed = start.elapsed();
+        let total_elapsed = start.elapsed();
+        let split_res = match split_handle {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err("split-under-load background split thread panicked".to_string()),
+            },
+            None => Ok(()),
+        };
+        (total_elapsed, split_res)
+    });
+    split_result?;
     Ok(finalize_report(
         Workload::SplitUnderLoad,
         ops_completed,

@@ -29,6 +29,8 @@ pub struct CompactionReport {
     pub new_chunks: Vec<u128>,
     /// Obsolete chunk IDs deleted from `ClusterMetaStore`.
     pub deleted_chunks: Vec<u128>,
+    /// Obsolete chunk IDs whose deletion was deferred due to active `TempPin`s.
+    pub deferred_chunks: Vec<u128>,
     /// Shared obsolete chunks with their remaining refcount after decrement.
     pub shared_ref_updates: Vec<(u128, u64)>,
 }
@@ -202,6 +204,22 @@ fn execute_compaction_job(
     shard_zero: &ShardZero,
     next_chunk_id: &mut u128,
 ) -> Result<CompactionReport, String> {
+    execute_compaction_job_with_pins(lsm, cf_id, job, store, shard_zero, next_chunk_id, None, 0)
+}
+
+/// Execute a compaction job, deferring deletion of any obsolete SST chunk that
+/// is actively pinned in `pins` at `now_ms`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_compaction_job_with_pins(
+    lsm: &mut LsmEngine,
+    cf_id: u32,
+    job: &CompactionJob,
+    store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    next_chunk_id: &mut u128,
+    pins: Option<&TempPinTable>,
+    now_ms: u64,
+) -> Result<CompactionReport, String> {
 
     let mut inputs: HashMap<u64, Vec<u8>> = HashMap::with_capacity(job.input_ssts.len());
     for meta in &job.input_ssts {
@@ -239,18 +257,32 @@ fn execute_compaction_job(
     // Release obsolete SST chunks safely after manifest commit.
     let live_chunks = lsm.manifest().all_live_chunk_ids_128();
     let mut deleted_set: BTreeSet<u128> = BTreeSet::new();
+    let mut deferred_set: BTreeSet<u128> = BTreeSet::new();
+    let is_pinned = |cid: u128| pins.is_some_and(|p| p.is_pinned(&cid.to_le_bytes(), now_ms));
     for obs in &result.obsolete_ssts {
         let cid = obs.chunk_id_128();
         if obs.shared {
             let remaining = shard_zero.update_shared_ref(cid, -1);
             report.shared_ref_updates.push((cid, remaining));
-            if remaining == 0 && !live_chunks.contains(&cid) && deleted_set.insert(cid) {
+            if remaining == 0 && !live_chunks.contains(&cid) {
+                if is_pinned(cid) {
+                    if deferred_set.insert(cid) {
+                        report.deferred_chunks.push(cid);
+                    }
+                } else if deleted_set.insert(cid) {
+                    store.delete_chunk(cid)?;
+                    report.deleted_chunks.push(cid);
+                }
+            }
+        } else if !live_chunks.contains(&cid) {
+            if is_pinned(cid) {
+                if deferred_set.insert(cid) {
+                    report.deferred_chunks.push(cid);
+                }
+            } else if deleted_set.insert(cid) {
                 store.delete_chunk(cid)?;
                 report.deleted_chunks.push(cid);
             }
-        } else if !live_chunks.contains(&cid) && deleted_set.insert(cid) {
-            store.delete_chunk(cid)?;
-            report.deleted_chunks.push(cid);
         }
     }
 

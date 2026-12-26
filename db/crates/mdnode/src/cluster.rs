@@ -127,6 +127,16 @@ pub trait ClusterMetaStore: Send + Sync {
     /// Seal a chunk (`OP_POOL_SEAL`) at `epoch` and return its finalized length in bytes.
     fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String>;
 
+    /// Seal a chunk (`OP_POOL_SEAL`) at `epoch`, returning `Ok(None)` when the chunk
+    /// does not exist.
+    fn seal_chunk_opt(&self, chunk_id: u128, epoch: u64) -> Result<Option<u64>, String> {
+        match self.seal_chunk(chunk_id, epoch) {
+            Ok(len) => Ok(Some(len)),
+            Err(e) if e.to_ascii_lowercase().contains("not found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Delete an immutable chunk by ID.
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String>;
 }
@@ -314,6 +324,19 @@ impl ClusterMetaStore for InMemoryClusterStore {
         let len = bytes.len() as u64;
         st.sealed_chunks.insert(chunk_id, len);
         Ok(len)
+    }
+
+    fn seal_chunk_opt(&self, chunk_id: u128, _epoch: u64) -> Result<Option<u64>, String> {
+        let mut st = self.inner.lock().expect("in-memory store poisoned");
+        if let Some(&len) = st.sealed_chunks.get(&chunk_id) {
+            return Ok(Some(len));
+        }
+        let Some(bytes) = st.chunks.get(&chunk_id) else {
+            return Ok(None);
+        };
+        let len = bytes.len() as u64;
+        st.sealed_chunks.insert(chunk_id, len);
+        Ok(Some(len))
     }
 
     fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
@@ -624,15 +647,26 @@ impl ClusterMetaStore for RealClusterStore {
         }
     }
 
-    fn seal_chunk(&self, chunk_id: u128, _epoch: u64) -> Result<u64, String> {
+    fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String> {
+        match self.seal_chunk_opt(chunk_id, epoch)? {
+            Some(len) => Ok(len),
+            None => Err(format!("chunk {chunk_id} not found")),
+        }
+    }
+
+    fn seal_chunk_opt(&self, chunk_id: u128, _epoch: u64) -> Result<Option<u64>, String> {
         let mut guard = self.snode.lock().expect("real snode client poisoned");
         let pool_id = self.pool_id;
         let snode = Self::ensure_snode(&mut guard, &self.anchor)?;
         let spec = Self::protection_for(snode, pool_id)?;
         match spec {
-            ProtectionSpec::Replicate { .. } => snode
-                .seal_replicated(pool_id, chunk_id, &spec)
-                .map_err(|e| e.to_string()),
+            ProtectionSpec::Replicate { .. } => {
+                match snode.seal_replicated(pool_id, chunk_id, &spec) {
+                    Ok(len) => Ok(Some(len)),
+                    Err(e) if is_snode_not_found(&e) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             other => Err(format!(
                 "seal_chunk requires replicated protection, got {other:?}"
             )),

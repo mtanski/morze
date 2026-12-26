@@ -1116,6 +1116,8 @@ name = "morze-http"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "laneio",
+ "reactor",
 ]
 
 [[package]]

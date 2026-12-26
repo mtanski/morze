@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use morze_auth::{
     Action, AllowAllAuth, AuthError, Authenticator, Authorizer, LaneAuthCache, Resource,
@@ -66,7 +66,20 @@ const AUTH_CACHE_MAX_ENTRIES: usize = 1_024;
 /// TTL for cached authenticated principals on a lane (ms).
 const AUTH_CACHE_TTL_MS: u64 = 30_000;
 /// Maximum number of `MDBC` v2 WAL frames retained in a shard snapshot.
-const MAX_RETAINED_WAL_FRAMES: usize = 512;
+pub const MAX_RETAINED_WAL_FRAMES: usize = 512;
+
+/// Append `chunk_id` to `ring`, evicting the oldest chunk ID if the ring is at
+/// [`MAX_RETAINED_WAL_FRAMES`]. Returns the evicted chunk ID, if any.
+pub fn push_wal_frame_chunk_id_into(ring: &mut Vec<u128>, chunk_id: u128) -> Option<u128> {
+    let evicted = if ring.len() >= MAX_RETAINED_WAL_FRAMES {
+        let drain = ring.len() + 1 - MAX_RETAINED_WAL_FRAMES;
+        ring.drain(..drain).next()
+    } else {
+        None
+    };
+    ring.push(chunk_id);
+    evicted
+}
 /// Flush thread-local metrics to shared atomics every N requests.
 const METRICS_FLUSH_INTERVAL: u64 = 64;
 
@@ -181,6 +194,7 @@ pub enum BgJob {
         target_hash: Vec<u8>,
         ttl_ms: u64,
         expires_at_ms: u64,
+        reply: Option<std::sync::mpsc::SyncSender<Result<u64, String>>>,
     },
 }
 
@@ -420,6 +434,7 @@ struct ShardState {
     outbox_applied: Vec<OutboxEntrySer>,
     temp_pins: BTreeMap<Vec<u8>, u64>,
     wal_frame_chunk_ids: Vec<u128>,
+    pending_wal_gc: Vec<u128>,
     approx_bytes: u64,
     next_lsn: u64,
     dirty: bool,
@@ -463,6 +478,7 @@ impl ShardState {
             outbox_applied: Vec::new(),
             temp_pins: BTreeMap::new(),
             wal_frame_chunk_ids: Vec::new(),
+            pending_wal_gc: Vec::new(),
             approx_bytes: 0,
             next_lsn: 1,
             dirty: false,
@@ -578,12 +594,12 @@ impl ShardState {
         self.dirty = true;
     }
 
-    fn push_wal_frame_chunk_id(&mut self, chunk_id: u128) {
-        if self.wal_frame_chunk_ids.len() >= MAX_RETAINED_WAL_FRAMES {
-            let drain = self.wal_frame_chunk_ids.len() + 1 - MAX_RETAINED_WAL_FRAMES;
-            self.wal_frame_chunk_ids.drain(..drain);
+    fn push_wal_frame_chunk_id(&mut self, chunk_id: u128) -> Option<u128> {
+        let evicted = push_wal_frame_chunk_id_into(&mut self.wal_frame_chunk_ids, chunk_id);
+        if let Some(cid) = evicted {
+            self.pending_wal_gc.push(cid);
         }
-        self.wal_frame_chunk_ids.push(chunk_id);
+        evicted
     }
 
     fn recompute_approx_bytes(&mut self) {
@@ -716,6 +732,7 @@ struct LaneInner {
     tombstone_compaction_ratio: f64,
     clamped_waste_threshold: f64,
     slow_query_ms: u64,
+    reply_timeout_ms: u64,
     max_vm_steps: Option<u64>,
     dedupe_ring_cap: usize,
     cluster_store: Arc<dyn ClusterMetaStore>,
@@ -768,6 +785,7 @@ impl LaneState {
                 tombstone_compaction_ratio: cfg.tombstone_compaction_ratio,
                 clamped_waste_threshold: cfg.clamped_waste_threshold,
                 slow_query_ms: cfg.slow_query_ms,
+                reply_timeout_ms: cfg.reply_timeout_ms,
                 max_vm_steps: cfg.max_vm_steps,
                 dedupe_ring_cap: cfg.dedupe_ring_cap.max(1),
                 cluster_store,
@@ -1618,14 +1636,26 @@ impl LaneInner {
             }
         }
         self.block_cache.record_access(chunk_id, size_bytes as usize);
-        if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
+        let evicted_wal_gc = if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
             shard.dirty = false;
-        }
+            std::mem::take(&mut shard.pending_wal_gc)
+        } else {
+            Vec::new()
+        };
         let _ = self.bg_tx.push(BgJob::ShardFlushed {
             shard_id,
             manifest_chunk_id: chunk_id,
             size_bytes,
         });
+        if !evicted_wal_gc.is_empty() {
+            let ts_ms = now_ms();
+            for wal_cid in evicted_wal_gc {
+                let _ = self.bg_tx.push(BgJob::GcManifests {
+                    obsolete_chunk_id: Some(wal_cid),
+                    obsolete_at_ms: ts_ms,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -3306,12 +3336,15 @@ fn handle_temp_pin(
     .min(MAX_TEMP_PIN_TTL_MS);
     let expires_at_ms = now.saturating_add(effective_ttl);
     // Lock-free handoff to background worker which exclusively owns TempPinTable.
+    // Wait for the background worker to record and persist the pin before ACKing.
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
     if st
         .bg_tx
         .push(BgJob::TempPin {
             target_hash,
             ttl_ms: effective_ttl,
             expires_at_ms,
+            reply: Some(reply_tx),
         })
         .is_err()
     {
@@ -3323,7 +3356,40 @@ fn handle_temp_pin(
             st.owner_addr.clone(),
         );
     }
-    RpcResponse::TempPin { expires_at_ms }
+    let timeout = Duration::from_millis(st.reply_timeout_ms.max(100));
+    match reply_rx.recv_timeout(timeout) {
+        Ok(Ok(confirmed_expires_at_ms)) => RpcResponse::TempPin {
+            expires_at_ms: confirmed_expires_at_ms,
+        },
+        Ok(Err(e)) => {
+            let code = if e.starts_with("overloaded:") {
+                ErrorCode::Overloaded
+            } else {
+                ErrorCode::IoError
+            };
+            rpc_err(
+                code,
+                e,
+                st.shard_zero.latest_route_epoch(),
+                st.node_id,
+                st.owner_addr.clone(),
+            )
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => rpc_err(
+            ErrorCode::IoError,
+            "background temp-pin persistence timed out",
+            st.shard_zero.latest_route_epoch(),
+            st.node_id,
+            st.owner_addr.clone(),
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => rpc_err(
+            ErrorCode::IoError,
+            "background worker disconnected before temp-pin ack",
+            st.shard_zero.latest_route_epoch(),
+            st.node_id,
+            st.owner_addr.clone(),
+        ),
+    }
 }
 
 fn handle_sync_routes(lane: &LaneState, since_route_epoch: u64, limit: u32) -> RpcResponse {

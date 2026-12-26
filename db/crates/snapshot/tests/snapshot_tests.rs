@@ -5,7 +5,7 @@ use morzedb_mdnode::{
     ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable,
     MAX_TEMP_PIN_ENTRIES,
 };
-use morzedb_snapshot::{plan_splits, SnapshotError, SnapshotHandle, SplitReader};
+use morzedb_snapshot::{plan_shard_splits, plan_splits, SnapshotError, SnapshotHandle, SplitReader};
 
 const CF_DATA: u32 = 0;
 const CF_INDEX: u32 = 1;
@@ -510,4 +510,139 @@ fn split_reader_propagates_get_range_errors() {
         matches!(err, SnapshotError::Store(ref msg) if msg.contains("simulated get_range")),
         "unexpected error: {err:?}"
     );
+}
+
+#[test]
+fn plan_shard_splits_and_batched_reader_reconcile_multi_level_overwrites_and_tombstones() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    let grp = sz.register_table_group("batch_merge", "range", "CREATE TABLE batch_merge (k TEXT)");
+
+    // Build an L1 base SST with 260 keys (k0000..k0259).
+    let mut base_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(260);
+    for i in 0..260usize {
+        base_owned.push((
+            format!("k{i:04}").into_bytes(),
+            format!("l1-{i:04}").into_bytes(),
+        ));
+    }
+    let base_refs: Vec<(&[u8], &[u8])> = base_owned
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let (_, _, mut l1_meta) =
+        build_and_store_sst(&store, CF_DATA, 0x9001_u128, &base_refs, &[], 1);
+    l1_meta.level = 1;
+    l1_meta.sst_id = 1;
+
+    // Older L0 SST: overwrite every 5th key and delete every 7th key.
+    let mut l0_old_puts_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut l0_old_dels_owned: Vec<Vec<u8>> = Vec::new();
+    for i in 0..260usize {
+        if i % 5 == 0 {
+            l0_old_puts_owned.push((
+                format!("k{i:04}").into_bytes(),
+                format!("l0-old-{i:04}").into_bytes(),
+            ));
+        }
+        if i % 7 == 0 {
+            l0_old_dels_owned.push(format!("k{i:04}").into_bytes());
+        }
+    }
+    let l0_old_puts: Vec<(&[u8], &[u8])> = l0_old_puts_owned
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let l0_old_dels: Vec<&[u8]> = l0_old_dels_owned.iter().map(|k| k.as_slice()).collect();
+    let (_, _, mut l0_old_meta) =
+        build_and_store_sst(&store, CF_DATA, 0x9002_u128, &l0_old_puts, &l0_old_dels, 1_000);
+    l0_old_meta.level = 0;
+    l0_old_meta.sst_id = 2;
+
+    // Newer L0 SST: overwrite every 10th key (including some previously tombstoned),
+    // delete every 11th key, and insert 20 brand-new keys (k0260..k0279).
+    let mut l0_new_puts_owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut l0_new_dels_owned: Vec<Vec<u8>> = Vec::new();
+    for i in 0..260usize {
+        if i % 10 == 0 {
+            l0_new_puts_owned.push((
+                format!("k{i:04}").into_bytes(),
+                format!("l0-new-{i:04}").into_bytes(),
+            ));
+        } else if i % 11 == 0 {
+            l0_new_dels_owned.push(format!("k{i:04}").into_bytes());
+        }
+    }
+    for i in 260..280usize {
+        l0_new_puts_owned.push((
+            format!("k{i:04}").into_bytes(),
+            format!("l0-fresh-{i:04}").into_bytes(),
+        ));
+    }
+    let l0_new_puts: Vec<(&[u8], &[u8])> = l0_new_puts_owned
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let l0_new_dels: Vec<&[u8]> = l0_new_dels_owned.iter().map(|k| k.as_slice()).collect();
+    let (_, _, mut l0_new_meta) =
+        build_and_store_sst(&store, CF_DATA, 0x9003_u128, &l0_new_puts, &l0_new_dels, 2_000);
+    l0_new_meta.level = 0;
+    l0_new_meta.sst_id = 3;
+
+    // Build expected reconciled map.
+    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for (k, v) in &base_owned {
+        expected.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &l0_old_puts_owned {
+        expected.insert(k.clone(), v.clone());
+    }
+    for k in &l0_old_dels_owned {
+        expected.remove(k);
+    }
+    for (k, v) in &l0_new_puts_owned {
+        expected.insert(k.clone(), v.clone());
+    }
+    for k in &l0_new_dels_owned {
+        expected.remove(k);
+    }
+    assert!(expected.len() > 200);
+
+    // Mount all three SSTs in shard 1 manifest (L0 oldest -> newest, L1 base).
+    let mut manifest = LsmManifest::new(LsmConfig::default().num_levels);
+    manifest.manifest_gen = 3;
+    {
+        let levels = manifest.cf_levels_mut(CF_DATA, manifest.levels.len());
+        levels[0].push(l0_old_meta);
+        levels[0].push(l0_new_meta);
+        levels[1].push(l1_meta);
+    }
+    let m_cid = store_manifest(&store, 0x9010_u128, &manifest);
+
+    sz.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9701", 1);
+    sz.update_shard_manifest(1, m_cid, 3);
+
+    let mut pins = TempPinTable::new();
+    let snap = SnapshotHandle::capture(grp.group_id, &sz, &store, &mut pins, 1_000, 60_000)
+        .expect("capture multi-level snapshot");
+
+    // One-call shard split planner returns a single reconciled split for shard 1.
+    let shard_splits = plan_shard_splits(&snap, CF_DATA);
+    assert_eq!(shard_splits.len(), 1);
+    assert_eq!(shard_splits[0].shard_id, 1);
+    assert_eq!(shard_splits[0].sst_count, 3);
+    assert!(shard_splits[0].estimated_bytes > 0);
+    assert_eq!(shard_splits[0].manifest_chunk_id, m_cid);
+    assert_eq!(shard_splits[0].snode_hint, "127.0.0.1:9701");
+
+    let shard = snap.shard(shard_splits[0].shard_id).expect("shard 1");
+    let rows = SplitReader::from_shard(shard, CF_DATA, &store)
+        .collect_all(&store)
+        .expect("collect batched reconciled rows");
+    let actual: BTreeMap<Vec<u8>, Vec<u8>> = rows.iter().cloned().collect();
+    // Ensure strictly ascending order with no duplicates.
+    for pair in rows.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "out-of-order or duplicate key");
+    }
+    assert_eq!(actual, expected);
 }

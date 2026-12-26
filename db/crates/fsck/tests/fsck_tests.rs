@@ -779,3 +779,60 @@ fn detects_missing_unbounded_outer_shard_coverage() {
         actual_key: b"z".to_vec(),
     }));
 }
+
+#[test]
+fn gc_orphans_with_barrier_protects_persisted_root_snapshot_shard_missing_from_stale_shard_zero() {
+    let store = InMemoryClusterStore::new();
+    let sz_live = ShardZero::new();
+    let grp = sz_live.register_table_group("persisted", "range", "CREATE TABLE persisted (id INT)");
+
+    let live_sst_cid = 0xCCCC_0001_u128;
+    let live_manifest_cid = 0xCCCC_0002_u128;
+    let live_log_cid = 0xCCCC_0003_u128;
+    let orphan_cid = 0xCCCC_9999_u128;
+
+    store.put_chunk(live_sst_cid, b"live-sst".to_vec()).unwrap();
+    store
+        .put_chunk(
+            live_manifest_cid,
+            make_manifest_bytes(1, vec![make_sst(1, live_sst_cid, b"a", b"z", false)]),
+        )
+        .unwrap();
+    store.put_chunk(live_log_cid, b"live-log".to_vec()).unwrap();
+
+    sz_live.ensure_shard(1, grp.group_id, 1, "127.0.0.1:9001", 1);
+    sz_live.update_shard_manifest(1, live_manifest_cid, 1);
+    sz_live.save_snapshot(&store).unwrap();
+
+    // Attach log_manifest_chunk_id to shard 1 in the persisted root snapshot.
+    let ptr = store.get_root_meta_pointer().unwrap().unwrap();
+    let root_cid = u128::from_le_bytes(ptr[..16].try_into().unwrap());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&store.get_chunk(root_cid).unwrap().unwrap()).unwrap();
+    json["sys_shards"]["1"]["log_manifest_chunk_id"] = serde_json::json!(live_log_cid);
+    store
+        .put_chunk(root_cid, serde_json::to_vec(&json).unwrap())
+        .unwrap();
+
+    // Pass a completely stale/empty ShardZero missing shard 1.
+    let stale_sz = ShardZero::new();
+    assert!(stale_sz.get_shard(1).is_none());
+
+    let inv = InMemoryChunkInventory::new([
+        (root_cid, 9999),
+        (live_sst_cid, 9999),
+        (live_manifest_cid, 9999),
+        (live_log_cid, 9999),
+        (orphan_cid, 9999),
+    ]);
+    let pins = TempPinTable::new();
+    let barrier = OutboxBarrier::caught_up(2_000);
+
+    let report = gc_orphans_with_barrier(&store, &stale_sz, &[], &inv, &pins, &barrier, 60);
+    assert_eq!(report.reaped_orphans, 1);
+    assert_eq!(inv.deleted(), vec![orphan_cid]);
+    assert!(inv.contains(live_sst_cid));
+    assert!(inv.contains(live_manifest_cid));
+    assert!(inv.contains(live_log_cid));
+    assert!(inv.contains(root_cid));
+}

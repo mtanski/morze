@@ -79,8 +79,10 @@ pub struct MdnodeServer {
     bg_handle: Option<JoinHandle<()>>,
     accept_handle: Option<JoinHandle<()>>,
     bg_jobs_processed: Arc<AtomicU64>,
+    shutdown_errors: Arc<AtomicU64>,
     metrics: Arc<MetricsRegistry>,
     metrics_server: Option<MetricsServer>,
+    lifecycle_logger: Option<morze_logging::LaneLogger>,
     logger: Option<LoggerSystem>,
     log_control: Arc<LogControl>,
 }
@@ -120,7 +122,7 @@ impl MdnodeServer {
             None => LogOutput::None,
         };
         let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
-            num_lanes: cfg.lanes + 1,
+            num_lanes: cfg.lanes + 2,
             level: log_level,
             format: LogFormat::Kv,
             output: log_output,
@@ -183,6 +185,7 @@ impl MdnodeServer {
         let stopping = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let bg_jobs_processed = Arc::new(AtomicU64::new(0));
+        let shutdown_errors = Arc::new(AtomicU64::new(0));
 
         let mut lane_senders = Vec::with_capacity(cfg.lanes);
         let mut lane_handles = Vec::with_capacity(cfg.lanes);
@@ -254,11 +257,18 @@ impl MdnodeServer {
         // `cfg.log_file` and respect runtime `LogControl`.
         let bg_stop = Arc::clone(&stopping);
         let bg_count = Arc::clone(&bg_jobs_processed);
+        let bg_shutdown_errors = Arc::clone(&shutdown_errors);
         let bg_store = Arc::clone(&cluster_store);
         let bg_grace_ms = cfg.manifest_gc_grace_ms;
         let bg_node_id = cfg.node_id;
+        let bg_addr = local_addr.to_string();
+        let bg_lanes = cfg.lanes;
+        let bg_failover_poll_ms = cfg.failover_poll_ms;
+        let bg_s0 = shard_zero.clone();
+        let bg_lease = Arc::clone(&lease_status);
         let bg_pins_chunk_id = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
         let mut bg_logger = lane_loggers.remove(0);
+        let lifecycle_logger = lane_loggers.remove(0);
         let initial_temp_pins = load_persisted_pins(bg_store.as_ref(), bg_pins_chunk_id)?;
 
         let bg_handle = thread::Builder::new()
@@ -268,6 +278,7 @@ impl MdnodeServer {
                 let mut pending_gc = PendingManifestGc::new(bg_grace_ms);
                 let mut temp_pins = initial_temp_pins;
                 let mut pins_dirty = false;
+                let mut last_failover_check = Instant::now();
 
                 while !bg_stop.load(Ordering::Acquire) {
                     let mut did_work = false;
@@ -304,6 +315,45 @@ impl MdnodeServer {
                             ts_us,
                         );
                     }
+                    if bg_failover_poll_ms > 0
+                        && last_failover_check.elapsed()
+                            >= Duration::from_millis(bg_failover_poll_ms)
+                    {
+                        last_failover_check = Instant::now();
+                        match reconcile_dead_leases_with(
+                            bg_node_id,
+                            &bg_addr,
+                            bg_lanes,
+                            bg_store.as_ref(),
+                            &bg_s0,
+                            &bg_lease,
+                        ) {
+                            Ok(claimed) => {
+                                if !claimed.is_empty() {
+                                    bg_logger.info(
+                                        ts_us,
+                                        TAG_FAILOVER,
+                                        0,
+                                        0,
+                                        claimed.len() as i64,
+                                        0,
+                                        "autonomous failover claimed orphaned shards",
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                bg_logger.warn(
+                                    ts_us,
+                                    TAG_FAILOVER,
+                                    0,
+                                    0,
+                                    ErrorCode::IoError as i64,
+                                    0,
+                                    &e,
+                                );
+                            }
+                        }
+                    }
                     if !did_work {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -326,7 +376,18 @@ impl MdnodeServer {
                     }
                 }
                 if pins_dirty {
-                    let _ = persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins);
+                    if let Err(e) = persist_pins(bg_store.as_ref(), bg_pins_chunk_id, &temp_pins) {
+                        bg_logger.error(
+                            ts_us,
+                            TAG_LIFECYCLE,
+                            0,
+                            0,
+                            ErrorCode::IoError as i64,
+                            0,
+                            &format!("shutdown persist_pins failed: {e}"),
+                        );
+                        bg_shutdown_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 drain_gc_with_pins(
                     &mut pending_gc,
@@ -423,8 +484,10 @@ impl MdnodeServer {
             bg_handle: Some(bg_handle),
             accept_handle: Some(accept_handle),
             bg_jobs_processed,
+            shutdown_errors,
             metrics,
             metrics_server,
+            lifecycle_logger: Some(lifecycle_logger),
             logger: logger_opt,
             log_control,
         })
@@ -477,6 +540,11 @@ impl MdnodeServer {
         self.bg_jobs_processed.load(Ordering::Relaxed)
     }
 
+    /// Number of errors recorded during graceful shutdown (`save_snapshot` / `persist_pins`).
+    pub fn shutdown_errors(&self) -> u64 {
+        self.shutdown_errors.load(Ordering::Relaxed)
+    }
+
     /// Node configuration.
     pub fn config(&self) -> &MdnodeConfig {
         &self.cfg
@@ -486,99 +554,14 @@ impl MdnodeServer {
     /// an active lease in `cluster_store`, then seal their manifest/WAL chunks
     /// (`OP_POOL_SEAL`) before serving writes for those shards.
     pub fn reconcile_dead_leases(&self) -> Result<Vec<ShardRecord>, String> {
-        if !self.lease_status.is_valid() {
-            return Err("cannot reconcile dead leases: local host lease invalid".to_string());
-        }
-        let now = now_ms();
-        let active_leases = self.cluster_store.list_leases(now)?;
-        let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
-
-        let my_id = self.cfg.node_id;
-        let my_addr = self.local_addr.to_string();
-        let my_epoch = self.lease_status.epoch();
-        let lane_count = self.cfg.lanes.max(1);
-
-        let all_shards: Vec<ShardRecord> = self
-            .shard_zero
-            .all_shard_ids()
-            .into_iter()
-            .filter_map(|sid| self.shard_zero.get_shard(sid))
-            .collect();
-
-        let mut dead_nodes = BTreeSet::new();
-        for rec in &all_shards {
-            if rec.state != "split"
-                && rec.owner_node_id != my_id
-                && !live_nodes.contains(&rec.owner_node_id)
-            {
-                dead_nodes.insert(rec.owner_node_id);
-            }
-        }
-
-        let mut claimed_all = Vec::new();
-        for dead_id in dead_nodes {
-            // Fence stale writers by sealing all active manifest, log, and WAL
-            // frame chunks of the dead owner's shards BEFORE claiming ownership.
-            for rec in all_shards
-                .iter()
-                .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
-            {
-                for &cid in &[rec.manifest_chunk_id, rec.log_manifest_chunk_id] {
-                    if cid == 0 {
-                        continue;
-                    }
-                    if let Err(e) = self.cluster_store.seal_chunk(cid, my_epoch) {
-                        if !e.to_ascii_lowercase().contains("not found") {
-                            return Err(format!(
-                                "failed to seal chunk {cid:#x} for dead node {dead_id} shard {}: {e}",
-                                rec.shard_id
-                            ));
-                        }
-                    }
-                }
-                if rec.manifest_chunk_id != 0 {
-                    if let Ok(Some(bytes)) = self.cluster_store.get_chunk(rec.manifest_chunk_id) {
-                        if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
-                            for wal_cid in snap.wal_frame_chunk_ids {
-                                if wal_cid == 0 {
-                                    continue;
-                                }
-                                if let Err(e) = self.cluster_store.seal_chunk(wal_cid, my_epoch) {
-                                    if !e.to_ascii_lowercase().contains("not found") {
-                                        return Err(format!(
-                                            "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
-                                            rec.shard_id
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !self.lease_status.is_valid() {
-                return Err(
-                    "cannot claim orphaned shards: local host lease lost during seal".to_string(),
-                );
-            }
-
-            let claimed = self.shard_zero.claim_orphaned_shards(
-                dead_id,
-                my_id,
-                &my_addr,
-                0,
-                my_epoch,
-            )?;
-            for mut rec in claimed {
-                let owner_lane = (rec.shard_id as usize % lane_count) as u16;
-                self.shard_zero.set_owner_lane(rec.shard_id, owner_lane);
-                rec.owner_lane = owner_lane;
-                claimed_all.push(rec);
-            }
-        }
-        let _ = TAG_FAILOVER;
-        Ok(claimed_all)
+        reconcile_dead_leases_with(
+            self.cfg.node_id,
+            &self.local_addr.to_string(),
+            self.cfg.lanes,
+            self.cluster_store.as_ref(),
+            &self.shard_zero,
+            &self.lease_status,
+        )
     }
 
     /// Gracefully stop ingress, flush lanes, snapshot `Shard 0`, stop metrics/logger,
@@ -602,10 +585,24 @@ impl MdnodeServer {
         if let Some(mut ms) = self.metrics_server.take() {
             ms.shutdown();
         }
-        let _ = self.shard_zero.save_snapshot(self.cluster_store.as_ref());
+        if let Err(e) = self.shard_zero.save_snapshot(self.cluster_store.as_ref()) {
+            self.shutdown_errors.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref mut logger) = self.lifecycle_logger {
+                logger.error(
+                    0,
+                    TAG_LIFECYCLE,
+                    0,
+                    0,
+                    ErrorCode::IoError as i64,
+                    0,
+                    &format!("shutdown save_snapshot failed: {e}"),
+                );
+            }
+        }
         if let Some(mut lm) = self.lease_mgr.take() {
             lm.shutdown();
         }
+        drop(self.lifecycle_logger.take());
         if let Some(mut log_sys) = self.logger.take() {
             log_sys.shutdown();
         }
@@ -616,6 +613,96 @@ impl Drop for MdnodeServer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn reconcile_dead_leases_with(
+    my_id: u64,
+    my_addr: &str,
+    lanes: usize,
+    cluster_store: &dyn ClusterMetaStore,
+    shard_zero: &ShardZero,
+    lease_status: &LeaseStatus,
+) -> Result<Vec<ShardRecord>, String> {
+    if !lease_status.is_valid() {
+        return Err("cannot reconcile dead leases: local host lease invalid".to_string());
+    }
+    let now = now_ms();
+    let active_leases = cluster_store.list_leases(now)?;
+    let live_nodes: BTreeSet<u64> = active_leases.into_iter().map(|(nid, ..)| nid).collect();
+
+    let my_epoch = lease_status.epoch();
+    let lane_count = lanes.max(1);
+
+    let all_shards: Vec<ShardRecord> = shard_zero
+        .all_shard_ids()
+        .into_iter()
+        .filter_map(|sid| shard_zero.get_shard(sid))
+        .collect();
+
+    let mut dead_nodes = BTreeSet::new();
+    for rec in &all_shards {
+        if rec.state != "split"
+            && rec.owner_node_id != my_id
+            && !live_nodes.contains(&rec.owner_node_id)
+        {
+            dead_nodes.insert(rec.owner_node_id);
+        }
+    }
+
+    let mut claimed_all = Vec::new();
+    for dead_id in dead_nodes {
+        // Fence stale writers by sealing all active manifest, log, and WAL
+        // frame chunks of the dead owner's shards BEFORE claiming ownership.
+        for rec in all_shards
+            .iter()
+            .filter(|r| r.state != "split" && r.owner_node_id == dead_id)
+        {
+            for &cid in &[rec.manifest_chunk_id, rec.log_manifest_chunk_id] {
+                if cid == 0 {
+                    continue;
+                }
+                if let Err(e) = cluster_store.seal_chunk_opt(cid, my_epoch) {
+                    return Err(format!(
+                        "failed to seal chunk {cid:#x} for dead node {dead_id} shard {}: {e}",
+                        rec.shard_id
+                    ));
+                }
+            }
+            if rec.manifest_chunk_id != 0 {
+                if let Ok(Some(bytes)) = cluster_store.get_chunk(rec.manifest_chunk_id) {
+                    if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
+                        for wal_cid in snap.wal_frame_chunk_ids {
+                            if wal_cid == 0 {
+                                continue;
+                            }
+                            if let Err(e) = cluster_store.seal_chunk_opt(wal_cid, my_epoch) {
+                                return Err(format!(
+                                    "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
+                                    rec.shard_id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !lease_status.is_valid() {
+            return Err(
+                "cannot claim orphaned shards: local host lease lost during seal".to_string(),
+            );
+        }
+
+        let claimed =
+            shard_zero.claim_orphaned_shards(dead_id, my_id, my_addr, 0, my_epoch)?;
+        for mut rec in claimed {
+            let owner_lane = (rec.shard_id as usize % lane_count) as u16;
+            shard_zero.set_owner_lane(rec.shard_id, owner_lane);
+            rec.owner_lane = owner_lane;
+            claimed_all.push(rec);
+        }
+    }
+    Ok(claimed_all)
 }
 
 fn load_persisted_pins(
@@ -756,17 +843,27 @@ fn process_bg_job(
             target_hash,
             ttl_ms: _,
             expires_at_ms,
+            reply,
         } => {
             let now = now_ms();
             if let Err(e) = temp_pins.pin_until(target_hash, expires_at_ms, now) {
                 logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::Overloaded as i64, 0, &e);
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(Err(format!("overloaded: {e}")));
+                }
                 return;
             }
             *pins_dirty = true;
             if let Err(e) = persist_pins(store, pins_chunk_id, temp_pins) {
                 logger.warn(ts_us, TAG_GC, 0, 0, ErrorCode::IoError as i64, 0, &e);
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(Err(format!("io: {e}")));
+                }
             } else {
                 *pins_dirty = false;
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(Ok(expires_at_ms));
+                }
             }
         }
     }

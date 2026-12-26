@@ -1,7 +1,7 @@
 //! Zero-copy immutable snapshot capture, parallel split planning, and direct-to-`snode`
 //! streaming reads for `morzedb`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use morze_lsm::{CursorStep, LsmConfig, LsmEngine, LsmError, LsmManifest, SstMeta};
 use morzedb_mdnode::{ClusterMetaStore, ShardZero, TempPinTable, MAX_TEMP_PIN_ENTRIES};
@@ -10,6 +10,9 @@ use thiserror::Error;
 /// Maximum consecutive metadata/block reload requests allowed for a single cursor step
 /// before aborting to guard against corrupt SST metadata loops.
 const MAX_RELOAD_STEPS: usize = 65_536;
+
+/// Number of `(key, value)` pairs prefetched per cursor batch in [`SplitReader`].
+const PREFETCH_BATCH_SIZE: usize = 256;
 
 /// Errors returned by snapshot capture, split planning, and direct SST reading.
 #[derive(Debug, Error)]
@@ -254,17 +257,74 @@ pub fn plan_splits(
     splits
 }
 
-/// Streaming direct-to-`snode` reader over a single immutable snapshot SST split.
+/// Parallel work unit representing an entire shard's immutable SSTs for a column family.
+///
+/// Pair with [`SplitReader::from_shard`] so L0..Lmax overwrites and tombstones are
+/// always reconciled across SSTs without resurrecting deleted keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSplit {
+    pub shard_id: u64,
+    pub cf_id: u32,
+    pub low_key: Vec<u8>,
+    pub high_key: Vec<u8>,
+    pub manifest_chunk_id: u128,
+    pub sst_count: usize,
+    pub estimated_bytes: u64,
+    pub snode_hint: String,
+}
+
+/// Plan one reconciled shard-level split per shard in `snapshot` that contains at least
+/// one non-empty SST for `cf_id`.
+///
+/// Pair each returned [`ShardSplit`] with [`SplitReader::from_shard`] so L0..Lmax
+/// overwrites and tombstones are reconciled across SSTs.
+pub fn plan_shard_splits(snapshot: &SnapshotHandle, cf_id: u32) -> Vec<ShardSplit> {
+    let mut splits = Vec::new();
+    for shard in &snapshot.shards {
+        let Some(levels) = shard.manifest.cf_levels(cf_id) else {
+            continue;
+        };
+        let mut sst_count = 0usize;
+        let mut estimated_bytes = 0u64;
+        for level in levels {
+            for sst in level {
+                if sst.is_empty_effective_range() {
+                    continue;
+                }
+                sst_count += 1;
+                estimated_bytes = estimated_bytes.saturating_add(sst.size_bytes);
+            }
+        }
+        if sst_count == 0 {
+            continue;
+        }
+        splits.push(ShardSplit {
+            shard_id: shard.shard_id,
+            cf_id,
+            low_key: shard.low_key.clone(),
+            high_key: shard.high_key.clone(),
+            manifest_chunk_id: shard.manifest_chunk_id,
+            sst_count,
+            estimated_bytes,
+            snode_hint: shard.snode_hint.clone(),
+        });
+    }
+    splits
+}
+
+/// Streaming direct-to-`snode` reader over an immutable snapshot shard or SST split.
 ///
 /// Uses [`ClusterMetaStore::get_range`] to satisfy [`LsmCursor`](morze_lsm::LsmCursor)
 /// `NeedMeta`/`NeedBlock` steps directly from immutable SST chunks without routing
 /// any traffic through live `mdnode`s. Strictly enforces the SST's `[clamp_low, clamp_high)`
-/// bounds.
+/// bounds and prefetches sequential rows in batches so full-table scans avoid per-row
+/// re-seeking.
 pub struct SplitReader {
     engine: LsmEngine,
     cf_id: u32,
     chunk_id: u128,
-    last_key: Option<Vec<u8>>,
+    resume_key: Option<Vec<u8>>,
+    buf: VecDeque<(Vec<u8>, Vec<u8>)>,
     finished: bool,
 }
 
@@ -315,7 +375,8 @@ impl SplitReader {
             engine,
             cf_id,
             chunk_id: first_chunk_id,
-            last_key: None,
+            resume_key: None,
+            buf: VecDeque::new(),
             finished: false,
         }
     }
@@ -337,7 +398,8 @@ impl SplitReader {
             engine,
             cf_id,
             chunk_id,
-            last_key: None,
+            resume_key: None,
+            buf: VecDeque::new(),
             finished: false,
         }
     }
@@ -348,59 +410,100 @@ impl SplitReader {
         &mut self,
         store: &dyn ClusterMetaStore,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, SnapshotError> {
+        if let Some(kv) = self.buf.pop_front() {
+            return Ok(Some(kv));
+        }
         if self.finished {
             return Ok(None);
         }
+        self.refill_batch(store)?;
+        Ok(self.buf.pop_front())
+    }
 
-        for _ in 0..MAX_RELOAD_STEPS {
-            let step = {
+    /// Fill `self.buf` with up to [`PREFETCH_BATCH_SIZE`] consecutive live entries
+    /// while reusing a single [`LsmCursor`](morze_lsm::LsmCursor), recreating it
+    /// only when `NeedMeta`/`NeedBlock` I/O is required or the batch fills.
+    fn refill_batch(&mut self, store: &dyn ClusterMetaStore) -> Result<(), SnapshotError> {
+        let mut reloads = 0usize;
+        let mut pushed = 0usize;
+
+        loop {
+            let mut need_io = None;
+            {
                 let mut cursor = self.engine.cursor_cf(self.cf_id);
-                match self.last_key.as_deref() {
+                let mut step = match self.resume_key.as_deref() {
                     None => cursor.first()?,
-                    Some(prev) => match cursor.seek_ge(prev)? {
-                        CursorStep::Ready(Some((k, _))) if k.as_slice() == prev => cursor.next()?,
-                        other => other,
-                    },
-                }
-            };
-
-            match step {
-                CursorStep::Ready(Some((k, v))) => {
-                    self.last_key = Some(k.clone());
-                    return Ok(Some((k, v)));
-                }
-                CursorStep::Ready(None) => {
-                    self.finished = true;
-                    return Ok(None);
-                }
-                CursorStep::NeedMeta {
-                    sst_id,
-                    chunk_id,
-                    offset,
-                    len,
-                } => {
-                    let bytes = store
-                        .get_range(chunk_id, offset, len)
-                        .map_err(SnapshotError::Store)?;
-                    self.engine.on_meta_loaded(sst_id, &bytes)?;
-                }
-                CursorStep::NeedBlock {
-                    sst_id,
-                    chunk_id,
-                    offset,
-                    len,
-                } => {
-                    let bytes = store
-                        .get_range(chunk_id, offset, len)
-                        .map_err(SnapshotError::Store)?;
-                    self.engine.on_block_loaded(sst_id, offset, &bytes)?;
+                    Some(rk) => cursor.seek_ge(rk)?,
+                };
+                loop {
+                    match step {
+                        CursorStep::Ready(None) => {
+                            self.finished = true;
+                            break;
+                        }
+                        CursorStep::Ready(Some((k, v))) => {
+                            match self.resume_key.as_mut() {
+                                Some(rk) => {
+                                    rk.clear();
+                                    rk.extend_from_slice(&k);
+                                    rk.push(0x00);
+                                }
+                                None => {
+                                    let mut rk = Vec::with_capacity(k.len() + 1);
+                                    rk.extend_from_slice(&k);
+                                    rk.push(0x00);
+                                    self.resume_key = Some(rk);
+                                }
+                            }
+                            self.buf.push_back((k, v));
+                            pushed += 1;
+                            if pushed >= PREFETCH_BATCH_SIZE {
+                                break;
+                            }
+                            step = cursor.next()?;
+                        }
+                        CursorStep::NeedMeta {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => {
+                            need_io = Some((true, sst_id, chunk_id, offset, len));
+                            break;
+                        }
+                        CursorStep::NeedBlock {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => {
+                            need_io = Some((false, sst_id, chunk_id, offset, len));
+                            break;
+                        }
+                    }
                 }
             }
-        }
 
-        Err(SnapshotError::TooManyReloads {
-            chunk_id: self.chunk_id,
-        })
+            match need_io {
+                Some((is_meta, sst_id, chunk_id, offset, len)) => {
+                    reloads += 1;
+                    if reloads > MAX_RELOAD_STEPS {
+                        return Err(SnapshotError::TooManyReloads {
+                            chunk_id: self.chunk_id,
+                        });
+                    }
+                    let bytes = store
+                        .get_range(chunk_id, offset, len)
+                        .map_err(SnapshotError::Store)?;
+                    if is_meta {
+                        self.engine.on_meta_loaded(sst_id, &bytes)?;
+                    } else {
+                        self.engine.on_block_loaded(sst_id, offset, &bytes)?;
+                    }
+                }
+                None => return Ok(()),
+            }
+        }
     }
 
     /// Drain all remaining live `(key, value)` pairs from this split.

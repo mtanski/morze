@@ -608,6 +608,13 @@ impl MorzeDb {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Capped timeout for best-effort rollback RPCs on failed transaction steps
+    /// so transient errors fail over promptly instead of stalling for the full
+    /// `request_timeout`.
+    pub(crate) fn tx_fast_rollback_timeout(&self) -> Duration {
+        self.config.request_timeout.min(Duration::from_secs(2))
+    }
+
     fn resolve_route_with_refresh(
         &self,
         group: &str,
@@ -742,6 +749,14 @@ pub struct PartitionHandle<'a> {
 }
 
 impl<'a> PartitionHandle<'a> {
+    /// Returns the cached `owner_lane` for the shard owning `(group, key)`, if present.
+    pub fn owner_lane(&self) -> Option<u16> {
+        self.db
+            .router
+            .resolve_key(self.group, self.key)
+            .map(|r| r.owner_lane)
+    }
+
     /// Executes a write/DML statement with an idempotent `request_id` preserved across retries.
     pub fn exec(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64, MorzeDbError> {
         let request_id = self.db.alloc_request_id();
@@ -984,7 +999,7 @@ impl<'a> PartitionHandle<'a> {
                                 shard_id: route.shard_id,
                                 tx_id,
                             },
-                            self.db.config.request_timeout,
+                            self.db.tx_fast_rollback_timeout(),
                         );
                         return Err(MorzeDbError::from_rpc_error(payload));
                     }
@@ -995,7 +1010,7 @@ impl<'a> PartitionHandle<'a> {
                                 shard_id: route.shard_id,
                                 tx_id,
                             },
-                            self.db.config.request_timeout,
+                            self.db.tx_fast_rollback_timeout(),
                         );
                         return Err(MorzeDbError::Cluster(format!(
                             "unexpected response to TxStep: {other:?}"
@@ -1008,7 +1023,7 @@ impl<'a> PartitionHandle<'a> {
                                 shard_id: route.shard_id,
                                 tx_id,
                             },
-                            self.db.config.request_timeout,
+                            self.db.tx_fast_rollback_timeout(),
                         );
                         return Err(err);
                     }

@@ -106,13 +106,16 @@ Slash commands:
   \\shards [group]                        Show shard IDs, bounds, SST counts
   \\use <group> <key>                     Set active group and routing key
   \\shard <id>                            Set active shard ID
-  \\scan <group> <lo> <hi> [limit]        Range-scan raw KV pairs
-  \\skipscan <group> <plen> <start> [lim] Skip-scan distinct key prefixes
+  \\scan <group> <lo> <hi> [limit] [--cf ID]
+                                          Range-scan raw KV pairs (default cf=0)
+  \\skipscan <group> <plen> <start> [lim] [--cf ID]
+                                          Skip-scan distinct key prefixes (default cf=0)
   \\explain route <group> <key>           Show target shard ID and hex routing key
   \\split <shard_id> <key>                Split a shard at the given key
   \\compact <shard_id> [--cf ID] [--major] [--rewrite-clamped]
                                           Trigger compaction on a shard
   \\health                                 Show cluster node health
+  \\stats, \\metrics                       Show cluster or local tablet metrics
   \\outbox [shard_id]                      Show cross-shard outbox status
   \\fsck                                   Check shard bound contiguity and health
 
@@ -167,6 +170,9 @@ where
                 let ms = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid value for --timeout-ms: '{raw}'"))?;
+                if ms == 0 {
+                    return Err("invalid value for --timeout-ms: must be greater than 0".to_string());
+                }
                 cfg.timeout_ms = Some(ms);
             }
             "--auth-token" => {
@@ -660,40 +666,8 @@ fn handle_slash_command(
                 }
             }
         }
-        "\\scan" => {
-            if parts.len() < 4 || parts.len() > 5 {
-                Err("usage: \\scan <group> <lo> <hi> [limit]".to_string())
-            } else {
-                let limit = match parts.get(4) {
-                    Some(raw) => match raw.parse::<u32>() {
-                        Ok(n) => n,
-                        Err(_) => return LineOutcome::Error(format!("invalid limit '{raw}'")),
-                    },
-                    None => 64,
-                };
-                backend.scan_range(&parts[1], &parts[2], &parts[3], limit)
-            }
-        }
-        "\\skipscan" => {
-            if parts.len() < 4 || parts.len() > 5 {
-                Err("usage: \\skipscan <group> <prefix_len> <start> [limit]".to_string())
-            } else {
-                let prefix_len = match parts[2].parse::<u32>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return LineOutcome::Error(format!("invalid prefix_len '{}'", parts[2]))
-                    }
-                };
-                let limit = match parts.get(4) {
-                    Some(raw) => match raw.parse::<u32>() {
-                        Ok(n) => n,
-                        Err(_) => return LineOutcome::Error(format!("invalid limit '{raw}'")),
-                    },
-                    None => 64,
-                };
-                backend.skip_scan(&parts[1], prefix_len, &parts[3], limit)
-            }
-        }
+        "\\scan" => parse_scan_command(backend, &parts),
+        "\\skipscan" => parse_skipscan_command(backend, &parts),
         "\\explain" => {
             if parts.len() == 4 && parts[1].eq_ignore_ascii_case("route") {
                 backend.explain_route(&parts[2], &parts[3])
@@ -713,6 +687,7 @@ fn handle_slash_command(
         }
         "\\compact" => parse_compact_command(backend, &parts),
         "\\health" => backend.health(),
+        "\\stats" | "\\metrics" => backend.stats(),
         "\\outbox" => {
             if parts.len() > 2 {
                 Err("usage: \\outbox [shard_id]".to_string())
@@ -813,6 +788,78 @@ fn parse_compact_command(
         i += 1;
     }
     backend.compact_shard_with_options(shard_id, cf_id, major, rewrite_clamped)
+}
+
+fn parse_scan_command(
+    backend: &mut dyn CliBackend,
+    parts: &[String],
+) -> Result<crate::backend::CliResult, String> {
+    if parts.len() < 4 {
+        return Err("usage: \\scan <group> <lo> <hi> [limit] [--cf ID]".to_string());
+    }
+    let group = &parts[1];
+    let lo = &parts[2];
+    let hi = &parts[3];
+    let (limit, cf_id) = parse_limit_and_cf(&parts[4..], "\\scan")?;
+    backend.scan_range_cf(group, cf_id, lo, hi, limit)
+}
+
+fn parse_skipscan_command(
+    backend: &mut dyn CliBackend,
+    parts: &[String],
+) -> Result<crate::backend::CliResult, String> {
+    if parts.len() < 4 {
+        return Err("usage: \\skipscan <group> <prefix_len> <start> [limit] [--cf ID]".to_string());
+    }
+    let group = &parts[1];
+    let prefix_len = parts[2]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid prefix_len '{}'", parts[2]))?;
+    let start = &parts[3];
+    let (limit, cf_id) = parse_limit_and_cf(&parts[4..], "\\skipscan")?;
+    backend.skip_scan_cf(group, cf_id, prefix_len, start, limit)
+}
+
+fn parse_limit_and_cf(args: &[String], cmd: &str) -> Result<(u32, u32), String> {
+    let mut limit: Option<u32> = None;
+    let mut cf_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--cf" {
+            if cf_id.is_some() {
+                return Err(format!("duplicate --cf option for {cmd}"));
+            }
+            i += 1;
+            let raw = args
+                .get(i)
+                .ok_or_else(|| "missing value for --cf".to_string())?;
+            cf_id = Some(
+                raw.parse::<u32>()
+                    .map_err(|_| format!("invalid --cf value '{raw}'"))?,
+            );
+        } else if let Some(raw) = token.strip_prefix("--cf=") {
+            if cf_id.is_some() {
+                return Err(format!("duplicate --cf option for {cmd}"));
+            }
+            cf_id = Some(
+                raw.parse::<u32>()
+                    .map_err(|_| format!("invalid --cf value '{raw}'"))?,
+            );
+        } else if token.starts_with("--") {
+            return Err(format!("unknown option '{token}' for {cmd}"));
+        } else if limit.is_none() {
+            limit = Some(
+                token
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid limit '{token}'"))?,
+            );
+        } else {
+            return Err(format!("unexpected extra argument '{token}' for {cmd}"));
+        }
+        i += 1;
+    }
+    Ok((limit.unwrap_or(64), cf_id.unwrap_or(0)))
 }
 
 /// Returns `true` if `buf` ends with a semicolon outside quotes and line/block comments.

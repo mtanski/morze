@@ -302,3 +302,33 @@ ROLLBACK;
 
     server.shutdown();
 }
+
+#[test]
+fn cluster_stats_scan_cf_and_outbox_commands() {
+    let (mut server, _dir) = start_test_server("stats_scan_cf");
+    let addr = server.local_addr().to_string();
+
+    let session = "\
+\\stats
+\\metrics
+\\scan 1 - + 10 --cf 0
+\\scan 1 - + --cf=0 5
+\\skipscan 1 2 - 10 --cf 0
+\\outbox 1
+\\q
+";
+    let out = run_cli_stdin(&["--anchor", &addr], session);
+    assert!(
+        out.status.success(),
+        "cluster stats/scan --cf failed: stdout=\n{}\nstderr=\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("open_shards"), "missing \\stats open_shards:\n{stdout}");
+    assert!(stdout.contains("route_epoch"), "missing \\stats route_epoch:\n{stdout}");
+    assert!(stdout.contains("overloaded"), "missing \\stats overloaded:\n{stdout}");
+    assert!(stdout.contains("watermarks"), "missing \\outbox watermarks:\n{stdout}");
+
+    server.shutdown();
+}

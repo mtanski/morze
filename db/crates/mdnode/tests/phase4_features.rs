@@ -14,15 +14,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use morze_auth::{AclRule, Action, PolicyAclAuthorizer, Principal, StaticTokenAuth};
 use morze_logging::{LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem};
 use morze_metrics::MetricsRegistry;
+use morze_lsm::{LsmConfig, LsmEngine};
+use morzedb_mdnode::cleanup::{execute_compaction_job_with_pins, flush_memtable_to_store};
 use morzedb_mdnode::cluster::{now_ms, ClusterMetaStore, InMemoryClusterStore, LeaseStatus};
 use morzedb_mdnode::config::MdnodeConfig;
 use morzedb_mdnode::lane::{
-    checked_shard_manifest_chunk_id, checked_shard_wal_frame_chunk_id, LaneAuth, LaneState,
-    BG_RING_CAP, METRIC_COUNTERS, METRIC_GAUGES, METRIC_HISTOGRAMS,
+    checked_shard_manifest_chunk_id, checked_shard_wal_frame_chunk_id,
+    push_wal_frame_chunk_id_into, LaneAuth, LaneState, BG_RING_CAP, MAX_RETAINED_WAL_FRAMES,
+    METRIC_COUNTERS, METRIC_GAUGES, METRIC_HISTOGRAMS,
 };
 use morzedb_mdnode::meta::ShardZero;
 use morzedb_mdnode::outbox::{TempPinTable, MAX_TEMP_PIN_ENTRIES};
-use morzedb_mdnode::server::MdnodeServer;
+use morzedb_mdnode::server::{temp_pins_chunk_id, MdnodeServer};
 use morzedb_proto::{
     decode_response, encode_request_envelope, BatchStmt, ErrorCode, OutboxEntry, RequestEnvelope,
     RpcRequest, RpcResponse, SqlValue, PROTOCOL_VERSION,
@@ -1101,4 +1104,125 @@ fn checked_chunk_ids_reject_overflow() {
     assert!(checked_shard_wal_frame_chunk_id(u32::MAX as u64 + 1, 1, 1).is_err());
     assert!(checked_shard_wal_frame_chunk_id(1, u32::MAX as u64 + 1, 1).is_err());
     assert!(checked_shard_wal_frame_chunk_id(1, 1, 1u64 << 56).is_err());
+}
+
+#[test]
+fn temp_pin_rpc_persists_synchronously_before_ack() {
+    let dir = unique_temp_dir("morzedb_p4_temp_pin_sync");
+    let cfg = test_cfg(dir.clone());
+    let pins_cid = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
+    let (mut server, store) = MdnodeServer::start_in_memory(cfg).unwrap();
+    let addr = server.local_addr();
+
+    let target_hash = b"pin-sync-chunk-01".to_vec();
+    let resp = send_rpc(
+        addr,
+        RpcRequest::TempPin {
+            target_hash: target_hash.clone(),
+            ttl_ms: 10_000,
+            request_id: 77,
+        },
+    );
+    let expires_at_ms = match resp {
+        RpcResponse::TempPin { expires_at_ms } => expires_at_ms,
+        other => panic!("expected RpcResponse::TempPin, got {other:?}"),
+    };
+
+    // Immediately after the ACK returns (with zero sleep), the pin must already
+    // be persisted in the cluster store under temp_pins_chunk_id(tenant, node_id).
+    let raw = store
+        .get_chunk(pins_cid)
+        .expect("get_chunk")
+        .expect("persisted TempPinTable chunk must exist before TempPin ACK returns");
+    let decoded = TempPinTable::deserialize(&raw).expect("deserialize TempPinTable");
+    assert!(
+        decoded.is_pinned(&target_hash, expires_at_ms.saturating_sub(1)),
+        "expected target_hash to be pinned immediately upon TempPin ACK"
+    );
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_defers_pinned_obsolete_sst_chunk() {
+    let store = InMemoryClusterStore::new();
+    let shard_zero = ShardZero::new();
+    let mut cfg = LsmConfig::default();
+    cfg.l0_compaction_trigger = 2;
+    let mut lsm = LsmEngine::new(cfg);
+    let mut next_chunk_id: u128 = 100;
+
+    // Flush two overlapping L0 SSTs.
+    lsm.put_cf(0, b"a".to_vec(), b"v1".to_vec(), 1);
+    lsm.put_cf(0, b"b".to_vec(), b"v1".to_vec(), 2);
+    let sst1 = flush_memtable_to_store(&mut lsm, 0, 2, &store, &mut next_chunk_id)
+        .expect("flush 1")
+        .expect("sst 1");
+
+    lsm.put_cf(0, b"a".to_vec(), b"v2".to_vec(), 3);
+    lsm.put_cf(0, b"c".to_vec(), b"v2".to_vec(), 4);
+    let sst2 = flush_memtable_to_store(&mut lsm, 0, 4, &store, &mut next_chunk_id)
+        .expect("flush 2")
+        .expect("sst 2");
+
+    let pinned_cid = sst1.chunk_id_128();
+    let unpinned_cid = sst2.chunk_id_128();
+    let mut pins = TempPinTable::new();
+    let now = now_ms();
+    pins.pin_until(pinned_cid.to_le_bytes().to_vec(), now + 60_000, now)
+        .expect("pin obsolete sst chunk");
+
+    let job = lsm.compact_all_cf(0).expect("major compaction job");
+    let report = execute_compaction_job_with_pins(
+        &mut lsm,
+        0,
+        &job,
+        &store,
+        &shard_zero,
+        &mut next_chunk_id,
+        Some(&pins),
+        now,
+    )
+    .expect("execute_compaction_job_with_pins");
+
+    assert!(
+        report.deferred_chunks.contains(&pinned_cid),
+        "expected pinned chunk {pinned_cid} in deferred_chunks: {report:?}"
+    );
+    assert!(
+        !report.deleted_chunks.contains(&pinned_cid),
+        "pinned chunk {pinned_cid} must not be deleted"
+    );
+    assert!(
+        store.get_chunk(pinned_cid).expect("get pinned").is_some(),
+        "pinned obsolete SST chunk must still exist in store"
+    );
+    assert!(
+        report.deleted_chunks.contains(&unpinned_cid),
+        "unpinned obsolete SST chunk {unpinned_cid} should be deleted"
+    );
+    assert!(
+        store.get_chunk(unpinned_cid).expect("get unpinned").is_none(),
+        "unpinned obsolete SST chunk should be removed from store"
+    );
+}
+
+#[test]
+fn wal_frame_ring_trim_returns_evicted_chunk_id() {
+    let mut ring = Vec::new();
+    for i in 1..=(MAX_RETAINED_WAL_FRAMES as u128) {
+        assert_eq!(push_wal_frame_chunk_id_into(&mut ring, i), None);
+    }
+    assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
+
+    let evicted_1 = push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 1);
+    assert_eq!(evicted_1, Some(1));
+    assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
+    assert_eq!(ring[0], 2);
+
+    let evicted_2 = push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 2);
+    assert_eq!(evicted_2, Some(2));
+    assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
+    assert_eq!(*ring.last().unwrap(), MAX_RETAINED_WAL_FRAMES as u128 + 2);
 }
