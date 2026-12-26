@@ -9,8 +9,12 @@ name = "morzedb-cli"
 path = "src/main.rs"
 
 [dependencies]
+morzedb-client = { path = "../client" }
 morzedb-sql = { path = "../sql" }
 morzedb-turso-lsm = { path = "../turso-lsm" }
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+morzedb-mdnode = { path = "../mdnode" }

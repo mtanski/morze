@@ -1,0 +1,1281 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use morzedb_proto::{
+    KvPair, RpcRequest, RpcResponse, SavepointOp, ShardRouteInfo, SqlValue, MAX_ROWS_PER_PAGE,
+};
+
+use crate::error::MorzeDbError;
+use crate::router::ShardRouter;
+use crate::transport::{ClusterHealth, RpcTransport, TcpTransport};
+use crate::types::{FromRow, Row};
+
+/// Configuration for `MorzeDb` clients.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub anchor_addrs: Vec<String>,
+    pub request_timeout: Duration,
+    pub max_retries: usize,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            anchor_addrs: Vec::new(),
+            request_timeout: Duration::from_secs(30),
+            max_retries: 5,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Reusable handle for a prepared SQL statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedStmt {
+    sql: String,
+}
+
+impl PreparedStmt {
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+/// Synchronous `morzedb` client with route caching and idempotent retries.
+pub struct MorzeDb {
+    config: ClientConfig,
+    transport: Arc<dyn RpcTransport>,
+    router: ShardRouter,
+    next_request_id: AtomicU64,
+    jitter_state: AtomicU64,
+}
+
+impl MorzeDb {
+    /// Connects using `TcpTransport` and performs an initial route sync.
+    pub fn connect(config: ClientConfig) -> Result<Self, MorzeDbError> {
+        let transport: Arc<dyn RpcTransport> = Arc::new(TcpTransport::new());
+        Self::with_transport(config, transport)
+    }
+
+    /// Creates a client backed by a caller-supplied `RpcTransport`.
+    pub fn with_transport(
+        config: ClientConfig,
+        transport: Arc<dyn RpcTransport>,
+    ) -> Result<Self, MorzeDbError> {
+        let router = ShardRouter::new(
+            config.anchor_addrs.clone(),
+            Arc::clone(&transport),
+            config.request_timeout,
+        );
+        let db = Self {
+            config,
+            transport,
+            router,
+            next_request_id: AtomicU64::new(1),
+            jitter_state: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
+        };
+        if !db.config.anchor_addrs.is_empty() {
+            db.router.refresh()?;
+        }
+        Ok(db)
+    }
+
+    /// Returns a reference to the client's `ShardRouter`.
+    pub fn router(&self) -> &ShardRouter {
+        &self.router
+    }
+
+    /// Registers a mapping from table-group name to `group_id`.
+    pub fn register_group(&self, name: &str, group_id: u64) {
+        self.router.register_group(name, group_id);
+    }
+
+    /// Begins an interactive single-shard transaction on the shard owning `(group, key)`.
+    pub fn begin_tx(
+        &self,
+        group: &str,
+        key: &[u8],
+        ttl: Duration,
+    ) -> Result<InteractiveTx<'_>, MorzeDbError> {
+        let ttl_ms = ttl.as_millis().max(1) as u64;
+        let (route, tx_id, expires_at_ms) = self.retry_with_refresh(|| {
+            let route = self.resolve_route_with_refresh(group, key)?;
+            let req = RpcRequest::TxBegin {
+                shard_id: route.shard_id,
+                route_epoch: route.route_epoch,
+                ttl_ms,
+            };
+            let resp = self
+                .transport
+                .call(&route.owner_addr, &req, self.config.request_timeout)?;
+            match resp {
+                RpcResponse::TxBegin {
+                    tx_id,
+                    expires_at_ms,
+                } => Ok((route, tx_id, expires_at_ms)),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to TxBegin: {other:?}"
+                ))),
+            }
+        })?;
+
+        Ok(InteractiveTx {
+            db: self,
+            shard_id: route.shard_id,
+            owner_addr: route.owner_addr,
+            tx_id,
+            expires_at_ms,
+            finished: false,
+        })
+    }
+
+    /// Returns a handle scoped to the shard owning `(group, key)`.
+    pub fn partition<'a>(&'a self, group: &'a str, key: &'a [u8]) -> PartitionHandle<'a> {
+        PartitionHandle {
+            db: self,
+            group,
+            key,
+        }
+    }
+
+    /// Prepares a SQL statement handle for reuse on partition handles.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStmt, MorzeDbError> {
+        if sql.trim().is_empty() {
+            return Err(MorzeDbError::InvalidArgument(
+                "SQL statement must not be empty".to_string(),
+            ));
+        }
+        Ok(PreparedStmt {
+            sql: sql.to_string(),
+        })
+    }
+
+    /// Streams raw KV pairs across `[low_key, high_key)`, stitching across
+    /// shard boundaries and re-resolving routes cleanly on mid-scan splits.
+    pub fn scan_range<'a>(
+        &'a self,
+        group: &'a str,
+        cf_id: u32,
+        low_key: &'a [u8],
+        high_key: &'a [u8],
+        page_size: u32,
+    ) -> RangeScanIter<'a> {
+        RangeScanIter {
+            db: self,
+            group,
+            cf_id,
+            cursor: low_key.to_vec(),
+            high_key: high_key.to_vec(),
+            page_size: page_size.max(1),
+            buffer: VecDeque::new(),
+            last_key: None,
+            done: false,
+        }
+    }
+
+    /// Streams distinct prefixes of length `prefix_len` starting at `start_key`.
+    pub fn skip_scan_prefixes<'a>(
+        &'a self,
+        group: &'a str,
+        cf_id: u32,
+        prefix_len: u32,
+        start_key: &'a [u8],
+        limit: u32,
+    ) -> SkipScanIter<'a> {
+        SkipScanIter {
+            db: self,
+            group,
+            cf_id,
+            prefix_len,
+            cursor: start_key.to_vec(),
+            remaining: limit,
+            buffer: VecDeque::new(),
+            last_prefix: None,
+            done: limit == 0,
+        }
+    }
+
+    /// Executes a SQL query against each key's owning partition.
+    pub fn fan_out_partitions(
+        &self,
+        group: &str,
+        keys: &[&[u8]],
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<Result<Vec<Row>, MorzeDbError>>, MorzeDbError> {
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            let res = self.partition(group, key).query(sql, params.clone());
+            results.push(res);
+        }
+        Ok(results)
+    }
+
+    /// Executes a DDL statement on an anchor node, returning the schema version.
+    pub fn exec_ddl(&self, ddl_sql: &str) -> Result<u64, MorzeDbError> {
+        let request_id = self.alloc_request_id();
+        let req = RpcRequest::Ddl {
+            group_name: String::new(),
+            ddl_sql: ddl_sql.to_string(),
+            request_id,
+        };
+        let resp = self.call_any_anchor(&req)?;
+        match resp {
+            RpcResponse::Ddl { schema_version } => Ok(schema_version),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to Ddl: {other:?}"
+            ))),
+        }
+    }
+
+    /// Lists table groups from `sys_table_groups` via shard 0.
+    pub fn list_table_groups(&self) -> Result<Vec<Row>, MorzeDbError> {
+        let mut cursor = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            let (cols, rows, next_cursor, has_more) = self.retry_with_refresh(|| {
+                let (addr, route_epoch) = self.resolve_shard0_target()?;
+                let req = RpcRequest::Query {
+                    shard_id: 0,
+                    route_epoch,
+                    sql: "SELECT * FROM sys_table_groups".to_string(),
+                    params: Vec::new(),
+                    limit: MAX_ROWS_PER_PAGE as u32,
+                    cursor: cursor.clone(),
+                };
+                let resp = self
+                    .transport
+                    .call(&addr, &req, self.config.request_timeout)?;
+                match resp {
+                    RpcResponse::Query {
+                        columns,
+                        rows,
+                        next_cursor,
+                        has_more,
+                    } => Ok((columns, rows, next_cursor, has_more)),
+                    RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                    other => Err(MorzeDbError::Cluster(format!(
+                        "unexpected response to list_table_groups: {other:?}"
+                    ))),
+                }
+            })?;
+            out.extend(rows_from_response(cols, rows));
+            if !has_more || next_cursor.is_empty() || next_cursor == cursor {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        Ok(out)
+    }
+
+    /// Returns the DDL / description text for a named table group if it exists.
+    pub fn describe_table_group(&self, name: &str) -> Result<Option<String>, MorzeDbError> {
+        let (cols, rows) = self.retry_with_refresh(|| {
+            let (addr, route_epoch) = self.resolve_shard0_target()?;
+            let req = RpcRequest::Query {
+                shard_id: 0,
+                route_epoch,
+                sql: "SELECT ddl_sql FROM sys_table_groups WHERE group_name = ?1".to_string(),
+                params: vec![SqlValue::Text(name.to_string())],
+                limit: 1,
+                cursor: Vec::new(),
+            };
+            let resp = self
+                .transport
+                .call(&addr, &req, self.config.request_timeout)?;
+            match resp {
+                RpcResponse::Query { columns, rows, .. } => Ok((columns, rows)),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to describe_table_group: {other:?}"
+                ))),
+            }
+        })?;
+        let Some(row) = rows_from_response(cols, rows).into_iter().next() else {
+            return Ok(None);
+        };
+        if row.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(row.get::<String>(0)?))
+        }
+    }
+
+    /// Refreshes and lists cached shard routes, optionally filtered by group.
+    pub fn list_shards(&self, group: Option<&str>) -> Result<Vec<ShardRouteInfo>, MorzeDbError> {
+        if !self.config.anchor_addrs.is_empty() {
+            let _ = self.router.refresh();
+        }
+        Ok(self.router.list_shards(group))
+    }
+
+    /// Resolves and returns the shard route for `(group, key)`.
+    pub fn explain_route(&self, group: &str, key: &[u8]) -> Result<ShardRouteInfo, MorzeDbError> {
+        self.resolve_route_with_refresh(group, key)
+    }
+
+    /// Requests a manual split of `shard_id` at `split_key`.
+    /// Returns `(left_shard_id, right_shard_id, route_epoch)`.
+    pub fn split_shard(
+        &self,
+        shard_id: u64,
+        split_key: &[u8],
+    ) -> Result<(u64, u64, u64), MorzeDbError> {
+        let request_id = self.alloc_request_id();
+        self.retry_with_refresh(|| {
+            let addr = self.resolve_shard_addr(shard_id)?;
+            let req = RpcRequest::Split {
+                shard_id,
+                split_key: split_key.to_vec(),
+                request_id,
+            };
+            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            match resp {
+                RpcResponse::Split {
+                    left_shard_id,
+                    right_shard_id,
+                    route_epoch,
+                } => Ok((left_shard_id, right_shard_id, route_epoch)),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to Split: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    /// Requests compaction of `shard_id`, returning `(files_compacted, bytes_rewritten)`.
+    pub fn compact_shard(
+        &self,
+        shard_id: u64,
+        cf_id: Option<u32>,
+        rewrite_clamped: bool,
+    ) -> Result<(u64, u64), MorzeDbError> {
+        self.retry_with_refresh(|| {
+            let addr = self.resolve_shard_addr(shard_id)?;
+            let req = RpcRequest::Compact {
+                shard_id,
+                cf_id,
+                force_rewrite_clamped: rewrite_clamped,
+            };
+            let resp = self.transport.call(&addr, &req, self.config.request_timeout)?;
+            match resp {
+                RpcResponse::Compact {
+                    files_compacted,
+                    bytes_rewritten,
+                } => Ok((files_compacted, bytes_rewritten)),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to Compact: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    /// Queries the health endpoint of a specific node address.
+    pub fn cluster_health(&self, addr: &str) -> Result<ClusterHealth, MorzeDbError> {
+        let resp = self
+            .transport
+            .call(addr, &RpcRequest::Health, self.config.request_timeout)?;
+        match resp {
+            RpcResponse::Health {
+                node_id,
+                shard_count,
+                uptime_ms,
+                status,
+            } => Ok(ClusterHealth {
+                node_id,
+                shard_count,
+                uptime_ms,
+                status,
+            }),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to Health: {other:?}"
+            ))),
+        }
+    }
+
+    /// Issues a temporary pin lease on `addr`, returning `expires_at_ms`.
+    pub fn temp_pin(
+        &self,
+        addr: &str,
+        target_hash: &[u8],
+        ttl_ms: u64,
+    ) -> Result<u64, MorzeDbError> {
+        let request_id = self.alloc_request_id();
+        let req = RpcRequest::TempPin {
+            target_hash: target_hash.to_vec(),
+            ttl_ms,
+            request_id,
+        };
+        let resp = self
+            .transport
+            .call(addr, &req, self.config.request_timeout)?;
+        match resp {
+            RpcResponse::TempPin { expires_at_ms } => Ok(expires_at_ms),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to TempPin: {other:?}"
+            ))),
+        }
+    }
+
+    pub(crate) fn alloc_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn resolve_route_with_refresh(
+        &self,
+        group: &str,
+        key: &[u8],
+    ) -> Result<ShardRouteInfo, MorzeDbError> {
+        if let Some(route) = self.router.resolve_key(group, key) {
+            return Ok(route);
+        }
+        if !self.config.anchor_addrs.is_empty() {
+            let _ = self.router.refresh();
+        }
+        self.router
+            .resolve_key(group, key)
+            .ok_or_else(|| MorzeDbError::NoRoute {
+                group: group.to_string(),
+                key: key.to_vec(),
+            })
+    }
+
+    fn resolve_shard0_target(&self) -> Result<(String, u64), MorzeDbError> {
+        if let Some(route) = self.router.resolve_shard(0) {
+            return Ok((route.owner_addr, route.route_epoch));
+        }
+        if !self.config.anchor_addrs.is_empty() {
+            let _ = self.router.refresh();
+            if let Some(route) = self.router.resolve_shard(0) {
+                return Ok((route.owner_addr, route.route_epoch));
+            }
+            return Ok((self.config.anchor_addrs[0].clone(), 0));
+        }
+        Err(MorzeDbError::Cluster(
+            "no anchor addresses configured".to_string(),
+        ))
+    }
+
+    fn resolve_shard_addr(&self, shard_id: u64) -> Result<String, MorzeDbError> {
+        if let Some(route) = self.router.resolve_shard(shard_id) {
+            return Ok(route.owner_addr);
+        }
+        if !self.config.anchor_addrs.is_empty() {
+            let _ = self.router.refresh();
+            if let Some(route) = self.router.resolve_shard(shard_id) {
+                return Ok(route.owner_addr);
+            }
+            return Ok(self.config.anchor_addrs[0].clone());
+        }
+        Err(MorzeDbError::Cluster(format!(
+            "no route for shard_id={shard_id}"
+        )))
+    }
+
+    fn call_any_anchor(&self, req: &RpcRequest) -> Result<RpcResponse, MorzeDbError> {
+        if self.config.anchor_addrs.is_empty() {
+            return Err(MorzeDbError::Cluster(
+                "no anchor addresses configured".to_string(),
+            ));
+        }
+        let mut last_err = None;
+        for addr in &self.config.anchor_addrs {
+            match self
+                .transport
+                .call(addr, req, self.config.request_timeout)
+            {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    let retry = err.is_retryable();
+                    last_err = Some(err);
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| MorzeDbError::Cluster("no anchor responded".to_string())))
+    }
+
+    fn retry_with_refresh<F, R>(&self, mut op: F) -> Result<R, MorzeDbError>
+    where
+        F: FnMut() -> Result<R, MorzeDbError>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if !err.is_retryable() || attempt >= self.config.max_retries {
+                        return Err(err);
+                    }
+                    if err.needs_route_refresh() && !self.config.anchor_addrs.is_empty() {
+                        let _ = self.router.refresh();
+                    }
+                    let delay = self.backoff_delay(attempt);
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    fn backoff_delay(&self, attempt: usize) -> Duration {
+        if self.config.initial_backoff.is_zero() || self.config.max_backoff.is_zero() {
+            return Duration::ZERO;
+        }
+        let shift = attempt.min(16) as u32;
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self
+            .config
+            .initial_backoff
+            .saturating_mul(factor)
+            .min(self.config.max_backoff);
+
+        let mut x = self.jitter_state.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.jitter_state.store(x, Ordering::Relaxed);
+
+        let base_nanos = base.as_nanos() as u64;
+        let half = base_nanos / 2;
+        let jitter = if half == 0 { 0 } else { x % (half + 1) };
+        Duration::from_nanos(half + jitter)
+    }
+}
+
+/// Handle scoped to a single partition key within a table group.
+pub struct PartitionHandle<'a> {
+    db: &'a MorzeDb,
+    group: &'a str,
+    key: &'a [u8],
+}
+
+impl<'a> PartitionHandle<'a> {
+    /// Executes a write/DML statement with an idempotent `request_id` preserved across retries.
+    pub fn exec(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64, MorzeDbError> {
+        let request_id = self.db.alloc_request_id();
+        self.db.retry_with_refresh(|| {
+            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let req = RpcRequest::Exec {
+                shard_id: route.shard_id,
+                route_epoch: route.route_epoch,
+                request_id,
+                sql: sql.to_string(),
+                params: params.clone(),
+            };
+            let resp =
+                self.db
+                    .transport
+                    .call(&route.owner_addr, &req, self.db.config.request_timeout)?;
+            match resp {
+                RpcResponse::Exec { rows_affected, .. } => Ok(rows_affected),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to Exec: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    /// Executes a query statement, paginating automatically through all result rows.
+    pub fn query(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>, MorzeDbError> {
+        let mut cursor = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            let (cols, rows, next_cursor, has_more) = self.db.retry_with_refresh(|| {
+                let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+                let req = RpcRequest::Query {
+                    shard_id: route.shard_id,
+                    route_epoch: route.route_epoch,
+                    sql: sql.to_string(),
+                    params: params.clone(),
+                    limit: MAX_ROWS_PER_PAGE as u32,
+                    cursor: cursor.clone(),
+                };
+                let resp = self.db.transport.call(
+                    &route.owner_addr,
+                    &req,
+                    self.db.config.request_timeout,
+                )?;
+                match resp {
+                    RpcResponse::Query {
+                        columns,
+                        rows,
+                        next_cursor,
+                        has_more,
+                    } => Ok((columns, rows, next_cursor, has_more)),
+                    RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                    other => Err(MorzeDbError::Cluster(format!(
+                        "unexpected response to Query: {other:?}"
+                    ))),
+                }
+            })?;
+
+            out.extend(rows_from_response(cols, rows));
+            if !has_more || next_cursor.is_empty() || next_cursor == cursor {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        Ok(out)
+    }
+
+    /// Executes a query and converts each row via `FromRow`.
+    pub fn query_as<T: FromRow>(
+        &self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<T>, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        rows.iter().map(T::from_row).collect()
+    }
+
+    /// Executes a query expecting exactly one row.
+    pub fn query_one<T: FromRow>(
+        &self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<T, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        match rows.as_slice() {
+            [] => Err(MorzeDbError::NoRows),
+            [row] => T::from_row(row),
+            _ => Err(MorzeDbError::TooManyRows),
+        }
+    }
+
+    /// Executes a query expecting zero or one row.
+    pub fn query_opt<T: FromRow>(
+        &self,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Option<T>, MorzeDbError> {
+        let rows = self.query(sql, params)?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => T::from_row(row).map(Some),
+            _ => Err(MorzeDbError::TooManyRows),
+        }
+    }
+
+    /// Executes a prepared statement.
+    pub fn exec_prepared(
+        &self,
+        stmt: &PreparedStmt,
+        params: Vec<SqlValue>,
+    ) -> Result<u64, MorzeDbError> {
+        self.exec(stmt.sql(), params)
+    }
+
+    /// Queries with a prepared statement.
+    pub fn query_prepared(
+        &self,
+        stmt: &PreparedStmt,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<Row>, MorzeDbError> {
+        self.query(stmt.sql(), params)
+    }
+
+    /// Runs a batched atomic single-shard transaction, retrying the full batch
+    /// idempotently on stale routes, splits, lease loss, or transient I/O.
+    pub fn tx<F, R>(&self, mut f: F) -> Result<R, MorzeDbError>
+    where
+        F: FnMut(&mut TxBatch) -> Result<R, MorzeDbError>,
+    {
+        let mut batch = TxBatch { ops: Vec::new() };
+        let result = f(&mut batch)?;
+        if batch.ops.is_empty() {
+            return Ok(result);
+        }
+
+        let commit_request_id = self.db.alloc_request_id();
+        let ttl_ms = self.db.config.request_timeout.as_millis().max(1000) as u64;
+
+        self.db.retry_with_refresh(|| {
+            let route = self.db.resolve_route_with_refresh(self.group, self.key)?;
+            let begin_req = RpcRequest::TxBegin {
+                shard_id: route.shard_id,
+                route_epoch: route.route_epoch,
+                ttl_ms,
+            };
+            let begin_resp = self.db.transport.call(
+                &route.owner_addr,
+                &begin_req,
+                self.db.config.request_timeout,
+            )?;
+            let tx_id = match begin_resp {
+                RpcResponse::TxBegin { tx_id, .. } => tx_id,
+                RpcResponse::Error(payload) => return Err(MorzeDbError::from_rpc_error(payload)),
+                other => {
+                    return Err(MorzeDbError::Cluster(format!(
+                        "unexpected response to TxBegin: {other:?}"
+                    )));
+                }
+            };
+
+            for op in &batch.ops {
+                let step_req = RpcRequest::TxStep {
+                    shard_id: route.shard_id,
+                    tx_id,
+                    sql: op.sql.clone(),
+                    params: op.params.clone(),
+                    savepoint_op: SavepointOp::None,
+                };
+                let step_resp = self.db.transport.call(
+                    &route.owner_addr,
+                    &step_req,
+                    self.db.config.request_timeout,
+                );
+                match step_resp {
+                    Ok(RpcResponse::TxStep { .. }) => {}
+                    Ok(RpcResponse::Error(payload)) => {
+                        let _ = self.db.transport.call(
+                            &route.owner_addr,
+                            &RpcRequest::TxRollback {
+                                shard_id: route.shard_id,
+                                tx_id,
+                            },
+                            self.db.config.request_timeout,
+                        );
+                        return Err(MorzeDbError::from_rpc_error(payload));
+                    }
+                    Ok(other) => {
+                        let _ = self.db.transport.call(
+                            &route.owner_addr,
+                            &RpcRequest::TxRollback {
+                                shard_id: route.shard_id,
+                                tx_id,
+                            },
+                            self.db.config.request_timeout,
+                        );
+                        return Err(MorzeDbError::Cluster(format!(
+                            "unexpected response to TxStep: {other:?}"
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = self.db.transport.call(
+                            &route.owner_addr,
+                            &RpcRequest::TxRollback {
+                                shard_id: route.shard_id,
+                                tx_id,
+                            },
+                            self.db.config.request_timeout,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+
+            let commit_req = RpcRequest::TxCommit {
+                shard_id: route.shard_id,
+                tx_id,
+                request_id: commit_request_id,
+            };
+            let commit_resp = self.db.transport.call(
+                &route.owner_addr,
+                &commit_req,
+                self.db.config.request_timeout,
+            )?;
+            match commit_resp {
+                RpcResponse::TxCommit { .. } => Ok(()),
+                RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                other => Err(MorzeDbError::Cluster(format!(
+                    "unexpected response to TxCommit: {other:?}"
+                ))),
+            }
+        })?;
+
+        Ok(result)
+    }
+
+    /// Begins an interactive single-shard transaction with rollback-on-drop.
+    pub fn begin_tx(&self, ttl: Duration) -> Result<InteractiveTx<'a>, MorzeDbError> {
+        self.db.begin_tx(self.group, self.key, ttl)
+    }
+}
+
+struct TxBatchOp {
+    sql: String,
+    params: Vec<SqlValue>,
+}
+
+/// Accumulator for batched atomic single-shard transactions.
+pub struct TxBatch {
+    ops: Vec<TxBatchOp>,
+}
+
+impl TxBatch {
+    pub fn exec(&mut self, sql: &str, params: Vec<SqlValue>) -> &mut Self {
+        self.ops.push(TxBatchOp {
+            sql: sql.to_string(),
+            params,
+        });
+        self
+    }
+
+    pub fn query(&mut self, sql: &str, params: Vec<SqlValue>) -> &mut Self {
+        self.ops.push(TxBatchOp {
+            sql: sql.to_string(),
+            params,
+        });
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// Interactive single-shard transaction. Automatically sends `TxRollback` on drop
+/// if neither `commit` nor `rollback` was called.
+pub struct InteractiveTx<'a> {
+    db: &'a MorzeDb,
+    shard_id: u64,
+    owner_addr: String,
+    tx_id: u64,
+    expires_at_ms: u64,
+    finished: bool,
+}
+
+impl<'a> InteractiveTx<'a> {
+    pub fn tx_id(&self) -> u64 {
+        self.tx_id
+    }
+
+    pub fn shard_id(&self) -> u64 {
+        self.shard_id
+    }
+
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    /// Executes a write/DML statement within this transaction.
+    pub fn exec(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<u64, MorzeDbError> {
+        let (rows_affected, _) = self.step(sql, params, SavepointOp::None)?;
+        Ok(rows_affected)
+    }
+
+    /// Executes a query statement within this transaction.
+    pub fn query(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>, MorzeDbError> {
+        let (_, rows) = self.step(sql, params, SavepointOp::None)?;
+        Ok(rows)
+    }
+
+    /// Creates a named savepoint within this transaction.
+    pub fn savepoint<'tx>(&'tx mut self, name: &str) -> Result<SavepointGuard<'tx, 'a>, MorzeDbError> {
+        self.begin_savepoint(name)?;
+        Ok(SavepointGuard {
+            tx: self,
+            name: name.to_string(),
+            finished: false,
+        })
+    }
+
+    /// Starts a named savepoint without holding a mutable borrow guard.
+    pub fn begin_savepoint(&mut self, name: &str) -> Result<(), MorzeDbError> {
+        self.step("", Vec::new(), SavepointOp::Begin(name.to_string()))?;
+        Ok(())
+    }
+
+    /// Rolls back to a previously started savepoint.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), MorzeDbError> {
+        self.step("", Vec::new(), SavepointOp::RollbackTo(name.to_string()))?;
+        Ok(())
+    }
+
+    /// Releases a previously started savepoint.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), MorzeDbError> {
+        self.step("", Vec::new(), SavepointOp::Release(name.to_string()))?;
+        Ok(())
+    }
+
+    /// Commits the transaction, returning `committed_seq`.
+    pub fn commit(mut self) -> Result<u64, MorzeDbError> {
+        self.finished = true;
+        let request_id = self.db.alloc_request_id();
+        let req = RpcRequest::TxCommit {
+            shard_id: self.shard_id,
+            tx_id: self.tx_id,
+            request_id,
+        };
+        let resp =
+            self.db
+                .transport
+                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+        match resp {
+            RpcResponse::TxCommit { committed_seq } => Ok(committed_seq),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to TxCommit: {other:?}"
+            ))),
+        }
+    }
+
+    /// Explicitly rolls back the transaction.
+    pub fn rollback(mut self) -> Result<(), MorzeDbError> {
+        self.finished = true;
+        let req = RpcRequest::TxRollback {
+            shard_id: self.shard_id,
+            tx_id: self.tx_id,
+        };
+        let resp =
+            self.db
+                .transport
+                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+        match resp {
+            RpcResponse::TxRollback => Ok(()),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to TxRollback: {other:?}"
+            ))),
+        }
+    }
+
+    fn step(
+        &mut self,
+        sql: &str,
+        params: Vec<SqlValue>,
+        savepoint_op: SavepointOp,
+    ) -> Result<(u64, Vec<Row>), MorzeDbError> {
+        let req = RpcRequest::TxStep {
+            shard_id: self.shard_id,
+            tx_id: self.tx_id,
+            sql: sql.to_string(),
+            params,
+            savepoint_op,
+        };
+        let resp =
+            self.db
+                .transport
+                .call(&self.owner_addr, &req, self.db.config.request_timeout)?;
+        match resp {
+            RpcResponse::TxStep {
+                rows_affected,
+                columns,
+                rows,
+            } => Ok((rows_affected, rows_from_response(columns, rows))),
+            RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+            other => Err(MorzeDbError::Cluster(format!(
+                "unexpected response to TxStep: {other:?}"
+            ))),
+        }
+    }
+}
+
+impl Drop for InteractiveTx<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let req = RpcRequest::TxRollback {
+                shard_id: self.shard_id,
+                tx_id: self.tx_id,
+            };
+            let _ = self
+                .db
+                .transport
+                .call(&self.owner_addr, &req, self.db.config.request_timeout);
+        }
+    }
+}
+
+/// Guard for a transaction savepoint. Automatically rolls back to the savepoint
+/// on drop if neither `release` nor `rollback` was called.
+pub struct SavepointGuard<'tx, 'a> {
+    tx: &'tx mut InteractiveTx<'a>,
+    name: String,
+    finished: bool,
+}
+
+impl SavepointGuard<'_, '_> {
+    pub fn release(mut self) -> Result<(), MorzeDbError> {
+        self.finished = true;
+        self.tx
+            .step("", Vec::new(), SavepointOp::Release(self.name.clone()))?;
+        Ok(())
+    }
+
+    pub fn rollback(mut self) -> Result<(), MorzeDbError> {
+        self.finished = true;
+        self.tx
+            .step("", Vec::new(), SavepointOp::RollbackTo(self.name.clone()))?;
+        Ok(())
+    }
+}
+
+impl Drop for SavepointGuard<'_, '_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self
+                .tx
+                .step("", Vec::new(), SavepointOp::RollbackTo(self.name.clone()));
+        }
+    }
+}
+
+/// Multi-shard streaming range-scan iterator that stitches across shard
+/// boundaries and re-resolves routes on mid-scan splits without duplicating
+/// or skipping keys.
+pub struct RangeScanIter<'a> {
+    db: &'a MorzeDb,
+    group: &'a str,
+    cf_id: u32,
+    cursor: Vec<u8>,
+    high_key: Vec<u8>,
+    page_size: u32,
+    buffer: VecDeque<KvPair>,
+    last_key: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl RangeScanIter<'_> {
+    fn refill(&mut self) -> Result<(), MorzeDbError> {
+        while self.buffer.is_empty() && !self.done {
+            if !self.high_key.is_empty() && self.cursor >= self.high_key {
+                self.done = true;
+                return Ok(());
+            }
+
+            let (route, pairs, has_more) = self.db.retry_with_refresh(|| {
+                let route = self.db.resolve_route_with_refresh(self.group, &self.cursor)?;
+                let req_high = min_upper_bound(&self.high_key, &route.high_key);
+                let req = RpcRequest::ScanRange {
+                    shard_id: route.shard_id,
+                    route_epoch: route.route_epoch,
+                    cf_id: self.cf_id,
+                    low_key: self.cursor.clone(),
+                    high_key: req_high,
+                    limit: self.page_size,
+                };
+                let resp = self.db.transport.call(
+                    &route.owner_addr,
+                    &req,
+                    self.db.config.request_timeout,
+                )?;
+                match resp {
+                    RpcResponse::ScanRange { pairs, has_more } => Ok((route, pairs, has_more)),
+                    RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                    other => Err(MorzeDbError::Cluster(format!(
+                        "unexpected response to ScanRange: {other:?}"
+                    ))),
+                }
+            })?;
+
+            let mut raw_last_in_page: Option<Vec<u8>> = None;
+            for pair in pairs {
+                if !self.high_key.is_empty() && pair.key >= self.high_key {
+                    self.done = true;
+                    break;
+                }
+                raw_last_in_page = Some(pair.key.clone());
+                let is_dup = self
+                    .last_key
+                    .as_deref()
+                    .is_some_and(|prev| pair.key.as_slice() <= prev);
+                if !is_dup {
+                    self.last_key = Some(pair.key.clone());
+                    self.buffer.push_back(pair);
+                }
+            }
+
+            if self.done {
+                return Ok(());
+            }
+
+            if has_more {
+                if let Some(last) = raw_last_in_page {
+                    let mut next = last;
+                    next.push(0);
+                    self.cursor = next;
+                } else {
+                    self.advance_to_next_shard(&route);
+                }
+            } else {
+                self.advance_to_next_shard(&route);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_to_next_shard(&mut self, route: &ShardRouteInfo) {
+        if route.high_key.is_empty() {
+            self.done = true;
+        } else if !self.high_key.is_empty() && route.high_key >= self.high_key {
+            self.done = true;
+        } else {
+            self.cursor = route.high_key.clone();
+        }
+    }
+}
+
+impl Iterator for RangeScanIter<'_> {
+    type Item = Result<KvPair, MorzeDbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.buffer.pop_front() {
+            return Some(Ok(item));
+        }
+        if self.done {
+            return None;
+        }
+        if let Err(err) = self.refill() {
+            self.done = true;
+            return Some(Err(err));
+        }
+        self.buffer.pop_front().map(Ok)
+    }
+}
+
+/// Multi-shard streaming skip-scan iterator over distinct key prefixes.
+pub struct SkipScanIter<'a> {
+    db: &'a MorzeDb,
+    group: &'a str,
+    cf_id: u32,
+    prefix_len: u32,
+    cursor: Vec<u8>,
+    remaining: u32,
+    buffer: VecDeque<Vec<u8>>,
+    last_prefix: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl SkipScanIter<'_> {
+    fn refill(&mut self) -> Result<(), MorzeDbError> {
+        while self.buffer.is_empty() && !self.done && self.remaining > 0 {
+            let (route, prefixes, has_more) = self.db.retry_with_refresh(|| {
+                let route = self.db.resolve_route_with_refresh(self.group, &self.cursor)?;
+                let req = RpcRequest::SkipScanPrefixes {
+                    shard_id: route.shard_id,
+                    route_epoch: route.route_epoch,
+                    cf_id: self.cf_id,
+                    prefix_len: self.prefix_len,
+                    start_key: self.cursor.clone(),
+                    limit: self.remaining,
+                };
+                let resp = self.db.transport.call(
+                    &route.owner_addr,
+                    &req,
+                    self.db.config.request_timeout,
+                )?;
+                match resp {
+                    RpcResponse::SkipScanPrefixes { prefixes, has_more } => {
+                        Ok((route, prefixes, has_more))
+                    }
+                    RpcResponse::Error(payload) => Err(MorzeDbError::from_rpc_error(payload)),
+                    other => Err(MorzeDbError::Cluster(format!(
+                        "unexpected response to SkipScanPrefixes: {other:?}"
+                    ))),
+                }
+            })?;
+
+            let mut raw_last_prefix: Option<Vec<u8>> = None;
+            for prefix in prefixes {
+                raw_last_prefix = Some(prefix.clone());
+                let is_dup = self
+                    .last_prefix
+                    .as_deref()
+                    .is_some_and(|prev| prefix.as_slice() <= prev);
+                if !is_dup && self.remaining > 0 {
+                    self.last_prefix = Some(prefix.clone());
+                    self.buffer.push_back(prefix);
+                    self.remaining -= 1;
+                }
+            }
+
+            if self.remaining == 0 {
+                self.done = true;
+                return Ok(());
+            }
+
+            if has_more {
+                if let Some(last) = raw_last_prefix {
+                    match next_prefix_after(&last) {
+                        Some(next) if route.high_key.is_empty() || next < route.high_key => {
+                            self.cursor = next;
+                        }
+                        _ => self.advance_to_next_shard(&route),
+                    }
+                } else {
+                    self.advance_to_next_shard(&route);
+                }
+            } else {
+                self.advance_to_next_shard(&route);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_to_next_shard(&mut self, route: &ShardRouteInfo) {
+        if route.high_key.is_empty() {
+            self.done = true;
+        } else {
+            self.cursor = route.high_key.clone();
+        }
+    }
+}
+
+/// Computes the smallest lexicographical byte string that strictly follows all
+/// keys sharing `prefix`. Returns `None` if `prefix` is empty or all `0xff`.
+fn next_prefix_after(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last < u8::MAX {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+impl Iterator for SkipScanIter<'_> {
+    type Item = Result<Vec<u8>, MorzeDbError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.buffer.pop_front() {
+            return Some(Ok(item));
+        }
+        if self.done {
+            return None;
+        }
+        if let Err(err) = self.refill() {
+            self.done = true;
+            return Some(Err(err));
+        }
+        self.buffer.pop_front().map(Ok)
+    }
+}
+
+fn rows_from_response(columns: Vec<String>, rows: Vec<morzedb_proto::SqlRow>) -> Vec<Row> {
+    rows.into_iter()
+        .map(|row| Row::from_sql_row(columns.clone(), row))
+        .collect()
+}
+
+/// Returns the tighter of two upper bounds (empty slice means unbounded).
+fn min_upper_bound(a: &[u8], b: &[u8]) -> Vec<u8> {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Vec::new(),
+        (true, false) => b.to_vec(),
+        (false, true) => a.to_vec(),
+        (false, false) => a.min(b).to_vec(),
+    }
+}

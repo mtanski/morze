@@ -1,0 +1,12 @@
+[package]
+name = "morzedb-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+morzedb-proto = { path = "../proto" }
+thiserror.workspace = true
+
+[dev-dependencies]
+morzedb-mdnode = { path = "../mdnode" }

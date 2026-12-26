@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Instant;
 
+use morzedb_client::{ClientConfig, MorzeDb};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
-use crate::backend::{format_result, CliBackend, LocalBackend, OutputMode};
+use crate::backend::{format_result, CliBackend, ClusterBackend, LocalBackend, OutputMode};
 
 const DEFAULT_LOCAL_DIR: &str = "morzedb-data";
 
@@ -74,8 +75,11 @@ Slash commands:
   \\schema [group]                        Show canonical normalized DDL
   \\shards [group]                        Show shard IDs, bounds, SST counts
   \\explain route <group> <key>           Show target shard ID and hex routing key
-  \\split <shard_id> <key>                Split a local shard at the given key
-  \\compact <shard_id> [--rewrite-clamped] Trigger compaction on a local shard
+  \\split <shard_id> <key>                Split a shard at the given key
+  \\compact <shard_id> [--rewrite-clamped] Trigger compaction on a shard
+  \\health                                 Show cluster node health
+  \\outbox [shard_id]                      Show cross-shard outbox status
+  \\fsck                                   Check shard bound contiguity and health
 
 SQL statements end with a semicolon (;). Multi-line statements are supported."
 }
@@ -149,10 +153,53 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
         return Ok(());
     }
 
-    if let Some(addr) = cfg.anchor_addr {
-        return Err(format!(
-            "cluster mode (--anchor {addr}) is not yet available. Use --local <data_dir> for embedded mode."
-        ));
+    if let Some(addr_list) = cfg.anchor_addr {
+        let anchors: Vec<String> = addr_list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if anchors.is_empty() {
+            return Err("invalid --anchor value: at least one address is required".to_string());
+        }
+        let db = MorzeDb::connect(ClientConfig {
+            anchor_addrs: anchors.clone(),
+            ..Default::default()
+        })
+        .map_err(|e| format!("failed to connect to cluster anchor(s) '{addr_list}': {e}"))?;
+        let initial_route = db
+            .list_shards(None)
+            .ok()
+            .and_then(|routes| {
+                routes
+                    .iter()
+                    .find(|r| r.low_key.is_empty())
+                    .cloned()
+                    .or_else(|| routes.into_iter().next())
+            });
+        let active_group = initial_route
+            .as_ref()
+            .map(|r| r.group_id.to_string())
+            .unwrap_or_else(|| "1".to_string());
+        let active_key = initial_route
+            .as_ref()
+            .map(|r| r.low_key.clone())
+            .unwrap_or_default();
+        let mut backend =
+            ClusterBackend::new(&db, anchors).with_active_route(&active_group, &active_key);
+
+        if let Some(sql) = cfg.command {
+            return exec_sql_and_print(&mut backend, &sql, cfg.mode, cfg.timing);
+        }
+
+        if let Some(file_path) = cfg.file {
+            let content = fs::read_to_string(&file_path)
+                .map_err(|e| format!("failed to read SQL file '{}': {e}", file_path.display()))?;
+            return exec_sql_and_print(&mut backend, &content, cfg.mode, cfg.timing);
+        }
+
+        return run_repl(&mut backend, cfg.mode, cfg.timing, None);
     }
 
     let data_dir = cfg
@@ -394,6 +441,20 @@ fn handle_slash_command(
                 }
             }
         }
+        "\\health" => backend.health(),
+        "\\outbox" => {
+            if parts.len() > 2 {
+                Err("usage: \\outbox [shard_id]".to_string())
+            } else if let Some(raw_id) = parts.get(1) {
+                match raw_id.parse::<u64>() {
+                    Ok(shard_id) => backend.outbox(Some(shard_id)),
+                    Err(_) => Err(format!("invalid shard_id '{raw_id}'")),
+                }
+            } else {
+                backend.outbox(None)
+            }
+        }
+        "\\fsck" => backend.fsck(),
         other => Err(format!("unknown command '{other}' (try \\help)")),
     };
 

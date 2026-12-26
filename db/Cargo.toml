@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/turso-lsm",
     "crates/sql",
+    "crates/proto",
+    "crates/mdnode",
+    "crates/client",
     "crates/cli",
 ]
 

@@ -285,7 +285,7 @@ fn negative_cases_exit_nonzero() {
 
     let anchor = run_cli(&["--anchor", "127.0.0.1:7000"]);
     assert!(!anchor.status.success());
-    assert!(String::from_utf8_lossy(&anchor.stderr).contains("not yet available"));
+    assert!(String::from_utf8_lossy(&anchor.stderr).contains("failed to connect"));
 }
 
 #[test]

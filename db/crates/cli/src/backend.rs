@@ -1,11 +1,14 @@
 //! Backend abstraction, embedded `LocalBackend`, persistence, and output formatters.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
+use morzedb_client::{InteractiveTx, MorzeDb, MorzeDbError, Row, ShardRouteInfo, SqlValue};
 use morzedb_sql::ddl::{parse_statements, MorzeStmt};
 use morzedb_sql::{ExecResult, LocalTablet, ShardStrategy, TablePlacement};
 use morzedb_turso_lsm::memcmp::KeyCol;
@@ -77,6 +80,20 @@ pub trait CliBackend {
     fn explain_route(&self, group: &str, key: &str) -> Result<CliResult, String>;
     fn split_shard(&mut self, shard_id: u64, key: &str) -> Result<CliResult, String>;
     fn compact_shard(&mut self, shard_id: u64, rewrite_clamped: bool) -> Result<CliResult, String>;
+
+    fn health(&self) -> Result<CliResult, String> {
+        Ok(CliResult::Message("local mode: ok".to_string()))
+    }
+
+    fn outbox(&self, _shard_id: Option<u64>) -> Result<CliResult, String> {
+        Ok(CliResult::Message(
+            "local mode: no cross-shard outbox entries".to_string(),
+        ))
+    }
+
+    fn fsck(&self) -> Result<CliResult, String> {
+        Ok(CliResult::Message("fsck: ok".to_string()))
+    }
 }
 
 /// Format a [`CliResult`] according to `mode`.
@@ -892,6 +909,621 @@ impl CliBackend for LocalBackend {
         Ok(CliResult::Message(format!(
             "compacted shard {shard_id} (group={group}, rewrite_clamped={rewrite_clamped}, jobs={jobs})"
         )))
+    }
+
+    fn fsck(&self) -> Result<CliResult, String> {
+        let mut by_group: BTreeMap<&str, Vec<&LocalShardMeta>> = BTreeMap::new();
+        for s in &self.shard_state.shards {
+            by_group.entry(s.group.as_str()).or_default().push(s);
+        }
+        let mut rows = Vec::new();
+        for (group, mut shards) in by_group {
+            shards.sort_by(|a, b| a.lower_bound_hex.cmp(&b.lower_bound_hex));
+            let status = check_local_shard_bounds(&shards);
+            rows.push(vec![
+                "shard_bounds".to_string(),
+                group.to_string(),
+                status.0,
+                status.1,
+            ]);
+        }
+        if rows.is_empty() {
+            rows.push(vec![
+                "shard_bounds".to_string(),
+                "-".to_string(),
+                "ok".to_string(),
+                "no shards configured".to_string(),
+            ]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "check".to_string(),
+                "scope".to_string(),
+                "status".to_string(),
+                "detail".to_string(),
+            ],
+            rows,
+        )))
+    }
+}
+
+fn check_local_shard_bounds(shards: &[&LocalShardMeta]) -> (String, String) {
+    if shards.is_empty() {
+        return ("ok".to_string(), "empty".to_string());
+    }
+    if !shards[0].lower_bound_hex.is_empty() {
+        return (
+            "error".to_string(),
+            format!("first shard {} does not start at -inf", shards[0].shard_id),
+        );
+    }
+    for pair in shards.windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        if prev.upper_bound_hex.is_empty() || prev.upper_bound_hex != cur.lower_bound_hex {
+            return (
+                "error".to_string(),
+                format!(
+                    "gap or overlap between shard {} (hi='{}') and shard {} (lo='{}')",
+                    prev.shard_id, prev.upper_bound_hex, cur.shard_id, cur.lower_bound_hex
+                ),
+            );
+        }
+    }
+    let last = shards[shards.len() - 1];
+    if !last.upper_bound_hex.is_empty() {
+        return (
+            "error".to_string(),
+            format!("last shard {} does not end at +inf", last.shard_id),
+        );
+    }
+    (
+        "ok".to_string(),
+        format!("{} contiguous shard(s)", shards.len()),
+    )
+}
+
+const DEFAULT_CLUSTER_TX_TTL: Duration = Duration::from_secs(60);
+
+/// Cluster backend backed by [`MorzeDb`], routing SQL, DDL, interactive
+/// transactions, and admin commands over RPC to `mdnode` anchors.
+pub struct ClusterBackend<'a> {
+    db: &'a MorzeDb,
+    anchor_addrs: Vec<String>,
+    explicit_route: Option<(&'a str, &'a [u8])>,
+    active_tx: Option<InteractiveTx<'a>>,
+}
+
+impl<'a> ClusterBackend<'a> {
+    /// Wrap an already-connected [`MorzeDb`] client.
+    pub fn new(db: &'a MorzeDb, anchor_addrs: Vec<String>) -> Self {
+        Self {
+            db,
+            anchor_addrs,
+            explicit_route: None,
+            active_tx: None,
+        }
+    }
+
+    /// Override the default group and routing key used for interactive transactions.
+    pub fn with_active_route(mut self, group: &'a str, key: &'a [u8]) -> Self {
+        self.explicit_route = Some((group, key));
+        self
+    }
+
+    pub fn anchor_addrs(&self) -> &[String] {
+        &self.anchor_addrs
+    }
+
+    fn pick_active_route(&self) -> Result<ShardRouteInfo, String> {
+        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        if routes.is_empty() {
+            return Err("no active shards available in cluster".to_string());
+        }
+        Ok(routes
+            .iter()
+            .find(|r| r.low_key.is_empty())
+            .cloned()
+            .unwrap_or_else(|| routes[0].clone()))
+    }
+
+    fn query_active_shard(&self, sql: &str) -> Result<QueryTable, String> {
+        let route = self.pick_active_route()?;
+        let group_str = route.group_id.to_string();
+        let rows = self
+            .db
+            .partition(&group_str, &route.low_key)
+            .query(sql, Vec::new())
+            .map_err(|e| e.to_string())?;
+        Ok(rows_to_query_table(&rows))
+    }
+
+    fn exec_active_shard(&self, sql: &str) -> Result<u64, String> {
+        let route = self.pick_active_route()?;
+        let group_str = route.group_id.to_string();
+        self.db
+            .partition(&group_str, &route.low_key)
+            .exec(sql, Vec::new())
+            .map_err(|e| e.to_string())
+    }
+
+    fn encode_cluster_routing_key(&self, key: &str) -> Vec<u8> {
+        let trimmed = key.trim().trim_matches('\'').trim_matches('"');
+        if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            if let Ok(bytes) = decode_hex(hex) {
+                return bytes;
+            }
+        }
+        if let Ok(int_val) = trimmed.parse::<i64>() {
+            return int_val.to_be_bytes().to_vec();
+        }
+        trimmed.as_bytes().to_vec()
+    }
+}
+
+impl CliBackend for ClusterBackend<'_> {
+    fn execute_sql(&mut self, sql: &str) -> Result<Vec<CliResult>, String> {
+        let raw_stmts = split_sql_statements(sql);
+        if raw_stmts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(raw_stmts.len());
+
+        for raw_sql in raw_stmts {
+            let trimmed = raw_sql.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let kw = first_keywords(trimmed);
+            let kw_refs: Vec<&str> = kw.iter().map(String::as_str).collect();
+
+            match kw_refs.as_slice() {
+                ["BEGIN", ..] => {
+                    if self.active_tx.is_some() {
+                        return Err("a transaction is already active".to_string());
+                    }
+                    let (group_owned, key_owned) = match self.explicit_route {
+                        Some((g, k)) => (g.to_string(), k.to_vec()),
+                        None => {
+                            let route = self.pick_active_route()?;
+                            (route.group_id.to_string(), route.low_key)
+                        }
+                    };
+                    let tx = self
+                        .db
+                        .begin_tx(&group_owned, &key_owned, DEFAULT_CLUSTER_TX_TTL)
+                        .map_err(|e| e.to_string())?;
+                    self.active_tx = Some(tx);
+                    results.push(CliResult::Message("OK".to_string()));
+                }
+                ["SAVEPOINT", name, ..] => {
+                    let Some(tx) = self.active_tx.as_mut() else {
+                        return Err("SAVEPOINT requires an active transaction".to_string());
+                    };
+                    tx.begin_savepoint(name).map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message("OK".to_string()));
+                }
+                ["ROLLBACK", "TO", "SAVEPOINT", name, ..] | ["ROLLBACK", "TO", name, ..] => {
+                    let Some(tx) = self.active_tx.as_mut() else {
+                        return Err("ROLLBACK TO requires an active transaction".to_string());
+                    };
+                    tx.rollback_to_savepoint(name).map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message("OK".to_string()));
+                }
+                ["RELEASE", "SAVEPOINT", name, ..] | ["RELEASE", name, ..] => {
+                    let Some(tx) = self.active_tx.as_mut() else {
+                        return Err("RELEASE SAVEPOINT requires an active transaction".to_string());
+                    };
+                    tx.release_savepoint(name).map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message("OK".to_string()));
+                }
+                ["COMMIT", ..] | ["END", ..] => {
+                    let Some(tx) = self.active_tx.take() else {
+                        return Err("no active transaction to commit".to_string());
+                    };
+                    let seq = tx.commit().map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message(format!("OK (seq={seq})")));
+                }
+                ["ROLLBACK", ..] => {
+                    let Some(tx) = self.active_tx.take() else {
+                        return Err("no active transaction to roll back".to_string());
+                    };
+                    tx.rollback().map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message("OK".to_string()));
+                }
+                ["SPLIT", ..] => {
+                    let parsed = parse_statements(trimmed).map_err(|e| e.to_string())?;
+                    if let Some(MorzeStmt::SplitAt(sp)) = parsed.into_iter().next() {
+                        let split_key = sp
+                            .split_keys
+                            .first()
+                            .ok_or_else(|| "SPLIT AT requires at least one split key".to_string())?;
+                        let shard_id = if let Some(ref target) = sp.target {
+                            let split_bytes = self.encode_cluster_routing_key(split_key);
+                            self.db
+                                .explain_route(target, &split_bytes)
+                                .map_err(|e| e.to_string())?
+                                .shard_id
+                        } else {
+                            self.pick_active_route()?.shard_id
+                        };
+                        results.push(self.split_shard(shard_id, split_key)?);
+                    } else {
+                        return Err("invalid SPLIT statement".to_string());
+                    }
+                }
+                ["COMPACT", ..] => {
+                    let parsed = parse_statements(trimmed).map_err(|e| e.to_string())?;
+                    if let Some(MorzeStmt::CompactShard(cs)) = parsed.into_iter().next() {
+                        results.push(self.compact_shard(cs.shard_id, cs.rewrite_clamped)?);
+                    } else {
+                        return Err("invalid COMPACT statement".to_string());
+                    }
+                }
+                ["CREATE", ..] | ["DROP", ..] | ["ALTER", ..] | ["TRUNCATE", ..] => {
+                    if self.active_tx.is_some() {
+                        return Err(
+                            "DDL statements are not allowed inside an explicit transaction"
+                                .to_string(),
+                        );
+                    }
+                    let ver = self.db.exec_ddl(trimmed).map_err(|e| e.to_string())?;
+                    results.push(CliResult::Message(format!("OK (schema_version={ver})")));
+                }
+                _ if is_query_sql(trimmed) => {
+                    if let Some(tx) = self.active_tx.as_mut() {
+                        let rows = tx.query(trimmed, Vec::new()).map_err(|e| e.to_string())?;
+                        results.push(CliResult::Rows(rows_to_query_table(&rows)));
+                    } else {
+                        let table = self.query_active_shard(trimmed)?;
+                        results.push(CliResult::Rows(table));
+                    }
+                }
+                _ => {
+                    if let Some(tx) = self.active_tx.as_mut() {
+                        let affected = tx.exec(trimmed, Vec::new()).map_err(|e| e.to_string())?;
+                        results.push(CliResult::Message(format!(
+                            "OK ({affected} row(s) affected)"
+                        )));
+                    } else {
+                        let affected = self.exec_active_shard(trimmed)?;
+                        results.push(CliResult::Message(format!(
+                            "OK ({affected} row(s) affected)"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn list_groups(&self) -> Result<CliResult, String> {
+        match self.db.list_table_groups() {
+            Ok(rows) => return Ok(CliResult::Rows(rows_to_query_table(&rows))),
+            Err(MorzeDbError::SqlError { .. }) => {
+                // Fall back to cached shard routes when sys_table_groups is unavailable.
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for r in routes {
+            *counts.entry(r.group_id).or_default() += 1;
+        }
+        let rows = counts
+            .into_iter()
+            .map(|(gid, n)| vec![gid.to_string(), n.to_string()])
+            .collect();
+        Ok(CliResult::Rows(QueryTable::new(
+            vec!["group_id".to_string(), "shards".to_string()],
+            rows,
+        )))
+    }
+
+    fn list_tables(&self) -> Result<CliResult, String> {
+        let table = self.query_active_shard(
+            "SELECT name, type FROM sqlite_master WHERE type = 'table' ORDER BY name",
+        )?;
+        Ok(CliResult::Rows(table))
+    }
+
+    fn show_schema(&self, group: Option<&str>) -> Result<CliResult, String> {
+        if let Some(g) = group {
+            match self.db.describe_table_group(g) {
+                Ok(Some(ddl)) => return Ok(CliResult::Message(ddl)),
+                Ok(None) => {}
+                Err(MorzeDbError::SqlError { .. }) => {
+                    // Fall back to sqlite_master when sys_table_groups is unavailable.
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let table = self.query_active_shard(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL ORDER BY name",
+        )?;
+        if table.rows.is_empty() {
+            Ok(CliResult::Message("(no schema defined)".to_string()))
+        } else {
+            let lines: Vec<String> = table
+                .rows
+                .into_iter()
+                .filter_map(|r| r.into_iter().next())
+                .map(|s| format!("{};", s.trim_end_matches(';')))
+                .collect();
+            Ok(CliResult::Message(lines.join("\n")))
+        }
+    }
+
+    fn list_shards(&self, group: Option<&str>) -> Result<CliResult, String> {
+        let routes = self.db.list_shards(group).map_err(|e| e.to_string())?;
+        let mut rows = Vec::with_capacity(routes.len());
+        for r in routes {
+            let lo = if r.low_key.is_empty() {
+                "-inf".to_string()
+            } else {
+                format!("0x{}", encode_hex(&r.low_key))
+            };
+            let hi = if r.high_key.is_empty() {
+                "+inf".to_string()
+            } else {
+                format!("0x{}", encode_hex(&r.high_key))
+            };
+            rows.push(vec![
+                r.shard_id.to_string(),
+                r.group_id.to_string(),
+                lo,
+                hi,
+                r.owner_addr,
+                r.route_epoch.to_string(),
+            ]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "shard_id".to_string(),
+                "group_id".to_string(),
+                "lower_bound".to_string(),
+                "upper_bound".to_string(),
+                "owner_addr".to_string(),
+                "route_epoch".to_string(),
+            ],
+            rows,
+        )))
+    }
+
+    fn explain_route(&self, group: &str, key: &str) -> Result<CliResult, String> {
+        let key_bytes = self.encode_cluster_routing_key(key);
+        let route = self
+            .db
+            .explain_route(group, &key_bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "group".to_string(),
+                "key".to_string(),
+                "shard_id".to_string(),
+                "owner_addr".to_string(),
+                "route_epoch".to_string(),
+                "routing_key_hex".to_string(),
+            ],
+            vec![vec![
+                group.to_string(),
+                key.to_string(),
+                route.shard_id.to_string(),
+                route.owner_addr,
+                route.route_epoch.to_string(),
+                format!("0x{}", encode_hex(&key_bytes)),
+            ]],
+        )))
+    }
+
+    fn split_shard(&mut self, shard_id: u64, key: &str) -> Result<CliResult, String> {
+        let split_bytes = self.encode_cluster_routing_key(key);
+        let (left_id, right_id, route_epoch) = self
+            .db
+            .split_shard(shard_id, &split_bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(CliResult::Message(format!(
+            "split shard {shard_id} at 0x{} -> shards {left_id}, {right_id} (route_epoch={route_epoch})",
+            encode_hex(&split_bytes)
+        )))
+    }
+
+    fn compact_shard(&mut self, shard_id: u64, rewrite_clamped: bool) -> Result<CliResult, String> {
+        let (files_compacted, bytes_rewritten) = self
+            .db
+            .compact_shard(shard_id, None, rewrite_clamped)
+            .map_err(|e| e.to_string())?;
+        Ok(CliResult::Message(format!(
+            "compacted shard {shard_id} (rewrite_clamped={rewrite_clamped}, files={files_compacted}, bytes={bytes_rewritten})"
+        )))
+    }
+
+    fn health(&self) -> Result<CliResult, String> {
+        let mut rows = Vec::with_capacity(self.anchor_addrs.len());
+        for addr in &self.anchor_addrs {
+            let h = self.db.cluster_health(addr).map_err(|e| e.to_string())?;
+            rows.push(vec![
+                addr.clone(),
+                h.node_id.to_string(),
+                h.shard_count.to_string(),
+                h.uptime_ms.to_string(),
+                h.status,
+            ]);
+        }
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "addr".to_string(),
+                "node_id".to_string(),
+                "shard_count".to_string(),
+                "uptime_ms".to_string(),
+                "status".to_string(),
+            ],
+            rows,
+        )))
+    }
+
+    fn outbox(&self, shard_id: Option<u64>) -> Result<CliResult, String> {
+        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        let filtered: Vec<ShardRouteInfo> = match shard_id {
+            Some(target) => routes
+                .into_iter()
+                .filter(|r| r.shard_id == target)
+                .collect(),
+            None => routes,
+        };
+        if shard_id.is_some() && filtered.is_empty() {
+            return Err(format!("unknown shard_id {}", shard_id.unwrap()));
+        }
+        let rows = filtered
+            .into_iter()
+            .map(|r| {
+                vec![
+                    r.shard_id.to_string(),
+                    r.group_id.to_string(),
+                    r.owner_addr,
+                    r.route_epoch.to_string(),
+                    "(untracked)".to_string(),
+                    "unavailable".to_string(),
+                ]
+            })
+            .collect();
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "shard_id".to_string(),
+                "group_id".to_string(),
+                "owner_addr".to_string(),
+                "route_epoch".to_string(),
+                "pending".to_string(),
+                "status".to_string(),
+            ],
+            rows,
+        )))
+    }
+
+    fn fsck(&self) -> Result<CliResult, String> {
+        let mut rows = Vec::new();
+        for addr in &self.anchor_addrs {
+            match self.db.cluster_health(addr) {
+                Ok(h) if h.status.eq_ignore_ascii_case("ok") => rows.push(vec![
+                    "health".to_string(),
+                    addr.clone(),
+                    "ok".to_string(),
+                    format!("node_id={} shards={}", h.node_id, h.shard_count),
+                ]),
+                Ok(h) => rows.push(vec![
+                    "health".to_string(),
+                    addr.clone(),
+                    "error".to_string(),
+                    format!("status={}", h.status),
+                ]),
+                Err(e) => rows.push(vec![
+                    "health".to_string(),
+                    addr.clone(),
+                    "error".to_string(),
+                    e.to_string(),
+                ]),
+            }
+        }
+
+        let routes = self.db.list_shards(None).map_err(|e| e.to_string())?;
+        let mut by_group: BTreeMap<u64, Vec<&ShardRouteInfo>> = BTreeMap::new();
+        for r in &routes {
+            by_group.entry(r.group_id).or_default().push(r);
+        }
+        for (group_id, mut shards) in by_group {
+            shards.sort_by(|a, b| a.low_key.cmp(&b.low_key));
+            let (status, detail) = check_cluster_shard_bounds(&shards);
+            rows.push(vec![
+                "shard_bounds".to_string(),
+                format!("group:{group_id}"),
+                status,
+                detail,
+            ]);
+        }
+        if routes.is_empty() {
+            rows.push(vec![
+                "shard_bounds".to_string(),
+                "-".to_string(),
+                "error".to_string(),
+                "no shards registered in Shard 0".to_string(),
+            ]);
+        }
+
+        Ok(CliResult::Rows(QueryTable::new(
+            vec![
+                "check".to_string(),
+                "scope".to_string(),
+                "status".to_string(),
+                "detail".to_string(),
+            ],
+            rows,
+        )))
+    }
+}
+
+fn check_cluster_shard_bounds(shards: &[&ShardRouteInfo]) -> (String, String) {
+    if shards.is_empty() {
+        return ("ok".to_string(), "empty".to_string());
+    }
+    if !shards[0].low_key.is_empty() {
+        return (
+            "error".to_string(),
+            format!("first shard {} does not start at -inf", shards[0].shard_id),
+        );
+    }
+    for pair in shards.windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        if prev.high_key.is_empty() || prev.high_key != cur.low_key {
+            return (
+                "error".to_string(),
+                format!(
+                    "gap or overlap between shard {} and shard {}",
+                    prev.shard_id, cur.shard_id
+                ),
+            );
+        }
+    }
+    let last = shards[shards.len() - 1];
+    if !last.high_key.is_empty() {
+        return (
+            "error".to_string(),
+            format!("last shard {} does not end at +inf", last.shard_id),
+        );
+    }
+    for s in shards {
+        if s.owner_addr.trim().is_empty() {
+            return (
+                "error".to_string(),
+                format!("shard {} has empty owner_addr", s.shard_id),
+            );
+        }
+    }
+    (
+        "ok".to_string(),
+        format!("{} contiguous shard(s)", shards.len()),
+    )
+}
+
+fn rows_to_query_table(rows: &[Row]) -> QueryTable {
+    let Some(first) = rows.first() else {
+        return QueryTable::default();
+    };
+    let columns = first.columns().to_vec();
+    let str_rows = rows
+        .iter()
+        .map(|r| r.values().iter().map(sql_value_to_string).collect())
+        .collect();
+    QueryTable::new(columns, str_rows)
+}
+
+fn sql_value_to_string(val: &SqlValue) -> String {
+    match val {
+        SqlValue::Null => "NULL".to_string(),
+        SqlValue::Int(i) => i.to_string(),
+        SqlValue::Real(f) => f.to_string(),
+        SqlValue::Text(s) => s.clone(),
+        SqlValue::Blob(b) => format!("0x{}", encode_hex(b)),
     }
 }
 

@@ -1,0 +1,24 @@
+[package]
+name = "morzedb-mdnode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mdnode"
+path = "src/main.rs"
+
+[dependencies]
+morzedb-proto = { path = "../proto" }
+morzedb-sql = { path = "../sql" }
+morzedb-turso-lsm = { path = "../turso-lsm" }
+morze-lsm.workspace = true
+morze-cnode-proto.workspace = true
+morze-cnode-client.workspace = true
+morze-snode-client.workspace = true
+reactor.workspace = true
+turso_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
