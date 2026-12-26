@@ -1,99 +1,160 @@
-//! Lock-free per-lane metrics counters and optional Prometheus `/metrics` endpoint.
-//!
-//! Lane threads only perform `Ordering::Relaxed` atomic increments with zero
-//! locks or allocations. The optional HTTP listener runs on a dedicated
-//! background thread and scrapes the relaxed counters on demand.
+//! Per-lane metrics counters and Prometheus `/metrics` endpoint backed by `morze-metrics`.
 
-use std::fmt::Write as _;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// Per-lane relaxed atomic counters.
-#[derive(Debug, Default)]
+use morze_logging::LogControl;
+use morze_metrics::{DebugLogsFn, MetricDef, MetricsServer, MetricsServerConfig};
+
+const IDX_OPS_TOTAL: usize = 0;
+const IDX_READS_TOTAL: usize = 1;
+const IDX_WRITES_TOTAL: usize = 2;
+const IDX_GROUP_COMMIT_BATCHES: usize = 3;
+const IDX_HOT_CACHE_HITS: usize = 4;
+const IDX_HOT_CACHE_MISSES: usize = 5;
+const IDX_SNODE_RETRIES: usize = 6;
+const IDX_OVERLOADED_TOTAL: usize = 7;
+const IDX_SPLITS_COMPLETED: usize = 8;
+const IDX_LSM_MIRROR_ERRORS: usize = 9;
+
+const COUNTER_DEFS: &[MetricDef] = &[
+    MetricDef::new(
+        "ops_total",
+        "Total filesystem metadata operations dispatched.",
+    ),
+    MetricDef::new("reads_total", "Total read metadata operations dispatched."),
+    MetricDef::new("writes_total", "Total write metadata operations enqueued."),
+    MetricDef::new(
+        "group_commit_batches",
+        "Total WAL group-commit batches submitted.",
+    ),
+    MetricDef::new(
+        "hot_cache_hits",
+        "Total hot-cache lookup and stat hits.",
+    ),
+    MetricDef::new(
+        "hot_cache_misses",
+        "Total hot-cache lookup and stat misses.",
+    ),
+    MetricDef::new(
+        "snode_retries",
+        "Total WAL batch retries on new snode segments.",
+    ),
+    MetricDef::new(
+        "overloaded_total",
+        "Total requests rejected with CODE_OVERLOADED.",
+    ),
+    MetricDef::new("splits_completed", "Total shard subtree splits completed."),
+    MetricDef::new(
+        "lsm_mirror_errors",
+        "Total LSM mirror errors encountered during WAL commit.",
+    ),
+];
+
+/// Per-lane metrics handle delegating to the shared `morze-metrics` registry.
+#[derive(Debug)]
 pub struct LaneMetrics {
-    pub ops_total: AtomicU64,
-    pub reads_total: AtomicU64,
-    pub writes_total: AtomicU64,
-    pub group_commit_batches: AtomicU64,
-    pub hot_cache_hits: AtomicU64,
-    pub hot_cache_misses: AtomicU64,
-    pub snode_retries: AtomicU64,
-    pub overloaded_total: AtomicU64,
-    pub splits_completed: AtomicU64,
-    pub lsm_mirror_errors: AtomicU64,
+    registry: Arc<morze_metrics::MetricsRegistry>,
+    lane_id: usize,
 }
 
 impl LaneMetrics {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[inline]
     pub fn inc_ops(&self) {
-        self.ops_total.fetch_add(1, Ordering::Relaxed);
+        self.registry.inc_counter_atomic(self.lane_id, IDX_OPS_TOTAL);
     }
 
     #[inline]
     pub fn inc_reads(&self) {
-        self.reads_total.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_READS_TOTAL);
     }
 
     #[inline]
     pub fn inc_writes(&self) {
-        self.writes_total.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_WRITES_TOTAL);
     }
 
     #[inline]
     pub fn inc_group_commit_batches(&self) {
-        self.group_commit_batches.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_GROUP_COMMIT_BATCHES);
     }
 
     #[inline]
     pub fn inc_hot_cache_hits(&self) {
-        self.hot_cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_HOT_CACHE_HITS);
     }
 
     #[inline]
     pub fn inc_hot_cache_misses(&self) {
-        self.hot_cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_HOT_CACHE_MISSES);
     }
 
     #[inline]
     pub fn inc_snode_retries(&self) {
-        self.snode_retries.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_SNODE_RETRIES);
     }
 
     #[inline]
     pub fn inc_overloaded(&self) {
-        self.overloaded_total.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_OVERLOADED_TOTAL);
     }
 
     #[inline]
     pub fn inc_splits_completed(&self) {
-        self.splits_completed.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_SPLITS_COMPLETED);
+    }
+
+    #[inline]
+    pub fn splits_completed(&self) -> u64 {
+        self.registry
+            .load_counter(self.lane_id, IDX_SPLITS_COMPLETED)
     }
 
     #[inline]
     pub fn inc_lsm_mirror_errors(&self) {
-        self.lsm_mirror_errors.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_LSM_MIRROR_ERRORS);
     }
 }
 
-/// Shared registry holding one [`LaneMetrics`] per lane thread.
+/// Shared registry holding `lfsnode` metrics backed by `morze-metrics`.
 #[derive(Debug)]
 pub struct MetricsRegistry {
+    inner: Arc<morze_metrics::MetricsRegistry>,
     lanes: Vec<Arc<LaneMetrics>>,
 }
 
 impl MetricsRegistry {
     pub fn new(num_lanes: usize) -> Self {
         let count = num_lanes.max(1);
-        let lanes = (0..count).map(|_| Arc::new(LaneMetrics::new())).collect();
-        Self { lanes }
+        let inner = Arc::new(morze_metrics::MetricsRegistry::new(
+            "lfsnode",
+            COUNTER_DEFS,
+            &[],
+            &[],
+            count,
+        ));
+        let lanes = (0..count)
+            .map(|lane_id| {
+                Arc::new(LaneMetrics {
+                    registry: Arc::clone(&inner),
+                    lane_id,
+                })
+            })
+            .collect();
+        Self { inner, lanes }
     }
 
     pub fn lane(&self, lane_id: usize) -> Arc<LaneMetrics> {
@@ -101,145 +162,52 @@ impl MetricsRegistry {
     }
 
     pub fn lane_count(&self) -> usize {
-        self.lanes.len()
+        self.inner.lane_count()
+    }
+
+    /// Expose the underlying `morze-metrics` registry.
+    pub fn inner(&self) -> &Arc<morze_metrics::MetricsRegistry> {
+        &self.inner
     }
 
     /// Render all lane counters in Prometheus text exposition format.
     pub fn render_prometheus(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        self.write_counter(
-            &mut out,
-            "lfsnode_ops_total",
-            "Total filesystem metadata operations dispatched.",
-            |m| m.ops_total.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_reads_total",
-            "Total read metadata operations dispatched.",
-            |m| m.reads_total.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_writes_total",
-            "Total write metadata operations enqueued.",
-            |m| m.writes_total.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_group_commit_batches",
-            "Total WAL group-commit batches submitted.",
-            |m| m.group_commit_batches.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_hot_cache_hits",
-            "Total hot-cache lookup and stat hits.",
-            |m| m.hot_cache_hits.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_hot_cache_misses",
-            "Total hot-cache lookup and stat misses.",
-            |m| m.hot_cache_misses.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_snode_retries",
-            "Total WAL batch retries on new snode segments.",
-            |m| m.snode_retries.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_overloaded_total",
-            "Total requests rejected with CODE_OVERLOADED.",
-            |m| m.overloaded_total.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_splits_completed",
-            "Total shard subtree splits completed.",
-            |m| m.splits_completed.load(Ordering::Relaxed),
-        );
-        self.write_counter(
-            &mut out,
-            "lfsnode_lsm_mirror_errors",
-            "Total LSM mirror errors encountered during WAL commit.",
-            |m| m.lsm_mirror_errors.load(Ordering::Relaxed),
-        );
-        out
-    }
-
-    fn write_counter<F>(&self, out: &mut String, name: &str, help: &str, get: F)
-    where
-        F: Fn(&LaneMetrics) -> u64,
-    {
-        let _ = writeln!(out, "# HELP {name} {help}");
-        let _ = writeln!(out, "# TYPE {name} counter");
-        for (lane_id, m) in self.lanes.iter().enumerate() {
-            let val = get(m);
-            let _ = writeln!(out, "{name}{{lane=\"{lane_id}\"}} {val}");
-        }
+        self.inner.render_prometheus(true)
     }
 }
 
-fn handle_http_conn(mut stream: TcpStream, registry: &MetricsRegistry) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let mut buf = [0u8; 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("");
-
-    let (status, content_type, body) = if path == "/metrics" || path.starts_with("/metrics?") {
-        (
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            registry.render_prometheus(),
-        )
-    } else {
-        ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_string())
-    };
-
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-}
-
-/// Spawn a minimal non-blocking HTTP `/metrics` listener thread.
+/// Spawn a `morze-metrics` HTTP `/metrics` listener that stops when `stop` becomes true.
 pub fn spawn_metrics_http(
     bind: SocketAddr,
     registry: Arc<MetricsRegistry>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<(SocketAddr, JoinHandle<()>)> {
-    let listener = TcpListener::bind(bind)?;
-    listener.set_nonblocking(true)?;
-    let local_addr = listener.local_addr()?;
+    spawn_metrics_http_with_options(bind, registry, stop, true, None, None)
+}
+
+/// Spawn a `morze-metrics` HTTP listener with explicit per-lane default and logging hooks.
+pub fn spawn_metrics_http_with_options(
+    bind: SocketAddr,
+    registry: Arc<MetricsRegistry>,
+    stop: Arc<AtomicBool>,
+    default_per_lane: bool,
+    log_control: Option<Arc<LogControl>>,
+    debug_logs_fn: Option<DebugLogsFn>,
+) -> io::Result<(SocketAddr, JoinHandle<()>)> {
+    let mut cfg = MetricsServerConfig::new(bind);
+    cfg.default_per_lane = default_per_lane;
+    cfg.log_control = log_control;
+    cfg.debug_logs_fn = debug_logs_fn;
+    let mut server = MetricsServer::start(Arc::clone(registry.inner()), cfg)?;
+    let local_addr = server.local_addr();
 
     let join = thread::Builder::new()
         .name("lfsnode-metrics".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        handle_http_conn(stream, &registry);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
+                thread::sleep(Duration::from_millis(25));
             }
+            server.shutdown();
         })?;
 
     Ok((local_addr, join))

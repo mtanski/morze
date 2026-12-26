@@ -24,7 +24,7 @@ pub use engine::Engine;
 pub use executor::{Executor, ExecutorPoll, PollTask, TaskStatus};
 pub use fiber::{
     Fiber, FiberApi, FiberBody, FiberOp, FiberResult, FiberRpcError, FiberStatus, FiberStop,
-    RpcReply,
+    GenericFiber, GenericFiberApi, GenericFiberStatus, RpcReply, WaitQueue,
 };
 pub use runtime::{now_us, pin_current_thread, pin_next_thread, Reactor};
 pub use trace::{Ev, Rec, TraceRing};

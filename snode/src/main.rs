@@ -34,6 +34,10 @@ use std::sync::{Arc, OnceLock};
 use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use diskio::device::IoCounters;
 use diskio::{FlushPolicy, IoMode};
+use morze_logging::{
+    LaneLogger, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE,
+};
+use morze_metrics::{MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
 use serde::Serialize;
 use shinkansen::bearer::{
     raise_memlock, AfXdpBearer, BatchIoUring, Bearer, Capabilities, OwnedRecv, RecycleQueue,
@@ -203,6 +207,151 @@ struct Cli {
     /// Optional RDMA GID index for RoCEv2/IB endpoint selection
     #[arg(long)]
     rdma_gid_index: Option<u8>,
+
+    /// Optional HTTP bind address for Prometheus `/metrics`.
+    #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
+
+    /// Emit per-lane Prometheus series by default on `/metrics`.
+    #[arg(long, default_value_t = false)]
+    metrics_per_lane: bool,
+
+    /// Structured log level: off, error, warn, info, debug, or trace.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+
+    /// Optional log file path (defaults to stderr).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+}
+
+const SNODE_GAUGE_DEFS: &[MetricDef] = &[
+    MetricDef::new("ready", "Whether the snode server is ready (1 or 0)."),
+    MetricDef::new("uptime_s", "Server uptime in seconds."),
+    MetricDef::new("lanes", "Number of active lane threads."),
+];
+const SNODE_GAUGE_READY: usize = 0;
+const SNODE_GAUGE_UPTIME_S: usize = 1;
+const SNODE_GAUGE_LANES: usize = 2;
+
+struct Observability {
+    registry: Arc<MetricsRegistry>,
+    metrics_server: Option<MetricsServer>,
+    lifecycle_log: Option<LaneLogger>,
+    logger: Option<Arc<LoggerSystem>>,
+    started: std::time::Instant,
+    node_id: u64,
+}
+
+impl Observability {
+    fn start(
+        metrics_bind: Option<SocketAddr>,
+        metrics_per_lane: bool,
+        log_level: &str,
+        log_file: Option<PathBuf>,
+        num_lanes: usize,
+        node_id: u64,
+    ) -> Result<Self, String> {
+        let parsed_level = LogLevel::parse_level(log_level).ok_or_else(|| {
+            format!("invalid --log-level {log_level:?}: expected off|error|warn|info|debug|trace")
+        })?;
+        let log_output = match log_file {
+            Some(path) => LogOutput::File(path),
+            None => LogOutput::Stderr,
+        };
+        let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
+            num_lanes: 1,
+            level: parsed_level,
+            output: log_output,
+            ..LoggerConfig::default()
+        })
+        .map_err(|e| format!("failed to start logger: {e}"))?;
+        let logger = Arc::new(logger_sys);
+        let lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
+
+        let registry = Arc::new(MetricsRegistry::new(
+            "snode",
+            &[],
+            SNODE_GAUGE_DEFS,
+            &[],
+            num_lanes.max(1),
+        ));
+        let metrics_server = if let Some(mbind) = metrics_bind {
+            let log_for_dump = Arc::clone(&logger);
+            let mut mcfg = MetricsServerConfig::new(mbind);
+            mcfg.default_per_lane = metrics_per_lane;
+            mcfg.log_control = Some(logger.control());
+            mcfg.debug_logs_fn = Some(Arc::new(move |limit: usize, format: LogFormat| {
+                log_for_dump.dump_flight_recorder(limit, format)
+            }));
+            let srv = MetricsServer::start(Arc::clone(&registry), mcfg)
+                .map_err(|e| format!("failed to start metrics server on {mbind}: {e}"))?;
+            Some(srv)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            registry,
+            metrics_server,
+            lifecycle_log: Some(lifecycle_log),
+            logger: Some(logger),
+            started: std::time::Instant::now(),
+            node_id,
+        })
+    }
+
+    fn mark_ready(&mut self, lanes: usize, msg: &str) {
+        self.registry.store_gauge(0, SNODE_GAUGE_READY, 1);
+        self.registry
+            .store_gauge(0, SNODE_GAUGE_LANES, lanes as u64);
+        self.registry
+            .store_gauge(0, SNODE_GAUGE_UPTIME_S, self.started.elapsed().as_secs());
+        self.registry.set_ready(true);
+        if let Some(log) = self.lifecycle_log.as_mut() {
+            log.info(
+                now_ms().saturating_mul(1000),
+                TAG_LIFECYCLE,
+                0,
+                0,
+                self.node_id as i64,
+                0,
+                msg,
+            );
+        }
+    }
+
+    fn update_uptime(&self) {
+        self.registry
+            .store_gauge(0, SNODE_GAUGE_UPTIME_S, self.started.elapsed().as_secs());
+    }
+
+    fn shutdown(&mut self, msg: &str) {
+        self.registry.set_ready(false);
+        self.registry.store_gauge(0, SNODE_GAUGE_READY, 0);
+        self.registry
+            .store_gauge(0, SNODE_GAUGE_UPTIME_S, self.started.elapsed().as_secs());
+        if let Some(log) = self.lifecycle_log.as_mut() {
+            log.info(
+                now_ms().saturating_mul(1000),
+                TAG_LIFECYCLE,
+                0,
+                0,
+                self.node_id as i64,
+                0,
+                msg,
+            );
+        }
+        self.lifecycle_log.take();
+        if let Some(mut msrv) = self.metrics_server.take() {
+            msrv.shutdown();
+        }
+        if let Some(logger) = self.logger.take() {
+            if let Ok(mut sys) = Arc::try_unwrap(logger) {
+                sys.shutdown();
+            }
+        }
+    }
 }
 
 fn validate_lanes(lanes: usize) -> Result<(), String> {
@@ -975,6 +1124,25 @@ fn main() {
         eprintln!("{}", Cli::command().render_usage());
         std::process::exit(2);
     }
+    let obs_num_lanes = if cli.extent_device.is_some() || (cli.mem && cli.lanes > 1) {
+        cli.lanes
+    } else {
+        1
+    };
+    let mut obs = match Observability::start(
+        cli.metrics_bind,
+        cli.metrics_per_lane,
+        &cli.log_level,
+        cli.log_file.clone(),
+        obs_num_lanes,
+        cli.node_id,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("snode: {e}");
+            std::process::exit(2);
+        }
+    };
     let flush_policy = match cli.device_flush {
         DeviceFlushArg::Delayed => FlushPolicy::Delayed {
             max_ms: cli.delayed_sync_ms,
@@ -1288,6 +1456,7 @@ fn main() {
             BearerKind::Udp => "udp",
             BearerKind::AfXdp => "afxdp",
         };
+        obs.mark_ready(k, "snode multi-lane started");
         println!(
             "ready {{\"bind\":\"{bound}\",\"port\":{},\"bearer\":\"{bearer_name}\",\"backend\":\"{backend_name}\",\"lanes\":{k},\"mtu\":{mtu},\"pid\":{}}}",
             bound.port(),
@@ -1327,6 +1496,7 @@ fn main() {
         }
 
         while !stop.load(Ordering::Relaxed) {
+            obs.update_uptime();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut failed = false;
@@ -1355,6 +1525,7 @@ fn main() {
         }
         drop(shutdown_fses);
         drop(mgr_opt);
+        obs.shutdown("snode multi-lane stopped");
         if failed {
             std::process::exit(1);
         }
@@ -1450,6 +1621,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        obs.mark_ready(1, "snode shared-hdd started");
         println!(
             "ready {{\"bind\":\"{bound}\",\"backend\":\"shared_hdd\",\"drives\":{},\"lanes\":1,\"map_epoch\":{},\"pid\":{}}}",
             paths.len(),
@@ -1458,6 +1630,7 @@ fn main() {
         );
         let _ = std::io::stdout().flush();
         while !stop.load(Ordering::Relaxed) {
+            obs.update_uptime();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let mut failed = false;
@@ -1474,6 +1647,7 @@ fn main() {
             failed = true;
         }
         drop(shutdown_fs);
+        obs.shutdown("snode shared-hdd stopped");
         if failed {
             std::process::exit(1);
         }
@@ -1747,6 +1921,7 @@ fn main() {
 
     // Ready line, flushed explicitly: stdout is block-buffered on a
     // pipe and the orchestrator must see this before it signals.
+    obs.mark_ready(1, "snode started");
     println!(
         "{}",
         ready_line(
@@ -1881,6 +2056,7 @@ fn main() {
         Ok(()) => {
             emit_stats_line(&*backend.fs, backend.kind, ring_mode, counters_at_start, started, stalls, lane_busy_ns, lane_idle_ns, lane_rounds_work, lane_rounds_idle, lane_rx_errors, lane_tx_failed, &io_enters);
             drop(backend);
+            obs.shutdown("snode stopped");
             eprintln!("stopped");
         }
         Err(e) => {
@@ -1888,6 +2064,7 @@ fn main() {
             // durability barrier failed.
             emit_stats_line(&*backend.fs, backend.kind, ring_mode, counters_at_start, started, stalls, lane_busy_ns, lane_idle_ns, lane_rounds_work, lane_rounds_idle, lane_rx_errors, lane_tx_failed, &io_enters);
             drop(backend);
+            obs.shutdown("snode stopped with flush error");
             eprintln!("snode: shutdown flush/sync failed: {e}");
             std::process::exit(1);
         }

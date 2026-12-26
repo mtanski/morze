@@ -16,7 +16,9 @@ _LFSNODE_FEATURES = select({
 
 _LFSNODE_DEPS = [
     "//blocks/log",
+    "//blocks/logging",
     "//blocks/lsm",
+    "//blocks/metrics",
     "//client/cnode",
     "//client/snode",
     "//proto/cnode",

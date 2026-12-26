@@ -11,6 +11,7 @@ use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -19,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cnode::map::ClusterMap;
 use cnode::wire::Anchor;
 use cnode::{ChunkId, CnodeCommand, KvOp, PoolId};
+use morze_logging::{
+    LaneLogger, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE,
+};
 use morze_lsm::LsmManifest;
 use morze_snode_client::{
     AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome, SnodeClientError,
@@ -37,7 +41,7 @@ use crate::lsm_shard::{
     request_shard_id, select_child_shard_for_least_loaded_lane, LsmShard, ReplyTarget,
 };
 use crate::lsm_store::{LsmMetadataStore, LsmStoreConfig};
-use crate::metrics::{spawn_metrics_http, LaneMetrics, MetricsRegistry};
+use crate::metrics::{spawn_metrics_http_with_options, LaneMetrics, MetricsRegistry};
 use crate::model::FsError;
 use crate::shard::ShardEngine;
 use crate::shard_table::{self, FsShardId, InodeId};
@@ -173,6 +177,9 @@ pub struct LfsConfig {
     pub auto_split: bool,
     pub wal_checkpoint_bytes: u64,
     pub metrics_bind: Option<SocketAddr>,
+    pub metrics_per_lane: bool,
+    pub log_level: LogLevel,
+    pub log_file: Option<PathBuf>,
     #[cfg(feature = "rdma")]
     pub rdma_dev: Option<String>,
 }
@@ -191,6 +198,9 @@ impl LfsConfig {
             auto_split: false,
             wal_checkpoint_bytes: DEFAULT_WAL_CHECKPOINT_BYTES,
             metrics_bind: None,
+            metrics_per_lane: false,
+            log_level: LogLevel::Info,
+            log_file: None,
             #[cfg(feature = "rdma")]
             rdma_dev: None,
         }
@@ -230,10 +240,26 @@ impl LfsConfig {
         self.metrics_bind = Some(addr);
         self
     }
+
+    pub fn with_metrics_per_lane(mut self, per_lane: bool) -> Self {
+        self.metrics_per_lane = per_lane;
+        self
+    }
+
+    pub fn with_log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = level;
+        self
+    }
+
+    pub fn with_log_file(mut self, path: Option<PathBuf>) -> Self {
+        self.log_file = path;
+        self
+    }
 }
 
 /// Handle to a running multi-lane [`LfsServer`].
 pub struct LfsHandle {
+    id: u64,
     lane_addrs: Vec<SocketAddr>,
     metrics_addr: Option<SocketAddr>,
     metrics: Arc<MetricsRegistry>,
@@ -241,6 +267,8 @@ pub struct LfsHandle {
     joins: Vec<JoinHandle<()>>,
     ctrl_join: Option<JoinHandle<()>>,
     metrics_join: Option<JoinHandle<()>>,
+    lifecycle_log: Option<LaneLogger>,
+    logger: Option<Arc<LoggerSystem>>,
 }
 
 impl LfsHandle {
@@ -269,7 +297,19 @@ impl LfsHandle {
     }
 
     pub fn join(&mut self) {
+        self.metrics.inner().set_ready(false);
         self.stop();
+        if let Some(log) = self.lifecycle_log.as_mut() {
+            log.info(
+                now_ms().saturating_mul(1000),
+                TAG_LIFECYCLE,
+                0,
+                0,
+                self.id as i64,
+                0,
+                "lfsnode stopping",
+            );
+        }
         for handle in self.joins.drain(..) {
             let _ = handle.join();
         }
@@ -278,6 +318,12 @@ impl LfsHandle {
         }
         if let Some(metrics) = self.metrics_join.take() {
             let _ = metrics.join();
+        }
+        self.lifecycle_log.take();
+        if let Some(logger) = self.logger.take() {
+            if let Ok(mut sys) = Arc::try_unwrap(logger) {
+                sys.shutdown();
+            }
         }
     }
 }
@@ -2046,9 +2092,34 @@ impl LfsServer {
             })?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let log_output = match config.log_file.clone() {
+            Some(path) => LogOutput::File(path),
+            None => LogOutput::Stderr,
+        };
+        let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
+            num_lanes: 1,
+            level: config.log_level,
+            output: log_output,
+            ..LoggerConfig::default()
+        })?;
+        let logger = Arc::new(logger_sys);
+        let mut lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
+
         let metrics = Arc::new(MetricsRegistry::new(num_lanes));
         let (metrics_addr, metrics_join) = if let Some(bind) = config.metrics_bind {
-            let (addr, jh) = spawn_metrics_http(bind, Arc::clone(&metrics), Arc::clone(&stop))?;
+            let log_control = Some(logger.control());
+            let log_for_dump = Arc::clone(&logger);
+            let debug_logs_fn = Arc::new(move |limit: usize, format: LogFormat| {
+                log_for_dump.dump_flight_recorder(limit, format)
+            });
+            let (addr, jh) = spawn_metrics_http_with_options(
+                bind,
+                Arc::clone(&metrics),
+                Arc::clone(&stop),
+                config.metrics_per_lane,
+                log_control,
+                Some(debug_logs_fn),
+            )?;
             (Some(addr), Some(jh))
         } else {
             (None, None)
@@ -2135,7 +2206,19 @@ impl LfsServer {
             joins.push(join);
         }
 
+        metrics.inner().set_ready(true);
+        lifecycle_log.info(
+            now_ms().saturating_mul(1000),
+            TAG_LIFECYCLE,
+            0,
+            0,
+            config.id as i64,
+            0,
+            "lfsnode started",
+        );
+
         Ok(LfsHandle {
+            id: config.id,
             lane_addrs,
             metrics_addr,
             metrics,
@@ -2143,6 +2226,8 @@ impl LfsServer {
             joins,
             ctrl_join: Some(ctrl_join),
             metrics_join,
+            lifecycle_log: Some(lifecycle_log),
+            logger: Some(logger),
         })
     }
 

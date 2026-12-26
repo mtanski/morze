@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use cnode::wire::{Anchor, AnchorPeer};
 use lfsnode::{LfsConfig, LfsServer};
+use morze_logging::LogLevel;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +54,18 @@ struct Cli {
     /// Optional HTTP bind address for Prometheus `/metrics`.
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
+
+    /// Emit per-lane Prometheus series by default on `/metrics`.
+    #[arg(long, default_value_t = false)]
+    metrics_per_lane: bool,
+
+    /// Structured log level: off, error, warn, info, debug, or trace.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+
+    /// Optional log file path (defaults to stderr).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 
     /// Optional RDMA device name for snode data-plane operations (requires `--features rdma`).
     #[arg(long)]
@@ -105,6 +118,17 @@ fn main() {
         std::process::exit(2);
     }
 
+    let log_level = match LogLevel::parse_level(&cli.log_level) {
+        Some(lvl) => lvl,
+        None => {
+            eprintln!(
+                "error: invalid --log-level {:?}: expected off|error|warn|info|debug|trace",
+                cli.log_level
+            );
+            std::process::exit(2);
+        }
+    };
+
     let config = LfsConfig {
         id: cli.id,
         anchor,
@@ -117,6 +141,9 @@ fn main() {
         auto_split: cli.auto_split,
         wal_checkpoint_bytes: lfsnode::server::DEFAULT_WAL_CHECKPOINT_BYTES,
         metrics_bind: cli.metrics_bind,
+        metrics_per_lane: cli.metrics_per_lane,
+        log_level,
+        log_file: cli.log_file,
         #[cfg(feature = "rdma")]
         rdma_dev: cli.rdma_dev,
     };

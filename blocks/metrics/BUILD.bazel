@@ -1,0 +1,30 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "metrics",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_metrics",
+    deps = [
+        "//blocks/http",
+        "//blocks/logging",
+    ],
+)
+
+rust_test(
+    name = "morze_metrics_unit_test",
+    crate = ":metrics",
+)
+
+rust_test(
+    name = "metrics_tests",
+    srcs = ["tests/metrics_tests.rs"],
+    deps = [
+        ":metrics",
+        "//blocks/http",
+        "//blocks/logging",
+    ],
+)

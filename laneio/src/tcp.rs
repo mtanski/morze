@@ -1,0 +1,294 @@
+//! `io_uring` `SO_REUSEPORT` TCP completion source tagged with
+//! [`DOMAIN_TCP`].
+//!
+//! Follows `laneio`'s single-writer discipline: no `Mutex` or
+//! `RwLock` sits on the lane hot path. All SQEs are pushed via the
+//! shared `Arc<Ring>` with `user_data = tag(DOMAIN_TCP) | (token &
+//! TCP_TOKEN_MASK)`.
+
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+
+use io_uring::{opcode, types};
+
+use crate::domains::{domain_of, tag, DOMAIN_TCP};
+use crate::enters;
+use crate::fixed_bufs::FixedReadPool;
+use crate::{Ring, Source};
+
+/// Low 48 bits of `user_data` available for caller tokens.
+pub const TCP_TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Encode a caller token into a `DOMAIN_TCP`-tagged `user_data`.
+#[inline]
+pub const fn encode_user_data(token: u64) -> u64 {
+    tag(DOMAIN_TCP) | (token & TCP_TOKEN_MASK)
+}
+
+/// Decode a `DOMAIN_TCP`-tagged `user_data` into its 48-bit token.
+/// Returns `None` if the top 16 bits do not match `DOMAIN_TCP`.
+#[inline]
+pub fn decode_user_data(user_data: u64) -> Option<u64> {
+    if domain_of(user_data) == DOMAIN_TCP {
+        Some(user_data & TCP_TOKEN_MASK)
+    } else {
+        None
+    }
+}
+
+/// Decoded completion entry for a TCP SQE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpCompletion {
+    pub token: u64,
+    pub result: i32,
+}
+
+/// `io_uring` TCP completion source backed by a shared lane `Ring`.
+pub struct TcpSource {
+    ring: Arc<Ring>,
+    /// Reusable buffer for draining raw `(user_data, result)` pairs
+    /// without allocating per round.
+    scratch: Vec<(u64, i32)>,
+}
+
+impl TcpSource {
+    /// Create a new `TcpSource` attached to `ring`.
+    pub fn new(ring: Arc<Ring>) -> Self {
+        Self {
+            ring,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The backing lane ring.
+    pub fn ring(&self) -> &Arc<Ring> {
+        &self.ring
+    }
+
+    /// Bind and listen on `addr` with `SO_REUSEADDR`, `SO_REUSEPORT`,
+    /// `SOCK_NONBLOCK`, and `SOCK_CLOEXEC`.
+    pub fn bind_reuseport(addr: SocketAddr, backlog: i32) -> io::Result<OwnedFd> {
+        let domain = match addr {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        let fd = unsafe {
+            libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::IPPROTO_TCP,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Wrap immediately so any subsequent error closes the fd.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let one: libc::c_int = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let bind_rc = match addr {
+            SocketAddr::V4(v4) => {
+                let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                sa.sin_family = libc::AF_INET as libc::sa_family_t;
+                sa.sin_port = v4.port().to_be();
+                sa.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                unsafe {
+                    libc::bind(
+                        fd,
+                        (&sa as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_port = v6.port().to_be();
+                sa.sin6_flowinfo = v6.flowinfo();
+                sa.sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
+                sa.sin6_scope_id = v6.scope_id();
+                unsafe {
+                    libc::bind(
+                        fd,
+                        (&sa as *const libc::sockaddr_in6).cast(),
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+            }
+        };
+        if bind_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let listen_rc = unsafe { libc::listen(fd, backlog) };
+        if listen_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(owned)
+    }
+
+    /// Queue an `accept4` SQE on `listen_fd` with `SOCK_NONBLOCK |
+    /// SOCK_CLOEXEC`. Returns `false` if the SQ is full.
+    pub fn queue_accept(&mut self, listen_fd: RawFd, token: u64) -> bool {
+        let entry = opcode::Accept::new(
+            types::Fd(listen_fd),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+        .flags(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+        .build()
+        .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
+    /// Queue a `recv` SQE on `fd` writing into `[buf_ptr, buf_ptr + len)`.
+    ///
+    /// Returns `false` if the SQ is full.
+    ///
+    /// # Safety
+    ///
+    /// - `buf_ptr` must be valid for writes of `len` bytes and remain
+    ///   allocated, unmoved, and exclusively writable (no aliasing
+    ///   references) until the corresponding completion arrives (or the
+    ///   ring is dropped after canceling/reaping the op).
+    /// - `buf_ptr` must be properly aligned for `u8` (trivially true
+    ///   for non-null pointers) and must not be freed while the SQE is
+    ///   in flight in the kernel.
+    pub unsafe fn queue_recv(&mut self, fd: RawFd, buf_ptr: *mut u8, len: u32, token: u64) -> bool {
+        let entry = opcode::Recv::new(types::Fd(fd), buf_ptr, len)
+            .build()
+            .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
+    /// Queue a `send` SQE on `fd` reading from `[buf_ptr, buf_ptr + len)`
+    /// with `MSG_NOSIGNAL` so peer disconnects return `EPIPE` instead of
+    /// raising `SIGPIPE`.
+    ///
+    /// Returns `false` if the SQ is full.
+    ///
+    /// # Safety
+    ///
+    /// - `buf_ptr` must be valid for reads of `len` bytes and remain
+    ///   allocated, unmoved, and immutable (no concurrent writes/aliasing
+    ///   `&mut`) until the corresponding completion arrives (or the ring
+    ///   is dropped after canceling/reaping the op).
+    /// - `buf_ptr` must be properly aligned for `u8` (trivially true
+    ///   for non-null pointers) and must not be freed while the SQE is
+    ///   in flight in the kernel.
+    pub unsafe fn queue_send(
+        &mut self,
+        fd: RawFd,
+        buf_ptr: *const u8,
+        len: u32,
+        token: u64,
+    ) -> bool {
+        let entry = opcode::Send::new(types::Fd(fd), buf_ptr, len)
+            .flags(libc::MSG_NOSIGNAL)
+            .build()
+            .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
+    /// Queue a `close` SQE on `fd`. Returns `false` if the SQ is full.
+    ///
+    /// Callers holding an `OwnedFd` must call `into_raw_fd()` before
+    /// queuing the close to avoid a double-close when the `OwnedFd`
+    /// drops.
+    pub fn queue_close(&mut self, fd: RawFd, token: u64) -> bool {
+        let entry = opcode::Close::new(types::Fd(fd))
+            .build()
+            .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
+    /// Drain all parked `DOMAIN_TCP` completions from the lane ring
+    /// into `out`, decoding each `user_data` into its 48-bit token.
+    pub fn drain_completions(&mut self, out: &mut Vec<TcpCompletion>) {
+        self.scratch.clear();
+        self.ring.take(DOMAIN_TCP, &mut self.scratch);
+        out.extend(self.scratch.drain(..).map(|(ud, result)| TcpCompletion {
+            token: ud & TCP_TOKEN_MASK,
+            result,
+        }));
+    }
+}
+
+impl Source for TcpSource {
+    fn domain(&self) -> u16 {
+        DOMAIN_TCP
+    }
+
+    fn push_sqe(&self, entry: io_uring::squeue::Entry) -> bool {
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
+    fn push_sqes(&self, entries: &mut Vec<io_uring::squeue::Entry>) -> usize {
+        self.ring.push_many_for(DOMAIN_TCP, entries)
+    }
+
+    fn submit(&self) -> io::Result<usize> {
+        self.ring.submit_at(enters::LANE_ROUND_SUBMIT)
+    }
+
+    fn take_completions(&self, out: &mut Vec<(u64, i32)>) {
+        self.ring.take(DOMAIN_TCP, out)
+    }
+
+    fn has_work(&self) -> bool {
+        self.ring.pending(DOMAIN_TCP)
+    }
+
+    fn has_queued(&self) -> bool {
+        self.ring.queued_of(DOMAIN_TCP) > 0 || self.ring.pending(DOMAIN_TCP)
+    }
+
+    fn enters_json(&self) -> Option<String> {
+        Some(enters::json(&self.ring.enters_snapshot()))
+    }
+
+    fn read_buf_pool(&self) -> Option<Arc<FixedReadPool>> {
+        self.ring.read_buf_pool()
+    }
+
+    fn ensure_read_buf_pool(&self, slots: usize, slot_size: usize) -> Option<Arc<FixedReadPool>> {
+        self.ring.ensure_read_buf_pool(slots, slot_size)
+    }
+
+    fn ensure_tiered_read_buf_pool(&self, max_mib: usize) -> Option<Arc<FixedReadPool>> {
+        self.ring.ensure_tiered_read_buf_pool(max_mib)
+    }
+}

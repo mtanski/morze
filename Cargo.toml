@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "blocks/auth",
     "blocks/ec",
+    "blocks/http",
     "blocks/log",
+    "blocks/logging",
     "blocks/lsm",
     "blocks/mdb",
+    "blocks/metrics",
     "blocks/placement",
     "blocks/rdma",
     "client/cnode",

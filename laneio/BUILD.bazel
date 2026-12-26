@@ -8,12 +8,24 @@ rust_library(
     name = "laneio",
     srcs = glob(["src/**/*.rs"]),
     deps = [
+        "//reactor",
         "@crates//:io-uring",
         "@crates//:libc",
+        "@crates//:rtrb",
     ],
 )
 
 rust_test(
     name = "laneio_unit_test",
     crate = ":laneio",
+)
+
+rust_test(
+    name = "tcp_and_runtime_test",
+    srcs = ["tests/tcp_and_runtime.rs"],
+    deps = [
+        ":laneio",
+        "@crates//:io-uring",
+        "@crates//:libc",
+    ],
 )

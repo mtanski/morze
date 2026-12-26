@@ -23,6 +23,8 @@ _RNODE_TEST_ALIASES = {
 _RNODE_DEPS = [
     ":repair_capnp",
     "//blocks/ec",
+    "//blocks/logging",
+    "//blocks/metrics",
     "//blocks/placement",
     "//client/cnode",
     "//client/snode",

@@ -1,0 +1,23 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "auth",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "morze_auth",
+    deps = [],
+)
+
+rust_test(
+    name = "morze_auth_unit_test",
+    crate = ":auth",
+)
+
+rust_test(
+    name = "auth_tests",
+    srcs = ["tests/auth_tests.rs"],
+    deps = [":auth"],
+)

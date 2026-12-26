@@ -18,6 +18,10 @@ pub const DOMAIN_NETWORK: u16 = 0x4E53;
 /// into every SQE it submits through a lane ring it does not own).
 pub const DOMAIN_DEVICE: u16 = 0x4456;
 
+/// "TC": the TCP socket domain (`TcpSource` stamps this into every
+/// SQE it submits through a lane ring).
+pub const DOMAIN_TCP: u16 = 0x5443;
+
 /// Stamp `domain` into the TOP 16 bits of a `user_data` value: the
 /// low 48 bits stay the domain's own token space.
 #[inline]

@@ -20,6 +20,8 @@ diskio = { path = "../diskio" }
 # (compile-time tie with the bearer's shared ring; see the
 # `device_ring_reserve_mirrors_the_store_ring_depth` test).
 laneio = { path = "../laneio" }
+morze-logging = { path = "../blocks/logging" }
+morze-metrics = { path = "../blocks/metrics" }
 morze-rdma = { path = "../blocks/rdma", optional = true }
 tikv-jemallocator = "0.6"
 

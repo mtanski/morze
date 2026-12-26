@@ -1,0 +1,10 @@
+[package]
+name = "morze-metrics"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Shared-nothing per-lane metrics registry and Prometheus/debug HTTP server"
+
+[dependencies]
+morze-http = { path = "../http" }
+morze-logging = { path = "../logging" }

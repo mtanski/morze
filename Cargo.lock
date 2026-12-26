@@ -305,6 +305,8 @@ dependencies = [
  "clap",
  "diskio",
  "morze-cnode-proto",
+ "morze-logging",
+ "morze-metrics",
  "morze-placement",
  "prost",
  "raft",
@@ -745,6 +747,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -846,6 +854,8 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
+ "reactor",
+ "rtrb",
 ]
 
 [[package]]
@@ -866,7 +876,9 @@ dependencies = [
  "morze-cnode-proto",
  "morze-lfs-proto",
  "morze-log",
+ "morze-logging",
  "morze-lsm",
+ "morze-metrics",
  "morze-snode-client",
  "reactor",
  "rtrb",
@@ -991,6 +1003,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-auth"
+version = "0.1.0"
+
+[[package]]
 name = "morze-client-core"
 version = "0.1.0"
 dependencies = [
@@ -1096,6 +1112,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-http"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+]
+
+[[package]]
 name = "morze-lfs-proto"
 version = "0.1.0"
 dependencies = [
@@ -1123,6 +1146,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "morze-logging"
+version = "0.1.0"
+dependencies = [
+ "rtrb",
+]
+
+[[package]]
 name = "morze-lsm"
 version = "0.1.0"
 dependencies = [
@@ -1136,6 +1166,14 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "rustc-hash 2.1.5",
+]
+
+[[package]]
+name = "morze-metrics"
+version = "0.1.0"
+dependencies = [
+ "morze-http",
+ "morze-logging",
 ]
 
 [[package]]
@@ -1748,6 +1786,8 @@ dependencies = [
  "morze-cnode-client",
  "morze-cnode-proto",
  "morze-ec",
+ "morze-logging",
+ "morze-metrics",
  "morze-placement",
  "morze-snode-client",
  "serde",
@@ -1980,6 +2020,8 @@ dependencies = [
  "libc",
  "morze-cnode-client",
  "morze-cnode-proto",
+ "morze-logging",
+ "morze-metrics",
  "morze-rdma",
  "serde",
  "serde_json",

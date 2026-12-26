@@ -1,0 +1,8 @@
+[package]
+name = "morze-auth"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Pluggable, zero-dependency, lane-safe authentication and authorization primitives"
+
+[dependencies]

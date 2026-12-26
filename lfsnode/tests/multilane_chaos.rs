@@ -2009,11 +2009,7 @@ fn auto_split_triggers_on_hot_directory() {
         table.len() >= 2,
         "expected auto-split to create a child shard in cnode KV, got table: {table:?}"
     );
-    let splits_completed = lfs
-        .metrics()
-        .lane(0)
-        .splits_completed
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let splits_completed = lfs.metrics().lane(0).splits_completed();
     assert!(
         splits_completed >= 1,
         "expected splits_completed >= 1, got {splits_completed}"

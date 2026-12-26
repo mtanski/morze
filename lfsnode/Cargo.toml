@@ -14,7 +14,9 @@ libc = "0.2"
 morze-cnode-client = { path = "../client/cnode" }
 morze-lfs-proto = { path = "../proto/lfsnode" }
 morze-log = { path = "../blocks/log" }
+morze-logging = { path = "../blocks/logging" }
 morze-lsm = { path = "../blocks/lsm" }
+morze-metrics = { path = "../blocks/metrics" }
 morze-snode-client = { path = "../client/snode" }
 reactor = { path = "../reactor" }
 rtrb = "0.3"

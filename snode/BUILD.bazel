@@ -15,6 +15,8 @@ _SNODE_FEATURES = select({
 })
 
 _SNODE_DEPS = [
+    "//blocks/logging",
+    "//blocks/metrics",
     "//client/cnode",
     "//diskio",
     "//laneio",

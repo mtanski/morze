@@ -29,6 +29,7 @@
 use corosensei::stack::{Stack, StackPointer};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 
 /// Usable size of one pooled fiber stack (excluding the guard page),
 /// matching corosensei's default.
@@ -102,15 +103,17 @@ impl PooledStack {
 
 impl Drop for PooledStack {
     fn drop(&mut self) {
-        let munmap = STACK_POOL.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.0.len() < STACK_POOL_MAX {
-                pool.0.push((self.ptr, self.mmap_len));
-                false
-            } else {
-                true
-            }
-        });
+        let munmap = STACK_POOL
+            .try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.0.len() < STACK_POOL_MAX {
+                    pool.0.push((self.ptr, self.mmap_len));
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(true);
         if munmap {
             // SAFETY: exclusively ours, coroutine already gone.
             unsafe { libc::munmap(self.ptr.cast(), self.mmap_len) };
@@ -476,6 +479,190 @@ impl Fiber {
     }
 }
 
+/// Scheduler-facing transition returned by [`GenericFiber::start`]
+/// and [`GenericFiber::resume`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericFiberStatus<Op, R> {
+    /// The fiber yielded `Op` and is suspended until resumed.
+    Waiting(Op),
+    /// The fiber body returned `R`; the fiber is finished.
+    Done(R),
+}
+
+/// Handle passed to a [`GenericFiber`] body to suspend on an
+/// arbitrary protocol-specific operation `Op` and receive `Res`.
+pub struct GenericFiberApi<'a, Op, Res> {
+    yielder: &'a Yielder<Option<Res>, Op>,
+}
+
+impl<'a, Op, Res> GenericFiberApi<'a, Op, Res> {
+    /// Suspend the current fiber with `op` and return the `Res`
+    /// provided by the lane scheduler on the next `resume`.
+    #[inline]
+    pub fn yield_op(&mut self, op: Op) -> Res {
+        self.yielder
+            .suspend(op)
+            .expect("GenericFiber resumed with None after start")
+    }
+}
+
+enum GenericFiberState {
+    Fresh,
+    Waiting,
+    Finished,
+}
+
+/// Reusable stackful fiber parameterized over protocol operation
+/// (`Op`), completion result (`Res`), and return value (`R`).
+///
+/// Shares the thread-local [`PooledStack`] pool with [`Fiber`] so
+/// pooled 1 MiB stacks are reused across all fibers on the lane
+/// thread with zero extra `mmap`/`munmap` overhead.
+pub struct GenericFiber<Op, Res, R> {
+    co: Coroutine<Option<Res>, Op, R, PooledStack>,
+    state: GenericFiberState,
+}
+
+impl<Op: 'static, Res: 'static, R: 'static> GenericFiber<Op, Res, R> {
+    /// Spawn a new generic fiber backed by a pooled 1 MiB stack.
+    pub fn spawn<F>(body: F) -> Self
+    where
+        F: FnOnce(&mut GenericFiberApi<'_, Op, Res>) -> R + 'static,
+    {
+        Self {
+            co: Coroutine::with_stack(
+                PooledStack::take(),
+                move |yielder: &Yielder<Option<Res>, Op>, _initial: Option<Res>| {
+                    let mut api = GenericFiberApi { yielder };
+                    body(&mut api)
+                },
+            ),
+            state: GenericFiberState::Fresh,
+        }
+    }
+
+    fn map(r: CoroutineResult<Op, R>) -> GenericFiberStatus<Op, R> {
+        match r {
+            CoroutineResult::Yield(op) => GenericFiberStatus::Waiting(op),
+            CoroutineResult::Return(val) => GenericFiberStatus::Done(val),
+        }
+    }
+
+    /// Run a freshly spawned fiber until its first yield or return.
+    ///
+    /// Panics if called on a fiber that has already been started.
+    pub fn start(&mut self) -> GenericFiberStatus<Op, R> {
+        assert!(
+            matches!(self.state, GenericFiberState::Fresh),
+            "GenericFiber::start called on a non-fresh fiber"
+        );
+        self.state = GenericFiberState::Finished;
+        let status = Self::map(self.co.resume(None));
+        if matches!(status, GenericFiberStatus::Waiting(_)) {
+            self.state = GenericFiberState::Waiting;
+        }
+        status
+    }
+
+    /// Resume a suspended fiber with `res` until its next yield or
+    /// return.
+    ///
+    /// Panics if the fiber is not currently waiting.
+    pub fn resume(&mut self, res: Res) -> GenericFiberStatus<Op, R> {
+        assert!(
+            matches!(self.state, GenericFiberState::Waiting),
+            "GenericFiber::resume called on a fiber that is not waiting"
+        );
+        self.state = GenericFiberState::Finished;
+        let status = Self::map(self.co.resume(Some(res)));
+        if matches!(status, GenericFiberStatus::Waiting(_)) {
+            self.state = GenericFiberState::Waiting;
+        }
+        status
+    }
+
+    /// Whether the fiber body has returned.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, GenericFiberState::Finished)
+    }
+}
+
+/// Single-thread cooperative FIFO wait queue of fiber IDs with
+/// duplicate suppression. Zero `Mutex`/atomic overhead; designed for
+/// lane-local cooperative locks (such as `ShardLock`).
+#[derive(Debug, Default)]
+pub struct WaitQueue {
+    queue: VecDeque<u64>,
+    queued: HashSet<u64>,
+}
+
+impl WaitQueue {
+    /// Create an empty wait queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue `fiber_id` at the back of the FIFO queue if not
+    /// already present. Returns `true` if inserted, `false` if it
+    /// was already queued.
+    pub fn push(&mut self, fiber_id: u64) -> bool {
+        if self.queued.insert(fiber_id) {
+            self.queue.push_back(fiber_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dequeue the oldest waiting fiber ID.
+    pub fn pop_front(&mut self) -> Option<u64> {
+        let id = self.queue.pop_front()?;
+        self.queued.remove(&id);
+        Some(id)
+    }
+
+    /// Remove `fiber_id` if present (e.g., on cancellation/timeout).
+    /// Returns `true` if removed.
+    pub fn remove(&mut self, fiber_id: u64) -> bool {
+        if !self.queued.remove(&fiber_id) {
+            return false;
+        }
+        self.queue.retain(|&id| id != fiber_id);
+        true
+    }
+
+    /// Whether `fiber_id` is currently waiting in the queue.
+    #[inline]
+    pub fn contains(&self, fiber_id: u64) -> bool {
+        self.queued.contains(&fiber_id)
+    }
+
+    /// Number of waiting fibers.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the queue has no waiting fibers.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Drain all waiting fiber IDs in FIFO order into `out`.
+    pub fn drain_all(&mut self, out: &mut Vec<u64>) {
+        out.extend(self.queue.drain(..));
+        self.queued.clear();
+    }
+
+    /// Remove all waiting fiber IDs.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.queued.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +777,140 @@ mod tests {
         // Drop them all mid-wait: corosensei unwinds each suspended
         // fiber safely; nothing panics.
         drop(fibers);
+    }
+
+    #[test]
+    fn generic_fiber_multi_yield_and_return() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            Add(u32),
+            Double,
+        }
+
+        let mut f = GenericFiber::spawn(|api: &mut GenericFiberApi<'_, Op, u32>| {
+            let a = api.yield_op(Op::Add(10));
+            let b = api.yield_op(Op::Double);
+            a + b
+        });
+        assert!(!f.is_done());
+        assert_eq!(f.start(), GenericFiberStatus::Waiting(Op::Add(10)));
+        assert!(!f.is_done());
+        assert_eq!(f.resume(15), GenericFiberStatus::Waiting(Op::Double));
+        assert!(!f.is_done());
+        assert_eq!(f.resume(30), GenericFiberStatus::Done(45));
+        assert!(f.is_done());
+    }
+
+    #[test]
+    fn generic_fiber_drop_while_suspended_unwinds() {
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        struct DropGuard(std::rc::Rc<std::cell::Cell<u32>>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let mut fibers = Vec::new();
+        for _ in 0..8 {
+            let guard = DropGuard(dropped.clone());
+            let mut f = GenericFiber::spawn(move |api: &mut GenericFiberApi<'_, u32, u32>| {
+                let _g = guard;
+                let _ = api.yield_op(1);
+                let _ = api.yield_op(2);
+                0u32
+            });
+            assert_eq!(f.start(), GenericFiberStatus::Waiting(1));
+            fibers.push(f);
+        }
+        assert_eq!(dropped.get(), 0);
+        drop(fibers);
+        assert_eq!(dropped.get(), 8, "all suspended fibers must unwind");
+    }
+
+    #[test]
+    fn generic_fiber_reuses_pooled_stack() {
+        // Ensure a fresh stack pool entry on this thread stays bounded
+        // across many sequential GenericFiber spawns.
+        let mut last_ptr = None;
+        let mut reused = 0usize;
+        for i in 0..16u32 {
+            let mut f = GenericFiber::spawn(move |api: &mut GenericFiberApi<'_, usize, ()>| {
+                let local = i;
+                let addr = (&local as *const u32) as usize;
+                api.yield_op(addr);
+                addr
+            });
+            let GenericFiberStatus::Waiting(addr) = f.start() else {
+                panic!("expected Waiting");
+            };
+            let GenericFiberStatus::Done(addr2) = f.resume(()) else {
+                panic!("expected Done");
+            };
+            assert_eq!(addr, addr2);
+            if last_ptr == Some(addr) {
+                reused += 1;
+            }
+            last_ptr = Some(addr);
+        }
+        assert!(
+            reused >= 1,
+            "sequential generic fibers should reuse the pooled stack"
+        );
+    }
+
+    #[test]
+    fn wait_queue_fifo_dedupe_and_remove() {
+        let mut q = WaitQueue::new();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert!(q.push(10));
+        assert!(q.push(20));
+        assert!(!q.push(10), "duplicate push must return false");
+        assert!(q.push(30));
+        assert_eq!(q.len(), 3);
+        assert!(q.contains(20));
+        assert!(!q.contains(99));
+
+        assert!(q.remove(20));
+        assert!(!q.remove(20));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop_front(), Some(10));
+        assert_eq!(q.pop_front(), Some(30));
+        assert_eq!(q.pop_front(), None);
+        assert!(q.is_empty());
+
+        q.push(1);
+        q.push(2);
+        q.push(3);
+        let mut drained = Vec::new();
+        q.drain_all(&mut drained);
+        let drained_expected = vec![1, 2, 3];
+        assert_eq!(drained, drained_expected);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn generic_fiber_panic_marks_done_and_rejects_resume() {
+        let mut f = GenericFiber::spawn(|api: &mut GenericFiberApi<'_, u32, u32>| {
+            let _ = api.yield_op(1);
+            panic!("intentional fiber panic");
+        });
+        assert_eq!(f.start(), GenericFiberStatus::Waiting(1));
+        assert!(!f.is_done());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.resume(2);
+        }));
+        assert!(panicked.is_err(), "panic inside fiber must unwind to caller");
+        assert!(f.is_done(), "panicked fiber must be marked done");
+
+        let resume_after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.resume(3);
+        }));
+        assert!(
+            resume_after.is_err(),
+            "resuming a panicked/done fiber must panic"
+        );
     }
 }

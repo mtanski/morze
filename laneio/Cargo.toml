@@ -8,3 +8,5 @@ license-file = "../LICENSE"
 [dependencies]
 io-uring = "0.7"
 libc = "0.2"
+reactor = { path = "../reactor" }
+rtrb = "0.3.6"

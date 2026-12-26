@@ -1,0 +1,9 @@
+[package]
+name = "morze-logging"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Shared-nothing, non-blocking structured debug logger for morze lanes"
+
+[dependencies]
+rtrb = "0.3"

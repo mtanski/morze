@@ -46,11 +46,15 @@ use std::sync::Arc;
 pub mod domains;
 pub mod enters;
 pub mod fixed_bufs;
+pub mod runtime;
+pub mod tcp;
 
-pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK};
+pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK, DOMAIN_TCP};
 pub use fixed_bufs::{
     FixedBufLease, FixedReadPool, DEFAULT_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE,
 };
+pub use runtime::{CrossLaneMesh, LaneHandle, LaneMeshHandle, LaneRuntime, LaneRuntimeConfig};
+pub use tcp::{TcpCompletion, TcpSource};
 
 /// What one I/O domain (bearer, device) may do with the lane's
 /// ring: queue SQEs, submit them, and take back the completions
@@ -305,6 +309,7 @@ const fn domain_idx(domain: u16) -> Option<usize> {
     match domain {
         DOMAIN_NETWORK => Some(0),
         DOMAIN_DEVICE => Some(1),
+        DOMAIN_TCP => Some(2),
         _ => None,
     }
 }
@@ -316,9 +321,9 @@ struct RingState {
     /// `io_uring` fd before dropping this `Arc<FixedReadPool>`.
     read_pool: Option<Arc<FixedReadPool>>,
     /// One inbox per registered domain (`DOMAIN_NETWORK` = 0,
-    /// `DOMAIN_DEVICE` = 1): completions parked by the loop, keyed
-    /// by the domain their `user_data` tag names.
-    inboxes: [Vec<(u64, i32)>; 2],
+    /// `DOMAIN_DEVICE` = 1, `DOMAIN_TCP` = 2): completions parked by
+    /// the loop, keyed by the domain their `user_data` tag names.
+    inboxes: [Vec<(u64, i32)>; 3],
     /// Catch-all for untagged and unknown-domain completions: kept
     /// readable via `take_unrouted` so nothing is ever dropped.
     unrouted: Vec<(u64, i32)>,
@@ -326,7 +331,7 @@ struct RingState {
     /// behind `RingSource`'s fair-share cap and `queued_of`).
     /// Incremented per counted push (see `push_for`), decremented
     /// when the kernel consumes the entry.
-    sq_queued: [u32; 2],
+    sq_queued: [u32; 3],
     /// The SQ's contents in QUEUE ORDER, one element per unsent
     /// entry: `Some(domain)` = counted toward that domain
     /// (`push_for`/`push_many_for`), `None` = uncounted (the plain
@@ -408,9 +413,9 @@ impl Ring {
             state: UnsafeCell::new(RingState {
                 ring,
                 read_pool: None,
-                inboxes: [Vec::new(), Vec::new()],
+                inboxes: [Vec::new(), Vec::new(), Vec::new()],
                 unrouted: Vec::new(),
-                sq_queued: [0; 2],
+                sq_queued: [0; 3],
                 sq_domains: VecDeque::new(),
             }),
             in_with: Cell::new(false),
@@ -608,6 +613,7 @@ impl Ring {
         let state = self.state_mut();
         !state.inboxes[0].is_empty()
             || !state.inboxes[1].is_empty()
+            || !state.inboxes[2].is_empty()
             || !state.unrouted.is_empty()
     }
 
@@ -786,6 +792,7 @@ impl Ring {
         let state = self.state_mut();
         !state.inboxes[0].is_empty()
             || !state.inboxes[1].is_empty()
+            || !state.inboxes[2].is_empty()
             || !state.unrouted.is_empty()
             || !state.ring.submission().is_empty()
     }
