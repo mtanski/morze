@@ -216,6 +216,7 @@ impl LaneRuntime {
                         }
                     };
                     let _ = lane_init.send(Ok(()));
+                    drop(lane_init);
                     lane_f(
                         LaneHandle {
                             lane_id,
@@ -240,16 +241,17 @@ impl LaneRuntime {
         drop(init_tx);
 
         let mut ready = 0usize;
-        for res in init_rx {
-            match res {
-                Ok(()) => ready += 1,
-                Err(e) => {
+        for _ in 0..cfg.num_lanes {
+            match init_rx.recv() {
+                Ok(Ok(())) => ready += 1,
+                Ok(Err(e)) => {
                     stopped.store(true, Ordering::Release);
                     for t in threads.drain(..) {
                         let _ = t.join();
                     }
                     return Err(e);
                 }
+                Err(_) => break,
             }
         }
         if ready != cfg.num_lanes {

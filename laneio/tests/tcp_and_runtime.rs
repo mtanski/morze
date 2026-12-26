@@ -344,3 +344,31 @@ fn cross_lane_mesh_backpressure_on_full_ring() {
 
     assert_eq!(h0.try_send(1, 30), Ok(()));
 }
+
+#[test]
+fn lane_runtime_returns_while_lanes_loop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_c = Arc::clone(&ticks);
+    let cfg = LaneRuntimeConfig {
+        num_lanes: 2,
+        ring_sq: 16,
+        ring_cq: 32,
+        pin_cores: false,
+        mesh_ring_cap: 8,
+    };
+    let rt = LaneRuntime::spawn_with_mesh::<u64, _>(cfg, move |lane, _mesh| {
+        while !lane.is_stopped() {
+            ticks_c.fetch_add(1, Ordering::Relaxed);
+            let _ = lane.ring.wait(1, 5_000);
+        }
+    })
+    .expect("spawn_with_mesh must return while lanes are still running");
+    assert_eq!(rt.num_lanes(), 2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ticks.load(Ordering::Relaxed) < 2 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(ticks.load(Ordering::Relaxed) >= 2);
+    rt.shutdown();
+}
