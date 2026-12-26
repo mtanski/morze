@@ -604,7 +604,6 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
                 }
             }
         }
-        let total_elapsed = start.elapsed();
         let split_res = match split_handle {
             Some(handle) => match handle.join() {
                 Ok(res) => res,
@@ -612,6 +611,7 @@ fn run_split_under_load(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchRe
             },
             None => Ok(()),
         };
+        let total_elapsed = start.elapsed();
         (total_elapsed, split_res)
     });
     split_result?;

@@ -1211,18 +1211,31 @@ fn compaction_defers_pinned_obsolete_sst_chunk() {
 #[test]
 fn wal_frame_ring_trim_returns_evicted_chunk_id() {
     let mut ring = Vec::new();
+    let mut evicted = Vec::new();
     for i in 1..=(MAX_RETAINED_WAL_FRAMES as u128) {
-        assert_eq!(push_wal_frame_chunk_id_into(&mut ring, i), None);
+        push_wal_frame_chunk_id_into(&mut ring, i, &mut evicted);
+        assert!(evicted.is_empty());
     }
     assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
 
-    let evicted_1 = push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 1);
-    assert_eq!(evicted_1, Some(1));
+    push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 1, &mut evicted);
+    assert_eq!(evicted, vec![1]);
     assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
     assert_eq!(ring[0], 2);
 
-    let evicted_2 = push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 2);
-    assert_eq!(evicted_2, Some(2));
+    evicted.clear();
+    push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 2, &mut evicted);
+    assert_eq!(evicted, vec![2]);
     assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
     assert_eq!(*ring.last().unwrap(), MAX_RETAINED_WAL_FRAMES as u128 + 2);
+
+    // Oversized ring drains all excess entries into `evicted`.
+    ring.push(MAX_RETAINED_WAL_FRAMES as u128 + 3);
+    ring.push(MAX_RETAINED_WAL_FRAMES as u128 + 4);
+    evicted.clear();
+    push_wal_frame_chunk_id_into(&mut ring, MAX_RETAINED_WAL_FRAMES as u128 + 5, &mut evicted);
+    assert_eq!(evicted, vec![3, 4, 5]);
+    assert_eq!(ring.len(), MAX_RETAINED_WAL_FRAMES);
+    assert_eq!(ring[0], 6);
+    assert_eq!(*ring.last().unwrap(), MAX_RETAINED_WAL_FRAMES as u128 + 5);
 }

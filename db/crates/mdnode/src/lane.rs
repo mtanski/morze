@@ -68,17 +68,14 @@ const AUTH_CACHE_TTL_MS: u64 = 30_000;
 /// Maximum number of `MDBC` v2 WAL frames retained in a shard snapshot.
 pub const MAX_RETAINED_WAL_FRAMES: usize = 512;
 
-/// Append `chunk_id` to `ring`, evicting the oldest chunk ID if the ring is at
-/// [`MAX_RETAINED_WAL_FRAMES`]. Returns the evicted chunk ID, if any.
-pub fn push_wal_frame_chunk_id_into(ring: &mut Vec<u128>, chunk_id: u128) -> Option<u128> {
-    let evicted = if ring.len() >= MAX_RETAINED_WAL_FRAMES {
+/// Append `chunk_id` to `ring`, draining any excess oldest chunk IDs beyond
+/// [`MAX_RETAINED_WAL_FRAMES`] into `out`.
+pub fn push_wal_frame_chunk_id_into(ring: &mut Vec<u128>, chunk_id: u128, out: &mut Vec<u128>) {
+    if ring.len() >= MAX_RETAINED_WAL_FRAMES {
         let drain = ring.len() + 1 - MAX_RETAINED_WAL_FRAMES;
-        ring.drain(..drain).next()
-    } else {
-        None
-    };
+        out.extend(ring.drain(..drain));
+    }
     ring.push(chunk_id);
-    evicted
 }
 /// Flush thread-local metrics to shared atomics every N requests.
 const METRICS_FLUSH_INTERVAL: u64 = 64;
@@ -594,12 +591,12 @@ impl ShardState {
         self.dirty = true;
     }
 
-    fn push_wal_frame_chunk_id(&mut self, chunk_id: u128) -> Option<u128> {
-        let evicted = push_wal_frame_chunk_id_into(&mut self.wal_frame_chunk_ids, chunk_id);
-        if let Some(cid) = evicted {
-            self.pending_wal_gc.push(cid);
-        }
-        evicted
+    fn push_wal_frame_chunk_id(&mut self, chunk_id: u128) {
+        push_wal_frame_chunk_id_into(
+            &mut self.wal_frame_chunk_ids,
+            chunk_id,
+            &mut self.pending_wal_gc,
+        );
     }
 
     fn recompute_approx_bytes(&mut self) {
@@ -1649,11 +1646,23 @@ impl LaneInner {
         });
         if !evicted_wal_gc.is_empty() {
             let ts_ms = now_ms();
+            let mut retry_gc = Vec::new();
             for wal_cid in evicted_wal_gc {
-                let _ = self.bg_tx.push(BgJob::GcManifests {
-                    obsolete_chunk_id: Some(wal_cid),
-                    obsolete_at_ms: ts_ms,
-                });
+                if self
+                    .bg_tx
+                    .push(BgJob::GcManifests {
+                        obsolete_chunk_id: Some(wal_cid),
+                        obsolete_at_ms: ts_ms,
+                    })
+                    .is_err()
+                {
+                    retry_gc.push(wal_cid);
+                }
+            }
+            if !retry_gc.is_empty() {
+                if let Some(shard) = self.open_shards.shards.get_mut(&shard_id) {
+                    shard.pending_wal_gc.extend(retry_gc);
+                }
             }
         }
         Ok(())

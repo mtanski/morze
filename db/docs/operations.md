@@ -35,6 +35,7 @@ startup immediately rather than being silently clamped.
 | `reply_timeout_ms` | `10000` | Must be `> 0` |
 | `dedupe_ring_cap` | `1024` | Must be `> 0` |
 | `manifest_gc_grace_ms` | `5000` | Must be `> 0` |
+| `failover_poll_ms` | `0` | Dead-lease failover watchdog interval in ms (`0` disables background polling) |
 
 ### `[lsm]` Section Defaults
 
@@ -109,6 +110,16 @@ Starts `mdnode` with 2 lanes and `--log-level debug` under `capped.sh`, attaches
 `strace` to `mdnode-lane-*` threads, runs `morzedb-bench --ops 1000`, and fails
 if any `pread64`, `pwrite64`, `fsync`, or `fdatasync` syscall occurs on a lane
 thread.
+
+## Quint Formal Verification
+
+```bash
+./scripts/capped.sh -m 4G -- bash scripts/quint.sh
+```
+
+Parses, typechecks, simulates invariants, and verifies reachability witnesses
+for `models/split_and_failover.qnt`, `models/outbox_gc_barrier.qnt`, and
+`models/shard_zero_election.qnt`.
 
 ## Current Scope Boundaries
 

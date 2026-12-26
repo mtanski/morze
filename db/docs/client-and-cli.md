@@ -94,7 +94,14 @@ and bulk scans without routing data reads through `mdnode` lane reactors:
 - Fails with `SnapshotError::PinFailed` without evicting live pins if
   `MAX_TEMP_PIN_ENTRIES` would be exceeded.
 - Validates manifest CRC32 and bounds cursor reload steps (`MAX_RELOAD_STEPS`).
-- Supports split planning and streaming SST reads directly from `snode`.
+- Supports direct-to-`snode` split planning and streaming SST reads:
+  - `plan_shard_splits(snapshot, cf_id)` returns one reconciled `ShardSplit`
+    per shard containing at least one non-empty SST for `cf_id`. Pair each
+    split with `SplitReader::from_shard` so L0..Lmax overwrites and tombstones
+    reconcile across SSTs.
+  - `SplitReader::next_kv` prefetches sequential live `(key, value)` pairs in
+    batches (`PREFETCH_BATCH_SIZE = 256`) while reusing a single `LsmCursor` to
+    avoid per-row re-seeking.
 - Call `release` when finished so pinned chunks become eligible for GC.
 
 ## `morzedb-cli`
@@ -135,11 +142,12 @@ strings; blobs as `"0x..."` hex strings).
 | `\shards [group]` | Show shard IDs, bounds, SST counts |
 | `\use <group> <key>` | Set active group and routing key |
 | `\shard <id>` | Set active shard ID |
-| `\scan <group> <lo> <hi> [limit]` | Range-scan raw KV pairs |
-| `\skipscan <group> <plen> <start> [lim]` | Skip-scan distinct key prefixes |
+| `\scan <group> <lo> <hi> [limit] [--cf ID]` | Range-scan raw KV pairs (optional column family ID) |
+| `\skipscan <group> <plen> <start> [lim] [--cf ID]` | Skip-scan distinct key prefixes (optional column family ID) |
 | `\explain route <group> <key>` | Show target shard ID and hex routing key |
 | `\split <shard_id> <key>` | Split a shard at the given key |
 | `\compact <shard_id> [--cf ID] [--major] [--rewrite-clamped]` | Trigger compaction on a shard |
 | `\health` | Show cluster node health |
-| `\outbox [shard_id]` | Show cross-shard outbox status |
+| `\stats`, `\metrics` | Show cluster or local tablet metrics |
+| `\outbox [shard_id]` | Show outbox `pending_count`, `max_outbox_seq`, and `watermarks` |
 | `\fsck` | Check shard bound contiguity and health |

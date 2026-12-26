@@ -97,6 +97,8 @@ On owner failover, the new owner must seal the old shard WAL/chunk via
 `OP_POOL_SEAL` (`ClusterMetaStore::seal_chunk(chunk_id, epoch)`) to obtain the
 finalized length and fence further writes from the stale owner before replaying
 trailing `MDBC` v2 frames and resuming traffic under a higher lease/route epoch.
+When `failover_poll_ms > 0`, an autonomous watchdog polls for expired host
+leases at that interval (default `0` disables background polling).
 
 ## Exact-Once Outbox, `TempPin`, and Global Barrier GC
 
@@ -105,11 +107,39 @@ trailing `MDBC` v2 frames and resuming traffic under a higher lease/route epoch.
   ascending `outbox_seq` order. Source rows with `outbox_seq <= acked_seq` are
   deleted only after the target shard durably acknowledges the batch. Retries
   replay retained rows and are deduplicated by the target shard's watermark.
+  If applying a negative delta (`-1`) would drive the target refcount below
+  zero, `handle_outbox_apply` stops applying the batch without applying that
+  entry or advancing the watermark past the last contiguous applied sequence,
+  deferring it until the causal `+1` arrives and the source retries.
 - **Refcounted `TempPinTable`:** TTL-based pinning protects live snapshot
   manifests and SST chunks (used by `morzedb-snapshot`) from compaction and
   orphan GC until released or expired. Capacity is checked atomically before
-  inserting new pins.
+  inserting new pins. `handle_temp_pin` hands off `BgJob::TempPin` to the
+  background worker over the lock-free ring and waits on a bounded reply
+  channel (`reply_timeout_ms.max(100)`) so the RPC ACKs only after the worker
+  records and persists the pin.
 - **Global outbox-barrier GC:** orphan chunk reclamation (`gc_orphans_with_barrier`
   in `morzedb-fsck`) refuses to delete candidate chunks unless the global outbox
   is caught up (`OutboxBarrier`), preventing premature deletion of chunks still
   referenced by in-flight outbox entries.
+
+## Formal Models (Quint)
+
+Protocol state machines are checked with Quint via `scripts/quint.sh`:
+
+- `models/split_and_failover.qnt` -- shard range splitting, shared SST
+  refcounting, sibling compaction, host-lease expiry with `OP_POOL_SEAL`
+  failover, and zombie write rejection (`NoOverlapOrGap`, `NoLiveSstDeleted`,
+  `RefCountMatchesLiveRefs`, `NoZombieCommitAfterSeal`).
+- `models/outbox_gc_barrier.qnt` -- outbox draining, monotonic exact-once
+  watermarks, refcounted `TempPin`, and barrier-gated pack GC
+  (`NoLivePackDeleted`, `NoDoubleApply`, `WatermarkMonotonic`,
+  `RefCountNonNegative`).
+- `models/shard_zero_election.qnt` -- `Shard 0` cold-start bootstrap CAS,
+  lease election with monotonic epochs, root manifest pointer CAS updates, and
+  stale-leader fencing (`AtMostOneValidLeaseHolder`, `RootPointerMonotonic`,
+  `NoDivergentCatalog`).
+
+`scripts/quint.sh` parses, typechecks, runs invariant simulations, and checks
+reachability witnesses (`commitSplit`, `abortSplit`, `sealAndFailover`,
+`gcDeletePack`, `bootstrapContention`).

@@ -550,9 +550,9 @@ impl MdnodeServer {
         &self.cfg
     }
 
-    /// Reconcile dead host leases: claim orphaned shards owned by nodes without
-    /// an active lease in `cluster_store`, then seal their manifest/WAL chunks
-    /// (`OP_POOL_SEAL`) before serving writes for those shards.
+    /// Reconcile dead host leases: seal manifest/WAL chunks (`OP_POOL_SEAL`) of
+    /// orphaned shards owned by nodes without an active lease in `cluster_store`,
+    /// then claim ownership before serving writes for those shards.
     pub fn reconcile_dead_leases(&self) -> Result<Vec<ShardRecord>, String> {
         reconcile_dead_leases_with(
             self.cfg.node_id,
@@ -669,19 +669,28 @@ fn reconcile_dead_leases_with(
                 }
             }
             if rec.manifest_chunk_id != 0 {
-                if let Ok(Some(bytes)) = cluster_store.get_chunk(rec.manifest_chunk_id) {
-                    if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
-                        for wal_cid in snap.wal_frame_chunk_ids {
-                            if wal_cid == 0 {
-                                continue;
-                            }
-                            if let Err(e) = cluster_store.seal_chunk_opt(wal_cid, my_epoch) {
-                                return Err(format!(
-                                    "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
-                                    rec.shard_id
-                                ));
+                match cluster_store.get_chunk(rec.manifest_chunk_id) {
+                    Ok(Some(bytes)) => {
+                        if let Ok(snap) = serde_json::from_slice::<ShardSnapshotWalIds>(&bytes) {
+                            for wal_cid in snap.wal_frame_chunk_ids {
+                                if wal_cid == 0 {
+                                    continue;
+                                }
+                                if let Err(e) = cluster_store.seal_chunk_opt(wal_cid, my_epoch) {
+                                    return Err(format!(
+                                        "failed to seal wal chunk {wal_cid:#x} for dead node {dead_id} shard {}: {e}",
+                                        rec.shard_id
+                                    ));
+                                }
                             }
                         }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to read manifest chunk {:#x} for dead node {dead_id} shard {}: {e}",
+                            rec.manifest_chunk_id, rec.shard_id
+                        ));
                     }
                 }
             }

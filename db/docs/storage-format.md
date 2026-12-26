@@ -77,9 +77,13 @@ Commit batches written to `morze-log` (`crates/turso-lsm/src/wal.rs`):
 - **Version:** `2` (`u16` LE)
 - **Header (36 bytes):**
   `magic(4) | version(2) | flags(2) | request_id(8) | tx_seq(8) | rows_affected(8) | op_count(4)`
-  - Flags: `FLAG_HAS_OUTBOX_ROWS` (`1 << 0`), `FLAG_DDL_BARRIER` (`1 << 1`)
-  - Embedded `request_id`, `tx_seq`, and `rows_affected` populate the
-    idempotency dedupe table on recovery replay.
+  - Low-byte flags: `FLAG_HAS_OUTBOX_ROWS` (`1 << 0`), `FLAG_DDL_BARRIER` (`1 << 1`)
+  - High-byte `response_kind` (`(flags & 0xFF00) >> 8`): `0` (`Exec`),
+    `1` (`ExecBatch`), `2` (`TxCommit`); values `> 2` are rejected on both
+    encode and decode.
+  - Embedded `request_id`, `tx_seq`, `rows_affected`, and `response_kind`
+    populate the idempotency dedupe table on recovery replay with the exact
+    original response variant.
 - **Operations:** `Put` (`tag = 1`, `cf_id`, `key`, `val`), `Delete` (`tag = 2`,
   `cf_id`, `key`), `DropCf` (`tag = 3`, `cf_id`).
 - **Limits:** `MAX_OP_COUNT = 1_000_000`, `MAX_KEY_LEN = 64 KiB`,

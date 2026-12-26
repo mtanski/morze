@@ -19,7 +19,8 @@ A distributed, shared-nothing transactional SQL tablet database built on
   points every 16 keys), `MZMF` v2 manifests, and `memcomparable` keys
   (including compact `i64`/`bool` and `DESC` inversion). Transactions write
   atomic `MDBC` v2 commit batches to `morze-log` with embedded
-  `request_id`/`tx_seq`/`rows_affected`, CRC32 validation before allocation,
+  `request_id`/`tx_seq`/`rows_affected`/`response_kind`
+  (`Exec`/`ExecBatch`/`TxCommit`), CRC32 validation before allocation,
   and zero-copy crash-tail replay.
 - **Multi-CF table groups (`morzedb-sql`):**
   A `TABLE GROUP` is the unit of sharding, ownership, WAL, and splitting:
@@ -46,9 +47,11 @@ A distributed, shared-nothing transactional SQL tablet database built on
 - **Dead-data cleanup, snapshots & exact-once outbox:**
   Streaming `BinaryHeap` k-way merge compaction, tombstone-ratio trigger,
   cold-sibling clamped-SST rewrite, `sys_shared_sst_refs` `2 -> 1 -> 0` GC,
-  `LogWriter::trim_before`, grace-delayed manifest GC, `TempPinTable`,
-  watermark-deduped `OutboxDrainer`, and `morzedb-snapshot` direct-to-`snode`
-  pinned SST reads.
+  `LogWriter::trim_before`, grace-delayed manifest GC, synchronous durable
+  `TempPinTable` ACKs, watermark-deduped `OutboxDrainer` (deferring `-1`
+  deltas that would drop a refcount below zero until the causal `+1` arrives),
+  and `morzedb-snapshot` (`plan_shard_splits` + batched
+  `SplitReader::next_kv`).
 - **Clients & tools:**
   - `morzedb-client`: typed Rust client with `params![]` / `try_params![]`,
     `ToSql`/`FromSql`/`FromRow`, `exec_batch`, batched `tx()`, interactive
@@ -67,11 +70,13 @@ A distributed, shared-nothing transactional SQL tablet database built on
 ## Repository Layout
 
 ```text
+models/                    # Quint models (split/failover, outbox/GC, Shard 0)
 proto/morzedb_rpc.capnp    # Cap'n Proto RPC schema
 docs/                      # Architecture, formats, client/CLI, operations docs
 scripts/capped.sh          # Hard MemoryMax cgroup test/bench wrapper
 scripts/check-hotpath-syscalls.sh # Lane reactor syscall gate
 scripts/gen-capnp.sh       # Cap'n Proto Rust codegen sync script
+scripts/quint.sh           # Quint parse/typecheck/invariant/witness runner
 vendor/turso_core/         # Vendored turso_core 0.8.4 with RowStorageEngine hook
 crates/
   turso-lsm/               # memcomparable codec, MDBC v2 WAL, overlay, CursorTrait
@@ -144,8 +149,9 @@ tx.commit()?;
 
 Useful REPL slash commands: `\groups`, `\tables`, `\schema [group]`,
 `\shards [group]`, `\explain route <group> <key>`, `\split <shard_id> <key>`,
-`\compact <shard_id> [--rewrite-clamped]`, `\outbox [shard_id]`, `\health`,
-`\fsck`, `\mode table|json|csv`, `\timing on|off`, `\quit`.
+`\compact <shard_id> [--rewrite-clamped]`, `\scan`/`\skipscan ... [--cf ID]`,
+`\stats`/`\metrics`, `\outbox [shard_id]`, `\health`, `\fsck`,
+`\mode table|json|csv`, `\timing on|off`, `\quit`.
 
 ## Current Scope Boundaries
 
