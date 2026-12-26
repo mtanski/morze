@@ -1821,6 +1821,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "morzedb-sql"
+version = "0.1.0"
+dependencies = [
+ "morze-lsm",
+ "morzedb-turso-lsm",
+ "serde",
+ "thiserror 2.0.27",
+ "turso_core",
+ "turso_parser 0.8.4",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "morzedb-turso-lsm"
 version = "0.1.0"
 dependencies = [
@@ -3195,8 +3208,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ext",
- "turso_macros",
- "turso_parser",
+ "turso_macros 0.8.4",
+ "turso_parser 0.8.4",
  "twox-hash",
  "uncased",
  "uuid",
@@ -3210,7 +3223,18 @@ source = "git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
- "turso_macros",
+ "turso_macros 0.8.4",
+]
+
+[[package]]
+name = "turso_macros"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f68286413cd9988629ec370a9bcc5bd4ba2acdd4f6862b1f6d4184a9ab7cb3e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3226,6 +3250,21 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4aa81f07bff1d2b0dda0358118577a1dc7bc0a3ba40fcdc7cb4cb6acd1751dc"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "miette",
+ "strum",
+ "strum_macros",
+ "thiserror 2.0.27",
+ "turso_macros 0.8.4",
+]
+
+[[package]]
+name = "turso_parser"
+version = "0.8.4"
 source = "git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a#8383e6cccb46511e04ef9150a855617a969a033a"
 dependencies = [
  "bitflags 2.13.2",
@@ -3234,7 +3273,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.27",
- "turso_macros",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]

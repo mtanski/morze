@@ -22,6 +22,7 @@ members = [
     "client/morze-ctl",
     "client/snode",
     "cnode",
+    "db/crates/sql",
     "db/crates/turso-lsm",
     "diskio",
     "laneio",
@@ -45,6 +46,7 @@ laneio = { path = "laneio" }
 morze-auth = { path = "blocks/auth" }
 morze-lsm = { path = "blocks/lsm" }
 reactor = { path = "reactor" }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 turso_core = { version = "0.8.4", default-features = false, features = [
@@ -56,6 +58,7 @@ turso_core = { version = "0.8.4", default-features = false, features = [
     "autovacuum",
     "percentile",
 ] }
+turso_parser = "0.8.4"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [patch.crates-io]
