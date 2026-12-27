@@ -8,24 +8,41 @@ license.workspace = true
 name = "morzedb_dbnode"
 path = "src/lib.rs"
 
+[[bin]]
+name = "dbnode"
+path = "src/main.rs"
+
 [dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
 crc32fast.workspace = true
+io-uring = "0.7"
 laneio.workspace = true
+libc = "0.2"
+morze-auth.workspace = true
+morze-cli-args = { path = "../../../client/cli-args" }
 morze-cnode-client = { path = "../../../client/cnode" }
 morze-fs-client = { path = "../../../client/fs" }
 morze-lfs-proto = { path = "../../../proto/lfsnode" }
+morze-logging = { path = "../../../blocks/logging" }
 morze-lsm.workspace = true
+morze-metrics = { path = "../../../blocks/metrics" }
 morzedb-proto = { path = "../proto" }
+morzedb-sql = { path = "../sql" }
 morzedb-turso-lsm = { path = "../turso-lsm" }
 reactor.workspace = true
 serde.workspace = true
+serde_json = "1"
+shinkansen = { path = "../../../shinkansen" }
+signal-hook = "0.3"
 thiserror.workspace = true
 toml = "1.1"
+turso_core.workspace = true
+turso_parser.workspace = true
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../../cnode" }
 diskio = { path = "../../../diskio" }
 lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
 snode = { path = "../../../snode" }
-turso_core.workspace = true

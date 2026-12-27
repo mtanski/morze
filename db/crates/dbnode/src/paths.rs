@@ -129,6 +129,16 @@ pub fn shard_manifest_path(tenant: &str, shard_id: u64, manifest_gen: u64) -> St
     format!("/morzedb/{tenant}/shards/{shard_id:016x}/manifests/{manifest_gen:016x}.manifest")
 }
 
+/// LFS directory storing `ShardZero` metadata files.
+pub fn shard0_dir(tenant: &str) -> String {
+    format!("/morzedb/{tenant}/shard0")
+}
+
+/// LFS path for persisted `TempPin` entries.
+pub fn temp_pins_path(tenant: &str) -> String {
+    format!("/morzedb/{tenant}/shard0/temp_pins.bin")
+}
+
 /// LFS directory storing `ShardZero` snapshot files.
 pub fn shard0_snapshots_dir(tenant: &str) -> String {
     format!("/morzedb/{tenant}/shard0/snapshots")

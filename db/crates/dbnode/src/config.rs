@@ -17,6 +17,9 @@ pub const DEFAULT_FAILOVER_POLL_MS: u64 = 1_000;
 /// Production default lease TTL (ms).
 pub const DEFAULT_LEASE_TTL_MS: u64 = 3_000;
 
+/// Production default memtable pressure threshold triggering automatic flush (16 MiB).
+pub const DEFAULT_MEMTABLE_FLUSH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Production default grace period before deleting superseded manifests/SSTs (ms).
 pub const DEFAULT_MANIFEST_GC_GRACE_MS: u64 = 5_000;
 
@@ -65,8 +68,10 @@ pub struct DbnodeConfig {
     pub ingress_channel_cap: usize,
     pub block_cache_bytes: usize,
     pub memtable_budget_bytes: usize,
+    /// Total live memtable byte threshold per lane that triggers automatic
+    /// background flush of an eligible dirty shard (`0` disables auto-flush).
+    pub memtable_flush_bytes: usize,
     pub max_open_shards: Option<usize>,
-    pub split_threshold_bytes: u64,
     pub tombstone_compaction_ratio: f64,
     pub clamped_waste_threshold: f64,
     pub metrics_bind: Option<SocketAddr>,
@@ -85,6 +90,10 @@ pub struct DbnodeConfig {
     /// Production default is `1000`; `0` disables background polling (used by
     /// [`DbnodeConfig::for_test`]).
     pub failover_poll_ms: u64,
+    /// When `true` and `ShardZero` is completely empty on startup, the node
+    /// holding the `ShardZero` leader lease automatically registers the
+    /// `"default"` table group and creates shard `1`.
+    pub bootstrap_default_shard: bool,
     pub auth_token: Option<String>,
     pub auth_tenants: Vec<TenantAuthConfig>,
     pub lsm: LsmConfig,
@@ -104,8 +113,8 @@ impl Default for DbnodeConfig {
             ingress_channel_cap: 1024,
             block_cache_bytes: 64 * 1024 * 1024,
             memtable_budget_bytes: 64 * 1024 * 1024,
+            memtable_flush_bytes: DEFAULT_MEMTABLE_FLUSH_BYTES,
             max_open_shards: None,
-            split_threshold_bytes: 64 * 1024 * 1024,
             tombstone_compaction_ratio: 0.25,
             clamped_waste_threshold: 0.50,
             metrics_bind: None,
@@ -121,6 +130,7 @@ impl Default for DbnodeConfig {
             max_wal_seg_bytes: DEFAULT_MAX_WAL_SEG_BYTES,
             max_wal_seg_extents: DEFAULT_MAX_WAL_SEG_EXTENTS,
             failover_poll_ms: DEFAULT_FAILOVER_POLL_MS,
+            bootstrap_default_shard: true,
             auth_token: None,
             auth_tenants: Vec::new(),
             lsm: default_lsm_config(),
@@ -134,6 +144,7 @@ impl DbnodeConfig {
     pub fn for_test() -> Self {
         Self {
             failover_poll_ms: 0,
+            bootstrap_default_shard: false,
             ..Self::default()
         }
     }
@@ -247,8 +258,8 @@ struct DbnodeConfigToml {
     ingress_channel_cap: Option<usize>,
     block_cache_bytes: Option<usize>,
     memtable_budget_bytes: Option<usize>,
+    memtable_flush_bytes: Option<usize>,
     max_open_shards: Option<usize>,
-    split_threshold_bytes: Option<u64>,
     tombstone_compaction_ratio: Option<f64>,
     clamped_waste_threshold: Option<f64>,
     metrics_bind: Option<String>,
@@ -264,6 +275,7 @@ struct DbnodeConfigToml {
     max_wal_seg_bytes: Option<u64>,
     max_wal_seg_extents: Option<u32>,
     failover_poll_ms: Option<u64>,
+    bootstrap_default_shard: Option<bool>,
     auth_token: Option<String>,
     auth_tenants: Option<Vec<TenantAuthConfig>>,
     lsm: Option<LsmConfigToml>,
@@ -360,11 +372,11 @@ impl DbnodeConfig {
         if let Some(v) = parsed.memtable_budget_bytes {
             cfg.memtable_budget_bytes = v;
         }
+        if let Some(v) = parsed.memtable_flush_bytes {
+            cfg.memtable_flush_bytes = v;
+        }
         if let Some(v) = parsed.max_open_shards {
             cfg.max_open_shards = Some(v);
-        }
-        if let Some(v) = parsed.split_threshold_bytes {
-            cfg.split_threshold_bytes = v;
         }
         if let Some(v) = parsed.tombstone_compaction_ratio {
             cfg.tombstone_compaction_ratio = v;
@@ -413,6 +425,9 @@ impl DbnodeConfig {
         }
         if let Some(v) = parsed.failover_poll_ms {
             cfg.failover_poll_ms = v;
+        }
+        if let Some(v) = parsed.bootstrap_default_shard {
+            cfg.bootstrap_default_shard = v;
         }
         if let Some(v) = parsed.auth_token {
             cfg.auth_token = Some(v);
@@ -499,9 +514,6 @@ impl DbnodeConfig {
         if self.memtable_budget_bytes == 0 {
             return Err("memtable_budget_bytes must be > 0".to_string());
         }
-        if self.split_threshold_bytes == 0 {
-            return Err("split_threshold_bytes must be > 0".to_string());
-        }
         if self.max_open_shards == Some(0) {
             return Err("max_open_shards must be > 0 when set".to_string());
         }
@@ -534,6 +546,12 @@ impl DbnodeConfig {
         let mut seen_tenants = BTreeSet::new();
         for entry in &self.auth_tenants {
             validate_tenant_id(&entry.tenant_id)?;
+            if entry.tenant_id != self.tenant_id {
+                return Err(format!(
+                    "dbnode is single-tenant: auth_tenants entry '{}' does not match tenant_id '{}'",
+                    entry.tenant_id, self.tenant_id
+                ));
+            }
             if entry.token.is_empty() {
                 return Err(format!(
                     "auth_tenants token for '{}' must not be empty",

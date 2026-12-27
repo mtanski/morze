@@ -88,6 +88,15 @@ impl OutboxDrainer {
             .unwrap_or(0)
     }
 
+    /// Number of unacknowledged rows waiting across all targets for `source_shard_id`.
+    pub fn pending_count_for_source(&self, source_shard_id: u64) -> u64 {
+        self.queues
+            .iter()
+            .filter(|&(&(src, _), _)| src == source_shard_id)
+            .map(|(_, m)| m.len() as u64)
+            .sum()
+    }
+
     /// Total number of unacknowledged rows across all shard pairs.
     pub fn total_pending(&self) -> usize {
         self.queues.values().map(|m| m.len()).sum()

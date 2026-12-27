@@ -72,6 +72,9 @@ pub trait DbFsBackend: Send + Sync {
     /// Append `data` to `path` as a durable sealed extent, creating `path` if absent.
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), DbStorageError>;
 
+    /// Seal `path` so no further appends can succeed.
+    fn seal_file(&self, path: &str) -> Result<(), DbStorageError>;
+
     /// Read the complete contents of `path`.
     fn read_file(&self, path: &str) -> Result<Vec<u8>, DbStorageError>;
 
@@ -132,4 +135,98 @@ pub trait DbFsBackend: Send + Sync {
 
     /// List all leases matching `prefix` with active status evaluated at `now_ms`.
     fn list_leases(&self, prefix: &str, now_ms: u64) -> Result<Vec<LeaseInfo>, DbStorageError>;
+}
+
+/// Exclusive, lock-free lease backend moved into a dedicated heartbeat thread.
+pub trait LeaseBackend: Send + 'static {
+    /// Acquire (or renew if already owned by `owner`) a lease on `key`.
+    fn acquire_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError>;
+
+    /// Renew an active lease verifying `owner` and `expected_epoch`.
+    fn renew_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError>;
+
+    /// Release a lease if held by `owner` at `expected_epoch`.
+    fn release_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+    ) -> Result<(), DbStorageError>;
+}
+
+impl LeaseBackend for std::sync::Arc<dyn DbFsBackend> {
+    fn acquire_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError> {
+        (**self).acquire_lease(key, owner, ttl_ms, now_ms)
+    }
+
+    fn renew_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError> {
+        (**self).renew_lease(key, owner, expected_epoch, ttl_ms, now_ms)
+    }
+
+    fn release_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+    ) -> Result<(), DbStorageError> {
+        (**self).release_lease(key, owner, expected_epoch)
+    }
+}
+
+impl<T: DbFsBackend + 'static> LeaseBackend for std::sync::Arc<T> {
+    fn acquire_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError> {
+        (**self).acquire_lease(key, owner, ttl_ms, now_ms)
+    }
+
+    fn renew_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<LeaseInfo, DbStorageError> {
+        (**self).renew_lease(key, owner, expected_epoch, ttl_ms, now_ms)
+    }
+
+    fn release_lease(
+        &mut self,
+        key: &str,
+        owner: u64,
+        expected_epoch: u64,
+    ) -> Result<(), DbStorageError> {
+        (**self).release_lease(key, owner, expected_epoch)
+    }
 }

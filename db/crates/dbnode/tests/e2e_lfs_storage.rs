@@ -23,6 +23,7 @@ use morzedb_dbnode::{
 use morzedb_turso_lsm::{
     drive_get_cf, encode_batch, LaneRowEngine, WalBatch, WalOp, WalSink, RESP_EXEC,
 };
+use reactor::LaneCell;
 use turso_core::StepResult;
 use turso_core::{Database, DatabaseOpts, MemoryIO, OpenOptions, SqliteDialect, Value};
 
@@ -242,14 +243,14 @@ impl Drop for TestCluster {
 }
 
 struct StorageWalSink {
-    storage: Arc<LfsShardStorage>,
+    storage: Arc<LaneCell<LfsShardStorage>>,
     shard_id: u64,
 }
 
 impl WalSink for StorageWalSink {
     fn append(&self, frame: &[u8]) -> Result<(), String> {
         self.storage
-            .wal_append_batch(self.shard_id, frame)
+            .with_mut(|s| s.wal_append_batch(self.shard_id, frame))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -277,21 +278,21 @@ fn int_val(v: &Value) -> i64 {
 #[test]
 fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     let mut cluster = TestCluster::spawn("storage");
-    let backend = Arc::new(LfsFsBackend::from_anchor(cluster.anchor.clone(), 4).expect("lfs backend"));
-    let storage = Arc::new(LfsShardStorage::new(
+    let backend = Arc::new(LfsFsBackend::from_anchor(cluster.anchor.clone()).expect("lfs backend"));
+    let storage = Arc::new(LaneCell::new(LfsShardStorage::new(
         "tenant1",
         backend.clone(),
         test_lsm_config(),
         4 * 1024,
         16,
-    ));
+    )));
 
     let parent = 1u64;
     let left = 2u64;
     let right = 3u64;
 
     // 1. Write SQL rows via LaneRowEngine -> WAL append -> flush -> manifest CAS -> WAL trim.
-    let sst_store = Arc::new(storage.sst_store(parent));
+    let sst_store = Arc::new(storage.with(|s| s.sst_store(parent)));
     let wal_sink = Arc::new(StorageWalSink {
         storage: Arc::clone(&storage),
         shard_id: parent,
@@ -315,63 +316,67 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     )
     .expect("insert rows");
 
-    let segs_before = storage.wal_list_segments(parent).expect("list wal");
+    let segs_before = storage.with(|s| s.wal_list_segments(parent)).expect("list wal");
     assert!(!segs_before.is_empty());
     let last_seg = segs_before.last().unwrap().seg_seq;
     let tx_seq = row_engine.next_tx_seq().unwrap().saturating_sub(1);
 
     let flush = row_engine
         .with_lsm_mut(|lsm| {
-            storage.flush_memtable_and_commit(
-                parent,
-                lsm,
-                &[0],
-                last_seg,
-                tx_seq,
-                Vec::new(),
-                None,
-                None,
-            )
+            storage.with_mut(|s| {
+                s.flush_memtable_and_commit(
+                    parent,
+                    lsm,
+                    &[0],
+                    last_seg,
+                    tx_seq,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            })
         })
         .unwrap()
         .expect("flush parent");
     assert_eq!(flush.pointer.manifest_gen, 1);
 
     let trim_same = storage
-        .trim_obsolete_wal_segments(parent, flush.pointer.flushed_wal_seg)
+        .with_mut(|s| s.trim_obsolete_wal_segments(parent, flush.pointer.flushed_wal_seg))
         .expect("trim wal at flushed_wal_seg");
     // Active segment == flushed_wal_seg must be retained until a later segment is flushed.
-    let kept = storage.wal_list_segments(parent).unwrap();
+    let kept = storage.with(|s| s.wal_list_segments(parent)).unwrap();
     assert!(kept.iter().any(|s| s.seg_seq == flush.pointer.flushed_wal_seg));
     assert!(trim_same.trimmed_segments.iter().all(|&s| s < flush.pointer.flushed_wal_seg));
 
     let trim_past = storage
-        .trim_obsolete_wal_segments(parent, flush.pointer.flushed_wal_seg + 1)
+        .with_mut(|s| s.trim_obsolete_wal_segments(parent, flush.pointer.flushed_wal_seg + 1))
         .expect("trim wal past flushed_wal_seg");
     assert!(trim_past.trimmed_segments.contains(&last_seg));
-    assert!(storage.wal_list_segments(parent).unwrap().is_empty());
+    assert!(storage.with(|s| s.wal_list_segments(parent)).unwrap().is_empty());
 
     // Compact parent (adds a second SST first so compaction runs).
     row_engine
         .with_lsm_mut(|lsm| {
             lsm.put(b"zz_extra".to_vec(), b"extra".to_vec(), tx_seq + 1);
-            storage.flush_memtable_and_commit(
-                parent,
-                lsm,
-                &[0],
-                last_seg,
-                tx_seq + 1,
-                Vec::new(),
-                Some(flush.pointer),
-                None,
-            )
+            storage.with_mut(|s| {
+                s.flush_memtable_and_commit(
+                    parent,
+                    lsm,
+                    &[0],
+                    last_seg,
+                    tx_seq + 1,
+                    Vec::new(),
+                    Some(flush.pointer),
+                    None,
+                )
+            })
         })
         .unwrap()
         .expect("second flush");
-    let (pptr, _) = storage.load_manifest(parent).unwrap().unwrap();
+    let (pptr, _) = storage.with_mut(|s| s.load_manifest(parent)).unwrap().unwrap();
     let (_rep, obs_paths) = row_engine
         .with_lsm_mut(|lsm| {
-            storage.run_compaction_cf(parent, lsm, 0, true, Vec::new(), pptr, None)
+            storage.with_mut(|s| s.run_compaction_cf(parent, lsm, 0, true, Vec::new(), pptr, None))
         })
         .unwrap()
         .expect("compact parent")
@@ -381,7 +386,7 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     }
 
     // Extract a real key inside the parent manifest for splitting.
-    let (pptr2, pmf2) = storage.load_manifest(parent).unwrap().unwrap();
+    let (pptr2, pmf2) = storage.with_mut(|s| s.load_manifest(parent)).unwrap().unwrap();
     let p_manifest = LsmManifest::decode(&pmf2.lsm_manifest_bytes).unwrap();
     let first_meta = p_manifest.iter_all_ssts().next().expect("parent sst");
     let mut split_key = first_meta.min_key.clone();
@@ -389,18 +394,20 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
 
     // Zero-copy reflink split (P -> L, R), then unlink P.
     let _split = storage
-        .split_shard_files(
-            parent,
-            left,
-            right,
-            &p_manifest,
-            &split_key,
-            pptr2.flushed_wal_seg,
-            pptr2.flushed_tx_seq,
-            Vec::new(),
-            Vec::new(),
-            None,
-        )
+        .with_mut(|s| {
+            s.split_shard_files(
+                parent,
+                left,
+                right,
+                &p_manifest,
+                &split_key,
+                pptr2.flushed_wal_seg,
+                pptr2.flushed_tx_seq,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        })
         .expect("split shard files");
     for m in p_manifest.iter_all_ssts() {
         let fid = morzedb_dbnode::SstFileId::from_u128(m.chunk_id_128());
@@ -414,7 +421,7 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     ));
 
     // Persist ShardZero and reopen from LFS/cnode.
-    let s0 = ShardZero::new("tenant1");
+    let mut s0 = ShardZero::new("tenant1");
     let g = s0
         .register_table_group("items", "range", "CREATE TABLE items (id INT)", now_ms())
         .expect("register group");
@@ -431,16 +438,16 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     assert!(s0_reopened.get_shard(right).is_some());
 
     // Snapshot R and verify all split children load cleanly.
-    let snap_files = storage.snapshot_shard(right, "s1").expect("snapshot right");
+    let snap_files = storage.with(|s| s.snapshot_shard(right, "s1")).expect("snapshot right");
     assert!(snap_files >= 1);
 
     // Verify cold read on right shard sees zz_extra.
-    let (_, rmf) = storage.load_manifest(right).unwrap().unwrap();
+    let (_, rmf) = storage.with_mut(|s| s.load_manifest(right)).unwrap().unwrap();
     let mut eng_r = LsmEngine::open(
         test_lsm_config(),
         LsmManifest::decode(&rmf.lsm_manifest_bytes).unwrap(),
     );
-    let r_store = storage.sst_store(right);
+    let r_store = storage.with(|s| s.sst_store(right));
     assert_eq!(
         drive_get_cf(&mut eng_r, 0, b"zz_extra", &r_store).unwrap(),
         Some(b"extra".to_vec())
@@ -461,7 +468,7 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
     let b_engine = Arc::new(unsafe {
         LaneRowEngine::new(
             test_lsm_config(),
-            Arc::new(storage.sst_store(bridge_shard)),
+            Arc::new(storage.with(|s| s.sst_store(bridge_shard))),
             Arc::new(StorageWalSink {
                 storage: Arc::clone(&storage),
                 shard_id: bridge_shard,
@@ -484,27 +491,29 @@ fn e2e_lfs_shard_storage_split_and_lane_bridge() {
         .expect("insert t");
     b_engine
         .with_lsm_mut(|lsm| {
-            storage.flush_memtable_and_commit(
-                bridge_shard,
-                lsm,
-                &[0],
-                0,
-                2,
-                Vec::new(),
-                None,
-                None,
-            )
+            storage.with_mut(|s| {
+                s.flush_memtable_and_commit(
+                    bridge_shard,
+                    lsm,
+                    &[0],
+                    0,
+                    2,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            })
         })
         .unwrap()
         .expect("flush bridge shard");
 
     // Drop caches by reopening manifest on a fresh LaneRowEngine with async_io.
-    let (_, bmf) = storage.load_manifest(bridge_shard).unwrap().unwrap();
+    let (_, bmf) = storage.with_mut(|s| s.load_manifest(bridge_shard)).unwrap().unwrap();
     // SAFETY: test runs strictly on a single thread.
     let cold_b = Arc::new(unsafe {
         LaneRowEngine::new(
             test_lsm_config(),
-            Arc::new(storage.sst_store(bridge_shard)),
+            Arc::new(storage.with(|s| s.sst_store(bridge_shard))),
             Arc::new(StorageWalSink {
                 storage: Arc::clone(&storage),
                 shard_id: bridge_shard,

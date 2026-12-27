@@ -163,7 +163,7 @@ fn sst_file_id_bounds_and_codecs() {
 #[test]
 fn flush_manifest_cas_wal_roll_replay_trim_and_corruption() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 256, 2);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 256, 2);
     let shard_id = 10u64;
     let lease = mem
         .acquire_lease(&host_lease_key("t1", 1), 1, 5_000, now_ms())
@@ -253,7 +253,7 @@ fn flush_manifest_cas_wal_roll_replay_trim_and_corruption() {
 #[test]
 fn ambiguous_cas_safety_for_shard_manifest_and_shard0() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 4);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 4);
     let shard_id = 1u64;
 
     // 1. Ambiguous AFTER apply -> keeps new SST & manifest, reports success.
@@ -300,7 +300,7 @@ fn ambiguous_cas_safety_for_shard_manifest_and_shard0() {
     assert!(mem.file_exists(&gen2_manifest));
 
     // Same 3 scenarios for ShardZero::save_snapshot_durable.
-    let s0 = ShardZero::new("t1");
+    let mut s0 = ShardZero::new("t1");
     let _ = s0.register_table_group("users", "range", "CREATE TABLE users (id INT)", 100);
     mem.fail_next_cas_ambiguous_after_apply();
     let (p1, sup1) = s0.save_snapshot_durable(mem.as_ref(), None).expect("shard0 confirmed");
@@ -343,7 +343,7 @@ fn zero_copy_reflink_split_compaction_and_snapshot() {
     let mem = Arc::new(InMemoryFsBackend::new());
     let mut cfg = test_lsm_config();
     cfg.level_pool_ids = vec![1, 2, 2, 2];
-    let storage = LfsShardStorage::new("t1", mem.clone(), cfg.clone(), 4096, 4);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), cfg.clone(), 4096, 4);
 
     let parent = 1u64;
     let left = 2u64;
@@ -449,7 +449,7 @@ fn deferred_unlink_queue_grace_and_backoff_rotation() {
 #[test]
 fn shard0_sync_routes_pagination_and_concurrent_reader_unblocked() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let s0 = ShardZero::new("t1");
+    let mut s0 = ShardZero::new("t1");
     let g = s0
         .register_table_group("orders", "range", "CREATE TABLE orders (id INT)", 1)
         .expect("register group");
@@ -485,7 +485,7 @@ fn shard0_sync_routes_pagination_and_concurrent_reader_unblocked() {
     assert_eq!(p2.routes.len(), 1);
     assert!(!p2.has_more);
 
-    // Verify concurrent reader completes while save_snapshot_durable is stalled inside put_file.
+    // Verify lock-free RouteSnapshot reads complete while save_snapshot_durable is stalled inside put_file.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
@@ -494,16 +494,15 @@ fn shard0_sync_routes_pagination_and_concurrent_reader_unblocked() {
         let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
     })));
 
-    let s0_arc = Arc::new(s0);
-    let s0_writer = Arc::clone(&s0_arc);
+    let snap = s0.route_snapshot();
     let mem_writer = Arc::clone(&mem);
-    let writer = thread::spawn(move || s0_writer.save_snapshot_durable(mem_writer.as_ref(), None));
+    let writer = thread::spawn(move || s0.save_snapshot_durable(mem_writer.as_ref(), None));
 
     entered_rx.recv_timeout(Duration::from_secs(3)).expect("writer entered put_file");
     let start = Instant::now();
-    assert!(s0_arc.get_shard(11).is_some());
-    assert_eq!(s0_arc.sync_routes(0, 0, 10).routes.len(), 3);
-    assert!(start.elapsed() < Duration::from_secs(1), "reader blocked on snapshot I/O");
+    assert!(snap.get_shard(11).is_some());
+    assert_eq!(snap.sync_routes(0, 0, 10).routes.len(), 3);
+    assert!(start.elapsed() < Duration::from_secs(1), "RouteSnapshot read blocked on snapshot I/O");
 
     let _ = release_tx.send(());
     let (ptr, _superseded) = writer.join().unwrap().expect("snapshot committed");
@@ -574,7 +573,7 @@ fn host_and_shard0_lease_managers_and_outbox_temp_pin() {
 #[test]
 fn wal_cold_init_after_trim_and_same_segment_replay() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 16);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 16);
     let shard_id = 42u64;
 
     // Two transactions sharing the exact same active segment (seg_seq = 1).
@@ -630,7 +629,7 @@ fn wal_cold_init_after_trim_and_same_segment_replay() {
     let _ = storage.trim_obsolete_wal_segments(shard_id, 4).unwrap();
     assert!(storage.wal_list_segments(shard_id).unwrap().is_empty());
 
-    let fresh = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 16);
+    let mut fresh = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 16);
     let f3 = make_wal_frame(3, b"k3", b"v3");
     let next_seg = fresh.wal_append_batch(shard_id, &f3).expect("append after restart");
     assert!(next_seg >= 4, "expected seg_seq >= 4 after cold init, got {next_seg}");
@@ -642,7 +641,7 @@ fn wal_cold_init_after_trim_and_same_segment_replay() {
 #[test]
 fn flush_all_queued_frozen_memtables_and_split_rollback() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
     let shard_id = 7u64;
 
     let mut eng = LsmEngine::new(test_lsm_config());
@@ -656,6 +655,10 @@ fn flush_all_queued_frozen_memtables_and_split_rollback() {
         .flush_memtable_and_commit(shard_id, &mut eng, &[0], 1, 2, Vec::new(), None, None)
         .expect("flush both frozen memtables");
     assert_eq!(report.ssts_flushed, 2);
+    assert_eq!(
+        report.pointer.manifest_gen, 1,
+        "multiple frozen memtables must flush in a single manifest CAS"
+    );
     assert_eq!(eng.frozen_memtable_count(), 0);
 
     let (_, mf) = storage.load_manifest(shard_id).unwrap().unwrap();
@@ -692,7 +695,7 @@ fn flush_all_queued_frozen_memtables_and_split_rollback() {
 #[test]
 fn ambiguous_cas_newer_gen_fails_closed_and_concurrent_shard0_saves() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
     let shard_id = 55u64;
 
     let mut eng = LsmEngine::new(test_lsm_config());
@@ -739,31 +742,25 @@ fn ambiguous_cas_newer_gen_fails_closed_and_concurrent_shard0_saves() {
         "must fail closed and retain files when newer gen is observed"
     );
 
-    // Concurrent ShardZero::save_snapshot_durable calls serialize safely.
-    let s0 = Arc::new(ShardZero::new("t_conc"));
+    // Sequential single-owner ShardZero::save_snapshot_durable advances snapshot_gen monotonically.
+    let mut s0 = ShardZero::new("t_conc");
     let g = s0
         .register_table_group("t", "range", "CREATE TABLE t (id INT)", 1)
         .unwrap();
     s0.create_shard(1, g.group_id, vec![], vec![], 1, "127.0.0.1:9400".into(), 0, 1)
         .unwrap();
-    let s0_a = Arc::clone(&s0);
-    let mem_a = Arc::clone(&mem);
-    let s0_b = Arc::clone(&s0);
-    let mem_b = Arc::clone(&mem);
-    let t1 = thread::spawn(move || s0_a.save_snapshot_durable(mem_a.as_ref(), None));
-    let t2 = thread::spawn(move || s0_b.save_snapshot_durable(mem_b.as_ref(), None));
-    let (p1, _sup1) = t1.join().unwrap().expect("save 1");
-    let (p2, _sup2) = t2.join().unwrap().expect("save 2");
-    assert_ne!(p1.snapshot_gen, p2.snapshot_gen);
+    let (p1, _sup1) = s0.save_snapshot_durable(mem.as_ref(), None).expect("save 1");
+    let (p2, _sup2) = s0.save_snapshot_durable(mem.as_ref(), None).expect("save 2");
+    assert_eq!(p2.snapshot_gen, p1.snapshot_gen + 1);
     let reloaded = ShardZero::load_or_new("t_conc", mem.as_ref()).expect("reload shard0");
     assert!(reloaded.get_shard(1).is_some());
-    assert_eq!(reloaded.persisted_gen(), p1.snapshot_gen.max(p2.snapshot_gen));
+    assert_eq!(reloaded.persisted_gen(), p2.snapshot_gen);
 }
 
 #[test]
 fn load_manifest_preserves_higher_wal_segments_and_split_bounds() {
     let mem = Arc::new(InMemoryFsBackend::new());
-    let storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
+    let mut storage = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
     let shard_id = 77u64;
 
     // Commit manifest with flushed_wal_seg = 2.
@@ -787,7 +784,7 @@ fn load_manifest_preserves_higher_wal_segments_and_split_bounds() {
     }
 
     // Reopen fresh storage, call load_manifest(), then append: MUST land in seg 5.
-    let fresh = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
+    let mut fresh = LfsShardStorage::new("t1", mem.clone(), test_lsm_config(), 4096, 8);
     let loaded = fresh.load_manifest(shard_id).expect("load manifest");
     assert!(loaded.is_some());
     let f5 = make_wal_frame(4, b"k5", b"v5");
@@ -797,7 +794,7 @@ fn load_manifest_preserves_higher_wal_segments_and_split_bounds() {
     assert_eq!(appended_seg, 5);
 
     // ShardZero::apply_split rejects out-of-range split_key values.
-    let s0 = ShardZero::new("t1");
+    let mut s0 = ShardZero::new("t1");
     let g = s0
         .register_table_group("bounded", "range", "CREATE TABLE bounded (id INT)", 1)
         .expect("register group");
@@ -817,4 +814,114 @@ fn load_manifest_preserves_higher_wal_segments_and_split_bounds() {
     assert!(s0.apply_split(10, 11, 12, b"m".to_vec(), 1, 1).is_err());
     assert!(s0.apply_split(10, 11, 12, b"z".to_vec(), 1, 1).is_err());
     assert!(s0.apply_split(10, 11, 12, b"g".to_vec(), 1, 1).is_ok());
+}
+
+#[test]
+fn shard0_superseded_snapshot_cleanup_and_orphan_sweep() {
+    let mem = Arc::new(InMemoryFsBackend::new());
+    let mut s0 = ShardZero::new("t1");
+    let g = s0
+        .register_table_group("orders", "range", "CREATE TABLE orders (id INT)", 1)
+        .expect("register group");
+    s0.create_shard(
+        1,
+        g.group_id,
+        Vec::new(),
+        Vec::new(),
+        1,
+        "127.0.0.1:9400".into(),
+        0,
+        1,
+    )
+    .expect("create shard");
+
+    let lease_key = morzedb_dbnode::shard0_lease_key("t1");
+    let now = morzedb_dbnode::now_ms();
+    let info1 = mem
+        .acquire_lease(&lease_key, 1, 60_000, now)
+        .expect("acquire lease");
+    let fence = morzedb_dbnode::LeaseFence {
+        lease_key: lease_key.clone(),
+        expected_owner: 1,
+        expected_epoch: info1.lease_epoch,
+    };
+
+    // Gen 1: no superseded snapshot.
+    let (p1, sup1) = s0
+        .save_snapshot_durable(mem.as_ref(), Some(&fence))
+        .expect("save gen 1");
+    assert!(sup1.is_none());
+
+    // Gen 2 via persist_reassignments_durable: returns gen 1 path as superseded.
+    let (changed, p2, sup2) = s0
+        .persist_reassignments_durable(
+            &[(1, 2, "127.0.0.1:9401".into(), 0, 2)],
+            mem.as_ref(),
+            Some(&fence),
+        )
+        .expect("reassign durable");
+    assert_eq!(changed, 1);
+    assert_eq!(p2.snapshot_gen, p1.snapshot_gen + 1);
+    assert_eq!(
+        sup2.as_deref(),
+        Some(shard0_snapshot_path("t1", p1.snapshot_gen).as_str())
+    );
+
+    // Gen 3 via apply_split_durable: returns gen 2 path as superseded.
+    let (_l, _r, _epoch, p3, sup3) = s0
+        .apply_split_durable(
+            1,
+            2,
+            3,
+            b"m".to_vec(),
+            1,
+            1,
+            mem.as_ref(),
+            Some(&fence),
+        )
+        .expect("split durable");
+    assert_eq!(p3.snapshot_gen, p2.snapshot_gen + 1);
+    assert_eq!(
+        sup3.as_deref(),
+        Some(shard0_snapshot_path("t1", p2.snapshot_gen).as_str())
+    );
+
+    // Save gen 4 so active=4, cutoff=3 (gen 1 and gen 2 are orphans; gen 3 & 4 remain).
+    let (p4, _sup4) = s0
+        .save_snapshot_durable(mem.as_ref(), Some(&fence))
+        .expect("save gen 4");
+    assert_eq!(p4.snapshot_gen, 4);
+
+    // Stale fence must fail closed without deleting snapshots.
+    let stale_fence = morzedb_dbnode::LeaseFence {
+        lease_key: lease_key.clone(),
+        expected_owner: 1,
+        expected_epoch: 0,
+    };
+    let info2 = mem
+        .acquire_lease(&lease_key, 1, 60_000, now.saturating_add(100_000))
+        .expect("re-acquire lease at epoch 2");
+    let fence2 = morzedb_dbnode::LeaseFence {
+        lease_key: lease_key.clone(),
+        expected_owner: 1,
+        expected_epoch: info2.lease_epoch,
+    };
+    let _ = s0
+        .save_snapshot_durable(mem.as_ref(), Some(&fence2))
+        .expect("save gen 5 at epoch 2");
+    assert!(matches!(
+        s0.sweep_orphan_snapshots(mem.as_ref(), &stale_fence),
+        Err(DbStorageError::CasConflict(_))
+    ));
+
+    // Active=5, cutoff=4 => gens 1, 2, 3 are swept; gens 4 and 5 stay.
+    let removed = s0
+        .sweep_orphan_snapshots(mem.as_ref(), &fence2)
+        .expect("sweep orphans");
+    assert_eq!(removed, 3);
+    assert!(!mem.file_exists(&shard0_snapshot_path("t1", 1)));
+    assert!(!mem.file_exists(&shard0_snapshot_path("t1", 2)));
+    assert!(!mem.file_exists(&shard0_snapshot_path("t1", 3)));
+    assert!(mem.file_exists(&shard0_snapshot_path("t1", 4)));
+    assert!(mem.file_exists(&shard0_snapshot_path("t1", 5)));
 }

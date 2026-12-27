@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel:defs.bzl", "morze_integration_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -18,28 +18,53 @@ _DBNODE_ALIASES = {
 }
 
 _DBNODE_DEPS = [
+    "//blocks/auth",
+    "//blocks/logging",
     "//blocks/lsm",
+    "//blocks/metrics",
+    "//client/cli-args:cli_args",
     "//client/cnode",
     "//client/fs",
     "//db/crates/proto",
+    "//db/crates/sql",
     "//db/crates/turso-lsm",
     "//laneio",
     "//proto/cnode",
     "//proto/lfsnode",
     "//reactor",
+    "//shinkansen",
+    "@crates//:bytes",
+    "@crates//:clap",
     "@crates//:crc32fast",
+    "@crates//:io-uring",
+    "@crates//:libc",
     "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:signal-hook",
     "@crates//:thiserror",
     "@crates//:toml",
+    "@crates//:turso_core",
+    "@crates//:turso_parser",
 ]
 
 rust_library(
     name = "dbnode",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
     aliases = _DBNODE_ALIASES,
     crate_name = "morzedb_dbnode",
     edition = "2021",
     deps = _DBNODE_DEPS,
+)
+
+rust_binary(
+    name = "dbnode_bin",
+    srcs = ["src/main.rs"],
+    aliases = _DBNODE_ALIASES,
+    edition = "2021",
+    deps = [":dbnode"] + _DBNODE_DEPS,
 )
 
 _DBNODE_TEST_ALIASES = {
@@ -50,11 +75,16 @@ _DBNODE_TEST_ALIASES = {
 
 _DBNODE_TEST_DEPS = [
     ":dbnode",
+    "//blocks/auth",
+    "//blocks/logging",
     "//blocks/lsm",
+    "//blocks/metrics",
+    "//client/cli-args:cli_args",
     "//client/cnode",
     "//client/fs",
     "//cnode:cnode_lib",
     "//db/crates/proto",
+    "//db/crates/sql",
     "//db/crates/turso-lsm",
     "//diskio",
     "//laneio",
@@ -62,12 +92,20 @@ _DBNODE_TEST_DEPS = [
     "//proto/cnode",
     "//proto/lfsnode",
     "//reactor",
+    "//shinkansen",
     "//snode:snode_lib",
+    "@crates//:bytes",
+    "@crates//:clap",
     "@crates//:crc32fast",
+    "@crates//:io-uring",
+    "@crates//:libc",
     "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:signal-hook",
     "@crates//:thiserror",
     "@crates//:toml",
     "@crates//:turso_core",
+    "@crates//:turso_parser",
 ]
 
 rust_test(
@@ -85,6 +123,24 @@ rust_test(
     deps = _DBNODE_TEST_DEPS,
 )
 
+rust_test(
+    name = "lane_p0_tests",
+    srcs = ["tests/lane_p0_tests.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _DBNODE_TEST_DEPS,
+)
+
+rust_test(
+    name = "server_p0_and_failover",
+    srcs = ["tests/server_p0_and_failover.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    data = [":dbnode_bin"],
+    edition = "2021",
+    env = {"MORZE_DBNODE_BIN": "$(rootpath :dbnode_bin)"},
+    deps = _DBNODE_TEST_DEPS,
+)
+
 morze_integration_test(
     name = "e2e_lfs_storage",
     srcs = ["tests/e2e_lfs_storage.rs"],
@@ -93,5 +149,37 @@ morze_integration_test(
     data = ["//snode:snode"],
     edition = "2021",
     env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _DBNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_dbnode_on_lfs",
+    srcs = ["tests/e2e_dbnode_on_lfs.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    crate_root = "tests/e2e_dbnode_on_lfs.rs",
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _DBNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "multiprocess_cluster_e2e",
+    srcs = ["tests/multiprocess_cluster_e2e.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    crate_root = "tests/multiprocess_cluster_e2e.rs",
+    data = [
+        ":dbnode_bin",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_DBNODE_BIN": "$(rootpath :dbnode_bin)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     deps = _DBNODE_TEST_DEPS,
 )

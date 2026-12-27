@@ -1,10 +1,9 @@
 //! Single-threaded, lock-free lane bridge driving SSTable range reads and WAL
 //! appends cooperatively over [`morze_fs_client::FiberFsReactor`].
 //!
-//! Uses zero `Mutex`/`RwLock` on the hot path: lane-owned queues live behind
-//! single-thread [`UnsafeCell`] guarded by runtime `ThreadId` assertions.
+//! Uses zero `Mutex`/`RwLock` on the hot path: lane-owned queues use
+//! [`reactor::LaneQueue`] guarded by runtime `ThreadId` assertions.
 
-use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::thread::ThreadId;
@@ -14,6 +13,7 @@ use cnode::wire::Anchor;
 use laneio::Ring;
 use morze_fs_client::{FiberFsClient, FiberFsReactor, FsClientError};
 use morzedb_turso_lsm::{AsyncSstIo, PendingSstRead, SstReadHandle, SstReadKind};
+use reactor::LaneQueue;
 
 use crate::backend::DbStorageError;
 use crate::paths::{shard_sst_path, shard_wal_dir, shard_wal_path, SstFileId};
@@ -63,50 +63,7 @@ struct ShardWalState {
 pub struct LaneAsyncSstIo {
     owner_thread: ThreadId,
     shard_id: u64,
-    queue: Arc<LaneReadQueue>,
-}
-
-struct LaneReadQueue {
-    owner_thread: ThreadId,
-    items: UnsafeCell<Vec<QueuedSstRead>>,
-}
-
-// SAFETY: Enforced single-thread lane ownership via runtime `assert_eq!` on `owner_thread`.
-unsafe impl Send for LaneReadQueue {}
-// SAFETY: Enforced single-thread lane ownership via runtime `assert_eq!` on `owner_thread`.
-unsafe impl Sync for LaneReadQueue {}
-
-impl LaneReadQueue {
-    fn new(owner_thread: ThreadId) -> Self {
-        Self {
-            owner_thread,
-            items: UnsafeCell::new(Vec::new()),
-        }
-    }
-
-    fn push(&self, item: QueuedSstRead) {
-        assert_eq!(
-            std::thread::current().id(),
-            self.owner_thread,
-            "LaneAsyncSstIo accessed from wrong thread"
-        );
-        // SAFETY: Checked single-thread affinity above; no re-entrant borrows exist.
-        unsafe {
-            (*self.items.get()).push(item);
-        }
-    }
-
-    fn drain_into(&self, out: &mut Vec<QueuedSstRead>) {
-        assert_eq!(
-            std::thread::current().id(),
-            self.owner_thread,
-            "LaneAsyncSstIo drained from wrong thread"
-        );
-        // SAFETY: Checked single-thread affinity above; no re-entrant borrows exist.
-        unsafe {
-            out.append(&mut *self.items.get());
-        }
-    }
+    queue: Arc<LaneQueue<QueuedSstRead>>,
 }
 
 impl LaneAsyncSstIo {
@@ -182,7 +139,7 @@ pub struct LaneLfsBridge {
     tenant_id: String,
     owner_thread: ThreadId,
     reactor: FiberFsReactor<BridgeFiberResult>,
-    queue: Arc<LaneReadQueue>,
+    queue: Arc<LaneQueue<QueuedSstRead>>,
     max_wal_seg_bytes: u64,
     max_wal_seg_extents: u32,
     next_op_id: u64,
@@ -212,7 +169,7 @@ impl LaneLfsBridge {
             tenant_id: tenant_id.into(),
             owner_thread,
             reactor,
-            queue: Arc::new(LaneReadQueue::new(owner_thread)),
+            queue: Arc::new(LaneQueue::new()),
             max_wal_seg_bytes: max_wal_seg_bytes.max(1),
             max_wal_seg_extents: max_wal_seg_extents.max(1),
             next_op_id: 1,

@@ -1,6 +1,8 @@
 //! Deterministic in-memory [`DbFsBackend`] with CoW extent-refcounted reflinks,
 //! TTL/epoch-fenced leases, and fault-injection hooks for tests.
 
+#![allow(clippy::disallowed_types)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,7 @@ struct MemExtent {
 #[derive(Default)]
 struct MemFile {
     extent_ids: Vec<u64>,
+    sealed: bool,
 }
 
 struct MemState {
@@ -334,7 +337,13 @@ impl DbFsBackend for InMemoryFsBackend {
         if !data.is_empty() {
             extent_ids.push(st.alloc_extent(data.to_vec()));
         }
-        st.files.insert(p, MemFile { extent_ids });
+        st.files.insert(
+            p,
+            MemFile {
+                extent_ids,
+                sealed: false,
+            },
+        );
         Ok(())
     }
 
@@ -353,9 +362,23 @@ impl DbFsBackend for InMemoryFsBackend {
                 "path is a directory: {p}"
             )));
         }
+        if st.files.get(&p).is_some_and(|f| f.sealed) {
+            return Err(DbStorageError::LeaseLost(format!("file is sealed: {p}")));
+        }
         let ext_id = st.alloc_extent(data.to_vec());
         let file = st.files.entry(p).or_default();
         file.extent_ids.push(ext_id);
+        Ok(())
+    }
+
+    fn seal_file(&self, path: &str) -> Result<(), DbStorageError> {
+        let p = norm_path(path)?;
+        let mut st = self.lock_state()?;
+        let file = st
+            .files
+            .get_mut(&p)
+            .ok_or_else(|| DbStorageError::NotFound(p))?;
+        file.sealed = true;
         Ok(())
     }
 
@@ -432,6 +455,7 @@ impl DbFsBackend for InMemoryFsBackend {
             dst_p,
             MemFile {
                 extent_ids: src_extents,
+                sealed: false,
             },
         );
         Ok(())

@@ -4,9 +4,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::backend::{now_ms, DbFsBackend, DbStorageError, LeaseFence};
+use crate::backend::{now_ms, DbStorageError, LeaseBackend, LeaseFence};
 use crate::paths::{host_lease_key, shard0_lease_key};
 
 /// Shared read-only lease state published by a lease manager.
@@ -60,13 +60,27 @@ impl LeaseStatus {
     }
 }
 
+fn release_if_active(
+    backend: &mut dyn LeaseBackend,
+    lease_key: &str,
+    owner: u64,
+    epoch: u64,
+    status: &LeaseStatus,
+) {
+    if !status.was_lost() {
+        let _ = backend.release_lease(lease_key, owner, epoch);
+        status.mark_lost();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_renewal_loop(
     thread_name: String,
     lease_key: String,
     owner: u64,
     initial_epoch: u64,
     ttl_ms: u64,
-    backend: Arc<dyn DbFsBackend>,
+    mut backend: Box<dyn LeaseBackend>,
     status: Arc<LeaseStatus>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, DbStorageError> {
@@ -78,15 +92,34 @@ fn spawn_renewal_loop(
         .name(thread_name)
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let mut slept = Duration::ZERO;
-                while slept < renew_every {
-                    if stop.load(Ordering::Acquire) || status.was_lost() {
+                let wake_at = Instant::now() + renew_every;
+                while let Some(rem) = wake_at.checked_duration_since(Instant::now()) {
+                    if stop.load(Ordering::Acquire) {
+                        release_if_active(
+                            backend.as_mut(),
+                            &lease_key,
+                            owner,
+                            initial_epoch,
+                            &status,
+                        );
                         return;
                     }
-                    thread::sleep(sleep_step);
-                    slept += sleep_step;
+                    if status.was_lost() {
+                        return;
+                    }
+                    thread::park_timeout(rem.min(sleep_step));
                 }
-                if stop.load(Ordering::Acquire) || status.was_lost() {
+                if stop.load(Ordering::Acquire) {
+                    release_if_active(
+                        backend.as_mut(),
+                        &lease_key,
+                        owner,
+                        initial_epoch,
+                        &status,
+                    );
+                    return;
+                }
+                if status.was_lost() {
                     return;
                 }
                 let t = now_ms();
@@ -111,29 +144,36 @@ fn spawn_renewal_loop(
                     }
                 }
             }
+            release_if_active(
+                backend.as_mut(),
+                &lease_key,
+                owner,
+                initial_epoch,
+                &status,
+            );
         })
         .map_err(|e| DbStorageError::Io(format!("failed to spawn lease heartbeat thread: {e}")))
 }
 
 /// Manages the per-node host lease `morzedb/<tenant>/lease/dbnode/<node_id>`
-/// on a dedicated background renewal thread.
+/// on a dedicated background renewal thread that exclusively owns the lease backend.
 pub struct HostLeaseManager {
     tenant_id: String,
     node_id: u64,
     lease_key: String,
-    backend: Arc<dyn DbFsBackend>,
     status: Arc<LeaseStatus>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl HostLeaseManager {
-    /// Acquire the host lease synchronously and spawn its background heartbeat thread.
+    /// Acquire the host lease synchronously and move `backend` exclusively into
+    /// the background heartbeat thread.
     pub fn start(
         tenant_id: impl Into<String>,
         node_id: u64,
         ttl_ms: u64,
-        backend: Arc<dyn DbFsBackend>,
+        mut backend: impl LeaseBackend,
     ) -> Result<Self, DbStorageError> {
         let tenant_id = tenant_id.into();
         if ttl_ms < 100 {
@@ -146,27 +186,20 @@ impl HostLeaseManager {
         let info = backend.acquire_lease(&lease_key, node_id, ttl_ms, t0)?;
         let status = Arc::new(LeaseStatus::new(info.lease_epoch, info.lease_until_ms, true));
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = match spawn_renewal_loop(
+        let handle = spawn_renewal_loop(
             format!("dbnode-host-lease-{node_id}"),
             lease_key.clone(),
             node_id,
             info.lease_epoch,
             ttl_ms,
-            Arc::clone(&backend),
+            Box::new(backend),
             Arc::clone(&status),
             Arc::clone(&stop),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = backend.release_lease(&lease_key, node_id, info.lease_epoch);
-                return Err(e);
-            }
-        };
+        )?;
         Ok(Self {
             tenant_id,
             node_id,
             lease_key,
-            backend,
             status,
             stop,
             handle: Some(handle),
@@ -201,17 +234,14 @@ impl HostLeaseManager {
         }
     }
 
-    /// Stop the heartbeat thread, join it, and release the lease best-effort.
+    /// Stop the heartbeat thread and wait for it to release the lease and exit.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
-        if !self.status.was_lost() {
-            let epoch = self.status.epoch();
-            let _ = self.backend.release_lease(&self.lease_key, self.node_id, epoch);
-            self.status.mark_lost();
-        }
+        self.status.mark_lost();
     }
 }
 
@@ -222,24 +252,25 @@ impl Drop for HostLeaseManager {
 }
 
 /// Manages the tenant-scoped `ShardZero` leader lease `morzedb/<tenant>/lease/shard0`
-/// independently from the host lease on a dedicated background renewal thread.
+/// independently from the host lease on a dedicated background renewal thread
+/// that exclusively owns the lease backend.
 pub struct Shard0LeaseManager {
     tenant_id: String,
     node_id: u64,
     lease_key: String,
-    backend: Arc<dyn DbFsBackend>,
     status: Arc<LeaseStatus>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Shard0LeaseManager {
-    /// Acquire the `ShardZero` leader lease synchronously and spawn its heartbeat thread.
+    /// Acquire the `ShardZero` leader lease synchronously and move `backend`
+    /// exclusively into the background heartbeat thread.
     pub fn start(
         tenant_id: impl Into<String>,
         node_id: u64,
         ttl_ms: u64,
-        backend: Arc<dyn DbFsBackend>,
+        mut backend: impl LeaseBackend,
     ) -> Result<Self, DbStorageError> {
         let tenant_id = tenant_id.into();
         if ttl_ms < 100 {
@@ -252,27 +283,20 @@ impl Shard0LeaseManager {
         let info = backend.acquire_lease(&lease_key, node_id, ttl_ms, t0)?;
         let status = Arc::new(LeaseStatus::new(info.lease_epoch, info.lease_until_ms, true));
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = match spawn_renewal_loop(
+        let handle = spawn_renewal_loop(
             format!("dbnode-shard0-lease-{node_id}"),
             lease_key.clone(),
             node_id,
             info.lease_epoch,
             ttl_ms,
-            Arc::clone(&backend),
+            Box::new(backend),
             Arc::clone(&status),
             Arc::clone(&stop),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = backend.release_lease(&lease_key, node_id, info.lease_epoch);
-                return Err(e);
-            }
-        };
+        )?;
         Ok(Self {
             tenant_id,
             node_id,
             lease_key,
-            backend,
             status,
             stop,
             handle: Some(handle),
@@ -307,17 +331,14 @@ impl Shard0LeaseManager {
         }
     }
 
-    /// Stop the heartbeat thread, join it, and release the lease best-effort.
+    /// Stop the heartbeat thread and wait for it to release the lease and exit.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
-        if !self.status.was_lost() {
-            let epoch = self.status.epoch();
-            let _ = self.backend.release_lease(&self.lease_key, self.node_id, epoch);
-            self.status.mark_lost();
-        }
+        self.status.mark_lost();
     }
 }
 

@@ -69,6 +69,20 @@ pub(super) fn retry_on_enomem<T>(
     }
 }
 
+/// Validate an explicit `rx_buffers` count for an io_uring provided buffer ring.
+///
+/// The kernel requires a power-of-two entry count in `1..=32768` (the largest
+/// power of two representable as `u16`).
+pub(super) fn validate_rx_buffers(rx_buffers: usize) -> io::Result<u16> {
+    if !(1..=32_768).contains(&rx_buffers) || !rx_buffers.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("rx_buffers must be a power of two in 1..=32768, got {rx_buffers}"),
+        ));
+    }
+    Ok(rx_buffers as u16)
+}
+
 impl BatchIoUring {
     /// Compute `(rx_buffers, slot_bytes)` for a path of known `mtu`, honoring
     /// `requested` as a floor and rounding `slot_bytes` to 4 KiB pages.
@@ -98,13 +112,7 @@ impl BatchIoUring {
         rx_buffers: usize,
         tx_slots: usize,
     ) -> io::Result<Self> {
-        if !rx_buffers.is_power_of_two() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("rx_buffers must be a power of two, got {rx_buffers}"),
-            ));
-        }
-        let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
+        let rx_buffers = validate_rx_buffers(rx_buffers)? as usize;
         let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
             Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, None, None)
@@ -136,13 +144,7 @@ impl BatchIoUring {
         tx_slots: usize,
         ring: Arc<laneio::Ring>,
     ) -> io::Result<Self> {
-        if !rx_buffers.is_power_of_two() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("rx_buffers must be a power of two, got {rx_buffers}"),
-            ));
-        }
-        let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
+        let rx_buffers = validate_rx_buffers(rx_buffers)? as usize;
         let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
             Self::bind_with_sizing_inner(
@@ -182,16 +184,62 @@ impl BatchIoUring {
         lanes: usize,
     ) -> io::Result<Self> {
         crate::bearer::reuseport_bpf::validate_lane_count(lanes)?;
-        if !rx_buffers.is_power_of_two() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("rx_buffers must be a power of two, got {rx_buffers}"),
-            ));
-        }
-        let rx_buffers = rx_buffers.clamp(1, u16::MAX as usize);
+        let rx_buffers = validate_rx_buffers(rx_buffers)? as usize;
         let tx_slots = tx_slots.clamp(1, u16::MAX as usize);
         retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
             Self::bind_with_sizing_inner(local, max_packet, rx_buffers, tx_slots, Some(lanes), None)
+        })
+    }
+
+    /// Bind on a caller-owned shared [`laneio::Ring`] with `SO_REUSEPORT` enabled.
+    ///
+    /// When `cbpf_lanes` is `Some(k)` (`k` in `{1, 2, 4, 8, 16}`), attaches the
+    /// session-id cBPF steering program; when `None`, uses kernel 4-tuple
+    /// `SO_REUSEPORT` hashing (supporting arbitrary non-power-of-two lane counts).
+    pub fn bind_on_ring_reuseport(
+        local: SocketAddr,
+        max_packet: usize,
+        ring: Arc<laneio::Ring>,
+        cbpf_lanes: Option<usize>,
+    ) -> io::Result<Self> {
+        let rx_buffers = DEFAULT_RX_BUFFERS.clamp(1, u16::MAX as usize);
+        let tx_slots = DEFAULT_TX_SLOTS.clamp(1, u16::MAX as usize);
+        if let Some(lanes) = cbpf_lanes {
+            crate::bearer::reuseport_bpf::validate_lane_count(lanes)?;
+        }
+        retry_on_enomem(crate::config::RING_SETUP_RETRY_DELAYS_MS, || {
+            let socket = if let Some(lanes) = cbpf_lanes {
+                crate::bearer::reuseport_bpf::bind_reuseport_udp(local, lanes)?
+            } else {
+                let sock = socket2::Socket::new(
+                    socket2::Domain::for_address(local),
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                sock.set_nonblocking(true)?;
+                let enable: libc::c_int = 1;
+                let ret = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEPORT,
+                        (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if ret != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                sock.bind(&local.into())?;
+                sock.into()
+            };
+            Self::bind_with_sizing_socket(
+                socket,
+                max_packet,
+                rx_buffers,
+                tx_slots,
+                Some(Arc::clone(&ring)),
+            )
         })
     }
 
@@ -215,6 +263,16 @@ impl BatchIoUring {
             sock.bind(&local.into())?;
             sock.into()
         };
+        Self::bind_with_sizing_socket(socket, max_packet, rx_buffers, tx_slots, existing_ring)
+    }
+
+    fn bind_with_sizing_socket(
+        socket: UdpSocket,
+        max_packet: usize,
+        rx_buffers: usize,
+        tx_slots: usize,
+        existing_ring: Option<Arc<laneio::Ring>>,
+    ) -> io::Result<Self> {
         crate::bearer::size_socket_buffers(&socket);
         let (
             ring,

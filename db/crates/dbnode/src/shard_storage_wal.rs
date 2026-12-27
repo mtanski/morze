@@ -2,7 +2,6 @@
 //! [`LfsShardStorage`].
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
 
 use morze_lsm::LsmEngine;
 use morzedb_turso_lsm::{decode_batch_ref, replay_frames_into_lsm_state, MAX_BATCH_BYTES};
@@ -12,7 +11,7 @@ use crate::paths::{shard_manifest_ptr_key, shard_wal_dir, shard_wal_path};
 use crate::shard_storage::{ActiveWalSeg, LfsShardStorage};
 use crate::shard_storage_codec::ShardManifestPtr;
 
-const WAL_RECORD_HEADER_LEN: usize = 4;
+pub(crate) const WAL_RECORD_HEADER_LEN: usize = 4;
 const UNLINK_BASE_BACKOFF_MS: u64 = 50;
 const UNLINK_MAX_BACKOFF_MS: u64 = 60_000;
 
@@ -84,6 +83,19 @@ impl DeferredUnlinkQueue {
     /// Attempt to unlink up to `budget` eligible entries ready at `now_ms`.
     /// Returns the number of entries removed (unlinked or already absent).
     pub fn drain(&mut self, backend: &dyn DbFsBackend, now_ms: u64, budget: usize) -> usize {
+        self.drain_with_pin_check(backend, now_ms, budget, |_| false)
+    }
+
+    /// Attempt to unlink up to `budget` eligible entries ready at `now_ms`,
+    /// deferring any entry where `is_pinned(&path)` returns `true` with a short
+    /// backoff rotation instead of unlinking it.
+    pub fn drain_with_pin_check(
+        &mut self,
+        backend: &dyn DbFsBackend,
+        now_ms: u64,
+        budget: usize,
+        mut is_pinned: impl FnMut(&str) -> bool,
+    ) -> usize {
         if budget == 0 || self.entries.is_empty() {
             return 0;
         }
@@ -98,6 +110,11 @@ impl DeferredUnlinkQueue {
             };
             scanned += 1;
             if now_ms < item.eligible_at_ms || now_ms < item.next_attempt_ms {
+                self.entries.push_back(item);
+                continue;
+            }
+            if is_pinned(&item.path) {
+                item.next_attempt_ms = now_ms.saturating_add(UNLINK_BASE_BACKOFF_MS);
                 self.entries.push_back(item);
                 continue;
             }
@@ -122,24 +139,12 @@ impl DeferredUnlinkQueue {
 }
 
 impl LfsShardStorage {
-    pub(crate) fn shard_wal_lock(&self, shard_id: u64) -> Result<Arc<Mutex<()>>, DbStorageError> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-        Ok(Arc::clone(
-            st.wal_locks
-                .entry(shard_id)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        ))
-    }
-
     /// Append a length-prefixed `MDBC` WAL frame to `shard_id`'s active segment,
     /// rolling automatically at `max_wal_seg_extents` or `max_wal_seg_bytes`.
     ///
-    /// Serializes appends per shard and rolls forward on any append failure so
-    /// subsequent frames never mix onto a potentially torn segment.
-    pub fn wal_append_batch(&self, shard_id: u64, frame: &[u8]) -> Result<u64, DbStorageError> {
+    /// Rolls forward on any append failure so subsequent frames never mix onto
+    /// a potentially torn segment.
+    pub fn wal_append_batch(&mut self, shard_id: u64, frame: &[u8]) -> Result<u64, DbStorageError> {
         if frame.len() > MAX_BATCH_BYTES {
             return Err(DbStorageError::InvalidArgument(format!(
                 "WAL frame length {} exceeds maximum {MAX_BATCH_BYTES}",
@@ -154,20 +159,7 @@ impl LfsShardStorage {
         record.extend_from_slice(frame);
         let rec_len = record.len() as u64;
 
-        let shard_lock = self.shard_wal_lock(shard_id)?;
-        let _guard = shard_lock
-            .lock()
-            .map_err(|_| DbStorageError::Io("shard WAL lock poisoned".to_string()))?;
-
-        let existing_seg = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?
-            .active_wal
-            .get(&shard_id)
-            .copied();
-
-        let cur = match existing_seg {
+        let cur = match self.state.active_wal.get(&shard_id).copied() {
             Some(s) => s,
             None => {
                 let existing = self.wal_list_segments(shard_id)?;
@@ -182,11 +174,7 @@ impl LfsShardStorage {
                     extents: 0,
                     bytes: 0,
                 };
-                let mut st = self
-                    .state
-                    .lock()
-                    .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-                st.active_wal.insert(shard_id, initial);
+                self.state.active_wal.insert(shard_id, initial);
                 initial
             }
         };
@@ -203,13 +191,7 @@ impl LfsShardStorage {
         } else {
             cur
         };
-        {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-            st.active_wal.insert(shard_id, next);
-        }
+        self.state.active_wal.insert(shard_id, next);
         let seg_seq = next.seg_seq;
 
         let wal_dir = shard_wal_dir(&self.tenant_id, shard_id);
@@ -217,13 +199,14 @@ impl LfsShardStorage {
         let path = shard_wal_path(&self.tenant_id, shard_id, seg_seq);
         if let Err(err) = self.backend.append_file(&path, &record) {
             // Roll forward so subsequent appends never mix onto a potentially torn segment.
-            let mut st = self
+            let cur_seq = self
                 .state
-                .lock()
-                .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-            let cur_seq = st.active_wal.get(&shard_id).map(|s| s.seg_seq).unwrap_or(0);
+                .active_wal
+                .get(&shard_id)
+                .map(|s| s.seg_seq)
+                .unwrap_or(0);
             if cur_seq <= seg_seq {
-                st.active_wal.insert(
+                self.state.active_wal.insert(
                     shard_id,
                     ActiveWalSeg {
                         seg_seq: seg_seq.saturating_add(1),
@@ -235,11 +218,7 @@ impl LfsShardStorage {
             return Err(err);
         }
 
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-        if let Some(seg) = st.active_wal.get_mut(&shard_id) {
+        if let Some(seg) = self.state.active_wal.get_mut(&shard_id) {
             if seg.seg_seq == seg_seq {
                 seg.extents = seg.extents.saturating_add(1);
                 seg.bytes = seg.bytes.saturating_add(rec_len);

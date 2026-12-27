@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::{Mutex, RwLock};
+use std::sync::Arc;
 
 use morzedb_proto::{ShardRouteInfo, TableGroupInfo, MAX_ROUTES_PER_PAGE};
 
@@ -25,14 +25,14 @@ pub struct SyncRoutesPage {
 }
 
 #[derive(Debug, Default)]
-struct ShardZeroState {
+pub(crate) struct ShardZeroState {
     next_group_id: u64,
     next_shard_id: u64,
     next_ddl_seq: u64,
     latest_route_epoch: u64,
-    snapshot_gen: u64,
-    persisted_gen: u64,
-    last_persisted_ptr: Option<[u8; ROOT_META_LEN]>,
+    pub(crate) snapshot_gen: u64,
+    pub(crate) persisted_gen: u64,
+    pub(crate) last_persisted_ptr: Option<[u8; ROOT_META_LEN]>,
     table_groups: BTreeMap<u64, TableGroupRecord>,
     group_name_to_id: BTreeMap<String, u64>,
     shards: BTreeMap<u64, ShardRecord>,
@@ -58,7 +58,7 @@ impl ShardZeroState {
         }
     }
 
-    fn to_snapshot(&self, next_gen: u64) -> ShardZeroSnapshot {
+    pub(crate) fn to_snapshot(&self, next_gen: u64) -> ShardZeroSnapshot {
         ShardZeroSnapshot {
             snapshot_gen: next_gen,
             next_group_id: self.next_group_id,
@@ -71,7 +71,7 @@ impl ShardZeroState {
         }
     }
 
-    fn from_snapshot(snap: ShardZeroSnapshot, ptr_bytes: [u8; ROOT_META_LEN]) -> Self {
+    pub(crate) fn from_snapshot(snap: ShardZeroSnapshot, ptr_bytes: [u8; ROOT_META_LEN]) -> Self {
         let mut table_groups = BTreeMap::new();
         let mut group_name_to_id = BTreeMap::new();
         for g in snap.table_groups {
@@ -102,17 +102,198 @@ impl ShardZeroState {
             ddl_history: snap.ddl_history,
         }
     }
+
+    pub(crate) fn patch_reassignments(&mut self, updates: &[ShardRecord]) {
+        for rec in updates {
+            let old_ep = self.shards.get(&rec.shard_id).map(|r| r.route_epoch);
+            let should_apply = match old_ep {
+                Some(ep) => rec.route_epoch >= ep,
+                None => false,
+            };
+            if should_apply {
+                if let Some(ep) = old_ep {
+                    self.route_index.remove(&(ep, rec.shard_id));
+                }
+                self.route_index.insert((rec.route_epoch, rec.shard_id));
+                self.latest_route_epoch = self.latest_route_epoch.max(rec.route_epoch);
+                if let Some(dst) = self.shards.get_mut(&rec.shard_id) {
+                    dst.owner_node_id = rec.owner_node_id;
+                    dst.owner_addr = rec.owner_addr.clone();
+                    dst.owner_lane = rec.owner_lane;
+                    dst.host_lease_epoch = rec.host_lease_epoch;
+                    dst.route_epoch = rec.route_epoch;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn patch_split(
+        &mut self,
+        parent_shard_id: u64,
+        new_epoch: u64,
+        left: ShardRecord,
+        right: ShardRecord,
+    ) {
+        if let Some(parent) = self.shards.get_mut(&parent_shard_id) {
+            let old_ep = parent.route_epoch;
+            if new_epoch >= old_ep {
+                self.route_index.remove(&(old_ep, parent_shard_id));
+                parent.state = "split".to_string();
+                parent.route_epoch = new_epoch;
+                self.route_index.insert((new_epoch, parent_shard_id));
+            }
+        }
+        let max_child = left.shard_id.max(right.shard_id).saturating_add(1);
+        self.next_shard_id = self.next_shard_id.max(max_child);
+        self.latest_route_epoch = self.latest_route_epoch.max(new_epoch);
+        for child in [left, right] {
+            let key = (child.route_epoch, child.shard_id);
+            if let Some(prev) = self.shards.insert(child.shard_id, child) {
+                self.route_index.remove(&(prev.route_epoch, prev.shard_id));
+            }
+            self.route_index.insert(key);
+        }
+    }
 }
 
-/// In-memory + LFS-persisted system catalog (`ShardZero`).
-///
-/// [`Self::save_snapshot_durable`] drops the internal `RwLock` completely before
-/// performing snapshot writes and `cnode` CAS, so concurrent readers are never
-/// blocked by slow storage I/O.
+/// Immutable point-in-time routing and table-group snapshot broadcast to lane threads.
+#[derive(Debug, Clone)]
+pub struct RouteSnapshot {
+    pub latest_route_epoch: u64,
+    pub table_groups: BTreeMap<u64, TableGroupRecord>,
+    pub group_name_to_id: BTreeMap<String, u64>,
+    pub shards: BTreeMap<u64, ShardRecord>,
+    pub route_index: BTreeSet<(u64, u64)>,
+}
+
+impl Default for RouteSnapshot {
+    fn default() -> Self {
+        Self {
+            latest_route_epoch: 1,
+            table_groups: BTreeMap::new(),
+            group_name_to_id: BTreeMap::new(),
+            shards: BTreeMap::new(),
+            route_index: BTreeSet::new(),
+        }
+    }
+}
+
+fn sync_routes_from_maps(
+    shards: &BTreeMap<u64, ShardRecord>,
+    route_index: &BTreeSet<(u64, u64)>,
+    latest_route_epoch: u64,
+    since_route_epoch: u64,
+    after_shard_id: u64,
+    limit: u32,
+) -> SyncRoutesPage {
+    let cap = if limit == 0 {
+        MAX_ROUTES_PER_PAGE
+    } else {
+        (limit as usize).min(MAX_ROUTES_PER_PAGE)
+    };
+    let mut page_items: Vec<ShardRouteInfo> = Vec::with_capacity(cap.min(64));
+    let mut has_more = false;
+    for &(_epoch, shard_id) in route_index
+        .range((Bound::Excluded((since_route_epoch, after_shard_id)), Bound::Unbounded))
+        .take(cap.saturating_add(1))
+    {
+        if page_items.len() == cap {
+            has_more = true;
+            break;
+        }
+        if let Some(rec) = shards.get(&shard_id) {
+            page_items.push(rec.to_route_info());
+        }
+    }
+    let (next_route_epoch, next_after_shard_id) = page_items
+        .last()
+        .map(|r| (r.route_epoch, r.shard_id))
+        .unwrap_or((since_route_epoch, after_shard_id));
+
+    SyncRoutesPage {
+        routes: page_items,
+        latest_route_epoch,
+        has_more,
+        next_route_epoch,
+        next_after_shard_id,
+    }
+}
+
+fn lookup_table_group_by_name<'a>(
+    group_name_to_id: &BTreeMap<String, u64>,
+    table_groups: &'a BTreeMap<u64, TableGroupRecord>,
+    name: &str,
+) -> Option<&'a TableGroupRecord> {
+    let gid = group_name_to_id.get(name).copied().or_else(|| {
+        group_name_to_id
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, &v)| v)
+    })?;
+    table_groups.get(&gid)
+}
+
+impl RouteSnapshot {
+    pub fn latest_route_epoch(&self) -> u64 {
+        self.latest_route_epoch
+    }
+
+    pub fn get_shard(&self, shard_id: u64) -> Option<ShardRecord> {
+        self.shards.get(&shard_id).cloned()
+    }
+
+    pub fn sync_routes(
+        &self,
+        since_route_epoch: u64,
+        after_shard_id: u64,
+        limit: u32,
+    ) -> SyncRoutesPage {
+        sync_routes_from_maps(
+            &self.shards,
+            &self.route_index,
+            self.latest_route_epoch,
+            since_route_epoch,
+            after_shard_id,
+            limit,
+        )
+    }
+
+    pub fn table_groups_info(&self) -> Vec<TableGroupInfo> {
+        self.table_groups
+            .values()
+            .map(TableGroupRecord::to_info)
+            .collect()
+    }
+
+    pub fn get_table_group_by_name(&self, name: &str) -> Option<&TableGroupRecord> {
+        lookup_table_group_by_name(&self.group_name_to_id, &self.table_groups, name)
+    }
+
+    pub fn shards_in_group(&self, group_id: u64) -> Vec<ShardRecord> {
+        self.shards
+            .values()
+            .filter(|s| s.group_id == group_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn shards_owned_by_node(&self, node_id: u64) -> Vec<ShardRecord> {
+        self.shards
+            .values()
+            .filter(|s| s.owner_node_id == node_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn all_shard_ids(&self) -> Vec<u64> {
+        self.shards.keys().copied().collect()
+    }
+}
+
+/// Single-owner in-memory + LFS-persisted system catalog (`ShardZero`).
 pub struct ShardZero {
     tenant_id: String,
-    state: RwLock<ShardZeroState>,
-    save_lock: Mutex<()>,
+    pub(crate) state: ShardZeroState,
 }
 
 impl ShardZero {
@@ -120,8 +301,7 @@ impl ShardZero {
     pub fn new(tenant_id: impl Into<String>) -> Self {
         Self {
             tenant_id: tenant_id.into(),
-            state: RwLock::new(ShardZeroState::new_empty()),
-            save_lock: Mutex::new(()),
+            state: ShardZeroState::new_empty(),
         }
     }
 
@@ -154,49 +334,54 @@ impl ShardZero {
         ptr_arr.copy_from_slice(&ptr_bytes);
         Ok(Self {
             tenant_id,
-            state: RwLock::new(ShardZeroState::from_snapshot(snap, ptr_arr)),
-            save_lock: Mutex::new(()),
+            state: ShardZeroState::from_snapshot(snap, ptr_arr),
+        })
+    }
+
+    /// Build an immutable [`RouteSnapshot`] reflecting current catalog state.
+    pub fn route_snapshot(&self) -> Arc<RouteSnapshot> {
+        Arc::new(RouteSnapshot {
+            latest_route_epoch: self.state.latest_route_epoch,
+            table_groups: self.state.table_groups.clone(),
+            group_name_to_id: self.state.group_name_to_id.clone(),
+            shards: self.state.shards.clone(),
+            route_index: self.state.route_index.clone(),
         })
     }
 
     /// Return the last durably committed snapshot generation (`0` if unsaved).
     pub fn persisted_gen(&self) -> u64 {
-        self.state.read().map(|g| g.persisted_gen).unwrap_or(0)
+        self.state.persisted_gen
     }
 
     /// Return the latest route epoch tracked by `ShardZero`.
     pub fn latest_route_epoch(&self) -> u64 {
-        self.state
-            .read()
-            .map(|g| g.latest_route_epoch)
-            .unwrap_or(1)
+        self.state.latest_route_epoch
     }
 
     /// Persist a CRC32-framed snapshot to LFS and CAS-advance the root pointer.
     ///
-    /// Releases the internal `RwLock` completely before writing to LFS or
-    /// calling `cnode` CAS, and fails closed on ambiguous CAS outcomes.
+    /// Fails closed on ambiguous CAS outcomes. Returns `(committed_pointer,
+    /// superseded_snapshot_path)` so callers can enqueue the superseded
+    /// generation into a `DeferredUnlinkQueue`.
     pub fn save_snapshot_durable(
-        &self,
+        &mut self,
         backend: &dyn DbFsBackend,
         lease_fence: Option<&LeaseFence>,
-    ) -> Result<RootMetaPointer, DbStorageError> {
-        let _save_guard = self
-            .save_lock
-            .lock()
-            .map_err(|_| DbStorageError::Io("shard0 save lock poisoned".to_string()))?;
-
-        let (next_gen, prev_ptr, snap_bytes) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-            let next_gen = guard.snapshot_gen.max(guard.persisted_gen).saturating_add(1);
-            let snap = guard.to_snapshot(next_gen);
-            let bytes = snap.encode()?;
-            (next_gen, guard.last_persisted_ptr, bytes)
-        };
-        // Read lock is completely released here so readers never stall on I/O.
+    ) -> Result<(RootMetaPointer, Option<String>), DbStorageError> {
+        let next_gen = self
+            .state
+            .snapshot_gen
+            .max(self.state.persisted_gen)
+            .saturating_add(1);
+        let snap = self.state.to_snapshot(next_gen);
+        let snap_bytes = snap.encode()?;
+        let prev_ptr = self.state.last_persisted_ptr;
+        let superseded = prev_ptr
+            .and_then(|raw| RootMetaPointer::decode(&raw).ok())
+            .map(|p| p.snapshot_gen)
+            .filter(|&g| g != 0 && g < next_gen)
+            .map(|g| shard0_snapshot_path(&self.tenant_id, g));
 
         let dir = shard0_snapshots_dir(&self.tenant_id);
         backend.mkdir_p(&dir)?;
@@ -213,16 +398,12 @@ impl ShardZero {
 
         match backend.kv_cas(&root_key, expected_ref, &new_ptr_bytes, lease_fence) {
             CasOutcome::Committed => {
-                let mut guard = self
-                    .state
-                    .write()
-                    .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-                if next_gen >= guard.persisted_gen {
-                    guard.snapshot_gen = guard.snapshot_gen.max(next_gen);
-                    guard.persisted_gen = next_gen;
-                    guard.last_persisted_ptr = Some(new_ptr_bytes);
+                if next_gen >= self.state.persisted_gen {
+                    self.state.snapshot_gen = self.state.snapshot_gen.max(next_gen);
+                    self.state.persisted_gen = next_gen;
+                    self.state.last_persisted_ptr = Some(new_ptr_bytes);
                 }
-                Ok(new_ptr)
+                Ok((new_ptr, superseded))
             }
             CasOutcome::Rejected => {
                 let _ = backend.unlink_and_gc(&snap_path);
@@ -238,16 +419,12 @@ impl ShardZero {
                             if raw.len() == ROOT_META_LEN {
                                 cached_ptr.copy_from_slice(&raw);
                             }
-                            let mut guard = self
-                                .state
-                                .write()
-                                .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-                            if next_gen >= guard.persisted_gen {
-                                guard.snapshot_gen = guard.snapshot_gen.max(next_gen);
-                                guard.persisted_gen = next_gen;
-                                guard.last_persisted_ptr = Some(cached_ptr);
+                            if next_gen >= self.state.persisted_gen {
+                                self.state.snapshot_gen = self.state.snapshot_gen.max(next_gen);
+                                self.state.persisted_gen = next_gen;
+                                self.state.last_persisted_ptr = Some(cached_ptr);
                             }
-                            Ok(cur)
+                            Ok((cur, superseded))
                         }
                         Ok(cur) if cur.snapshot_gen == next_gen => {
                             // Fail closed: same generation with mismatched fields.
@@ -301,52 +478,19 @@ impl ShardZero {
         after_shard_id: u64,
         limit: u32,
     ) -> SyncRoutesPage {
-        let Ok(guard) = self.state.read() else {
-            return SyncRoutesPage {
-                routes: Vec::new(),
-                latest_route_epoch: 0,
-                has_more: false,
-                next_route_epoch: since_route_epoch,
-                next_after_shard_id: after_shard_id,
-            };
-        };
-        let cap = if limit == 0 {
-            MAX_ROUTES_PER_PAGE
-        } else {
-            (limit as usize).min(MAX_ROUTES_PER_PAGE)
-        };
-        let mut page_items: Vec<ShardRouteInfo> = Vec::with_capacity(cap.min(64));
-        let mut has_more = false;
-        for &(_epoch, shard_id) in guard
-            .route_index
-            .range((Bound::Excluded((since_route_epoch, after_shard_id)), Bound::Unbounded))
-            .take(cap.saturating_add(1))
-        {
-            if page_items.len() == cap {
-                has_more = true;
-                break;
-            }
-            if let Some(rec) = guard.shards.get(&shard_id) {
-                page_items.push(rec.to_route_info());
-            }
-        }
-        let (next_route_epoch, next_after_shard_id) = page_items
-            .last()
-            .map(|r| (r.route_epoch, r.shard_id))
-            .unwrap_or((since_route_epoch, after_shard_id));
-
-        SyncRoutesPage {
-            routes: page_items,
-            latest_route_epoch: guard.latest_route_epoch,
-            has_more,
-            next_route_epoch,
-            next_after_shard_id,
-        }
+        sync_routes_from_maps(
+            &self.state.shards,
+            &self.state.route_index,
+            self.state.latest_route_epoch,
+            since_route_epoch,
+            after_shard_id,
+            limit,
+        )
     }
 
     /// Register a table group and record its initial DDL history entry.
     pub fn register_table_group(
-        &self,
+        &mut self,
         group_name: impl Into<String>,
         shard_strategy: impl Into<String>,
         ddl_sql: impl Into<String>,
@@ -355,19 +499,15 @@ impl ShardZero {
         let group_name = group_name.into();
         let shard_strategy = shard_strategy.into();
         let ddl_sql = ddl_sql.into();
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-        if guard.group_name_to_id.contains_key(&group_name) {
+        if self.state.group_name_to_id.contains_key(&group_name) {
             return Err(DbStorageError::AlreadyExists(format!(
                 "table group '{group_name}' already exists"
             )));
         }
-        let group_id = guard.next_group_id;
-        guard.next_group_id = guard.next_group_id.saturating_add(1);
-        let seq = guard.next_ddl_seq;
-        guard.next_ddl_seq = guard.next_ddl_seq.saturating_add(1);
+        let group_id = self.state.next_group_id;
+        self.state.next_group_id = self.state.next_group_id.saturating_add(1);
+        let seq = self.state.next_ddl_seq;
+        self.state.next_ddl_seq = self.state.next_ddl_seq.saturating_add(1);
         let rec = TableGroupRecord {
             group_id,
             group_name: group_name.clone(),
@@ -376,9 +516,9 @@ impl ShardZero {
             schema_version: 1,
             created_at_ms: now_ms,
         };
-        guard.group_name_to_id.insert(group_name, group_id);
-        guard.table_groups.insert(group_id, rec.clone());
-        guard.ddl_history.push(DdlHistoryRecord {
+        self.state.group_name_to_id.insert(group_name, group_id);
+        self.state.table_groups.insert(group_id, rec.clone());
+        self.state.ddl_history.push(DdlHistoryRecord {
             seq,
             group_id,
             schema_version: 1,
@@ -391,7 +531,7 @@ impl ShardZero {
     /// Explicitly create a shard record (never auto-created on read).
     #[allow(clippy::too_many_arguments)]
     pub fn create_shard(
-        &self,
+        &mut self,
         shard_id: u64,
         group_id: u64,
         low_key: Vec<u8>,
@@ -401,20 +541,16 @@ impl ShardZero {
         owner_lane: u16,
         host_lease_epoch: u64,
     ) -> Result<ShardRecord, DbStorageError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-        if guard.shards.contains_key(&shard_id) {
+        if self.state.shards.contains_key(&shard_id) {
             return Err(DbStorageError::AlreadyExists(format!(
                 "shard {shard_id} already exists"
             )));
         }
-        if shard_id >= guard.next_shard_id {
-            guard.next_shard_id = shard_id.saturating_add(1);
+        if shard_id >= self.state.next_shard_id {
+            self.state.next_shard_id = shard_id.saturating_add(1);
         }
-        guard.latest_route_epoch = guard.latest_route_epoch.saturating_add(1);
-        let route_epoch = guard.latest_route_epoch;
+        self.state.latest_route_epoch = self.state.latest_route_epoch.saturating_add(1);
+        let route_epoch = self.state.latest_route_epoch;
         let rec = ShardRecord {
             shard_id,
             group_id,
@@ -429,8 +565,8 @@ impl ShardZero {
             size_bytes: 0,
             state: "active".to_string(),
         };
-        guard.route_index.insert((route_epoch, shard_id));
-        guard.shards.insert(shard_id, rec.clone());
+        self.state.route_index.insert((route_epoch, shard_id));
+        self.state.shards.insert(shard_id, rec.clone());
         Ok(rec)
     }
 
@@ -438,7 +574,7 @@ impl ShardZero {
     /// same new `route_epoch` to parent (marked `"split"`) and both children.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_split(
-        &self,
+        &mut self,
         parent_shard_id: u64,
         left_shard_id: u64,
         right_shard_id: u64,
@@ -459,11 +595,8 @@ impl ShardZero {
                 "split shard IDs (parent, left, right) must be pairwise distinct".to_string(),
             ));
         }
-        let mut guard = self
+        let Some(parent_bounds) = self
             .state
-            .write()
-            .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-        let Some(parent_bounds) = guard
             .shards
             .get(&parent_shard_id)
             .map(|p| (p.state.as_str(), p.low_key.as_slice(), p.high_key.as_slice()))
@@ -485,17 +618,17 @@ impl ShardZero {
                 "split_key out of bounds for parent shard {parent_shard_id}"
             )));
         }
-        if guard.shards.contains_key(&left_shard_id)
-            || guard.shards.contains_key(&right_shard_id)
+        if self.state.shards.contains_key(&left_shard_id)
+            || self.state.shards.contains_key(&right_shard_id)
         {
             return Err(DbStorageError::AlreadyExists(
                 "split child shard ID already exists".to_string(),
             ));
         }
-        guard.latest_route_epoch = guard.latest_route_epoch.saturating_add(1);
-        let new_epoch = guard.latest_route_epoch;
+        self.state.latest_route_epoch = self.state.latest_route_epoch.saturating_add(1);
+        let new_epoch = self.state.latest_route_epoch;
 
-        let (old_parent_epoch, parent_clone) = match guard.shards.get_mut(&parent_shard_id) {
+        let (old_parent_epoch, parent_clone) = match self.state.shards.get_mut(&parent_shard_id) {
             Some(p) => {
                 let old_ep = p.route_epoch;
                 p.state = "split".to_string();
@@ -508,8 +641,12 @@ impl ShardZero {
                 )));
             }
         };
-        guard.route_index.remove(&(old_parent_epoch, parent_shard_id));
-        guard.route_index.insert((new_epoch, parent_shard_id));
+        self.state
+            .route_index
+            .remove(&(old_parent_epoch, parent_shard_id));
+        self.state
+            .route_index
+            .insert((new_epoch, parent_shard_id));
 
         let left = ShardRecord {
             shard_id: left_shard_id,
@@ -539,28 +676,26 @@ impl ShardZero {
             size_bytes: parent_clone.size_bytes / 2,
             state: "active".to_string(),
         };
-        guard.next_shard_id = guard
+        self.state.next_shard_id = self
+            .state
             .next_shard_id
             .max(left_shard_id.max(right_shard_id).saturating_add(1));
-        guard.route_index.insert((new_epoch, left_shard_id));
-        guard.route_index.insert((new_epoch, right_shard_id));
-        guard.shards.insert(left_shard_id, left.clone());
-        guard.shards.insert(right_shard_id, right.clone());
+        self.state.route_index.insert((new_epoch, left_shard_id));
+        self.state.route_index.insert((new_epoch, right_shard_id));
+        self.state.shards.insert(left_shard_id, left.clone());
+        self.state.shards.insert(right_shard_id, right.clone());
         Ok((left, right, new_epoch))
     }
 
     /// Update a shard's recorded `manifest_gen` and `size_bytes`.
     pub fn update_shard_manifest(
-        &self,
+        &mut self,
         shard_id: u64,
         manifest_gen: u64,
         size_bytes: u64,
     ) -> Result<(), DbStorageError> {
-        let mut guard = self
+        let rec = self
             .state
-            .write()
-            .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-        let rec = guard
             .shards
             .get_mut(&shard_id)
             .ok_or_else(|| DbStorageError::NotFound(format!("shard {shard_id} not found")))?;
@@ -569,43 +704,218 @@ impl ShardZero {
         Ok(())
     }
 
+    /// Reassign an active shard to a new owner node/lane/lease epoch and bump `route_epoch`.
+    pub fn reassign_shard_owner(
+        &mut self,
+        shard_id: u64,
+        new_owner_node_id: u64,
+        new_owner_addr: String,
+        new_owner_lane: u16,
+        new_host_lease_epoch: u64,
+    ) -> Result<ShardRecord, DbStorageError> {
+        let old_epoch = match self.state.shards.get(&shard_id) {
+            Some(r) if r.state == "active" => r.route_epoch,
+            Some(r) => {
+                return Err(DbStorageError::InvalidArgument(format!(
+                    "shard {shard_id} is not active (state='{}')",
+                    r.state
+                )));
+            }
+            None => {
+                return Err(DbStorageError::NotFound(format!("shard {shard_id} not found")));
+            }
+        };
+        self.state.latest_route_epoch = self.state.latest_route_epoch.saturating_add(1);
+        let new_epoch = self.state.latest_route_epoch;
+        let updated = match self.state.shards.get_mut(&shard_id) {
+            Some(rec) => {
+                rec.owner_node_id = new_owner_node_id;
+                rec.owner_addr = new_owner_addr;
+                rec.owner_lane = new_owner_lane;
+                rec.host_lease_epoch = new_host_lease_epoch;
+                rec.route_epoch = new_epoch;
+                rec.clone()
+            }
+            None => {
+                return Err(DbStorageError::NotFound(format!("shard {shard_id} not found")));
+            }
+        };
+        self.state.route_index.remove(&(old_epoch, shard_id));
+        self.state.route_index.insert((new_epoch, shard_id));
+        Ok(updated)
+    }
+
+    /// Reload in-memory catalog state from the durable snapshot pointed to by `cnode`.
+    pub fn reload_from_backend(&mut self, backend: &dyn DbFsBackend) -> Result<bool, DbStorageError> {
+        let key = root_meta_key(&self.tenant_id);
+        let Some(ptr_bytes) = backend.kv_get(&key)? else {
+            return Ok(false);
+        };
+        let ptr = RootMetaPointer::decode(&ptr_bytes)?;
+        if ptr.snapshot_gen <= self.state.persisted_gen {
+            return Ok(false);
+        }
+        let snap_path = shard0_snapshot_path(&self.tenant_id, ptr.snapshot_gen);
+        let raw = backend.read_file(&snap_path)?;
+        let snap = ShardZeroSnapshot::decode(&raw)?;
+        if snap.snapshot_gen != ptr.snapshot_gen {
+            return Err(DbStorageError::Corrupt(format!(
+                "shard0 snapshot gen mismatch: ptr={}, file={}",
+                ptr.snapshot_gen, snap.snapshot_gen
+            )));
+        }
+        let mut ptr_arr = [0u8; ROOT_META_LEN];
+        ptr_arr.copy_from_slice(&ptr_bytes);
+        let new_state = ShardZeroState::from_snapshot(snap, ptr_arr);
+        if ptr.snapshot_gen > self.state.persisted_gen {
+            self.state = new_state;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Remove a table group only if it has no associated shards (used on failed DDL rollback).
+    pub fn remove_table_group_if_empty(&mut self, group_name: &str) -> bool {
+        let Some((key, gid)) = self
+            .state
+            .group_name_to_id
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(group_name))
+            .map(|(k, &v)| (k.clone(), v))
+        else {
+            return false;
+        };
+        if self.state.shards.values().any(|s| s.group_id == gid) {
+            return false;
+        }
+        self.state.group_name_to_id.remove(&key);
+        self.state.table_groups.remove(&gid);
+        true
+    }
+
     /// Look up a shard record (returns `None` for unknown shard IDs).
     pub fn get_shard(&self, shard_id: u64) -> Option<ShardRecord> {
-        self.state.read().ok()?.shards.get(&shard_id).cloned()
+        self.state.shards.get(&shard_id).cloned()
     }
 
     /// Return all known shard IDs in ascending order.
     pub fn all_shard_ids(&self) -> Vec<u64> {
+        self.state.shards.keys().copied().collect()
+    }
+
+    /// Look up a table group record by name (case-insensitive fallback).
+    pub fn get_table_group_by_name(&self, name: &str) -> Option<&TableGroupRecord> {
+        lookup_table_group_by_name(&self.state.group_name_to_id, &self.state.table_groups, name)
+    }
+
+    /// Return all shards belonging to `group_id`.
+    pub fn shards_in_group(&self, group_id: u64) -> Vec<ShardRecord> {
         self.state
-            .read()
-            .map(|g| g.shards.keys().copied().collect())
-            .unwrap_or_default()
+            .shards
+            .values()
+            .filter(|s| s.group_id == group_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Return all shards owned by `node_id`.
+    pub fn shards_owned_by_node(&self, node_id: u64) -> Vec<ShardRecord> {
+        self.state
+            .shards
+            .values()
+            .filter(|s| s.owner_node_id == node_id)
+            .cloned()
+            .collect()
     }
 
     /// Allocate a fresh monotonic shard ID.
-    pub fn alloc_shard_id(&self) -> Result<u64, DbStorageError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| DbStorageError::Io("shard0 lock poisoned".to_string()))?;
-        let id = guard.next_shard_id;
-        guard.next_shard_id = guard.next_shard_id.saturating_add(1);
+    pub fn alloc_shard_id(&mut self) -> Result<u64, DbStorageError> {
+        let id = self.state.next_shard_id;
+        self.state.next_shard_id = self.state.next_shard_id.saturating_add(1);
         Ok(id)
     }
 
     /// Return all registered table groups as wire metadata.
     pub fn table_groups_info(&self) -> Vec<TableGroupInfo> {
         self.state
-            .read()
-            .map(|g| g.table_groups.values().map(TableGroupRecord::to_info).collect())
-            .unwrap_or_default()
+            .table_groups
+            .values()
+            .map(TableGroupRecord::to_info)
+            .collect()
     }
 
     /// Return recorded DDL history entries.
     pub fn ddl_history(&self) -> Vec<DdlHistoryRecord> {
-        self.state
-            .read()
-            .map(|g| g.ddl_history.clone())
-            .unwrap_or_default()
+        self.state.ddl_history.clone()
+    }
+
+    /// Append a committed DDL statement for `group_name` and advance the group's
+    /// `schema_version` and monotonic `next_ddl_seq`.
+    pub fn append_ddl_history(
+        &mut self,
+        group_name: &str,
+        ddl_sql: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<DdlHistoryRecord, DbStorageError> {
+        let gid = lookup_table_group_by_name(
+            &self.state.group_name_to_id,
+            &self.state.table_groups,
+            group_name,
+        )
+        .map(|g| g.group_id)
+        .ok_or_else(|| DbStorageError::NotFound(format!("unknown table group '{group_name}'")))?;
+        let seq = self.state.next_ddl_seq;
+        self.state.next_ddl_seq = self.state.next_ddl_seq.saturating_add(1);
+        let schema_version = if let Some(grp) = self.state.table_groups.get_mut(&gid) {
+            grp.schema_version = grp.schema_version.saturating_add(1).max(2);
+            grp.schema_version
+        } else {
+            2
+        };
+        let rec = DdlHistoryRecord {
+            seq,
+            group_id: gid,
+            schema_version,
+            ddl_sql: ddl_sql.into(),
+            applied_at_ms: now_ms,
+        };
+        self.state.ddl_history.push(rec.clone());
+        Ok(rec)
+    }
+
+    /// Roll back the most recently appended DDL history entry if persistence failed.
+    pub fn pop_last_ddl_history(&mut self, seq: u64) {
+        if self.state.ddl_history.last().is_some_and(|d| d.seq == seq) {
+            if let Some(removed) = self.state.ddl_history.pop() {
+                if let Some(grp) = self.state.table_groups.get_mut(&removed.group_id) {
+                    grp.schema_version = grp.schema_version.saturating_sub(1).max(1);
+                }
+                if self.state.next_ddl_seq == seq.saturating_add(1) {
+                    self.state.next_ddl_seq = seq;
+                }
+            }
+        }
+    }
+
+    /// Return DDL history entries for `group_id` ordered by ascending `seq`.
+    pub fn ddl_history_for_group(&self, group_id: u64) -> Vec<DdlHistoryRecord> {
+        let mut out: Vec<DdlHistoryRecord> = self
+            .state
+            .ddl_history
+            .iter()
+            .filter(|d| d.group_id == group_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|d| d.seq);
+        out
+    }
+}
+
+impl ShardRecord {
+    /// Return the canonical owning lane index on a node with `num_lanes` lanes.
+    #[inline]
+    pub fn effective_lane(&self, num_lanes: usize) -> usize {
+        self.owner_lane as usize % num_lanes.max(1)
     }
 }

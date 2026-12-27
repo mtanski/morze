@@ -1,0 +1,5 @@
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use reactor::{LaneCell, LaneQueue, WakeChannel, LaneMesh, LaneBroadcast} instead of OS locks in server crates" },
+    { path = "std::sync::RwLock", reason = "Use reactor::{LaneCell, LaneQueue, WakeChannel, LaneMesh, LaneBroadcast} instead of OS locks in server crates" },
+    { path = "std::sync::Condvar", reason = "Use reactor::{LaneCell, LaneQueue, WakeChannel, LaneMesh, LaneBroadcast} instead of OS locks in server crates" },
+]

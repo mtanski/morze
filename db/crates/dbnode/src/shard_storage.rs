@@ -1,10 +1,11 @@
 //! LFS-backed shard storage: SST store adapter, manifest CAS with ambiguous-CAS
 //! safety, and zero-copy reflink split and snapshot.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use morze_lsm::{LsmConfig, LsmEngine, LsmManifest, SstMeta};
+use morzedb_sql::TablePlacement;
 use morzedb_turso_lsm::SstChunkStore;
 
 use crate::backend::{CasOutcome, DbFsBackend, DbStorageError, LeaseFence};
@@ -99,19 +100,18 @@ pub(crate) struct ActiveWalSeg {
 pub(crate) struct StorageState {
     next_sst_seq: HashMap<u64, u64>,
     pub(crate) active_wal: HashMap<u64, ActiveWalSeg>,
-    pub(crate) wal_locks: HashMap<u64, Arc<Mutex<()>>>,
     configured_pool_dirs: BTreeSet<String>,
 }
 
-/// High-level LFS shard storage coordinator for manifests, SSTs, WALs, splits,
-/// and snapshots.
+/// High-level single-owner LFS shard storage coordinator for manifests, SSTs,
+/// WALs, splits, and snapshots.
 pub struct LfsShardStorage {
     pub(crate) tenant_id: String,
     pub(crate) backend: Arc<dyn DbFsBackend>,
     lsm_config: LsmConfig,
     pub(crate) max_wal_seg_bytes: u64,
     pub(crate) max_wal_seg_extents: u32,
-    pub(crate) state: Mutex<StorageState>,
+    pub(crate) state: StorageState,
 }
 
 impl LfsShardStorage {
@@ -128,7 +128,7 @@ impl LfsShardStorage {
             lsm_config,
             max_wal_seg_bytes: max_wal_seg_bytes.max(1),
             max_wal_seg_extents: max_wal_seg_extents.max(1),
-            state: Mutex::new(StorageState::default()),
+            state: StorageState::default(),
         }
     }
 
@@ -157,42 +157,24 @@ impl LfsShardStorage {
         Ok(())
     }
 
-    fn ensure_sst_pool_dir(&self, shard_id: u64, pool_id: u32) -> Result<(), DbStorageError> {
+    fn ensure_sst_pool_dir(&mut self, shard_id: u64, pool_id: u32) -> Result<(), DbStorageError> {
         let dir = shard_sst_dir(&self.tenant_id, shard_id, pool_id);
-        let already = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?
-            .configured_pool_dirs
-            .contains(&dir);
-        if already {
+        if self.state.configured_pool_dirs.contains(&dir) {
             return Ok(());
         }
         self.backend.mkdir_p(&dir)?;
         if pool_id != 0 {
             self.backend.set_dir_pool(&dir, pool_id)?;
         }
-        self.state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?
-            .configured_pool_dirs
-            .insert(dir);
+        self.state.configured_pool_dirs.insert(dir);
         Ok(())
     }
 
     /// Seed the active WAL segment sequence for `shard_id` so subsequent appends
     /// start at least at `next_seg_seq`.
-    pub fn set_wal_seg_seq(&self, shard_id: u64, next_seg_seq: u64) -> Result<(), DbStorageError> {
-        let shard_lock = self.shard_wal_lock(shard_id)?;
-        let _wal_guard = shard_lock
-            .lock()
-            .map_err(|_| DbStorageError::Io("shard WAL lock poisoned".to_string()))?;
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
+    pub fn set_wal_seg_seq(&mut self, shard_id: u64, next_seg_seq: u64) -> Result<(), DbStorageError> {
         let target = next_seg_seq.max(1);
-        match st.active_wal.get_mut(&shard_id) {
+        match self.state.active_wal.get_mut(&shard_id) {
             Some(seg) => {
                 if seg.seg_seq < target {
                     seg.seg_seq = target;
@@ -201,7 +183,7 @@ impl LfsShardStorage {
                 }
             }
             None => {
-                st.active_wal.insert(
+                self.state.active_wal.insert(
                     shard_id,
                     ActiveWalSeg {
                         seg_seq: target,
@@ -216,18 +198,13 @@ impl LfsShardStorage {
 
     // Immutable SST filenames must be unique across restarts and crashes so we
     // never overwrite a live or ambiguously committed file with `put_file`.
-    fn alloc_file_id(
-        &self,
+    pub(crate) fn alloc_file_id(
+        &mut self,
         shard_id: u64,
         pool_id: u32,
         min_next_seq: u64,
     ) -> Result<SstFileId, DbStorageError> {
-        let warm = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?
-            .next_sst_seq
-            .contains_key(&shard_id);
+        let warm = self.state.next_sst_seq.contains_key(&shard_id);
         let ptr_floor = if !warm {
             let ptr_key = shard_manifest_ptr_key(&self.tenant_id, shard_id);
             match self.backend.kv_get(&ptr_key)? {
@@ -238,18 +215,21 @@ impl LfsShardStorage {
                     let mf = ShardManifestFile::decode(&mf_raw)?;
                     let lm = LsmManifest::decode(&mf.lsm_manifest_bytes)
                         .map_err(|e| DbStorageError::Corrupt(e.to_string()))?;
-                    lm.next_sst_id.max(1)
+                    let max_seq = lm
+                        .iter_all_ssts()
+                        .map(|m| SstFileId::from_u128(m.chunk_id_128()))
+                        .filter(|fid| fid.origin_shard_id == shard_id)
+                        .map(|fid| fid.sst_seq)
+                        .max()
+                        .unwrap_or(0);
+                    lm.next_sst_id.max(max_seq.saturating_add(1)).max(1)
                 }
                 None => 1,
             }
         } else {
             1
         };
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-        let entry = st.next_sst_seq.entry(shard_id).or_insert(ptr_floor);
+        let entry = self.state.next_sst_seq.entry(shard_id).or_insert(ptr_floor);
         let floor = min_next_seq.max(ptr_floor);
         if *entry < floor {
             *entry = floor;
@@ -279,18 +259,8 @@ impl LfsShardStorage {
                 ptr.manifest_gen, file.manifest_gen
             )));
         }
-        let lm = LsmManifest::decode(&file.lsm_manifest_bytes)
+        let _ = LsmManifest::decode(&file.lsm_manifest_bytes)
             .map_err(|e| DbStorageError::Corrupt(e.to_string()))?;
-        {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| DbStorageError::Io("storage state lock poisoned".to_string()))?;
-            let entry = st.next_sst_seq.entry(shard_id).or_insert(1);
-            if *entry < lm.next_sst_id {
-                *entry = lm.next_sst_id;
-            }
-        }
         Ok(Some((ptr, file)))
     }
 
@@ -384,7 +354,7 @@ impl LfsShardStorage {
     /// before retrying so in-memory state matches the durable pointer.
     #[allow(clippy::too_many_arguments)]
     pub fn flush_memtable_and_commit(
-        &self,
+        &mut self,
         shard_id: u64,
         engine: &mut LsmEngine,
         cf_ids: &[u32],
@@ -404,26 +374,22 @@ impl LfsShardStorage {
             engine.freeze_memtable_cf(cf_id);
         }
 
-        let mut cur_ptr = prev_ptr;
-        let mut all_written_paths: Vec<String> = Vec::new();
-        let mut total_ssts = 0usize;
+        let cur_ptr = prev_ptr;
+        let orig_manifest = engine.manifest().clone();
+        let mut built_ssts: Vec<(u32, SstMeta)> = Vec::new();
+        let mut written_paths: Vec<String> = Vec::new();
         let mut total_bytes = 0u64;
-        let mut last_manifest_path = String::new();
-        let only_cf0 = unique_cfs.len() == 1 && unique_cfs.contains(&0);
+        let mut min_seq = orig_manifest.next_sst_id.max(1);
 
-        loop {
-            let mut built_ssts: Vec<(u32, SstMeta)> = Vec::new();
-            let mut round_paths: Vec<String> = Vec::new();
-            let mut round_bytes = 0u64;
-            let mut min_seq = engine.manifest().next_sst_id.max(1);
-
-            for &cf_id in &unique_cfs {
+        for &cf_id in &unique_cfs {
+            while engine.frozen_memtable_count_cf(cf_id) > 0 {
                 let fid = match self.alloc_file_id(shard_id, pool_id, min_seq) {
                     Ok(f) => f,
                     Err(e) => {
-                        for p in &round_paths {
+                        for p in &written_paths {
                             let _ = self.backend.unlink_and_gc(p);
                         }
+                        engine.replace_manifest_preserve_memtables(orig_manifest);
                         return Err(e);
                     }
                 };
@@ -431,126 +397,101 @@ impl LfsShardStorage {
                 let Some((meta, bytes)) =
                     engine.build_l0_sst_cf(cf_id, fid.chunk_lo(), fid.chunk_hi())
                 else {
-                    continue;
+                    break;
                 };
                 if let Err(e) = self.ensure_sst_pool_dir(shard_id, pool_id) {
-                    for p in &round_paths {
+                    for p in &written_paths {
                         let _ = self.backend.unlink_and_gc(p);
                     }
+                    engine.replace_manifest_preserve_memtables(orig_manifest);
                     return Err(e);
                 }
                 let sst_path = shard_sst_path(&self.tenant_id, shard_id, fid);
                 if let Err(e) = self.backend.put_file(&sst_path, &bytes) {
-                    for p in &round_paths {
+                    for p in &written_paths {
                         let _ = self.backend.unlink_and_gc(p);
                     }
+                    engine.replace_manifest_preserve_memtables(orig_manifest);
                     return Err(e);
                 }
-                round_bytes = round_bytes.saturating_add(bytes.len() as u64);
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 drop(bytes);
-                round_paths.push(sst_path);
+                written_paths.push(sst_path);
+                engine.commit_flush_cf(cf_id, meta.clone(), orig_manifest.wal_checkpoint_lsn);
                 built_ssts.push((cf_id, meta));
-            }
-
-            let is_final_round = if built_ssts.is_empty() {
-                true
-            } else {
-                only_cf0 && engine.frozen_memtable_count() <= 1
-            };
-
-            let target_wal_seg = if is_final_round {
-                flushed_wal_seg
-            } else {
-                cur_ptr.map(|p| p.flushed_wal_seg).unwrap_or(0)
-            }
-            .max(cur_ptr.map(|p| p.flushed_wal_seg).unwrap_or(0));
-            let target_tx_seq = if is_final_round {
-                flushed_tx_seq
-            } else {
-                cur_ptr.map(|p| p.flushed_tx_seq).unwrap_or(0)
-            }
-            .max(cur_ptr.map(|p| p.flushed_tx_seq).unwrap_or(0));
-
-            if built_ssts.is_empty() {
-                if let Some(p) = cur_ptr {
-                    if p.flushed_wal_seg >= target_wal_seg && p.flushed_tx_seq >= target_tx_seq {
-                        break;
-                    }
-                }
-            }
-
-            let mut next_manifest = engine.manifest().clone();
-            for (cf_id, meta) in &built_ssts {
-                if meta.sst_id >= next_manifest.next_sst_id {
-                    next_manifest.next_sst_id = meta.sst_id + 1;
-                }
-                let levels = next_manifest.cf_levels_mut(*cf_id, self.lsm_config.num_levels);
-                levels[0].push(meta.clone());
-                levels[0].sort_by_key(|m| m.sst_id);
-            }
-            let next_gen = cur_ptr
-                .map(|p| p.manifest_gen.saturating_add(1))
-                .unwrap_or(1)
-                .max(next_manifest.manifest_gen.saturating_add(1));
-            next_manifest.manifest_gen = next_gen;
-            next_manifest.wal_checkpoint_lsn = next_manifest.wal_checkpoint_lsn.max(target_tx_seq);
-
-            let manifest_file = ShardManifestFile {
-                manifest_gen: next_gen,
-                flushed_wal_seg: target_wal_seg,
-                flushed_tx_seq: target_tx_seq,
-                lsm_manifest_bytes: next_manifest.encode(),
-                catalog_bytes: catalog_bytes.clone(),
-            };
-            let manifest_bytes = match manifest_file.encode() {
-                Ok(b) => b,
-                Err(e) => {
-                    for p in &round_paths {
-                        let _ = self.backend.unlink_and_gc(p);
-                    }
-                    return Err(e);
-                }
-            };
-            let manifest_path = shard_manifest_path(&self.tenant_id, shard_id, next_gen);
-            if let Err(e) = self.backend.put_file(&manifest_path, &manifest_bytes) {
-                for p in &round_paths {
-                    let _ = self.backend.unlink_and_gc(p);
-                }
-                return Err(e);
-            }
-            let mut new_files = round_paths.clone();
-            new_files.push(manifest_path.clone());
-
-            let new_ptr = manifest_file.to_pointer();
-            self.commit_manifest_cas(shard_id, cur_ptr, new_ptr, &new_files, lease_fence)?;
-
-            let round_ssts = built_ssts.len();
-            for (cf_id, meta) in built_ssts {
-                engine.commit_flush_cf(cf_id, meta, target_tx_seq);
-            }
-            engine.replace_manifest_preserve_memtables(next_manifest);
-
-            cur_ptr = Some(new_ptr);
-            last_manifest_path = manifest_path;
-            total_ssts += round_ssts;
-            total_bytes = total_bytes.saturating_add(round_bytes);
-            all_written_paths.extend(round_paths);
-
-            if is_final_round {
-                break;
             }
         }
 
-        let Some(final_ptr) = cur_ptr else {
-            return Err(DbStorageError::Io(format!(
-                "shard {shard_id} flush produced no manifest pointer"
-            )));
+        let target_wal_seg = flushed_wal_seg.max(cur_ptr.map(|p| p.flushed_wal_seg).unwrap_or(0));
+        let target_tx_seq = flushed_tx_seq.max(cur_ptr.map(|p| p.flushed_tx_seq).unwrap_or(0));
+
+        if built_ssts.is_empty() {
+            if let Some(p) = cur_ptr {
+                if p.flushed_wal_seg >= target_wal_seg && p.flushed_tx_seq >= target_tx_seq {
+                    let manifest_path =
+                        shard_manifest_path(&self.tenant_id, shard_id, p.manifest_gen);
+                    return Ok(FlushReport {
+                        pointer: p,
+                        manifest_path,
+                        written_sst_paths: Vec::new(),
+                        ssts_flushed: 0,
+                        bytes_written: 0,
+                    });
+                }
+            }
+        }
+
+        let mut next_manifest = engine.manifest().clone();
+        let next_gen = cur_ptr
+            .map(|p| p.manifest_gen.saturating_add(1))
+            .unwrap_or(1)
+            .max(orig_manifest.manifest_gen.saturating_add(1));
+        next_manifest.manifest_gen = next_gen;
+        next_manifest.wal_checkpoint_lsn = next_manifest.wal_checkpoint_lsn.max(target_tx_seq);
+
+        let manifest_file = ShardManifestFile {
+            manifest_gen: next_gen,
+            flushed_wal_seg: target_wal_seg,
+            flushed_tx_seq: target_tx_seq,
+            lsm_manifest_bytes: next_manifest.encode(),
+            catalog_bytes,
         };
+        let manifest_bytes = match manifest_file.encode() {
+            Ok(b) => b,
+            Err(e) => {
+                for p in &written_paths {
+                    let _ = self.backend.unlink_and_gc(p);
+                }
+                engine.replace_manifest_preserve_memtables(orig_manifest);
+                return Err(e);
+            }
+        };
+        let manifest_path = shard_manifest_path(&self.tenant_id, shard_id, next_gen);
+        if let Err(e) = self.backend.put_file(&manifest_path, &manifest_bytes) {
+            for p in &written_paths {
+                let _ = self.backend.unlink_and_gc(p);
+            }
+            engine.replace_manifest_preserve_memtables(orig_manifest);
+            return Err(e);
+        }
+        let mut new_files = written_paths.clone();
+        new_files.push(manifest_path.clone());
+
+        let new_ptr = manifest_file.to_pointer();
+        if let Err(e) =
+            self.commit_manifest_cas(shard_id, cur_ptr, new_ptr, &new_files, lease_fence)
+        {
+            engine.replace_manifest_preserve_memtables(orig_manifest);
+            return Err(e);
+        }
+
+        engine.replace_manifest_preserve_memtables(next_manifest);
+
         Ok(FlushReport {
-            pointer: final_ptr,
-            manifest_path: last_manifest_path,
-            written_sst_paths: all_written_paths,
-            ssts_flushed: total_ssts,
+            pointer: new_ptr,
+            manifest_path,
+            written_sst_paths: written_paths,
+            ssts_flushed: built_ssts.len(),
             bytes_written: total_bytes,
         })
     }
@@ -559,7 +500,7 @@ impl LfsShardStorage {
     /// obsolete SST/manifest paths ready for a [`DeferredUnlinkQueue`].
     #[allow(clippy::too_many_arguments)]
     pub fn run_compaction_cf(
-        &self,
+        &mut self,
         shard_id: u64,
         engine: &mut LsmEngine,
         cf_id: u32,
@@ -576,59 +517,58 @@ impl LfsShardStorage {
             return Ok(None);
         };
 
-        let mut input_bytes = Vec::with_capacity(job.input_ssts.len());
-        for meta in &job.input_ssts {
-            let fid = SstFileId::from_u128(meta.chunk_id_128());
-            let path = shard_sst_path(&self.tenant_id, shard_id, fid);
-            input_bytes.push(self.backend.read_file(&path)?);
-        }
-
         let target_pool_id = self.lsm_config.pool_id_for_level(job.target_level);
         let min_seq = engine.manifest().next_sst_id.max(1);
-        let mut alloc_err: Option<DbStorageError> = None;
-        let mut fallback_idx = 0u128;
-        let result = engine
-            .build_compaction_cf_with_alloc(cf_id, &job, &input_bytes, || {
-                match self.alloc_file_id(shard_id, target_pool_id, min_seq) {
-                    Ok(fid) => fid.to_u128(),
-                    Err(e) => {
-                        if alloc_err.is_none() {
-                            alloc_err = Some(e);
-                        }
-                        let sentinel = u128::MAX.saturating_sub(fallback_idx);
-                        fallback_idx = fallback_idx.saturating_add(1);
-                        sentinel
-                    }
-                }
-            })
-            .map_err(|e| DbStorageError::Io(e.to_string()))?;
-        if let Some(err) = alloc_err {
-            return Err(err);
-        }
-
-        let mut output_sst_paths: Vec<String> = Vec::with_capacity(result.new_ssts.len());
+        let tenant_id = self.tenant_id.clone();
+        let backend = Arc::clone(&self.backend);
+        let mut output_sst_paths: Vec<String> = Vec::new();
         let mut bytes_rewritten = 0u64;
-        if !result.new_ssts.is_empty() {
-            self.ensure_sst_pool_dir(shard_id, target_pool_id)?;
-        }
-        for (meta, bytes) in &result.new_ssts {
-            let fid = SstFileId::from_u128(meta.chunk_id_128());
-            let path = shard_sst_path(&self.tenant_id, shard_id, fid);
-            if let Err(e) = self.backend.put_file(&path, bytes) {
+        let mut pool_dir_ready = false;
+
+        let stream_res = engine.build_compaction_cf_streaming(
+            cf_id,
+            &job,
+            |chunk_id, offset, len| {
+                let fid = SstFileId::from_u128(chunk_id);
+                let path = shard_sst_path(&tenant_id, shard_id, fid);
+                backend.read_range(&path, offset, len as usize)
+            },
+            || {
+                if !pool_dir_ready {
+                    self.ensure_sst_pool_dir(shard_id, target_pool_id)?;
+                    pool_dir_ready = true;
+                }
+                self.alloc_file_id(shard_id, target_pool_id, min_seq)
+                    .map(|fid| fid.to_u128())
+            },
+            |meta, bytes| {
+                let fid = SstFileId::from_u128(meta.chunk_id_128());
+                let path = shard_sst_path(&tenant_id, shard_id, fid);
+                backend.put_file(&path, bytes)?;
+                bytes_rewritten = bytes_rewritten.saturating_add(bytes.len() as u64);
+                output_sst_paths.push(path);
+                Ok(())
+            },
+        );
+        let (_new_sst_metas, obsolete_ssts, mut next_manifest) = match stream_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
                 for p in &output_sst_paths {
                     let _ = self.backend.unlink_and_gc(p);
                 }
-                return Err(e);
+                return Err(match err {
+                    morze_lsm::compaction::StreamingCompactionError::Lsm(e) => {
+                        DbStorageError::Io(e.to_string())
+                    }
+                    morze_lsm::compaction::StreamingCompactionError::Io(e) => e,
+                });
             }
-            bytes_rewritten = bytes_rewritten.saturating_add(bytes.len() as u64);
-            output_sst_paths.push(path);
-        }
+        };
 
         let next_gen = prev_ptr
             .manifest_gen
             .saturating_add(1)
-            .max(result.new_manifest.manifest_gen);
-        let mut next_manifest = result.new_manifest;
+            .max(next_manifest.manifest_gen);
         next_manifest.manifest_gen = next_gen;
 
         let manifest_file = ShardManifestFile {
@@ -660,8 +600,7 @@ impl LfsShardStorage {
         let new_ptr = manifest_file.to_pointer();
         self.commit_manifest_cas(shard_id, Some(prev_ptr), new_ptr, &new_files, lease_fence)?;
 
-        let mut obsolete_paths: Vec<String> = result
-            .obsolete_ssts
+        let mut obsolete_paths: Vec<String> = obsolete_ssts
             .iter()
             .map(|m| {
                 let fid = SstFileId::from_u128(m.chunk_id_128());
@@ -674,8 +613,8 @@ impl LfsShardStorage {
             prev_ptr.manifest_gen,
         ));
 
-        let files_compacted = result.obsolete_ssts.len();
-        engine.commit_compaction_cf(cf_id, next_manifest, &result.obsolete_ssts);
+        let files_compacted = obsolete_ssts.len();
+        engine.commit_compaction_cf(cf_id, next_manifest, &obsolete_ssts);
 
         Ok(Some((
             CompactionReport {
@@ -693,7 +632,7 @@ impl LfsShardStorage {
     /// using zero-copy `backend.reflink` for all SSTs referenced by each child.
     #[allow(clippy::too_many_arguments)]
     pub fn split_shard_files(
-        &self,
+        &mut self,
         parent_shard_id: u64,
         left_shard_id: u64,
         right_shard_id: u64,
@@ -705,8 +644,24 @@ impl LfsShardStorage {
         right_catalog_bytes: Vec<u8>,
         lease_fence: Option<&LeaseFence>,
     ) -> Result<SplitReport, DbStorageError> {
+        let mut cf_overrides: BTreeMap<u32, Option<Vec<u8>>> = BTreeMap::new();
+        cf_overrides.insert(crate::lane::SYS_META_CF_ID, None);
+        if let Ok(catalog) = crate::lane::shard::serde_json_decode_catalog(&left_catalog_bytes) {
+            for group in catalog.groups() {
+                for table in group.tables.values() {
+                    if let TablePlacement::ColocatedCf { cf_id } = table.placement {
+                        if !table.inlined {
+                            let mut prefixed = Vec::with_capacity(2 + split_key.len());
+                            prefixed.extend_from_slice(&0u16.to_be_bytes());
+                            prefixed.extend_from_slice(split_key);
+                            cf_overrides.insert(cf_id, Some(prefixed));
+                        }
+                    }
+                }
+            }
+        }
         let split = parent_manifest
-            .split_manifest(split_key)
+            .split_manifest_with_cf_keys(split_key, &cf_overrides)
             .map_err(|e| DbStorageError::InvalidArgument(e.to_string()))?;
 
         self.ensure_shard_dirs(left_shard_id)?;
@@ -825,7 +780,7 @@ impl LfsShardStorage {
     }
 
     fn reflink_manifest_ssts(
-        &self,
+        &mut self,
         src_shard_id: u64,
         dst_shard_id: u64,
         manifest: &LsmManifest,
