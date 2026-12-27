@@ -1,0 +1,31 @@
+[package]
+name = "morzedb-dbnode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "morzedb_dbnode"
+path = "src/lib.rs"
+
+[dependencies]
+cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
+crc32fast.workspace = true
+laneio.workspace = true
+morze-cnode-client = { path = "../../../client/cnode" }
+morze-fs-client = { path = "../../../client/fs" }
+morze-lfs-proto = { path = "../../../proto/lfsnode" }
+morze-lsm.workspace = true
+morzedb-proto = { path = "../proto" }
+morzedb-turso-lsm = { path = "../turso-lsm" }
+reactor.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml = "1.1"
+
+[dev-dependencies]
+cnode-server = { package = "cnode", path = "../../../cnode" }
+diskio = { path = "../../../diskio" }
+lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
+snode = { path = "../../../snode" }
+turso_core.workspace = true

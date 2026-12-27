@@ -1,0 +1,97 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+_DBNODE_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_DBNODE_DEPS = [
+    "//blocks/lsm",
+    "//client/cnode",
+    "//client/fs",
+    "//db/crates/proto",
+    "//db/crates/turso-lsm",
+    "//laneio",
+    "//proto/cnode",
+    "//proto/lfsnode",
+    "//reactor",
+    "@crates//:crc32fast",
+    "@crates//:serde",
+    "@crates//:thiserror",
+    "@crates//:toml",
+]
+
+rust_library(
+    name = "dbnode",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _DBNODE_ALIASES,
+    crate_name = "morzedb_dbnode",
+    edition = "2021",
+    deps = _DBNODE_DEPS,
+)
+
+_DBNODE_TEST_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//lfsnode:lfsnode_lib": "lfsnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_DBNODE_TEST_DEPS = [
+    ":dbnode",
+    "//blocks/lsm",
+    "//client/cnode",
+    "//client/fs",
+    "//cnode:cnode_lib",
+    "//db/crates/proto",
+    "//db/crates/turso-lsm",
+    "//diskio",
+    "//laneio",
+    "//lfsnode:lfsnode_lib",
+    "//proto/cnode",
+    "//proto/lfsnode",
+    "//reactor",
+    "//snode:snode_lib",
+    "@crates//:crc32fast",
+    "@crates//:serde",
+    "@crates//:thiserror",
+    "@crates//:toml",
+    "@crates//:turso_core",
+]
+
+rust_test(
+    name = "morzedb_dbnode_unit_test",
+    aliases = _DBNODE_TEST_ALIASES,
+    crate = ":dbnode",
+    deps = _DBNODE_TEST_DEPS,
+)
+
+rust_test(
+    name = "storage_and_meta",
+    srcs = ["tests/storage_and_meta.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    edition = "2021",
+    deps = _DBNODE_TEST_DEPS,
+)
+
+morze_integration_test(
+    name = "e2e_lfs_storage",
+    srcs = ["tests/e2e_lfs_storage.rs"],
+    aliases = _DBNODE_TEST_ALIASES,
+    crate_root = "tests/e2e_lfs_storage.rs",
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _DBNODE_TEST_DEPS,
+)
