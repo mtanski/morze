@@ -479,3 +479,233 @@ fn e2e_ulrc_put_degraded_local_xor_range_and_repair() {
     cnode.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[cfg(feature = "rdma")]
+#[test]
+fn e2e_rs52_and_ulrc_with_rdma_enabled_fallback_and_reconstruction() {
+    use morze_snode_client::{RdmaClientConfig, RemoteMrSlice, SnodeClientError};
+
+    let snode_bin = bin_path("snode");
+    if !snode_bin.exists() {
+        eprintln!("skipping: snode binary not found at {}", snode_bin.display());
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "morze-e2e-ec-rdma-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0x0123_4567_89ab_cdef_u128,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+        }],
+        auth_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    let bind_addr: SocketAddr = anchor.peers[0].addr.parse().unwrap();
+    let db_path = tmp_dir.join("cnode-1.redb");
+    let mut cnode: CnodeHandle = CnodeServer::spawn(cnode_server::node::CnodeConfig::new(
+        1,
+        anchor.clone(),
+        db_path,
+        bind_addr,
+    ))
+    .expect("spawn cnode");
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode did not elect leader");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut snodes = ChildGuard(Vec::new());
+    for i in 1u64..=7 {
+        let port = free_udp_port();
+        let child = spawn_snode(&snode_bin, &anchor_path, i, port);
+        snodes.0.push((i, port, child));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 7 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "not all 7 snodes registered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let rs52 = ProtectionSpec::Ec {
+        k: 5,
+        m: 2,
+        stripe_unit: 4096,
+    };
+    let ulrc421 = ProtectionSpec::UniformLrc {
+        k: 4,
+        l: 2,
+        g: 1,
+        stripe_unit: 4096,
+    };
+    let rs_policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: rs52,
+        allowed_protections: vec![rs52],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(1, "rs52-rdma-fallback".to_string(), rs_policy, 64)
+        .expect("create rs52 pool 1");
+
+    let ulrc_policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: ulrc421,
+        allowed_protections: vec![ulrc421],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(2, "ulrc421-rdma-fallback".to_string(), ulrc_policy, 64)
+        .expect("create ulrc421 pool 2");
+
+    // Enable RDMA pointing at a nonexistent device so every op exercises the
+    // graceful UDP fallback path transparently.
+    let mut snode_client = SnodeClient::from_anchor(&anchor)
+        .expect("snode client")
+        .with_timeout_ms(1_500)
+        .with_rdma(RdmaClientConfig::new("nonexistent_rdma0"));
+    snode_client.refresh_map().expect("refresh map");
+
+    let dummy_mr = RemoteMrSlice {
+        addr: 0x1000,
+        len: 4096,
+        rkey: 1,
+    };
+    assert!(matches!(
+        snode_client.get_into_mr(1, 0x1111, dummy_mr, &rs52),
+        Err(SnodeClientError::RdmaFallbackRequired(_))
+    ));
+    assert!(matches!(
+        snode_client.get_range_into_mr(2, 0x2222, 0, dummy_mr, &ulrc421),
+        Err(SnodeClientError::RdmaFallbackRequired(_))
+    ));
+    assert!(matches!(
+        snode_client.put_from_mr(1, 0x1111, dummy_mr, &rs52),
+        Err(SnodeClientError::RdmaFallbackRequired(_))
+    ));
+    assert!(matches!(
+        snode_client.append_from_mr(2, 0x2222, 0, dummy_mr, &ulrc421),
+        Err(SnodeClientError::RdmaFallbackRequired(_))
+    ));
+
+    let rs_chunk: u128 = 0xAA00_0001;
+    let rs_payload: Vec<u8> = (0..70_003u32)
+        .map(|i| (i.wrapping_mul(17).wrapping_add(5) & 0xFF) as u8)
+        .collect();
+    assert_eq!(
+        snode_client
+            .put_protected(1, rs_chunk, &rs_payload, &rs52)
+            .expect("put_protected rs52 with rdma fallback"),
+        7
+    );
+    assert_eq!(
+        snode_client
+            .get_protected(1, rs_chunk, &rs52)
+            .expect("get_protected rs52 healthy with rdma fallback"),
+        rs_payload
+    );
+    assert_eq!(
+        snode_client
+            .get_range_protected(1, rs_chunk, 1_000, 9_999, &rs52)
+            .expect("get_range_protected rs52 healthy"),
+        &rs_payload[1_000..10_999]
+    );
+
+    let ulrc_chunk: u128 = 0xBB00_0002;
+    let ulrc_payload: Vec<u8> = (0..45_001u32)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(9) & 0xFF) as u8)
+        .collect();
+    assert_eq!(
+        snode_client
+            .put_protected(2, ulrc_chunk, &ulrc_payload, &ulrc421)
+            .expect("put_protected ulrc421 with rdma fallback"),
+        7
+    );
+    assert_eq!(
+        snode_client
+            .get_protected(2, ulrc_chunk, &ulrc421)
+            .expect("get_protected ulrc421 healthy"),
+        ulrc_payload
+    );
+
+    let rs_targets = place_chunk(snode_client.map(), 1, rs_chunk, &rs52).expect("rs place");
+    let ulrc_targets =
+        place_chunk(snode_client.map(), 2, ulrc_chunk, &ulrc421).expect("ulrc place");
+
+    let kill_node = |nid: u64, snodes: &mut ChildGuard| {
+        if let Some(pos) = snodes.0.iter().position(|(id, _, _)| *id == nid) {
+            let (_, _, mut child) = snodes.0.swap_remove(pos);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
+
+    // Kill 1 ULRC data shard first and verify local pure-XOR recovery works.
+    kill_node(ulrc_targets[0].node_id, &mut snodes);
+    assert_eq!(
+        snode_client
+            .get_protected(2, ulrc_chunk, &ulrc421)
+            .expect("get_protected ulrc421 local-XOR reconstruction"),
+        ulrc_payload
+    );
+    assert_eq!(
+        snode_client
+            .get_range_protected(2, ulrc_chunk, 250, 8_000, &ulrc421)
+            .expect("get_range_protected ulrc421 local-XOR reconstruction"),
+        &ulrc_payload[250..8_250]
+    );
+
+    // Kill 1 more RS(5,2) data shard (2 nodes down total out of 7, leaving 5 for RS(5,2)).
+    if let Some(t) = rs_targets
+        .iter()
+        .find(|t| t.node_id != ulrc_targets[0].node_id)
+    {
+        kill_node(t.node_id, &mut snodes);
+    }
+    assert_eq!(
+        snode_client
+            .get_protected(1, rs_chunk, &rs52)
+            .expect("get_protected rs52 2-shard reconstruction"),
+        rs_payload
+    );
+
+    drop(snodes);
+    cnode.stop();
+    cnode.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

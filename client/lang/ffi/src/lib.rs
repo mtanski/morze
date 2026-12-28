@@ -386,6 +386,7 @@ fn map_snode_err(err: &SnodeClientError) -> i32 {
         SnodeClientError::Bind { .. }
         | SnodeClientError::Submit(_)
         | SnodeClientError::Handshake(_)
+        | SnodeClientError::RdmaFallbackRequired(_)
         | SnodeClientError::QuorumNotReached { .. } => error_kind_to_code(ErrorKind::Io),
         SnodeClientError::InvalidAddr { .. } => error_kind_to_code(ErrorKind::InvalidArg),
         SnodeClientError::Placement(_)

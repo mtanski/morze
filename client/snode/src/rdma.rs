@@ -17,11 +17,88 @@ use morze_rdma::{
 /// granting remote atomics.
 const CLIENT_BIDIR_MR_ACCESS: u32 = MR_ACCESS_REMOTE_WRITE | MR_ACCESS_REMOTE_READ;
 use morze_client_core::{poll_call, RpcCallError};
+use morze_ec::{parse_shard_header, stripe_range_shard_spans, MZEC_HEADER_LEN};
 
 use crate::{
-    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient,
-    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
+    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient, SnodeClientError,
+    CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
 };
+
+/// Return `true` when an error from an RDMA data-plane attempt should trigger
+/// transparent fallback to UDP (or host-side reconstruction for striped reads)
+/// rather than immediately surfacing to the caller.
+pub(crate) fn is_rdma_fallback_error(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::Rpc { code, .. } => !matches!(
+            *code,
+            CODE_STALE_EPOCH
+                | shinkansen::rpc::dispatch::CODE_NOT_FOUND
+                | CODE_SEALED
+                | CODE_OFFSET_MISMATCH
+        ),
+        SnodeClientError::Submit(_)
+        | SnodeClientError::Timeout(_)
+        | SnodeClientError::Handshake(_)
+        | SnodeClientError::MalformedResponse(_)
+        | SnodeClientError::UnexpectedReply(_)
+        | SnodeClientError::RdmaFallbackRequired(_) => true,
+        SnodeClientError::Cnode(_)
+        | SnodeClientError::Bind { .. }
+        | SnodeClientError::InvalidAddr { .. }
+        | SnodeClientError::Placement(_)
+        | SnodeClientError::QuorumNotReached { .. }
+        | SnodeClientError::AllReplicasFailed { .. }
+        | SnodeClientError::Ec(_) => false,
+    }
+}
+
+/// Compute per-data-shard `(shard_idx, remote_offset, dst_subslice)` tuples for
+/// a direct zero-copy EC/ULRC striped RDMA read into `dst`.
+fn compute_striped_mr_spans(
+    orig_len: u64,
+    k: usize,
+    offset: Option<u64>,
+    dst: RemoteMrSlice,
+) -> Result<Vec<(usize, u64, RemoteMrSlice)>, SnodeClientError> {
+    let (start, req_len) = match offset {
+        None => {
+            if orig_len > dst.len as u64 {
+                return Err(SnodeClientError::Submit(format!(
+                    "chunk len {orig_len} exceeds destination MR slice len {}",
+                    dst.len
+                )));
+            }
+            (0u64, orig_len as usize)
+        }
+        Some(off) => (off, dst.len),
+    };
+    let spans = stripe_range_shard_spans(orig_len, k, start, req_len);
+    let mut out = Vec::with_capacity(spans.len());
+    let mut dst_cursor = 0usize;
+    for (shard_idx, payload_off, span_len) in spans {
+        let range_off = (MZEC_HEADER_LEN as u64)
+            .checked_add(payload_off as u64)
+            .ok_or_else(|| {
+                SnodeClientError::Submit("striped RDMA shard offset overflow".to_string())
+            })?;
+        let sub_addr = dst.addr.checked_add(dst_cursor as u64).ok_or_else(|| {
+            SnodeClientError::Submit("striped RDMA destination MR address overflow".to_string())
+        })?;
+        out.push((
+            shard_idx,
+            range_off,
+            RemoteMrSlice {
+                addr: sub_addr,
+                len: span_len,
+                rkey: dst.rkey,
+            },
+        ));
+        dst_cursor = dst_cursor.checked_add(span_len).ok_or_else(|| {
+            SnodeClientError::Submit("striped RDMA destination cursor overflow".to_string())
+        })?;
+    }
+    Ok(out)
+}
 
 /// Default threshold in bytes at which callers may prefer RDMA over UDP.
 pub const DEFAULT_RDMA_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -162,6 +239,19 @@ impl RdmaClientState {
     /// Number of currently cached connected QPs.
     pub fn qp_count(&self) -> usize {
         self.qps.len()
+    }
+
+    /// Return `true` when the pre-registered `MrPool` is open.
+    pub fn has_mr_pool(&self) -> bool {
+        self.mr_pool.is_some()
+    }
+
+    /// Return `true` when the pre-registered `MrPool` is open and each slot can
+    /// hold at least `len` bytes.
+    pub fn has_mr_pool_for(&self, len: usize) -> bool {
+        self.mr_pool
+            .as_ref()
+            .is_some_and(|pool| pool.slot_size() >= len)
     }
 
     /// Borrow the pre-registered `MrPool`, if the device is open.
@@ -627,10 +717,493 @@ impl SnodeClient {
         }
     }
 
+    /// Best-effort single-shard `OP_POOL_GET_RDMA` into a pre-registered host
+    /// `MrPool` slot, copying the received bytes into a `Vec<u8>`.
+    ///
+    /// Returns `None` when RDMA is unavailable, the MR pool is exhausted, or the
+    /// transfer fails with a fallback-eligible error so the caller can retry
+    /// over UDP without failing the operation.
+    pub(crate) fn try_rdma_get_to_vec(
+        &mut self,
+        target: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+    ) -> Option<Result<Vec<u8>, SnodeClientError>> {
+        if !self
+            .rdma_state
+            .as_ref()
+            .is_some_and(RdmaClientState::has_mr_pool)
+        {
+            return None;
+        }
+        let qp_id = match self.ensure_rdma_qp(target) {
+            Ok(id) => id,
+            Err(e) => {
+                return if is_rdma_fallback_error(&e) {
+                    None
+                } else {
+                    Some(Err(e))
+                };
+            }
+        };
+        let slot = self
+            .rdma_state
+            .as_mut()
+            .and_then(RdmaClientState::mr_pool_mut)?
+            .lease()
+            .ok()?;
+        let slot_cap = slot.len;
+        let desc = match slot.remote_desc(slot_cap as u32, qp_id) {
+            Ok(d) => d,
+            Err(_) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                return None;
+            }
+        };
+        write_key_desc_payload(&mut self.payload_scratch, pool_id, chunk_id, &desc);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let call_res = self.call_single_addr(target, OP_POOL_GET_RDMA, epoch, &payload, true);
+        self.payload_scratch = payload;
+
+        let out = match call_res {
+            Ok(body) => match decode_u64_reply(&body) {
+                Ok(len) if len <= slot_cap as u64 => {
+                    let pool = self
+                        .rdma_state
+                        .as_mut()
+                        .and_then(RdmaClientState::mr_pool_mut);
+                    match pool {
+                        Some(pool) => {
+                            let data = pool.slot_slice(&slot)[..len as usize].to_vec();
+                            let _ = pool.release(slot);
+                            Some(Ok(data))
+                        }
+                        None => None,
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if let Some(pool) = self
+                        .rdma_state
+                        .as_mut()
+                        .and_then(RdmaClientState::mr_pool_mut)
+                    {
+                        let _ = pool.release(slot);
+                    }
+                    self.evict_rdma_qp(&target);
+                    None
+                }
+            },
+            Err(e) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                if is_rdma_fallback_error(&e) {
+                    self.evict_rdma_qp(&target);
+                    None
+                } else {
+                    Some(Err(e))
+                }
+            }
+        };
+        out
+    }
+
+    /// Best-effort single-shard `OP_POOL_GET_RANGE_RDMA` into a pre-registered
+    /// host `MrPool` slot, returning `None` to signal UDP fallback.
+    pub(crate) fn try_rdma_get_range_to_vec(
+        &mut self,
+        target: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        epoch: u64,
+    ) -> Option<Result<Vec<u8>, SnodeClientError>> {
+        if len == 0
+            || !self.should_use_rdma(len as usize)
+            || !self
+                .rdma_state
+                .as_ref()
+                .is_some_and(|s| s.has_mr_pool_for(len as usize))
+        {
+            return None;
+        }
+        let qp_id = match self.ensure_rdma_qp(target) {
+            Ok(id) => id,
+            Err(e) => {
+                return if is_rdma_fallback_error(&e) {
+                    None
+                } else {
+                    Some(Err(e))
+                };
+            }
+        };
+        let slot = self
+            .rdma_state
+            .as_mut()
+            .and_then(RdmaClientState::mr_pool_mut)?
+            .lease()
+            .ok()?;
+        let desc = match slot.remote_desc(len, qp_id) {
+            Ok(d) => d,
+            Err(_) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                return None;
+            }
+        };
+        write_offset_desc_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, &desc);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let call_res =
+            self.call_single_addr(target, OP_POOL_GET_RANGE_RDMA, epoch, &payload, true);
+        self.payload_scratch = payload;
+
+        match call_res {
+            Ok(body) => match decode_u64_reply(&body) {
+                Ok(got) if got <= len as u64 => {
+                    let pool = self
+                        .rdma_state
+                        .as_mut()
+                        .and_then(RdmaClientState::mr_pool_mut);
+                    match pool {
+                        Some(pool) => {
+                            let data = pool.slot_slice(&slot)[..got as usize].to_vec();
+                            let _ = pool.release(slot);
+                            Some(Ok(data))
+                        }
+                        None => None,
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if let Some(pool) = self
+                        .rdma_state
+                        .as_mut()
+                        .and_then(RdmaClientState::mr_pool_mut)
+                    {
+                        let _ = pool.release(slot);
+                    }
+                    self.evict_rdma_qp(&target);
+                    None
+                }
+            },
+            Err(e) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                if is_rdma_fallback_error(&e) {
+                    self.evict_rdma_qp(&target);
+                    None
+                } else {
+                    Some(Err(e))
+                }
+            }
+        }
+    }
+
+    /// Best-effort single-shard `OP_POOL_PUT_RDMA` from a pre-registered host
+    /// `MrPool` slot, returning `None` to signal UDP fallback.
+    pub(crate) fn try_rdma_put_from_slice(
+        &mut self,
+        target: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+        data: &[u8],
+    ) -> Option<Result<(), SnodeClientError>> {
+        if data.is_empty()
+            || !self.should_use_rdma(data.len())
+            || !self
+                .rdma_state
+                .as_ref()
+                .is_some_and(|s| s.has_mr_pool_for(data.len()))
+        {
+            return None;
+        }
+        let qp_id = match self.ensure_rdma_qp(target) {
+            Ok(id) => id,
+            Err(e) => {
+                return if is_rdma_fallback_error(&e) {
+                    None
+                } else {
+                    Some(Err(e))
+                };
+            }
+        };
+        let slot = self
+            .rdma_state
+            .as_mut()
+            .and_then(RdmaClientState::mr_pool_mut)?
+            .lease()
+            .ok()?;
+        let data_len = match u32::try_from(data.len()) {
+            Ok(v) => v,
+            Err(_) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                return None;
+            }
+        };
+        let desc = match slot.remote_desc(data_len, qp_id) {
+            Ok(d) => d,
+            Err(_) => {
+                if let Some(pool) = self
+                    .rdma_state
+                    .as_mut()
+                    .and_then(RdmaClientState::mr_pool_mut)
+                {
+                    let _ = pool.release(slot);
+                }
+                return None;
+            }
+        };
+        if let Some(pool) = self
+            .rdma_state
+            .as_mut()
+            .and_then(RdmaClientState::mr_pool_mut)
+        {
+            pool.slot_slice_mut(&slot)[..data.len()].copy_from_slice(data);
+        } else {
+            return None;
+        }
+
+        write_key_desc_payload(&mut self.payload_scratch, pool_id, chunk_id, &desc);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let call_res = self.call_single_addr(target, OP_POOL_PUT_RDMA, epoch, &payload, true);
+        self.payload_scratch = payload;
+
+        if let Some(pool) = self
+            .rdma_state
+            .as_mut()
+            .and_then(RdmaClientState::mr_pool_mut)
+        {
+            let _ = pool.release(slot);
+        }
+        match call_res {
+            Ok(_) => Some(Ok(())),
+            Err(e) => {
+                if is_rdma_fallback_error(&e) {
+                    self.evict_rdma_qp(&target);
+                    None
+                } else {
+                    Some(Err(e))
+                }
+            }
+        }
+    }
+
+    fn rdma_get_range_single(
+        &mut self,
+        target: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        dst: RemoteMrSlice,
+        epoch: u64,
+    ) -> Result<usize, SnodeClientError> {
+        let qp_id = self.ensure_rdma_qp(target)?;
+        let desc = dst.to_desc(qp_id)?;
+        write_offset_desc_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, &desc);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let call_res =
+            self.call_single_addr(target, OP_POOL_GET_RANGE_RDMA, epoch, &payload, true);
+        self.payload_scratch = payload;
+
+        match call_res {
+            Ok(body) => {
+                let len = decode_u64_reply(&body)?;
+                if len > dst.len as u64 {
+                    return Err(SnodeClientError::MalformedResponse(
+                        "RDMA range read reply length exceeds destination MR slice",
+                    ));
+                }
+                Ok(len as usize)
+            }
+            Err(SnodeClientError::Rpc { code, message }) => {
+                if code != CODE_STALE_EPOCH && code != shinkansen::rpc::dispatch::CODE_NOT_FOUND {
+                    self.evict_rdma_qp(&target);
+                }
+                Err(SnodeClientError::Rpc { code, message })
+            }
+            Err(e) => {
+                self.evict_rdma_qp(&target);
+                Err(e)
+            }
+        }
+    }
+
+    /// Direct zero-copy RDMA read of healthy systematic data shards for
+    /// `ProtectionSpec::Ec` or `ProtectionSpec::UniformLrc`.
+    ///
+    /// Probes the 16-byte `MZEC` header to determine `orig_len`, computes the
+    /// touched data-shard byte spans, and RDMA-writes each span directly into
+    /// `dst`. Returns `Err(SnodeClientError::RdmaFallbackRequired(_))` whenever
+    /// the device is closed, placement is insufficient, header probing fails, or
+    /// any required data shard cannot be fetched cleanly so callers can fall
+    /// back to host-side EC/ULRC reconstruction.
+    fn get_striped_into_mr(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: Option<u64>,
+        dst: RemoteMrSlice,
+        protection: &ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        let (k, m) = match *protection {
+            ProtectionSpec::Ec { k, m, .. } => (k, m),
+            ProtectionSpec::UniformLrc { k, l, g, .. } => (k, g + l),
+            ProtectionSpec::Replicate { .. } => {
+                return Err(SnodeClientError::Submit(
+                    "get_striped_into_mr called with ProtectionSpec::Replicate".to_string(),
+                ));
+            }
+        };
+        if self.rdma_state.is_none() {
+            return Err(SnodeClientError::RdmaFallbackRequired(
+                "RDMA device is not open".to_string(),
+            ));
+        }
+        let need = k as usize;
+        let total = k as usize + m as usize;
+        let mut refreshed = false;
+
+        loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                protection,
+                need,
+                &mut refreshed,
+            )?;
+            let addrs = self.placement_cache[cache_idx].1.clone();
+            if addrs.len() < need {
+                return Err(SnodeClientError::RdmaFallbackRequired(
+                    "insufficient placement targets for direct striped RDMA".to_string(),
+                ));
+            }
+            let epoch = self.map.map_epoch;
+
+            let mut orig_len: Option<u64> = None;
+            let mut stale = false;
+            for (probe_idx, &addr) in addrs.iter().take(total).enumerate() {
+                match self.call_get_range_addr(
+                    addr,
+                    pool_id,
+                    chunk_id,
+                    0,
+                    MZEC_HEADER_LEN as u32,
+                    epoch,
+                ) {
+                    Ok(hdr_bytes) => match parse_shard_header(&hdr_bytes) {
+                        Ok(hdr) if hdr.k == k && hdr.m == m => {
+                            if hdr.shard_idx as usize != probe_idx {
+                                return Err(SnodeClientError::RdmaFallbackRequired(
+                                    "striped shard placement mismatch; host reconstruction required"
+                                        .to_string(),
+                                ));
+                            }
+                            orig_len = Some(hdr.orig_len);
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let Some(orig_len) = orig_len else {
+                if stale && !refreshed {
+                    refreshed = true;
+                    self.refresh_map()?;
+                    continue;
+                }
+                return Err(SnodeClientError::RdmaFallbackRequired(
+                    "could not probe MZEC header for direct striped RDMA".to_string(),
+                ));
+            };
+
+            let spans = compute_striped_mr_spans(orig_len, need, offset, dst)?;
+            if spans.is_empty() {
+                return Ok(0);
+            }
+
+            let mut total_written = 0usize;
+            let mut retry_stale = false;
+            for (shard_idx, range_off, sub_dst) in spans {
+                match self.rdma_get_range_single(
+                    addrs[shard_idx],
+                    pool_id,
+                    chunk_id,
+                    range_off,
+                    sub_dst,
+                    epoch,
+                ) {
+                    Ok(got) if got == sub_dst.len => {
+                        total_written += got;
+                    }
+                    Ok(got) => {
+                        return Err(SnodeClientError::RdmaFallbackRequired(format!(
+                            "data shard {shard_idx} direct RDMA short read ({got}/{}); host reconstruction required",
+                            sub_dst.len
+                        )));
+                    }
+                    Err(SnodeClientError::Rpc { code, .. })
+                        if code == CODE_STALE_EPOCH && !refreshed =>
+                    {
+                        refreshed = true;
+                        self.refresh_map()?;
+                        retry_stale = true;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(SnodeClientError::RdmaFallbackRequired(format!(
+                            "data shard {shard_idx} direct RDMA failed; host reconstruction required: {e}"
+                        )));
+                    }
+                }
+            }
+            if retry_stale {
+                continue;
+            }
+            return Ok(total_written);
+        }
+    }
+
     /// Issue `OP_POOL_GET_RDMA` so `snode` RDMA-writes the chunk directly into `dst`.
     ///
-    /// Stops at a single verified replica (`need = 1`) so a second replica
-    /// cannot blindly overwrite `dst` without version comparison.
+    /// For replicated pools, stops at a single verified replica (`need = 1`) so
+    /// a second replica cannot blindly overwrite `dst` without version comparison.
+    /// For EC/ULRC pools, probes the `MZEC` header and RDMA-reads healthy data
+    /// shard spans directly into `dst`, returning
+    /// `Err(SnodeClientError::RdmaFallbackRequired(_))` if host reconstruction is
+    /// required.
     pub fn get_into_mr(
         &mut self,
         pool_id: PoolId,
@@ -638,6 +1211,9 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            return self.get_striped_into_mr(pool_id, chunk_id, None, dst, protection);
+        }
         let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RDMA,
@@ -655,8 +1231,12 @@ impl SnodeClient {
 
     /// Issue `OP_POOL_GET_RANGE_RDMA` so `snode` RDMA-writes `[offset..offset+dst.len]` into `dst`.
     ///
-    /// Reads from a read quorum `R = n - w + 1` and verifies each reply length
-    /// fits within `dst.len`.
+    /// For replicated pools, stops at a single verified replica (`need = 1`) and
+    /// verifies the reply length fits within `dst.len`. For EC/ULRC pools,
+    /// probes the `MZEC` header and RDMA-reads only the touched data-shard
+    /// spans into `dst`, returning
+    /// `Err(SnodeClientError::RdmaFallbackRequired(_))` if host reconstruction is
+    /// required.
     pub fn get_range_into_mr(
         &mut self,
         pool_id: PoolId,
@@ -665,6 +1245,9 @@ impl SnodeClient {
         dst: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            return self.get_striped_into_mr(pool_id, chunk_id, Some(offset), dst, protection);
+        }
         let need = 1;
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_GET_RANGE_RDMA,
@@ -683,6 +1266,8 @@ impl SnodeClient {
     /// Issue `OP_POOL_PUT_RDMA` so `snode` RDMA-reads chunk bytes directly from `src`.
     ///
     /// Fans out to all `n` replicas and returns the number that acknowledged.
+    /// EC/ULRC pools require host-side parity encoding and return
+    /// `Err(SnodeClientError::RdmaFallbackRequired(_))`.
     pub fn put_from_mr(
         &mut self,
         pool_id: PoolId,
@@ -690,6 +1275,11 @@ impl SnodeClient {
         src: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<usize, SnodeClientError> {
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            return Err(SnodeClientError::RdmaFallbackRequired(
+                "direct MR put only supports ProtectionSpec::Replicate; EC/ULRC requires host-side parity encoding".to_string(),
+            ));
+        }
         let need = write_quorum(protection);
         let (acked, _) = self.dispatch_rdma_quorum(
             OP_POOL_PUT_RDMA,
@@ -708,6 +1298,8 @@ impl SnodeClient {
     /// Issue `OP_POOL_APPEND_RDMA` so `snode` RDMA-reads append bytes directly from `src`.
     ///
     /// Fans out to all `n` replicas and returns the maximum confirmed chunk length.
+    /// EC/ULRC pools require host-side parity encoding and return
+    /// `Err(SnodeClientError::RdmaFallbackRequired(_))`.
     pub fn append_from_mr(
         &mut self,
         pool_id: PoolId,
@@ -716,6 +1308,11 @@ impl SnodeClient {
         src: RemoteMrSlice,
         protection: &ProtectionSpec,
     ) -> Result<u64, SnodeClientError> {
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            return Err(SnodeClientError::RdmaFallbackRequired(
+                "direct MR append only supports ProtectionSpec::Replicate; EC/ULRC requires host-side parity encoding".to_string(),
+            ));
+        }
         let need = write_quorum(protection);
         let (_, max_len) = self.dispatch_rdma_quorum(
             OP_POOL_APPEND_RDMA,
@@ -883,5 +1480,151 @@ mod tests {
         raw.extend_from_slice(&42u32.to_le_bytes());
         raw.extend_from_slice(&ep2.to_bytes());
         assert_eq!(decode_connect_reply(&raw).unwrap(), (42, ep2));
+    }
+
+    #[test]
+    fn is_rdma_fallback_error_classification() {
+        assert!(!is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: CODE_STALE_EPOCH,
+            message: "stale".into(),
+        }));
+        assert!(!is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+            message: "missing".into(),
+        }));
+        assert!(!is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: CODE_SEALED,
+            message: "sealed".into(),
+        }));
+        assert!(!is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: CODE_OFFSET_MISMATCH,
+            message: "offset".into(),
+        }));
+
+        assert!(is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: 0x0002,
+            message: "rdma failed".into(),
+        }));
+        assert!(is_rdma_fallback_error(&SnodeClientError::Rpc {
+            code: shinkansen::rpc::dispatch::CODE_UNKNOWN_OP,
+            message: "unknown op".into(),
+        }));
+        assert!(is_rdma_fallback_error(&SnodeClientError::Submit(
+            "submit".into()
+        )));
+        assert!(is_rdma_fallback_error(&SnodeClientError::Timeout(500)));
+        assert!(is_rdma_fallback_error(&SnodeClientError::Handshake(
+            "hs".into()
+        )));
+        assert!(is_rdma_fallback_error(
+            &SnodeClientError::MalformedResponse("bad")
+        ));
+        assert!(is_rdma_fallback_error(&SnodeClientError::UnexpectedReply(
+            "wrong"
+        )));
+        assert!(is_rdma_fallback_error(
+            &SnodeClientError::RdmaFallbackRequired("fallback".into())
+        ));
+    }
+
+    #[test]
+    fn compute_striped_mr_spans_full_and_range_and_errors() {
+        let base = RemoteMrSlice {
+            addr: 0x10_0000,
+            len: 16,
+            rkey: 0x77,
+        };
+        // Non-multiple orig_len=10 across k=3 -> shard_len=4 ([0..4), [4..8), [8..10)).
+        let full = compute_striped_mr_spans(10, 3, None, base).unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[0], (0, MZEC_HEADER_LEN as u64, RemoteMrSlice { addr: 0x10_0000, len: 4, rkey: 0x77 }));
+        assert_eq!(full[1], (1, MZEC_HEADER_LEN as u64, RemoteMrSlice { addr: 0x10_0004, len: 4, rkey: 0x77 }));
+        assert_eq!(full[2], (2, MZEC_HEADER_LEN as u64, RemoteMrSlice { addr: 0x10_0008, len: 2, rkey: 0x77 }));
+
+        // Single-shard range [1..3) inside shard 0.
+        let single_dst = RemoteMrSlice { addr: 0x20_0000, len: 2, rkey: 0x88 };
+        let single = compute_striped_mr_spans(10, 3, Some(1), single_dst).unwrap();
+        assert_eq!(single, vec![(0, MZEC_HEADER_LEN as u64 + 1, single_dst)]);
+
+        // Cross-shard range [3..6) spanning shard 0 [3..4) and shard 1 [0..2).
+        let cross_dst = RemoteMrSlice { addr: 0x30_0000, len: 3, rkey: 0x99 };
+        let cross = compute_striped_mr_spans(10, 3, Some(3), cross_dst).unwrap();
+        assert_eq!(
+            cross,
+            vec![
+                (0, MZEC_HEADER_LEN as u64 + 3, RemoteMrSlice { addr: 0x30_0000, len: 1, rkey: 0x99 }),
+                (1, MZEC_HEADER_LEN as u64, RemoteMrSlice { addr: 0x30_0001, len: 2, rkey: 0x99 }),
+            ]
+        );
+
+        // Out-of-range offset returns empty spans.
+        assert!(compute_striped_mr_spans(10, 3, Some(10), cross_dst).unwrap().is_empty());
+
+        // Destination too small for full read returns Submit error.
+        let tiny = RemoteMrSlice { addr: 0x40_0000, len: 9, rkey: 1 };
+        assert!(matches!(
+            compute_striped_mr_spans(10, 3, None, tiny),
+            Err(SnodeClientError::Submit(_))
+        ));
+
+        // Destination address overflow returns Submit error.
+        let overflow_dst = RemoteMrSlice { addr: u64::MAX, len: 4, rkey: 1 };
+        assert!(matches!(
+            compute_striped_mr_spans(10, 3, Some(3), overflow_dst),
+            Err(SnodeClientError::Submit(_))
+        ));
+    }
+
+    #[test]
+    fn direct_mr_put_and_append_reject_ec_and_ulrc() {
+        let anchor = cnode::wire::Anchor {
+            cluster_uuid: 1,
+            peers: vec![cnode::wire::AnchorPeer {
+                id: 1,
+                addr: "127.0.0.1:9001".to_string(),
+            }],
+            auth_token: None,
+        };
+        let mut client = SnodeClient::from_map_for_test(&anchor, cnode::map::ClusterMap::new(1));
+        let mr = RemoteMrSlice {
+            addr: 0x1000,
+            len: 4096,
+            rkey: 1,
+        };
+        let ec = ProtectionSpec::Ec {
+            k: 5,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let ulrc = ProtectionSpec::UniformLrc {
+            k: 4,
+            l: 2,
+            g: 1,
+            stripe_unit: 4096,
+        };
+        assert!(matches!(
+            client.put_from_mr(1, 1, mr, &ec),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
+        assert!(matches!(
+            client.append_from_mr(1, 1, 0, mr, &ec),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
+        assert!(matches!(
+            client.put_from_mr(1, 1, mr, &ulrc),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
+        assert!(matches!(
+            client.append_from_mr(1, 1, 0, mr, &ulrc),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
+        assert!(matches!(
+            client.get_into_mr(1, 1, mr, &ec),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
+        assert!(matches!(
+            client.get_range_into_mr(1, 1, 0, mr, &ulrc),
+            Err(SnodeClientError::RdmaFallbackRequired(_))
+        ));
     }
 }

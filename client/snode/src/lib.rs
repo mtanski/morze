@@ -59,6 +59,8 @@ pub const CODE_STALE_EPOCH: u16 = 0x0005;
 pub const CODE_SEALED: u16 = 0x0013;
 /// Returned by `snode` when an append offset does not match the chunk's current length.
 pub const CODE_OFFSET_MISMATCH: u16 = 0x0014;
+/// Returned by `snode` when a requested chunk does not exist.
+pub use shinkansen::rpc::dispatch::CODE_NOT_FOUND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
@@ -111,6 +113,8 @@ pub enum SnodeClientError {
     },
     #[error("erasure coding error: {0}")]
     Ec(#[from] EcError),
+    #[error("RDMA direct path requires host fallback: {0}")]
+    RdmaFallbackRequired(String),
 }
 
 const VERSION_MAGIC: &[u8; 4] = b"MZVR";
@@ -192,7 +196,7 @@ pub struct SnodeClient {
 
 impl SnodeClient {
     #[cfg(test)]
-    fn from_map_for_test(anchor: &Anchor, map: ClusterMap) -> Self {
+    pub(crate) fn from_map_for_test(anchor: &Anchor, map: ClusterMap) -> Self {
         let map_epoch = map.map_epoch;
         let cnode = CnodeClient::from_anchor(anchor).expect("cnode client");
         Self {
@@ -1182,10 +1186,7 @@ impl SnodeClient {
             let mut last_error = String::new();
 
             for (i, addr) in addrs.iter().take(total).enumerate() {
-                write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, &shards[i]);
-                let payload = std::mem::take(&mut self.payload_scratch);
-                let call_res = self.call_addr(*addr, OP_POOL_PUT, epoch, &payload);
-                self.payload_scratch = payload;
+                let call_res = self.call_put_shard_addr(*addr, pool_id, chunk_id, epoch, &shards[i]);
                 match call_res {
                     Ok(_) => acked += 1,
                     Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
@@ -1247,7 +1248,7 @@ impl SnodeClient {
                 if have >= need {
                     break;
                 }
-                match self.call_addr(addr, OP_POOL_GET, epoch, &key_payload) {
+                match self.call_get_shard_addr(addr, pool_id, chunk_id, epoch, &key_payload) {
                     Ok(body) => match parse_shard_header(&body) {
                         Ok(hdr)
                             if hdr.k == k
@@ -1510,10 +1511,7 @@ impl SnodeClient {
             let mut last_error = String::new();
 
             for (i, addr) in addrs.iter().take(total).enumerate() {
-                write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, &shards[i]);
-                let payload = std::mem::take(&mut self.payload_scratch);
-                let call_res = self.call_addr(*addr, OP_POOL_PUT, epoch, &payload);
-                self.payload_scratch = payload;
+                let call_res = self.call_put_shard_addr(*addr, pool_id, chunk_id, epoch, &shards[i]);
                 match call_res {
                     Ok(_) => acked += 1,
                     Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
@@ -1562,7 +1560,18 @@ impl SnodeClient {
             return;
         }
         fetched[slot_idx] = true;
-        match self.call_addr(addrs[slot_idx], OP_POOL_GET, epoch, key_payload) {
+        let pool_id = PoolId::from_le_bytes([
+            key_payload[0],
+            key_payload[1],
+            key_payload[2],
+            key_payload[3],
+        ]);
+        let chunk_id = ChunkId::from_le_bytes(
+            key_payload[4..20]
+                .try_into()
+                .expect("key_payload chunk_id slice is 16 bytes"),
+        );
+        match self.call_get_shard_addr(addrs[slot_idx], pool_id, chunk_id, epoch, key_payload) {
             Ok(body) => match parse_shard_header(&body) {
                 Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
                     let idx = hdr.shard_idx as usize;
@@ -1590,7 +1599,42 @@ impl SnodeClient {
         }
     }
 
-    fn call_get_range_addr(
+    fn call_put_shard_addr(
+        &mut self,
+        addr: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+        shard: &[u8],
+    ) -> Result<(), SnodeClientError> {
+        #[cfg(feature = "rdma")]
+        if let Some(res) = self.try_rdma_put_from_slice(addr, pool_id, chunk_id, epoch, shard) {
+            return res;
+        }
+        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, shard);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let res = self.call_addr(addr, OP_POOL_PUT, epoch, &payload);
+        self.payload_scratch = payload;
+        res.map(|_| ())
+    }
+
+    #[cfg_attr(not(feature = "rdma"), allow(unused_variables))]
+    fn call_get_shard_addr(
+        &mut self,
+        addr: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+        key_payload: &[u8; 20],
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        #[cfg(feature = "rdma")]
+        if let Some(res) = self.try_rdma_get_to_vec(addr, pool_id, chunk_id, epoch) {
+            return res;
+        }
+        self.call_addr(addr, OP_POOL_GET, epoch, key_payload)
+    }
+
+    pub(crate) fn call_get_range_addr(
         &mut self,
         addr: SessionKey,
         pool_id: PoolId,
@@ -1599,6 +1643,11 @@ impl SnodeClient {
         len: u32,
         epoch: u64,
     ) -> Result<Vec<u8>, SnodeClientError> {
+        #[cfg(feature = "rdma")]
+        if let Some(res) = self.try_rdma_get_range_to_vec(addr, pool_id, chunk_id, offset, len, epoch)
+        {
+            return res;
+        }
         write_get_range_payload(&mut self.payload_scratch, pool_id, chunk_id, offset, len);
         let payload = std::mem::take(&mut self.payload_scratch);
         let res = self.call_addr(addr, OP_POOL_GET_RANGE, epoch, &payload);

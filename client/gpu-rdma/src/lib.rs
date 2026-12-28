@@ -81,6 +81,30 @@ fn to_remote_mr_slice(slice: GpuMrSlice) -> RemoteMrSlice {
     }
 }
 
+fn is_gpu_fallback_eligible(err: &SnodeClientError) -> bool {
+    match err {
+        SnodeClientError::RdmaFallbackRequired(_)
+        | SnodeClientError::QuorumNotReached { .. }
+        | SnodeClientError::Submit(_)
+        | SnodeClientError::Timeout(_)
+        | SnodeClientError::Handshake(_)
+        | SnodeClientError::MalformedResponse(_)
+        | SnodeClientError::UnexpectedReply(_) => true,
+        SnodeClientError::Rpc { code, .. } => !matches!(
+            *code,
+            morze_snode_client::CODE_NOT_FOUND
+                | morze_snode_client::CODE_SEALED
+                | morze_snode_client::CODE_OFFSET_MISMATCH
+        ),
+        SnodeClientError::Cnode(_)
+        | SnodeClientError::Bind { .. }
+        | SnodeClientError::InvalidAddr { .. }
+        | SnodeClientError::Placement(_)
+        | SnodeClientError::AllReplicasFailed { .. }
+        | SnodeClientError::Ec(_) => false,
+    }
+}
+
 fn try_register_direct_mr(
     pool: &mut GpuMrPool,
     cuda: &CudaDriver,
@@ -194,15 +218,20 @@ impl GpuSnodeClient {
             len,
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
-            let got = self.inner.get_into_mr(
+            match self.inner.get_into_mr(
                 pool_id,
                 chunk_id,
                 to_remote_mr_slice(slice),
                 protection,
-            )?;
-            return Ok((got, slice.kind));
+            ) {
+                Ok(got) => return Ok((got, slice.kind)),
+                Err(err)
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
-        let data = self.inner.get_replicated(pool_id, chunk_id, protection)?;
+        let data = self.inner.get_protected(pool_id, chunk_id, protection)?;
         if data.len() > len {
             return Err(GpuRdmaError::BufferTooSmall {
                 needed: data.len(),
@@ -262,14 +291,20 @@ impl GpuSnodeClient {
                 rkey: slice.rkey,
             };
             self.cuda.stream_synchronize(cuda_stream)?;
-            let got = self
+            match self
                 .inner
-                .get_range_into_mr(pool_id, chunk_id, offset, dst, protection)?;
-            return Ok((got, slice.kind));
+                .get_range_into_mr(pool_id, chunk_id, offset, dst, protection)
+            {
+                Ok(got) => return Ok((got, slice.kind)),
+                Err(err)
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let data = self
             .inner
-            .get_range_replicated(pool_id, chunk_id, offset, req_len, protection)?;
+            .get_range_protected(pool_id, chunk_id, offset, req_len, protection)?;
         if data.len() > len {
             return Err(GpuRdmaError::BufferTooSmall {
                 needed: data.len(),
@@ -308,7 +343,13 @@ impl GpuSnodeClient {
                 "dev_ptr must be non-null and len > 0".into(),
             ));
         }
-        if let Some(slice) = try_register_direct_mr(
+        if !matches!(protection, ProtectionSpec::Replicate { .. }) {
+            if self.cfg.mode == GpuRdmaMode::Strict {
+                return Err(GpuRdmaError::UnsupportedDirectRdma(
+                    "put_from_gpu: EC/ULRC requires host-side parity encoding (use GpuRdmaMode::AllowHostStaging)".into(),
+                ));
+            }
+        } else if let Some(slice) = try_register_direct_mr(
             &mut self.pool,
             &self.cuda,
             self.cfg.mode,
@@ -318,13 +359,18 @@ impl GpuSnodeClient {
             len,
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
-            let acked = self.inner.put_from_mr(
+            match self.inner.put_from_mr(
                 pool_id,
                 chunk_id,
                 to_remote_mr_slice(slice),
                 protection,
-            )?;
-            return Ok((acked, slice.kind));
+            ) {
+                Ok(acked) => return Ok((acked, slice.kind)),
+                Err(err)
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(
@@ -333,7 +379,7 @@ impl GpuSnodeClient {
             cuda_stream,
         )?;
         self.cuda.stream_synchronize(cuda_stream)?;
-        let acked = self.inner.put_replicated(
+        let acked = self.inner.put_protected(
             pool_id,
             chunk_id,
             &self.staging.as_slice()[..len],
@@ -497,8 +543,13 @@ impl GpuFsClient {
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
             let handle = self.inner.open_read(path)?;
-            let got = handle.read_at_into_mr(&mut self.inner, 0, to_remote_mr_slice(slice))?;
-            return Ok((got, slice.kind));
+            match handle.read_at_into_mr(&mut self.inner, 0, to_remote_mr_slice(slice)) {
+                Ok(got) => return Ok((got, slice.kind)),
+                Err(FsClientError::Snode(ref err))
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let data = self.inner.read_file(path)?;
         if data.len() > len {
@@ -546,8 +597,13 @@ impl GpuFsClient {
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
             let handle = self.inner.open_read(path)?;
-            let got = handle.read_at_into_mr(&mut self.inner, offset, to_remote_mr_slice(slice))?;
-            return Ok((got, slice.kind));
+            match handle.read_at_into_mr(&mut self.inner, offset, to_remote_mr_slice(slice)) {
+                Ok(got) => return Ok((got, slice.kind)),
+                Err(FsClientError::Snode(ref err))
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let handle = self.inner.open_read(path)?;
         let data = handle.read_at(&mut self.inner, offset, len)?;
@@ -643,5 +699,52 @@ impl Drop for GpuFsClient {
         {
             let _ = self.pool.deregister_all(backend);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_fallback_eligibility_classification() {
+        assert!(is_gpu_fallback_eligible(
+            &SnodeClientError::RdmaFallbackRequired("degraded".into())
+        ));
+        assert!(is_gpu_fallback_eligible(&SnodeClientError::Submit(
+            "no device".into()
+        )));
+        assert!(is_gpu_fallback_eligible(
+            &SnodeClientError::QuorumNotReached {
+                acked: 0,
+                need: 1,
+                last_error: "down".into(),
+                last_status_code: None,
+            }
+        ));
+        assert!(is_gpu_fallback_eligible(&SnodeClientError::Timeout(100)));
+        assert!(is_gpu_fallback_eligible(&SnodeClientError::Handshake(
+            "reset".into()
+        )));
+        assert!(is_gpu_fallback_eligible(&SnodeClientError::Rpc {
+            code: 0x0002,
+            message: "rdma failed".into(),
+        }));
+
+        assert!(!is_gpu_fallback_eligible(&SnodeClientError::Rpc {
+            code: morze_snode_client::CODE_NOT_FOUND,
+            message: "missing".into(),
+        }));
+        assert!(!is_gpu_fallback_eligible(&SnodeClientError::Rpc {
+            code: morze_snode_client::CODE_SEALED,
+            message: "sealed".into(),
+        }));
+        assert!(!is_gpu_fallback_eligible(&SnodeClientError::Rpc {
+            code: morze_snode_client::CODE_OFFSET_MISMATCH,
+            message: "offset".into(),
+        }));
+        assert!(!is_gpu_fallback_eligible(&SnodeClientError::Placement(
+            cnode::placement::PlacementError::InsufficientDrives { need: 5, got: 2 }
+        )));
     }
 }
