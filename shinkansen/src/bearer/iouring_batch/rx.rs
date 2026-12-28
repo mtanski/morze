@@ -146,13 +146,19 @@ impl BatchIoUring {
         }
         self.drain_recycle();
         self.cqe_scratch.clear();
+        self.ring
+            .take_with_flags(laneio::DOMAIN_NETWORK, &mut self.cqe_scratch);
+        let parked = self.cqe_scratch.len();
         self.ring.with(|io| {
             for cqe in io.completion() {
                 self.cqe_scratch
                     .push((cqe.user_data(), cqe.result(), cqe.flags()));
             }
         });
-        self.ring.cqes_add(self.cqe_scratch.len() as u64);
+        let newly_reaped = self.cqe_scratch.len() - parked;
+        if newly_reaped > 0 {
+            self.ring.cqes_add(newly_reaped as u64);
+        }
         let mut stopped = false;
         let mut n_cqes = 0u64;
         let mut replays: Vec<u16> = Vec::new();
@@ -191,7 +197,7 @@ impl BatchIoUring {
                 continue;
             }
             if user_data != self.recv_user_data {
-                self.ring.park(user_data, result);
+                self.ring.park_with_flags(user_data, result, flags);
                 continue;
             }
             let res = result;

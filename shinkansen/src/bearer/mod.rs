@@ -28,6 +28,7 @@ pub mod dual;
 pub mod iouring_batch;
 pub mod metrics;
 pub mod mux;
+pub mod queue;
 pub mod reuseport_bpf;
 pub mod xdp_pkt;
 #[cfg(feature = "dpdk")]
@@ -44,6 +45,7 @@ pub use iouring_batch::{
     UDP_PAYLOAD_MAX,
 };
 pub use mux::{MuxBearer, MUX_QUEUE_CAP};
+pub use queue::QueueBearer;
 pub use reuseport_bpf::{
     attach_reuseport_cbpf, bind_reuseport_udp, build_reuseport_cbpf, validate_lane_count,
     MAX_REUSEPORT_LANES, SESSION_ID_BYTE_OFFSET, UDP_HEADER_LEN,

@@ -301,6 +301,36 @@ impl Drop for BatchIoUring {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         let mut cancels_seen = 0usize;
         let mut cqes = std::mem::take(&mut self.cqe_scratch);
+        let classify = |ud: u64,
+                        result: i32,
+                        flags: u32,
+                        tx_pending: &mut usize,
+                        rx_done: &mut bool,
+                        cancels_seen: &mut usize| {
+            if ud == self.rx_cancel_user_data || ud == self.tx_cancel_user_data {
+                *cancels_seen += 1;
+            } else if ud & !0xFFFF == self.send_user_data {
+                *tx_pending = tx_pending.saturating_sub(1);
+            } else if ud == self.recv_user_data {
+                if !io_uring::cqueue::more(flags) {
+                    *rx_done = true;
+                }
+            } else {
+                self.ring.park_with_flags(ud, result, flags);
+            }
+        };
+        cqes.clear();
+        self.ring.take_with_flags(laneio::DOMAIN_NETWORK, &mut cqes);
+        for &(ud, result, flags) in &cqes {
+            classify(
+                ud,
+                result,
+                flags,
+                &mut self.tx_pending,
+                &mut rx_done,
+                &mut cancels_seen,
+            );
+        }
         while !(rx_done && self.tx_pending == 0 && cancels_seen >= cancel_expected) {
             cqes.clear();
             self.ring.with(|io| {
@@ -322,17 +352,14 @@ impl Drop for BatchIoUring {
                 continue;
             }
             for &(ud, result, flags) in &cqes {
-                if ud == self.rx_cancel_user_data || ud == self.tx_cancel_user_data {
-                    cancels_seen += 1;
-                } else if ud & !0xFFFF == self.send_user_data {
-                    self.tx_pending = self.tx_pending.saturating_sub(1);
-                } else if ud == self.recv_user_data {
-                    if !io_uring::cqueue::more(flags) {
-                        rx_done = true;
-                    }
-                } else {
-                    self.ring.park(ud, result);
-                }
+                classify(
+                    ud,
+                    result,
+                    flags,
+                    &mut self.tx_pending,
+                    &mut rx_done,
+                    &mut cancels_seen,
+                );
             }
         }
         self.cqe_scratch = cqes;

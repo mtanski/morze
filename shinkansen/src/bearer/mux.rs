@@ -252,6 +252,21 @@ impl<B: Bearer> MuxBearer<B> {
         let shared = self.shared.lock().expect("mux lock poisoned");
         shared.slots[self.slot].queue.len()
     }
+
+    /// Access the shared inner bearer under the mux lock (used by sans-IO
+    /// drivers wrapping a [`QueueBearer`](crate::bearer::QueueBearer) to push
+    /// inbound datagrams and drain outbound datagrams).
+    ///
+    /// # Re-entrancy
+    ///
+    /// Holds the non-reentrant `MuxShared` mutex for the duration of `f`.
+    /// Callers must not invoke any method on a `MuxBearer` handle, drop a
+    /// `MuxBearer` handle, or call `poll_recv` directly on the inner bearer
+    /// inside `f`.
+    pub fn with_inner<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
+        let mut shared = self.shared.lock().expect("mux lock poisoned");
+        f(&mut shared.inner)
+    }
 }
 
 impl<B: Bearer> Drop for MuxBearer<B> {

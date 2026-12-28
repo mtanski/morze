@@ -645,3 +645,74 @@ fn multishot_state_transitions_preserve_queued_invariant() {
     assert!(s.needs_arm());
     assert!(!s.is_queued());
 }
+
+#[test]
+fn reap_and_park_preserves_multishot_rx_flags_for_batch_io_uring() {
+    let ring = Arc::new(laneio::Ring::new(128, 256).unwrap());
+    let mut bearer = BatchIoUring::bind_on_ring(
+        "127.0.0.1:0".parse().unwrap(),
+        4096,
+        Arc::clone(&ring),
+    )
+    .unwrap();
+    let dst = bearer.local_addr();
+    bearer.arm_receive_on_owner().unwrap();
+    ring.submit().unwrap();
+
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let src = sender.local_addr().unwrap();
+    let payload = b"flags-preserved-via-reap-and-park";
+    sender.send_to(payload, dst).unwrap();
+
+    let _ = ring.wait(1, 500_000).unwrap();
+    let reaped = ring.reap_and_park();
+    assert!(reaped >= 1, "expected at least 1 CQE from kernel CQ");
+    assert!(ring.pending(laneio::DOMAIN_NETWORK));
+
+    let mut buf = [0u8; 256];
+    let got = bearer.poll_recv(&mut buf).unwrap();
+    let (n, peer) = got.expect("poll_recv must consume parked DOMAIN_NETWORK CQE with flags");
+    assert_eq!(&buf[..n], payload);
+    assert_eq!(peer, src);
+}
+
+#[test]
+fn two_shared_ring_bearers_reap_preserves_sibling_rx_flags() {
+    let ring = Arc::new(laneio::Ring::new(128, 256).unwrap());
+    let mut a = BatchIoUring::bind_on_ring(
+        "127.0.0.1:0".parse().unwrap(),
+        4096,
+        Arc::clone(&ring),
+    )
+    .unwrap();
+    let mut b = BatchIoUring::bind_on_ring(
+        "127.0.0.1:0".parse().unwrap(),
+        4096,
+        Arc::clone(&ring),
+    )
+    .unwrap();
+    let dst_b = b.local_addr();
+    a.arm_receive_on_owner().unwrap();
+    b.arm_receive_on_owner().unwrap();
+    ring.submit().unwrap();
+
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let src = sender.local_addr().unwrap();
+    let payload = b"sibling-bearer-flags-preserved";
+    sender.send_to(payload, dst_b).unwrap();
+
+    let _ = ring.wait(1, 500_000).unwrap();
+    a.reap().unwrap();
+    assert!(
+        ring.pending(laneio::DOMAIN_NETWORK),
+        "bearer A must re-park bearer B's CQE in DOMAIN_NETWORK inbox"
+    );
+
+    let mut buf = [0u8; 256];
+    let (n, peer) = b
+        .poll_recv(&mut buf)
+        .unwrap()
+        .expect("bearer B must receive its parked CQE with intact flags");
+    assert_eq!(&buf[..n], payload);
+    assert_eq!(peer, src);
+}
