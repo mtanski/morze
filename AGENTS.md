@@ -108,10 +108,14 @@ hang indefinitely, and pass `--jobs=4` to `bazel test //...`.
 - **No swallowed errors or `eprintln!` on lane threads:** Surface errors via
   atomic metrics + state flags (or shard eviction/reopen), never `eprintln!`
   inside a lane reactor loop.
-- **KV key & Cap'n Proto migration discipline:** Always keep a read fallback
-  when renaming KV keys; Cap'n Proto Rust bindings are generated at build time
-  by Cargo (`build.rs`) and Bazel (`capnp_rust_library`) — never check generated
-  `*_capnp.rs` files into git.
+- **No backwards-compatibility shims:** This is a pre-release single-author
+  project with no backwards-compatibility requirement. Never add legacy format
+  decoders (`v1` alongside `v2`, `MTP1` alongside `MTP2`), legacy KV key read
+  fallbacks, or deprecated compatibility wrappers — replace formats, keys, and
+  callers cleanly in place.
+- **Cap'n Proto build-time generation:** Cap'n Proto Rust bindings are
+  generated at build time by Cargo (`build.rs`) and Bazel
+  (`capnp_rust_library`) — never check generated `*_capnp.rs` files into git.
 - **Clean commit messages:** Never put internal tracking labels (`Wave 1/2/3`,
   `P0`-`P3`, `Tier A`/`B`, `REVIEW.md`, `N1`-`N9`) in commit messages or public
   docs; describe the actual change.

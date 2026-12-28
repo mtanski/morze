@@ -81,19 +81,9 @@ pub fn lsm_manifest_key(shard_id: FsShardId) -> String {
     format!("fs/lsm_manifests/{shard_id}")
 }
 
-/// Legacy `cnode` KV key storing the binary-encoded [`LsmManifest`] for `shard_id`.
-pub fn legacy_lsm_manifest_key(shard_id: FsShardId) -> String {
-    format!("fs/shards/{shard_id}/lsm_manifest")
-}
-
 /// `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
 pub fn lsm_wal_key(shard_id: FsShardId) -> String {
     format!("fs/lsm_wal/{shard_id}")
-}
-
-/// Legacy `cnode` KV key tracking the active LSM memtable WAL chunk for `shard_id`.
-pub fn legacy_lsm_wal_key(shard_id: FsShardId) -> String {
-    format!("fs/shards/{shard_id}/lsm_wal")
 }
 
 /// Metadata persisted in `cnode` KV at [`lsm_wal_key`] identifying the active WAL chunk.
@@ -232,21 +222,13 @@ pub fn decode_wal_records(bytes: &[u8]) -> Result<Vec<LsmWalRecord>, FsError> {
 }
 
 /// Load a shard's active [`LsmWalState`] from `cnode` KV (or `None` if unset).
-/// Falls back to [`legacy_lsm_wal_key`] if the primary key is absent.
 pub fn load_lsm_wal_state(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
 ) -> Result<Option<LsmWalState>, FsError> {
     let key = lsm_wal_key(shard_id);
-    let entry = match coord.kv_get(&key)? {
-        Some(e) => e,
-        None => {
-            let legacy = legacy_lsm_wal_key(shard_id);
-            let Some(e) = coord.kv_get(&legacy)? else {
-                return Ok(None);
-            };
-            e
-        }
+    let Some(entry) = coord.kv_get(&key)? else {
+        return Ok(None);
     };
     crate::disk_codec::decode_lsm_wal_state_packed(&entry.value)
         .map(Some)
@@ -431,7 +413,6 @@ pub fn decode_lsm_manifest(bytes: &[u8]) -> Result<LsmManifest, FsError> {
 }
 
 /// Load a shard's [`LsmManifest`] from `cnode` KV (or `None` if unset).
-/// Falls back to [`legacy_lsm_manifest_key`] if the primary key is absent.
 pub fn load_lsm_manifest(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
@@ -440,8 +421,6 @@ pub fn load_lsm_manifest(
 }
 
 /// Load a shard's [`LsmManifest`] and KV version for the primary key.
-/// When falling back to [`legacy_lsm_manifest_key`], returns version `0` so the
-/// next CAS write creates the new primary key cleanly without version mismatch.
 fn load_lsm_manifest_with_version(
     coord: &dyn CoordClient,
     shard_id: FsShardId,
@@ -449,10 +428,6 @@ fn load_lsm_manifest_with_version(
     let key = lsm_manifest_key(shard_id);
     if let Some(entry) = coord.kv_get(&key)? {
         return decode_lsm_manifest(&entry.value).map(|m| Some((m, entry.version)));
-    }
-    let legacy = legacy_lsm_manifest_key(shard_id);
-    if let Some(entry) = coord.kv_get(&legacy)? {
-        return decode_lsm_manifest(&entry.value).map(|m| Some((m, 0)));
     }
     Ok(None)
 }

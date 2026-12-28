@@ -283,7 +283,7 @@ impl SstMeta {
         out.extend_from_slice(&self.pool_id.to_le_bytes());
     }
 
-    fn decode_from(buf: &[u8], cursor: &mut usize, version: u16) -> Result<Self, ManifestError> {
+    fn decode_from(buf: &[u8], cursor: &mut usize) -> Result<Self, ManifestError> {
         let sst_id = read_u64(buf, cursor)?;
         let chunk_id = read_u64(buf, cursor)?;
         let level = read_u32(buf, cursor)?;
@@ -296,22 +296,17 @@ impl SstMeta {
         let index_len = read_u32(buf, cursor)?;
         let bloom_off = read_u64(buf, cursor)?;
         let bloom_len = read_u32(buf, cursor)?;
-        let (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count, pool_id) = if version == 1 {
-            (0, None, None, false, 0, 0)
-        } else {
-            let chunk_id_hi = read_u64(buf, cursor)?;
-            let clamp_low = read_opt_bytes(buf, cursor)?;
-            let clamp_high = read_opt_bytes(buf, cursor)?;
-            let shared_tag = read_u8(buf, cursor)?;
-            let shared = match shared_tag {
-                0 => false,
-                1 => true,
-                _ => return Err(ManifestError::InvalidEncoding("invalid shared flag byte")),
-            };
-            let tombstone_count = read_u64(buf, cursor)?;
-            let pool_id = read_u32(buf, cursor)?;
-            (chunk_id_hi, clamp_low, clamp_high, shared, tombstone_count, pool_id)
+        let chunk_id_hi = read_u64(buf, cursor)?;
+        let clamp_low = read_opt_bytes(buf, cursor)?;
+        let clamp_high = read_opt_bytes(buf, cursor)?;
+        let shared_tag = read_u8(buf, cursor)?;
+        let shared = match shared_tag {
+            0 => false,
+            1 => true,
+            _ => return Err(ManifestError::InvalidEncoding("invalid shared flag byte")),
         };
+        let tombstone_count = read_u64(buf, cursor)?;
+        let pool_id = read_u32(buf, cursor)?;
         Ok(Self {
             sst_id,
             chunk_id,
@@ -459,7 +454,7 @@ impl LsmManifest {
             return Err(ManifestError::InvalidMagic);
         }
         let version = u16::from_le_bytes([payload[4], payload[5]]);
-        if version != 1 && version != MANIFEST_VERSION {
+        if version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(version));
         }
 
@@ -468,31 +463,25 @@ impl LsmManifest {
         let wal_checkpoint_lsn = read_u64(payload, &mut cursor)?;
         let next_sst_id = read_u64(payload, &mut cursor)?;
 
-        let (levels, extra_cfs) = if version == 1 {
-            let levels = decode_levels(payload, &mut cursor, 1)?;
-            (levels, BTreeMap::new())
-        } else {
-            let num_cfs = read_u32(payload, &mut cursor)? as usize;
-            if num_cfs == 0 || num_cfs > MAX_CFS {
-                return Err(ManifestError::InvalidEncoding("num_cfs out of bounds"));
-            }
-            let mut cf0: Option<Vec<Vec<SstMeta>>> = None;
-            let mut extra_cfs: BTreeMap<u32, Vec<Vec<SstMeta>>> = BTreeMap::new();
-            for _ in 0..num_cfs {
-                let cf_id = read_u32(payload, &mut cursor)?;
-                let cf_levels = decode_levels(payload, &mut cursor, 2)?;
-                if cf_id == 0 {
-                    if cf0.is_some() {
-                        return Err(ManifestError::InvalidEncoding("duplicate cf 0"));
-                    }
-                    cf0 = Some(cf_levels);
-                } else if extra_cfs.insert(cf_id, cf_levels).is_some() {
-                    return Err(ManifestError::InvalidEncoding("duplicate column family id"));
+        let num_cfs = read_u32(payload, &mut cursor)? as usize;
+        if num_cfs == 0 || num_cfs > MAX_CFS {
+            return Err(ManifestError::InvalidEncoding("num_cfs out of bounds"));
+        }
+        let mut cf0: Option<Vec<Vec<SstMeta>>> = None;
+        let mut extra_cfs: BTreeMap<u32, Vec<Vec<SstMeta>>> = BTreeMap::new();
+        for _ in 0..num_cfs {
+            let cf_id = read_u32(payload, &mut cursor)?;
+            let cf_levels = decode_levels(payload, &mut cursor)?;
+            if cf_id == 0 {
+                if cf0.is_some() {
+                    return Err(ManifestError::InvalidEncoding("duplicate cf 0"));
                 }
+                cf0 = Some(cf_levels);
+            } else if extra_cfs.insert(cf_id, cf_levels).is_some() {
+                return Err(ManifestError::InvalidEncoding("duplicate column family id"));
             }
-            let levels = cf0.ok_or(ManifestError::InvalidEncoding("manifest missing cf 0"))?;
-            (levels, extra_cfs)
-        };
+        }
+        let levels = cf0.ok_or(ManifestError::InvalidEncoding("manifest missing cf 0"))?;
 
         if cursor != payload.len() {
             return Err(ManifestError::InvalidEncoding("trailing bytes in manifest"));
@@ -658,7 +647,6 @@ fn encode_levels(levels: &[Vec<SstMeta>], out: &mut Vec<u8>) {
 fn decode_levels(
     payload: &[u8],
     cursor: &mut usize,
-    version: u16,
 ) -> Result<Vec<Vec<SstMeta>>, ManifestError> {
     let num_levels = read_u32(payload, cursor)? as usize;
     if num_levels == 0 || num_levels > MAX_LEVELS {
@@ -672,7 +660,7 @@ fn decode_levels(
         }
         let mut ssts = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
-            ssts.push(SstMeta::decode_from(payload, cursor, version)?);
+            ssts.push(SstMeta::decode_from(payload, cursor)?);
         }
         levels.push(ssts);
     }

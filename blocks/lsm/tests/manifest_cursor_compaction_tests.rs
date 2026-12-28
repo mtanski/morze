@@ -174,41 +174,6 @@ impl ChunkStore {
     }
 }
 
-fn encode_v1_manifest_bytes(
-    manifest_gen: u64,
-    wal_checkpoint_lsn: u64,
-    next_sst_id: u64,
-    meta: &SstMeta,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&MANIFEST_MAGIC);
-    out.extend_from_slice(&1u16.to_le_bytes()); // v1
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&manifest_gen.to_le_bytes());
-    out.extend_from_slice(&wal_checkpoint_lsn.to_le_bytes());
-    out.extend_from_slice(&next_sst_id.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes()); // 2 levels
-    out.extend_from_slice(&1u32.to_le_bytes()); // L0 has 1 SST
-    out.extend_from_slice(&meta.sst_id.to_le_bytes());
-    out.extend_from_slice(&meta.chunk_id.to_le_bytes());
-    out.extend_from_slice(&meta.level.to_le_bytes());
-    out.extend_from_slice(&meta.size_bytes.to_le_bytes());
-    out.extend_from_slice(&(meta.min_key.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta.min_key);
-    out.extend_from_slice(&(meta.max_key.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta.max_key);
-    out.extend_from_slice(&meta.num_entries.to_le_bytes());
-    out.extend_from_slice(&meta.footer_off.to_le_bytes());
-    out.extend_from_slice(&meta.index_off.to_le_bytes());
-    out.extend_from_slice(&meta.index_len.to_le_bytes());
-    out.extend_from_slice(&meta.bloom_off.to_le_bytes());
-    out.extend_from_slice(&meta.bloom_len.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // L1 empty
-    let sum = crc32fast::hash(&out);
-    out.extend_from_slice(&sum.to_le_bytes());
-    out
-}
-
 fn with_crc(mut payload: Vec<u8>) -> Vec<u8> {
     let sum = crc32fast::hash(&payload);
     payload.extend_from_slice(&sum.to_le_bytes());
@@ -216,7 +181,7 @@ fn with_crc(mut payload: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn manifest_v1_compat_v2_roundtrip_and_negative_tests() {
+fn manifest_v2_roundtrip_and_negative_tests() {
     let sample = SstMeta {
         sst_id: 7,
         chunk_id: 42,
@@ -238,22 +203,7 @@ fn manifest_v1_compat_v2_roundtrip_and_negative_tests() {
         pool_id: 0,
     };
 
-    // 1. Hand-crafted v1 bytes decode cleanly to CF 0 with default v2 fields.
-    let v1_bytes = encode_v1_manifest_bytes(5, 99, 8, &sample);
-    let decoded_v1 = LsmManifest::decode(&v1_bytes).expect("v1 decode should succeed");
-    assert_eq!(decoded_v1.manifest_gen, 5);
-    assert_eq!(decoded_v1.wal_checkpoint_lsn, 99);
-    assert_eq!(decoded_v1.next_sst_id, 8);
-    assert_eq!(decoded_v1.cf_ids(), vec![0]);
-    let s0 = &decoded_v1.levels[0][0];
-    assert_eq!(s0.sst_id, 7);
-    assert_eq!(s0.chunk_id_hi, 0);
-    assert_eq!(s0.clamp_low, None);
-    assert_eq!(s0.clamp_high, None);
-    assert!(!s0.shared);
-    assert_eq!(s0.tombstone_count, 0);
-
-    // 2. v2 round-trip preserves all fields across multiple CFs.
+    // v2 round-trip preserves all fields across multiple CFs.
     let mut v2 = LsmManifest::new(3);
     v2.manifest_gen = 11;
     v2.wal_checkpoint_lsn = 222;
@@ -277,8 +227,15 @@ fn manifest_v1_compat_v2_roundtrip_and_negative_tests() {
         ((0x1234_5678_9abc_def0u128) << 64) | 42
     );
 
-    // 3. Negative tests: truncated, bad magic, bad version, bad CRC, oversized key.
-    assert_eq!(LsmManifest::decode(&v1_bytes[..10]), Err(ManifestError::Truncated));
+    // Negative tests: truncated, bad magic, unsupported versions (including v1), bad CRC, oversized key.
+    assert_eq!(LsmManifest::decode(&encoded_v2[..10]), Err(ManifestError::Truncated));
+
+    let mut v1_ver = encoded_v2[..encoded_v2.len() - 4].to_vec();
+    v1_ver[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        LsmManifest::decode(&with_crc(v1_ver)),
+        Err(ManifestError::UnsupportedVersion(1))
+    );
 
     let mut bad_crc = encoded_v2.clone();
     bad_crc[10] ^= 0xff;

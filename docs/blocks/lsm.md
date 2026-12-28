@@ -29,7 +29,7 @@ Each SSTable is an immutable byte image stored in a single `snode` chunk:
 
 ## 2. Manifest (`MZMF`) and compaction
 
-- `LsmManifest` is encoded as a compact binary `MZMF` frame (version `1`) with a CRC32 trailer and persisted in `cnode` KV at `fs/lsm_manifests/{shard_id}` (with read fallback from legacy `fs/shards/{shard_id}/lsm_manifest`).
+- `LsmManifest` is encoded as a compact binary `MZMF` frame (version `2`) with a CRC32 trailer and persisted in `cnode` KV at `fs/lsm_manifests/{shard_id}`.
 - Reads (`LsmEngine::get` and `LsmEngine::scan_prefix`) are sans-IO state machines returning `NeedMeta` or `NeedBlock` for cold SST regions; `LsmMetadataStore` drives them via `ShardStore::get_range_protected` into a bounded S3-FIFO `BlockCache` (and `LaneBlockCache` enables single-lane cross-shard sharing with zero `unsafe`). Oversized single blocks larger than `max_bytes` evict existing entries and remain temporarily as the sole cached entry so cursors make forward progress.
 - Block compression supports `CompressionCodec::None` (`0`), `CompressionCodec::Lz4` (`1`), and `CompressionCodec::Zstd` (`2`, always enabled, selectable for L2+ via `LsmConfig::l2_compression`). Non-shrinking blocks fall back to `None`.
 - Compaction is split into a pure build phase (`pick_compaction` + `build_compaction`) and a post-CAS commit phase (`commit_compaction`).

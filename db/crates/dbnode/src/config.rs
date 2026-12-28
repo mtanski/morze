@@ -526,19 +526,4 @@ impl DbnodeConfig {
 
         Ok(())
     }
-
-    /// Legacy compatibility helper; prefer [`Self::validate`] for strict startup checks.
-    pub fn normalized(&self) -> Self {
-        let mut cfg = self.clone();
-        if cfg.lanes == 0 {
-            cfg.lanes = 1;
-        }
-        if cfg.ingress_channel_cap == 0 {
-            cfg.ingress_channel_cap = 1;
-        }
-        if cfg.lease_ttl_ms < 100 {
-            cfg.lease_ttl_ms = 100;
-        }
-        cfg
-    }
 }

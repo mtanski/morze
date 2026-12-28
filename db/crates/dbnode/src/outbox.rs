@@ -357,8 +357,7 @@ impl TempPinTable {
             .expect("temp pin table exceeds serialization bounds")
     }
 
-    /// Deserialize a pin table from bytes produced by [`Self::serialize`] (`MTP2`)
-    /// or legacy `MTP1` (defaulting `ref_count` to `1`).
+    /// Deserialize a pin table from bytes produced by [`Self::serialize`] (`MTP2`).
     pub fn deserialize(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 8 {
             return Err(format!(
@@ -366,18 +365,15 @@ impl TempPinTable {
                 bytes.len()
             ));
         }
-        let has_ref_count = match &bytes[..4] {
-            b"MTP1" => false,
-            b"MTP2" => true,
-            _ => return Err("invalid temp pin table magic".to_string()),
-        };
+        if &bytes[..4] != b"MTP2" {
+            return Err("invalid temp pin table magic".to_string());
+        }
         let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         if count > MAX_TEMP_PIN_ENTRIES {
             return Err(format!(
                 "temp pin table entry count {count} exceeds max {MAX_TEMP_PIN_ENTRIES}"
             ));
         }
-        let tail_bytes = if has_ref_count { 16usize } else { 8usize };
         let mut off = 8usize;
         let mut pins = BTreeMap::new();
         for _ in 0..count {
@@ -392,23 +388,18 @@ impl TempPinTable {
                     morzedb_proto::MAX_KEY_BYTES
                 ));
             }
-            if off.saturating_add(key_len).saturating_add(tail_bytes) > bytes.len() {
+            if off.saturating_add(key_len).saturating_add(16) > bytes.len() {
                 return Err("truncated temp pin entry".to_string());
             }
             let key = bytes[off..off + key_len].to_vec();
             off += key_len;
             let expires_at_ms = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             off += 8;
-            let ref_count = if has_ref_count {
-                let rc = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                off += 8;
-                if rc == 0 {
-                    return Err("invalid zero temp pin ref_count".to_string());
-                }
-                rc
-            } else {
-                1
-            };
+            let ref_count = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            off += 8;
+            if ref_count == 0 {
+                return Err("invalid zero temp pin ref_count".to_string());
+            }
             if pins.insert(key, (expires_at_ms, ref_count)).is_some() {
                 return Err("duplicate temp pin key".to_string());
             }
