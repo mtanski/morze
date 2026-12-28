@@ -227,15 +227,13 @@ fn accept_loop(
         workers.retain(|h| !h.is_finished());
 
         match listener.accept() {
-            Ok((mut stream, _addr)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(cfg.read_timeout.min(SHUTDOWN_POLL_TIMEOUT)));
-                let _ = stream.set_write_timeout(Some(cfg.write_timeout));
-
+            Ok((stream, _addr)) => {
                 let cur = active_conns.fetch_add(1, Ordering::AcqRel);
                 if cur >= cfg.max_conns {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
+                    // Avoid blocking the accept thread on a slow/stalled peer.
+                    let _ = stream.set_nonblocking(true);
+                    let _ = stream.set_nodelay(true);
                     let mut out = Vec::with_capacity(128);
                     let _ = write_response(
                         &mut out,
@@ -245,10 +243,15 @@ fn accept_loop(
                         b"too many connections\n",
                         false,
                     );
-                    let _ = stream.write_all(&out);
-                    let _ = stream.flush();
+                    let mut stream = stream;
+                    let _ = stream.write(&out);
                     continue;
                 }
+
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(cfg.read_timeout.min(SHUTDOWN_POLL_TIMEOUT)));
+                let _ = stream.set_write_timeout(Some(cfg.write_timeout));
 
                 let guard = ActiveConnGuard(Arc::clone(&active_conns));
                 let conn_handler = Arc::clone(&handler);
@@ -589,8 +592,11 @@ fn handle_connection(
             hdrs.push((k.as_str(), v.as_str()));
         }
 
+        let no_body_status =
+            (100..=199).contains(&resp.status) || resp.status == 204 || resp.status == 304;
         let use_chunked = resp.chunked
             && !is_head
+            && !no_body_status
             && !(resp.status == 206
                 && hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-range")));
         let write_res = if use_chunked {
@@ -610,17 +616,22 @@ fn handle_connection(
                 write_chunk_end(&mut write_buf);
             })
         } else {
+            let content_length = if no_body_status {
+                None
+            } else {
+                Some(resp.body.len() as u64)
+            };
             write_response_head(
                 &mut write_buf,
                 resp.status,
                 &resp.reason,
                 &hdrs,
-                Some(resp.body.len() as u64),
+                content_length,
                 false,
                 keep_alive,
             )
             .map(|()| {
-                if !is_head {
+                if !is_head && !no_body_status {
                     write_buf.extend_from_slice(&resp.body);
                 }
             })

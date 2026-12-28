@@ -47,7 +47,7 @@ members = [
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "MIT"
+license = "LicenseRef-BUSL-1.1-NoAI"
 
 [workspace.dependencies]
 morze-lsm = { path = "blocks/lsm" }

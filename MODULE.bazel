@@ -58,6 +58,8 @@ crate.from_cargo(
         "//blocks/metrics:Cargo.toml",
         "//blocks/placement:Cargo.toml",
         "//blocks/rdma:Cargo.toml",
+        "//blocks/testkit:Cargo.toml",
+        "//client/cli-args:Cargo.toml",
         "//client/cnode:Cargo.toml",
         "//client/core:Cargo.toml",
         "//client/fs:Cargo.toml",

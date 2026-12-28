@@ -5,8 +5,9 @@ MIT License
 Copyright (c) 2026 Milosz Tanski
 
 This license applies to all client libraries, CLI tools, and language bindings
-under the `client/` directory (`client/cnode`, `client/snode`, `client/fs`,
-`client/morze-ctl`, and `client/lang/{ffi,cpp,go}`).
+under the `client/` directory (`client/cli-args`, `client/cnode`,
+`client/core`, `client/fs`, `client/gpu-rdma`, `client/morze-ctl`,
+`client/snode`, `client/tikv-adapter`, and `client/lang/{cpp,ffi,go,python}`).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

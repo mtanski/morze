@@ -38,8 +38,8 @@ rust_test(
 )
 
 rust_test(
-    name = "phase2_tests",
-    srcs = ["tests/phase2_tests.rs"],
+    name = "compaction_and_recovery_tests",
+    srcs = ["tests/compaction_and_recovery_tests.rs"],
     deps = [
         ":lsm",
         "@crates//:crc32fast",

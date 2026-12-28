@@ -1721,10 +1721,10 @@
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "general": {
         "bzlTransitiveDigest": "uVGyTIzdixx+cqBryVWln6MG7fVkcbp1+7WKXhr927A=",
-        "usagesDigest": "2LP2ur90JbwcjgoxVKc71P7sq2yUa7Y7ttWBQChVLUk=",
+        "usagesDigest": "pGyuYXzfVdmV9J6QiK8MjhH39Jl1waZ3ceOqe8vSC/k=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "cb4716f436bd9f2f79a2fb606dc9ff526551b82a0045f6291020124712e7972c",
-          "@@//Cargo.toml": "58b19ae3af6348f611405edb741ce83e079ac0d7b8b2c28a0a7954c257dfc40c",
+          "@@//Cargo.lock": "fe1e2787bf233810f4c95154e476887f916e84f2a516cbc3a0287ed54d48983f",
+          "@@//Cargo.toml": "364039d9b862bb452061824e6aa45ea22d85a912569a9d9d823d08d786e11e89",
           "@@//blocks/auth/Cargo.toml": "5a29b0e38d4fbbfbe7b6a796e0c80cf82635cc32ffc6ae00fb35755ef6aedf53",
           "@@//blocks/coord/Cargo.toml": "82547a2987603352b0ff80389516fe89490d9ab7ae96b885093cd90113761724",
           "@@//blocks/ec/Cargo.toml": "c346190f299d9a9af8eb44e39c0407ef5afeb153b160d4bdfe2ddc52ffe4628f",
@@ -1737,7 +1737,7 @@
           "@@//blocks/placement/Cargo.toml": "e92f5c32d57ddc8fcc14ce56c8de96e11e0459f8739e3229042f535b58257286",
           "@@//blocks/rdma/Cargo.toml": "92b350242d7ec8209c055872663cad4a48748f9fcf678596905d6f485a753a66",
           "@@//blocks/testkit/Cargo.toml": "17e831c0a5bf31f70e1006ec57b311e0024448e6958760dd03af276f3507df88",
-          "@@//client/cli-args/Cargo.toml": "da2f14a6bbc2ed35bfd4b194740ed450de931f3779075c99c67a391d1d1e5286",
+          "@@//client/cli-args/Cargo.toml": "1b912cae652426347eae4d331c8cbdbd1c98215d211f1922c661ffd7687caab4",
           "@@//client/cnode/Cargo.toml": "fe7ca80fa6cc3ed587b158b64be2f42d560344b396e2200478a28d62b127eb37",
           "@@//client/core/Cargo.toml": "be6de1fcdb2f7e95848648e55b88292de23f9aad5864203f05111ce2eb81ed96",
           "@@//client/fs/Cargo.toml": "16a1f5a0323c891a343316177113bfd33991f350383a4a2671ca10637343e31d",

@@ -28,3 +28,7 @@ rust_test(
         "//reactor",
     ],
 )
+
+# Note: optional `tls` feature and `tests/tls_tests.rs` are not yet wired here
+# because `@crates` does not expose `rustls` or `rustls-pki-types` (optional
+# dependencies are omitted from the current crate_universe lock).

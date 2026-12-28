@@ -842,6 +842,9 @@ pub fn write_request_head(
     let has_te_header = headers
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
+    let has_conn_header = headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("connection"));
     if chunked && !has_te_header {
         out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     } else if let Some(len) = content_length {
@@ -849,11 +852,14 @@ pub fn write_request_head(
             let _ = write!(out, "Content-Length: {len}\r\n");
         }
     }
-    if keep_alive {
-        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
-    } else {
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if !has_conn_header {
+        if keep_alive {
+            out.extend_from_slice(b"Connection: keep-alive\r\n");
+        } else {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
     }
+    out.extend_from_slice(b"\r\n");
     Ok(())
 }
 
@@ -876,28 +882,45 @@ pub fn write_response_head(
     validate_header_value(reason.as_bytes())?;
     validate_outbound_headers(headers, content_length, chunked)?;
 
+    // RFC 9110: 1xx, 204, and 304 responses must not carry Content-Length or Transfer-Encoding.
+    let no_body_status = (100..=199).contains(&status) || status == 204 || status == 304;
+
     let _ = write!(out, "HTTP/1.1 {status} {reason}\r\n");
     for (name, value) in headers {
+        if no_body_status
+            && (name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
         let _ = write!(out, "{name}: {value}\r\n");
     }
-    let has_cl_header = headers
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-length"));
-    let has_te_header = headers
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
-    if chunked && !has_te_header {
-        out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-    } else if let Some(len) = content_length {
-        if !has_cl_header {
-            let _ = write!(out, "Content-Length: {len}\r\n");
+    if !no_body_status {
+        let has_cl_header = headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-length"));
+        let has_te_header = headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
+        if chunked && !has_te_header {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        } else if let Some(len) = content_length {
+            if !has_cl_header {
+                let _ = write!(out, "Content-Length: {len}\r\n");
+            }
         }
     }
-    if keep_alive {
-        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
-    } else {
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    let has_conn_header = headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("connection"));
+    if !has_conn_header {
+        if keep_alive {
+            out.extend_from_slice(b"Connection: keep-alive\r\n");
+        } else {
+            out.extend_from_slice(b"Connection: close\r\n");
+        }
     }
+    out.extend_from_slice(b"\r\n");
     Ok(())
 }
 
@@ -910,17 +933,24 @@ pub fn write_response(
     body: &[u8],
     keep_alive: bool,
 ) -> Result<(), HttpError> {
+    let no_body_status = (100..=199).contains(&status) || status == 204 || status == 304;
     let headers = [("Content-Type", content_type)];
     write_response_head(
         out,
         status,
         reason,
         &headers,
-        Some(body.len() as u64),
+        if no_body_status {
+            None
+        } else {
+            Some(body.len() as u64)
+        },
         false,
         keep_alive,
     )?;
-    out.extend_from_slice(body);
+    if !no_body_status {
+        out.extend_from_slice(body);
+    }
     Ok(())
 }
 
@@ -1090,5 +1120,75 @@ mod tests {
         }
         assert!(dec.is_done());
         assert_eq!(out, b"hello world");
+    }
+
+    #[test]
+    fn no_body_status_omits_content_length_and_transfer_encoding() {
+        for (status, reason) in [
+            (103, "Early Hints"),
+            (204, "No Content"),
+            (304, "Not Modified"),
+        ] {
+            let mut out = Vec::new();
+            write_response_head(
+                &mut out,
+                status,
+                reason,
+                &[("X-Test", "1"), ("Content-Length", "0")],
+                Some(0),
+                false,
+                true,
+            )
+            .unwrap();
+            let s = String::from_utf8(out).unwrap();
+            assert!(!s.to_ascii_lowercase().contains("content-length:"), "{s}");
+            assert!(!s.to_ascii_lowercase().contains("transfer-encoding:"), "{s}");
+
+            let mut out_chunked = Vec::new();
+            write_response_head(
+                &mut out_chunked,
+                status,
+                reason,
+                &[],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            let sc = String::from_utf8(out_chunked).unwrap();
+            assert!(!sc.to_ascii_lowercase().contains("transfer-encoding:"), "{sc}");
+        }
+    }
+
+    #[test]
+    fn does_not_duplicate_connection_header() {
+        let mut req = Vec::new();
+        write_request_head(
+            &mut req,
+            "GET",
+            "/",
+            "example.com",
+            &[("Connection", "close")],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let req_s = String::from_utf8(req).unwrap();
+        assert_eq!(req_s.to_ascii_lowercase().matches("connection:").count(), 1, "{req_s}");
+
+        let mut resp = Vec::new();
+        write_response_head(
+            &mut resp,
+            200,
+            "OK",
+            &[("Connection", "close")],
+            Some(0),
+            false,
+            true,
+        )
+        .unwrap();
+        let resp_s = String::from_utf8(resp).unwrap();
+        assert_eq!(resp_s.to_ascii_lowercase().matches("connection:").count(), 1, "{resp_s}");
     }
 }

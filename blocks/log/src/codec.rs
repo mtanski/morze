@@ -20,6 +20,8 @@ pub const DEFAULT_MANIFEST_READER_OPTIONS: ReaderOptions = ReaderOptions {
     nesting_limit: 64,
 };
 
+const MAX_PREALLOC_SEGMENTS: usize = 1024;
+
 fn read_chunk_id(bytes: &[u8]) -> Result<ChunkId, String> {
     if bytes.len() != 16 {
         return Err(format!("expected 16-byte ChunkId, got {}", bytes.len()));
@@ -74,7 +76,7 @@ pub fn decode_manifest(mut bytes: &[u8]) -> Result<LogManifest, String> {
         .map_err(|e| format!("log_name utf8: {e}"))?
         .to_owned();
     let seg_list = r.get_segments().map_err(|e| format!("segments: {e}"))?;
-    let mut segments = Vec::with_capacity(seg_list.len() as usize);
+    let mut segments = Vec::with_capacity((seg_list.len() as usize).min(MAX_PREALLOC_SEGMENTS));
     for i in 0..seg_list.len() {
         let sr = seg_list.get(i);
         let chunk_id = read_chunk_id(sr.get_chunk_id().map_err(|e| format!("chunk_id: {e}"))?)?;

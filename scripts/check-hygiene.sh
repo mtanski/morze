@@ -4,6 +4,7 @@
 #      reactor/src/, laneio/src/, shinkansen/src/ (excluding #[cfg(test)] / tests).
 #   2. Non-ASCII bytes in .rs, .md, and .sh files.
 #   3. File-size warnings (non-fatal) for .rs files over 1,500 lines.
+#   4. Zero checked-in generated `*_capnp.rs` files.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,8 +44,13 @@ comment_re = re.compile(r"^\s*(//|/\*|\*)")
 hot_violations = []
 non_ascii_violations = []
 size_warnings = []
+capnp_rs_violations = []
 
 for path in tracked_files():
+    # 0. Reject checked-in generated Cap'n Proto Rust bindings.
+    if path.endswith("_capnp.rs"):
+        capnp_rs_violations.append(path)
+
     # 1. Check non-ASCII bytes in .rs / .md / .sh files.
     if path.endswith((".rs", ".md", ".sh")):
         try:
@@ -93,6 +99,14 @@ if non_ascii_violations:
     failed = True
 else:
     print("ascii check: OK (no non-ASCII bytes in tracked .rs/.md/.sh files)")
+
+if capnp_rs_violations:
+    print(f"CAPNP GENERATED FILE VIOLATIONS ({len(capnp_rs_violations)}):")
+    for path in capnp_rs_violations:
+        print(f"  {path}")
+    failed = True
+else:
+    print("capnp check: OK (no tracked *_capnp.rs files)")
 
 if size_warnings:
     size_warnings.sort(reverse=True)

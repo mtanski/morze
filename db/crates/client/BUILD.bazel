@@ -50,6 +50,9 @@ _CLIENT_TEST_DEPS = [
         "client_router_and_retries",
         "client_types_and_errors",
         "reactor_client_live",
+        # Note: `tokio_client_live` is gated on `#![cfg(feature = "tokio")]` and
+        # currently compiles as a 0-test target under Bazel because `@crates`
+        # does not expose `tokio` (optional workspace dep omitted from lock).
         "tokio_client_live",
     ]
 ]

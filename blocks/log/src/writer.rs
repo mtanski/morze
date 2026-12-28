@@ -177,7 +177,11 @@ impl LogWriter {
         let active_idx = self.active_segment_index().ok()?;
         let seg = &self.manifest.segments[active_idx];
         let lsn = self.next_lsn;
-        let mut frame = Vec::with_capacity(payload.len() + 32);
+        let frame_len = payload.len().checked_add(crate::codec::HEADER_LEN)?;
+        if frame_len > self.cfg.max_rpc_bytes {
+            return None;
+        }
+        let mut frame = Vec::with_capacity(frame_len);
         encode_into(&mut frame, self.epoch, lsn, payload).ok()?;
         if frame.len() > self.cfg.max_rpc_bytes {
             return None;
@@ -441,7 +445,11 @@ fn reconcile_segment<C: LogChunkStore + ?Sized>(
         return Ok((0, None));
     }
 
-    let mut data = Vec::with_capacity(sealed_len as usize);
+    const MAX_PREALLOC_RECONCILE_BYTES: usize = 4 * 1024 * 1024;
+    let prealloc = usize::try_from(sealed_len)
+        .unwrap_or(MAX_PREALLOC_RECONCILE_BYTES)
+        .min(MAX_PREALLOC_RECONCILE_BYTES);
+    let mut data = Vec::with_capacity(prealloc);
     let mut offset = 0u64;
     while offset < sealed_len {
         let remaining = (sealed_len - offset).min(max_rpc_bytes as u64) as usize;
