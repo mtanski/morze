@@ -34,6 +34,16 @@
 
 Cross-lane wakeup uses `laneio::LaneWaker` (`DOMAIN_WAKE` + `eventfd` + Dekker `SeqCst` barriers) with `reactor::AdaptiveSpinner` defaulting to `idle_poll_time_us = 0` (0% idle CPU).
 
+## Clients & Shared TCP Streams
+
+All three client crates (`morzedb-client`, `morze-cnode-client`, `morze-snode-client`) follow a layered architecture:
+
+- **Shared `io_uring` TCP stream (`laneio::stream`):** `TcpStreamDriver` and `FiberTcpStream` provide one audited per-lane implementation of `DOMAIN_TCP` multiplexing (distinct `TcpOwnerTag`s), accept/connect/send/recv/close retries, SQ-full `ASYNC_CANCEL` retries, and safe `Drop` drain/quarantine. Used by `DbReactorClient`, `FiberHttpServer`, and `dbnode`.
+- **Sans-IO core:** Zero sockets, zero threads, zero hot-path locks, explicit `now_ms` clocks (`morzedb_client::sansio::DbClientCore`, `morze_cnode_client::CnodeClientCore<QueueBearer>`, `morze_snode_client::AsyncSnodeClient<QueueBearer>`).
+- **Morze reactor (`laneio` + `reactor::GenericFiber`):** Runs directly on a lane's shared `io_uring` ring with zero Tokio dependency (`DbReactorClient` / `DbFiberReactor`, `AsyncCnodeClient` / `CnodeFiberReactor`, `AsyncSnodeClient` / `SnodeFiberReactor`).
+- **Tokio async (`features = ["tokio"]`):** Opt-in `Clone + Send + Sync` handles backed by bounded channels (`AsyncMorzeDb`, `TokioCnodeClient`, `TokioSnodeClient`).
+- **Synchronous:** Existing `MorzeDb`, `CnodeClient`, and `SnodeClient` APIs remain available for CLIs and tools.
+
 ## Quick Build & Test
 
 ```bash
