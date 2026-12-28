@@ -687,7 +687,8 @@ impl LaneExtentStore {
         &mut self,
         use_dsync: bool,
         batch_id: u64,
-    ) -> (Vec<(u16, u64)>, Option<io::Error>) {
+    ) -> (Vec<(u16, u64)>, bool, Option<io::Error>) {
+        let mut had_full = false;
         // First prepare any newly dirty shards into the retained queue so
         // frames are never dropped if `submit_write` fails partway through.
         for i in 0..self.shard_ids.len() {
@@ -718,6 +719,7 @@ impl LaneExtentStore {
                 }
                 morze_mdb::WalFlushPrep::Full => {
                     sh.wal_dirty = true;
+                    had_full = true;
                     let _ = self.maybe_start_cow_flush(sid);
                 }
                 morze_mdb::WalFlushPrep::Empty => {
@@ -764,11 +766,11 @@ impl LaneExtentStore {
                     if let Some(sh) = self.shards.get_mut(sid as usize).and_then(|s| s.as_mut()) {
                         sh.wal_dirty = true;
                     }
-                    return (submitted, Some(e));
+                    return (submitted, had_full, Some(e));
                 }
             }
         }
-        (submitted, None)
+        (submitted, had_full, None)
     }
 
     /// Start an async CoW B+tree checkpoint flush for `shard` on `io_uring`

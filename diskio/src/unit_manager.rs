@@ -451,6 +451,7 @@ impl UnitManagerHandle {
             .spawn(move || {
                 let mut pending_releases: Vec<UnitId> = Vec::new();
                 let mut retry_discards: VecDeque<(UnitId, u32, Instant)> = VecDeque::new();
+                let mut discard_disabled = false;
                 let lane_count = mgr_channels.len();
                 let mut reclaim_sent = vec![false; lane_count];
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -533,26 +534,55 @@ impl UnitManagerHandle {
                     // units to the free list so Refill requests are never starved.
                     if !pending_releases.is_empty() {
                         did_work = true;
-                        let batch = pending_releases.len().min(8);
-                        for unit in pending_releases.drain(..batch) {
-                            let offset = data_offset + unit as u64 * alloc_unit_bytes;
-                            if let Err(err) = discarder.discard_range(unit, offset, alloc_unit_bytes) {
-                                if err.kind() == io::ErrorKind::Unsupported
-                                    || err.raw_os_error() == Some(libc::EOPNOTSUPP)
-                                {
-                                    pool.mark_free(unit);
-                                } else {
-                                    eprintln!(
-                                        "unit-manager: discard failed for unit {unit} (off={offset} len={alloc_unit_bytes}): {err}; retaining for retry"
-                                    );
-                                    retry_discards.push_back((
-                                        unit,
-                                        1,
-                                        Instant::now() + Duration::from_millis(500),
-                                    ));
-                                }
-                            } else {
+                        if discard_disabled {
+                            for unit in pending_releases.drain(..) {
                                 pool.mark_free(unit);
+                            }
+                        } else {
+                            let batch = pending_releases.len().min(8);
+                            let mut disabled_now = false;
+                            for unit in pending_releases.drain(..batch) {
+                                if disabled_now {
+                                    pool.mark_free(unit);
+                                    continue;
+                                }
+                                let offset = data_offset + unit as u64 * alloc_unit_bytes;
+                                if let Err(err) =
+                                    discarder.discard_range(unit, offset, alloc_unit_bytes)
+                                {
+                                    let permanent = err.kind() == io::ErrorKind::Unsupported
+                                        || matches!(
+                                            err.raw_os_error(),
+                                            Some(libc::EOPNOTSUPP) | Some(libc::EINVAL)
+                                        );
+                                    if permanent {
+                                        discard_disabled = true;
+                                        disabled_now = true;
+                                        eprintln!(
+                                            "unit-manager: discard permanently unsupported ({err}); disabling discard and recycling units"
+                                        );
+                                        pool.mark_free(unit);
+                                    } else {
+                                        eprintln!(
+                                            "unit-manager: discard failed for unit {unit} (off={offset} len={alloc_unit_bytes}): {err}; retaining for retry"
+                                        );
+                                        retry_discards.push_back((
+                                            unit,
+                                            1,
+                                            Instant::now() + Duration::from_millis(500),
+                                        ));
+                                    }
+                                } else {
+                                    pool.mark_free(unit);
+                                }
+                            }
+                            if discard_disabled {
+                                for (retry_unit, _, _) in retry_discards.drain(..) {
+                                    pool.mark_free(retry_unit);
+                                }
+                                for rem_unit in pending_releases.drain(..) {
+                                    pool.mark_free(rem_unit);
+                                }
                             }
                         }
                     }
@@ -724,5 +754,88 @@ mod tests {
         waker.exit_sleep();
         assert!(woke, "UnitManager must wake sleeping lane on Grant");
         mgr.shutdown();
+    }
+
+    struct FailingDiscarder {
+        errno: i32,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl Discarder for FailingDiscarder {
+        fn discard_range(&mut self, _unit: UnitId, _offset: u64, _len: u64) -> io::Result<()> {
+            *self.calls.lock().unwrap() += 1;
+            Err(io::Error::from_raw_os_error(self.errno))
+        }
+    }
+
+    #[test]
+    fn permanent_discard_error_disables_retry_and_recycles_units() {
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
+            let calls = Arc::new(Mutex::new(0usize));
+            let cfg = UnitManagerConfig {
+                lane_count: 1,
+                unit_count: 2,
+                alloc_unit_bytes: 4096,
+                data_offset: 8192,
+                standby_target: 2,
+                ring_capacity: 16,
+            };
+            let (mgr, mut caches) = UnitManagerHandle::spawn(
+                cfg,
+                Box::new(FailingDiscarder {
+                    errno,
+                    calls: Arc::clone(&calls),
+                }),
+                &[],
+            );
+            let cache = &mut caches[0];
+            let u0 = cache.try_alloc().expect("alloc u0");
+            let u1 = cache.try_alloc().expect("alloc u1");
+            assert!(cache.try_alloc().is_none(), "pool exhausted");
+
+            // Release both units; the first permanent discard error disables
+            // further discard calls and recycles both units back to the pool.
+            cache.release(vec![u0, u1]).expect("release units");
+
+            let mut recycled = Vec::new();
+            for _ in 0..200 {
+                cache.drain_grants();
+                while let Some(u) = cache.try_alloc() {
+                    recycled.push(u);
+                }
+                if recycled.len() == 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(recycled.len(), 2, "both units must be recycled on errno {errno}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                1,
+                "discard must be disabled after first permanent error (errno {errno})"
+            );
+
+            // Releasing again must NOT invoke discard_range.
+            cache.release(recycled).expect("release recycled");
+            let mut reallocated = 0usize;
+            for _ in 0..200 {
+                cache.drain_grants();
+                while cache.try_alloc().is_some() {
+                    reallocated += 1;
+                }
+                if reallocated == 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(reallocated, 2);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                1,
+                "discard must remain disabled on subsequent releases (errno {errno})"
+            );
+
+            mgr.shutdown();
+        }
     }
 }

@@ -54,7 +54,7 @@ struct QueuedPut {
 
 #[inline]
 fn is_retryable_submit_err(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::ENOSPC) || e.kind() == io::ErrorKind::WouldBlock
+    e.kind() == io::ErrorKind::WouldBlock
 }
 
 struct ExtentState {
@@ -616,9 +616,6 @@ impl FsBackend for ExtentFs {
                 Ok(Submit::Done(Ok(res)))
             }
             Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
-            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
-                Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED))
-            }
             Err(e) => Err(e),
         }
     }
@@ -639,6 +636,23 @@ impl FsBackend for ExtentFs {
                 Ok(Submit::Done(Ok(res)))
             }
             ExtentSubmit::Done(Err(e)) => Ok(Submit::Done(Err(e))),
+        }
+    }
+
+    fn submit_pool_delete(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<bool>> {
+        if !self.attached.load(Ordering::Acquire) {
+            return Ok(Submit::Done(self.pool_delete(pool_id, &id)));
+        }
+        let (shard, cid) = self.shard_for_pool(pool_id, &id);
+        let st = self.state_mut();
+        if st.pending_put_keys.contains_key(&(pool_id, cid)) {
+            return Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED));
+        }
+        match st.store.submit_delete_in_pool(shard, pool_id, cid) {
+            Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
+            Ok(ExtentSubmit::Done(_)) => Ok(Submit::Done(Ok(true))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Submit::Done(Ok(false))),
+            Err(e) => Err(e),
         }
     }
 
@@ -759,7 +773,17 @@ impl FsBackend for ExtentFs {
             ));
         }
         match st.store.delete_in_pool(shard, pool_id, cid) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if !self.attached.load(Ordering::Acquire)
+                    && matches!(
+                        st.store.flush_policy(),
+                        diskio::FlushPolicy::Durable { .. } | diskio::FlushPolicy::Fsync
+                    )
+                {
+                    st.store.sync()?;
+                }
+                Ok(true)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -876,5 +900,109 @@ impl FsBackend for SharedHddFs {
             st.sync()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store_path(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("extent_fs_{tag}_{}_{id}.img", std::process::id()))
+    }
+
+    #[test]
+    fn enospc_and_storage_full_are_non_retryable() {
+        assert!(is_retryable_submit_err(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(!is_retryable_submit_err(&io::Error::from_raw_os_error(
+            libc::ENOSPC
+        )));
+        assert!(!is_retryable_submit_err(&io::Error::new(
+            io::ErrorKind::StorageFull,
+            "disk full"
+        )));
+    }
+
+    #[test]
+    fn pool_delete_respects_flush_policy_durability() {
+        let path = temp_store_path("pool_delete_durability");
+        let cfg = diskio::ExtentFormatConfig {
+            device_class: diskio::DeviceClass::Nvme,
+            shard_count: Some(1),
+            alloc_unit_bytes: 8192,
+            unit_count: 16,
+            shard_meta_len: 1024 * 1024,
+        };
+        diskio::format_extent_store(&path, &cfg).expect("format");
+
+        let cid_bytes = 42u128.to_le_bytes();
+        // 1) Non-attached Durable pool_delete persists deletion before returning.
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("open");
+            let mut store = lanes.pop().unwrap();
+            store.set_flush_policy(diskio::FlushPolicy::Durable { commit_ms: 0 });
+            let fs = ExtentFs::new(store, 1);
+            fs.pool_put(7, &cid_bytes, b"hello world").expect("put");
+            assert!(fs.pool_delete(7, &cid_bytes).expect("delete"));
+            assert!(!fs.pool_delete(7, &cid_bytes).expect("second delete"));
+            drop(fs);
+            mgr.shutdown();
+        }
+        // Reopen and confirm the chunk is durably gone.
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("reopen");
+            let fs = ExtentFs::new(lanes.pop().unwrap(), 1);
+            assert!(fs.pool_get(7, &cid_bytes).expect("get").is_none());
+            drop(fs);
+            mgr.shutdown();
+        }
+
+        // 2) Attached Durable submit_pool_delete returns a sync Ticket (never Done),
+        //    whereas attached Delayed submit_pool_delete returns Done immediately.
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("reopen 2");
+            let mut store = lanes.pop().unwrap();
+            store.set_flush_policy(diskio::FlushPolicy::Durable { commit_ms: 0 });
+            let fs = ExtentFs::new(store, 1);
+            fs.pool_put(7, &cid_bytes, b"durable").expect("put");
+            fs.attached.store(true, Ordering::Release);
+            match fs.submit_pool_delete(7, cid_bytes).expect("submit durable delete") {
+                Submit::Ticket(_) => {}
+                Submit::Done(_) => panic!("expected Submit::Ticket under Durable, got Done"),
+                Submit::Refused(code) => {
+                    panic!("expected Submit::Ticket under Durable, got Refused({code})")
+                }
+            }
+            drop(fs);
+            mgr.shutdown();
+        }
+        {
+            let (mgr, mut lanes) = diskio::open_lanes(&path, 1).expect("reopen 3");
+            let mut store = lanes.pop().unwrap();
+            store.set_flush_policy(diskio::FlushPolicy::Delayed { max_ms: 100 });
+            let fs = ExtentFs::new(store, 1);
+            fs.pool_put(7, &cid_bytes, b"delayed").expect("put");
+            fs.state_mut().store.sync().expect("sync put");
+            fs.attached.store(true, Ordering::Release);
+            match fs.submit_pool_delete(7, cid_bytes).expect("submit delayed delete") {
+                Submit::Done(Ok(true)) => {}
+                Submit::Done(other) => {
+                    panic!("expected Submit::Done(Ok(true)) under Delayed, got Done({other:?})")
+                }
+                Submit::Ticket(_) => panic!("expected Submit::Done under Delayed, got Ticket"),
+                Submit::Refused(code) => {
+                    panic!("expected Submit::Done under Delayed, got Refused({code})")
+                }
+            }
+            drop(fs);
+            mgr.shutdown();
+        }
+
+        let _ = std::fs::remove_file(path);
     }
 }

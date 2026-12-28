@@ -242,6 +242,7 @@ enum MetaIoKind {
         covered_bytes: u64,
         covered_retired: RetiredExtents,
         shard_seqs: Vec<(u16, u64)>,
+        has_deferred_wal: bool,
     },
     DelayedDataSync {
         covered_bytes: u64,
@@ -268,6 +269,7 @@ struct WalBatchInflight {
     shard_seqs: Vec<(u16, u64)>,
     need_post_sync: bool,
     used_dsync: bool,
+    has_deferred_wal: bool,
     failed_dsync_writes: Vec<PendingWalWrite>,
     first_err: Option<io::Error>,
 }

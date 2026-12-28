@@ -427,6 +427,10 @@ pub trait FsBackend: Send + Sync + 'static {
         Ok(Submit::Done(self.pool_seal(pool_id, &id)))
     }
 
+    fn submit_pool_delete(&self, pool_id: u32, id: [u8; 16]) -> io::Result<Submit<bool>> {
+        Ok(Submit::Done(self.pool_delete(pool_id, &id)))
+    }
+
     /// Register the reply builder for a pipelined ticket: when
     /// the ticket finishes, `reply` maps its outcome to the RPC
     /// handler outcome (Reply, or Stream for large bodies --
@@ -575,6 +579,7 @@ pub enum PendingReply {
     PoolPut,
     PoolAppend,
     PoolSeal,
+    PoolDelete,
     #[cfg(feature = "rdma")]
     RdmaCommit {
         put_len: u64,
@@ -663,6 +668,25 @@ impl PendingReply {
                 _ => HandlerOutcome::Reply(Reply::err_owned(
                     0x0002,
                     "pool_seal failed: outcome kind mismatch".to_string(),
+                )),
+            },
+            Self::PoolDelete => match outcome {
+                TicketOutcome::WriteLen(Ok(_)) => {
+                    HandlerOutcome::Reply(Reply::ok_bytes(bytes::Bytes::from_static(b"ok")))
+                }
+                TicketOutcome::WriteLen(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                    HandlerOutcome::Reply(Reply::err(
+                        shinkansen::rpc::dispatch::CODE_NOT_FOUND,
+                        "not found",
+                    ))
+                }
+                TicketOutcome::WriteLen(Err(e)) => HandlerOutcome::Reply(Reply::err_owned(
+                    0x0002,
+                    format!("pool_delete failed: {e}"),
+                )),
+                _ => HandlerOutcome::Reply(Reply::err_owned(
+                    0x0002,
+                    "pool_delete failed: outcome kind mismatch".to_string(),
                 )),
             },
             #[cfg(feature = "rdma")]

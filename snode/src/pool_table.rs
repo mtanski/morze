@@ -634,17 +634,37 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolDelete
         }
         let pool_id = u32::from_le_bytes(req.payload[..4].try_into().unwrap());
         let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
-        let res = if self.fs.supports_durable_pools() {
-            self.fs.pool_delete(pool_id, &chunk_id)
+        if self.fs.supports_durable_pools() {
+            match self.fs.submit_pool_delete(pool_id, chunk_id) {
+                Ok(Submit::Ticket(ticket)) => {
+                    self.fs.register_completion(
+                        ticket,
+                        req.peer_key,
+                        req.request_id,
+                        PendingReply::PoolDelete,
+                    );
+                    shinkansen::rpc::dispatch::HandlerOutcome::Pending
+                }
+                Ok(Submit::Done(Ok(true))) => {
+                    Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into()
+                }
+                Ok(Submit::Done(Ok(false))) => {
+                    Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
+                }
+                Ok(Submit::Done(Err(e))) => {
+                    Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into()
+                }
+                Ok(Submit::Refused(code)) => {
+                    Reply::err_owned(code, "pool_delete refused: overloaded".to_string()).into()
+                }
+                Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
+            }
         } else if self.lane_count > 1 {
-            return Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into();
+            Reply::err(0x0002, "pool ops on in-memory backend require --lanes 1").into()
+        } else if self.table.delete(pool_id, &chunk_id) {
+            Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into()
         } else {
-            Ok(self.table.delete(pool_id, &chunk_id))
-        };
-        match res {
-            Ok(true) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
-            Ok(false) => Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into(),
-            Err(e) => Reply::err_owned(0x0002, format!("pool_delete failed: {e}")).into(),
+            Reply::err(shinkansen::rpc::dispatch::CODE_NOT_FOUND, "not found").into()
         }
     }
 }

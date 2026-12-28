@@ -1416,3 +1416,175 @@ fn alloc_chunks_bulk_success_and_atomic_rollback_on_enospc() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn durable_put_waits_for_wal_sync_before_ack_when_wal_full() {
+    let path = temp_path("durable_wal_full_gate");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 8192,
+        unit_count: 16,
+        shard_meta_len: 1024 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    lanes[0].set_flush_policy(FlushPolicy::Durable { commit_ms: 0 });
+    lanes[0].drain_standby();
+
+    let mut out = Vec::new();
+    lanes[0].shards[0].as_mut().unwrap().wal_dirty = true;
+    lanes[0].dirty = true;
+    lanes[0].wal_batch = Some(WalBatchInflight {
+        batch_id: 1,
+        remaining_writes: 0,
+        covered_ops: vec![AwaitingSyncOp {
+            token: 77,
+            new_len: 256,
+        }],
+        covered_bytes: 256,
+        covered_retired: RetiredExtents::default(),
+        shard_seqs: Vec::new(),
+        need_post_sync: false,
+        used_dsync: true,
+        has_deferred_wal: true,
+        failed_dsync_writes: Vec::new(),
+        first_err: None,
+    });
+    lanes[0].on_wal_batch_drained(&mut out);
+    assert!(
+        out.is_empty(),
+        "durable PUT must NOT ACK while a shard's WAL delta is deferred"
+    );
+    assert_eq!(lanes[0].awaiting_sync.len(), 1);
+    assert_eq!(lanes[0].awaiting_sync[0].token, 77);
+    assert!(lanes[0].dirty);
+
+    // Once the deferred WAL delta finishes without `has_deferred_wal`, ACK emits.
+    lanes[0].shards[0].as_mut().unwrap().wal_dirty = false;
+    lanes[0].wal_batch = Some(WalBatchInflight {
+        batch_id: 2,
+        remaining_writes: 0,
+        covered_ops: std::mem::take(&mut lanes[0].awaiting_sync),
+        covered_bytes: 256,
+        covered_retired: RetiredExtents::default(),
+        shard_seqs: Vec::new(),
+        need_post_sync: false,
+        used_dsync: true,
+        has_deferred_wal: false,
+        failed_dsync_writes: Vec::new(),
+        first_err: None,
+    });
+    lanes[0].on_wal_batch_drained(&mut out);
+    assert_eq!(out.len(), 1);
+    match &out[0] {
+        ExtentCompletion::Write { token, result } => {
+            assert_eq!(*token, 77);
+            assert_eq!(*result.as_ref().unwrap(), 256);
+        }
+        ExtentCompletion::Read { .. } => panic!("expected Write completion, got Read"),
+    }
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn failed_deferred_wal_apply_frees_newly_allocated_extents() {
+    let path = temp_path("deferred_wal_apply_leak");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024,
+        // Total capacity: 4 units = 1 MiB.
+        unit_count: 4,
+        shard_meta_len: 256 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    lanes[0].set_flush_policy(FlushPolicy::Durable { commit_ms: 0 });
+    lanes[0].drain_standby();
+
+    let blocks = lanes[0]
+        .alloc_chunks_bulk(0, &[256 * 1024])
+        .expect("alloc chunk")
+        .pop()
+        .unwrap();
+    let op_tok = 9001u64;
+    let meta = ChunkExtentMeta {
+        len: 256 * 1024,
+        sealed: true,
+        crc: 0,
+        extents: Vec::new(),
+        block_extents: blocks.clone(),
+    };
+    let pw = PendingWrite {
+        is_staging: false,
+        remaining_sqes: 1,
+        new_len: 256 * 1024,
+        aligned_bytes: 256 * 1024,
+        first_err: None,
+        owned_units: Vec::new(),
+        owned_blocks: blocks,
+        meta_update: Some(PendingMetaUpdate {
+            shard: 99, // invalid shard -> mdb_put_in_pool returns Err
+            pool_id: 0,
+            chunk_id: 1,
+            meta,
+            prev_meta: None,
+            old_legacy: Vec::new(),
+            old_blocks: ExtentList::Empty,
+        }),
+        extra_ops: Vec::new(),
+    };
+    lanes[0].inflight_writes.insert(op_tok, pw);
+
+    let buf = lanes[0].buf_pool_4k.acquire(4096);
+    let real_dev_tok = lanes[0]
+        .dev
+        .submit_write(lanes[0].data_offset, Arc::new(buf), 4096)
+        .expect("submit write");
+    lanes[0].dev_to_op.insert(real_dev_tok, op_tok);
+
+    let mut out = Vec::new();
+    for _ in 0..200 {
+        lanes[0].poll_op_completions_into(&mut out);
+        if !out.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(out.len(), 1);
+    match &out[0] {
+        ExtentCompletion::Write { token, result } => {
+            assert_eq!(*token, op_tok);
+            assert!(result.is_err(), "invalid shard meta apply must fail");
+        }
+        ExtentCompletion::Read { .. } => panic!("expected Write Err completion, got Read"),
+    }
+
+    let mut recovered = false;
+    for _ in 0..50 {
+        lanes[0].drain_standby();
+        if let Ok(all) = lanes[0].alloc_chunks_bulk(
+            0,
+            &[256 * 1024, 256 * 1024, 256 * 1024, 256 * 1024],
+        ) {
+            lanes[0].free_extents_bulk(all);
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        recovered,
+        "extents must be freed when deferred WAL meta apply fails"
+    );
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
