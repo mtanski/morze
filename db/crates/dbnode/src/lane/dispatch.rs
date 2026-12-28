@@ -164,11 +164,7 @@ impl LaneInner {
     }
 
     fn lsm_config(&self) -> LsmConfig {
-        LsmConfig {
-            tombstone_compaction_ratio: self.tombstone_compaction_ratio,
-            clamped_waste_threshold: self.clamped_waste_threshold,
-            ..LsmConfig::default()
-        }
+        self.lsm_cfg.clone()
     }
 
     pub(super) fn check_shard_epoch(
@@ -182,40 +178,47 @@ impl LaneInner {
             if *seen_gen == cur_gen {
                 cached.clone()
             } else {
-                let fresh = match self.shard_zero.get_shard(shard_id) {
-                    Some(r) => r,
-                    None => {
-                        let r = self.shard_zero.ensure_shard(
-                            shard_id,
-                            1,
-                            self.node_id,
-                            &self.owner_addr,
-                            self.lease_status.epoch(),
-                        );
-                        self.shard_zero
-                            .set_owner_lane(shard_id, self.owner_lane_for(shard_id));
-                        r
-                    }
+                let Some(fresh) = self.shard_zero.get_shard(shard_id) else {
+                    return Err(rpc_err(
+                        ErrorCode::NotOwner,
+                        format!("unknown shard {shard_id}"),
+                        self.shard_zero.latest_route_epoch(),
+                        self.node_id,
+                        self.owner_addr.clone(),
+                    ));
                 };
                 self.shard_route_cache
                     .insert(shard_id, (cur_gen, fresh.clone()));
                 fresh
             }
         } else {
-            let fresh = match self.shard_zero.get_shard(shard_id) {
-                Some(r) => r,
-                None => {
-                    let r = self.shard_zero.ensure_shard(
-                        shard_id,
-                        1,
-                        self.node_id,
-                        &self.owner_addr,
-                        self.lease_status.epoch(),
-                    );
-                    self.shard_zero
-                        .set_owner_lane(shard_id, self.owner_lane_for(shard_id));
-                    r
+            let Some(fresh) = self.shard_zero.get_shard(shard_id) else {
+                if shard_id == 0 {
+                    // Shard 0 is the built-in system metadata shard (never stored in sys_shards).
+                    return Ok(ShardRecord {
+                        shard_id: 0,
+                        group_id: 0,
+                        low_key: Vec::new(),
+                        high_key: Vec::new(),
+                        owner_node_id: self.node_id,
+                        owner_addr: self.owner_addr.clone(),
+                        owner_lane: 0,
+                        host_lease_epoch: self.lease_status.epoch(),
+                        log_manifest_chunk_id: 0,
+                        manifest_chunk_id: 0,
+                        manifest_gen: 0,
+                        route_epoch: self.shard_zero.latest_route_epoch(),
+                        size_bytes: 0,
+                        state: "active".to_string(),
+                    });
                 }
+                return Err(rpc_err(
+                    ErrorCode::NotOwner,
+                    format!("unknown shard {shard_id}"),
+                    self.shard_zero.latest_route_epoch(),
+                    self.node_id,
+                    self.owner_addr.clone(),
+                ));
             };
             self.shard_route_cache
                 .insert(shard_id, (cur_gen, fresh.clone()));

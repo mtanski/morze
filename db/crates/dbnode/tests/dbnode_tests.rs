@@ -572,8 +572,10 @@ fn clock_eviction_tiny_max_open_shards_preserves_all_rows() {
     let (mut server, _store) = DbnodeServer::start_in_memory(cfg).expect("start server");
     let mut conn = connect(server.local_addr());
 
-    // Open and write 10 distinct shards through a 2-slot CLOCK cache.
+    // Register and write 10 distinct shards through a 2-slot CLOCK cache.
+    let addr = server.local_addr().to_string();
     for sid in 1..=10u64 {
+        server.shard_zero().ensure_shard(sid, 1, 1, &addr, 1);
         match send_rpc(
             &mut conn,
             &RpcRequest::Exec {

@@ -30,7 +30,7 @@ use morze_auth::{
 };
 use morze_log::DEFAULT_MAX_SEGMENT_BYTES;
 use morze_logging::{LaneLogger, TAG_COMPACT, TAG_SEAL};
-use morze_lsm::{LaneBlockCache, LsmManifest};
+use morze_lsm::{LaneBlockCache, LsmConfig, LsmManifest};
 use morze_metrics::{LaneMetricsWriter, MetricDef};
 use morzedb_proto::{
     ErrorCode, OutboxEntry, RpcErrorPayload, RpcRequest, RpcResponse, MAX_ROWS_PER_PAGE,
@@ -281,8 +281,7 @@ pub(in crate::lane) struct LaneInner {
     pub(super) split_threshold_bytes: u64,
     pub(super) max_wal_segment_bytes: u64,
     pub(super) memtable_budget_bytes: usize,
-    pub(super) tombstone_compaction_ratio: f64,
-    pub(super) clamped_waste_threshold: f64,
+    pub(super) lsm_cfg: LsmConfig,
     pub(super) slow_query_ms: u64,
     pub(super) reply_timeout_ms: u64,
     pub(super) max_vm_steps: Option<u64>,
@@ -345,8 +344,12 @@ impl LaneState {
                 split_threshold_bytes: cfg.split_threshold_bytes,
                 max_wal_segment_bytes,
                 memtable_budget_bytes: lane_mem_budget,
-                tombstone_compaction_ratio: cfg.tombstone_compaction_ratio,
-                clamped_waste_threshold: cfg.clamped_waste_threshold,
+                lsm_cfg: {
+                    let mut lsm = cfg.lsm.clone();
+                    lsm.tombstone_compaction_ratio = cfg.tombstone_compaction_ratio;
+                    lsm.clamped_waste_threshold = cfg.clamped_waste_threshold;
+                    lsm
+                },
                 slow_query_ms: cfg.slow_query_ms,
                 reply_timeout_ms: cfg.reply_timeout_ms,
                 max_vm_steps: cfg.max_vm_steps,

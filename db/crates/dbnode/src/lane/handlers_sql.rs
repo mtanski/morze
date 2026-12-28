@@ -837,10 +837,20 @@ pub(super) fn handle_tx_commit(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let Some(shard) = st.open_shards.get_mut(shard_id) {
-        if let Some(cached) = shard.dedupe.get(request_id) {
-            return cached;
+    let shard = match st.ensure_shard_open(shard_id, rec.group_id) {
+        Ok(s) => s,
+        Err(e) => {
+            return rpc_err(
+                ErrorCode::IoError,
+                e,
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            )
         }
+    };
+    if let Some(cached) = shard.dedupe.get(request_id) {
+        return cached;
     }
     if let Some(tx) = st.tx_table.entries.get(&tx_id) {
         if tx.shard_id != shard_id {

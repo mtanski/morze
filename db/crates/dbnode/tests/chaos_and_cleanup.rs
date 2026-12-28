@@ -720,18 +720,25 @@ fn pending_manifest_gc_retains_remaining_entries_on_delete_error() {
 
     let err = gc.drain_ready_with_pins(500, &store, None);
     assert!(err.is_err());
-    // Chunk 1 was deleted, chunks 2 and 3 MUST remain queued.
+    // Healthy chunks 1 and 3 are deleted without head-of-line blocking;
+    // failing chunk 2 is rotated to the back with backoff.
     assert!(store.get_chunk(1).unwrap().is_none());
+    assert!(store.get_chunk(3).unwrap().is_none());
     assert!(store.get_chunk(2).unwrap().is_some());
-    assert!(store.get_chunk(3).unwrap().is_some());
-    assert_eq!(gc.len(), 2);
+    assert_eq!(gc.len(), 1);
 
-    // Next drain deletes both retained chunks cleanly.
-    let deleted = gc.drain_ready_with_pins(500, &store, None).expect("retry drain");
-    assert_eq!(deleted, vec![2, 3]);
+    // Before backoff elapses, chunk 2 is not retried.
+    let early = gc.drain_ready_with_pins(500, &store, None).expect("early drain");
+    assert!(early.is_empty());
+    assert!(store.get_chunk(2).unwrap().is_some());
+
+    // After backoff elapses, retry deletes chunk 2 cleanly.
+    let deleted = gc
+        .drain_ready_with_pins(500 + 2_000, &store, None)
+        .expect("retry drain");
+    assert_eq!(deleted, vec![2]);
     assert!(gc.is_empty());
     assert!(store.get_chunk(2).unwrap().is_none());
-    assert!(store.get_chunk(3).unwrap().is_none());
 }
 
 #[test]
@@ -781,6 +788,7 @@ fn handle_split_populates_shared_sst_refs_from_live_split_manifests() {
         morzedb_dbnode::lane::METRIC_HISTOGRAMS,
         1,
     ));
+    s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 1);
     let lane = LaneState::new(
         0,
         &cfg,

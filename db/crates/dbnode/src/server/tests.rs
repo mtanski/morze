@@ -333,3 +333,145 @@ fn gc_manifests_stages_into_pending_durable_gc_and_marks_shard_zero_dirty() {
     assert!(pending_gc.is_empty());
     assert!(store.get_chunk(obsolete_cid).unwrap().is_some());
 }
+
+#[test]
+fn pending_manifest_gc_rotates_failing_entry_to_back_with_backoff() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct FailOneStore {
+        fail_id: u128,
+        fail_attempts: AtomicU64,
+        inner: InMemoryClusterStore,
+    }
+
+    impl ClusterMetaStore for FailOneStore {
+        fn acquire_or_renew_lease(
+            &self,
+            n: u64,
+            a: &str,
+            t: u64,
+            now: u64,
+        ) -> Result<u64, String> {
+            self.inner.acquire_or_renew_lease(n, a, t, now)
+        }
+        fn release_lease(&self, n: u64, e: u64) -> Result<(), String> {
+            self.inner.release_lease(n, e)
+        }
+        fn get_lease(&self, n: u64, now: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_lease(n, now)
+        }
+        fn list_leases(&self, now: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+            self.inner.list_leases(now)
+        }
+        fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_root_meta_pointer()
+        }
+        fn cas_root_meta_pointer(
+            &self,
+            e: Option<&[u8]>,
+            v: &[u8],
+        ) -> Result<bool, String> {
+            self.inner.cas_root_meta_pointer(e, v)
+        }
+        fn put_chunk(&self, id: u128, b: Vec<u8>) -> Result<(), String> {
+            self.inner.put_chunk(id, b)
+        }
+        fn append_chunk(&self, id: u128, o: u64, b: &[u8]) -> Result<u64, String> {
+            self.inner.append_chunk(id, o, b)
+        }
+        fn get_chunk(&self, id: u128) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_chunk(id)
+        }
+        fn get_range(&self, id: u128, o: u64, l: u32) -> Result<Vec<u8>, String> {
+            self.inner.get_range(id, o, l)
+        }
+        fn seal_chunk(&self, id: u128, e: u64) -> Result<u64, String> {
+            self.inner.seal_chunk(id, e)
+        }
+        fn delete_chunk(&self, id: u128) -> Result<(), String> {
+            if id == self.fail_id {
+                self.fail_attempts.fetch_add(1, Ordering::Relaxed);
+                return Err("injected delete failure".to_string());
+            }
+            self.inner.delete_chunk(id)
+        }
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            n: u64,
+            a: &str,
+            t: u64,
+            now: u64,
+        ) -> Result<u64, String> {
+            self.inner.acquire_or_renew_shard0_lease(n, a, t, now)
+        }
+        fn release_shard0_lease(&self, e: u64) -> Result<(), String> {
+            self.inner.release_shard0_lease(e)
+        }
+        fn get_shard0_lease(&self, now: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_shard0_lease(now)
+        }
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            self.inner.next_cluster_epoch()
+        }
+    }
+
+    let store = FailOneStore {
+        fail_id: 0xBAD,
+        fail_attempts: AtomicU64::new(0),
+        inner: InMemoryClusterStore::new(),
+    };
+    store.put_chunk(0xBAD, b"bad".to_vec()).unwrap();
+    store.put_chunk(0x600D, b"good".to_vec()).unwrap();
+
+    let mut gc = PendingManifestGc::new(100);
+    gc.enqueue(0xBAD, 1_000);
+    gc.enqueue(0x600D, 1_000);
+
+    // At t=1_100 both are eligible: 0xBAD fails and rotates to back; 0x600D succeeds.
+    let (deleted, err) = gc.drain_ready_checked_partial(1_100, &store, |_, _| false);
+    assert!(err.is_some());
+    assert_eq!(deleted, vec![0x600D]);
+    assert_eq!(store.fail_attempts.load(Ordering::Relaxed), 1);
+    assert!(store.get_chunk(0x600D).unwrap().is_none());
+
+    // Immediately retrying at t=1_101 must NOT spin on 0xBAD (backoff >= 1_000ms).
+    let (deleted2, err2) = gc.drain_ready_checked_partial(1_101, &store, |_, _| false);
+    assert!(deleted2.is_empty());
+    assert!(err2.is_none());
+    assert_eq!(store.fail_attempts.load(Ordering::Relaxed), 1);
+
+    // After backoff elapses (t=2_100), 0xBAD is retried.
+    let (_deleted3, err3) = gc.drain_ready_checked_partial(2_100, &store, |_, _| false);
+    assert!(err3.is_some());
+    assert_eq!(store.fail_attempts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn shard0_lease_renewal_thread_keeps_lease_alive_and_releases_on_shutdown() {
+    use super::DbnodeServer;
+    use crate::config::DbnodeConfig;
+
+    let mut cfg = DbnodeConfig::for_test();
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.lease_ttl_ms = 120;
+    let (mut server, store) = DbnodeServer::start_in_memory(cfg).unwrap();
+    let initial_epoch = server
+        .shard_zero()
+        .leader_lease_epoch()
+        .expect("initial shard0 leader lease");
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    assert_eq!(
+        server.shard_zero().leader_lease_epoch(),
+        Some(initial_epoch),
+        "dedicated renewal thread must keep shard0 lease alive"
+    );
+    server.shutdown();
+    assert!(
+        server.shard_zero().leader_lease_epoch().is_none(),
+        "shutdown must clear shard0 leader lease"
+    );
+    assert!(
+        store.get_shard0_lease(now_ms()).unwrap().is_none(),
+        "shutdown must release shard0 leader lease in store"
+    );
+}

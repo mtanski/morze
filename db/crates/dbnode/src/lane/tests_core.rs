@@ -134,6 +134,7 @@ fn make_lane(store: Arc<dyn ClusterMetaStore>) -> (LaneState, ShardZero, rtrb::C
         .expect("acquire shard0 lease");
     let sz = ShardZero::new().with_node_id(1);
     sz.set_leader_lease(epoch);
+    sz.ensure_shard(1, 1, 1, &cfg.bind_addr.to_string(), epoch);
     let lease = Arc::new(LeaseStatus::new(epoch, u64::MAX / 2, true));
     let (bg_tx, bg_rx) = rtrb::RingBuffer::new(BG_RING_CAP);
     let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {
@@ -917,4 +918,162 @@ fn lane_session_cache_reuses_session_and_enforces_actions_expiry_and_token_switc
         "expected PermissionDenied on tenant mismatch, got {tenant_err:?}"
     );
     assert_eq!(authn.calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn tx_commit_retry_after_eviction_hits_rehydrated_dedupe_ring() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, sz, _bg_rx) = make_lane(store);
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+
+    let exec = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        route_epoch: 0,
+        request_id: 10,
+        sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+        params: Vec::new(),
+    });
+    assert!(matches!(exec, RpcResponse::Exec { .. }), "got {exec:?}");
+
+    let tx_id = match lane.handle_request(RpcRequest::TxBegin {
+        shard_id: 1,
+        route_epoch: 0,
+        ttl_ms: 5_000,
+    }) {
+        RpcResponse::TxBegin { tx_id, .. } => tx_id,
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+
+    let step = lane.handle_request(RpcRequest::TxStep {
+        shard_id: 1,
+        tx_id,
+        sql: "INSERT INTO t (id, v) VALUES (1, 'ok')".to_string(),
+        params: Vec::new(),
+        savepoint_op: morzedb_proto::SavepointOp::None,
+    });
+    assert!(matches!(step, RpcResponse::TxStep { .. }), "got {step:?}");
+
+    let first_commit = lane.handle_request(RpcRequest::TxCommit {
+        shard_id: 1,
+        tx_id,
+        request_id: 9001,
+    });
+    assert!(
+        matches!(first_commit, RpcResponse::TxCommit { .. }),
+        "got {first_commit:?}"
+    );
+
+    // Flush and evict shard 1 to simulate post-restart/eviction retry.
+    unsafe {
+        let st = lane.get_mut();
+        st.flush_shard(1).unwrap();
+        let _ = st.open_shards.remove(1);
+    }
+
+    let retry = lane.handle_request(RpcRequest::TxCommit {
+        shard_id: 1,
+        tx_id,
+        request_id: 9001,
+    });
+    assert_eq!(
+        retry, first_commit,
+        "post-eviction TxCommit retry must hit rehydrated dedupe ring"
+    );
+}
+
+#[test]
+fn unknown_shard_id_fails_closed_without_creating_shard_record() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, sz, _bg_rx) = make_lane(store);
+
+    let r_exec = lane.handle_request(RpcRequest::Exec {
+        shard_id: 999,
+        route_epoch: 0,
+        request_id: 1,
+        sql: "CREATE TABLE x (id INT)".to_string(),
+        params: Vec::new(),
+    });
+    assert!(
+        matches!(r_exec, RpcResponse::Error(ref e) if e.code == ErrorCode::NotOwner),
+        "expected NotOwner for unknown shard Exec, got {r_exec:?}"
+    );
+
+    let r_query = lane.handle_request(RpcRequest::Query {
+        shard_id: 999,
+        route_epoch: 0,
+        sql: "SELECT 1".to_string(),
+        params: Vec::new(),
+        limit: 10,
+        cursor: Vec::new(),
+    });
+    assert!(
+        matches!(r_query, RpcResponse::Error(ref e) if e.code == ErrorCode::NotOwner),
+        "expected NotOwner for unknown shard Query, got {r_query:?}"
+    );
+
+    let r_tx = lane.handle_request(RpcRequest::TxBegin {
+        shard_id: 999,
+        route_epoch: 0,
+        ttl_ms: 5_000,
+    });
+    assert!(
+        matches!(r_tx, RpcResponse::Error(ref e) if e.code == ErrorCode::NotOwner),
+        "expected NotOwner for unknown shard TxBegin, got {r_tx:?}"
+    );
+
+    assert!(
+        sz.get_shard(999).is_none(),
+        "unknown shard RPC must not auto-create ShardZero record"
+    );
+}
+
+#[test]
+fn lane_wires_full_lsm_config_into_opened_shards() {
+    let store = Arc::new(FaultyStore::new());
+    let sz = ShardZero::new().with_node_id(1);
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    let lease = Arc::new(LeaseStatus::new(1, u64::MAX / 2, true));
+    let (bg_tx, _bg_rx) = rtrb::RingBuffer::<BgJob>::new(BG_RING_CAP);
+    let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {
+        num_lanes: 1,
+        output: morze_logging::LogOutput::None,
+        ..morze_logging::LoggerConfig::default()
+    })
+    .expect("start logger");
+    let registry = Arc::new(MetricsRegistry::new(
+        "dbnode",
+        METRIC_COUNTERS,
+        METRIC_GAUGES,
+        METRIC_HISTOGRAMS,
+        1,
+    ));
+    let mut cfg = DbnodeConfig::default();
+    cfg.lsm.num_levels = 7;
+    cfg.lsm.l0_compaction_trigger = 9;
+    cfg.lsm.l0_backpressure_threshold = 20;
+    cfg.lsm.target_sst_bytes = 32 * 1024 * 1024;
+    let lane = LaneState::new(
+        0,
+        &cfg,
+        store,
+        sz,
+        lease,
+        bg_tx,
+        LaneAuth::default(),
+        loggers.remove(0),
+        registry.lane_writer(0),
+    );
+    let st = unsafe { lane.get_mut() };
+    let shard = st.ensure_shard_open(1, 1).expect("open shard 1");
+    let (levels, trigger, target) = shard
+        .db
+        .engine
+        .with_lsm(|l| {
+            let c = l.config();
+            (c.num_levels, c.l0_compaction_trigger, c.target_sst_bytes)
+        })
+        .expect("read lsm config");
+    assert_eq!(levels, 7);
+    assert_eq!(trigger, 9);
+    assert_eq!(target, 32 * 1024 * 1024);
 }

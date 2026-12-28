@@ -136,6 +136,7 @@ pub struct DbnodeServer {
     shard_zero: ShardZero,
     lease_mgr: Option<HostLeaseManager>,
     lease_status: Arc<LeaseStatus>,
+    s0_lease_handle: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     lane_runtime: Option<LaneRuntime>,
@@ -205,7 +206,7 @@ impl DbnodeServer {
             None => LogOutput::None,
         };
         let (logger_sys, mut lane_loggers) = LoggerSystem::start(LoggerConfig {
-            num_lanes: cfg.lanes + 2,
+            num_lanes: cfg.lanes + 3,
             level: log_level,
             format: LogFormat::Kv,
             output: log_output,
@@ -237,6 +238,8 @@ impl DbnodeServer {
                     log_control: Some(Arc::clone(&log_control)),
                     debug_logs_fn: Some(debug_fn),
                     debug_trace_fn: None,
+                    debug_auth_token: None,
+                    allow_debug_log_off: false,
                     #[cfg(feature = "http-tls")]
                     tls_cert: opts.http_tls_cert.clone(),
                     #[cfg(feature = "http-tls")]
@@ -462,8 +465,66 @@ impl DbnodeServer {
         let bg_pins_chunk_id = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
         let outbox_auth_token = opts.auth_token.clone().unwrap_or_default();
         let mut bg_logger = lane_loggers.remove(0);
+        let mut s0_lease_logger = lane_loggers.remove(0);
         let lifecycle_logger = lane_loggers.remove(0);
         let initial_temp_pins = load_persisted_pins(bg_raw_store.as_ref(), bg_pins_chunk_id)?;
+
+        // Dedicated lightweight Shard 0 leader-lease renewal thread so long
+        // compactions on `dbnode-bg` cannot lapse the leader lease.
+        let s0_lease_stop = Arc::clone(&stopping);
+        let s0_lease_status = Arc::clone(&lease_status);
+        let s0_lease_s0 = shard_zero.clone();
+        let s0_lease_store = Arc::clone(&cluster_store);
+        let s0_lease_node_id = cfg.node_id;
+        let s0_lease_addr = local_addr.to_string();
+        let s0_lease_ttl_ms = cfg.lease_ttl_ms;
+        let s0_lease_handle = thread::Builder::new()
+            .name(format!("dbnode-s0-lease-{}", cfg.node_id))
+            .spawn(move || {
+                let start = Instant::now();
+                let renew_interval =
+                    Duration::from_millis((s0_lease_ttl_ms / 3).clamp(50, 5_000));
+                let sleep_step = Duration::from_millis(10).min(renew_interval);
+                while !s0_lease_stop.load(Ordering::Acquire) {
+                    let mut slept = Duration::ZERO;
+                    while slept < renew_interval {
+                        if s0_lease_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(sleep_step);
+                        slept += sleep_step;
+                    }
+                    if s0_lease_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if s0_lease_status.is_valid() {
+                        if let Err(e) = s0_lease_s0.try_acquire_shard0_lease(
+                            s0_lease_store.as_ref(),
+                            s0_lease_node_id,
+                            &s0_lease_addr,
+                            s0_lease_ttl_ms,
+                        ) {
+                            if e.contains("held by node") {
+                                s0_lease_s0.clear_leader_lease();
+                            } else {
+                                let ts_us = start.elapsed().as_micros() as u64;
+                                s0_lease_logger.warn(
+                                    ts_us,
+                                    TAG_LIFECYCLE,
+                                    0,
+                                    0,
+                                    ErrorCode::IoError as i64,
+                                    0,
+                                    &format!("transient shard0 lease renewal error: {e}"),
+                                );
+                            }
+                        }
+                    } else {
+                        s0_lease_s0.clear_leader_lease();
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn shard0 lease renewal thread: {e}"))?;
 
         let bg_handle = thread::Builder::new()
             .name(format!("dbnode-bg-{}", cfg.node_id))
@@ -475,8 +536,6 @@ impl DbnodeServer {
                 let mut pins_dirty = false;
                 let mut shard_zero_dirty = false;
                 let mut last_failover_check = Instant::now();
-                let renew_interval = Duration::from_millis((bg_lease_ttl_ms / 3).clamp(50, 5_000));
-                let mut last_s0_lease_renew = Instant::now();
                 let mut bg_next_sst_chunk_id = next_bg_chunk_base(0x2, bg_node_id);
                 let mut bg_next_manifest_chunk_id = next_bg_chunk_base(0x3, bg_node_id);
                 let mut sent_auto_splits: BTreeMap<u64, (u64, Instant)> = BTreeMap::new();
@@ -513,32 +572,7 @@ impl DbnodeServer {
                 while !bg_stop.load(Ordering::Acquire) {
                     let mut did_work = false;
                     let ts_us = bg_start.elapsed().as_micros() as u64;
-                    if bg_lease.is_valid() && last_s0_lease_renew.elapsed() >= renew_interval {
-                        last_s0_lease_renew = Instant::now();
-                        match bg_s0.try_acquire_shard0_lease(
-                            bg_raw_store.as_ref(),
-                            bg_node_id,
-                            &bg_addr,
-                            bg_lease_ttl_ms,
-                        ) {
-                            Ok(_) => {}
-                            Err(e) => {
-                                if e.contains("held by node") {
-                                    bg_s0.clear_leader_lease();
-                                } else {
-                                    bg_logger.warn(
-                                        ts_us,
-                                        TAG_LIFECYCLE,
-                                        0,
-                                        0,
-                                        ErrorCode::IoError as i64,
-                                        0,
-                                        &format!("transient shard0 lease renewal error: {e}"),
-                                    );
-                                }
-                            }
-                        }
-                    } else if !bg_lease.is_valid() {
+                    if !bg_lease.is_valid() {
                         bg_s0.clear_leader_lease();
                     }
 
@@ -883,6 +917,7 @@ impl DbnodeServer {
             shard_zero,
             lease_mgr: Some(lease_mgr),
             lease_status,
+            s0_lease_handle: Some(s0_lease_handle),
             stopping,
             draining,
             lane_runtime: Some(runtime_from_ok(lane_runtime)),
@@ -986,6 +1021,9 @@ impl DbnodeServer {
             rt.shutdown();
         }
         if let Some(h) = self.bg_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.s0_lease_handle.take() {
             let _ = h.join();
         }
         if let Some(mut ms) = self.metrics_server.take() {

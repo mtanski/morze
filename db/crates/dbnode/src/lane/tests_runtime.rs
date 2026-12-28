@@ -33,6 +33,7 @@ fn make_lane_with_cfg(
         .expect("acquire shard0 lease");
     let sz = ShardZero::new().with_node_id(1);
     sz.set_leader_lease(epoch);
+    sz.ensure_shard(1, 1, 1, &cfg.bind_addr.to_string(), epoch);
     let lease = Arc::new(LeaseStatus::new(epoch, u64::MAX / 2, true));
     let (bg_tx, bg_rx) = rtrb::RingBuffer::new(BG_RING_CAP);
     let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {

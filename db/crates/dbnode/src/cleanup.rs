@@ -498,11 +498,21 @@ pub fn trim_wal_before(
     })
 }
 
+const GC_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
+const GC_RETRY_MAX_BACKOFF_MS: u64 = 60_000;
+
+#[derive(Debug, Clone)]
+struct GcEntry {
+    chunk_id: u128,
+    ready_at_ms: u64,
+    attempts: u32,
+}
+
 /// Queue holding superseded manifest chunk IDs until `manifest_gc_grace_ms` elapses.
 #[derive(Debug, Clone)]
 pub struct PendingManifestGc {
     grace_ms: u64,
-    queue: VecDeque<(u128, u64)>,
+    queue: VecDeque<GcEntry>,
 }
 
 impl Default for PendingManifestGc {
@@ -524,7 +534,11 @@ impl PendingManifestGc {
     }
 
     pub fn enqueue(&mut self, chunk_id: u128, obsolete_at_ms: u64) {
-        self.queue.push_back((chunk_id, obsolete_at_ms));
+        self.queue.push_back(GcEntry {
+            chunk_id,
+            ready_at_ms: obsolete_at_ms.saturating_add(self.grace_ms),
+            attempts: 0,
+        });
     }
 
     /// Enqueue an obsolete chunk only after presenting a [`DurableSnapshotProof`]
@@ -540,7 +554,7 @@ impl PendingManifestGc {
             proof.manifest_chunk_id() != chunk_id,
             "refusing to enqueue active snapshot manifest chunk {chunk_id:#x} for GC"
         );
-        self.queue.push_back((chunk_id, obsolete_at_ms));
+        self.enqueue(chunk_id, obsolete_at_ms);
     }
 
     pub fn len(&self) -> usize {
@@ -600,9 +614,10 @@ impl PendingManifestGc {
 
     /// Delete queued manifest chunks whose grace window has elapsed and for which
     /// `is_pinned(chunk_id, now_ms)` returns `false`, returning both the chunk IDs
-    /// deleted before any error and the first error encountered.
+    /// deleted and the first error encountered.
     ///
-    /// On error, the failing chunk and all remaining chunks stay queued for retry.
+    /// On error, the failing chunk is pushed to the back of the queue with exponential
+    /// backoff so healthy entries behind it continue making progress.
     pub fn drain_ready_checked_partial<F>(
         &mut self,
         now_ms: u64,
@@ -614,22 +629,39 @@ impl PendingManifestGc {
     {
         let mut deleted = Vec::new();
         let mut keep = VecDeque::new();
-        while let Some((chunk_id, obsolete_at_ms)) = self.queue.pop_front() {
-            let elapsed = now_ms.saturating_sub(obsolete_at_ms);
-            if elapsed >= self.grace_ms && !is_pinned(chunk_id, now_ms) {
-                if let Err(e) = store.delete_chunk(chunk_id) {
-                    keep.push_back((chunk_id, obsolete_at_ms));
-                    keep.append(&mut self.queue);
-                    self.queue = keep;
-                    return (deleted, Some(e));
+        let mut retry_later = VecDeque::new();
+        let mut first_err = None;
+        let count = self.queue.len();
+        for _ in 0..count {
+            let Some(mut entry) = self.queue.pop_front() else {
+                break;
+            };
+            if now_ms >= entry.ready_at_ms && !is_pinned(entry.chunk_id, now_ms) {
+                match store.delete_chunk(entry.chunk_id) {
+                    Ok(()) => {
+                        deleted.push(entry.chunk_id);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        let shift = entry.attempts.min(6);
+                        let backoff = GC_RETRY_BASE_BACKOFF_MS
+                            .saturating_mul(1u64 << shift)
+                            .min(GC_RETRY_MAX_BACKOFF_MS);
+                        entry.attempts = entry.attempts.saturating_add(1);
+                        entry.ready_at_ms = now_ms.saturating_add(backoff);
+                        retry_later.push_back(entry);
+                    }
                 }
-                deleted.push(chunk_id);
             } else {
-                keep.push_back((chunk_id, obsolete_at_ms));
+                keep.push_back(entry);
             }
         }
+        keep.append(&mut self.queue);
+        keep.append(&mut retry_later);
         self.queue = keep;
-        (deleted, None)
+        (deleted, first_err)
     }
 }
 

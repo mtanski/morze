@@ -4,7 +4,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use turso_core::types::{IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey, SeekOp, SeekResult};
+use turso_core::types::{
+    CollationSeq, IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey, SeekOp, SeekResult,
+};
 use turso_core::{
     BTreeKey, CursorTrait, IndexInfo, LimboError, Pager, Register, Result, Value, ValueRef,
 };
@@ -12,7 +14,7 @@ use turso_core::{
 type IOResultOr<T> = std::result::Result<IOResult<T>, Box<LimboError>>;
 
 use crate::engine::{EngineState, LaneState, MutexState, StateAccess, TableBinding};
-use crate::memcmp::{decode_key, encode_col_into, encode_key_into, KeyCol, KeySpec, OwnedKeyCol};
+use crate::memcmp::{decode_key, encode_col_into, Collation, KeyCol, KeySpec, OwnedKeyCol};
 use crate::store::SstChunkStore;
 
 const PREFETCH_BATCH: usize = 64;
@@ -39,6 +41,7 @@ pub struct MorzeCursor<S: StateAccess> {
     has_record: bool,
     null_flag: bool,
     index_info: Option<Arc<IndexInfo>>,
+    index_key_specs: Vec<KeySpec>,
     last_deleted_key: Option<Vec<u8>>,
     prefetch: VecDeque<(Vec<u8>, Vec<u8>)>,
     batch_buf: Vec<(Vec<u8>, Vec<u8>)>,
@@ -72,6 +75,7 @@ impl<S: StateAccess> MorzeCursor<S> {
             has_record: false,
             null_flag: false,
             index_info: None,
+            index_key_specs: Vec::new(),
             last_deleted_key: None,
             prefetch: VecDeque::new(),
             batch_buf: Vec::with_capacity(PREFETCH_BATCH),
@@ -119,12 +123,23 @@ impl<S: StateAccess> MorzeCursor<S> {
         }
     }
 
+    #[inline]
+    fn effective_key_spec(&self, idx: usize) -> KeySpec {
+        if self.binding.is_index {
+            return self.index_key_specs.get(idx).copied().unwrap_or_default();
+        }
+        self.binding.key_specs.get(idx).copied().unwrap_or_default()
+    }
+
     fn encode_record_key_into(&mut self, record: &ImmutableRecordRef<'_>) -> Result<()> {
         let values = record.get_values()?;
-        let cols: Vec<KeyCol<'_>> = values.iter().map(Self::value_ref_to_key_col).collect();
         self.key_buf.clear();
         self.key_buf.extend_from_slice(&self.prefix);
-        encode_key_into(&mut self.key_buf, &cols, &self.binding.key_specs);
+        for (i, v) in values.iter().enumerate() {
+            let col = Self::value_ref_to_key_col(v);
+            let spec = self.effective_key_spec(i);
+            encode_col_into(&mut self.key_buf, &col, spec);
+        }
         Ok(())
     }
 
@@ -132,7 +147,7 @@ impl<S: StateAccess> MorzeCursor<S> {
         self.key_buf.clear();
         self.key_buf.extend_from_slice(&self.prefix);
         for (i, reg) in registers.iter().enumerate() {
-            let spec = self.binding.key_specs.get(i).copied().unwrap_or_default();
+            let spec = self.effective_key_spec(i);
             let val = reg.get_value();
             let col = match val {
                 Value::Null => KeyCol::Null,
@@ -574,6 +589,18 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
     }
 
     fn set_index_info(&mut self, index_info: Arc<IndexInfo>) {
+        // `turso_core` does not re-export `turso_parser::ast::SortOrder` publicly,
+        // so convert `KeyInfo` specs once when `IndexInfo` is installed on the cursor.
+        self.index_key_specs.clear();
+        self.index_key_specs.reserve(index_info.key_info.len());
+        for ki in &index_info.key_info {
+            let collation = match ki.collation {
+                CollationSeq::NoCase => Collation::NoCase,
+                _ => Collation::Binary,
+            };
+            let desc = format!("{:?}", ki.sort_order) == "Desc";
+            self.index_key_specs.push(KeySpec { desc, collation });
+        }
         self.index_info = Some(index_info);
     }
 
@@ -610,5 +637,61 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
     fn invalidate_btree_cache(&mut self) {
         self.clear_prefetch();
         self.set_current(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::LaneDbHandle;
+    use crate::store::{InMemoryChunkStore, InMemoryWalSink};
+    use morze_lsm::LsmConfig;
+
+    #[test]
+    fn index_cursor_uses_index_info_specs_not_base_table_key_specs() {
+        let store = Arc::new(InMemoryChunkStore::new());
+        let wal = Arc::new(InMemoryWalSink::new());
+        // SAFETY: Strictly single-threaded unit test.
+        let handle = unsafe { LaneDbHandle::open(LsmConfig::default(), store, wal) }.unwrap();
+        handle
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        handle
+            .execute("CREATE INDEX idx_name_asc ON t (name COLLATE NOCASE ASC)")
+            .unwrap();
+        handle
+            .execute("CREATE INDEX idx_name_desc ON t (name DESC)")
+            .unwrap();
+
+        // Register a stale base-table PK spec (DESC + Binary) onto every index binding
+        // to prove `MorzeCursor` ignores `binding.key_specs` for index cursors and
+        // honors `IndexInfo::key_info` instead.
+        let idx_roots = handle
+            .query_rows("SELECT rootpage FROM sqlite_schema WHERE type = 'index'")
+            .unwrap();
+        assert_eq!(idx_roots.len(), 2);
+        for row in idx_roots {
+            let root = row[0].as_int().unwrap();
+            let mut binding = TableBinding::default_for_root_page(root, true, true).unwrap();
+            binding.table_id = 0x8000 | (root as u16 & 0x7FFF);
+            binding.key_specs = vec![KeySpec::desc()];
+            handle.engine.register_binding(root, binding);
+        }
+
+        handle
+            .execute("INSERT INTO t (id, name) VALUES (1, 'charlie'), (2, 'Alpha'), (3, 'bravo')")
+            .unwrap();
+
+        let asc_rows = handle
+            .query_rows("SELECT name FROM t INDEXED BY idx_name_asc ORDER BY name COLLATE NOCASE ASC")
+            .unwrap();
+        let asc_names: Vec<&str> = asc_rows.iter().map(|r| r[0].to_text().unwrap()).collect();
+        assert_eq!(asc_names, vec!["Alpha", "bravo", "charlie"]);
+
+        let desc_rows = handle
+            .query_rows("SELECT name FROM t INDEXED BY idx_name_desc ORDER BY name DESC")
+            .unwrap();
+        let desc_names: Vec<&str> = desc_rows.iter().map(|r| r[0].to_text().unwrap()).collect();
+        assert_eq!(desc_names, vec!["charlie", "bravo", "Alpha"]);
     }
 }

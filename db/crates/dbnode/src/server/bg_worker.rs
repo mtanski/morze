@@ -483,7 +483,6 @@ fn execute_bg_compact(
         Some(cf) => vec![cf],
         None => lsm.manifest().cf_ids(),
     };
-    let now = now_ms();
 
     for cf in cfs {
         let Some(rec) = shard_zero.get_shard(shard_id) else {
@@ -562,8 +561,9 @@ fn execute_bg_compact(
                     match shard_zero.save_snapshot_with_proof(raw_store) {
                         Ok(proof) => {
                             *shard_zero_dirty = false;
+                            let committed_at_ms = now_ms();
                             for cid in pending_durable_gc.drain(..) {
-                                pending_gc.enqueue_after_snapshot(cid, now, &proof);
+                                pending_gc.enqueue_after_snapshot(cid, committed_at_ms, &proof);
                             }
                         }
                         Err(e) => {
@@ -1047,6 +1047,28 @@ pub(super) fn process_bg_job(
                 0,
                 "bg shard flush recorded",
             );
+            if *shard_zero_dirty && shard_zero.leader_lease_epoch().is_some() {
+                match shard_zero.save_snapshot_with_proof(raw_store) {
+                    Ok(proof) => {
+                        *shard_zero_dirty = false;
+                        let committed_at_ms = now_ms();
+                        for cid in pending_durable_gc.drain(..) {
+                            pending_gc.enqueue_after_snapshot(cid, committed_at_ms, &proof);
+                        }
+                    }
+                    Err(e) => {
+                        logger.warn(
+                            ts_us,
+                            TAG_SEAL,
+                            0,
+                            shard_id,
+                            ErrorCode::IoError as i64,
+                            0,
+                            &format!("bg flush save_snapshot_with_proof failed: {e}"),
+                        );
+                    }
+                }
+            }
             if !*shard_zero_dirty {
                 drain_gc_with_pins(pending_gc, store, temp_pins, pins_dirty, logger, ts_us);
             }

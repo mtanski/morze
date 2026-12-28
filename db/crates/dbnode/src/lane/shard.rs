@@ -239,6 +239,8 @@ pub(super) fn sync_table_bindings(shard: &mut ShardState) -> Result<(), String> 
                     let has_rowid = !contains_ascii_ci(&meta.normalized_ddl, b"without rowid");
                     let mut binding = meta.to_binding(&[], has_rowid);
                     binding.is_index = true;
+                    // Secondary index keys use the index's own IndexInfo specs, not the base table's PK specs.
+                    binding.key_specs.clear();
                     // Keep index table_id disjoint from Inlined table IDs (1..0x7FFF) in CF 0.
                     let idx_id = u16::try_from(root_page).unwrap_or(meta.table_id);
                     binding.table_id = 0x8000 | (idx_id & 0x7FFF);

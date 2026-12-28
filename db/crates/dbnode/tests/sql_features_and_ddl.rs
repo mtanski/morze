@@ -682,6 +682,8 @@ fn mdbc_v2_dedupe_ring_rehydrates_across_reopen() {
     let dir = unique_temp_dir("morzedb_p4_dedupe_rehydrate");
     let store = Arc::new(InMemoryClusterStore::new());
     let s0 = ShardZero::new().with_node_id(1);
+    s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 1);
+    s0.ensure_shard(2, 1, 1, "127.0.0.1:9400", 1);
     let lease = Arc::new(LeaseStatus::new(1, now_ms() + 60_000, true));
     let mut cfg = test_cfg(dir.clone());
     cfg.lanes = 1;
@@ -853,6 +855,8 @@ fn exec_batch_and_tx_commit_preserve_exact_variant_after_reopen() {
     let dir = unique_temp_dir("morzedb_p4_exact_dedupe_variants");
     let store = Arc::new(InMemoryClusterStore::new());
     let s0 = ShardZero::new().with_node_id(1);
+    s0.ensure_shard(1, 1, 1, "127.0.0.1:9400", 1);
+    s0.ensure_shard(2, 1, 1, "127.0.0.1:9400", 1);
     let lease = Arc::new(LeaseStatus::new(1, now_ms() + 60_000, true));
     let mut cfg = test_cfg(dir.clone());
     cfg.lanes = 1;
