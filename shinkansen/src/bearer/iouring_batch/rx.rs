@@ -366,7 +366,9 @@ impl BatchIoUring {
     pub fn wait_for_completion(&mut self, cap_us: u64) -> io::Result<usize> {
         self.coalesce_wait = true;
         self.tx_unsent = 0;
-        self.ring.wait_at(1, cap_us, enters::BEARER_WAIT)
+        let res = self.ring.wait_at(1, cap_us, enters::BEARER_WAIT);
+        self.coalesce_wait = false;
+        res
     }
 
     /// Reap the CQ once without serving receives.

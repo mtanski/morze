@@ -22,6 +22,7 @@ const DROP_CANCEL_DEADLINE: Duration = Duration::from_secs(1);
 const DROP_CANCEL_MAX_ATTEMPTS: u32 = 1024;
 const DROP_EMPTY_WAIT_LIMIT: u32 = 20;
 const DROP_WAIT_TIMEOUT_US: u64 = 50_000;
+const ACCEPT_EMFILE_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokenKind {
@@ -41,6 +42,7 @@ struct ListenerSlot {
     accept_token: Option<u64>,
     accept_pending: bool,
     accept_cancel_queued: bool,
+    accept_backoff_until: Option<Instant>,
     closing: bool,
 }
 
@@ -247,6 +249,7 @@ impl TcpStreamDriver {
                 accept_token: None,
                 accept_pending: true,
                 accept_cancel_queued: false,
+                accept_backoff_until: None,
                 closing: false,
             },
         );
@@ -537,7 +540,10 @@ impl TcpStreamDriver {
                 }
                 let fd = slot.raw_fd;
                 let tok = self.alloc_token();
-                if self.tcp.queue_recv(fd, ptr, len, tok) {
+                let queued = unsafe { self.tcp.queue_recv(fd, ptr, len, tok) }
+                    || (self.flush_sq_once()
+                        && unsafe { self.tcp.queue_recv(fd, ptr, len, tok) });
+                if queued {
                     self.tokens.insert(tok, TokenKind::RawOp(conn));
                     let slot = self.conns.get_mut(&conn).expect("conn exists");
                     slot.raw_token = Some(tok);
@@ -566,7 +572,10 @@ impl TcpStreamDriver {
                 }
                 let fd = slot.raw_fd;
                 let tok = self.alloc_token();
-                if self.tcp.queue_send(fd, ptr, len, tok) {
+                let queued = unsafe { self.tcp.queue_send(fd, ptr, len, tok) }
+                    || (self.flush_sq_once()
+                        && unsafe { self.tcp.queue_send(fd, ptr, len, tok) });
+                if queued {
                     self.tokens.insert(tok, TokenKind::RawOp(conn));
                     let slot = self.conns.get_mut(&conn).expect("conn exists");
                     slot.raw_token = Some(tok);
@@ -913,6 +922,7 @@ impl TcpStreamDriver {
                                 err: slot.close_err.take(),
                             });
                         }
+                        self.clear_accept_backoff();
                     }
                 }
             }
@@ -970,8 +980,17 @@ impl TcpStreamDriver {
             });
         }
 
+        if result == -libc::EMFILE || result == -libc::ENFILE {
+            if let Some(l) = self.listeners.get_mut(&lid) {
+                l.accept_pending = true;
+                l.accept_backoff_until = Some(Instant::now() + ACCEPT_EMFILE_BACKOFF);
+            }
+            return;
+        }
+
         if let Some(l) = self.listeners.get_mut(&lid) {
             l.accept_pending = true;
+            l.accept_backoff_until = None;
         }
         self.try_arm_listener(lid);
     }
@@ -1119,9 +1138,18 @@ impl TcpStreamDriver {
 
         // 2. Listener accepts and pending cancels for closing listeners.
         self.listener_ids_scratch.clear();
+        let mut now: Option<Instant> = None;
         for (&id, l) in &self.listeners {
             let needs_cancel = l.closing && l.accept_token.is_some() && !l.accept_cancel_queued;
-            if needs_cancel || (!l.closing && l.accept_pending && l.accept_token.is_none()) {
+            let ready_to_arm = if !l.closing && l.accept_pending && l.accept_token.is_none() {
+                match l.accept_backoff_until {
+                    None => true,
+                    Some(until) => *now.get_or_insert_with(Instant::now) >= until,
+                }
+            } else {
+                false
+            };
+            if needs_cancel || ready_to_arm {
                 self.listener_ids_scratch.push(id);
             }
         }
@@ -1242,11 +1270,18 @@ impl TcpStreamDriver {
 
     fn try_arm_listener(&mut self, lid: TcpListenerId) {
         let raw_fd = {
-            let Some(slot) = self.listeners.get(&lid) else {
+            let Some(slot) = self.listeners.get_mut(&lid) else {
                 return;
             };
             if slot.closing || slot.accept_token.is_some() {
                 return;
+            }
+            if let Some(until) = slot.accept_backoff_until {
+                if Instant::now() < until {
+                    slot.accept_pending = true;
+                    return;
+                }
+                slot.accept_backoff_until = None;
             }
             slot.fd.as_raw_fd()
         };
@@ -1259,6 +1294,19 @@ impl TcpStreamDriver {
             }
         } else if let Some(slot) = self.listeners.get_mut(&lid) {
             slot.accept_pending = true;
+        }
+    }
+
+    #[inline]
+    fn flush_sq_once(&self) -> bool {
+        self.tcp.ring().queued() && self.tcp.ring().submit().is_ok()
+    }
+
+    fn clear_accept_backoff(&mut self) {
+        for slot in self.listeners.values_mut() {
+            if !slot.closing && slot.accept_backoff_until.is_some() {
+                slot.accept_backoff_until = None;
+            }
         }
     }
 
@@ -1477,4 +1525,124 @@ fn set_tcp_nodelay(fd: RawFd) {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    fn tcp_socketpair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "socketpair failed: {}", io::Error::last_os_error());
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn submit_raw_op_flushes_sq_full_and_retries() {
+        let mut driver = TcpStreamDriver::new(2, 16).expect("driver");
+        let (a, _b) = tcp_socketpair();
+        let conn = driver.attach_fd(
+            a,
+            ConnConfig {
+                recv_buf_len: 1024,
+                owner: TcpOwnerTag(1),
+            },
+        );
+
+        // Fill the 2-entry SQ with NOPs so the next push hits SQ-full.
+        let ring = driver.ring().clone();
+        assert!(ring.push(io_uring::opcode::Nop::new().build().user_data(1)));
+        assert!(ring.push(io_uring::opcode::Nop::new().build().user_data(2)));
+        assert_eq!(ring.sq_len(), 2);
+
+        let payload = Box::new(*b"hi");
+        let ok = unsafe {
+            driver.submit_raw_op(
+                conn,
+                TcpStreamOp::Send {
+                    ptr: payload.as_ptr(),
+                    len: payload.len() as u32,
+                },
+            )
+        };
+        assert!(ok, "submit_raw_op should flush SQ-full and retry instead of closing conn");
+        assert!(
+            driver.conns.get(&conn).is_some_and(|c| !c.closing),
+            "connection must not be marked closing after SQ-full flush retry"
+        );
+        let _ = ring.submit();
+        let mut events = Vec::new();
+        for _ in 0..10 {
+            let _ = driver.wait_once(10_000);
+            driver.poll_into(&mut events);
+            if events.iter().any(|e| matches!(e, TcpEvent::RawOpDone { conn: c, .. } if *c == conn))
+            {
+                break;
+            }
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TcpEvent::RawOpDone { conn: c, result: 2, .. } if *c == conn
+            )),
+            "expected RawOpDone(2), got {events:?}"
+        );
+    }
+
+    #[test]
+    fn accept_emfile_backs_off_until_conn_closes() {
+        let mut driver = TcpStreamDriver::new(16, 64).expect("driver");
+        let lid = driver
+            .bind_reuseport(
+                "127.0.0.1:0".parse().unwrap(),
+                16,
+                ListenerConfig {
+                    accepted_recv_buf_len: 1024,
+                    tcp_nodelay: true,
+                    owner: TcpOwnerTag(1),
+                },
+            )
+            .expect("bind");
+        // Clear the armed accept token to simulate its CQE arriving with EMFILE.
+        driver.listeners.get_mut(&lid).unwrap().accept_token = None;
+        let mut events = Vec::new();
+        driver.on_accept(lid, -libc::EMFILE, &mut events);
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                TcpEvent::AcceptError { listener, errno, .. }
+                    if *listener == lid && *errno == libc::EMFILE
+            )),
+            "expected AcceptError(EMFILE), got {events:?}"
+        );
+        let slot = driver.listeners.get(&lid).unwrap();
+        assert!(slot.accept_pending);
+        assert!(slot.accept_token.is_none(), "EMFILE must not immediately re-arm");
+        assert!(slot.accept_backoff_until.is_some());
+
+        // Polling while backed off must not spin/re-arm.
+        driver.poll_into(&mut events);
+        assert!(
+            driver.listeners.get(&lid).unwrap().accept_token.is_none(),
+            "listener must stay disarmed during EMFILE backoff"
+        );
+
+        // Clearing backoff (e.g. on connection close) allows immediate re-arm.
+        driver.clear_accept_backoff();
+        driver.retry_pending_ops();
+        assert!(
+            driver.listeners.get(&lid).unwrap().accept_token.is_some(),
+            "listener should re-arm after backoff is cleared"
+        );
+    }
 }

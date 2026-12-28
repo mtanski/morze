@@ -385,6 +385,7 @@ impl<B: Bearer> Session<B> {
                 // The chunk goes to the caller by value; nothing is kept
                 // here (design.md, N8).
                 recv.delivered_to = seq;
+                recv.prune_delivered();
                 // Progress clock for the silence report.
                 recv.last_progress_ms = now_ms;
                 // Finish only when the LAST *message* is delivered, never

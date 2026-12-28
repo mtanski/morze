@@ -716,3 +716,35 @@ fn two_shared_ring_bearers_reap_preserves_sibling_rx_flags() {
     assert_eq!(&buf[..n], payload);
     assert_eq!(peer, src);
 }
+
+#[test]
+fn wait_for_completion_clears_coalesce_wait() {
+    let mut bearer = BatchIoUring::bind("127.0.0.1:0".parse().unwrap(), 4096).unwrap();
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = sink.local_addr().unwrap();
+    bearer.arm_receive_on_owner().unwrap();
+    bearer.coalesce_wait = true;
+
+    bearer.wait_for_completion(1_000).unwrap();
+    assert!(
+        !bearer.coalesce_wait,
+        "wait_for_completion must clear coalesce_wait after returning"
+    );
+
+    let header = [0u8; 32];
+    let body = bytes::Bytes::from(vec![0x5au8; 64]);
+    assert_eq!(
+        bearer
+            .send_gathers_gso(&peer, &[(&header, body)])
+            .unwrap(),
+        1
+    );
+    assert_eq!(bearer.tx_unsent, 1);
+    bearer.submit_tx().unwrap();
+    assert_eq!(
+        bearer.shared_ring().sq_len(),
+        0,
+        "subsequent small-batch submit_tx must not be suppressed"
+    );
+    assert_eq!(bearer.tx_unsent, 0);
+}

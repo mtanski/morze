@@ -122,17 +122,16 @@ impl<B: Bearer> Session<B> {
                 recv.note_report_sent(&reports);
                 self.send_report(request_id, reports);
                 recv.reported_at_ms = Some(now_ms);
-                // The FIRST grant may have been lost: with nothing
-                // ever delivered, the server's frontier is zero and
-                // no REPORT can fix that (reports only name pieces).
-                // Re-send the cumulative grant range (idempotent
-                // server-side: grant_to takes the max) on every
-                // repair tick while the head stays unheard from the
-                // start. (Mid-stream unheard heads are piece loss,
-                // which REPORT repair already covers.)
-                if granted_total > 0 && delivered_to == 0 {
-                    let mut first = 1u32;
-                    let mut remaining = granted_total;
+                // An initial or mid-stream GRANT may have been lost: with
+                // nothing heard for the head unit while granted units
+                // remain undelivered, no REPORT can unblock the server
+                // (reports only name sent pieces). Re-send the active
+                // grant range (idempotent server-side: grant_to and
+                // release_to take the max) on every repair tick while
+                // the head stays unheard.
+                if granted_total > delivered_to {
+                    let mut first = delivered_to + 1;
+                    let mut remaining = granted_total - delivered_to;
                     while remaining > 0 {
                         let n = remaining.min(1024) as u16;
                         self.send_grant(request_id, first, n, delivered_to);

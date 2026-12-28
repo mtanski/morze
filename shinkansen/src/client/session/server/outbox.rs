@@ -586,8 +586,17 @@ impl<B: Bearer> Session<B> {
         // was freed; only then is there nothing to re-send.
         if let Some(mut outbox) = self.outbox.remove(key) {
             let start = outbox.index.partition_point(|(u, _, _)| *u <= r);
+            // Bounded PTO probe: re-send at most the oldest unacked unit
+            // instead of blasting the entire unacked window.
+            let mut probe_unit: Option<u32> = None;
             for i in start..outbox.next_to_send {
                 if outbox.cached[i].is_some() {
+                    let unit = outbox.index[i].0;
+                    match probe_unit {
+                        None => probe_unit = Some(unit),
+                        Some(u) if u != unit => break,
+                        Some(_) => {}
+                    }
                     self.resend_piece(&mut outbox, i, now_ms);
                 }
             }

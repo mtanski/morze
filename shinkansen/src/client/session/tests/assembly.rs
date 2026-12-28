@@ -438,3 +438,121 @@ fn regrant_stays_capped_at_effective_len_under_100pct_pressure() {
     assert_eq!(client.receiving.get(&request_id).unwrap().granted_units, 9);
     assert_eq!(client.grants_sent, 1);
 }
+
+#[test]
+fn mid_stream_lost_grant_retransmits_grant_on_repair_tick() {
+    use crate::client::session::stream_types::StreamReceive;
+    use crate::client::session::UNIT_REPAIR_AFTER_MS;
+
+    let mut client = Session::client(NullBearer, Budget::new(64, 65536), 1u32);
+    client.handshake = HandshakeState::Established;
+    client.id = 1;
+
+    let request_id = 55u64;
+    let mut recv = StreamReceive::new(Default::default());
+    recv.delivered_to = 4;
+    recv.granted_units = 10;
+    recv.grant_len = 6;
+    recv.last_progress_ms = 100;
+
+    client.check_incomplete_units(request_id, &mut recv, 100 + UNIT_REPAIR_AFTER_MS);
+    assert_eq!(client.reports_sent, 1, "report sent for silent head unit");
+    assert_eq!(
+        client.grants_sent, 1,
+        "mid-stream silent head with remaining granted units must retransmit GRANT"
+    );
+}
+
+#[test]
+fn resume_stream_bounds_resend_to_oldest_unacked_unit() {
+    use crate::client::session::stream_types::CachedPiece;
+    use crate::client::session::StreamOutbox;
+    use crate::rpc::dispatch::Reply;
+
+    let mut server = Session::server(NullBearer, Budget::new(64, 65536));
+    let peer = 9u32;
+    let request_id = 77u64;
+    let key = (peer, request_id);
+    let frame_bytes = 63 * 1024;
+    let mut ob = StreamOutbox::new_finite(
+        peer,
+        0,
+        0,
+        vec![
+            Reply::chunk(vec![1u8; 64]),
+            Reply::chunk(vec![2u8; 64]),
+            Reply::chunk(vec![3u8; 64]),
+        ],
+        10,
+        Vec::new(),
+        frame_bytes,
+    );
+    let cached = || {
+        Some(CachedPiece {
+            header: [0u8; 64],
+            header_len: 32,
+            body: bytes::Bytes::from_static(b"x"),
+        })
+    };
+    for _ in 0..3 {
+        let p = ob.next_sendable(ob.granted_units()).expect("piece");
+        let n = p.body.len();
+        ob.record_sent(1, cached(), 96, 0, n);
+    }
+    server.outbox.insert(key, ob);
+    let sent_before = server.sent;
+    server.resume_stream(&key, 0, 100);
+    assert_eq!(
+        server.sent - sent_before,
+        1,
+        "resume_stream must probe only the oldest unacked unit"
+    );
+}
+
+#[test]
+fn assembly_cap_skips_scan_on_existing_assembly_continuation() {
+    use crate::rpc::request::RequestHeader;
+
+    let mut server = Session::server(NullBearer, Budget::new(64, 4096));
+    server.set_limits(crate::config::Limits {
+        assembly_bytes_per_peer: 1_000,
+        ..Default::default()
+    });
+    // Manually seed two existing assemblies exceeding the cap.
+    let mut a1 = RequestAssembly::new(100);
+    a1.header = Some(RequestHeader {
+        op: 0x21,
+        flags: 0,
+        tenant: 0,
+        epoch: 0,
+        request_id: 1,
+        deadline_ms: 0,
+        length: 2_000,
+        digest: [0u8; 16],
+    });
+    a1.total = Some(2_000);
+    a1.insert_segment(0, bytes::Bytes::from(vec![0u8; 600]));
+    server.assembling.insert((7u32, 1), a1);
+
+    let mut a2 = RequestAssembly::new(200);
+    a2.insert_segment(0, bytes::Bytes::from(vec![0u8; 600]));
+    server.assembling.insert((7u32, 2), a2);
+
+    // Continuation on existing assembly 1 must NOT trigger enforce_assembly_cap.
+    let mut events = Vec::new();
+    let _ = server.assembly_continuation(
+        600,
+        1,
+        12,
+        &7u32,
+        250,
+        &mut events,
+        None,
+        Some(bytes::Bytes::from_static(b"abcd")),
+    );
+    assert_eq!(
+        server.assembling.len(),
+        2,
+        "existing assembly continuation must not run enforce_assembly_cap"
+    );
+}

@@ -300,8 +300,8 @@ impl<B: Bearer> Session<B> {
         // borrows the map (peer_key_cached mutates its cache).
         let pk = self.peer_key_cached(source);
         let known_id = self.dedup.seen(pk, request_id);
+        let mut inserted = false;
         let (complete, oversize, dup_bitmap, owned_back) = {
-            let mut inserted = false;
             let a = self.assembling.entry(key.clone()).or_insert_with(|| {
                 inserted = true;
                 RequestAssembly::new(now_ms)
@@ -358,7 +358,7 @@ impl<B: Bearer> Session<B> {
         }
         if complete {
             self.assembly_complete(source.clone(), request_id, now_ms, events);
-        } else {
+        } else if inserted {
             self.enforce_assembly_cap(source, now_ms, events);
         }
         owned_back
@@ -394,8 +394,8 @@ impl<B: Bearer> Session<B> {
         // total): one unit's bytes at this peer's negotiated frame
         // size. Computed before the assembly entry borrows the map.
         let interim_unit_limit = self.link_for(source).unit_bytes();
+        let mut inserted = false;
         let (complete, oversize, owned_back) = {
-            let mut inserted = false;
             let a = self.assembling.entry(key.clone()).or_insert_with(|| {
                 inserted = true;
                 RequestAssembly::new(now_ms)
@@ -432,7 +432,7 @@ impl<B: Bearer> Session<B> {
         // fragments it holds.
         if complete {
             self.assembly_complete(source.clone(), rid, now_ms, events);
-        } else {
+        } else if inserted {
             self.enforce_assembly_cap(source, now_ms, events);
         }
         owned_back

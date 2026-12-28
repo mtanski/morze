@@ -418,7 +418,11 @@ pub(crate) struct StreamReceive {
     /// retransmission a gap-fill surfaces messages from earlier
     /// datagrams; their labels come from here, never from the current
     /// datagram (protocol.md, section 8.4).
-    pub(crate) labels: Vec<(u8, u16)>,
+    pub(crate) labels: std::collections::VecDeque<(u8, u16)>,
+    /// Sequence number corresponding to `labels[0]`.
+    pub(crate) labels_base: u32,
+    /// Highest unit pruned from `units` (<= `min(delivered_to, reported_to)`).
+    pub(crate) pruned_to: u32,
     /// The message seq carrying LAST, recorded when its datagram
     /// arrives. The stream finishes when this seq is *delivered*, not
     /// when the datagram lands.
@@ -484,7 +488,9 @@ impl StreamReceive {
         Self {
             stream: Stream::new(1),
             delivered_to: 0,
-            labels: Vec::new(),
+            labels: std::collections::VecDeque::new(),
+            labels_base: 1,
+            pruned_to: 0,
             last_seq: None,
             granted_units: 0,
             grant_len: 0,
@@ -529,14 +535,36 @@ impl StreamReceive {
             }
             v += 1;
         }
+        self.prune_delivered();
         reports
     }
 
+    /// Prune delivered labels and units that are both delivered and reported,
+    /// keeping per-stream memory bounded by the active window instead of
+    /// retaining every unit until stream completion.
+    pub(crate) fn prune_delivered(&mut self) {
+        while self.labels_base <= self.delivered_to {
+            if self.labels.pop_front().is_none() {
+                self.labels_base = self.delivered_to + 1;
+                break;
+            }
+            self.labels_base += 1;
+        }
+        let target = self.delivered_to.min(self.reported_to);
+        if target > self.pruned_to {
+            for u in (self.pruned_to + 1)..=target {
+                self.units.remove(&u);
+            }
+            self.pruned_to = target;
+        }
+    }
+
     pub(crate) fn label(&self, seq: u32) -> (u8, u16) {
-        self.labels
-            .get(seq as usize - 1)
-            .copied()
-            .unwrap_or((0, 0))
+        if seq < self.labels_base {
+            return (0, 0);
+        }
+        let idx = (seq - self.labels_base) as usize;
+        self.labels.get(idx).copied().unwrap_or((0, 0))
     }
 
     /// A REPORT just left carrying these (unit, bitmap) pairs (REVIEW.md
@@ -560,7 +588,10 @@ impl StreamReceive {
     }
 
     pub(crate) fn set_label(&mut self, seq: u32, status: u8, code: u16) {
-        let idx = seq as usize - 1;
+        if seq < self.labels_base {
+            return;
+        }
+        let idx = (seq - self.labels_base) as usize;
         if idx >= self.labels.len() {
             self.labels.resize(idx + 1, (0, 0));
         }
@@ -877,5 +908,36 @@ mod tests {
         assert_eq!(st.step_bitmap(f) & 1, 0);
         let st = unit(Some(UNIT_BYTES), &[0, 1]);
         assert_eq!(st.step_bitmap(f) & 1, 1);
+    }
+
+    #[test]
+    fn stream_receive_prunes_delivered_labels_and_reported_units() {
+        let f = 1408;
+        let mut recv = StreamReceive::new(Default::default());
+        for seq in 1..=10u32 {
+            recv.set_label(seq, seq as u8, seq as u16 * 10);
+            recv.units.insert(seq, unit(Some(100), &[0]));
+        }
+        assert_eq!(recv.labels.len(), 10);
+        assert_eq!(recv.units.len(), 10);
+
+        // Deliver 1..=6 without reporting yet: labels shrink, units wait for report.
+        recv.delivered_to = 6;
+        recv.prune_delivered();
+        assert_eq!(recv.labels_base, 7);
+        assert_eq!(recv.labels.len(), 4);
+        assert_eq!(recv.label(7), (7, 70));
+        assert_eq!(recv.label(10), (10, 100));
+        assert_eq!(recv.units.len(), 10, "unreported units retained until reported");
+
+        // Reporting advances reported_to and prunes delivered+reported units.
+        let reports = recv.unreported_bitmaps(f);
+        assert_eq!(reports.len(), 10);
+        assert_eq!(recv.reported_to, 10);
+        assert_eq!(recv.pruned_to, 6);
+        assert_eq!(recv.units.len(), 4, "delivered+reported units pruned");
+        assert!(!recv.units.contains_key(&6));
+        assert!(recv.units.contains_key(&7));
+        assert!(recv.units.contains_key(&10));
     }
 }
