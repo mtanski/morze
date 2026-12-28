@@ -344,7 +344,9 @@ pub fn unpack_stripe(raw: &[u8]) -> Result<Vec<Vec<u8>>, EcError> {
     let mut offset = 0usize;
     while offset < raw.len() {
         let hdr = parse_shard_header(&raw[offset..])?;
-        let shard_len = MZEC_HEADER_LEN + hdr.payload_len()?;
+        let shard_len = MZEC_HEADER_LEN
+            .checked_add(hdr.payload_len()?)
+            .ok_or(EcError::BadHeader("packed shard length overflow"))?;
         let end = offset
             .checked_add(shard_len)
             .ok_or(EcError::BadHeader("packed shard length overflow"))?;
@@ -501,4 +503,26 @@ pub fn stripe_range_shard_spans(
         cur += take as u64;
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_stripe_rejects_payload_len_overflow() {
+        let hdr = ShardHeader {
+            version: MZEC_VERSION,
+            shard_idx: 0,
+            k: 4,
+            m: 2,
+            orig_len: u64::MAX,
+        };
+        let mut raw = hdr.to_bytes().to_vec();
+        // Force payload_len() to overflow MZEC_HEADER_LEN + payload_len if unchecked,
+        // or return BadHeader without panicking.
+        raw.extend_from_slice(&[0u8; 8]);
+        let res = unpack_stripe(&raw);
+        assert!(res.is_err(), "overflowing/truncated shard must fail cleanly");
+    }
 }

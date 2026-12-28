@@ -1080,3 +1080,120 @@ fn overlaps_range_bound_returns_false_for_empty_other_or_self() {
     assert!(empty_self.is_empty_effective_range());
     assert!(!empty_self.overlaps_range_bound(b"a", b"z", false));
 }
+
+#[test]
+fn build_compaction_cf_assigns_distinct_chunk_ids_per_output_sst() {
+    let cfg = LsmConfig {
+        block_size: 1024,
+        target_sst_bytes: 1024,
+        l0_compaction_trigger: 2,
+        bits_per_key: 10,
+        ..LsmConfig::default()
+    };
+    let mut store = ChunkStore::new();
+    let mut engine = LsmEngine::open(cfg, LsmManifest::new(4));
+
+    let mut lsn = 1u64;
+    for round in 0..2u32 {
+        for i in 0..20u32 {
+            let k = format!("k{round:02}_{i:04}").into_bytes();
+            let v = vec![b'v'; 256];
+            engine.put(k, v, lsn);
+            lsn += 1;
+        }
+        store.flush_cf(&mut engine, 0, lsn).expect("flush");
+    }
+
+    let job = engine.pick_compaction_cf(0).expect("compaction job");
+    let mut inputs = HashMap::new();
+    for m in &job.input_ssts {
+        inputs.insert(m.sst_id, store.chunks.get(&m.sst_id).unwrap().clone());
+    }
+    let start_chunk_id = 0x1_0000_0000_0000_0000u128 + 10;
+    let res = engine
+        .build_compaction_cf(0, &job, &inputs, start_chunk_id)
+        .expect("multi-SST compaction");
+    assert!(
+        res.new_ssts.len() >= 2,
+        "expected multiple output SSTs, got {}",
+        res.new_ssts.len()
+    );
+    let mut seen_chunks = std::collections::BTreeSet::new();
+    for (idx, (meta, _)) in res.new_ssts.iter().enumerate() {
+        let cid = meta.chunk_id_128();
+        assert_eq!(cid, start_chunk_id + idx as u128);
+        assert!(
+            seen_chunks.insert(cid),
+            "duplicate chunk_id {cid:#x} in compaction output"
+        );
+    }
+}
+
+#[test]
+fn commit_compaction_cf_preserves_concurrent_flush_and_pending_cf_drops() {
+    let cfg = LsmConfig {
+        block_size: 1024,
+        l0_compaction_trigger: 2,
+        bits_per_key: 10,
+        ..LsmConfig::default()
+    };
+    let mut store = ChunkStore::new();
+    let mut engine = LsmEngine::open(cfg, LsmManifest::new(4));
+
+    // Seed two L0 SSTs in CF 0 so compaction can run.
+    for round in 0..2u32 {
+        engine.put(
+            format!("base_{round}").into_bytes(),
+            b"val".to_vec(),
+            (round + 1) as u64,
+        );
+        store
+            .flush_cf(&mut engine, 0, (round + 1) as u64)
+            .expect("flush");
+    }
+
+    // Seed an SST in CF 7.
+    engine.put_cf(7, b"cf7_k".to_vec(), b"cf7_v".to_vec(), 3);
+    store.flush_cf(&mut engine, 7, 3).expect("cf7 flush");
+
+    // Stage compaction for CF 0 (snapshot includes CF 7 and only the first 2 CF 0 SSTs).
+    let job = engine.pick_compaction_cf(0).expect("job");
+    let mut inputs = HashMap::new();
+    for m in &job.input_ssts {
+        inputs.insert(m.sst_id, store.chunks.get(&m.sst_id).unwrap().clone());
+    }
+    let res = engine
+        .build_compaction_cf(0, &job, &inputs, store.next_chunk_id)
+        .expect("build compaction");
+    store.next_chunk_id += res.new_ssts.len() as u128;
+
+    // Concurrent flush into CF 0 after compaction was staged.
+    engine.put(b"concurrent".to_vec(), b"keep_me".to_vec(), 4);
+    let conc_meta = store.flush_cf(&mut engine, 0, 4).expect("concurrent flush");
+    let conc_id = conc_meta.sst_id;
+
+    // Concurrent uncommitted drop of CF 7.
+    let dropped = engine.drop_cf(7);
+    assert_eq!(dropped.len(), 1);
+
+    // Commit compaction: must keep `conc_id` and must NOT resurrect CF 7.
+    engine.commit_compaction_cf(0, res.new_manifest, &res.obsolete_ssts);
+    assert!(
+        engine.manifest().find_sst(conc_id).is_some(),
+        "concurrently flushed SST must survive commit_compaction_cf"
+    );
+    assert!(
+        engine.manifest().extra_cfs.get(&7).is_none(),
+        "pending dropped CF 7 must not be resurrected by commit_compaction_cf"
+    );
+    assert_eq!(engine.manifest().wal_checkpoint_lsn, 4);
+}
+
+#[test]
+fn on_block_loaded_rejects_unknown_sst_id() {
+    let mut engine = LsmEngine::open(LsmConfig::default(), LsmManifest::new(4));
+    let err = engine
+        .on_block_loaded(999_999, 0, &[0u8; 32])
+        .expect_err("unknown sst_id must return UnknownSst");
+    assert!(matches!(err, morze_lsm::LsmError::UnknownSst(999_999)));
+}

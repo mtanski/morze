@@ -372,12 +372,6 @@ impl EcCodec for UniformCauchyLrcCodec {
         if target_shard >= self.n || available.len() != self.n {
             return None;
         }
-        if available[target_shard] {
-            return Some(RepairPlan {
-                target_shard,
-                helper_shards: vec![target_shard],
-            });
-        }
         // Fast pure-XOR local repair path (works for data, global parity, AND local parity).
         let group = self.local_group_of(target_shard);
         let mut helpers = Vec::with_capacity(group.len().saturating_sub(1));
@@ -398,8 +392,10 @@ impl EcCodec for UniformCauchyLrcCodec {
                 helper_shards: helpers,
             });
         }
-        // Global fallback: pick k linearly independent surviving shards.
-        let (chosen, _) = self.select_independent_rows(available)?;
+        // Global fallback: pick k linearly independent surviving shards excluding target.
+        let mut masked = available.to_vec();
+        masked[target_shard] = false;
+        let (chosen, _) = self.select_independent_rows(&masked)?;
         Some(RepairPlan {
             target_shard,
             helper_shards: chosen,
@@ -482,9 +478,13 @@ impl EcCodec for UniformCauchyLrcCodec {
         let available: Vec<bool> = shards.iter().map(Option::is_some).collect();
         let (chosen, sub) = self.select_independent_rows(&available).ok_or_else(|| {
             let avail_cnt = available.iter().filter(|&&b| b).count();
-            EcError::TooFewShards {
-                required: self.k,
-                available: avail_cnt,
+            if avail_cnt >= self.k {
+                EcError::SingularMatrix
+            } else {
+                EcError::TooFewShards {
+                    required: self.k,
+                    available: avail_cnt,
+                }
             }
         })?;
         let sub_inv = invert_matrix(&sub, self.k)?;
@@ -701,5 +701,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ulrc_plan_repair_excludes_target_and_reconstruct_reports_singular_matrix() {
+        let codec = UniformCauchyLrcCodec::new(4, 2, 1).expect("4:2:1 codec");
+        // Even when target shard is marked available, plan_repair must exclude it.
+        let all_avail = vec![true; codec.total_shards()];
+        for target in 0..codec.total_shards() {
+            let plan = codec.plan_repair(target, &all_avail).expect("plan");
+            assert!(
+                !plan.helper_shards.contains(&target),
+                "target {target} must not appear in helper_shards {:?}",
+                plan.helper_shards
+            );
+        }
+
+        // Also test global fallback when target is available and local group is degraded.
+        let mut avail = vec![true; codec.total_shards()];
+        avail[1] = false;
+        let plan = codec.plan_repair(0, &avail).expect("global fallback plan");
+        assert!(!plan.helper_shards.contains(&0));
     }
 }

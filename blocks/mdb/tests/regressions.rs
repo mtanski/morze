@@ -1009,3 +1009,75 @@ fn leaf_split_boundary_4073_4074_bytes_prepares_cow_flush_cleanly() {
         assert!(matches!(mdb.get(b"c"), GetResult::Hit(Some(v)) if v.len() == val_len));
     }
 }
+
+#[test]
+fn internal_split_boundary_uses_6_byte_overhead_and_flushes_cleanly() {
+    // Fill an internal root node just below PAGE_BODY_CAPACITY (4072) and force
+    // another child split with a key whose +6 overhead crosses 4072 while +2 would not.
+    let layout = ShardLayout::from_region(2 * 1024 * 1024, 128 * 1024).unwrap();
+    let mut mdb = Mdb::new(layout, 256);
+
+    // Insert enough distinct keys with large values to trigger many leaf splits
+    // and push the internal root node across the +6 vs +2 boundary.
+    let mut expected = Vec::new();
+    for i in 0..180u32 {
+        let mut k = format!("k{i:03}_").into_bytes();
+        k.extend(std::iter::repeat_n(b'x', 200));
+        let v = vec![(i & 0xff) as u8; 1800];
+        mdb.put(&k, &v).unwrap();
+        expected.push((k, v));
+    }
+
+    let cf = mdb
+        .prepare_cow_flush()
+        .expect("prepare_cow_flush must not overflow internal page");
+    assert!(cf.is_some());
+    let cf = cf.unwrap();
+    mdb.complete_cow_flush(cf.new_checkpoint_seq);
+
+    for (k, v) in &expected {
+        assert_eq!(mdb.get(k), GetResult::Hit(Some(v.clone())));
+    }
+}
+
+#[test]
+fn split_storage_full_does_not_orphan_child_split() {
+    // Build a 2-level tree in a tight region with limited pages. When a leaf split
+    // triggers a parent/root split that hits StorageFull, uncommitted pages must be
+    // rolled back cleanly with no orphaned child split.
+    let page_count = 6u64;
+    let region_len = (2 + 2 + page_count) * PAGE_SIZE as u64;
+    let layout = ShardLayout::from_region(region_len, 2 * PAGE_SIZE as u64).unwrap();
+    let mut mdb = Mdb::new(layout, 64);
+
+    let mut inserted = Vec::new();
+    let mut hit_full = false;
+    let mut before_free = 0usize;
+    for i in 0..40u32 {
+        let k = format!("key_{i:03}").into_bytes();
+        let v = vec![b'a' + (i % 26) as u8; 1800];
+        let snap_free = mdb.free_page_count();
+        match mdb.put(&k, &v) {
+            Ok(()) => {
+                inserted.push((k, v));
+            }
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                hit_full = true;
+                before_free = snap_free;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    assert!(hit_full, "expected StorageFull in tight shard region");
+    assert_eq!(
+        mdb.free_page_count(),
+        before_free,
+        "StorageFull must not leak/orphan uncommitted split pages"
+    );
+    // Every previously inserted key must still be readable and consistent.
+    for (k, v) in &inserted {
+        assert_eq!(mdb.get(k), GetResult::Hit(Some(v.clone())));
+    }
+}

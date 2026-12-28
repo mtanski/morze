@@ -6,7 +6,7 @@
 //! # On-disk shard region layout `[0 .. region_len)`
 //! - `0 .. 4096`: Manifest A (`MZMD`, CRC32)
 //! - `4096 .. 8192`: Manifest B (`MZMD`, CRC32)
-//! - `wal_offset .. wal_offset + wal_len`: 4 KiB-aligned `MZWL` delta WAL ring
+//! - `wal_offset .. wal_offset + wal_len`: 4 KiB-aligned `MDBW` delta WAL ring
 //! - `pages_offset .. region_len`: 4 KiB `MZPG` CoW B+Tree page area
 
 pub mod cache;
@@ -35,6 +35,11 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// Sentinel page ID indicating an empty tree or empty free list.
 pub const EMPTY_PAGE: u32 = u32::MAX;
+
+struct SplitUndo {
+    page_id: u32,
+    prev: Option<(Page, bool, u64)>,
+}
 
 /// Describes the byte geometry of a single shard region on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,8 +527,23 @@ impl Mdb {
             return Ok(());
         }
 
-        if let Some((sep, right_id)) = self.insert_into(self.root_page, key, val, wal_seq)? {
-            let new_root = self.alloc_uncommitted_page()?;
+        let mut undo = Vec::new();
+        let split_res = self.insert_into(self.root_page, key, val, wal_seq, &mut undo);
+        let split = match split_res {
+            Ok(s) => s,
+            Err(e) => {
+                self.rollback_splits(undo);
+                return Err(e);
+            }
+        };
+        if let Some((sep, right_id)) = split {
+            let new_root = match self.alloc_uncommitted_page() {
+                Ok(pid) => pid,
+                Err(e) => {
+                    self.rollback_splits(undo);
+                    return Err(e);
+                }
+            };
             let old_root = self.root_page;
             let page = Page {
                 page_id: new_root,
@@ -540,12 +560,32 @@ impl Mdb {
         Ok(())
     }
 
+    fn rollback_splits(&mut self, mut undo: Vec<SplitUndo>) {
+        while let Some(entry) = undo.pop() {
+            match entry.prev {
+                None => {
+                    self.uncommitted_pages.remove(&entry.page_id);
+                    self.cache.remove(entry.page_id);
+                }
+                Some((page, dirty, oldest_wal_seq)) => {
+                    self.cache.remove(entry.page_id);
+                    if dirty {
+                        self.cache.insert_dirty(page, oldest_wal_seq);
+                    } else {
+                        self.cache.insert_clean(page);
+                    }
+                }
+            }
+        }
+    }
+
     fn insert_into(
         &mut self,
         page_id: u32,
         key: &[u8],
         val: &[u8],
         wal_seq: u64,
+        undo: &mut Vec<SplitUndo>,
     ) -> io::Result<Option<(Vec<u8>, u32)>> {
         // Peek first to decide whether this is a leaf or internal node and locate child.
         let (is_leaf, child_target) = match self.cache.peek(page_id) {
@@ -604,6 +644,12 @@ impl Mdb {
                 self.uncommitted_pages.remove(&right_id);
                 root_check?;
             }
+            if let Some(entry) = self.cache.peek(page_id) {
+                undo.push(SplitUndo {
+                    page_id,
+                    prev: Some((entry.page.clone(), entry.dirty, entry.oldest_wal_seq)),
+                });
+            }
             let (sep_key, right_entries) = {
                 let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
                 let NodeKind::Leaf { entries } = &mut page.kind else {
@@ -627,11 +673,15 @@ impl Mdb {
             };
             self.cache.insert_dirty(right_page, wal_seq);
             self.uncommitted_pages.insert(right_id);
+            undo.push(SplitUndo {
+                page_id: right_id,
+                prev: None,
+            });
             return Ok(Some((sep_key, right_id)));
         }
 
         let (child_idx, child_id) = child_target.unwrap();
-        let split = self.insert_into(child_id, key, val, wal_seq)?;
+        let split = self.insert_into(child_id, key, val, wal_seq, undo)?;
 
         let Some((sep, right_child_id)) = split else {
             // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
@@ -644,7 +694,7 @@ impl Mdb {
             let NodeKind::Internal { keys, .. } = &page.page.kind else {
                 unreachable!()
             };
-            Page::internal_body_bytes(keys) + sep.len() + 2 > PAGE_BODY_CAPACITY
+            Page::internal_body_bytes(keys) + sep.len() + 6 > PAGE_BODY_CAPACITY
                 && keys.len() + 1 >= 2
         };
 
@@ -665,6 +715,14 @@ impl Mdb {
         };
 
         // Always mark ancestors on the mutation path dirty so CoW flushes rewrite them.
+        if needs_split {
+            if let Some(entry) = self.cache.peek(page_id) {
+                undo.push(SplitUndo {
+                    page_id,
+                    prev: Some((entry.page.clone(), entry.dirty, entry.oldest_wal_seq)),
+                });
+            }
+        }
         let split_out = {
             let page = self.cache.get_mut_dirty(page_id, wal_seq).unwrap();
             let NodeKind::Internal { children, keys } = &mut page.kind else {
@@ -694,6 +752,10 @@ impl Mdb {
         };
         self.cache.insert_dirty(right_page, wal_seq);
         self.uncommitted_pages.insert(right_id);
+        undo.push(SplitUndo {
+            page_id: right_id,
+            prev: None,
+        });
 
         Ok(Some((promoted, right_id)))
     }

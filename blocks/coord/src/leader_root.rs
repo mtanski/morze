@@ -97,6 +97,15 @@ impl KvCas for InMemoryKvCas {
 pub trait RootCodec<T>: Send {
     fn encode(&self, value: &T) -> Vec<u8>;
     fn decode(&self, bytes: &[u8]) -> Result<T, String>;
+
+    /// Optional leader epoch embedded in the decoded payload.
+    ///
+    /// When this returns `Some(stored_epoch)` with `stored_epoch > leader_epoch`,
+    /// [`LeaderRootPointer`] refuses to overwrite the newer leader's root,
+    /// steps down, and fails closed with [`CoordError::NotLeader`].
+    fn leader_epoch(_value: &T) -> Option<u64> {
+        None
+    }
 }
 
 struct Inner<T, C, K> {
@@ -155,6 +164,16 @@ impl<T: Clone, C: KvCas, K: RootCodec<T>> LeaderRootPointer<T, C, K> {
             });
         }
         let loaded = load_and_cache(&self.key, &mut inner)?;
+        if let Some((_, ref val)) = loaded {
+            if let Some(stored_epoch) = K::leader_epoch(val) {
+                if stored_epoch > epoch {
+                    return Err(CoordError::CasConflict {
+                        key: self.key.clone(),
+                        attempts: 1,
+                    });
+                }
+            }
+        }
         inner.leader_epoch = Some(epoch);
         inner.last_leader_epoch = epoch;
         Ok(loaded)
@@ -200,6 +219,14 @@ impl<T: Clone, C: KvCas, K: RootCodec<T>> LeaderRootPointer<T, C, K> {
                 key: self.key.clone(),
             });
         };
+        if let Some(stored_epoch) = inner.cached.as_ref().and_then(K::leader_epoch) {
+            if stored_epoch > epoch {
+                inner.leader_epoch = None;
+                return Err(CoordError::NotLeader {
+                    key: self.key.clone(),
+                });
+            }
+        }
 
         for attempt in 1..=self.max_retries {
             let candidate = update(inner.cached.as_ref());
@@ -213,13 +240,21 @@ impl<T: Clone, C: KvCas, K: RootCodec<T>> LeaderRootPointer<T, C, K> {
                     return Ok((new_version, DurableSnapshotProof::new(epoch, new_version)));
                 }
                 Err(CasError::Conflict { .. }) => {
+                    load_and_cache(&self.key, &mut inner)?;
+                    if let Some(stored_epoch) = inner.cached.as_ref().and_then(K::leader_epoch) {
+                        if stored_epoch > epoch {
+                            inner.leader_epoch = None;
+                            return Err(CoordError::NotLeader {
+                                key: self.key.clone(),
+                            });
+                        }
+                    }
                     if attempt == self.max_retries {
                         return Err(CoordError::CasConflict {
                             key: self.key.clone(),
                             attempts: attempt,
                         });
                     }
-                    load_and_cache(&self.key, &mut inner)?;
                 }
                 Err(CasError::Backend(msg)) => {
                     return Err(CoordError::CasBackend(msg));

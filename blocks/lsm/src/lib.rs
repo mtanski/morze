@@ -846,9 +846,10 @@ impl LsmEngine {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), LsmError> {
-        let Some(meta) = self.manifest.find_sst(sst_id) else {
-            return Ok(());
-        };
+        let meta = self
+            .manifest
+            .find_sst(sst_id)
+            .ok_or(LsmError::UnknownSst(sst_id))?;
         let chunk_id = meta.chunk_id_128();
         let block = SstBlock::decode(bytes)?;
         if let Some(ref sc) = self.shared_block_cache {
@@ -1399,6 +1400,9 @@ impl LsmEngine {
     /// that reads one data block per input SSTable at a time.
     ///
     /// Strictly filters emitted keys against each input SST's `[clamp_low, clamp_high)`.
+    ///
+    /// Each output SSTable is assigned a distinct sequential chunk ID starting from
+    /// `next_chunk_id` (`next_chunk_id + i` for the `i`-th output SST).
     pub fn build_compaction_cf(
         &self,
         cf_id: u32,
@@ -1438,8 +1442,7 @@ impl LsmEngine {
         let target_bytes = self.config.target_sst_bytes.max(1024) as usize;
         let target_codec = self.config.compression_for_level(job.target_level);
         let target_pool_id = self.config.pool_id_for_level(job.target_level);
-        let chunk_lo = next_chunk_id as u64;
-        let chunk_hi = (next_chunk_id >> 64) as u64;
+        let mut cur_chunk_id = next_chunk_id;
         let mut new_ssts: Vec<(SstMeta, Vec<u8>)> = Vec::new();
         let mut next_id = self.manifest.next_sst_id;
         let mut builder = SstBuilder::with_options(
@@ -1480,6 +1483,9 @@ impl LsmEngine {
             builder.add(winner.key, winner.value)?;
             if builder.estimated_bytes() >= target_bytes {
                 let built = builder.finish()?;
+                let chunk_lo = cur_chunk_id as u64;
+                let chunk_hi = (cur_chunk_id >> 64) as u64;
+                cur_chunk_id = cur_chunk_id.wrapping_add(1);
                 let meta = make_sst_meta(
                     next_id,
                     chunk_lo,
@@ -1500,6 +1506,8 @@ impl LsmEngine {
 
         if !builder.is_empty() {
             let built = builder.finish()?;
+            let chunk_lo = cur_chunk_id as u64;
+            let chunk_hi = (cur_chunk_id >> 64) as u64;
             let meta = make_sst_meta(
                 next_id,
                 chunk_lo,
@@ -1550,7 +1558,57 @@ impl LsmEngine {
         new_manifest: LsmManifest,
         obsolete_ssts: &[SstMeta],
     ) {
-        self.manifest = new_manifest;
+        let obsolete_ids: BTreeSet<u64> = obsolete_ssts.iter().map(|m| m.sst_id).collect();
+        let num_levels = self.config.num_levels;
+
+        // Apply only `cf_id`'s compaction delta onto `self.manifest` so sibling
+        // CFs' committed drops or concurrent compactions are never clobbered.
+        let target_is_dropped = self.pending_cf_drops.contains(&cf_id)
+            || (cf_id != 0 && !self.manifest.extra_cfs.contains_key(&cf_id));
+        if !target_is_dropped {
+            let cur_levels = self.manifest.cf_levels_mut(cf_id, num_levels);
+            let mut existing_ids: BTreeSet<u64> = BTreeSet::new();
+            for level in cur_levels.iter_mut() {
+                level.retain(|m| !obsolete_ids.contains(&m.sst_id));
+                for m in level.iter() {
+                    existing_ids.insert(m.sst_id);
+                }
+            }
+            if let Some(new_levels) = new_manifest.cf_levels(cf_id) {
+                let mut touched_levels: BTreeSet<usize> = BTreeSet::new();
+                for (lvl_idx, level) in new_levels.iter().enumerate() {
+                    for m in level {
+                        if !obsolete_ids.contains(&m.sst_id) && existing_ids.insert(m.sst_id) {
+                            if cur_levels.len() <= lvl_idx {
+                                cur_levels.resize_with(lvl_idx + 1, Vec::new);
+                            }
+                            cur_levels[lvl_idx].push(m.clone());
+                            touched_levels.insert(lvl_idx);
+                        }
+                    }
+                }
+                for lvl_idx in touched_levels {
+                    if lvl_idx == 0 {
+                        cur_levels[0].sort_by_key(|m| m.sst_id);
+                    } else {
+                        cur_levels[lvl_idx].sort_by(|a, b| a.min_key.cmp(&b.min_key));
+                    }
+                }
+            }
+        }
+
+        self.manifest.next_sst_id = self.manifest.next_sst_id.max(new_manifest.next_sst_id);
+        self.manifest.manifest_gen = self.manifest.manifest_gen.max(new_manifest.manifest_gen);
+        self.manifest.wal_checkpoint_lsn = self
+            .manifest
+            .wal_checkpoint_lsn
+            .max(new_manifest.wal_checkpoint_lsn);
+
+        // Re-apply uncommitted local drops so compaction cannot resurrect dropped CFs.
+        let drops: Vec<u32> = self.pending_cf_drops.iter().copied().collect();
+        for dropped_cf in drops {
+            self.manifest.drop_cf(dropped_cf);
+        }
         for meta in obsolete_ssts {
             if let Some(ref sc) = self.shared_block_cache {
                 let chunk_id = meta.chunk_id_128();

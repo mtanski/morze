@@ -452,10 +452,11 @@ fn on_block_loaded_ignores_evicted_or_unknown_sst() {
         other => panic!("expected NeedMeta, got {other:?}"),
     };
 
-    // Unknown SST id must be ignored without caching.
-    engine
+    // Unknown SST id must return UnknownSst without caching (matching on_meta_loaded).
+    let err = engine
         .on_block_loaded(sst_id + 42, block_bytes.0, &block_bytes.1)
-        .unwrap();
+        .expect_err("unknown sst_id must fail");
+    assert!(matches!(err, morze_lsm::LsmError::UnknownSst(id) if id == sst_id + 42));
     assert_eq!(engine.block_cache().len(), 0);
 }
 

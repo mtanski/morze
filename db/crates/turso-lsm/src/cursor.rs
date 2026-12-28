@@ -41,6 +41,7 @@ pub struct MorzeCursor<S: StateAccess> {
     index_info: Option<Arc<IndexInfo>>,
     last_deleted_key: Option<Vec<u8>>,
     prefetch: VecDeque<(Vec<u8>, Vec<u8>)>,
+    batch_buf: Vec<(Vec<u8>, Vec<u8>)>,
     prefetch_dir: PrefetchDir,
     prefetch_epoch: u64,
 }
@@ -73,6 +74,7 @@ impl<S: StateAccess> MorzeCursor<S> {
             index_info: None,
             last_deleted_key: None,
             prefetch: VecDeque::new(),
+            batch_buf: Vec::with_capacity(PREFETCH_BATCH),
             prefetch_dir: PrefetchDir::None,
             prefetch_epoch: 0,
         }
@@ -243,8 +245,9 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
         self.key_buf.extend_from_slice(cur_key);
         self.key_buf.push(0x00);
 
-        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
-        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+        let mut batch = std::mem::take(&mut self.batch_buf);
+        batch.clear();
+        let res = self.state.with_state_mut(|s| -> Result<u64> {
             s.fetch_merged_forward_batch(
                 self.binding.cf_id,
                 &self.prefix,
@@ -254,15 +257,31 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
                 &mut batch,
             )?;
             Ok(s.mutation_epoch)
-        })??;
+        });
+        let epoch = match res {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(e)) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+            Err(e) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+        };
 
-        let mut iter = batch.into_iter();
+        let mut iter = batch.drain(..);
         let first = iter.next();
         if first.is_some() {
-            self.prefetch.extend(iter);
+            self.prefetch.extend(&mut iter);
             self.prefetch_dir = PrefetchDir::Forward;
             self.prefetch_epoch = epoch;
         }
+        drop(iter);
+        batch.clear();
+        self.batch_buf = batch;
         self.set_current(first);
         Ok(IOResult::Done(()))
     }
@@ -294,8 +313,9 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
         self.key_buf.clear();
         self.key_buf.extend_from_slice(cur_key);
 
-        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
-        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+        let mut batch = std::mem::take(&mut self.batch_buf);
+        batch.clear();
+        let res = self.state.with_state_mut(|s| -> Result<u64> {
             s.fetch_merged_backward_batch(
                 self.binding.cf_id,
                 &self.prefix,
@@ -305,15 +325,31 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
                 &mut batch,
             )?;
             Ok(s.mutation_epoch)
-        })??;
+        });
+        let epoch = match res {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(e)) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+            Err(e) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+        };
 
-        let mut iter = batch.into_iter();
+        let mut iter = batch.drain(..);
         let first = iter.next();
         if first.is_some() {
-            self.prefetch.extend(iter);
+            self.prefetch.extend(&mut iter);
             self.prefetch_dir = PrefetchDir::Backward;
             self.prefetch_epoch = epoch;
         }
+        drop(iter);
+        batch.clear();
+        self.batch_buf = batch;
         self.set_current(first);
         Ok(IOResult::Done(()))
     }
@@ -485,8 +521,9 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
 
     fn rewind(&mut self) -> IOResultOr<()> {
         self.clear_prefetch();
-        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
-        let epoch = self.state.with_state_mut(|s| -> Result<u64> {
+        let mut batch = std::mem::take(&mut self.batch_buf);
+        batch.clear();
+        let res = self.state.with_state_mut(|s| -> Result<u64> {
             s.fetch_merged_forward_batch(
                 self.binding.cf_id,
                 &self.prefix,
@@ -496,14 +533,30 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
                 &mut batch,
             )?;
             Ok(s.mutation_epoch)
-        })??;
-        let mut iter = batch.into_iter();
+        });
+        let epoch = match res {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(e)) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+            Err(e) => {
+                batch.clear();
+                self.batch_buf = batch;
+                return Err(Box::new(e));
+            }
+        };
+        let mut iter = batch.drain(..);
         let first = iter.next();
         if first.is_some() {
-            self.prefetch.extend(iter);
+            self.prefetch.extend(&mut iter);
             self.prefetch_dir = PrefetchDir::Forward;
             self.prefetch_epoch = epoch;
         }
+        drop(iter);
+        batch.clear();
+        self.batch_buf = batch;
         self.set_current(first);
         Ok(IOResult::Done(()))
     }

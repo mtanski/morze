@@ -298,3 +298,137 @@ fn monotonic_epoch_allocator_strictly_increasing_contention_and_overflow() {
         Err(CoordError::EpochAllocatorOverflow { .. })
     ));
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EpochTaggedRoot {
+    epoch: u64,
+    value: u64,
+}
+
+struct EpochTaggedCodec;
+
+impl RootCodec<EpochTaggedRoot> for EpochTaggedCodec {
+    fn encode(&self, value: &EpochTaggedRoot) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&value.epoch.to_le_bytes());
+        out.extend_from_slice(&value.value.to_le_bytes());
+        out
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<EpochTaggedRoot, String> {
+        if bytes.len() != 16 {
+            return Err("bad len".into());
+        }
+        let epoch = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let value = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        Ok(EpochTaggedRoot { epoch, value })
+    }
+
+    fn leader_epoch(value: &EpochTaggedRoot) -> Option<u64> {
+        Some(value.epoch)
+    }
+}
+
+#[test]
+fn leader_root_pointer_fences_stale_epoch_on_conflict() {
+    let root = LeaderRootPointer::new("meta/fenced", InMemoryKvCas::new(), EpochTaggedCodec)
+        .with_max_retries(4);
+    root.acquire_leadership(2).unwrap();
+    root.commit(|_| EpochTaggedRoot { epoch: 2, value: 10 })
+        .unwrap();
+
+    // Simulate a newer leader (epoch 5) taking over the key externally.
+    root.with_store(|s| {
+        let bytes = EpochTaggedCodec.encode(&EpochTaggedRoot {
+            epoch: 5,
+            value: 99,
+        });
+        s.force_put("meta/fenced", bytes);
+    });
+
+    // Stale leader at epoch 2 must NOT overwrite epoch 5; it must step down.
+    let err = root
+        .commit(|_| EpochTaggedRoot {
+            epoch: 2,
+            value: 11,
+        })
+        .expect_err("stale epoch must fail closed");
+    assert!(matches!(err, CoordError::NotLeader { .. }));
+    assert_eq!(root.leader_epoch(), None);
+
+    // Stored value must still belong to epoch 5.
+    let (_, current) = root.refresh().unwrap().unwrap();
+    assert_eq!(current, EpochTaggedRoot { epoch: 5, value: 99 });
+}
+
+struct HangingRenewTransport;
+
+impl LeaseTransport for HangingRenewTransport {
+    fn acquire(&mut self, _key: &str, owner: u64, _ttl_ms: u64) -> Result<LeaseGrant, String> {
+        Ok(LeaseGrant {
+            owner,
+            host_lease_epoch: 1,
+            fencing_epoch: 1,
+            lease_until_ms: 1000,
+        })
+    }
+
+    fn renew(
+        &mut self,
+        _key: &str,
+        owner: u64,
+        host_lease_epoch: u64,
+        _ttl_ms: u64,
+    ) -> Result<LeaseGrant, String> {
+        thread::sleep(Duration::from_millis(250));
+        Ok(LeaseGrant {
+            owner,
+            host_lease_epoch,
+            fencing_epoch: 1,
+            lease_until_ms: 2000,
+        })
+    }
+
+    fn release(&mut self, _key: &str, _owner: u64, _host_lease_epoch: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn host_lease_rejects_invalid_renew_interval_and_expires_on_hung_renew() {
+    // renew_interval >= ttl must be rejected.
+    let bad_cfg = HostLeaseConfig::new(
+        "lease/bad",
+        1,
+        Duration::from_millis(100),
+        Duration::from_millis(100),
+    );
+    assert!(HostLeaseManager::start(bad_cfg, HangingRenewTransport).is_err());
+
+    let bad_cfg2 = HostLeaseConfig::new(
+        "lease/bad2",
+        1,
+        Duration::from_millis(100),
+        Duration::from_millis(150),
+    );
+    assert!(HostLeaseManager::start(bad_cfg2, HangingRenewTransport).is_err());
+
+    // Hung renew past local monotonic TTL must flip is_lease_lost() to true.
+    let cfg = HostLeaseConfig::new(
+        "lease/hang",
+        1,
+        Duration::from_millis(80),
+        Duration::from_millis(20),
+    );
+    let mgr = HostLeaseManager::start(cfg, HangingRenewTransport).expect("start lease");
+    assert!(!mgr.is_lease_lost());
+    thread::sleep(Duration::from_millis(130));
+    assert!(
+        mgr.is_lease_lost(),
+        "local monotonic deadline must expire lease when renew hangs past ttl"
+    );
+    assert!(matches!(
+        mgr.check_valid(),
+        Err(CoordError::HostLeaseLost { .. })
+    ));
+}

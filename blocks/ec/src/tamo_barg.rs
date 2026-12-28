@@ -398,12 +398,6 @@ impl EcCodec for TamoBargCodec {
         if target_shard >= self.n || available.len() != self.n {
             return None;
         }
-        if available[target_shard] {
-            return Some(RepairPlan {
-                target_shard,
-                helper_shards: vec![target_shard],
-            });
-        }
         // Fast local repair path: works uniformly for BOTH data and parity shards!
         let group = self.local_group_of(target_shard);
         let mut helpers = Vec::with_capacity(self.r_loc);
@@ -424,8 +418,10 @@ impl EcCodec for TamoBargCodec {
                 helper_shards: helpers,
             });
         }
-        // Global fallback: pick k linearly independent surviving shards.
-        let (chosen, _) = self.select_independent_rows(available)?;
+        // Global fallback: pick k linearly independent surviving shards excluding target.
+        let mut masked = available.to_vec();
+        masked[target_shard] = false;
+        let (chosen, _) = self.select_independent_rows(&masked)?;
         Some(RepairPlan {
             target_shard,
             helper_shards: chosen,
@@ -499,9 +495,13 @@ impl EcCodec for TamoBargCodec {
         let available: Vec<bool> = shards.iter().map(Option::is_some).collect();
         let (chosen, sub) = self.select_independent_rows(&available).ok_or_else(|| {
             let avail_cnt = available.iter().filter(|&&b| b).count();
-            EcError::TooFewShards {
-                required: self.k,
-                available: avail_cnt,
+            if avail_cnt >= self.k {
+                EcError::SingularMatrix
+            } else {
+                EcError::TooFewShards {
+                    required: self.k,
+                    available: avail_cnt,
+                }
             }
         })?;
         let sub_inv = invert_matrix(&sub, self.k)?;
@@ -598,5 +598,19 @@ mod tests {
         check_codec_local_and_global(135, 118, 14, 1024);
         check_codec_local_and_global(144, 128, 15, 1024);
         check_codec_local_and_global(165, 145, 14, 1024);
+    }
+
+    #[test]
+    fn tamo_barg_plan_repair_excludes_target() {
+        let codec = TamoBargCodec::new(15, 11, 4).expect("codec");
+        let all_avail = vec![true; codec.total_shards()];
+        for target in 0..codec.total_shards() {
+            let plan = codec.plan_repair(target, &all_avail).expect("plan");
+            assert!(
+                !plan.helper_shards.contains(&target),
+                "target {target} must not appear in helper_shards {:?}",
+                plan.helper_shards
+            );
+        }
     }
 }
