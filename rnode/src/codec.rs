@@ -7,15 +7,12 @@ use cnode::{ChunkId, ProtectionSpec};
 use crate::model::{RepairJob, RepairStatus, RepairTarget};
 use crate::repair_capnp as cp;
 
-pub const DEFAULT_READER_OPTIONS: ReaderOptions = ReaderOptions {
-    traversal_limit_in_words: Some(64 * 1024 * 1024),
-    nesting_limit: 64,
-};
-
 pub const PACKED_READER_OPTIONS: ReaderOptions = ReaderOptions {
     traversal_limit_in_words: Some(64 * 1024),
     nesting_limit: 64,
 };
+
+const MAX_JOB_DEVICES: usize = 4096;
 
 fn read_chunk_id(bytes: &[u8]) -> Result<ChunkId, String> {
     if bytes.len() != 16 {
@@ -188,7 +185,13 @@ pub fn decode_repair_job(mut bytes: &[u8]) -> Result<RepairJob, String> {
             let dev_list = pg
                 .get_failed_devices()
                 .map_err(|e| format!("failed_devices: {e}"))?;
-            let mut failed_devices = Vec::with_capacity(dev_list.len() as usize);
+            let dev_len = dev_list.len() as usize;
+            if dev_len > MAX_JOB_DEVICES {
+                return Err(format!(
+                    "failed_devices length {dev_len} exceeds MAX_JOB_DEVICES ({MAX_JOB_DEVICES})"
+                ));
+            }
+            let mut failed_devices = Vec::with_capacity(dev_len.min(256));
             for i in 0..dev_list.len() {
                 failed_devices.push(dev_list.get(i));
             }
@@ -208,7 +211,13 @@ pub fn decode_repair_job(mut bytes: &[u8]) -> Result<RepairJob, String> {
             let dev_list = ch
                 .get_bad_devices()
                 .map_err(|e| format!("bad_devices: {e}"))?;
-            let mut bad_devices = Vec::with_capacity(dev_list.len() as usize);
+            let dev_len = dev_list.len() as usize;
+            if dev_len > MAX_JOB_DEVICES {
+                return Err(format!(
+                    "bad_devices length {dev_len} exceeds MAX_JOB_DEVICES ({MAX_JOB_DEVICES})"
+                ));
+            }
+            let mut bad_devices = Vec::with_capacity(dev_len.min(256));
             for i in 0..dev_list.len() {
                 bad_devices.push(dev_list.get(i));
             }

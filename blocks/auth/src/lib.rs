@@ -218,7 +218,27 @@ impl StaticTokenAuth {
     }
 
     pub fn add_token(&mut self, token: impl Into<Vec<u8>>, principal: Principal) {
-        self.tokens.push((token.into(), principal));
+        let _ = self.try_add_token(token, principal);
+    }
+
+    /// Validates and registers a static bearer token.
+    ///
+    /// Rejects empty tokens (`AuthError::MissingCredential`) and tokens longer
+    /// than [`MAX_STATIC_TOKEN_LEN`] (`AuthError::InvalidCredential`).
+    pub fn try_add_token(
+        &mut self,
+        token: impl Into<Vec<u8>>,
+        principal: Principal,
+    ) -> Result<(), AuthError> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(AuthError::MissingCredential);
+        }
+        if token.len() > MAX_STATIC_TOKEN_LEN {
+            return Err(AuthError::InvalidCredential);
+        }
+        self.tokens.push((token, principal));
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -350,7 +370,7 @@ impl Authorizer for PolicyAclAuthorizer {
         resource: &Resource,
         action: Action,
     ) -> Result<(), AuthError> {
-        if !resource.tenant_id.is_empty() && principal.tenant_id != resource.tenant_id {
+        if resource.tenant_id.is_empty() || principal.tenant_id != resource.tenant_id {
             return Err(AuthError::TenantMismatch {
                 expected: resource.tenant_id.clone(),
                 actual: principal.tenant_id.clone(),

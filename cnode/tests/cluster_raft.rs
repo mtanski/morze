@@ -12,8 +12,8 @@ use cnode::capnp_codec::{
     GetMapBody, GetMapReq, GetMapResp, KvGetReq, KvGetResp, LeaseGetReq, LeaseGetResp,
 };
 use cnode::wire::{
-    Anchor, AnchorPeer, CODE_INVALID_REQ, CnodeStatus, ConfChangeReq, OP_CONF_CHANGE, OP_GET_MAP,
-    OP_KV_GET, OP_LEASE_GET, OP_PROPOSE, OP_STATUS,
+    Anchor, AnchorPeer, CODE_INVALID_REQ, CODE_NOT_LEADER, CnodeStatus, ConfChangeReq,
+    OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_LEASE_GET, OP_PROPOSE, OP_STATUS,
 };
 
 fn get_map(addr: SocketAddr) -> ClusterMap {
@@ -397,18 +397,38 @@ fn three_node_cluster_replicates_large_register_node_and_conf_change() {
     let res = rpc_call(leader_addr, OP_PROPOSE, &payload, Duration::from_secs(10));
     assert!(res.is_ok(), "large RegisterNode failed: {res:?}");
 
-    // Verify OP_GET_MAP on every node in the cluster has node 202 with all 80 devices.
+    // Verify OP_GET_MAP on leader has node 202 with all 400 devices, while
+    // followers reject read RPCs with CODE_NOT_LEADER and still replicate map_epoch.
+    let map = get_map(leader_addr);
+    let n = map.nodes.get(&202).expect("node 202 missing on leader");
+    assert_eq!(n.devices.len(), 400);
+    let expected_epoch = map.map_epoch;
+
     let deadline = Instant::now() + Duration::from_secs(10);
     for &(_, addr) in &node_list {
+        if addr == leader_addr {
+            continue;
+        }
+        let err = rpc_call(
+            addr,
+            OP_GET_MAP,
+            &GetMapReq::default().to_capnp(),
+            Duration::from_secs(5),
+        )
+        .expect_err("follower OP_GET_MAP must return CODE_NOT_LEADER");
+        assert_eq!(err.0, CODE_NOT_LEADER, "unexpected follower error: {err:?}");
+        assert_eq!(err.1, leader_addr.to_string());
+
         loop {
-            let map = get_map(addr);
-            if let Some(n) = map.nodes.get(&202) {
-                assert_eq!(n.devices.len(), 400);
+            let body = rpc_call(addr, OP_STATUS, &[], Duration::from_secs(2)).expect("OP_STATUS");
+            let st = CnodeStatus::from_capnp(&body).expect("decode CnodeStatus");
+            if st.map_epoch >= expected_epoch {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "node 202 did not replicate to {addr}"
+                "node 202 did not replicate to {addr} (epoch {} < {expected_epoch})",
+                st.map_epoch
             );
             std::thread::sleep(Duration::from_millis(50));
         }

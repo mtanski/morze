@@ -99,10 +99,28 @@ fn static_token_auth_cases() {
         oversized.clone(),
         make_principal("t1", "dave", &["reader"], None),
     );
+    assert!(oversized_auth.is_empty());
     assert_eq!(
         oversized_auth.authenticate(&oversized, 500),
         Err(AuthError::InvalidCredential)
     );
+
+    // try_add_token rejects empty and oversized tokens.
+    let mut validated = StaticTokenAuth::new();
+    assert_eq!(
+        validated.try_add_token(b"", make_principal("t1", "empty", &["reader"], None)),
+        Err(AuthError::MissingCredential)
+    );
+    assert_eq!(
+        validated.try_add_token(
+            oversized.clone(),
+            make_principal("t1", "dave", &["reader"], None),
+        ),
+        Err(AuthError::InvalidCredential)
+    );
+    assert!(validated.is_empty());
+    validated.add_token(b"", make_principal("t1", "empty", &["reader"], None));
+    assert!(validated.is_empty());
 
     // Expiring token succeeds before expiry, fails at expiry and u64::MAX.
     assert!(auth.authenticate(b"tok-beta", 999).is_ok());
@@ -146,8 +164,22 @@ fn policy_acl_tenant_isolation_and_role_matrix() {
             actual: "t1".to_string(),
         })
     );
-    // Empty resource tenant skips tenant equality check.
-    assert_eq!(authz.authorize(&admin_t1, &res_global, Action::Admin), Ok(()));
+    // Empty resource tenant fails closed.
+    assert_eq!(
+        authz.authorize(&admin_t1, &res_global, Action::Admin),
+        Err(AuthError::TenantMismatch {
+            expected: String::new(),
+            actual: "t1".to_string(),
+        })
+    );
+    let admin_empty_tenant = make_principal("", "admin", &["admin"], None);
+    assert_eq!(
+        authz.authorize(&admin_empty_tenant, &res_global, Action::Admin),
+        Err(AuthError::TenantMismatch {
+            expected: String::new(),
+            actual: String::new(),
+        })
+    );
 
     // Role matrix.
     let reader = make_principal("t1", "r", &["reader"], None);

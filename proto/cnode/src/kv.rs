@@ -109,6 +109,7 @@ pub fn kv_txn(
     leases: &BTreeMap<String, LeaseRecord>,
     compares: Vec<KvCompare>,
     ops: Vec<KvOp>,
+    now_ms: u64,
 ) -> Result<bool, MapError> {
     for cmp in &compares {
         match cmp {
@@ -133,7 +134,7 @@ pub fn kv_txn(
             KvCompare::LeaseEpochEq { lease_key, epoch } => {
                 let actual = leases
                     .get(lease_key)
-                    .filter(|l| l.owner.is_some())
+                    .filter(|l| l.owner.is_some() && l.lease_until_ms > now_ms)
                     .map(|l| l.lease_epoch);
                 if actual != Some(*epoch) {
                     return Err(MapError::TxnFailed(format!(
@@ -449,5 +450,48 @@ mod tests {
         assert_eq!(decoded.map.map_epoch, 5);
         assert!(decoded.kv.is_empty());
         assert!(decoded.leases.is_empty());
+    }
+
+    #[test]
+    fn kv_txn_rejects_expired_lease_even_before_expire_leases_runs() {
+        let mut kv = BTreeMap::new();
+        let mut leases = BTreeMap::new();
+        acquire_lease(&mut leases, "lock/exp".to_string(), 1, 1000, 100).unwrap();
+
+        // Active at now_ms = 999 succeeds.
+        let ok = kv_txn(
+            &mut kv,
+            &leases,
+            vec![KvCompare::LeaseEpochEq {
+                lease_key: "lock/exp".to_string(),
+                epoch: 1,
+            }],
+            vec![KvOp::Put {
+                key: "k1".to_string(),
+                value: b"ok".to_vec(),
+                lease_key: Some("lock/exp".to_string()),
+            }],
+            999,
+        );
+        assert!(ok.is_ok());
+
+        // Expired at now_ms = 1000 fails even though owner is still Some(1).
+        let err = kv_txn(
+            &mut kv,
+            &leases,
+            vec![KvCompare::LeaseEpochEq {
+                lease_key: "lock/exp".to_string(),
+                epoch: 1,
+            }],
+            vec![KvOp::Put {
+                key: "k1".to_string(),
+                value: b"stale".to_vec(),
+                lease_key: Some("lock/exp".to_string()),
+            }],
+            1000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, MapError::TxnFailed(_)));
+        assert_eq!(kv["k1"].value, b"ok");
     }
 }

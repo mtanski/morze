@@ -194,7 +194,14 @@ impl RepairWorker {
                 let marked = mark_unrecoverable(coord, &job.job_id, job.lease_epoch, reason)?;
                 Ok(Some(marked))
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                let _ = coord.propose(CnodeCommand::ReleaseLease {
+                    key: job_lease_key(&job.job_id),
+                    owner: self.worker_id,
+                    lease_epoch: job.lease_epoch,
+                });
+                Err(err)
+            }
         }
     }
 
@@ -1307,10 +1314,17 @@ mod tests {
             Some(&payload)
         );
 
-        // Job must NOT be marked Completed.
+        // Job must NOT be marked Completed, and its lease should be released on
+        // transient execution error so another worker can reclaim it immediately.
         let entry = coord.kv_get(&job_key("pg-1-0")).unwrap().unwrap();
         let job: RepairJob = crate::codec::decode_repair_job(&entry.value).unwrap();
         assert_eq!(job.status, RepairStatus::InProgress);
+        let lease = coord
+            .lease_get(&job_lease_key("pg-1-0"))
+            .unwrap()
+            .expect("job lease record present");
+        assert_eq!(lease.owner, None);
+        assert_eq!(lease.lease_until_ms, 0);
     }
 
     #[test]

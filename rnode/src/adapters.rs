@@ -144,6 +144,11 @@ impl SnodeRepairStore {
     }
 
     pub fn update_from_map(&mut self, map: &ClusterMap) {
+        if self.client.borrow().map().map_epoch != map.map_epoch {
+            if let Err(e) = self.client.borrow_mut().refresh_map() {
+                eprintln!("snode repair store: failed to refresh map: {e}");
+            }
+        }
         self.device_addrs = collect_device_addrs(map);
     }
 

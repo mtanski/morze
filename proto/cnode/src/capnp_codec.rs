@@ -24,7 +24,7 @@ use crate::state::CnodeState;
 use crate::wire::{CnodeStatus, ConfChangeReq, MORZE_PROTOCOL_VERSION};
 
 pub const DEFAULT_READER_OPTIONS: ReaderOptions = ReaderOptions {
-    traversal_limit_in_words: Some(64 * 1024 * 1024),
+    traversal_limit_in_words: Some(4 * 1024 * 1024),
     nesting_limit: 64,
 };
 

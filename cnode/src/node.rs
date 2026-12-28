@@ -35,8 +35,8 @@ use crate::raft_store::RedbRaftStorage;
 use crate::state::CnodeState;
 use crate::wire::{
     Anchor, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER, CODE_RAFT_ERR,
-    MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST, OP_LEASE_GET,
-    OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_SNAP_CHUNK, OP_RAFT_STEP, OP_STATUS,
+    CODE_TXN_FAILED, MORZE_PROTOCOL_VERSION, OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_KV_LIST,
+    OP_LEASE_GET, OP_LEASE_LIST, OP_PROPOSE, OP_RAFT_SNAP_CHUNK, OP_RAFT_STEP, OP_STATUS,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -134,6 +134,7 @@ enum IncomingReq {
         payload: Vec<u8>,
     },
     RaftSnapChunk {
+        peer_key: u64,
         payload: Vec<u8>,
     },
     Propose {
@@ -208,18 +209,29 @@ impl RpcHandler for QueueHandler {
 
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
         match self.op {
-            OP_RAFT_STEP => {
-                let _ = self.tx.try_send(IncomingReq::RaftStep {
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Reply(Reply::ok(Vec::new()))
-            }
-            OP_RAFT_SNAP_CHUNK => {
-                let _ = self.tx.try_send(IncomingReq::RaftSnapChunk {
-                    payload: req.payload.to_vec(),
-                });
-                HandlerOutcome::Reply(Reply::ok(Vec::new()))
-            }
+            OP_RAFT_STEP => match self.tx.try_send(IncomingReq::RaftStep {
+                payload: req.payload.to_vec(),
+            }) {
+                Ok(()) => HandlerOutcome::Reply(Reply::ok(Vec::new())),
+                Err(mpsc::TrySendError::Full(_)) => {
+                    HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server busy"))
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server shutting down"))
+                }
+            },
+            OP_RAFT_SNAP_CHUNK => match self.tx.try_send(IncomingReq::RaftSnapChunk {
+                peer_key: req.peer_key,
+                payload: req.payload.to_vec(),
+            }) {
+                Ok(()) => HandlerOutcome::Reply(Reply::ok(Vec::new())),
+                Err(mpsc::TrySendError::Full(_)) => {
+                    HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server busy"))
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    HandlerOutcome::Reply(Reply::err(CODE_OVERLOADED, "server shutting down"))
+                }
+            },
             OP_PROPOSE => self.enqueue_client(IncomingReq::Propose {
                 peer_key: req.peer_key,
                 request_id: req.request_id,
@@ -407,7 +419,10 @@ impl CnodeServer {
         if !peers_were_saved {
             let entries: Vec<(u64, String)> =
                 peers.iter().map(|(&id, addr)| (id, addr.to_string())).collect();
-            let _ = raw_node.mut_store().save_peers(&entries);
+            raw_node
+                .mut_store()
+                .save_peers(&entries)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("save_peers failed: {e}")))?;
         }
 
         let now = Instant::now();
@@ -559,7 +574,12 @@ impl CnodeServer {
                 IncomingReq::RaftStep { payload } => {
                     if let Ok(msg) = RaftMessage::decode(payload.as_slice()) {
                         if self.peers.contains_key(&msg.from) {
-                            let _ = self.raw_node.step(msg);
+                            if let Err(e) = self.raw_node.step(msg) {
+                                eprintln!(
+                                    "cnode-{}: raft step error: {e}",
+                                    self.id
+                                );
+                            }
                         } else {
                             eprintln!(
                                 "cnode-{}: rejecting OP_RAFT_STEP from unknown peer id {}",
@@ -568,12 +588,14 @@ impl CnodeServer {
                         }
                     }
                 }
-                IncomingReq::RaftSnapChunk { payload } => {
+                IncomingReq::RaftSnapChunk { peer_key, payload } => {
                     let peers = &self.peers;
                     let self_id = self.id;
                     if let Some((from_id, assembled)) = self
                         .snap_reassembler
-                        .ingest(&payload, now_ms, |id| id == self_id || peers.contains_key(&id))
+                        .ingest(peer_key, &payload, now_ms, |id| {
+                            id == self_id || peers.contains_key(&id)
+                        })
                     {
                         if !self.peers.contains_key(&from_id) {
                             eprintln!(
@@ -582,7 +604,12 @@ impl CnodeServer {
                             );
                         } else if let Ok(msg) = RaftMessage::decode(assembled.as_slice()) {
                             if msg.from == from_id {
-                                let _ = self.raw_node.step(msg);
+                                if let Err(e) = self.raw_node.step(msg) {
+                                    eprintln!(
+                                        "cnode-{}: raft snap step error from peer {}: {e}",
+                                        self.id, from_id
+                                    );
+                                }
                             }
                         }
                     }
@@ -592,6 +619,16 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let reply = match GetMapReq::from_capnp(&payload) {
                         Ok(req) => Reply::ok(self.build_get_map_resp_bytes(&req)),
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
@@ -611,6 +648,16 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let reply = match KvGetReq::from_capnp(&payload) {
                         Ok(req) => {
                             let entry = self
@@ -629,6 +676,16 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let reply = match KvListReq::from_capnp(&payload) {
                         Ok(req) => {
                             let resp = paginate_kv(&self.state.kv, &req);
@@ -643,6 +700,16 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let reply = match LeaseGetReq::from_capnp(&payload) {
                         Ok(req) => {
                             let record = self.state.leases.get(&req.key).cloned();
@@ -657,6 +724,16 @@ impl CnodeServer {
                     request_id,
                     payload,
                 } => {
+                    if self.raw_node.raft.state != StateRole::Leader {
+                        let leader_addr = self.leader_addr().unwrap_or_default();
+                        self.complete(
+                            peer_key,
+                            request_id,
+                            Reply::err_owned(CODE_NOT_LEADER, leader_addr),
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let reply = match LeaseListReq::from_capnp(&payload) {
                         Ok(req) => {
                             let resp = paginate_leases(&self.state.leases, &req);
@@ -738,7 +815,7 @@ impl CnodeServer {
                                 *lease_until_ms = max_lease;
                             }
                         }
-                        CnodeCommand::KvTxn { ops, .. } => {
+                        CnodeCommand::KvTxn { compares, ops } => {
                             if ops.iter().any(|op| {
                                 matches!(op, morze_cnode_proto::KvOp::Put { key, .. } if key.is_empty())
                             }) {
@@ -749,6 +826,38 @@ impl CnodeServer {
                                         CODE_INVALID_REQ,
                                         "kv key must not be empty".to_string(),
                                     ),
+                                    now_ms,
+                                );
+                                continue;
+                            }
+                            // Reject expired leases at leader admission so holders
+                            // cannot commit KvTxns during the ~1s LEASE_CHECK_INTERVAL
+                            // before ExpireLeases is proposed.
+                            let expired_err = compares.iter().find_map(|cmp| {
+                                if let morze_cnode_proto::KvCompare::LeaseEpochEq {
+                                    lease_key,
+                                    epoch,
+                                } = cmp
+                                {
+                                    let valid = self
+                                        .state
+                                        .leases
+                                        .get(lease_key)
+                                        .filter(|l| l.owner.is_some() && l.lease_until_ms > now_ms)
+                                        .map(|l| l.lease_epoch);
+                                    if valid != Some(*epoch) {
+                                        return Some(format!(
+                                            "lease {lease_key:?} expired or epoch mismatch: expected {epoch}, got {valid:?}"
+                                        ));
+                                    }
+                                }
+                                None
+                            });
+                            if let Some(msg) = expired_err {
+                                self.complete(
+                                    peer_key,
+                                    request_id,
+                                    Reply::err_owned(CODE_TXN_FAILED, msg),
                                     now_ms,
                                 );
                                 continue;
@@ -1473,6 +1582,7 @@ fn encode_raft_snap_chunks(from_id: u64, transfer_id: u64, payload: &[u8]) -> Ve
 }
 
 struct InflightSnapTransfer {
+    peer_key: u64,
     total_chunks: u32,
     total_bytes: usize,
     received: Vec<bool>,
@@ -1500,6 +1610,7 @@ impl RaftSnapReassembler {
 
     fn ingest(
         &mut self,
+        peer_key: u64,
         frame: &[u8],
         now_ms: u64,
         known_peer: impl Fn(u64) -> bool,
@@ -1557,6 +1668,7 @@ impl RaftSnapReassembler {
             self.inflight.insert(
                 key,
                 InflightSnapTransfer {
+                    peer_key,
                     total_chunks,
                     total_bytes,
                     received: vec![false; total_chunks as usize],
@@ -1568,6 +1680,9 @@ impl RaftSnapReassembler {
         }
 
         let entry = self.inflight.get_mut(&key)?;
+        if entry.peer_key != peer_key {
+            return None;
+        }
         if entry.total_chunks != total_chunks || entry.total_bytes != total_bytes {
             self.inflight.remove(&key);
             return None;
@@ -2086,7 +2201,7 @@ mod tests {
         // Deliver out of order and duplicate one chunk.
         for &idx in &[2usize, 0, 2, 3, 1] {
             if idx < chunks.len() {
-                if let Some(done) = reassembler.ingest(&chunks[idx], 1000, |id| id == 1) {
+                if let Some(done) = reassembler.ingest(10, &chunks[idx], 1000, |id| id == 1) {
                     result = Some(done);
                 }
             }
@@ -2098,16 +2213,25 @@ mod tests {
         assert_eq!(decoded.get_msg_type(), MessageType::MsgSnapshot);
         assert_eq!(decoded.get_snapshot().data.len(), 1600 * 1024);
 
+        // Mismatched peer_key cannot inject chunks into an existing inflight transfer.
+        assert!(reassembler.ingest(10, &chunks[0], 5_000, |id| id == 1).is_none());
+        assert!(reassembler.ingest(99, &chunks[1], 5_001, |id| id == 1).is_none());
+        assert_eq!(reassembler.inflight.len(), 1);
+        assert_eq!(
+            reassembler.inflight.values().next().unwrap().received_count,
+            1
+        );
+
         // Stale transfer eviction after > 30 s.
-        assert!(reassembler.ingest(&chunks[0], 10_000, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &chunks[0], 10_000, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
         assert!(reassembler
-            .ingest(&chunks[1], 10_000 + RAFT_SNAP_STALE_MS + 1, |id| id == 1)
+            .ingest(10, &chunks[1], 10_000 + RAFT_SNAP_STALE_MS + 1, |id| id == 1)
             .is_none());
         // Old transfer evicted, new transfer only has chunk 1.
         assert_eq!(reassembler.inflight.len(), 1);
         assert!(reassembler
-            .ingest(&chunks[0], 10_000 + RAFT_SNAP_STALE_MS + 2, |id| id == 1)
+            .ingest(10, &chunks[0], 10_000 + RAFT_SNAP_STALE_MS + 2, |id| id == 1)
             .is_none());
     }
 
@@ -2139,27 +2263,27 @@ mod tests {
         legit[20..24].copy_from_slice(&2u32.to_le_bytes());
         legit[24..28].copy_from_slice(&legit_total.to_le_bytes());
         legit[28..32].copy_from_slice(&(RAFT_SNAP_CHUNK_BYTES as u32).to_le_bytes());
-        assert!(reassembler.ingest(&legit, 1000, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &legit, 1000, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
 
         // Unknown peer rejected without inserting or evicting.
         let unknown = make_frame(99, 200, 1, 16);
-        assert!(reassembler.ingest(&unknown, 1001, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &unknown, 1001, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
 
         // Zero total_bytes rejected.
         let zero = make_frame(1, 201, 1, 0);
-        assert!(reassembler.ingest(&zero, 1002, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &zero, 1002, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
 
         // Oversized total_bytes rejected.
         let too_big = make_frame(1, 202, 1, (RAFT_SNAP_MAX_BYTES + 1) as u32);
-        assert!(reassembler.ingest(&too_big, 1003, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &too_big, 1003, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
 
         // Oversized total_chunks rejected.
         let too_many = make_frame(1, 203, RAFT_SNAP_MAX_CHUNKS + 1, 16);
-        assert!(reassembler.ingest(&too_many, 1004, |id| id == 1).is_none());
+        assert!(reassembler.ingest(10, &too_many, 1004, |id| id == 1).is_none());
         assert_eq!(reassembler.inflight.len(), 1);
     }
 
@@ -2213,6 +2337,38 @@ mod tests {
         }
         assert_eq!(pending, 4096);
         assert_eq!(busy, 104);
+    }
+
+    #[test]
+    fn queue_handler_raft_ops_return_overloaded_when_channel_full() {
+        use super::{
+            mpsc, HandlerOutcome, IncomingReq, QueueHandler, Request, RpcHandler, CODE_OVERLOADED,
+            OP_RAFT_SNAP_CHUNK, OP_RAFT_STEP,
+        };
+        for op in [OP_RAFT_STEP, OP_RAFT_SNAP_CHUNK] {
+            let (tx, _rx) = mpsc::sync_channel::<IncomingReq>(1);
+            let mut handler = QueueHandler {
+                op,
+                name: "raft",
+                tx,
+            };
+            let req = Request {
+                peer_key: 42,
+                request_id: 1,
+                op,
+                flags: 0,
+                tenant: 0,
+                epoch: 0,
+                deadline_ms: 0,
+                payload: &[],
+                segments: None,
+            };
+            assert!(matches!(handler.handle(&req), HandlerOutcome::Reply(r) if r.code() == 0));
+            match handler.handle(&req) {
+                HandlerOutcome::Reply(reply) => assert_eq!(reply.code(), CODE_OVERLOADED),
+                _ => panic!("expected CODE_OVERLOADED when channel full for op {op:#x}"),
+            }
+        }
     }
 
     #[test]

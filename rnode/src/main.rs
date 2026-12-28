@@ -19,7 +19,8 @@ use morze_metrics::{
 };
 use morze_snode_client::SnodeClient;
 use rnode::{
-    gc_completed_jobs, worker_key, CnodeRepairCoord, RepairCoord, RepairWorker, SnodeRepairStore,
+    gc_completed_jobs, scan_cluster_map_for_degraded_pgs, worker_key, CnodeRepairCoord,
+    RepairCoord, RepairWorker, SnodeRepairStore,
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -268,6 +269,24 @@ fn run(cli: Cli) -> Result<(), String> {
             eprintln!("worker {}: failed to refresh cnode map: {e}", cli.id);
         }
         store.update_from_map(rnode::RepairCoord::get_map(&coord));
+        match scan_cluster_map_for_degraded_pgs(&mut coord, now) {
+            Ok(jobs) if !jobs.is_empty() => {
+                println!(
+                    "worker {}: enqueued/escalated {} degraded PG repair job(s)",
+                    cli.id,
+                    jobs.len()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tick_errors_total = tick_errors_total.wrapping_add(1);
+                registry.store_counter(0, CTR_TICK_ERRORS, tick_errors_total);
+                eprintln!(
+                    "worker {}: failed to scan cluster map for degraded PGs: {e}",
+                    cli.id
+                );
+            }
+        }
         register_worker_heartbeat(
             &mut coord,
             cli.id,

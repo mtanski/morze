@@ -289,7 +289,12 @@ impl CnodeState {
                 let _ = crate::kv::release_lease(&mut self.leases, &key, owner, lease_epoch);
             }
             CnodeCommand::KvTxn { compares, ops } => {
-                let _ = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops)?;
+                // `CnodeCommand::KvTxn` has no wall-clock `now_ms` field on the
+                // wire, so pass 0 here to keep Raft replica apply deterministic
+                // (rejecting released leases with `lease_until_ms == 0`).
+                // Leader admission in `cnode` checks `lease_until_ms > now_ms`
+                // before proposing into the Raft log.
+                let _ = crate::kv::kv_txn(&mut self.kv, &self.leases, compares, ops, 0)?;
             }
             CnodeCommand::NoOp => {}
         }
