@@ -79,8 +79,27 @@ impl Anchor {
     }
 
     /// Save this `Anchor` as pretty-printed JSON to `path`.
+    ///
+    /// When `auth_token` is present, writes with mode `0o600` on Unix so the
+    /// embedded secret is not world-readable.
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let data = self.to_json()?;
+        let path = path.as_ref();
+        #[cfg(unix)]
+        if self.auth_token.is_some() {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(data.as_bytes())?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            file.sync_all()?;
+            return Ok(());
+        }
         fs::write(path, data)
     }
 

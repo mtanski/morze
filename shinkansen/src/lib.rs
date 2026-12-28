@@ -11,6 +11,8 @@
 //! The RDMA bearer and AF_XDP are stubs here and are tracked in
 //! docs/network/design.md (section N9) and docs/reactor/reactor.md.
 
+#![deny(unused_must_use)]
+
 pub mod config;
 pub mod reactor;
 pub mod transport;

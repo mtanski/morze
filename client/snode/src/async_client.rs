@@ -34,7 +34,7 @@ const MAX_PEERS: usize = 256;
 /// Opaque identifier for an in-flight asynchronous `snode` operation.
 pub type AsyncSnodeOpId = u64;
 
-/// Completion record returned by [`AsyncSnodeClient::poll`].
+/// Completion record returned by [`AsyncSnodeClient::poll_into`].
 #[derive(Debug)]
 pub struct AsyncSnodeCompletion {
     pub op_id: AsyncSnodeOpId,
@@ -509,7 +509,7 @@ impl OpState {
 /// Owns one lazily opened `shinkansen::Session<MuxBearer<BatchIoUring>>` per
 /// `(addr, lane)` peer sharing a single `BatchIoUring` socket per bind scope,
 /// queues sends across `SubmitError::Handshake` / `SubmitError::NoCredit`, and
-/// completes operations via [`AsyncSnodeClient::poll`].
+/// completes operations via [`AsyncSnodeClient::poll_into`].
 pub struct AsyncSnodeClient {
     map: ClusterMap,
     shared_ring: Option<Arc<laneio::Ring>>,
@@ -1016,8 +1016,9 @@ impl AsyncSnodeClient {
         }
     }
 
-    /// Poll all active peer sessions once without sleeping, flushing queued
-    /// sends and pushing any completed operations into `out`.
+    /// Convenience wrapper around [`AsyncSnodeClient::poll_into`].
+    ///
+    /// Prefer calling `poll_into` directly in new code.
     pub fn poll(&mut self, now_ms: u64, out: &mut Vec<AsyncSnodeCompletion>) {
         self.poll_into(now_ms, out);
     }

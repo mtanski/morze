@@ -2,6 +2,7 @@
 //! `cnode` manifest CAS, and `reactor` stackful fibers.
 
 #![deny(unsafe_code)]
+#![deny(unused_must_use)]
 
 pub mod bloom;
 pub mod cache;

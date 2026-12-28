@@ -24,7 +24,7 @@ use rnode::{
 #[command(name = "morze-ctl", about = "Cluster control-plane CLI and TUI for morze")]
 struct Cli {
     /// Path to a cnode anchor JSON file
-    #[arg(long, global = true, conflicts_with = "peers")]
+    #[arg(long = "cnode-anchor", alias = "anchor", global = true, conflicts_with = "peers")]
     anchor: Option<PathBuf>,
 
     /// Comma-separated list of cnode peer addresses (host:port)
@@ -385,20 +385,18 @@ enum FsAction {
         #[arg(long)]
         protection: String,
     },
-    /// Run cluster-wide filesystem consistency check
-    Check {
+    /// Run cluster-wide filesystem consistency check and optional two-pass leaked-chunk GC
+    #[command(alias = "check")]
+    Fsck {
         /// Reclaim leaked chunks confirmed by a second fsck pass
         #[arg(long)]
         gc: bool,
         /// Grace period in milliseconds before the second fsck confirmation pass
         #[arg(long, default_value_t = 5000)]
         gc_grace_ms: u64,
-    },
-    /// Run cluster-wide filesystem consistency check and optionally repair orphan data chunks
-    Fsck {
-        /// Delete orphan/leaked data chunks reported by fsck
+        /// Report leaked chunks that would be considered for GC without deleting them
         #[arg(long)]
-        repair: bool,
+        dry_run: bool,
     },
 }
 
@@ -691,7 +689,7 @@ fn connect(cli: &Cli) -> Result<CnodeClient, String> {
         CnodeClient::from_peers(addrs)
             .map_err(|e| format!("failed to connect to peers: {e}"))
     } else {
-        Err("either --anchor <path> or --peers <addr,...> must be provided".to_string())
+        Err("either --cnode-anchor <path> or --peers <addr,...> must be provided".to_string())
     }
 }
 
@@ -1171,7 +1169,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 morze_snode_client::SnodeClient::from_anchor(&anchor)
                     .map_err(|e| format!("failed to init snode client: {e}"))?
             } else {
-                return Err("--anchor <path> is required for `chunks`".to_string());
+                return Err("--cnode-anchor <path> is required for `chunks`".to_string());
             };
             let mut rows = Vec::new();
             for n in map.nodes.values() {
@@ -1225,7 +1223,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let anchor_path = cli
                 .anchor
                 .as_ref()
-                .ok_or_else(|| "--anchor <path> is required for `fs` commands".to_string())?;
+                .ok_or_else(|| "--cnode-anchor <path> is required for `fs` commands".to_string())?;
             let anchor =
                 Anchor::load(anchor_path).map_err(|e| format!("failed to load anchor: {e}"))?;
             let mut fs_client = FsClient::from_anchor(&anchor)
@@ -1708,30 +1706,49 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 println!("reencoded {path} to {}", format_protection(&spec));
             }
         }
-        FsAction::Check { gc, gc_grace_ms } => {
+        FsAction::Fsck {
+            gc,
+            gc_grace_ms,
+            dry_run,
+        } => {
             let report = fs_client
                 .fsck()
-                .map_err(|e| format!("fs check failed: {e}"))?;
-            let reclaimed = if *gc {
+                .map_err(|e| format!("fs fsck failed: {e}"))?;
+            let leaked_count = report
+                .issues
+                .iter()
+                .filter(|issue| {
+                    matches!(
+                        issue,
+                        lfsnode::fsck::FsckIssue::LeakedMetaChunk { .. }
+                            | lfsnode::fsck::FsckIssue::LeakedDataChunk { .. }
+                    )
+                })
+                .count();
+            let reclaimed = if *gc && !*dry_run {
                 fs_client
                     .gc_leaked_chunks(&report, std::time::Duration::from_millis(*gc_grace_ms))
-                    .map_err(|e| format!("fs check gc failed: {e}"))?
+                    .map_err(|e| format!("fs fsck gc failed: {e}"))?
             } else {
                 0
             };
             let clean = report.is_clean();
             if json {
                 let issues: Vec<String> = report.issues.iter().map(|i| format!("{i:?}")).collect();
+                let mut payload = serde_json::json!({
+                    "clean": clean,
+                    "shards_checked": report.shards_checked,
+                    "inodes_checked": report.inodes_checked,
+                    "issues": issues,
+                    "reclaimed_chunks": reclaimed,
+                    "dry_run": *dry_run,
+                });
+                if *dry_run && *gc {
+                    payload["would_reclaim_chunks"] = serde_json::json!(leaked_count);
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "clean": clean,
-                        "shards_checked": report.shards_checked,
-                        "inodes_checked": report.inodes_checked,
-                        "issues": issues,
-                        "reclaimed_chunks": reclaimed,
-                    }))
-                    .map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
                 );
             } else {
                 println!(
@@ -1744,55 +1761,13 @@ fn run_fs(action: &FsAction, fs_client: &mut FsClient, json: bool) -> Result<(),
                 for issue in &report.issues {
                     println!("  - {issue:?}");
                 }
-                if *gc {
+                if *gc && *dry_run {
+                    println!("dry-run: would consider {leaked_count} leaked chunk(s) for gc");
+                } else if *gc {
                     println!("reclaimed {reclaimed} leaked chunk(s)");
                 }
             }
             if !clean {
-                return Err(format!("fs check found {} issue(s)", report.issues.len()));
-            }
-        }
-        FsAction::Fsck { repair } => {
-            let report = fs_client
-                .fsck()
-                .map_err(|e| format!("fs fsck failed: {e}"))?;
-            let deleted = if *repair {
-                fs_client
-                    .fsck_repair(&report)
-                    .map_err(|e| format!("fs fsck repair failed: {e}"))?
-            } else {
-                0
-            };
-            let clean = report.is_clean();
-            if json {
-                let issues: Vec<String> = report.issues.iter().map(|i| format!("{i:?}")).collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "clean": clean,
-                        "shards_checked": report.shards_checked,
-                        "inodes_checked": report.inodes_checked,
-                        "issues": issues,
-                        "deleted_chunks": deleted,
-                    }))
-                    .map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "fsck: {} (shards_checked={}, inodes_checked={}, issues={})",
-                    if clean { "CLEAN" } else { "ISSUES FOUND" },
-                    report.shards_checked,
-                    report.inodes_checked,
-                    report.issues.len()
-                );
-                for issue in &report.issues {
-                    println!("  - {issue:?}");
-                }
-                if *repair {
-                    println!("deleted {deleted} orphan data chunk(s)");
-                }
-            }
-            if !clean && !*repair {
                 return Err(format!("fs fsck found {} issue(s)", report.issues.len()));
             }
         }
@@ -2343,6 +2318,64 @@ mod tests {
         for r in &frontier {
             assert!(r.permanent_durability_nines >= min_nines);
             assert!(r.total_shards <= topo.domains);
+        }
+    }
+
+    #[test]
+    fn cli_parses_cnode_anchor_alias_and_unified_fsck() {
+        let cli1 = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-anchor",
+            "/tmp/a.json",
+            "fs",
+            "fsck",
+            "--gc",
+            "--gc-grace-ms",
+            "250",
+            "--dry-run",
+        ])
+        .expect("parse fs fsck");
+        assert_eq!(cli1.anchor, Some(PathBuf::from("/tmp/a.json")));
+        match cli1.command {
+            Command::Fs {
+                action:
+                    FsAction::Fsck {
+                        gc,
+                        gc_grace_ms,
+                        dry_run,
+                    },
+            } => {
+                assert!(gc);
+                assert_eq!(gc_grace_ms, 250);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Fs::Fsck"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "morze-ctl",
+            "--anchor",
+            "/tmp/b.json",
+            "fs",
+            "check",
+            "--gc",
+        ])
+        .expect("parse fs check alias");
+        assert_eq!(cli2.anchor, Some(PathBuf::from("/tmp/b.json")));
+        match cli2.command {
+            Command::Fs {
+                action:
+                    FsAction::Fsck {
+                        gc,
+                        gc_grace_ms,
+                        dry_run,
+                    },
+            } => {
+                assert!(gc);
+                assert_eq!(gc_grace_ms, 5000);
+                assert!(!dry_run);
+            }
+            _ => panic!("expected Fs::Fsck via check alias"),
         }
     }
 }

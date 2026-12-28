@@ -8,6 +8,8 @@
 //!   [`InMemoryJobStore`]: lease-fenced job lifecycle and checkpoint-based
 //!   failover resume state machine.
 
+#![deny(unused_must_use)]
+
 use std::collections::BTreeMap;
 use std::fmt;
 

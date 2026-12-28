@@ -36,6 +36,8 @@
 //! user closure that could re-enter `Ring` while holding
 //! `&mut RingState`.
 
+#![deny(unused_must_use)]
+
 use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;

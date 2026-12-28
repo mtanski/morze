@@ -3,6 +3,8 @@
 //! offset mismatch, `MZVR` version headers, `NotFound`), and a composable
 //! deterministic [`FaultInjectStore`] wrapper.
 
+#![deny(unused_must_use)]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

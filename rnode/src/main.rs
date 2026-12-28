@@ -11,7 +11,9 @@ use clap::Parser;
 use cnode::wire::{Anchor, AnchorPeer};
 use cnode::{CnodeCommand, KvOp};
 use morze_cnode_client::CnodeClient;
-use morze_logging::{LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE};
+use morze_logging::{
+    LaneLogger, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE,
+};
 use morze_metrics::{
     GaugeAgg, GaugeDef, MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig,
 };
@@ -51,6 +53,7 @@ fn register_worker_heartbeat(
     pool_id: u32,
     now: u64,
     lease_ttl_ms: u64,
+    lifecycle_log: &mut LaneLogger,
 ) {
     let lease_key = format!("rnode/leases/worker/{worker_id}");
     if let Err(e) = coord.propose(CnodeCommand::AcquireLease {
@@ -59,7 +62,15 @@ fn register_worker_heartbeat(
         lease_until_ms: now.saturating_add(lease_ttl_ms),
         now_ms: now,
     }) {
-        eprintln!("worker {worker_id}: failed to renew worker lease: {e}");
+        lifecycle_log.warn(
+            now.saturating_mul(1000),
+            TAG_LIFECYCLE,
+            0,
+            0,
+            worker_id as i64,
+            pool_id as u64,
+            &format!("failed to renew worker lease: {e}"),
+        );
     }
     let value = format!(
         r#"{{"worker_id":{worker_id},"pool_id":{pool_id},"last_heartbeat_ms":{now}}}"#
@@ -73,7 +84,15 @@ fn register_worker_heartbeat(
             lease_key: Some(lease_key),
         }],
     }) {
-        eprintln!("worker {worker_id}: failed to update worker heartbeat: {e}");
+        lifecycle_log.warn(
+            now.saturating_mul(1000),
+            TAG_LIFECYCLE,
+            0,
+            0,
+            worker_id as i64,
+            pool_id as u64,
+            &format!("failed to update worker heartbeat: {e}"),
+        );
     }
 }
 
@@ -249,7 +268,14 @@ fn run(cli: Cli) -> Result<(), String> {
             eprintln!("worker {}: failed to refresh cnode map: {e}", cli.id);
         }
         store.update_from_map(rnode::RepairCoord::get_map(&coord));
-        register_worker_heartbeat(&mut coord, cli.id, cli.pool, now, cli.lease_ttl_ms);
+        register_worker_heartbeat(
+            &mut coord,
+            cli.id,
+            cli.pool,
+            now,
+            cli.lease_ttl_ms,
+            &mut lifecycle_log,
+        );
 
         if now.saturating_sub(last_gc_ms) >= GC_INTERVAL_MS {
             last_gc_ms = now;

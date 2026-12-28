@@ -12,6 +12,8 @@
 //! - `engine`: one iteration of the loop (poll), caller-driven.
 //! - `runtime`: the self-owned `Reactor::run()` loop.
 
+#![deny(unused_must_use)]
+
 pub mod buf;
 pub mod cell;
 pub mod engine;

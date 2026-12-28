@@ -9,6 +9,8 @@
 //! Aggregation happens only on the cold pull/scrape side inside
 //! [`MetricsRegistry::render_prometheus`].
 
+#![deny(unused_must_use)]
+
 use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;

@@ -51,6 +51,12 @@ enum Command {
         /// Output path for the anchor JSON file.
         #[arg(long)]
         out: PathBuf,
+        /// Optional path to read (or write when --generate-auth-token is set) the cluster auth token.
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        /// Generate a random 32-byte hex-encoded cluster auth token.
+        #[arg(long, default_value_t = false)]
+        generate_auth_token: bool,
     },
     /// Run a `cnode` consensus server.
     Serve {
@@ -256,10 +262,80 @@ fn serve(
     Ok(())
 }
 
+fn generate_auth_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    let mut urandom =
+        std::fs::File::open("/dev/urandom").map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("failed to read random bytes from /dev/urandom: {e}"))?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn write_auth_token_file(path: &std::path::Path, token: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open auth token file {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod auth token file {}: {e}", path.display()))?;
+    }
+    file.write_all(token.as_bytes())
+        .map_err(|e| format!("failed to write auth token file {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("failed to sync auth token file {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn resolve_init_auth_token(
+    auth_token_file: Option<&std::path::Path>,
+    generate: bool,
+) -> Result<Option<String>, String> {
+    if generate {
+        let token = generate_auth_token()?;
+        if let Some(path) = auth_token_file {
+            write_auth_token_file(path, &token)?;
+        }
+        Ok(Some(token))
+    } else if let Some(path) = auth_token_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read auth token file {}: {e}", path.display()))?;
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            return Err(format!("auth token file {} is empty", path.display()));
+        }
+        Ok(Some(token))
+    } else {
+        Ok(None)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Init { peers, out } => {
+        Command::Init {
+            peers,
+            out,
+            auth_token_file,
+            generate_auth_token,
+        } => {
             let peers = match parse_peers(&peers) {
                 Ok(p) => p,
                 Err(e) => {
@@ -267,24 +343,34 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let auth_token =
+                match resolve_init_auth_token(auth_token_file.as_deref(), generate_auth_token) {
+                    Ok(tok) => tok,
+                    Err(e) => {
+                        eprintln!("cnode init error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let cluster_uuid = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
+            let has_auth_token = auth_token.is_some();
             let anchor = Anchor {
                 cluster_uuid,
                 peers,
-                auth_token: None,
+                auth_token,
             };
             if let Err(e) = anchor.save(&out) {
                 eprintln!("failed to save anchor to {}: {e}", out.display());
                 return ExitCode::FAILURE;
             }
             println!(
-                "initialized anchor {} (cluster_uuid={}, peers={})",
+                "initialized anchor {} (cluster_uuid={}, peers={}, auth_token={})",
                 out.display(),
                 anchor.cluster_uuid,
-                anchor.peers.len()
+                anchor.peers.len(),
+                if has_auth_token { "configured" } else { "none" }
             );
             ExitCode::SUCCESS
         }
@@ -313,5 +399,78 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_auth_token_is_64_hex_and_unique() {
+        let a = generate_auth_token().expect("generate token a");
+        let b = generate_auth_token().expect("generate token b");
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(b.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn cli_parses_init_auth_token_flags() {
+        let cli = Cli::try_parse_from([
+            "cnode",
+            "init",
+            "--peers",
+            "1=127.0.0.1:9201",
+            "--out",
+            "/tmp/anchor.json",
+            "--auth-token-file",
+            "/tmp/token",
+            "--generate-auth-token",
+        ])
+        .expect("parse cnode init");
+        match cli.cmd {
+            Command::Init {
+                auth_token_file,
+                generate_auth_token,
+                ..
+            } => {
+                assert_eq!(auth_token_file, Some(PathBuf::from("/tmp/token")));
+                assert!(generate_auth_token);
+            }
+            other => panic!("expected Init, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_auth_token_file_sets_0600_and_loads_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cnode-init-tok-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("auth.token");
+        let tok = resolve_init_auth_token(Some(&path), true)
+            .expect("generate and write")
+            .expect("token present");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = resolve_init_auth_token(Some(&path), false)
+            .expect("load token")
+            .expect("token present");
+        assert_eq!(loaded, tok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
