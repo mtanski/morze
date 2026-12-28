@@ -599,8 +599,11 @@ fn parse_binary_root_manifest(
     Ok(())
 }
 
-/// Audit cluster metadata, shard coverage, manifests, SST chunks, shared refcounts,
-/// outbox watermarks, and optional orphan chunks.
+/// Read-only cluster audit covering metadata, shard range coverage, manifests,
+/// SST chunks, shared refcounts, outbox watermarks, and optional orphan detection.
+///
+/// This function never deletes chunks from storage. Passing `gc_orphans = true`
+/// panics immediately; use [`gc_orphans_with_barrier`] to reap orphan chunks.
 pub fn audit_cluster(
     store: &dyn ClusterMetaStore,
     shard_zero: &ShardZero,
@@ -609,12 +612,16 @@ pub fn audit_cluster(
     gc_orphans: bool,
     min_age_secs: u64,
 ) -> FsckReport {
+    assert!(
+        !gc_orphans,
+        "audit_cluster is strictly read-only; use gc_orphans_with_barrier to reap orphan chunks"
+    );
     audit_cluster_internal(
         store,
         shard_zero,
         outbox_watermarks,
         inventory,
-        gc_orphans,
+        false,
         min_age_secs,
         None,
     )

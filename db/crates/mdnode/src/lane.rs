@@ -255,10 +255,22 @@ pub const M_CTR_STMT_CACHE_HITS: usize = 9;
 pub const M_CTR_STMT_CACHE_MISSES: usize = 10;
 
 /// Gauge definitions registered with `morze_metrics::MetricsRegistry`.
-pub const METRIC_GAUGES: &[MetricDef] = &[
-    MetricDef::new("open_shards", "Number of currently open shards on lane"),
-    MetricDef::new("active_txs", "Number of active interactive transactions on lane"),
-    MetricDef::new("slow_queries", "Total slow queries observed on lane"),
+pub const METRIC_GAUGES: &[morze_metrics::GaugeDef] = &[
+    morze_metrics::GaugeDef::new(
+        "open_shards",
+        "Number of currently open shards on lane",
+        morze_metrics::GaugeAgg::Sum,
+    ),
+    morze_metrics::GaugeDef::new(
+        "active_txs",
+        "Number of active interactive transactions on lane",
+        morze_metrics::GaugeAgg::Sum,
+    ),
+    morze_metrics::GaugeDef::new(
+        "slow_queries",
+        "Total slow queries observed on lane",
+        morze_metrics::GaugeAgg::Sum,
+    ),
 ];
 
 pub const M_GAUGE_OPEN_SHARDS: usize = 0;

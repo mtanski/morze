@@ -8,6 +8,10 @@ license.workspace = true
 name = "mdnode"
 path = "src/main.rs"
 
+[features]
+default = []
+http-tls = ["morze-metrics/tls"]
+
 [dependencies]
 morzedb-proto = { path = "../proto" }
 morzedb-sql = { path = "../sql" }

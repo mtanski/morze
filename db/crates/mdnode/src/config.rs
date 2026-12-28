@@ -60,7 +60,8 @@ pub struct MdnodeConfig {
     pub dedupe_ring_cap: usize,
     pub manifest_gc_grace_ms: u64,
     /// Interval in milliseconds for the autonomous dead-lease failover watchdog.
-    /// `0` disables background polling (default for deterministic unit tests).
+    /// Production default is `1000`; `0` disables background polling (used by
+    /// [`MdnodeConfig::for_test`]).
     pub failover_poll_ms: u64,
     pub lsm: LsmConfig,
 }
@@ -96,8 +97,19 @@ impl Default for MdnodeConfig {
             reply_timeout_ms: 10_000,
             dedupe_ring_cap: 1024,
             manifest_gc_grace_ms: 5_000,
-            failover_poll_ms: 0,
+            failover_poll_ms: 1_000,
             lsm: default_lsm_config(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MdnodeConfig {
+    /// Deterministic configuration for unit tests (disables background failover polling).
+    pub fn for_test() -> Self {
+        Self {
+            failover_poll_ms: 0,
+            ..Self::default()
         }
     }
 }
@@ -459,10 +471,10 @@ impl MdnodeConfig {
         validate_ratio("clamped_waste_threshold", self.clamped_waste_threshold)?;
 
         match self.log_level.to_ascii_lowercase().as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {}
+            "off" | "trace" | "debug" | "info" | "warn" | "error" => {}
             other => {
                 return Err(format!(
-                    "invalid log_level '{other}': expected trace, debug, info, warn, or error"
+                    "invalid log_level '{other}': expected off, trace, debug, info, warn, or error"
                 ));
             }
         }

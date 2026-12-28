@@ -8,7 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 use morze_cnode_proto::wire::{Anchor, AnchorPeer};
-use morzedb_mdnode::{InMemoryClusterStore, MdnodeConfig, MdnodeServer, RealClusterStore};
+use morzedb_mdnode::server::ServerRuntimeOptions;
+use morzedb_mdnode::{
+    InMemoryClusterStore, LaneAuth, MdnodeConfig, MdnodeServer, RealClusterStore,
+};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -38,6 +41,7 @@ fn install_signal_handlers() {}
 struct CliOptions {
     cfg: MdnodeConfig,
     cnode_anchor: Option<PathBuf>,
+    runtime_opts: ServerRuntimeOptions,
 }
 
 fn load_anchor(path: &Path) -> Result<Anchor, String> {
@@ -76,6 +80,12 @@ fn parse_args() -> Result<CliOptions, String> {
     }
 
     let mut cnode_anchor: Option<PathBuf> = None;
+    let mut idle_poll_time_us: Option<u64> = None;
+    let mut poll_mode: Option<String> = None;
+    #[cfg(feature = "http-tls")]
+    let mut http_tls_cert: Option<PathBuf> = None;
+    #[cfg(feature = "http-tls")]
+    let mut http_tls_key: Option<PathBuf> = None;
     let mut args = raw_args.into_iter();
     while let Some(flag) = args.next() {
         let mut val = || {
@@ -175,14 +185,53 @@ fn parse_args() -> Result<CliOptions, String> {
                     .parse()
                     .map_err(|e| format!("invalid --nvme-cache-max-bytes: {e}"))?;
             }
+            "--idle-poll-time-us" => {
+                idle_poll_time_us = Some(
+                    val()?
+                        .parse()
+                        .map_err(|e| format!("invalid --idle-poll-time-us: {e}"))?,
+                );
+            }
+            "--poll-mode" => {
+                let mode = val()?.to_ascii_lowercase();
+                match mode.as_str() {
+                    "eventfd" | "adaptive" | "busy" => poll_mode = Some(mode),
+                    other => {
+                        return Err(format!(
+                            "invalid --poll-mode '{other}': expected eventfd, adaptive, or busy"
+                        ));
+                    }
+                }
+            }
+            #[cfg(feature = "http-tls")]
+            "--http-tls-cert" => {
+                http_tls_cert = Some(PathBuf::from(val()?));
+            }
+            #[cfg(feature = "http-tls")]
+            "--http-tls-key" => {
+                http_tls_key = Some(PathBuf::from(val()?));
+            }
             "-h" | "--help" => {
+                #[cfg(feature = "http-tls")]
                 println!(
                     "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
                      [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
                      [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
                      [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
                      [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS] \
-                     [--nvme-cache-path DIR] [--nvme-cache-max-bytes N]"
+                     [--nvme-cache-path DIR] [--nvme-cache-max-bytes N] \
+                     [--idle-poll-time-us US] [--poll-mode MODE] \
+                     [--http-tls-cert PATH] [--http-tls-key PATH]"
+                );
+                #[cfg(not(feature = "http-tls"))]
+                println!(
+                    "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
+                     [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
+                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
+                     [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
+                     [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS] \
+                     [--nvme-cache-path DIR] [--nvme-cache-max-bytes N] \
+                     [--idle-poll-time-us US] [--poll-mode MODE]"
                 );
                 std::process::exit(0);
             }
@@ -191,7 +240,29 @@ fn parse_args() -> Result<CliOptions, String> {
     }
 
     cfg.validate()?;
-    Ok(CliOptions { cfg, cnode_anchor })
+    let resolved_idle_poll_us = match (idle_poll_time_us, poll_mode.as_deref()) {
+        (Some(us), _) => us,
+        (None, Some("eventfd")) | (None, None) => 0,
+        (None, Some("adaptive")) => 50,
+        (None, Some("busy")) => 500,
+        (None, Some(_)) => 0,
+    };
+    #[cfg(feature = "http-tls")]
+    if http_tls_cert.is_some() ^ http_tls_key.is_some() {
+        return Err("both --http-tls-cert and --http-tls-key must be provided together".to_string());
+    }
+    let runtime_opts = ServerRuntimeOptions {
+        idle_poll_time_us: resolved_idle_poll_us,
+        #[cfg(feature = "http-tls")]
+        http_tls_cert,
+        #[cfg(feature = "http-tls")]
+        http_tls_key,
+    };
+    Ok(CliOptions {
+        cfg,
+        cnode_anchor,
+        runtime_opts,
+    })
 }
 
 fn main() {
@@ -203,6 +274,7 @@ fn main() {
         }
     };
     let mut cfg = opts.cfg;
+    let runtime_opts = opts.runtime_opts;
 
     let server = if let Some(anchor_path) = opts.cnode_anchor {
         match load_anchor(&anchor_path) {
@@ -214,7 +286,12 @@ fn main() {
                 let pool_id = cfg.pool_id;
                 let cluster_uuid = cfg.cluster_uuid;
                 match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, anchor.peers) {
-                    Ok(store) => MdnodeServer::start_with_store(cfg, Arc::new(store)),
+                    Ok(store) => MdnodeServer::start_with_store_and_options(
+                        cfg,
+                        Arc::new(store),
+                        LaneAuth::default(),
+                        runtime_opts,
+                    ),
                     Err(e) => {
                         eprintln!("mdnode: failed to connect cluster store: {e}");
                         std::process::exit(1);
@@ -228,7 +305,7 @@ fn main() {
         }
     } else if cfg.cnode_peers.is_empty() {
         let store = Arc::new(InMemoryClusterStore::new());
-        MdnodeServer::start_with_store(cfg, store)
+        MdnodeServer::start_with_store_and_options(cfg, store, LaneAuth::default(), runtime_opts)
     } else {
         let peers: Vec<AnchorPeer> = cfg
             .cnode_peers
@@ -243,7 +320,12 @@ fn main() {
         let pool_id = cfg.pool_id;
         let cluster_uuid = cfg.cluster_uuid;
         match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, peers) {
-            Ok(store) => MdnodeServer::start_with_store(cfg, Arc::new(store)),
+            Ok(store) => MdnodeServer::start_with_store_and_options(
+                cfg,
+                Arc::new(store),
+                LaneAuth::default(),
+                runtime_opts,
+            ),
             Err(e) => {
                 eprintln!("mdnode: failed to connect cluster store: {e}");
                 std::process::exit(1);

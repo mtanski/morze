@@ -861,6 +861,39 @@ fn persist_state(
     Ok((ptr, manifest_chunk_id))
 }
 
+/// Proof token returned only after a `Shard 0` `MZR2` root-pointer CAS has
+/// durably committed in `ClusterMetaStore`.
+///
+/// Used to gate obsolete-manifest GC enqueue calls via
+/// [`crate::cleanup::PendingManifestGc::enqueue_after_snapshot`].
+#[must_use = "a DurableSnapshotProof attests to a committed MZR2 root CAS"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableSnapshotProof {
+    manifest_chunk_id: u128,
+    snapshot_gen: u64,
+    leader_epoch: u64,
+}
+
+impl DurableSnapshotProof {
+    /// Chunk ID of the committed `LsmManifest` snapshot.
+    #[inline]
+    pub fn manifest_chunk_id(&self) -> u128 {
+        self.manifest_chunk_id
+    }
+
+    /// Monotonic `snapshot_gen` written in the committed `MZR2` root pointer.
+    #[inline]
+    pub fn snapshot_gen(&self) -> u64 {
+        self.snapshot_gen
+    }
+
+    /// Leader lease epoch verified at CAS commit time (`0` when lease enforcement is disabled).
+    #[inline]
+    pub fn leader_epoch(&self) -> u64 {
+        self.leader_epoch
+    }
+}
+
 /// Shared handle to `Shard 0` (`metadb_meta`) state.
 ///
 /// Accessed on control-plane operations (DDL, split, route sync, manifest
@@ -962,19 +995,24 @@ impl ShardZero {
     }
 
     /// Persist a binary `morze-lsm` + `morze-log` snapshot of `Shard 0` into
-    /// `ClusterMetaStore` and CAS-update `morzedb/<tenant_id>/root_meta_shard` (`MZR2`).
-    pub fn save_snapshot(&self, store: &dyn ClusterMetaStore) -> Result<u128, String> {
+    /// `ClusterMetaStore` and CAS-update `morzedb/<tenant_id>/root_meta_shard` (`MZR2`),
+    /// returning a [`DurableSnapshotProof`] attesting to the committed root pointer.
+    #[must_use = "snapshot commit failure must be handled"]
+    pub fn save_snapshot_with_proof(
+        &self,
+        store: &dyn ClusterMetaStore,
+    ) -> Result<DurableSnapshotProof, String> {
         let _persist_guard = self
             .persist_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (expected, copy, next_gen) = {
+        let (expected, copy, next_gen, leader_epoch) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
             let expected = st.last_persisted_ptr;
             let next_gen = st.snapshot_gen.saturating_add(1);
             let mut copy = st.clone();
             copy.snapshot_gen = next_gen;
-            (expected, copy, next_gen)
+            (expected, copy, next_gen, st.leader_lease_epoch.unwrap_or(0))
         };
         let (ptr, manifest_chunk_id) = persist_state(
             &copy,
@@ -988,7 +1026,19 @@ impl ShardZero {
             st.snapshot_gen = st.snapshot_gen.max(next_gen);
             st.last_persisted_ptr = Some(ptr);
         }
-        Ok(manifest_chunk_id)
+        Ok(DurableSnapshotProof {
+            manifest_chunk_id,
+            snapshot_gen: next_gen,
+            leader_epoch,
+        })
+    }
+
+    /// Persist a binary `morze-lsm` + `morze-log` snapshot of `Shard 0` into
+    /// `ClusterMetaStore` and CAS-update `morzedb/<tenant_id>/root_meta_shard` (`MZR2`).
+    #[must_use = "snapshot commit failure must be handled"]
+    pub fn save_snapshot(&self, store: &dyn ClusterMetaStore) -> Result<u128, String> {
+        self.save_snapshot_with_proof(store)
+            .map(|p| p.manifest_chunk_id())
     }
 
     /// Refresh `Shard 0` from `ClusterMetaStore` if a newer snapshot has been committed.
@@ -996,6 +1046,7 @@ impl ShardZero {
     /// Returns `Ok(true)` when the local in-memory state was replaced with a newer
     /// remote snapshot, `Ok(false)` when no root pointer exists or the remote snapshot
     /// is not newer than the local copy.
+    #[must_use = "check whether a newer snapshot was reloaded or an error occurred"]
     pub fn reload_from_store(&self, store: &dyn ClusterMetaStore) -> Result<bool, String> {
         let _persist_guard = self
             .persist_mu
@@ -1223,6 +1274,7 @@ impl ShardZero {
     /// the manifest pointer and bumping `manifest_gen`. Returns `Ok(false)` if the
     /// shard is absent, `"split"`, or fenced out by a different owner, lease epoch,
     /// or manifest generation.
+    #[must_use = "check whether the fenced manifest CAS succeeded or failed"]
     pub fn update_shard_manifest_fenced(
         &self,
         shard_id: u64,
@@ -1618,6 +1670,7 @@ impl ShardZeroLogManifestStore {
 
     /// Persist the updated log manifest pointer in a durable binary `Shard 0` snapshot first,
     /// committing the in-memory update only after the `MZR2` root-pointer CAS succeeds.
+    #[must_use = "handle durable log manifest commit errors"]
     pub fn put_durable(
         &self,
         shard_id: u64,

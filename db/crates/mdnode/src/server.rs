@@ -14,21 +14,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use laneio::tcp::{TcpCompletion, TcpSource, TCP_TOKEN_MASK};
-use laneio::{LaneMeshHandle, LaneRuntime, LaneRuntimeConfig};
+use laneio::{LaneMeshHandle, LaneRuntime, LaneRuntimeConfig, LaneWaker, DOMAIN_WAKE};
 use morze_logging::{
     LogControl, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_COMPACT,
     TAG_FAILOVER, TAG_GC, TAG_LIFECYCLE, TAG_OUTBOX, TAG_SEAL, TAG_SPLIT,
 };
 use morze_lsm::{LsmConfig, LsmEngine, LsmManifest, LsmScan};
-use morze_metrics::{MetricsRegistry, MetricsServer, MetricsServerConfig};
+use morze_metrics::{
+    GaugeAgg, GaugeDef, MetricsRegistry, MetricsServer, MetricsServerConfig,
+};
 use morzedb_proto::{
     decode_request_envelope, decode_response, encode_request_envelope, encode_response, ErrorCode,
     OutboxEntry, RequestEnvelope, RpcErrorPayload, RpcRequest, RpcResponse, MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
 };
-use reactor::{GenericFiber, GenericFiberApi, GenericFiberStatus};
+use reactor::{AdaptiveSpinner, GenericFiber, GenericFiberApi, GenericFiberStatus};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::chunk_id::next_bg_chunk_base;
+pub use crate::chunk_id::{temp_pins_chunk_id, TEMP_PINS_CHUNK_ID};
 use crate::cleanup::{
     defer_compaction_release, discard_staged_compaction, pick_split_key, stage_compaction_job,
     PendingManifestGc,
@@ -45,17 +49,31 @@ use crate::meta::{ShardRecord, ShardZero};
 use crate::nvme_cache::{NvmeCachingClusterStore, NvmeReadCache};
 use crate::outbox::TempPinTable;
 
-/// Reserved chunk ID base tag for persisted `TempPinTable` (`MTP2`).
-pub const TEMP_PINS_CHUNK_ID: u128 = 0x4000_0000_0000_0000_0000_0000_0000_0001;
+/// Optional runtime tuning and TLS settings for [`MdnodeServer`].
+#[derive(Debug, Clone, Default)]
+pub struct ServerRuntimeOptions {
+    /// Adaptive busy-poll window in microseconds before parking on `eventfd`.
+    /// Defaults to `0` (pure `eventfd` wakeup, ~5-15 us, 0% idle CPU).
+    pub idle_poll_time_us: u64,
+    #[cfg(feature = "http-tls")]
+    pub http_tls_cert: Option<std::path::PathBuf>,
+    #[cfg(feature = "http-tls")]
+    pub http_tls_key: Option<std::path::PathBuf>,
+}
 
 const LISTEN_BACKLOG: i32 = 128;
 const ACCEPT_TOKEN: u64 = 0;
+const WAKE_TOKEN: u64 = 0;
 const MESH_RING_CAP: usize = 1024;
 const MESH_RETRY_CAP: usize = 1024;
 const CTRL_RING_CAP: usize = 256;
 const OFFLOAD_RING_CAP: usize = 256;
 const OUTBOX_SENDER_CAP: usize = 64;
-const IDLE_WAIT_US: u64 = 5_000;
+/// Safety-net `io_uring::wait` timeout (100 ms) solely for reaping expired
+/// interactive transactions/waiters when idle. Cross-lane mesh messages,
+/// `bg_offload` replies, `lane_ctrl` pushes, and shutdown wake immediately via
+/// `LaneWaker` (`eventfd`).
+const IDLE_SAFETY_TIMEOUT_US: u64 = 100_000;
 const BG_IDLE_SLEEP_MS: u64 = 10;
 const AUTO_SPLIT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const DROP_CANCEL_MAX_ATTEMPTS: u32 = 64;
@@ -63,49 +81,6 @@ const DROP_CANCEL_DEADLINE: Duration = Duration::from_millis(200);
 const CONN_PAYLOAD_SHRINK_THRESHOLD: usize = 64 * 1024;
 const CONN_PAYLOAD_SHRINK_TO: usize = 4 * 1024;
 const OUTBOX_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
-
-static BG_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Allocate a salted base chunk ID for background SST (`0x2`) or manifest (`0x3`)
-/// writes.
-///
-/// Bit layout:
-/// - `[127:124]`: `type_nibble`
-/// - `[123:112]`: 12-bit `node_id` prefix (`node_id & 0x0FFF`; distinct nodes in a
-///   cluster should use IDs in `1..=4095` to avoid prefix aliasing)
-/// - `[111:104]`: reserved background lane tag `0xFE` (`254`; lane tags `254..=255`
-///   are reserved, so `MdnodeConfig::validate` enforces `lanes <= 253`)
-/// - `[103:64]`: 40-bit mixed time/pid/counter salt
-/// - `[63:0]`: monotonic per-worker sequence starting at `1`
-fn next_bg_chunk_base(type_nibble: u128, node_id: u64) -> u128 {
-    let seq = BG_SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id() as u64;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or_else(|_| now_ms().saturating_mul(1_000_000));
-    let mixed = (nanos.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-        ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ seq.wrapping_mul(0x94d0_49bb_1331_11eb))
-        & 0x0000_00FF_FFFF_FFFF;
-    let node_bits = ((node_id & 0x0FFF) as u128) << 112;
-    let bg_tag_bits = 0xFEu128 << 104;
-    (type_nibble << 124) | node_bits | bg_tag_bits | ((mixed as u128) << 64) | 1
-}
-
-/// Compute a deterministic, tenant- and node-namespaced chunk ID for the
-/// persisted `TempPinTable` (`MTP2`) so multiple `mdnode`s never collide.
-pub fn temp_pins_chunk_id(tenant_id: &str, node_id: u64) -> u128 {
-    // FNV-1a 64-bit hash over tenant_id bytes.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in tenant_id.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    0x4000_0000_0000_0000_0000_0000_0000_0000u128
-        | (((h & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64)
-        | (node_id as u128)
-}
 
 fn bind_reuseport_with_addr(addr: SocketAddr, backlog: i32) -> io::Result<(OwnedFd, SocketAddr)> {
     let owned = TcpSource::bind_reuseport(addr, backlog)?;
@@ -448,6 +423,9 @@ struct ConnSlot {
 struct LaneFiberDriver {
     listen_fd: OwnedFd,
     tcp: TcpSource,
+    waker: Arc<LaneWaker>,
+    wake_armed: bool,
+    wake_scratch: Vec<(u64, i32)>,
     lane_state: LaneState,
     mesh: LaneMeshHandle<CrossLaneMsg>,
     mesh_retry: VecDeque<(usize, CrossLaneMsg)>,
@@ -478,6 +456,7 @@ impl LaneFiberDriver {
     fn new(
         listen_fd: OwnedFd,
         tcp: TcpSource,
+        waker: Arc<LaneWaker>,
         lane_state: LaneState,
         mesh: LaneMeshHandle<CrossLaneMsg>,
         bg_offload_tx: Producer<BgOffloadReq>,
@@ -492,6 +471,9 @@ impl LaneFiberDriver {
         Self {
             listen_fd,
             tcp,
+            waker,
+            wake_armed: false,
+            wake_scratch: Vec::new(),
             lane_state,
             mesh,
             mesh_retry: VecDeque::new(),
@@ -592,6 +574,36 @@ impl LaneFiberDriver {
         }
     }
 
+    fn arm_wake(&mut self) {
+        if !self.wake_armed
+            && self
+                .tcp
+                .ring()
+                .push_for(DOMAIN_WAKE, self.waker.poll_add_sqe(WAKE_TOKEN))
+        {
+            self.wake_armed = true;
+        }
+    }
+
+    fn drain_wake_completions(&mut self) -> bool {
+        self.wake_scratch.clear();
+        self.tcp.ring().take(DOMAIN_WAKE, &mut self.wake_scratch);
+        if self.wake_scratch.is_empty() {
+            return false;
+        }
+        self.wake_armed = false;
+        let _ = self.waker.drain();
+        true
+    }
+
+    fn has_pending_external(&self) -> bool {
+        self.mesh.has_pending()
+            || !self.mesh_retry.is_empty()
+            || !self.bg_offload_rx.is_empty()
+            || !self.lane_ctrl_rx.is_empty()
+            || self.tcp.ring().parked()
+    }
+
     fn retry_pending_closes(&mut self) {
         while !self.pending_closes.is_empty() {
             let fd = self.pending_closes[0];
@@ -622,11 +634,16 @@ impl LaneFiberDriver {
         }
         self.retry_pending_closes();
         self.arm_accept();
+        self.arm_wake();
 
         // 1. Harvest raw CQEs from the lane io_uring CQ (parking foreign domains)
-        //    and drain all DOMAIN_TCP completions.
+        //    and drain all DOMAIN_TCP and DOMAIN_WAKE completions.
         self.completions.clear();
         self.tcp.drain_all_for_drop(&mut self.completions);
+        if self.drain_wake_completions() {
+            did_work = true;
+            self.arm_wake();
+        }
         if !self.completions.is_empty() {
             did_work = true;
         }
@@ -1363,15 +1380,34 @@ impl MdnodeServer {
         cluster_store: Arc<dyn ClusterMetaStore>,
         auth: LaneAuth,
     ) -> Result<Self, String> {
+        Self::start_with_store_and_options(
+            cfg,
+            cluster_store,
+            auth,
+            ServerRuntimeOptions::default(),
+        )
+    }
+
+    /// Start an `MdnodeServer` backed by `cluster_store`, [`LaneAuth`], and
+    /// [`ServerRuntimeOptions`] (adaptive spin window and optional HTTP TLS).
+    pub fn start_with_store_and_options(
+        cfg: MdnodeConfig,
+        cluster_store: Arc<dyn ClusterMetaStore>,
+        auth: LaneAuth,
+        opts: ServerRuntimeOptions,
+    ) -> Result<Self, String> {
         cfg.validate()?;
         let (listen0, local_addr) = bind_reuseport_with_addr(cfg.bind_addr, LISTEN_BACKLOG)
             .map_err(|e| format!("failed to bind {}: {e}", cfg.bind_addr))?;
+        let _ = TcpSource::attach_reuseport_cbpf(listen0.as_raw_fd(), cfg.lanes);
 
         let mut listen_fds = Vec::with_capacity(cfg.lanes);
         listen_fds.push(listen0);
         for lane_idx in 1..cfg.lanes {
-            let (fd, _) = bind_reuseport_with_addr(local_addr, LISTEN_BACKLOG)
-                .map_err(|e| format!("failed to bind reuseport lane {lane_idx} on {local_addr}: {e}"))?;
+            let (fd, _) = bind_reuseport_with_addr(local_addr, LISTEN_BACKLOG).map_err(|e| {
+                format!("failed to bind reuseport lane {lane_idx} on {local_addr}: {e}")
+            })?;
+            let _ = TcpSource::attach_reuseport_cbpf(fd.as_raw_fd(), cfg.lanes);
             listen_fds.push(fd);
         }
 
@@ -1396,10 +1432,14 @@ impl MdnodeServer {
         let logger_arc = Arc::new(logger_sys);
 
         // Start shared-nothing metrics registry and optional HTTP scrape/debug server.
+        let gauge_defs: Vec<GaugeDef> = METRIC_GAUGES
+            .iter()
+            .map(|d| GaugeDef::new(d.name, d.help, GaugeAgg::Sum))
+            .collect();
         let metrics = Arc::new(MetricsRegistry::new(
             "mdnode",
             METRIC_COUNTERS,
-            METRIC_GAUGES,
+            &gauge_defs,
             METRIC_HISTOGRAMS,
             cfg.lanes,
         ));
@@ -1417,6 +1457,10 @@ impl MdnodeServer {
                     log_control: Some(Arc::clone(&log_control)),
                     debug_logs_fn: Some(debug_fn),
                     debug_trace_fn: None,
+                    #[cfg(feature = "http-tls")]
+                    tls_cert: opts.http_tls_cert.clone(),
+                    #[cfg(feature = "http-tls")]
+                    tls_key: opts.http_tls_key.clone(),
                 },
             )
             .map_err(|e| format!("failed to start metrics server on {bind_addr}: {e}"))?;
@@ -1497,6 +1541,110 @@ impl MdnodeServer {
                 }));
             }
         }
+
+        // Launch per-lane `LaneRuntime` threads BEFORE `mdnode-bg` so the
+        // per-lane `LaneWaker` doorbells can be wired directly into `mdnode-bg`
+        // for `lane_ctrl` and `bg_offload` wakeups.
+        let lane_cfg_shared = cfg.clone();
+        let lane_store_shared = Arc::clone(&cluster_store);
+        let lane_s0_shared = shard_zero.clone();
+        let lane_lease_shared = Arc::clone(&lease_status);
+        let lane_auth_shared = auth;
+        let lane_metrics_shared = Arc::clone(&metrics);
+        let lane_drain_shared = Arc::clone(&draining);
+        let lane_stop_shared = Arc::clone(&stopping);
+        let lane_max_conns = (cfg.max_connections / cfg.lanes.max(1)).max(1);
+        let lane_max_ingress = (cfg.ingress_channel_cap / cfg.lanes.max(1)).max(1);
+        let lane_reply_timeout = Duration::from_millis(cfg.reply_timeout_ms.max(100));
+        let lane_idle_poll_time_us = opts.idle_poll_time_us;
+        let lane_owner_addr = local_addr.to_string();
+
+        let runtime_cfg = LaneRuntimeConfig {
+            num_lanes: cfg.lanes,
+            ring_sq: 256,
+            ring_cq: 512,
+            pin_cores: false,
+            mesh_ring_cap: MESH_RING_CAP,
+        };
+        let lane_runtime =
+            LaneRuntime::spawn_with_mesh::<CrossLaneMsg, _>(runtime_cfg, move |lane, mesh| {
+                let bundle = lane_bundles_slot
+                    .lock()
+                    .expect("init bundles lock poisoned")[lane.lane_id]
+                    .take()
+                    .expect("lane init bundle already taken");
+                let tcp = TcpSource::new(Arc::clone(&lane.ring));
+                let lane_state = LaneState::new(
+                    lane.lane_id,
+                    &lane_cfg_shared,
+                    Arc::clone(&lane_store_shared),
+                    lane_s0_shared.clone(),
+                    Arc::clone(&lane_lease_shared),
+                    bundle.bg_tx,
+                    lane_auth_shared.clone(),
+                    bundle.logger,
+                    lane_metrics_shared.lane_writer(lane.lane_id),
+                );
+                let conn_ctx = Arc::new(ConnCtx {
+                    lane_idx: lane.lane_id,
+                    lane_count: lane_cfg_shared.lanes,
+                    node_id: lane_cfg_shared.node_id,
+                    owner_addr: lane_owner_addr.clone(),
+                    shard_zero: lane_s0_shared.clone(),
+                    draining: Arc::clone(&lane_drain_shared),
+                    stopping: Arc::clone(&lane_stop_shared),
+                });
+                let mut driver = LaneFiberDriver::new(
+                    bundle.listen_fd,
+                    tcp,
+                    Arc::clone(&lane.waker),
+                    lane_state,
+                    mesh,
+                    bundle.bg_offload_tx,
+                    bundle.bg_offload_rx,
+                    bundle.lane_ctrl_rx,
+                    conn_ctx,
+                    Arc::clone(&lane_metrics_shared),
+                    lane_max_conns,
+                    lane_max_ingress,
+                    lane_reply_timeout,
+                );
+                let mut spinner = AdaptiveSpinner::new(lane_idle_poll_time_us);
+                while !lane.is_stopped() {
+                    let did_work = driver.run_round();
+                    if did_work || lane.is_stopped() {
+                        spinner.reset();
+                        continue;
+                    }
+                    if spinner.should_spin(false) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    driver.arm_wake();
+                    let _ = driver.tcp.ring().submit();
+                    if !driver.wake_armed {
+                        driver.arm_wake();
+                        if driver.wake_armed {
+                            let _ = driver.tcp.ring().submit();
+                        }
+                    }
+                    driver.waker.enter_sleep();
+                    if !driver.has_pending_external() && !lane.is_stopped() {
+                        if driver.wake_armed {
+                            let _ = lane.ring.wait(1, IDLE_SAFETY_TIMEOUT_US);
+                        } else {
+                            let _ = lane.ring.wait(0, 0);
+                        }
+                    }
+                    driver.waker.exit_sleep();
+                    let _ = driver.waker.drain();
+                }
+                // Drain queued completions/messages before flushing shards on shutdown.
+                let _ = driver.run_round();
+                driver.lane_state.flush_and_shutdown();
+            })
+            .map_err(|e| format!("failed to spawn LaneRuntime: {e}"))?;
+        let bg_lane_wakers: Vec<Arc<LaneWaker>> = lane_runtime.wakers().to_vec();
 
         // Background worker exclusively owning TempPinTable and executing live
         // compaction, auto-split, outbox, GC, and TempPin offload jobs.
@@ -1603,12 +1751,13 @@ impl MdnodeServer {
 
                     // Retry draining pending control messages and offload responses before
                     // popping new work.
-                    if flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl) {
+                    if flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl, &bg_lane_wakers) {
                         did_work = true;
                     }
                     if flush_pending_offload_resps(
                         &mut bg_offload_resp_txs,
                         &mut pending_offload_resps,
+                        &bg_lane_wakers,
                     ) {
                         did_work = true;
                     }
@@ -1651,6 +1800,7 @@ impl MdnodeServer {
                                         &mut shard_zero_dirty,
                                         &mut lane_ctrl_txs,
                                         &mut pending_ctrl,
+                                        &bg_lane_wakers,
                                         Some(&outbox_tx),
                                         other,
                                         &mut pending_gc,
@@ -1673,6 +1823,7 @@ impl MdnodeServer {
                                 },
                                 &mut bg_offload_resp_txs,
                                 &mut pending_offload_resps,
+                                &bg_lane_wakers,
                             );
                             bg_count.fetch_add(1, Ordering::Relaxed);
                             did_work = true;
@@ -1697,6 +1848,7 @@ impl MdnodeServer {
                                 &mut shard_zero_dirty,
                                 &mut lane_ctrl_txs,
                                 &mut pending_ctrl,
+                                &bg_lane_wakers,
                                 Some(&outbox_tx),
                                 job,
                                 &mut pending_gc,
@@ -1715,11 +1867,11 @@ impl MdnodeServer {
 
                     if shard_zero_dirty {
                         if bg_s0.leader_lease_epoch().is_some() {
-                            if bg_s0.save_snapshot(bg_raw_store.as_ref()).is_ok() {
+                            if let Ok(proof) = bg_s0.save_snapshot_with_proof(bg_raw_store.as_ref()) {
                                 shard_zero_dirty = false;
                                 let now = now_ms();
                                 for cid in pending_durable_gc.drain(..) {
-                                    pending_gc.enqueue(cid, now);
+                                    pending_gc.enqueue_after_snapshot(cid, now, &proof);
                                 }
                             }
                         } else if matches!(
@@ -1793,10 +1945,11 @@ impl MdnodeServer {
 
                 // Final drain on shutdown.
                 let ts_us = bg_start.elapsed().as_micros() as u64;
-                let _ = flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl);
+                let _ = flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl, &bg_lane_wakers);
                 let _ = flush_pending_offload_resps(
                     &mut bg_offload_resp_txs,
                     &mut pending_offload_resps,
+                    &bg_lane_wakers,
                 );
                 for lane_idx in 0..bg_offload_req_rxs.len() {
                     while let Ok(off) = bg_offload_req_rxs[lane_idx].pop() {
@@ -1836,6 +1989,7 @@ impl MdnodeServer {
                             },
                             &mut bg_offload_resp_txs,
                             &mut pending_offload_resps,
+                            &bg_lane_wakers,
                         );
                         bg_count.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1857,6 +2011,7 @@ impl MdnodeServer {
                             &mut shard_zero_dirty,
                             &mut lane_ctrl_txs,
                             &mut pending_ctrl,
+                            &bg_lane_wakers,
                             None,
                             job,
                             &mut pending_gc,
@@ -1871,10 +2026,11 @@ impl MdnodeServer {
                         bg_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                let _ = flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl);
+                let _ = flush_pending_ctrl(&mut lane_ctrl_txs, &mut pending_ctrl, &bg_lane_wakers);
                 let _ = flush_pending_offload_resps(
                     &mut bg_offload_resp_txs,
                     &mut pending_offload_resps,
+                    &bg_lane_wakers,
                 );
                 drop(outbox_tx);
                 if let Some(h) = outbox_handle {
@@ -1908,82 +2064,6 @@ impl MdnodeServer {
                 }
             })
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
-
-        // Launch per-lane `LaneRuntime` threads with `SO_REUSEPORT` `TcpSource`
-        // and `N x N` lock-free `rtrb` `CrossLaneMesh`.
-        let lane_cfg_shared = cfg.clone();
-        let lane_store_shared = Arc::clone(&cluster_store);
-        let lane_s0_shared = shard_zero.clone();
-        let lane_lease_shared = Arc::clone(&lease_status);
-        let lane_auth_shared = auth;
-        let lane_metrics_shared = Arc::clone(&metrics);
-        let lane_drain_shared = Arc::clone(&draining);
-        let lane_stop_shared = Arc::clone(&stopping);
-        let lane_max_conns = (cfg.max_connections / cfg.lanes.max(1)).max(1);
-        let lane_max_ingress = (cfg.ingress_channel_cap / cfg.lanes.max(1)).max(1);
-        let lane_reply_timeout = Duration::from_millis(cfg.reply_timeout_ms.max(100));
-        let lane_owner_addr = local_addr.to_string();
-
-        let runtime_cfg = LaneRuntimeConfig {
-            num_lanes: cfg.lanes,
-            ring_sq: 256,
-            ring_cq: 512,
-            pin_cores: false,
-            mesh_ring_cap: MESH_RING_CAP,
-        };
-        let lane_runtime =
-            LaneRuntime::spawn_with_mesh::<CrossLaneMsg, _>(runtime_cfg, move |lane, mesh| {
-                let bundle = lane_bundles_slot
-                    .lock()
-                    .expect("init bundles lock poisoned")[lane.lane_id]
-                    .take()
-                    .expect("lane init bundle already taken");
-                let tcp = TcpSource::new(Arc::clone(&lane.ring));
-                let lane_state = LaneState::new(
-                    lane.lane_id,
-                    &lane_cfg_shared,
-                    Arc::clone(&lane_store_shared),
-                    lane_s0_shared.clone(),
-                    Arc::clone(&lane_lease_shared),
-                    bundle.bg_tx,
-                    lane_auth_shared.clone(),
-                    bundle.logger,
-                    lane_metrics_shared.lane_writer(lane.lane_id),
-                );
-                let conn_ctx = Arc::new(ConnCtx {
-                    lane_idx: lane.lane_id,
-                    lane_count: lane_cfg_shared.lanes,
-                    node_id: lane_cfg_shared.node_id,
-                    owner_addr: lane_owner_addr.clone(),
-                    shard_zero: lane_s0_shared.clone(),
-                    draining: Arc::clone(&lane_drain_shared),
-                    stopping: Arc::clone(&lane_stop_shared),
-                });
-                let mut driver = LaneFiberDriver::new(
-                    bundle.listen_fd,
-                    tcp,
-                    lane_state,
-                    mesh,
-                    bundle.bg_offload_tx,
-                    bundle.bg_offload_rx,
-                    bundle.lane_ctrl_rx,
-                    conn_ctx,
-                    Arc::clone(&lane_metrics_shared),
-                    lane_max_conns,
-                    lane_max_ingress,
-                    lane_reply_timeout,
-                );
-                while !lane.is_stopped() {
-                    let did_work = driver.run_round();
-                    if !did_work && !lane.is_stopped() {
-                        let _ = lane.ring.wait(1, IDLE_WAIT_US);
-                    }
-                }
-                // Drain queued completions/messages before flushing shards on shutdown.
-                let _ = driver.run_round();
-                driver.lane_state.flush_and_shutdown();
-            })
-            .map_err(|e| format!("failed to spawn LaneRuntime: {e}"))?;
 
         metrics.set_ready(true);
         let _ = TAG_LIFECYCLE;
@@ -2396,19 +2476,29 @@ fn drain_gc_with_pins(
 fn flush_pending_ctrl(
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
 ) -> bool {
     let mut progressed = false;
     for (idx, q) in pending_ctrl.iter_mut().enumerate() {
         let Some(tx) = lane_ctrl_txs.get_mut(idx) else {
             continue;
         };
+        let mut pushed_any = false;
         while let Some(ctrl) = q.pop_front() {
             match tx.push(ctrl) {
-                Ok(()) => progressed = true,
+                Ok(()) => {
+                    progressed = true;
+                    pushed_any = true;
+                }
                 Err(rtrb::PushError::Full(c)) => {
                     q.push_front(c);
                     break;
                 }
+            }
+        }
+        if pushed_any {
+            if let Some(waker) = lane_wakers.get(idx) {
+                waker.wake();
             }
         }
     }
@@ -2420,45 +2510,78 @@ fn push_lane_ctrl(
     ctrl: LaneControl,
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
 ) -> bool {
     let Some(tx) = lane_ctrl_txs.get_mut(lane_idx) else {
         return false;
     };
     let Some(q) = pending_ctrl.get_mut(lane_idx) else {
-        return tx.push(ctrl).is_ok();
+        let ok = tx.push(ctrl).is_ok();
+        if ok {
+            if let Some(waker) = lane_wakers.get(lane_idx) {
+                waker.wake();
+            }
+        }
+        return ok;
     };
+    let mut pushed_any = false;
     while let Some(front) = q.pop_front() {
         if let Err(rtrb::PushError::Full(c)) = tx.push(front) {
             q.push_front(c);
             q.push_back(ctrl);
+            if pushed_any {
+                if let Some(waker) = lane_wakers.get(lane_idx) {
+                    waker.wake();
+                }
+            }
             return true;
         }
+        pushed_any = true;
     }
-    match tx.push(ctrl) {
-        Ok(()) => true,
+    let result = match tx.push(ctrl) {
+        Ok(()) => {
+            pushed_any = true;
+            true
+        }
         Err(rtrb::PushError::Full(c)) => {
             q.push_back(c);
             true
         }
+    };
+    if pushed_any {
+        if let Some(waker) = lane_wakers.get(lane_idx) {
+            waker.wake();
+        }
     }
+    result
 }
 
 fn flush_pending_offload_resps(
     resp_txs: &mut [Producer<BgOffloadResp>],
     pending_resps: &mut [VecDeque<BgOffloadResp>],
+    lane_wakers: &[Arc<LaneWaker>],
 ) -> bool {
     let mut progressed = false;
     for (idx, q) in pending_resps.iter_mut().enumerate() {
         let Some(tx) = resp_txs.get_mut(idx) else {
             continue;
         };
+        let mut pushed_any = false;
         while let Some(resp) = q.pop_front() {
             match tx.push(resp) {
-                Ok(()) => progressed = true,
+                Ok(()) => {
+                    progressed = true;
+                    pushed_any = true;
+                }
                 Err(rtrb::PushError::Full(r)) => {
                     q.push_front(r);
                     break;
                 }
+            }
+        }
+        if pushed_any {
+            if let Some(waker) = lane_wakers.get(idx) {
+                waker.wake();
             }
         }
     }
@@ -2470,23 +2593,43 @@ fn push_offload_resp(
     resp: BgOffloadResp,
     resp_txs: &mut [Producer<BgOffloadResp>],
     pending_resps: &mut [VecDeque<BgOffloadResp>],
+    lane_wakers: &[Arc<LaneWaker>],
 ) {
     let Some(tx) = resp_txs.get_mut(lane_idx) else {
         return;
     };
     let Some(q) = pending_resps.get_mut(lane_idx) else {
-        let _ = tx.push(resp);
+        if tx.push(resp).is_ok() {
+            if let Some(waker) = lane_wakers.get(lane_idx) {
+                waker.wake();
+            }
+        }
         return;
     };
+    let mut pushed_any = false;
     while let Some(front) = q.pop_front() {
         if let Err(rtrb::PushError::Full(r)) = tx.push(front) {
             q.push_front(r);
             q.push_back(resp);
+            if pushed_any {
+                if let Some(waker) = lane_wakers.get(lane_idx) {
+                    waker.wake();
+                }
+            }
             return;
         }
+        pushed_any = true;
     }
-    if let Err(rtrb::PushError::Full(r)) = tx.push(resp) {
-        q.push_back(r);
+    match tx.push(resp) {
+        Ok(()) => pushed_any = true,
+        Err(rtrb::PushError::Full(r)) => {
+            q.push_back(r);
+        }
+    }
+    if pushed_any {
+        if let Some(waker) = lane_wakers.get(lane_idx) {
+            waker.wake();
+        }
     }
 }
 
@@ -2504,6 +2647,7 @@ fn execute_bg_compact(
     shard_zero_dirty: &mut bool,
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
     pending_gc: &mut PendingManifestGc,
     pending_durable_gc: &mut Vec<u128>,
     store: &dyn ClusterMetaStore,
@@ -2612,10 +2756,10 @@ fn execute_bg_compact(
                     pending_durable_gc.push(*cid);
                 }
                 if shard_zero.leader_lease_epoch().is_some() {
-                    if shard_zero.save_snapshot(raw_store).is_ok() {
+                    if let Ok(proof) = shard_zero.save_snapshot_with_proof(raw_store) {
                         *shard_zero_dirty = false;
                         for cid in pending_durable_gc.drain(..) {
-                            pending_gc.enqueue(cid, now);
+                            pending_gc.enqueue_after_snapshot(cid, now, &proof);
                         }
                     } else {
                         *shard_zero_dirty = true;
@@ -2638,6 +2782,7 @@ fn execute_bg_compact(
                     },
                     lane_ctrl_txs,
                     pending_ctrl,
+                    lane_wakers,
                 );
                 logger.info(
                     ts_us,
@@ -2695,6 +2840,7 @@ fn execute_bg_auto_split(
     sent_auto_splits: &mut BTreeMap<u64, (u64, Instant)>,
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
     store: &dyn ClusterMetaStore,
     logger: &mut morze_logging::LaneLogger,
     ts_us: u64,
@@ -2738,6 +2884,7 @@ fn execute_bg_auto_split(
         },
         lane_ctrl_txs,
         pending_ctrl,
+        lane_wakers,
     ) {
         sent_auto_splits.insert(shard_id, (rec.manifest_gen, now + AUTO_SPLIT_RETRY_BACKOFF));
         logger.info(
@@ -2766,6 +2913,7 @@ fn deliver_outbox_batch(
     entries: Vec<OutboxEntry>,
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
     outbox_tx: Option<&SyncSender<(SocketAddr, RpcRequest)>>,
 ) -> bool {
     if entries.is_empty() {
@@ -2788,6 +2936,7 @@ fn deliver_outbox_batch(
             },
             lane_ctrl_txs,
             pending_ctrl,
+            lane_wakers,
         )
     } else if let Some(tx) = outbox_tx {
         let Ok(addr) = target_rec.owner_addr.parse::<SocketAddr>() else {
@@ -2949,6 +3098,7 @@ fn process_bg_job(
     shard_zero_dirty: &mut bool,
     lane_ctrl_txs: &mut [Producer<LaneControl>],
     pending_ctrl: &mut [VecDeque<LaneControl>],
+    lane_wakers: &[Arc<LaneWaker>],
     outbox_tx: Option<&SyncSender<(SocketAddr, RpcRequest)>>,
     job: BgJob,
     pending_gc: &mut PendingManifestGc,
@@ -2979,6 +3129,7 @@ fn process_bg_job(
                 shard_zero_dirty,
                 lane_ctrl_txs,
                 pending_ctrl,
+                lane_wakers,
                 pending_gc,
                 pending_durable_gc,
                 store,
@@ -3003,6 +3154,7 @@ fn process_bg_job(
                 sent_auto_splits,
                 lane_ctrl_txs,
                 pending_ctrl,
+                lane_wakers,
                 store,
                 logger,
                 ts_us,
@@ -3032,6 +3184,7 @@ fn process_bg_job(
                     entries,
                     lane_ctrl_txs,
                     pending_ctrl,
+                    lane_wakers,
                     outbox_tx,
                 )
             } else {
@@ -3202,6 +3355,7 @@ mod tests {
             },
             &mut txs,
             &mut pending,
+            &[],
         ));
         assert!(push_lane_ctrl(
             0,
@@ -3212,6 +3366,7 @@ mod tests {
             },
             &mut txs,
             &mut pending,
+            &[],
         ));
         assert_eq!(pending[0].len(), 1);
 
@@ -3219,7 +3374,7 @@ mod tests {
             LaneControl::ReloadManifest { manifest_gen, .. } => assert_eq!(manifest_gen, 1),
             other => panic!("unexpected ctrl: {other:?}"),
         }
-        assert!(flush_pending_ctrl(&mut txs, &mut pending));
+        assert!(flush_pending_ctrl(&mut txs, &mut pending, &[]));
         assert!(pending[0].is_empty());
         match ctrl_rx.pop().unwrap() {
             LaneControl::ReloadManifest { manifest_gen, .. } => assert_eq!(manifest_gen, 2),
@@ -3237,6 +3392,7 @@ mod tests {
             },
             &mut rtxs,
             &mut rpending,
+            &[],
         );
         push_offload_resp(
             0,
@@ -3246,10 +3402,11 @@ mod tests {
             },
             &mut rtxs,
             &mut rpending,
+            &[],
         );
         assert_eq!(rpending[0].len(), 1);
         assert_eq!(resp_rx.pop().unwrap().token, 1);
-        assert!(flush_pending_offload_resps(&mut rtxs, &mut rpending));
+        assert!(flush_pending_offload_resps(&mut rtxs, &mut rpending, &[]));
         assert_eq!(resp_rx.pop().unwrap().token, 2);
     }
 
@@ -3347,6 +3504,7 @@ mod tests {
             entries.clone(),
             &mut txs,
             &mut pending,
+            &[],
             None
         ));
         match rx0.pop().unwrap() {
@@ -3374,6 +3532,7 @@ mod tests {
             entries,
             &mut txs,
             &mut pending,
+            &[],
             Some(&otx)
         ));
         let (dst, req) = orx.try_recv().expect("remote outbox queued");
@@ -3430,6 +3589,7 @@ mod tests {
             &mut shard_zero_dirty,
             &mut lane_ctrl_txs,
             &mut pending_ctrl,
+            &[],
             None,
             BgJob::GcManifests {
                 obsolete_chunk_id: Some(obsolete_cid),

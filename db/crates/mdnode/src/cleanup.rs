@@ -12,7 +12,7 @@ use morze_log::{encode_manifest, LogManifest};
 use morze_lsm::{CompactionJob, LsmEngine, LsmManifest, SstMeta};
 
 use crate::cluster::ClusterMetaStore;
-use crate::meta::{ShardZero, ShardZeroLogManifestStore};
+use crate::meta::{DurableSnapshotProof, ShardZero, ShardZeroLogManifestStore};
 use crate::outbox::TempPinTable;
 
 /// Default grace window before obsolete manifest chunks are deleted (30s).
@@ -512,6 +512,22 @@ impl PendingManifestGc {
         self.queue.push_back((chunk_id, obsolete_at_ms));
     }
 
+    /// Enqueue an obsolete chunk only after presenting a [`DurableSnapshotProof`]
+    /// confirming that the replacement `Shard 0` `MZR2` root pointer has been
+    /// durably CAS-committed.
+    pub fn enqueue_after_snapshot(
+        &mut self,
+        chunk_id: u128,
+        obsolete_at_ms: u64,
+        proof: &DurableSnapshotProof,
+    ) {
+        assert!(
+            proof.manifest_chunk_id() != chunk_id,
+            "refusing to enqueue active snapshot manifest chunk {chunk_id:#x} for GC"
+        );
+        self.queue.push_back((chunk_id, obsolete_at_ms));
+    }
+
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -521,6 +537,7 @@ impl PendingManifestGc {
     }
 
     /// Delete all queued manifest chunks whose grace window has elapsed as of `now_ms`.
+    #[must_use = "handle chunk deletion errors"]
     pub fn drain_ready(
         &mut self,
         now_ms: u64,
@@ -531,6 +548,7 @@ impl PendingManifestGc {
 
     /// Delete queued manifest chunks whose grace window has elapsed and that are not
     /// currently held by `pins`.
+    #[must_use = "handle chunk deletion errors"]
     pub fn drain_ready_with_pins(
         &mut self,
         now_ms: u64,
@@ -547,6 +565,7 @@ impl PendingManifestGc {
     ///
     /// Allows callers holding a pin table behind a lock to check pins without holding
     /// the lock across `store.delete_chunk` I/O.
+    #[must_use = "handle chunk deletion errors"]
     pub fn drain_ready_checked<F>(
         &mut self,
         now_ms: u64,

@@ -428,7 +428,15 @@ fn gc_orphans_respects_min_age_and_preserves_live_chunks() {
     ]);
     let inv = MockInventory::new(entries);
 
-    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 3600);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        3600,
+    );
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![old_orphan]);
     assert!(report.issues.contains(&FsckIssue::OrphanChunk {
@@ -520,7 +528,15 @@ fn root_meta_load_error_disables_orphan_gc() {
     let candidate_chunk = 0xDEAD_BEEF_u128;
     let inv = MockInventory::new([(candidate_chunk, 9999)]);
 
-    let report = audit_cluster(&ErrRootStore, &sz, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &ErrRootStore,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert!(
         report
             .issues
@@ -591,7 +607,15 @@ fn draining_shard_and_snapshot_ref_chunks_are_protected_from_gc() {
     ]);
     let inv = MockInventory::new(entries);
 
-    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz_reloaded,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![orphan_cid]);
 }
@@ -670,7 +694,15 @@ fn corrupt_root_pointer_crc_blocks_gc_and_protects_chunks() {
     ]);
     let inv = InMemoryChunkInventory::new(entries);
 
-    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert!(report
         .issues
         .iter()
@@ -695,7 +727,15 @@ fn watermark_regression_blocks_gc() {
         (orphan_cid, 9999),
     ]);
 
-    let report = audit_cluster(&store, &sz, &[(2, 50, 40)], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[(2, 50, 40)],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert!(report.issues.contains(&FsckIssue::WatermarkRegression {
         source_shard_id: 2,
         watermark: 50,
@@ -724,7 +764,15 @@ fn delete_chunk_error_is_reported() {
     let orphan_cid = 0x9999_0001_u128;
     let inv = FailDeleteInventory(orphan_cid);
 
-    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert_eq!(report.reaped_orphans, 0);
     assert!(report.issues.contains(&FsckIssue::DeleteChunkError {
         chunk_id: orphan_cid,
@@ -844,7 +892,15 @@ fn split_parent_shard_chunks_are_protected_from_gc() {
     ]);
     let inv = InMemoryChunkInventory::new(entries);
 
-    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz_reloaded,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![orphan_cid]);
     assert!(inv.contains(parent_sst_cid));
@@ -992,7 +1048,15 @@ fn gc_orphans_protects_live_wal_segments_from_shard_log_manifest() {
     ]);
     let inv = InMemoryChunkInventory::new(entries);
 
-    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![orphan_cid]);
     assert!(inv.contains(lm_cid));
@@ -1014,7 +1078,15 @@ fn corrupt_root_log_manifest_flags_corrupt_root_meta_and_blocks_gc() {
 
     let orphan_cid = 0xEEEE_9999_u128;
     let inv = InMemoryChunkInventory::new(vec![(orphan_cid, 9999)]);
-    let report = audit_cluster(&store, &sz, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert!(report
         .issues
         .iter()
@@ -1064,7 +1136,15 @@ fn parse_binary_root_manifest_honors_l0_tombstone_over_l1() {
     // Because shard 2 is tombstoned in L0, stale_log_cid must NOT be treated as live/missing.
     let sz_reloaded = ShardZero::load_or_new(&store).unwrap();
     let inv = InMemoryChunkInventory::new(vec![(orphan_cid, 9999)]);
-    let report = audit_cluster(&store, &sz_reloaded, &[], Some(&inv), true, 60);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz_reloaded,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
     assert!(!report.issues.iter().any(|i| matches!(
         i,
         FsckIssue::MissingManifestChunk { chunk_id, .. } if *chunk_id == stale_log_cid
@@ -1164,7 +1244,15 @@ fn snode_inventory_first_scan_records_age_zero_and_second_scan_reaps_only_orphan
     let inv1 = SnodeChunkInventory::with_now_secs(&backend, &seen_path, 1_000).unwrap();
     let snap1 = inv1.refresh().unwrap();
     assert!(snap1.iter().all(|&(_, age)| age == 0));
-    let report1 = audit_cluster(&store, &sz, &[], Some(&inv1), true, 300);
+    let report1 = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv1,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        300,
+    );
     assert_eq!(report1.reaped_orphans, 0);
     assert!(backend.deleted().is_empty());
     assert!(seen_path.exists());
@@ -1179,7 +1267,15 @@ fn snode_inventory_first_scan_records_age_zero_and_second_scan_reaps_only_orphan
     assert_eq!(snap2.get(&orphan_old), Some(&300));
     assert_eq!(snap2.get(&orphan_new), Some(&0));
 
-    let report2 = audit_cluster(&store, &sz, &[], Some(&inv2), true, 300);
+    let report2 = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv2,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        300,
+    );
     assert_eq!(report2.reaped_orphans, 1);
     assert_eq!(backend.deleted(), vec![orphan_old]);
 

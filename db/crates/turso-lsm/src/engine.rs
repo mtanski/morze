@@ -1103,6 +1103,11 @@ impl LaneRowEngine {
         self.state.with_state_mut(|s| f(&mut s.lsm))
     }
 
+    /// Replace the entire `LsmEngine` with a freshly opened manifest, clearing
+    /// uncommitted overlay state and memtable byte tracking.
+    ///
+    /// Prefer [`Self::replace_manifest_preserve_memtables`] for live manifest
+    /// reloads where active/frozen memtables or pending drops must survive.
     pub fn install_manifest(&self, manifest: LsmManifest) -> Result<()> {
         self.state.with_state_mut(|s| {
             let cfg = s.lsm.config().clone();
@@ -1118,31 +1123,24 @@ impl LaneRowEngine {
     }
 
     /// Replace only the persisted `LsmManifest` while preserving live active and
-    /// frozen memtables, extra-CF memtables, uncommitted overlay, memtable byte
-    /// accounting, and any attached shared block cache.
+    /// frozen memtables, extra-CF memtables, uncommitted overlay, pending drops,
+    /// memtable byte accounting, and any attached shared block cache.
     pub fn replace_manifest_preserve_memtables(&self, manifest: LsmManifest) -> Result<()> {
         self.state.with_state_mut(|s| {
-            let new_ids: std::collections::HashSet<u128> =
-                manifest.all_live_chunk_ids_128().into_iter().collect();
-            let obsolete: Vec<morze_lsm::SstMeta> = s
-                .lsm
-                .manifest()
-                .iter_all_ssts()
-                .filter(|m| !new_ids.contains(&m.chunk_id_128()))
-                .cloned()
-                .collect();
-            s.lsm.commit_compaction_cf(0, manifest, &obsolete);
+            s.lsm.replace_manifest_preserve_memtables(manifest);
             s.bump_epoch();
         })
     }
 
-    /// Estimated bytes written to active/frozen memtables since the last
-    /// manifest install. (`morze_lsm::LsmEngine` does not expose per-CF
-    /// memtable byte counters directly, so this is tracked per CF in
-    /// `EngineState`.)
+    /// Total live key+value bytes across active and frozen memtables for all
+    /// dirty column families, queried natively from `morze_lsm::LsmEngine::memtable_bytes`.
     pub fn lsm_memtable_bytes(&self) -> Result<usize> {
-        self.state
-            .with_state(|s| s.cf_memtable_bytes.values().copied().fold(0usize, usize::saturating_add))
+        self.state.with_state(|s| {
+            s.cf_memtable_bytes
+                .keys()
+                .copied()
+                .fold(0usize, |acc, cf_id| acc.saturating_add(s.lsm.memtable_bytes(cf_id)))
+        })
     }
 
     pub fn stage_system_put(&self, cf_id: u32, key: Vec<u8>, val: Vec<u8>) -> Result<()> {

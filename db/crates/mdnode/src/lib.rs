@@ -1,5 +1,6 @@
 //! Metadata node (`mdnode`) server for `morzedb`.
 
+pub mod chunk_id;
 pub mod cleanup;
 pub mod cluster;
 pub mod config;
@@ -9,6 +10,7 @@ pub mod nvme_cache;
 pub mod outbox;
 pub mod server;
 
+pub use chunk_id::{temp_pins_chunk_id, TEMP_PINS_CHUNK_ID};
 pub use cleanup::{
     flush_memtable_to_store, pick_split_key, run_compaction_cf, should_auto_split,
     trim_wal_before, CompactionReport, PendingManifestGc, WalTrimReport,
