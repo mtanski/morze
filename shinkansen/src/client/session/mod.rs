@@ -886,6 +886,19 @@ impl<B: Bearer> Session<B> {
         self.bearer.arm_receive_on_owner()
     }
 
+    /// Flush queued TX outbox datagrams to the bearer without polling RX.
+    ///
+    /// Used during graceful shutdown so already-queued replies reach the wire
+    /// without draining or processing new incoming requests.
+    pub fn flush_tx(&mut self) -> usize {
+        self.bearer.deferred_submit(true);
+        let pumped = self.flush_outbox();
+        self.tx_flushed = pumped as u64;
+        self.bearer.deferred_submit(false);
+        let _ = self.bearer.submit_tx();
+        pumped
+    }
+
     pub fn poll_into(&mut self, now_ms: u64, events: &mut Vec<Event>) {
         let before = events.len();
         self.in_poll = true;

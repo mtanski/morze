@@ -1082,6 +1082,19 @@ impl LsmShard {
         self
     }
 
+    /// Invalidate the LSM view and hot cache after an out-of-band `engine`
+    /// mutation (such as `split_subtree` or `complete_merge`) so subsequent
+    /// reads never serve stale split-off or missing merged-in entries.
+    pub fn invalidate_lsm(&mut self) {
+        self.hot_cache.clear();
+        self.lsm = None;
+        self.lsm_degraded = true;
+        self.clear_clock_state();
+        self.overlay_inodes.clear();
+        self.overlay_dirents.clear();
+        self.virtual_next_inode = None;
+    }
+
     /// Configure an upper bound on clean inodes retained in `engine.inodes`
     /// after LSM flushes. `None` (default) preserves full in-RAM residency.
     pub fn with_max_cached_inodes(mut self, cap: Option<usize>) -> Self {
@@ -2612,5 +2625,47 @@ mod tests {
             shard.engine.dir_entries.get(&(10, "child".into())),
             Some(&DirEntry::Inode(11))
         );
+    }
+
+    #[test]
+    fn invalidate_lsm_clears_lsm_and_hot_cache_and_marks_degraded() {
+        let mut engine = ShardEngine {
+            shard_id: 1,
+            root_inode: 1,
+            meta_pool_id: 0,
+            leader_lfsnode: 0,
+            lease_epoch: 1,
+            log_writer: None,
+            applied_lsn: 0,
+            next_inode: 2,
+            inode_hi: 100,
+            inodes: BTreeMap::new(),
+            dir_entries: BTreeMap::new(),
+        };
+        let child = Inode::new_file(10, 1, InodeMeta::new(0, 0, 0o644, 0), None);
+        engine.inodes.insert(10, child.clone());
+        engine.dir_entries.insert((1, "f".into()), DirEntry::Inode(10));
+
+        let mut shard = LsmShard::new(engine);
+        let lsm = LsmMetadataStore::new(crate::lsm_store::LsmStoreConfig::new(1, 0))
+            .expect("create LsmMetadataStore");
+        shard = shard.with_lsm(lsm);
+        shard.hot_cache.put_inode(child);
+        shard.hot_cache.put_dirent(1, "f".into(), DirEntry::Inode(10));
+        shard.overlay_inodes.insert(99, None);
+        shard.overlay_dirents.insert((1, "ov".into()), None);
+        shard.virtual_next_inode = Some(50);
+
+        shard.invalidate_lsm();
+
+        assert!(shard.lsm.is_none());
+        assert!(shard.lsm_degraded);
+        assert!(shard.hot_cache.get_inode(10).is_none());
+        assert!(shard.hot_cache.get_dirent(1, "f").is_none());
+        assert!(shard.overlay_inodes.is_empty());
+        assert!(shard.overlay_dirents.is_empty());
+        assert!(shard.virtual_next_inode.is_none());
+        assert!(!shard.lsm_should_flush());
+        assert!(!shard.lsm_needs_compaction());
     }
 }

@@ -20,6 +20,7 @@ const IDX_SNODE_RETRIES: usize = 6;
 const IDX_OVERLOADED_TOTAL: usize = 7;
 const IDX_SPLITS_COMPLETED: usize = 8;
 const IDX_LSM_MIRROR_ERRORS: usize = 9;
+const IDX_FWD_REPLY_DROPS: usize = 10;
 
 const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new(
@@ -52,6 +53,10 @@ const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new(
         "lsm_mirror_errors",
         "Total LSM mirror errors encountered during WAL commit.",
+    ),
+    MetricDef::new(
+        "fwd_reply_drops",
+        "Total forwarded cross-lane replies dropped due to full ring/queue.",
     ),
 ];
 
@@ -126,6 +131,18 @@ impl LaneMetrics {
     pub fn inc_lsm_mirror_errors(&self) {
         self.registry
             .inc_counter_atomic(self.lane_id, IDX_LSM_MIRROR_ERRORS);
+    }
+
+    #[inline]
+    pub fn inc_fwd_reply_drops(&self) {
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_FWD_REPLY_DROPS);
+    }
+
+    #[inline]
+    pub fn fwd_reply_drops(&self) -> u64 {
+        self.registry
+            .load_counter(self.lane_id, IDX_FWD_REPLY_DROPS)
     }
 }
 

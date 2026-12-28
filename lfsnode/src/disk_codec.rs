@@ -20,6 +20,8 @@ use crate::model::{DirEntry, FsError, Inode};
 use crate::shard_table::{FsShardRecord, InodeId, ShardState};
 use crate::wal::{ShardCheckpoint, WalOp};
 
+const MAX_WAL_PREALLOC: usize = 1_024;
+
 fn corrupt(msg: impl Into<String>) -> FsError {
     FsError::Corrupt(msg.into())
 }
@@ -384,7 +386,7 @@ fn read_wal_op(r: cp::wal_op::Reader<'_>) -> Result<WalOp, FsError> {
         cp::wal_op::ReplaceExtents(re) => {
             let re = re.map_err(|e| corrupt(e.to_string()))?;
             let er = re.get_new_extents().map_err(|e| corrupt(e.to_string()))?;
-            let mut new_extents = Vec::with_capacity(er.len() as usize);
+            let mut new_extents = Vec::with_capacity((er.len() as usize).min(MAX_WAL_PREALLOC));
             for ext in er.iter() {
                 new_extents.push(read_file_extent(ext).map_err(corrupt)?);
             }
@@ -398,7 +400,7 @@ fn read_wal_op(r: cp::wal_op::Reader<'_>) -> Result<WalOp, FsError> {
         cp::wal_op::InstallDelegation(d) => {
             let d = d.map_err(|e| corrupt(e.to_string()))?;
             let rr = d.get_removed_inodes().map_err(|e| corrupt(e.to_string()))?;
-            let mut removed_inodes = Vec::with_capacity(rr.len() as usize);
+            let mut removed_inodes = Vec::with_capacity((rr.len() as usize).min(MAX_WAL_PREALLOC));
             for i in 0..rr.len() {
                 removed_inodes.push(rr.get(i));
             }
@@ -418,12 +420,12 @@ fn read_wal_op(r: cp::wal_op::Reader<'_>) -> Result<WalOp, FsError> {
         cp::wal_op::RemoveDelegationAndImport(d) => {
             let d = d.map_err(|e| corrupt(e.to_string()))?;
             let ir = d.get_inodes().map_err(|e| corrupt(e.to_string()))?;
-            let mut inodes = Vec::with_capacity(ir.len() as usize);
+            let mut inodes = Vec::with_capacity((ir.len() as usize).min(MAX_WAL_PREALLOC));
             for inr in ir.iter() {
                 inodes.push(read_inode(inr).map_err(corrupt)?);
             }
             let der = d.get_dir_entries().map_err(|e| corrupt(e.to_string()))?;
-            let mut dir_entries = Vec::with_capacity(der.len() as usize);
+            let mut dir_entries = Vec::with_capacity((der.len() as usize).min(MAX_WAL_PREALLOC));
             for r_kv in der.iter() {
                 dir_entries.push(read_dir_entry_kv(r_kv)?);
             }
@@ -886,5 +888,20 @@ mod tests {
             "COMPACTNESS packed_capnp vs json: WalOp={}B vs {}B, Inode={}B vs {}B, DirEntry={}B vs {}B, ShardCheckpoint={}B vs {}B",
             wal_cp, wal_js, inode_cp, inode_js, de_cp, de_js, ckpt_cp, ckpt_js
         );
+    }
+
+    #[test]
+    fn wal_list_larger_than_prealloc_cap_roundtrips() {
+        let removed_inodes: Vec<InodeId> = (0..(MAX_WAL_PREALLOC as u64 + 17)).collect();
+        let op = WalOp::InstallDelegation {
+            parent: 1,
+            name: "big".into(),
+            child_shard: 2,
+            child_root_inode: 100,
+            removed_inodes: removed_inodes.clone(),
+        };
+        let encoded = encode_wal_op_packed(&op).expect("encode InstallDelegation");
+        let decoded = decode_wal_op_packed(&encoded).expect("decode InstallDelegation");
+        assert_eq!(decoded, op);
     }
 }

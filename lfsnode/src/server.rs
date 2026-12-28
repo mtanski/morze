@@ -92,6 +92,17 @@ struct DedupeCache {
     cap: usize,
 }
 
+#[inline]
+fn is_transient_reply(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::Err {
+            code: CODE_NOT_OWNER | CODE_OVERLOADED | CODE_FS_ERR,
+            ..
+        }
+    )
+}
+
 impl DedupeCache {
     fn new(cap: usize) -> Self {
         Self {
@@ -135,13 +146,7 @@ impl DedupeCache {
         }
         let key = (shard_id, request_id);
         self.inflight.remove(&key);
-        if matches!(
-            reply,
-            Reply::Err {
-                code: CODE_NOT_OWNER | CODE_OVERLOADED | CODE_FS_ERR,
-                ..
-            }
-        ) {
+        if is_transient_reply(&reply) {
             return;
         }
         if self.map.contains_key(&key) {
@@ -626,19 +631,30 @@ impl LaneState {
         if target.client_req_id != 0 {
             self.dedupe
                 .remove_inflight(target.shard_id, target.client_req_id);
-            self.dedupe
-                .insert(target.shard_id, target.client_req_id, reply.clone());
+            if !is_transient_reply(&reply) {
+                self.dedupe
+                    .insert(target.shard_id, target.client_req_id, reply.clone());
+            }
         }
         if let Some(from_lane) = target.from_lane {
             if self.fwd_tx.get(from_lane).is_some_and(Option::is_some) {
                 if self.pending_fwd_out[from_lane].len() >= MAX_PENDING_FWD_OUT {
+                    self.flush_fwd_out();
+                }
+                if self.pending_fwd_out[from_lane].len() >= MAX_PENDING_FWD_OUT {
                     self.metrics.inc_overloaded();
-                    if let Some(Some(tx)) = self.fwd_tx.get_mut(from_lane) {
-                        let _ = tx.push(ForwardedMsg::Reply {
+                    let pushed = if let Some(Some(tx)) = self.fwd_tx.get_mut(from_lane) {
+                        tx.push(ForwardedMsg::Reply {
                             peer_key: target.peer_key,
                             request_id: target.request_id,
                             reply: Reply::err(CODE_OVERLOADED, "overloaded"),
-                        });
+                        })
+                        .is_ok()
+                    } else {
+                        false
+                    };
+                    if !pushed {
+                        self.metrics.inc_fwd_reply_drops();
                     }
                     return;
                 }
@@ -651,6 +667,7 @@ impl LaneState {
                     },
                 ) {
                     self.metrics.inc_overloaded();
+                    self.metrics.inc_fwd_reply_drops();
                 }
                 return;
             }
@@ -1280,7 +1297,7 @@ impl LaneState {
                 &self.store,
             ) {
                 Ok(_) => {
-                    shard.hot_cache.clear();
+                    shard.invalidate_lsm();
                     self.metrics.inc_splits_completed();
                 }
                 Err(_) => {}
@@ -1465,7 +1482,15 @@ impl LaneState {
                     || self.snode_async.in_flight() >= MAX_SNODE_INFLIGHT;
                 if overloaded {
                     self.metrics.inc_overloaded();
-                    self.send_reply(target, Reply::err(CODE_OVERLOADED, "overloaded"), now);
+                    let overloaded_target = ReplyTarget {
+                        client_req_id: 0,
+                        ..target
+                    };
+                    self.send_reply(
+                        overloaded_target,
+                        Reply::err(CODE_OVERLOADED, "overloaded"),
+                        now,
+                    );
                     return;
                 }
                 self.dedupe.insert_inflight(shard_id, client_req_id);
@@ -1564,7 +1589,7 @@ impl LaneState {
                             &self.store,
                         ) {
                             Ok(_) => {
-                                shard.hot_cache.clear();
+                                shard.invalidate_lsm();
                                 self.metrics.inc_splits_completed();
                                 Reply::ok(FsResponse::SplitSubtree.to_capnp())
                             }
@@ -1606,7 +1631,7 @@ impl LaneState {
                             &self.store,
                         ) {
                             Ok(()) => {
-                                shard.hot_cache.clear();
+                                shard.invalidate_lsm();
                                 Reply::ok(FsResponse::CompleteMerge.to_capnp())
                             }
                             Err(e) => Self::err_to_reply(e),

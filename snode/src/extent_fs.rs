@@ -166,7 +166,6 @@ impl ExtentFs {
 
     #[inline]
     fn shard_for_pool(&self, pool_id: u32, id: &[u8; 16]) -> (u16, ChunkId) {
-        self.sync_pool_pgs();
         let cid = u128::from_le_bytes(*id);
         let shard = self
             .state_mut()
@@ -605,12 +604,18 @@ impl FsBackend for ExtentFs {
         if offset == 0 && st.store.chunk_len_in_pool(shard, pool_id, cid).is_none() {
             st.store.create_in_pool(shard, pool_id, cid)?;
         }
+        let body_len = body.len() as u64;
         match st
             .store
             .submit_append_in_pool(shard, pool_id, cid, offset, body)
         {
             Ok(ExtentSubmit::Pending(token)) => Ok(Submit::Ticket(token)),
-            Ok(ExtentSubmit::Done(res)) => Ok(Submit::Done(res)),
+            Ok(ExtentSubmit::Done(Ok(res))) => {
+                st.puts = st.puts.wrapping_add(1);
+                st.put_bytes = st.put_bytes.wrapping_add(body_len);
+                Ok(Submit::Done(Ok(res)))
+            }
+            Ok(ExtentSubmit::Done(Err(e))) => Ok(Submit::Done(Err(e))),
             Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
                 Ok(Submit::Refused(shinkansen::rpc::dispatch::CODE_OVERLOADED))
             }
@@ -629,7 +634,11 @@ impl FsBackend for ExtentFs {
         }
         match st.store.submit_seal_in_pool(shard, pool_id, cid)? {
             ExtentSubmit::Pending(token) => Ok(Submit::Ticket(token)),
-            ExtentSubmit::Done(res) => Ok(Submit::Done(res)),
+            ExtentSubmit::Done(Ok(res)) => {
+                st.puts = st.puts.wrapping_add(1);
+                Ok(Submit::Done(Ok(res)))
+            }
+            ExtentSubmit::Done(Err(e)) => Ok(Submit::Done(Err(e))),
         }
     }
 

@@ -1105,8 +1105,8 @@ pub fn open_verbs_lane(
 }
 
 fn decode_key_desc(payload: &[u8]) -> Result<(u32, [u8; 16], RdmaDesc), &'static str> {
-    if payload.len() < RDMA_KEY_DESC_LEN {
-        return Err("RDMA key+desc payload too short");
+    if payload.len() != RDMA_KEY_DESC_LEN {
+        return Err("RDMA key+desc payload has invalid length");
     }
     let pool_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let mut chunk_id = [0u8; 16];
@@ -1116,8 +1116,8 @@ fn decode_key_desc(payload: &[u8]) -> Result<(u32, [u8; 16], RdmaDesc), &'static
 }
 
 fn decode_offset_desc(payload: &[u8]) -> Result<(u32, [u8; 16], u64, RdmaDesc), &'static str> {
-    if payload.len() < RDMA_OFFSET_DESC_LEN {
-        return Err("RDMA offset+desc payload too short");
+    if payload.len() != RDMA_OFFSET_DESC_LEN {
+        return Err("RDMA offset+desc payload has invalid length");
     }
     let pool_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let mut chunk_id = [0u8; 16];
@@ -1179,9 +1179,12 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaDisconnectHandler<B> {
         OP_RDMA_DISCONNECT
     }
     fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
-        if req.payload.len() < 4 {
-            return Reply::err(CODE_RDMA_BAD_REQUEST, "disconnect payload shorter than 4 bytes")
-                .into();
+        if req.payload.len() != 4 {
+            return Reply::err(
+                CODE_RDMA_BAD_REQUEST,
+                "disconnect payload must be exactly 4 bytes",
+            )
+            .into();
         }
         let qp_id = u32::from_le_bytes([
             req.payload[0],
@@ -1675,5 +1678,59 @@ mod tests {
             .handle_connect(12345, &test_peer(0x5555))
             .is_err());
         assert_eq!(lane.active_qp_count(), MAX_QPS_PER_LANE);
+    }
+
+    #[test]
+    fn decode_rejects_trailing_garbage() {
+        let mut key_buf = vec![0u8; RDMA_KEY_DESC_LEN + 1];
+        key_buf[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_key_desc(&key_buf[..RDMA_KEY_DESC_LEN]).is_ok());
+        assert!(decode_key_desc(&key_buf).is_err());
+        assert!(decode_key_desc(&key_buf[..RDMA_KEY_DESC_LEN - 1]).is_err());
+
+        let mut off_buf = vec![0u8; RDMA_OFFSET_DESC_LEN + 1];
+        off_buf[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_offset_desc(&off_buf[..RDMA_OFFSET_DESC_LEN]).is_ok());
+        assert!(decode_offset_desc(&off_buf).is_err());
+        assert!(decode_offset_desc(&off_buf[..RDMA_OFFSET_DESC_LEN - 1]).is_err());
+
+        let lane = Arc::new(test_lane());
+        let mut handler = RdmaDisconnectHandler { lane };
+        let short_req = Request {
+            peer_key: 1,
+            request_id: 1,
+            op: OP_RDMA_DISCONNECT,
+            flags: 0,
+            tenant: 0,
+            epoch: 0,
+            deadline_ms: 0,
+            payload: &[1, 2, 3],
+            segments: None,
+        };
+        assert!(matches!(
+            handler.handle(&short_req),
+            HandlerOutcome::Reply(Reply::Err {
+                code: CODE_RDMA_BAD_REQUEST,
+                ..
+            })
+        ));
+        let trailing_req = Request {
+            peer_key: 1,
+            request_id: 2,
+            op: OP_RDMA_DISCONNECT,
+            flags: 0,
+            tenant: 0,
+            epoch: 0,
+            deadline_ms: 0,
+            payload: &[1, 2, 3, 4, 5],
+            segments: None,
+        };
+        assert!(matches!(
+            handler.handle(&trailing_req),
+            HandlerOutcome::Reply(Reply::Err {
+                code: CODE_RDMA_BAD_REQUEST,
+                ..
+            })
+        ));
     }
 }

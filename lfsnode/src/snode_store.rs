@@ -77,6 +77,40 @@ impl SnodeShardStore {
     }
 }
 
+fn collect_list_addrs(map: &cnode::map::ClusterMap) -> Result<Vec<SocketAddr>, StoreError> {
+    let mut out = BTreeSet::new();
+    for (node_id, n) in &map.nodes {
+        if n.state == NodeState::Down {
+            return Err(StoreError::Io(format!(
+                "node {node_id} is down; failing closed in list_chunks"
+            )));
+        }
+        if n.state != NodeState::Up {
+            continue;
+        }
+        for dev in n.devices.values() {
+            if let Ok(addr) = format!("{}:{}", n.addr, dev.udp_port).parse::<SocketAddr>() {
+                out.insert(addr);
+            }
+        }
+        if n.devices.is_empty() {
+            if let Ok(addr) = n.addr.parse::<SocketAddr>() {
+                out.insert(addr);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+#[inline]
+fn next_list_cursor(batch_len: usize, last: ChunkId, limit: usize) -> Option<ChunkId> {
+    if batch_len < limit || last == u128::MAX {
+        None
+    } else {
+        Some(last + 1)
+    }
+}
+
 impl ShardStore for SnodeShardStore {
     fn put_chunk(&self, pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Result<(), StoreError> {
         if data.is_empty() {
@@ -264,22 +298,9 @@ impl ShardStore for SnodeShardStore {
     }
 
     fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
-        let addrs: Vec<SocketAddr> = {
+        let addrs = {
             let client = self.inner.borrow();
-            let mut out = BTreeSet::new();
-            for n in client.map().nodes.values().filter(|n| n.state == NodeState::Up) {
-                for dev in n.devices.values() {
-                    if let Ok(addr) = format!("{}:{}", n.addr, dev.udp_port).parse::<SocketAddr>() {
-                        out.insert(addr);
-                    }
-                }
-                if n.devices.is_empty() {
-                    if let Ok(addr) = n.addr.parse::<SocketAddr>() {
-                        out.insert(addr);
-                    }
-                }
-            }
-            out.into_iter().collect()
+            collect_list_addrs(client.map())?
         };
         if addrs.is_empty() {
             return Ok(Vec::new());
@@ -288,23 +309,69 @@ impl ShardStore for SnodeShardStore {
         let mut unique = BTreeSet::new();
         for addr in addrs {
             let mut cursor: ChunkId = 0;
-            while let Ok(batch) = self
-                .inner
-                .borrow_mut()
-                .list_pool_chunks(addr, pool_id, cursor, LIST_LIMIT)
-            {
+            loop {
+                let batch = self
+                    .inner
+                    .borrow_mut()
+                    .list_pool_chunks(addr, pool_id, cursor, LIST_LIMIT)
+                    .map_err(Self::map_err)?;
                 if batch.is_empty() {
                     break;
                 }
                 let last = *batch.last().expect("non-empty batch");
                 let count = batch.len();
                 unique.extend(batch);
-                if count < LIST_LIMIT as usize {
-                    break;
+                match next_list_cursor(count, last, LIST_LIMIT as usize) {
+                    Some(next) => cursor = next,
+                    None => break,
                 }
-                cursor = last.saturating_add(1);
             }
         }
         Ok(unique.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cnode::map::ClusterMap;
+    use cnode::NodeRecord;
+
+    #[test]
+    fn list_addrs_fails_closed_when_node_is_down() {
+        let mut map = ClusterMap::new(1);
+        map.nodes.insert(
+            1,
+            NodeRecord {
+                node_id: 1,
+                addr: "127.0.0.1:9001".into(),
+                state: NodeState::Up,
+                devices: Default::default(),
+                failure_domain: Default::default(),
+                lease_until_ms: 0,
+            },
+        );
+        assert_eq!(collect_list_addrs(&map).unwrap().len(), 1);
+
+        map.nodes.insert(
+            2,
+            NodeRecord {
+                node_id: 2,
+                addr: "127.0.0.1:9002".into(),
+                state: NodeState::Down,
+                devices: Default::default(),
+                failure_domain: Default::default(),
+                lease_until_ms: 0,
+            },
+        );
+        let err = collect_list_addrs(&map).expect_err("must fail closed when a node is Down");
+        assert!(format!("{err:?}").contains("down"));
+    }
+
+    #[test]
+    fn next_list_cursor_terminates_at_u128_max() {
+        assert_eq!(next_list_cursor(1024, u128::MAX, 1024), None);
+        assert_eq!(next_list_cursor(1023, 42, 1024), None);
+        assert_eq!(next_list_cursor(1024, 42, 1024), Some(43));
     }
 }

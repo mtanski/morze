@@ -114,7 +114,7 @@ pub fn format_trace_rings(rings: &[Arc<TraceRing>], limit: usize) -> String {
     let mut line_buf = String::with_capacity(128);
     for (idx, seq, rec) in entries {
         line_buf.clear();
-        let _ = write!(line_buf, "trace: {}\n", rings[idx].format(seq, rec));
+        let _ = writeln!(line_buf, "trace: {}", rings[idx].format(seq, rec));
         if out.len().saturating_add(line_buf.len()) > MAX_TRACE_DUMP_BYTES {
             break;
         }
@@ -1920,9 +1920,18 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         // write-out runs only on a dump request -- the lane is the
         // ring's only writer, so no torn reads here while it polls.
         if self.dump.swap(false, Ordering::Relaxed) {
-            if let Some(t) = &self.trace {
+            if let (Some(t), Some(log)) = (&self.trace, self.logger.as_mut()) {
                 for (seq, r) in t.iter() {
-                    eprintln!("trace: {}", t.format(seq, r));
+                    let line = t.format(seq, r);
+                    log.info(
+                        shinkansen::reactor::now_us(),
+                        morze_logging::TAG_SYSTEM,
+                        seq,
+                        self.lane as u64,
+                        0,
+                        0,
+                        &line,
+                    );
                 }
             }
         }
@@ -1986,21 +1995,23 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
         }
         // Group-commit flush point: one sync per lane round
         // batches every put the round produced.
-        if self.fs.flush().is_err() {
+        if let Err(err) = self.fs.flush() {
             self.stalls.fetch_add(1, Ordering::Relaxed);
             if let Some(m) = self.metrics.as_mut() {
                 m.inc_counter(SNODE_CTR_STALLS);
                 m.inc_counter(SNODE_CTR_ERRORS);
             }
             if let Some(log) = self.logger.as_mut() {
+                let errno = err.raw_os_error().unwrap_or(-1) as i64;
+                let msg = format!("lane fs.flush failed: {err}");
                 log.error(
                     shinkansen::reactor::now_us(),
                     morze_logging::TAG_SYSTEM,
                     0,
                     self.lane as u64,
+                    errno,
                     0,
-                    0,
-                    "lane fs.flush failed",
+                    &msg,
                 );
             }
         }
@@ -2194,21 +2205,32 @@ impl<B: FsBackend + ?Sized, T: Bearer> shinkansen::reactor::PollTask for LaneTas
                 } else {
                     0.0
                 };
-                eprintln!(
-                    "lane {lane} rounds={rounds} | LAST 1000 rounds: served={} polls={} (hit {:.0}%) depth@start={} claimed@start={} cqes={} reaps={} | per-round: {:.2} dgs {:.2} polls {:.2} events {:.2} handled | in_flight={} dedup={} resends={} adv={} | stage: handler={}ns dedup={}ns reply={}ns{}{} | lane busy: {:.2} us/op, idle {:.1}%, rounds work={} idle={}",
-                    ds, poll_calls,
-                    if poll_calls > 0 { 100.0 * ds as f64 / poll_calls as f64 } else { 0.0 },
-                    dc, dcl, dcs, dr,
-                    ds as f64 / 1000.0,
-                    poll_calls as f64 / 1000.0,
-                    (self.server.events_emitted() - self.prev_events) as f64 / 1000.0,
-                    (self.server.handled() - self.prev_handled) as f64 / 1000.0,
-                    self.server.small_in_flight(), self.server.dedup_len(), self.server.resends_sent(), self.server.advertised_smalls_min(),
-                    ns[3], ns[4], ns[5], extra, stream_stats,
-                    busy_us_op, idle_pct, self.rounds_work_acc, self.rounds_idle_acc,
-                    lane = self.lane,
-                    rounds = self.lane_rounds,
-                );
+                if let Some(log) = self.logger.as_mut() {
+                    let msg = format!(
+                        "lane {lane} rounds={rounds} | LAST 1000 rounds: served={} polls={} (hit {:.0}%) depth@start={} claimed@start={} cqes={} reaps={} | per-round: {:.2} dgs {:.2} polls {:.2} events {:.2} handled | in_flight={} dedup={} resends={} adv={} | stage: handler={}ns dedup={}ns reply={}ns{}{} | lane busy: {:.2} us/op, idle {:.1}%, rounds work={} idle={}",
+                        ds, poll_calls,
+                        if poll_calls > 0 { 100.0 * ds as f64 / poll_calls as f64 } else { 0.0 },
+                        dc, dcl, dcs, dr,
+                        ds as f64 / 1000.0,
+                        poll_calls as f64 / 1000.0,
+                        (self.server.events_emitted() - self.prev_events) as f64 / 1000.0,
+                        (self.server.handled() - self.prev_handled) as f64 / 1000.0,
+                        self.server.small_in_flight(), self.server.dedup_len(), self.server.resends_sent(), self.server.advertised_smalls_min(),
+                        ns[3], ns[4], ns[5], extra, stream_stats,
+                        busy_us_op, idle_pct, self.rounds_work_acc, self.rounds_idle_acc,
+                        lane = self.lane,
+                        rounds = self.lane_rounds,
+                    );
+                    log.info(
+                        shinkansen::reactor::now_us(),
+                        morze_logging::TAG_SYSTEM,
+                        self.lane_rounds,
+                        self.lane as u64,
+                        0,
+                        0,
+                        &msg,
+                    );
+                }
                 self.prev_served = served;
                 self.prev_empty = empty;
                 self.prev_claim = m[2];
@@ -2473,6 +2495,11 @@ impl<B: FsBackend + ?Sized, T: Bearer> LaneTask<B, T> {
             //    queued puts, close + submit the staged batch,
             //    harvest, push deferred SQEs).
             self.fs.flush()?;
+            // 2b. Flush queued TX replies without polling RX so shutdown
+            //     never drains or discards new incoming requests.
+            if self.server.has_tx_backlog() {
+                let _ = self.server.flush_tx();
+            }
             // 3. Reap without serving: foreign completions park on
             //    the ring for their owners (no-op bearers).
             let _ = self.server.bearer_ref_mut().reap_foreign();
