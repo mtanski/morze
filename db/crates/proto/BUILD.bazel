@@ -9,7 +9,6 @@ capnp_rust_library(
     name = "morzedb_rpc_capnp",
     src = "//db/proto:morzedb_rpc.capnp",
     capnp_dep = "@crates//:capnp",
-    checked_in = "src/gen/morzedb_rpc_capnp.rs",
 )
 
 rust_library(
@@ -17,7 +16,9 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "morzedb_proto",
     edition = "2021",
+    rustc_flags = ["--cfg=bazel"],
     deps = [
+        ":morzedb_rpc_capnp",
         "@crates//:capnp",
         "@crates//:thiserror",
     ],
@@ -26,27 +27,7 @@ rust_library(
 rust_test(
     name = "morzedb_proto_unit_test",
     crate = ":proto",
-)
-
-rust_test(
-    name = "morzedb_capnp_drift_test",
-    srcs = ["tests/morzedb_capnp_drift_test.rs"],
-    data = [
-        "src/gen/morzedb_rpc_capnp.rs",
-        "//db/proto:morzedb_rpc.capnp",
-        "@capnp-cpp//src/capnp:capnp_tool",
-        "//bazel:capnpc_rust",
-    ],
-    edition = "2021",
-    env = {
-        "CAPNP_TOOL": "$(rootpath @capnp-cpp//src/capnp:capnp_tool)",
-        "CAPNPC_RUST": "$(rootpath //bazel:capnpc_rust)",
-        "CARGO_MANIFEST_DIR": "db/crates/proto",
-        "REQUIRE_CAPNP_DRIFT": "1",
-    },
-    # Manual: requires checked-in source tree layout; morzedb_rpc_capnp_drift_test runs hermetically in bazel test //...
-    tags = ["manual"],
-    deps = [":proto"],
+    rustc_flags = ["--cfg=bazel"],
 )
 
 rust_test(

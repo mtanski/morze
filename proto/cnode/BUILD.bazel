@@ -13,10 +13,7 @@ capnp_rust_library(
 rust_library(
     name = "cnode",
     crate_name = "morze_cnode_proto",
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = ["src/gen/**"],
-    ),
+    srcs = glob(["src/**/*.rs"]),
     edition = "2021",
     rustc_flags = ["--cfg=bazel"],
     deps = [

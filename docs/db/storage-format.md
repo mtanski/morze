@@ -99,8 +99,8 @@ Commit batches written to `morze-log` (`crates/turso-lsm/src/wal.rs`):
 
 ## `morzedb_rpc.capnp` Summary
 
-Schema: `proto/morzedb_rpc.capnp`. Regenerate Rust bindings with
-`./scripts/gen-capnp.sh` after any edit.
+Schema: `proto/morzedb_rpc.capnp`. Rust bindings are generated at build time
+by Cargo (`build.rs`) and Bazel (`capnp_rust_library`).
 
 `RpcRequest` envelope fields:
 

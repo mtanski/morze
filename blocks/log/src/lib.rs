@@ -9,7 +9,7 @@ pub use log_manifest_capnp;
 #[cfg(not(bazel))]
 #[allow(dead_code, unused_parens, clippy::all)]
 pub mod log_manifest_capnp {
-    include!("gen/log_manifest_capnp.rs");
+    include!(concat!(env!("OUT_DIR"), "/log_manifest_capnp.rs"));
 }
 
 pub mod codec;

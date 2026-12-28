@@ -1841,6 +1841,7 @@ name = "morze-log"
 version = "0.1.0"
 dependencies = [
  "capnp",
+ "capnpc",
  "cnode",
  "crc32fast",
  "diskio",
@@ -2045,6 +2046,7 @@ name = "morzedb-proto"
 version = "0.1.0"
 dependencies = [
  "capnp",
+ "capnpc",
  "thiserror 2.0.24",
 ]
 
@@ -2835,6 +2837,7 @@ name = "rnode"
 version = "0.1.0"
 dependencies = [
  "capnp",
+ "capnpc",
  "clap",
  "cnode",
  "diskio",

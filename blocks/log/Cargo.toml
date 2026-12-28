@@ -18,6 +18,9 @@ morze-snode-client = { path = "../../client/snode", optional = true }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
+[build-dependencies]
+capnpc = "0.28"
+
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../cnode" }
 diskio = { path = "../../diskio" }

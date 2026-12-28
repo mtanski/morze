@@ -7,7 +7,7 @@ pub use cnode_capnp;
 #[cfg(not(bazel))]
 #[allow(dead_code, unused_parens, clippy::all)]
 pub mod cnode_capnp {
-    include!("gen/cnode_capnp.rs");
+    include!(concat!(env!("OUT_DIR"), "/cnode_capnp.rs"));
 }
 
 pub mod capnp_codec;

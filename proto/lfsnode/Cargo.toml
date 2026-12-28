@@ -11,7 +11,7 @@ cnode = { package = "morze-cnode-proto", path = "../cnode" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
-[dev-dependencies]
+[build-dependencies]
 capnpc = "0.28"
 
 [lints.rust]

@@ -109,8 +109,9 @@ hang indefinitely, and pass `--jobs=4` to `bazel test //...`.
   atomic metrics + state flags (or shard eviction/reopen), never `eprintln!`
   inside a lane reactor loop.
 - **KV key & Cap'n Proto migration discipline:** Always keep a read fallback
-  when renaming KV keys; always run `scripts/gen-capnp.sh` after editing
-  `.capnp` files and verify `*_capnp_drift_test`.
+  when renaming KV keys; Cap'n Proto Rust bindings are generated at build time
+  by Cargo (`build.rs`) and Bazel (`capnp_rust_library`) — never check generated
+  `*_capnp.rs` files into git.
 - **Clean commit messages:** Never put internal tracking labels (`Wave 1/2/3`,
   `P0`-`P3`, `Tier A`/`B`, `REVIEW.md`, `N1`-`N9`) in commit messages or public
   docs; describe the actual change.

@@ -5,7 +5,7 @@ pub use repair_capnp;
 #[cfg(not(bazel))]
 #[allow(dead_code, unused_parens, clippy::all)]
 pub mod repair_capnp {
-    include!("gen/repair_capnp.rs");
+    include!(concat!(env!("OUT_DIR"), "/repair_capnp.rs"));
 }
 
 pub mod adapters;

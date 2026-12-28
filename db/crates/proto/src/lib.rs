@@ -4,9 +4,12 @@
 //! uses bounded `READER_OPTIONS`, and checks explicit `MAX_*` caps before
 //! reserving any `Vec`.
 
+#[cfg(bazel)]
+pub use morzedb_rpc_capnp;
+#[cfg(not(bazel))]
 #[allow(dead_code, unused_parens, clippy::all)]
 pub mod morzedb_rpc_capnp {
-    include!("gen/morzedb_rpc_capnp.rs");
+    include!(concat!(env!("OUT_DIR"), "/morzedb_rpc_capnp.rs"));
 }
 
 pub mod codec;
