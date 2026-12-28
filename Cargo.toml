@@ -80,6 +80,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 capnp = { version = "0.28", features = ["unaligned"] }
 rtrb = "0.3"
 rustyline = "15"
+tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [patch.crates-io]
 turso_core = { git = "https://github.com/mtanski/turso.git", rev = "8383e6cccb46511e04ef9150a855617a969a033a" }

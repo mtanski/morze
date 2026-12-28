@@ -1,6 +1,18 @@
 //! Client library for communicating with the `cnode` cluster control plane.
 
 pub mod discovery;
+pub mod fiber_client;
+pub mod sansio;
+#[cfg(feature = "tokio")]
+pub mod tokio_client;
+
+pub use fiber_client::{
+    cnode_get_map, cnode_kv_get, cnode_lease_get, cnode_propose, cnode_status, AsyncCnodeClient,
+    CnodeFiberReactor,
+};
+pub use sansio::{CnodeClientCore, CnodeCompletion, CnodeOp, CnodeOpId, CnodeOutcome};
+#[cfg(feature = "tokio")]
+pub use tokio_client::TokioCnodeClient;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

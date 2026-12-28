@@ -6,6 +6,18 @@ license = "MIT"
 
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
+laneio.workspace = true
 morze-client-core = { path = "../core" }
+reactor.workspace = true
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[dev-dependencies]
+bytes = "1"
+cnode-server = { package = "cnode", path = "../../cnode" }
+diskio = { path = "../../diskio" }

@@ -14,7 +14,9 @@ rust_library(
     edition = "2021",
     deps = [
         "//client/core",
+        "//laneio",
         "//proto/cnode",
+        "//reactor",
         "//shinkansen",
         "@crates//:thiserror",
     ],
@@ -23,4 +25,24 @@ rust_library(
 rust_test(
     name = "cnode_unit_test",
     crate = ":cnode",
+    deps = [
+        "//diskio",
+        "@crates//:bytes",
+    ],
+)
+
+rust_test(
+    name = "async_and_tokio_cnode",
+    srcs = ["tests/async_and_tokio_cnode.rs"],
+    aliases = {
+        "//cnode:cnode_lib": "cnode_server",
+        "//proto/cnode": "cnode",
+    },
+    edition = "2021",
+    deps = [
+        ":cnode",
+        "//cnode:cnode_lib",
+        "//diskio",
+        "//proto/cnode",
+    ],
 )
