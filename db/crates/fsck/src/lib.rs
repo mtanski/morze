@@ -1087,6 +1087,11 @@ fn audit_cluster_internal(
     }
     if let Some(inv) = inventory {
         for (chunk_id, age_secs) in inv.list_chunks_with_age() {
+            // Persisted `TempPinTable` (`MTP2`) metadata chunks use top nibble `0x4`
+            // and must never be reaped as orphans.
+            if (chunk_id >> 124) == 0x4 {
+                continue;
+            }
             if !referenced_chunks.contains(&chunk_id) {
                 report.issues.push(FsckIssue::OrphanChunk { chunk_id, age_secs });
                 let guard_allows = match gc_guard {
