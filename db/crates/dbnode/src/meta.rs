@@ -854,7 +854,15 @@ fn persist_state(
     let won = match store.cas_root_meta_pointer(expected_ptr, &ptr) {
         Ok(won) => won,
         Err(e) => {
-            cleanup(store, &written_chunks);
+            // Re-read the root pointer on ambiguous CAS errors: only delete
+            // newly written chunks when the store is confirmed NOT to hold
+            // `ptr` (fail closed on re-read failure or match).
+            match store.get_root_meta_pointer() {
+                Ok(current) if current.as_deref() != Some(ptr.as_slice()) => {
+                    cleanup(store, &written_chunks);
+                }
+                _ => {}
+            }
             return Err(e);
         }
     };
@@ -1892,5 +1900,187 @@ impl ShardZeroLogManifestStore {
             rec.log_manifest_chunk_id = 0;
         }
         st.log_manifests.remove(&shard_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::InMemoryClusterStore;
+
+    enum CasFaultMode {
+        CommitThenErr,
+        FailWithoutCommit,
+        CommitThenErrAndFailReread,
+    }
+
+    struct FaultyCasStore {
+        inner: InMemoryClusterStore,
+        mode: CasFaultMode,
+        written: Mutex<Vec<u128>>,
+        deleted: Mutex<Vec<u128>>,
+    }
+
+    impl FaultyCasStore {
+        fn new(mode: CasFaultMode) -> Self {
+            Self {
+                inner: InMemoryClusterStore::new(),
+                mode,
+                written: Mutex::new(Vec::new()),
+                deleted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ClusterMetaStore for FaultyCasStore {
+        fn acquire_or_renew_lease(
+            &self,
+            node_id: u64,
+            addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner
+                .acquire_or_renew_lease(node_id, addr, ttl_ms, now_ms)
+        }
+        fn release_lease(&self, node_id: u64, epoch: u64) -> Result<(), String> {
+            self.inner.release_lease(node_id, epoch)
+        }
+        fn get_lease(
+            &self,
+            node_id: u64,
+            now_ms: u64,
+        ) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_lease(node_id, now_ms)
+        }
+        fn list_leases(&self, now_ms: u64) -> Result<Vec<(u64, String, u64, u64)>, String> {
+            self.inner.list_leases(now_ms)
+        }
+        fn get_chunk(&self, chunk_id: u128) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_chunk(chunk_id)
+        }
+        fn get_range(&self, chunk_id: u128, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+            self.inner.get_range(chunk_id, offset, len)
+        }
+        fn put_chunk(&self, chunk_id: u128, data: Vec<u8>) -> Result<(), String> {
+            self.written.lock().unwrap().push(chunk_id);
+            self.inner.put_chunk(chunk_id, data)
+        }
+        fn append_chunk(&self, chunk_id: u128, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+            self.inner.append_chunk(chunk_id, offset, bytes)
+        }
+        fn seal_chunk(&self, chunk_id: u128, epoch: u64) -> Result<u64, String> {
+            self.inner.seal_chunk(chunk_id, epoch)
+        }
+        fn delete_chunk(&self, chunk_id: u128) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(chunk_id);
+            self.inner.delete_chunk(chunk_id)
+        }
+        fn get_root_meta_pointer(&self) -> Result<Option<Vec<u8>>, String> {
+            if matches!(self.mode, CasFaultMode::CommitThenErrAndFailReread) {
+                return Err("reread unavailable".to_string());
+            }
+            self.inner.get_root_meta_pointer()
+        }
+        fn cas_root_meta_pointer(
+            &self,
+            expected: Option<&[u8]>,
+            new_val: &[u8],
+        ) -> Result<bool, String> {
+            match self.mode {
+                CasFaultMode::CommitThenErr | CasFaultMode::CommitThenErrAndFailReread => {
+                    let _ = self.inner.cas_root_meta_pointer(expected, new_val)?;
+                    Err("ambiguous cas timeout".to_string())
+                }
+                CasFaultMode::FailWithoutCommit => Err("ambiguous cas timeout".to_string()),
+            }
+        }
+        fn acquire_or_renew_shard0_lease(
+            &self,
+            owner_node_id: u64,
+            owner_addr: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<u64, String> {
+            self.inner
+                .acquire_or_renew_shard0_lease(owner_node_id, owner_addr, ttl_ms, now_ms)
+        }
+        fn release_shard0_lease(&self, epoch: u64) -> Result<(), String> {
+            self.inner.release_shard0_lease(epoch)
+        }
+        fn get_shard0_lease(&self, now_ms: u64) -> Result<Option<(String, u64, u64)>, String> {
+            self.inner.get_shard0_lease(now_ms)
+        }
+        fn next_cluster_epoch(&self) -> Result<u64, String> {
+            self.inner.next_cluster_epoch()
+        }
+    }
+
+    #[test]
+    fn ambiguous_cas_preserves_chunks_when_committed() {
+        let store = FaultyCasStore::new(CasFaultMode::CommitThenErr);
+        let state = ShardZeroState::default();
+        let err = persist_state(&state, 42, 1, None, &store).expect_err("expected cas err");
+        assert!(err.contains("ambiguous cas timeout"));
+        assert!(
+            store.deleted.lock().unwrap().is_empty(),
+            "no chunks must be deleted when CAS actually committed"
+        );
+
+        let raw_ptr = store
+            .inner
+            .get_root_meta_pointer()
+            .expect("get ptr")
+            .expect("ptr committed");
+        let ptr = RootMetaPointer::decode(&raw_ptr).expect("decode ptr");
+        assert!(
+            store
+                .inner
+                .get_chunk(ptr.manifest_chunk_id)
+                .unwrap()
+                .is_some(),
+            "committed manifest chunk must NOT be deleted on ambiguous CAS error"
+        );
+        assert!(
+            store
+                .inner
+                .get_chunk(ptr.log_manifest_chunk_id)
+                .unwrap()
+                .is_some(),
+            "committed log manifest chunk must NOT be deleted on ambiguous CAS error"
+        );
+    }
+
+    #[test]
+    fn ambiguous_cas_preserves_chunks_when_reread_fails() {
+        let store = FaultyCasStore::new(CasFaultMode::CommitThenErrAndFailReread);
+        let state = ShardZeroState::default();
+        let err = persist_state(&state, 43, 1, None, &store).expect_err("expected cas err");
+        assert!(err.contains("ambiguous cas timeout"));
+        assert!(
+            !store.written.lock().unwrap().is_empty(),
+            "expected chunks to have been written"
+        );
+        assert!(
+            store.deleted.lock().unwrap().is_empty(),
+            "written chunks must NOT be deleted when CAS re-read fails"
+        );
+    }
+
+    #[test]
+    fn ambiguous_cas_cleans_up_when_confirmed_uncommitted() {
+        let store = FaultyCasStore::new(CasFaultMode::FailWithoutCommit);
+        let state = ShardZeroState::default();
+        let err = persist_state(&state, 44, 1, None, &store).expect_err("expected cas err");
+        assert!(err.contains("ambiguous cas timeout"));
+
+        let written = store.written.lock().unwrap().clone();
+        assert!(!written.is_empty(), "expected chunks to have been written");
+        for cid in written {
+            assert!(
+                store.inner.get_chunk(cid).unwrap().is_none(),
+                "uncommitted chunk {cid:#x} should be cleaned up when pointer did not commit"
+            );
+        }
     }
 }

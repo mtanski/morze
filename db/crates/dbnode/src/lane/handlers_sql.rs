@@ -18,8 +18,9 @@ use crate::cluster::now_ms;
 
 use super::shard::{sync_table_bindings, sys_ddl_key, PreparedStmtCache, ShardState, SYS_KEY_NEXT_LSN};
 use super::sql_helpers::{
-    contains_ascii_ci, has_top_level_tx_control, is_likely_ddl, is_schema_ddl,
-    is_single_statement, quote_ident, render_sql_with_params, validate_savepoint_name,
+    contains_ascii_ci, has_mutating_statement, has_top_level_tx_control, is_likely_ddl,
+    is_schema_ddl, is_single_statement, quote_ident, render_sql_with_params,
+    validate_savepoint_name,
 };
 use super::{
     rpc_err, LaneState, M_CTR_EXEC, M_CTR_QUERY, M_CTR_STMT_CACHE_HITS, M_CTR_STMT_CACHE_MISSES,
@@ -74,13 +75,15 @@ pub(super) fn handle_exec(
 
     if has_top_level_tx_control(&sql) {
         shard.lock.release();
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::SqlError,
             "explicit transaction control statements (BEGIN/COMMIT/ROLLBACK/END) are not allowed in Exec",
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
 
     let prev_ddl_len = shard.ddl_log.len();
@@ -105,13 +108,15 @@ pub(super) fn handle_exec(
 
     if let Err(e) = shard.db.execute("BEGIN") {
         shard.lock.release();
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::SqlError,
             format!("BEGIN failed: {e}"),
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
     let exec_res = exec_sql_on_shard_bound(shard, &sql, &params, false, max_vm_steps);
     let (cache_hits, cache_misses) = shard.stmt_cache.drain_metric_deltas();
@@ -162,6 +167,7 @@ pub(super) fn handle_exec(
                     st.owner_addr.clone(),
                 );
                 st.maybe_log_slow_query(request_id, shard_id, elapsed_us, "exec");
+                lane.apply_pending_reloads();
                 return err_resp;
             }
             let committed_frames = shard.wal_sink.take_frames_committed();
@@ -216,7 +222,11 @@ pub(super) fn handle_exec(
     }
     if let Some(next_lsn) = new_committed_seq {
         st.committed_seq = st.committed_seq.max(next_lsn);
+        lane.apply_pending_reloads();
+        let st = unsafe { lane.get_mut() };
         st.maybe_hint_bg(shard_id);
+    } else {
+        lane.apply_pending_reloads();
     }
     resp
 }
@@ -280,13 +290,15 @@ pub(super) fn handle_exec_batch(
 
     if let Err(e) = shard.db.execute("BEGIN") {
         shard.lock.release();
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::SqlError,
             e.to_string(),
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
 
     let mut results = Vec::with_capacity(statements.len());
@@ -298,13 +310,15 @@ pub(super) fn handle_exec_batch(
             let _ = shard.db.execute("ROLLBACK");
             let _ = shard.db.engine.rollback();
             shard.lock.release();
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::SqlError,
                 "explicit transaction control statements (BEGIN/COMMIT/ROLLBACK/END) are not allowed in ExecBatch",
                 rec.route_epoch,
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
         if contains_ascii_ci(&stmt.sql, b"morze_ref_outbox") {
             has_outbox = true;
@@ -334,13 +348,15 @@ pub(super) fn handle_exec_batch(
                 for _ in 0..cache_misses {
                     st.metrics.inc_counter(M_CTR_STMT_CACHE_MISSES);
                 }
-                return rpc_err(
+                let err_resp = rpc_err(
                     ErrorCode::SqlError,
                     e,
                     rec.route_epoch,
                     st.node_id,
                     st.owner_addr.clone(),
                 );
+                lane.apply_pending_reloads();
+                return err_resp;
             }
         }
     }
@@ -366,13 +382,15 @@ pub(super) fn handle_exec_batch(
         let _ = shard.db.execute("ROLLBACK");
         let _ = shard.db.engine.rollback();
         shard.lock.release();
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::IoError,
             e.to_string(),
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
     let committed_frames = shard.wal_sink.take_frames_committed();
     shard.next_lsn = shard.next_lsn.max(next_lsn);
@@ -391,6 +409,8 @@ pub(super) fn handle_exec_batch(
         st.metrics.inc_counter(M_CTR_WAL_COMMITS);
     }
     st.committed_seq = st.committed_seq.max(next_lsn);
+    lane.apply_pending_reloads();
+    let st = unsafe { lane.get_mut() };
     st.maybe_hint_bg(shard_id);
     resp
 }
@@ -410,6 +430,15 @@ pub(super) fn handle_query(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if has_mutating_statement(&sql) {
+        return rpc_err(
+            ErrorCode::SqlError,
+            "mutating statements are not allowed in Query; use Exec",
+            rec.route_epoch,
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
     if shard_id == 0 {
         if let Err(e) = st.sync_sys_table_groups_on_shard0() {
             return rpc_err(
@@ -539,13 +568,15 @@ pub(super) fn handle_tx_begin(
     }
     if let Err(e) = shard.db.execute("BEGIN") {
         shard.lock.release();
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::SqlError,
             e.to_string(),
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
     let (tx_id, expires_at_ms) = st.tx_table.begin(shard_id, ttl_ms, now_ms());
     RpcResponse::TxBegin {
@@ -597,13 +628,15 @@ pub(super) fn handle_tx_step(
                 let _ = shard.db.engine.rollback();
                 shard.lock.release();
             }
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::TxExpired,
                 format!("transaction {tx_id} expired"),
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
 
         let sp_sql = match savepoint_op {
@@ -838,13 +871,15 @@ pub(super) fn handle_tx_commit(
             let _ = shard.db.engine.rollback();
             shard.lock.release();
         }
-        return rpc_err(
+        let err_resp = rpc_err(
             ErrorCode::TxExpired,
             format!("transaction {tx_id} expired"),
             rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
+        lane.apply_pending_reloads();
+        return err_resp;
     }
 
     let seq = st.committed_seq.max(
@@ -902,6 +937,7 @@ pub(super) fn handle_tx_commit(
             shard.dedupe.insert(request_id, resp.clone());
             st.committed_seq = st.committed_seq.max(next_lsn);
             lane.apply_pending_reloads();
+            let st = unsafe { lane.get_mut() };
             st.maybe_hint_bg(shard_id);
             resp
         }
@@ -909,13 +945,15 @@ pub(super) fn handle_tx_commit(
             let _ = shard.db.execute("ROLLBACK");
             let _ = shard.db.engine.rollback();
             shard.lock.release();
-            rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::IoError,
                 e.to_string(),
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
-            )
+            );
+            lane.apply_pending_reloads();
+            err_resp
         }
     }
 }

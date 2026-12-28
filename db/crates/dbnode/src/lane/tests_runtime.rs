@@ -1070,3 +1070,190 @@ fn create_table_validates_catalog_before_sqlite() {
         );
     }
 }
+
+#[test]
+fn handle_query_rejects_mutating_and_allows_reads() {
+    let store = Arc::new(InMemoryClusterStore::new());
+    let (lane, _s0, _bg_rx) = make_lane_with_cfg(DbnodeConfig::default(), store);
+
+    let r = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        sql: "CREATE TABLE t_q (id INT PRIMARY KEY, v TEXT)".to_string(),
+        params: Vec::new(),
+        route_epoch: 0,
+        request_id: 1,
+    });
+    assert!(matches!(r, RpcResponse::Exec { .. }));
+    let r = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        sql: "INSERT INTO t_q VALUES (1, 'ok')".to_string(),
+        params: Vec::new(),
+        route_epoch: 0,
+        request_id: 2,
+    });
+    assert!(matches!(r, RpcResponse::Exec { .. }));
+
+    let rejected = [
+        "INSERT INTO t_q VALUES (2, 'bad')",
+        "UPDATE t_q SET v = 'bad' WHERE id = 1",
+        "DELETE FROM t_q WHERE id = 1",
+        "CREATE TABLE t_bad (id INT)",
+        "ALTER TABLE t_q ADD COLUMN x INT",
+        "DROP TABLE t_q",
+        "REPLACE INTO t_q VALUES (1, 'bad')",
+        "VACUUM",
+        "ATTACH DATABASE ':memory:' AS a",
+        "DETACH DATABASE a",
+        "REINDEX",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT sp1",
+        "RELEASE sp1",
+        "-- leading comment\nINSERT INTO t_q VALUES (3, 'bad')",
+        "/* block comment */ UPDATE t_q SET v = 'bad'",
+        "SELECT * FROM t_q; DELETE FROM t_q",
+        "WITH cte AS (SELECT 2 AS id, 'bad' AS v) INSERT INTO t_q SELECT id, v FROM cte RETURNING id",
+        "WITH /* c */ x AS (SELECT 1) DELETE FROM t_q WHERE id = 1",
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA main.user_version = 7",
+        "PRAGMA user_version(7)",
+        "PRAGMA optimize",
+        "SELECT [a'b]; DELETE FROM t_q; -- '",
+        "SELECT `a'b`; DELETE FROM t_q; -- '",
+    ];
+    for sql in rejected {
+        let resp = lane.handle_request(RpcRequest::Query {
+            shard_id: 1,
+            sql: sql.to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            limit: 100,
+            cursor: Vec::new(),
+        });
+        match resp {
+            RpcResponse::Error(err) => {
+                assert_eq!(
+                    err.code,
+                    morzedb_proto::ErrorCode::SqlError,
+                    "expected SqlError for `{sql}`, got {:?}: {}",
+                    err.code,
+                    err.message
+                );
+                assert!(
+                    err.message
+                        .contains("mutating statements are not allowed in Query; use Exec"),
+                    "unexpected error message for `{sql}`: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected Query to reject `{sql}`, got {other:?}"),
+        }
+    }
+
+    // Valid read-only queries must still succeed, including literals/identifiers
+    // containing mutating keywords.
+    let allowed = [
+        "SELECT id, v FROM t_q WHERE id = 1",
+        "WITH cte AS (SELECT id, v FROM t_q) SELECT id, v FROM cte",
+        "SELECT 'insert' AS \"delete\", v FROM t_q WHERE v = 'ok'",
+        "/* comment */ SELECT id FROM t_q",
+        "PRAGMA table_info(t_q)",
+    ];
+    for sql in allowed {
+        let resp = lane.handle_request(RpcRequest::Query {
+            shard_id: 1,
+            sql: sql.to_string(),
+            params: Vec::new(),
+            route_epoch: 0,
+            limit: 100,
+            cursor: Vec::new(),
+        });
+        assert!(
+            matches!(resp, RpcResponse::Query { .. }),
+            "expected Query to allow `{sql}`, got {resp:?}"
+        );
+    }
+}
+
+#[test]
+fn pending_reload_applied_after_exec_and_exec_batch_and_blocks_flush() {
+    let store = Arc::new(InMemoryClusterStore::new());
+    let (lane, sz, _bg_rx) = make_lane_with_cfg(DbnodeConfig::default(), store);
+
+    let r = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        sql: "CREATE TABLE t_rel (id INT PRIMARY KEY)".to_string(),
+        params: Vec::new(),
+        route_epoch: 0,
+        request_id: 1,
+    });
+    assert!(matches!(r, RpcResponse::Exec { .. }));
+
+    {
+        let st = unsafe { lane.get_mut() };
+        st.flush_shard(1).expect("initial flush");
+    }
+    let rec = sz.get_shard(1).expect("shard 1 record");
+
+    // 1. Flush refuses while pending_reload is present.
+    {
+        let st = unsafe { lane.get_mut() };
+        st.open_shards.shards.get_mut(&1).unwrap().pending_reload =
+            Some((rec.manifest_chunk_id, rec.manifest_gen));
+        let err = st
+            .flush_shard(1)
+            .expect_err("flush_shard must refuse when pending_reload is set");
+        assert!(
+            err.contains("pending manifest reload"),
+            "unexpected flush error: {err}"
+        );
+    }
+
+    // 2. handle_exec applies pending_reload immediately after releasing lock.
+    let r = lane.handle_request(RpcRequest::Exec {
+        shard_id: 1,
+        sql: "INSERT INTO t_rel VALUES (1)".to_string(),
+        params: Vec::new(),
+        route_epoch: 0,
+        request_id: 2,
+    });
+    assert!(matches!(r, RpcResponse::Exec { .. }));
+    assert!(
+        unsafe { lane.get_mut() }
+            .open_shards
+            .shards
+            .get(&1)
+            .unwrap()
+            .pending_reload
+            .is_none(),
+        "pending_reload must be applied after handle_exec releases lock"
+    );
+
+    // 3. handle_exec_batch applies pending_reload immediately after releasing lock.
+    {
+        let st = unsafe { lane.get_mut() };
+        st.open_shards.shards.get_mut(&1).unwrap().pending_reload =
+            Some((rec.manifest_chunk_id, rec.manifest_gen));
+    }
+    let r = lane.handle_request(RpcRequest::ExecBatch {
+        shard_id: 1,
+        route_epoch: 0,
+        request_id: 3,
+        statements: vec![morzedb_proto::BatchStmt {
+            sql: "INSERT INTO t_rel VALUES (2)".to_string(),
+            params: Vec::new(),
+        }],
+    });
+    assert!(matches!(r, RpcResponse::ExecBatch { .. }));
+    assert!(
+        unsafe { lane.get_mut() }
+            .open_shards
+            .shards
+            .get(&1)
+            .unwrap()
+            .pending_reload
+            .is_none(),
+        "pending_reload must be applied after handle_exec_batch releases lock"
+    );
+}

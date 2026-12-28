@@ -782,6 +782,9 @@ impl LaneState {
                 shard.lock.release();
             }
         }
+        // Apply any deferred compaction reloads before flushing shards.
+        self.apply_pending_reloads();
+        let st = unsafe { self.get_mut() };
         let shard_ids: Vec<u64> = st.open_shards.shards.keys().copied().collect();
         let mut drained = 0u32;
         let mut ok = true;

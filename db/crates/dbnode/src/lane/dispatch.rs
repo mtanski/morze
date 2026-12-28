@@ -352,6 +352,17 @@ impl LaneInner {
     pub(super) fn flush_shard_with_bytes(&mut self, shard_id: u64) -> Result<u64, String> {
         const MAX_CAS_RETRIES: usize = 8;
 
+        if let Some((pending_cid, pending_gen)) = self
+            .open_shards
+            .shards
+            .get(&shard_id)
+            .and_then(|s| s.pending_reload)
+        {
+            return Err(format!(
+                "shard {shard_id} flush deferred: pending manifest reload (chunk {pending_cid:#x}, gen {pending_gen})"
+            ));
+        }
+
         let initial_meta = self.shard_zero.get_shard(shard_id);
         if let Some(ref rec) = initial_meta {
             if rec.owner_node_id != self.node_id {

@@ -227,13 +227,15 @@ pub(super) fn handle_ddl(
                 st.shard_zero
                     .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
             }
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::SqlError,
                 format!("BEGIN failed: {e}"),
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
         if let Err(e) = exec_sql_on_shard_bound(shard, &ddl_sql, &[], true, max_vm_steps) {
             let _ = shard.db.execute("ROLLBACK");
@@ -249,13 +251,15 @@ pub(super) fn handle_ddl(
                 st.shard_zero
                     .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
             }
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::SqlError,
                 e,
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
         if group_ddl_seq > 0 {
             let _ = shard.db.engine.stage_system_put(
@@ -291,13 +295,15 @@ pub(super) fn handle_ddl(
                 st.shard_zero
                     .rollback_last_ddl(group_rec.group_id, group_ddl_seq);
             }
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::IoError,
                 e.to_string(),
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
         total_wal_frames = total_wal_frames.saturating_add(shard.wal_sink.take_frames_committed());
         max_next_lsn = max_next_lsn.max(next_lsn);
@@ -306,6 +312,8 @@ pub(super) fn handle_ddl(
         shard.dedupe.insert(request_id, resp.clone());
         shard.lock.release();
     }
+    lane.apply_pending_reloads();
+    let st = unsafe { lane.get_mut() };
     for _ in 0..total_wal_frames {
         st.metrics.inc_counter(M_CTR_WAL_COMMITS);
     }
@@ -1227,24 +1235,28 @@ pub(super) fn handle_outbox_apply(
             if let Some(e) = load_err {
                 let _ = shard.db.engine.rollback();
                 shard.lock.release();
-                return rpc_err(
+                let err_resp = rpc_err(
                     ErrorCode::IoError,
                     format!("outbox refcount read failed: {e}"),
                     rec.route_epoch,
                     st.node_id,
                     st.owner_addr.clone(),
                 );
+                lane.apply_pending_reloads();
+                return err_resp;
             }
             if !loaded {
                 let _ = shard.db.engine.rollback();
                 shard.lock.release();
-                return rpc_err(
+                let err_resp = rpc_err(
                     ErrorCode::IoError,
                     "outbox refcount read exceeded reload step limit",
                     rec.route_epoch,
                     st.node_id,
                     st.owner_addr.clone(),
                 );
+                lane.apply_pending_reloads();
+                return err_resp;
             }
             loaded_val.unwrap_or(0)
         };
@@ -1261,13 +1273,15 @@ pub(super) fn handle_outbox_apply(
             Err(e) => {
                 let _ = shard.db.engine.rollback();
                 shard.lock.release();
-                return rpc_err(
+                let err_resp = rpc_err(
                     ErrorCode::InvalidArgument,
                     e,
                     rec.route_epoch,
                     st.node_id,
                     st.owner_addr.clone(),
                 );
+                lane.apply_pending_reloads();
+                return err_resp;
             }
         };
         pending_refcounts.insert(key.clone(), updated);
@@ -1322,13 +1336,15 @@ pub(super) fn handle_outbox_apply(
         if let Err(e) = shard.db.engine.commit() {
             let _ = shard.db.engine.rollback();
             shard.lock.release();
-            return rpc_err(
+            let err_resp = rpc_err(
                 ErrorCode::IoError,
                 e.to_string(),
                 rec.route_epoch,
                 st.node_id,
                 st.owner_addr.clone(),
             );
+            lane.apply_pending_reloads();
+            return err_resp;
         }
         // Only mutate in-memory outbox state after durable commit succeeds.
         while to_evict_from_existing > 0 {
@@ -1369,6 +1385,7 @@ pub(super) fn handle_outbox_apply(
         0,
         "outbox batch applied",
     );
+    lane.apply_pending_reloads();
     RpcResponse::OutboxApply {
         applied_count,
         last_seq: watermark,

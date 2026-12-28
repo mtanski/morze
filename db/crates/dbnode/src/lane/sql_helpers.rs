@@ -109,6 +109,214 @@ pub(super) fn has_top_level_tx_control(sql: &str) -> bool {
     false
 }
 
+/// Returns `true` if `sql` contains any mutating or non-read statement,
+/// skipping SQL comments (`-- ...`, `/* ... */`), single-quoted literals
+/// (`'...'` with `''`), and double-quoted identifiers (`"..."` with `""`).
+///
+/// Rejects top-level `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`,
+/// `REPLACE`, `VACUUM`, `ATTACH`, `DETACH`, `REINDEX`, `BEGIN`, `COMMIT`,
+/// `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, mutating `PRAGMA ... = ...`,
+/// and `WITH ... INSERT/UPDATE/DELETE/REPLACE`. Unterminated block comments
+/// fail closed (`true`).
+pub(super) fn has_mutating_statement(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Skip whitespace, empty statement separators, and comments.
+        let mut saw_unterminated_comment = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || b == b';' {
+                i += 1;
+            } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    saw_unterminated_comment = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if saw_unterminated_comment {
+            return true;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        // Read leading keyword token if present.
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let kw = &bytes[start..i];
+        let is_pragma = kw.eq_ignore_ascii_case(b"PRAGMA");
+        let is_with = kw.eq_ignore_ascii_case(b"WITH");
+        if is_mutating_leading_keyword(kw) {
+            return true;
+        }
+        if is_pragma {
+            // Allow only explicitly read-only PRAGMAs (SQLite accepts mutating
+            // PRAGMAs with function-call syntax such as `PRAGMA user_version(7)`
+            // or bare keywords such as `PRAGMA optimize`).
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut pragma_name = &bytes[name_start..i];
+            // Support schema-qualified `PRAGMA main.table_info(...)`.
+            if bytes.get(i) == Some(&b'.') {
+                i += 1;
+                let sub_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                pragma_name = &bytes[sub_start..i];
+            }
+            if !is_readonly_pragma(pragma_name) {
+                return true;
+            }
+        }
+
+        // Scan the rest of the current statement until ';' (or EOF).
+        let mut paren_depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' | b'"' | b'`' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == q {
+                            if bytes.get(i + 1) == Some(&q) {
+                                i += 2;
+                            } else {
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b']' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    let mut closed = false;
+                    while i + 1 < bytes.len() {
+                        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'=' if is_pragma => {
+                    return true;
+                }
+                b';' => {
+                    i += 1;
+                    break;
+                }
+                b if is_with && paren_depth == 0 && (b.is_ascii_alphanumeric() || b == b'_') => {
+                    let t_start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let tok = &bytes[t_start..i];
+                    if tok.eq_ignore_ascii_case(b"INSERT")
+                        || tok.eq_ignore_ascii_case(b"UPDATE")
+                        || tok.eq_ignore_ascii_case(b"DELETE")
+                        || tok.eq_ignore_ascii_case(b"REPLACE")
+                    {
+                        return true;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_readonly_pragma(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"table_info")
+        || name.eq_ignore_ascii_case(b"table_xinfo")
+        || name.eq_ignore_ascii_case(b"index_list")
+        || name.eq_ignore_ascii_case(b"index_info")
+        || name.eq_ignore_ascii_case(b"foreign_key_list")
+        || name.eq_ignore_ascii_case(b"database_list")
+        || name.eq_ignore_ascii_case(b"compile_options")
+}
+
+fn is_mutating_leading_keyword(kw: &[u8]) -> bool {
+    kw.eq_ignore_ascii_case(b"INSERT")
+        || kw.eq_ignore_ascii_case(b"UPDATE")
+        || kw.eq_ignore_ascii_case(b"DELETE")
+        || kw.eq_ignore_ascii_case(b"CREATE")
+        || kw.eq_ignore_ascii_case(b"ALTER")
+        || kw.eq_ignore_ascii_case(b"DROP")
+        || kw.eq_ignore_ascii_case(b"REPLACE")
+        || kw.eq_ignore_ascii_case(b"VACUUM")
+        || kw.eq_ignore_ascii_case(b"ATTACH")
+        || kw.eq_ignore_ascii_case(b"DETACH")
+        || kw.eq_ignore_ascii_case(b"REINDEX")
+        || kw.eq_ignore_ascii_case(b"BEGIN")
+        || kw.eq_ignore_ascii_case(b"COMMIT")
+        || kw.eq_ignore_ascii_case(b"END")
+        || kw.eq_ignore_ascii_case(b"ROLLBACK")
+        || kw.eq_ignore_ascii_case(b"SAVEPOINT")
+        || kw.eq_ignore_ascii_case(b"RELEASE")
+}
+
 fn first_sql_keyword(sql: &str) -> Option<&str> {
     let mut s = sql;
     loop {
