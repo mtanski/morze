@@ -941,6 +941,36 @@ impl FsClient {
         }
     }
 
+    fn gc_replaced_extents(&mut self, extents: &[FileExtent]) -> Result<(), FsClientError> {
+        let mut pending = Vec::new();
+        for ext in extents {
+            if ext.len > 0 {
+                let key = format!("fs/gc/{}/{:032x}", ext.pool_id, ext.chunk_id);
+                let entry = PendingGcEntry {
+                    pool_id: ext.pool_id,
+                    chunk_id: ext.chunk_id,
+                    protection: ext.protection.clone(),
+                };
+                let bytes = entry.to_json_bytes()?;
+                self.put_kv(&key, &bytes)?;
+                pending.push((key, entry));
+            }
+        }
+        for (key, entry) in pending {
+            let prot = fs_prot_to_snode(&entry.protection);
+            match self
+                .snode
+                .delete_protected(entry.pool_id, entry.chunk_id, &prot)
+            {
+                Ok(_) => {}
+                Err(ref err) if is_not_found_snode_err(err) => {}
+                Err(err) => return Err(err.into()),
+            }
+            self.delete_kv(&key)?;
+        }
+        Ok(())
+    }
+
     pub fn rename(&mut self, src: &str, dst: &str) -> Result<(), FsClientError> {
         let (src_shard, old_parent, old_name) = self.resolve_parent(src)?;
         let (dst_shard, new_parent, new_name) = self.resolve_parent(dst)?;
@@ -959,14 +989,7 @@ impl FsClient {
             },
         )? {
             FsResponse::Rename(replaced_extents) => {
-                for ext in &replaced_extents {
-                    if ext.len > 0 {
-                        let prot = fs_prot_to_snode(&ext.protection);
-                        let _ = self
-                            .snode
-                            .delete_protected(ext.pool_id, ext.chunk_id, &prot);
-                    }
-                }
+                self.gc_replaced_extents(&replaced_extents)?;
                 Ok(())
             }
             _ => Err(FsClientError::UnexpectedReply("expected Rename")),
@@ -1268,6 +1291,20 @@ impl FsClient {
         }
     }
 
+    /// Probe the current durable byte length of `ext` on `snode` without
+    /// modifying or sealing the chunk. Returns `0` when the chunk does not exist.
+    pub fn probe_extent_len(&mut self, ext: &FileExtent) -> Result<u64, FsClientError> {
+        let prot = fs_prot_to_snode(&ext.protection);
+        match self
+            .snode
+            .get_protected(ext.pool_id, ext.chunk_id, &prot)
+        {
+            Ok(bytes) => Ok(bytes.len() as u64),
+            Err(ref e) if is_not_found_snode_err(e) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Recover an unsealed tail extent written via the 1-RTT `sync()` fast path.
     ///
     /// Seals the last unsealed extent on `snode` to obtain its durable length,
@@ -1365,8 +1402,16 @@ impl FsClient {
             lease_until_ms: now.saturating_add(ttl_ms),
             now_ms: now,
         })?;
-        let lease = self.cnode.lease_get(&key)?;
-        Ok(lease.map(|l| l.lease_epoch).unwrap_or(0))
+        let lease = self.cnode.lease_get(&key)?.ok_or_else(|| {
+            FsClientError::Fs(format!("lock lease '{key}' missing after acquire"))
+        })?;
+        if lease.owner != Some(owner_id) {
+            return Err(FsClientError::Fs(format!(
+                "lock '{path}' is held by another owner ({:?})",
+                lease.owner
+            )));
+        }
+        Ok(lease.lease_epoch)
     }
 
     /// Put a key/value entry into `cnode` KV.
@@ -1389,14 +1434,16 @@ impl FsClient {
     pub fn unlock_file(&mut self, path: &str, owner_id: u64) -> Result<(), FsClientError> {
         let norm = split_path(path)?.join("/");
         let key = format!("fs/locks/{norm}");
-        let now = now_ms();
-        self.cnode.propose(&CnodeCommand::AcquireLease {
-            key,
-            owner: owner_id,
-            lease_until_ms: 0,
-            now_ms: now,
-        })?;
-        self.cnode.propose(&CnodeCommand::ExpireLeases { now_ms: now })?;
+        let Some(lease) = self.cnode.lease_get(&key)? else {
+            return Ok(());
+        };
+        if lease.owner != Some(owner_id) {
+            return Err(FsClientError::Fs(format!(
+                "cannot unlock '{path}': held by owner {:?}, not {owner_id}",
+                lease.owner
+            )));
+        }
+        self.cnode.release_lease(key, owner_id, lease.lease_epoch)?;
         Ok(())
     }
 
@@ -1413,7 +1460,12 @@ impl FsClient {
                 .snode
                 .get_protected(ext.pool_id, ext.chunk_id, &prot)?;
             let start = ext.chunk_offset as usize;
-            let end = start.saturating_add(ext.len as usize);
+            let end = start.checked_add(ext.len as usize).ok_or_else(|| {
+                FsClientError::Fs(format!(
+                    "extent range overflow for chunk {} (offset={}, len={})",
+                    ext.chunk_id, ext.chunk_offset, ext.len
+                ))
+            })?;
             if end > chunk.len() {
                 return Err(FsClientError::Fs(format!(
                     "chunk {} too short: need {end}, got {}",
@@ -1422,10 +1474,19 @@ impl FsClient {
                 )));
             }
             let dst_start = ext.file_offset as usize;
-            let dst_end = dst_start.saturating_add(ext.len as usize);
-            if dst_end <= out.len() {
-                out[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
+            let dst_end = dst_start.checked_add(ext.len as usize).ok_or_else(|| {
+                FsClientError::Fs(format!(
+                    "extent file range overflow for chunk {} (file_offset={}, len={})",
+                    ext.chunk_id, ext.file_offset, ext.len
+                ))
+            })?;
+            if dst_end > out.len() {
+                return Err(FsClientError::Fs(format!(
+                    "extent out of bounds for '{path}': [{dst_start}..{dst_end}) exceeds file size {}",
+                    out.len()
+                )));
             }
+            out[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
         }
         Ok(out)
     }
@@ -1506,10 +1567,19 @@ impl FsClient {
                 )));
             }
             let dst_start = ext.file_offset as usize;
-            let dst_end = dst_start.saturating_add(ext.len as usize);
-            if dst_end <= data.len() {
-                data[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
+            let dst_end = dst_start.checked_add(ext.len as usize).ok_or_else(|| {
+                FsClientError::Fs(format!(
+                    "extent file range overflow for chunk {} (file_offset={}, len={})",
+                    ext.chunk_id, ext.file_offset, ext.len
+                ))
+            })?;
+            if dst_end > data.len() {
+                return Err(FsClientError::Fs(format!(
+                    "extent out of bounds for '{path}': [{dst_start}..{dst_end}) exceeds file size {}",
+                    data.len()
+                )));
             }
+            data[dst_start..dst_end].copy_from_slice(&chunk[start..end]);
         }
 
         let new_chunk_id = match target_protection {
@@ -1564,14 +1634,7 @@ impl FsClient {
             }
         };
 
-        for ext in &old_extents {
-            if ext.len > 0 {
-                let prot = fs_prot_to_snode(&ext.protection);
-                let _ = self
-                    .snode
-                    .delete_protected(ext.pool_id, ext.chunk_id, &prot);
-            }
-        }
+        self.gc_replaced_extents(&old_extents)?;
         Ok(())
     }
 

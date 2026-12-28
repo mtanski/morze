@@ -2,7 +2,8 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shinkansen::bearer::{BatchIoUring, Bearer, MuxBearer};
 use shinkansen::client::session::SubmitError;
@@ -270,8 +271,26 @@ pub fn poll_call<B: Bearer>(
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    static BASE: OnceLock<(u64, Instant)> = OnceLock::new();
+    let (base_wall_ms, base_mono) = *BASE.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        (wall, Instant::now())
+    });
+    base_wall_ms.saturating_add(base_mono.elapsed().as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_ms_is_monotonic() {
+        let t1 = now_ms();
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = now_ms();
+        assert!(t2 >= t1);
+    }
 }

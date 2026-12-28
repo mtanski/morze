@@ -20,8 +20,9 @@ use morze_client_core::{poll_call, RpcCallError};
 use morze_ec::{parse_shard_header, stripe_range_shard_spans, MZEC_HEADER_LEN};
 
 use crate::{
-    decode_u64_reply, open_session, write_quorum, SessionKey, SnodeClient, SnodeClientError,
-    CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
+    decode_u64_reply, read_quorum, select_range_probe_winners, write_quorum, SessionKey,
+    SnodeClient, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH,
+    VERSION_HEADER_LEN,
 };
 
 /// Return `true` when an error from an RDMA data-plane attempt should trigger
@@ -530,10 +531,8 @@ impl SnodeClient {
         payload: &[u8],
         idempotent: bool,
     ) -> Result<Vec<u8>, SnodeClientError> {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.sessions.entry(target) {
-            let session = open_session(target.0, target.1, self.port_per_lane)?;
-            e.insert(session);
-        }
+        self.ensure_session(target, &[])?;
+        self.mark_session_referenced(&target);
         let session = self.sessions.get_mut(&target).ok_or_else(|| {
             SnodeClientError::Submit("session missing during single-target RPC".to_string())
         })?;
@@ -544,11 +543,11 @@ impl SnodeClient {
             ))),
             Err(RpcCallError::Rpc { code, message }) => Err(SnodeClientError::Rpc { code, message }),
             Err(RpcCallError::Timeout(ms)) => {
-                self.sessions.remove(&target);
+                self.remove_session(&target);
                 Err(SnodeClientError::Timeout(ms))
             }
             Err(RpcCallError::Handshake(msg)) => {
-                self.sessions.remove(&target);
+                self.remove_session(&target);
                 Err(SnodeClientError::Handshake(msg))
             }
             Err(RpcCallError::UnexpectedReply(kind)) => Err(SnodeClientError::UnexpectedReply(kind)),
@@ -1196,10 +1195,144 @@ impl SnodeClient {
         }
     }
 
+    /// Probe `read_quorum(protection)` replicas for the optional 16-byte `MZVR`
+    /// version header and return `(hdr_len, winning_targets, epoch)`.
+    fn probe_replicated_rdma_winners(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        protection: &ProtectionSpec,
+    ) -> Result<(usize, Vec<SessionKey>, u64), SnodeClientError> {
+        let r_quorum = read_quorum(protection);
+        let mut refreshed = false;
+        loop {
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                protection,
+                r_quorum,
+                &mut refreshed,
+            )?;
+            let targets = self.placement_cache[cache_idx].1.clone();
+            let epoch = self.map.map_epoch;
+            let mut probe_replies: Vec<(SessionKey, Vec<u8>)> = Vec::with_capacity(targets.len());
+            let mut stale = false;
+            let mut last_error = String::new();
+            let mut last_status_code: Option<u16> = None;
+
+            for target in targets {
+                match self.call_get_range_addr(
+                    target,
+                    pool_id,
+                    chunk_id,
+                    0,
+                    VERSION_HEADER_LEN as u32,
+                    epoch,
+                ) {
+                    Ok(body) => {
+                        probe_replies.push((target, body));
+                        if probe_replies.len() >= r_quorum {
+                            break;
+                        }
+                    }
+                    Err(SnodeClientError::Rpc { code, message }) => {
+                        last_status_code = Some(code);
+                        if code == CODE_STALE_EPOCH {
+                            stale = true;
+                            last_error = format!("stale epoch (code={code:#x})");
+                        } else {
+                            last_error = SnodeClientError::Rpc { code, message }.to_string();
+                        }
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            }
+
+            let reply_count = probe_replies.len();
+            let is_not_found =
+                last_status_code == Some(shinkansen::rpc::dispatch::CODE_NOT_FOUND);
+            if reply_count < r_quorum
+                && !refreshed
+                && (stale || (reply_count == 0 && !is_not_found))
+            {
+                refreshed = true;
+                self.refresh_map()?;
+                continue;
+            }
+            if reply_count < r_quorum {
+                if reply_count == 0 {
+                    return Err(SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error,
+                        last_status_code,
+                    });
+                }
+                return Err(SnodeClientError::QuorumNotReached {
+                    acked: reply_count,
+                    need: r_quorum,
+                    last_error,
+                    last_status_code,
+                });
+            }
+
+            let (hdr_len, winners) =
+                select_range_probe_winners(&probe_replies).ok_or_else(|| {
+                    SnodeClientError::AllReplicasFailed {
+                        chunk_id,
+                        last_error: "empty reply quorum".to_string(),
+                        last_status_code,
+                    }
+                })?;
+            return Ok((hdr_len, winners, epoch));
+        }
+    }
+
+    fn rdma_get_full_single(
+        &mut self,
+        target: SessionKey,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        dst: RemoteMrSlice,
+        epoch: u64,
+    ) -> Result<usize, SnodeClientError> {
+        let qp_id = self.ensure_rdma_qp(target)?;
+        let desc = dst.to_desc(qp_id)?;
+        write_key_desc_payload(&mut self.payload_scratch, pool_id, chunk_id, &desc);
+        let payload = std::mem::take(&mut self.payload_scratch);
+        let call_res = self.call_single_addr(target, OP_POOL_GET_RDMA, epoch, &payload, true);
+        self.payload_scratch = payload;
+
+        match call_res {
+            Ok(body) => {
+                let len = decode_u64_reply(&body)?;
+                if len > dst.len as u64 {
+                    return Err(SnodeClientError::MalformedResponse(
+                        "RDMA read reply length exceeds destination MR slice",
+                    ));
+                }
+                Ok(len as usize)
+            }
+            Err(SnodeClientError::Rpc { code, message }) => {
+                if code != CODE_STALE_EPOCH && code != shinkansen::rpc::dispatch::CODE_NOT_FOUND {
+                    self.evict_rdma_qp(&target);
+                }
+                Err(SnodeClientError::Rpc { code, message })
+            }
+            Err(e) => {
+                self.evict_rdma_qp(&target);
+                Err(e)
+            }
+        }
+    }
+
     /// Issue `OP_POOL_GET_RDMA` so `snode` RDMA-writes the chunk directly into `dst`.
     ///
-    /// For replicated pools, stops at a single verified replica (`need = 1`) so
-    /// a second replica cannot blindly overwrite `dst` without version comparison.
+    /// For replicated pools, probes a read quorum (`R = n - w + 1`) for the
+    /// optional 16-byte `MZVR` version header first, then fetches from a
+    /// winning replica starting past the header so stale replicas never
+    /// overwrite `dst` and version headers are never exposed in `dst`.
     /// For EC/ULRC pools, probes the `MZEC` header and RDMA-reads healthy data
     /// shard spans directly into `dst`, returning
     /// `Err(SnodeClientError::RdmaFallbackRequired(_))` if host reconstruction is
@@ -1214,27 +1347,57 @@ impl SnodeClient {
         if !matches!(protection, ProtectionSpec::Replicate { .. }) {
             return self.get_striped_into_mr(pool_id, chunk_id, None, dst, protection);
         }
-        let need = 1;
-        let (_, max_len) = self.dispatch_rdma_quorum(
-            OP_POOL_GET_RDMA,
-            pool_id,
-            chunk_id,
-            None,
-            dst,
-            protection,
-            need,
-            true,
-            true,
-        )?;
-        Ok(max_len as usize)
+        self.ensure_rdma_state()?;
+        let mut refreshed = false;
+        loop {
+            let (hdr_len, winners, epoch) =
+                self.probe_replicated_rdma_winners(pool_id, chunk_id, protection)?;
+            let mut last_err = None;
+            let mut retry_stale = false;
+            for target in winners {
+                let res = if hdr_len > 0 {
+                    self.rdma_get_range_single(
+                        target,
+                        pool_id,
+                        chunk_id,
+                        hdr_len as u64,
+                        dst,
+                        epoch,
+                    )
+                } else {
+                    self.rdma_get_full_single(target, pool_id, chunk_id, dst, epoch)
+                };
+                match res {
+                    Ok(n) => return Ok(n),
+                    Err(SnodeClientError::Rpc { code, .. })
+                        if code == CODE_STALE_EPOCH && !refreshed =>
+                    {
+                        refreshed = true;
+                        self.refresh_map()?;
+                        retry_stale = true;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if retry_stale {
+                continue;
+            }
+            return Err(last_err.unwrap_or_else(|| SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error: "all winning replicas failed RDMA read".to_string(),
+                last_status_code: None,
+            }));
+        }
     }
 
     /// Issue `OP_POOL_GET_RANGE_RDMA` so `snode` RDMA-writes `[offset..offset+dst.len]` into `dst`.
     ///
-    /// For replicated pools, stops at a single verified replica (`need = 1`) and
-    /// verifies the reply length fits within `dst.len`. For EC/ULRC pools,
-    /// probes the `MZEC` header and RDMA-reads only the touched data-shard
-    /// spans into `dst`, returning
+    /// For replicated pools, probes a read quorum (`R = n - w + 1`) for the
+    /// optional 16-byte `MZVR` version header first, adjusts `offset` past the
+    /// header, and fetches from a winning replica verifying the reply length
+    /// fits within `dst.len`. For EC/ULRC pools, probes the `MZEC` header and
+    /// RDMA-reads only the touched data-shard spans into `dst`, returning
     /// `Err(SnodeClientError::RdmaFallbackRequired(_))` if host reconstruction is
     /// required.
     pub fn get_range_into_mr(
@@ -1248,19 +1411,40 @@ impl SnodeClient {
         if !matches!(protection, ProtectionSpec::Replicate { .. }) {
             return self.get_striped_into_mr(pool_id, chunk_id, Some(offset), dst, protection);
         }
-        let need = 1;
-        let (_, max_len) = self.dispatch_rdma_quorum(
-            OP_POOL_GET_RANGE_RDMA,
-            pool_id,
-            chunk_id,
-            Some(offset),
-            dst,
-            protection,
-            need,
-            true,
-            true,
-        )?;
-        Ok(max_len as usize)
+        self.ensure_rdma_state()?;
+        let mut refreshed = false;
+        loop {
+            let (hdr_len, winners, epoch) =
+                self.probe_replicated_rdma_winners(pool_id, chunk_id, protection)?;
+            let raw_offset = offset.checked_add(hdr_len as u64).ok_or_else(|| {
+                SnodeClientError::MalformedResponse("range offset overflow after version header")
+            })?;
+            let mut last_err = None;
+            let mut retry_stale = false;
+            for target in winners {
+                match self.rdma_get_range_single(target, pool_id, chunk_id, raw_offset, dst, epoch)
+                {
+                    Ok(n) => return Ok(n),
+                    Err(SnodeClientError::Rpc { code, .. })
+                        if code == CODE_STALE_EPOCH && !refreshed =>
+                    {
+                        refreshed = true;
+                        self.refresh_map()?;
+                        retry_stale = true;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if retry_stale {
+                continue;
+            }
+            return Err(last_err.unwrap_or_else(|| SnodeClientError::AllReplicasFailed {
+                chunk_id,
+                last_error: "all winning replicas failed RDMA range read".to_string(),
+                last_status_code: None,
+            }));
+        }
     }
 
     /// Issue `OP_POOL_PUT_RDMA` so `snode` RDMA-reads chunk bytes directly from `src`.

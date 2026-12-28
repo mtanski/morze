@@ -41,6 +41,7 @@ const DEFAULT_MAX_INFLIGHT: usize = 8;
 const DEFAULT_MTU: usize = 4096;
 const FRAME_SIZE: usize = 65_507;
 const MAX_CLUSTER_MAP_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_CNODE_PEERS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum CnodeClientError {
@@ -574,9 +575,11 @@ impl CnodeClient {
                     if let Some(hint) = parse_leader_hint(&message) {
                         if let Some(idx) = self.peers.iter().position(|p| *p == hint) {
                             self.leader_idx = idx;
-                        } else {
+                        } else if self.peers.len() < MAX_CNODE_PEERS {
                             self.peers.push(hint);
                             self.leader_idx = self.peers.len() - 1;
+                        } else {
+                            self.leader_idx = (self.leader_idx + 1) % self.peers.len();
                         }
                     } else {
                         self.leader_idx = (self.leader_idx + 1) % self.peers.len();

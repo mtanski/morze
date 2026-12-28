@@ -30,7 +30,8 @@ mod tests;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cnode::map::{ChunkId, ClusterMap, PgId, PoolId, ProtectionSpec};
 use cnode::placement::{
@@ -1824,42 +1825,25 @@ pub(crate) fn open_shared_session_on_ring(
     ))
 }
 
-#[cfg_attr(not(feature = "rdma"), allow(dead_code))]
-pub(crate) fn open_session(
-    target: SocketAddr,
-    lane_id: u8,
-    port_per_lane: bool,
-) -> Result<Session<MuxBearer<BatchIoUring>>, SnodeClientError> {
-    let dest = route_session_addr(target, lane_id, port_per_lane);
-    let bind_addr = morze_client_core::bind_addr_for(dest);
-    let mux = bind_mux_bearer(dest, 65_507).map_err(|source| SnodeClientError::Bind {
-        addr: bind_addr,
-        source,
-    })?;
-    let lane = if port_per_lane {
-        None
-    } else {
-        Some(lane_id as usize)
-    };
-    Ok(open_mux_session(
-        &mux,
-        dest,
-        DEFAULT_MAX_INFLIGHT,
-        DEFAULT_MTU,
-        lane,
-    ))
-}
-
 pub(crate) fn initial_write_seq() -> u32 {
-    let seed = (now_ms() & 0xFFFF_FFFF) as u32;
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let seed = (wall_ms & 0xFFFF_FFFF) as u32;
     if seed == 0 { 1 } else { seed }
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    static BASE: OnceLock<(u64, Instant)> = OnceLock::new();
+    let (base_wall_ms, base_mono) = *BASE.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        (wall, Instant::now())
+    });
+    base_wall_ms.saturating_add(base_mono.elapsed().as_millis() as u64)
 }
 
 fn next_pool_list_cursor(
@@ -1878,7 +1862,7 @@ fn next_pool_list_cursor(
     Ok(Some(next))
 }
 
-fn select_range_probe_winners(
+pub(crate) fn select_range_probe_winners(
     probe_replies: &[(SessionKey, Vec<u8>)],
 ) -> Option<(usize, Vec<SessionKey>)> {
     let mut best: Option<((u64, u32), usize, usize)> = None;

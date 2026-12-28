@@ -27,9 +27,13 @@ struct Cli {
     #[arg(long = "cnode-anchor", alias = "anchor", global = true, conflicts_with = "peers")]
     anchor: Option<PathBuf>,
 
-    /// Comma-separated list of cnode peer addresses (host:port)
-    #[arg(long, global = true, value_delimiter = ',')]
+    /// Comma-separated list of cnode peer addresses ([id=]host:port)
+    #[arg(long = "cnode-peers", alias = "peers", global = true, value_delimiter = ',')]
     peers: Vec<String>,
+
+    /// Optional cluster authentication token (or MORZE_AUTH_TOKEN env var)
+    #[arg(long = "auth-token", env = "MORZE_AUTH_TOKEN", global = true)]
+    auth_token: Option<String>,
 
     /// Emit JSON output
     #[arg(long, global = true)]
@@ -676,20 +680,63 @@ fn format_protection(spec: &ProtectionSpec) -> String {
     }
 }
 
+fn parse_endpoint(addr: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    if let Ok(mut sock) = addr.parse::<std::net::SocketAddr>() {
+        sock.set_port(port);
+        return Ok(sock);
+    }
+    Err(format!("invalid endpoint '{addr}' (port {port})"))
+}
+
+fn format_endpoint(addr: &str, port: u16) -> String {
+    parse_endpoint(addr, port)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| {
+            if addr.contains(':') && !addr.starts_with('[') {
+                format!("[{addr}]:{port}")
+            } else {
+                format!("{addr}:{port}")
+            }
+        })
+}
+
+fn parse_peer_arg(raw: &str) -> Result<std::net::SocketAddr, String> {
+    let addr_str = match raw.split_once('=') {
+        Some((_id, rest)) => rest,
+        None => raw,
+    };
+    addr_str
+        .parse()
+        .map_err(|e| format!("invalid peer '{raw}': {e}"))
+}
+
 fn connect(cli: &Cli) -> Result<CnodeClient, String> {
     if let Some(ref anchor_path) = cli.anchor {
-        let anchor = Anchor::load(anchor_path).map_err(|e| format!("failed to load anchor: {e}"))?;
+        let mut anchor =
+            Anchor::load(anchor_path).map_err(|e| format!("failed to load anchor: {e}"))?;
+        if let Some(ref token) = cli.auth_token {
+            anchor.auth_token = Some(token.clone());
+        }
         CnodeClient::from_anchor(&anchor).map_err(|e| format!("failed to connect from anchor: {e}"))
     } else if !cli.peers.is_empty() {
+        if cli.auth_token.is_some() {
+            return Err(
+                "--auth-token is only supported with --cnode-anchor (use an anchor file to configure auth tokens)"
+                    .to_string(),
+            );
+        }
         let addrs: Vec<std::net::SocketAddr> = cli
             .peers
             .iter()
-            .map(|s| s.parse().map_err(|e| format!("invalid peer '{s}': {e}")))
+            .map(|s| parse_peer_arg(s))
             .collect::<Result<_, _>>()?;
         CnodeClient::from_peers(addrs)
             .map_err(|e| format!("failed to connect to peers: {e}"))
     } else {
-        Err("either --cnode-anchor <path> or --peers <addr,...> must be provided".to_string())
+        Err("either --cnode-anchor <path> or --cnode-peers <[id=]addr,...> must be provided".to_string())
     }
 }
 
@@ -1107,7 +1154,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         idx,
                         t.node_id,
                         t.device_id,
-                        format!("{}:{}", t.addr, t.udp_port),
+                        format_endpoint(&t.addr, t.udp_port),
                         t.shard,
                         t.lane
                     );
@@ -1185,8 +1232,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     if d.state != DeviceState::In {
                         continue;
                     }
-                    let addr: std::net::SocketAddr = format!("{}:{}", n.addr, d.udp_port)
-                        .parse()
+                    let addr = parse_endpoint(&n.addr, d.udp_port)
                         .map_err(|e| format!("invalid device addr: {e}"))?;
                     match snode_client.list_pool_chunks(addr, *pool, 0, *limit) {
                         Ok(ids) => {
@@ -2245,7 +2291,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            if err.starts_with("either --cnode-anchor")
+                || err.starts_with("invalid ")
+                || err.starts_with("--auth-token is only supported")
+            {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -2377,5 +2430,49 @@ mod tests {
             }
             _ => panic!("expected Fs::Fsck via check alias"),
         }
+    }
+
+    #[test]
+    fn endpoint_helpers_handle_ipv4_and_ipv6() {
+        assert_eq!(
+            parse_endpoint("127.0.0.1", 9001).unwrap(),
+            "127.0.0.1:9001".parse().unwrap()
+        );
+        assert_eq!(format_endpoint("127.0.0.1", 9001), "127.0.0.1:9001");
+        assert_eq!(
+            parse_endpoint("::1", 9002).unwrap(),
+            "[::1]:9002".parse().unwrap()
+        );
+        assert_eq!(format_endpoint("::1", 9002), "[::1]:9002");
+        assert_eq!(
+            parse_endpoint("[::1]:8000", 9003).unwrap(),
+            "[::1]:9003".parse().unwrap()
+        );
+        assert_eq!(format_endpoint("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert!(parse_endpoint("not-an-ip", 9000).is_err());
+    }
+
+    #[test]
+    fn cli_parses_cnode_peers_id_addr_and_auth_token() {
+        let cli = Cli::try_parse_from([
+            "morze-ctl",
+            "--cnode-peers=1=127.0.0.1:7001,2=[::1]:7002",
+            "--auth-token=secret-tok",
+            "status",
+        ])
+        .expect("parse cnode-peers and auth-token");
+        assert_eq!(
+            cli.peers,
+            vec!["1=127.0.0.1:7001".to_string(), "2=[::1]:7002".to_string()]
+        );
+        assert_eq!(cli.auth_token.as_deref(), Some("secret-tok"));
+        assert_eq!(
+            parse_peer_arg(&cli.peers[0]).unwrap(),
+            "127.0.0.1:7001".parse().unwrap()
+        );
+        assert_eq!(
+            parse_peer_arg(&cli.peers[1]).unwrap(),
+            "[::1]:7002".parse().unwrap()
+        );
     }
 }

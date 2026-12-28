@@ -911,6 +911,11 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
         prot: &ProtectionSpec,
         now_ms: u64,
     ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        if !matches!(prot, ProtectionSpec::Replicate { .. }) {
+            return Err(SnodeClientError::Submit(format!(
+                "submit_get_range_replicated only supports ProtectionSpec::Replicate, got {prot:?}"
+            )));
+        }
         if len == 0 {
             let op_id = self.next_op_id;
             self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
@@ -1412,11 +1417,13 @@ impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
                 }
             }
         }
+        let mut immediate = std::mem::take(&mut self.immediate_completions);
         let len = self.peer_keys_scratch.len();
         for i in 0..len {
             let addr = self.peer_keys_scratch[i];
-            self.flush_peer_pending(addr, now_ms, None);
+            self.flush_peer_pending(addr, now_ms, Some(&mut immediate));
         }
+        self.immediate_completions = immediate;
     }
 
     fn flush_peer_pending(
@@ -1913,5 +1920,29 @@ mod tests {
             AsyncSnodeOutcome::GetOk { data } => assert!(data.is_empty()),
             other => panic!("expected empty GetOk, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn submit_get_range_replicated_rejects_non_replicate_specs() {
+        let mut client = AsyncSnodeClient::from_map(ClusterMap::new(1));
+        let ec = ProtectionSpec::Ec {
+            k: 4,
+            m: 2,
+            stripe_unit: 4096,
+        };
+        let ulrc = ProtectionSpec::UniformLrc {
+            k: 4,
+            l: 2,
+            g: 1,
+            stripe_unit: 4096,
+        };
+        assert!(matches!(
+            client.submit_get_range_replicated(1, 1, 0, 16, &ec, 100),
+            Err(SnodeClientError::Submit(_))
+        ));
+        assert!(matches!(
+            client.submit_get_range_replicated(1, 2, 0, 0, &ulrc, 100),
+            Err(SnodeClientError::Submit(_))
+        ));
     }
 }

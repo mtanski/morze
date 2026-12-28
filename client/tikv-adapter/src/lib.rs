@@ -78,6 +78,29 @@ fn normalize_prefix(prefix: &str) -> String {
     out
 }
 
+fn fs_prot_to_snode(p: &FsProtectionSpec) -> ProtectionSpec {
+    match p {
+        FsProtectionSpec::Replicate { n, w } => ProtectionSpec::Replicate { n: *n, w: *w },
+        FsProtectionSpec::Ec { k, m, stripe_unit } => ProtectionSpec::Ec {
+            k: *k,
+            m: *m,
+            stripe_unit: *stripe_unit,
+        },
+        FsProtectionSpec::UniformLrc {
+            k,
+            l,
+            g,
+            stripe_unit,
+        } => ProtectionSpec::UniformLrc {
+            k: *k,
+            l: *l,
+            g: *g,
+            stripe_unit: *stripe_unit,
+        },
+        FsProtectionSpec::Compose { tail, .. } => fs_prot_to_snode(tail),
+    }
+}
+
 fn snode_prot_to_fs(p: &ProtectionSpec) -> FsProtectionSpec {
     match p {
         ProtectionSpec::Replicate { n, w } => FsProtectionSpec::Replicate { n: *n, w: *w },
@@ -418,8 +441,29 @@ pub struct MorzeRaftHandle {
     logical_size: AtomicUsize,
     /// Serializes writers/truncates/syncs/rewrites. Readers never acquire this.
     io_lock: Mutex<WriterIo>,
-    /// Brief in-memory metadata lock; never held across network RPCs.
+    /// Read-only handle state lock; never held across network RPCs.
     state: Mutex<WriteState>,
+}
+
+impl Drop for MorzeRaftHandle {
+    fn drop(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let mut io = match self.io_lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let WriterIo {
+            pinned_client,
+            append_handle,
+        } = &mut *io;
+        if let (Some(client), Some(handle)) = (pinned_client.as_mut(), append_handle.as_mut()) {
+            if !handle.sealed && handle.chunk_offset > handle.committed_len {
+                let _ = handle.flush_meta(client);
+            }
+        }
+    }
 }
 
 impl MorzeRaftHandle {
@@ -971,16 +1015,30 @@ impl FileSystem for MorzeRaftFs {
         let local_path = path.as_ref().to_path_buf();
         let lfs_path = self.map_path(&local_path);
         let mut client = self.pool.acquire().map_err(to_io_err)?;
-        let recovered_size = if perm == Permission::ReadOnly {
-            0
+        let (clamped_size, tail) = if perm == Permission::ReadOnly {
+            let inode = client.stat(&lfs_path).map_err(to_io_err)?;
+            let (ro_size, ro_tail) = match inode.extents.last() {
+                Some(ext) if !ext.sealed => {
+                    let prot = fs_prot_to_snode(&ext.protection);
+                    let actual_len = client.probe_extent_len(ext).map_err(to_io_err)?;
+                    let tail_len = actual_len.max(ext.len);
+                    let recovered_end = ext.file_offset.saturating_add(tail_len).max(inode.meta.size);
+                    let snap = TailSnapshot {
+                        file_offset: ext.file_offset,
+                        chunk_offset: tail_len,
+                        pool_id: ext.pool_id,
+                        chunk_id: ext.chunk_id,
+                        protection: prot,
+                    };
+                    (recovered_end, Some(snap))
+                }
+                _ => (inode.meta.size, None),
+            };
+            (ro_size, ro_tail)
         } else {
-            client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?
-        };
-        let inode = client.stat(&lfs_path).map_err(to_io_err)?;
-        let clamped_size = if perm == Permission::ReadOnly {
-            inode.meta.size
-        } else {
-            clamp_recovered_size(recovered_size, &inode)
+            let recovered_size = client.recover_unsealed_tail(&lfs_path).map_err(to_io_err)?;
+            let inode = client.stat(&lfs_path).map_err(to_io_err)?;
+            (clamp_recovered_size(recovered_size, &inode), None)
         };
         self.pool.invalidate(&lfs_path);
         let size = usize::try_from(clamped_size)
@@ -1003,7 +1061,7 @@ impl FileSystem for MorzeRaftFs {
                 pending: Vec::new(),
                 flushed_len: size,
                 generation: 0,
-                tail: None,
+                tail,
             }),
         })
     }

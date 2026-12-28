@@ -61,7 +61,13 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
             let (acked, stale, last_error) = self.fanout_put_shards(
@@ -107,7 +113,13 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
             let mut shards = std::mem::take(&mut self.stripe_shards_scratch);
@@ -215,7 +227,13 @@ impl SnodeClient {
         let mut refreshed = false;
 
         loop {
-            let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
+            let cache_idx = self.resolve_cached_targets_with_refresh(
+                pool_id,
+                chunk_id,
+                &protection,
+                need,
+                &mut refreshed,
+            )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
             let mut acked = 0usize;
@@ -254,7 +272,7 @@ impl SnodeClient {
                 acked,
                 need,
                 last_error,
-                last_status_code: None,
+                last_status_code,
             });
         }
     }
