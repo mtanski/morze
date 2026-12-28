@@ -214,7 +214,7 @@ impl RepairWorker {
     ) -> Result<u64, RepairError> {
         match *job.target.protection() {
             ProtectionSpec::Replicate { .. } => {
-                self.execute_replicate(&job.target, renewer, coord, store)
+                self.execute_replicate(&job.job_id, &job.target, renewer, coord, store)
             }
             ProtectionSpec::Ec { k, m, .. } => {
                 self.execute_ec(&job.job_id, &job.target, k, m, renewer, coord, store)
@@ -248,17 +248,23 @@ impl RepairWorker {
                 protection,
                 ..
             } => {
-                let map = coord.get_map();
-                let (source_devices, live_devices) = collect_devices(map);
-                let candidate_devices =
-                    pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
+                renewer.maybe_renew(coord)?;
+                let (source_devices, live_devices, candidate_devices) = {
+                    let map = coord.get_map();
+                    let (source_devices, live_devices) = collect_devices(map);
+                    let candidate_devices =
+                        pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
+                    (source_devices, live_devices, candidate_devices)
+                };
+                let _ = source_devices;
                 repair_ulrc_chunk(
                     job_id,
                     &codec,
                     k,
                     l,
                     g,
-                    map,
+                    renewer,
+                    coord,
                     store,
                     *pool_id,
                     *chunk_id,
@@ -302,14 +308,14 @@ impl RepairWorker {
                 let mut repaired = 0u64;
                 for cid in chunks {
                     renewer.maybe_renew(coord)?;
-                    let map = coord.get_map();
                     repaired += repair_ulrc_chunk(
                         job_id,
                         &codec,
                         k,
                         l,
                         g,
-                        map,
+                        renewer,
+                        coord,
                         store,
                         *pool_id,
                         cid,
@@ -345,6 +351,7 @@ impl RepairWorker {
                 protection,
                 ..
             } => {
+                renewer.maybe_renew(coord)?;
                 let map = coord.get_map();
                 let (source_devices, live_devices) = collect_devices(map);
                 let candidate_devices =
@@ -422,6 +429,7 @@ impl RepairWorker {
 
     fn execute_replicate<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         &self,
+        job_id: &str,
         target: &RepairTarget,
         renewer: &mut LeaseRenewer<'_>,
         coord: &mut C,
@@ -440,28 +448,39 @@ impl RepairWorker {
                 bad_devices,
                 protection,
             } => {
-                let map = coord.get_map();
-                let (source_devices, live_devices) = collect_devices(map);
-                let candidate_devices =
-                    pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
+                renewer.maybe_renew(coord)?;
+                let (live_devices, candidate_devices) = {
+                    let map = coord.get_map();
+                    let (source_devices, live_devices) = collect_devices(map);
+                    let candidate_devices =
+                        pg_candidate_devices(map, *pool_id, *pg_id, *protection, &source_devices);
+                    (live_devices, candidate_devices)
+                };
                 let (data, existing_holders) =
                     read_replicate_quorum(store, *pool_id, *chunk_id, &candidate_devices, read_quorum);
                 let data = data.ok_or_else(|| {
-                    RepairError::Execution(format!(
-                        "no healthy replica for pool {pool_id} chunk {chunk_id}"
-                    ))
+                    RepairError::Unrecoverable(
+                        job_id.to_string(),
+                        format!(
+                            "no healthy replica for pool {pool_id} chunk {chunk_id}"
+                        ),
+                    )
                 })?;
 
-                let targets = select_repair_targets(
-                    map,
-                    *pool_id,
-                    *pg_id,
-                    bad_devices,
-                    &existing_holders,
-                    &live_devices,
-                );
+                let targets = {
+                    let map = coord.get_map();
+                    select_repair_targets(
+                        map,
+                        *pool_id,
+                        *pg_id,
+                        bad_devices,
+                        &existing_holders,
+                        &live_devices,
+                    )
+                };
                 let mut repaired = 0u64;
                 for dst in targets {
+                    renewer.maybe_renew(coord)?;
                     store.put_to_device(*pool_id, dst, *chunk_id, &data)?;
                     if !store.verify_chunk(*pool_id, dst, *chunk_id, &data) {
                         return Err(RepairError::Execution(format!(
@@ -518,19 +537,22 @@ impl RepairWorker {
                         continue;
                     };
 
-                    let map = coord.get_map();
-                    let targets = select_repair_targets(
-                        map,
-                        *pool_id,
-                        *pg_id,
-                        failed_devices,
-                        &existing_holders,
-                        &live_devices,
-                    );
+                    let targets = {
+                        let map = coord.get_map();
+                        select_repair_targets(
+                            map,
+                            *pool_id,
+                            *pg_id,
+                            failed_devices,
+                            &existing_holders,
+                            &live_devices,
+                        )
+                    };
                     for dst in targets {
                         if existing_holders.contains(&dst) {
                             continue;
                         }
+                        renewer.maybe_renew(coord)?;
                         store.put_to_device(*pool_id, dst, cid, &data)?;
                         if !store.verify_chunk(*pool_id, dst, cid, &data) {
                             return Err(RepairError::Execution(format!(
@@ -542,11 +564,14 @@ impl RepairWorker {
                 }
 
                 if !unreadable_chunks.is_empty() {
-                    return Err(RepairError::Execution(format!(
-                        "unreadable chunks during PG repair for pool {pool_id} pg {pg_id}: {} chunk(s) failed (first={:?})",
-                        unreadable_chunks.len(),
-                        &unreadable_chunks[..unreadable_chunks.len().min(4)]
-                    )));
+                    return Err(RepairError::Unrecoverable(
+                        job_id.to_string(),
+                        format!(
+                            "unrecoverable chunks during PG repair for pool {pool_id} pg {pg_id}: {} chunk(s) had zero healthy replicas (first={:?})",
+                            unreadable_chunks.len(),
+                            &unreadable_chunks[..unreadable_chunks.len().min(4)]
+                        ),
+                    ));
                 }
                 Ok(repaired)
             }
@@ -745,13 +770,14 @@ fn repair_ec_chunk<S: RepairStore + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
+fn repair_ulrc_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
     job_id: &str,
     codec: &UniformCauchyLrcCodec,
     k: u8,
     l: u8,
     g: u8,
-    map: &ClusterMap,
+    renewer: &mut LeaseRenewer<'_>,
+    coord: &mut C,
     store: &mut S,
     pool_id: PoolId,
     chunk_id: ChunkId,
@@ -854,6 +880,7 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
 
         let mut local_ok = true;
         for strip_off in (0..payload_len).step_by(ULRC_REPAIR_STRIP_BYTES) {
+            renewer.maybe_renew(coord)?;
             let strip_len = (payload_len - strip_off).min(ULRC_REPAIR_STRIP_BYTES);
             helper_strips.clear();
             for &h_idx in &local_helpers {
@@ -943,7 +970,7 @@ fn repair_ulrc_chunk<S: RepairStore + ?Sized>(
         })?;
     }
 
-    let ideal = rank_drives(map, pool_id, pg_id).map_err(|e| {
+    let ideal = rank_drives(coord.get_map(), pool_id, pg_id).map_err(|e| {
         RepairError::Execution(format!(
             "rank_drives failed for pool {pool_id} pg {pg_id}: {e}"
         ))
@@ -1300,12 +1327,18 @@ mod tests {
         .unwrap();
 
         let mut worker = RepairWorker::new(1).with_pool(1);
-        let err = worker
+        let result = worker
             .tick(100, 10_000, &mut coord, &mut store)
-            .expect_err("PG repair must fail when any chunk is unreadable");
+            .expect("unreadable PG chunk must mark job Unrecoverable rather than Execution error")
+            .expect("job claimed and processed");
+        assert_eq!(result.status, RepairStatus::Unrecoverable);
         assert!(
-            matches!(err, RepairError::Execution(ref msg) if msg.contains("unreadable chunks")),
-            "unexpected error: {err}"
+            result
+                .last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("zero healthy replicas")),
+            "unexpected last_error: {:?}",
+            result.last_error
         );
 
         // Readable sibling chunk 1 should still have been repaired onto device 3.
@@ -1314,17 +1347,53 @@ mod tests {
             Some(&payload)
         );
 
-        // Job must NOT be marked Completed, and its lease should be released on
-        // transient execution error so another worker can reclaim it immediately.
+        // Job must be marked Unrecoverable and its lease released.
         let entry = coord.kv_get(&job_key("pg-1-0")).unwrap().unwrap();
         let job: RepairJob = crate::codec::decode_repair_job(&entry.value).unwrap();
-        assert_eq!(job.status, RepairStatus::InProgress);
+        assert_eq!(job.status, RepairStatus::Unrecoverable);
         let lease = coord
             .lease_get(&job_lease_key("pg-1-0"))
             .unwrap()
             .expect("job lease record present");
         assert_eq!(lease.owner, None);
         assert_eq!(lease.lease_until_ms, 0);
+    }
+
+    #[test]
+    fn execute_replicate_chunk_zero_replicas_is_unrecoverable() {
+        let rep = ProtectionSpec::Replicate { n: 3, w: 2 };
+        let mut coord = TestCoord::new(3, rep);
+        let mut store = TestStore::default();
+
+        enqueue_or_escalate_job(
+            &mut coord,
+            "chunk-1-99".to_string(),
+            RepairTarget::Chunk {
+                pool_id: 1,
+                chunk_id: 99,
+                pg_id: 0,
+                bad_devices: vec![3],
+                protection: rep,
+            },
+            2,
+            3333,
+            false,
+            100,
+        )
+        .unwrap();
+
+        let mut worker = RepairWorker::new(1).with_pool(1);
+        let result = worker
+            .tick(100, 10_000, &mut coord, &mut store)
+            .expect("zero-replica chunk must mark job Unrecoverable")
+            .expect("job processed");
+        assert_eq!(result.status, RepairStatus::Unrecoverable);
+        assert!(result
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("no healthy replica")));
+        let lease = coord.lease_get(&job_lease_key("chunk-1-99")).unwrap().unwrap();
+        assert_eq!(lease.owner, None);
     }
 
     #[test]

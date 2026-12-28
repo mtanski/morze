@@ -77,6 +77,37 @@ pub fn load_shard_table(coord: &dyn CoordClient) -> BTreeMap<FsShardId, FsShardR
     table
 }
 
+/// Strictly load all `FsShardRecord` entries from `cnode` KV under `fs/shards/`.
+///
+/// Returns `(decoded_records, decode_errors)` so callers like `fsck` can fail
+/// closed if any shard key or value is malformed/undecodable.
+pub fn load_shard_table_checked(
+    coord: &dyn CoordClient,
+) -> Result<(BTreeMap<FsShardId, FsShardRecord>, Vec<(FsShardId, String)>), FsError> {
+    let entries = coord.kv_list("fs/shards/")?;
+    let mut table = BTreeMap::new();
+    let mut errors = Vec::new();
+    for (k, entry) in entries {
+        let Some(rest) = k.strip_prefix("fs/shards/") else {
+            errors.push((0, format!("unexpected shard key prefix: {k}")));
+            continue;
+        };
+        let Ok(shard_id) = rest.parse::<FsShardId>() else {
+            errors.push((0, format!("invalid shard id in key: {k}")));
+            continue;
+        };
+        match decode_record(&entry.value) {
+            Ok(rec) => {
+                table.insert(shard_id, rec);
+            }
+            Err(e) => {
+                errors.push((shard_id, format!("undecodable shard record {k}: {e}")));
+            }
+        }
+    }
+    Ok((table, errors))
+}
+
 fn get_shard_record(coord: &dyn CoordClient, shard_id: FsShardId) -> Result<FsShardRecord, FsError> {
     let key = shard_key(shard_id);
     let entry = coord

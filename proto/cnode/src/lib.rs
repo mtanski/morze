@@ -39,7 +39,7 @@ pub use placement::{
     assess_pool_feasibility, chunk_pg, chunk_shard, place_chunk, rank_drives, FeasibilitySeverity,
     PlacementError, PlacementTarget, PoolFeasibility, ProtectionFeasibility,
 };
-pub use state::CnodeState;
+pub use state::{CnodeState, MAX_POOL_PG_COUNT};
 pub use wire::{
     Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_DEVICE_NOT_FOUND, CODE_INVALID_ARG,
     CODE_INVALID_REQ, CODE_LEASE_HELD, CODE_NODE_NOT_FOUND, CODE_NOT_LEADER, CODE_POOL_EXISTS,

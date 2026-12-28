@@ -362,6 +362,68 @@ enum ControlCmd {
     Shutdown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseRenewalAction {
+    Keep,
+    IgnoreStale,
+    Reload,
+}
+
+#[inline]
+fn classify_lease_renewal(current_epoch: u64, renewed_epoch: u64) -> LeaseRenewalAction {
+    if renewed_epoch > current_epoch {
+        LeaseRenewalAction::Reload
+    } else if renewed_epoch < current_epoch {
+        LeaseRenewalAction::IgnoreStale
+    } else {
+        LeaseRenewalAction::Keep
+    }
+}
+
+/// Apply post-checkpoint LSM flush policy on a single shard.
+/// Returns `(stale_lease, failed)`.
+fn checkpoint_and_flush_shard(
+    shard: &mut LsmShard,
+    ckpt_chunk: ChunkId,
+    coord: &dyn CoordClient,
+    store: &dyn crate::traits::ShardStore,
+    metrics: &LaneMetrics,
+) -> (bool, bool) {
+    match shard.engine.checkpoint_and_gc(ckpt_chunk, coord, store) {
+        Ok(()) => match shard.flush_lsm_memtable_only(store, coord) {
+            Ok(_) => (false, false),
+            Err(FsError::StaleLease(_)) => (true, false),
+            Err(_) => {
+                metrics.inc_lsm_mirror_errors();
+                (false, true)
+            }
+        },
+        Err(FsError::StaleLease(_)) => (true, false),
+        Err(_) => {
+            metrics.inc_checkpoint_errors();
+            (false, true)
+        }
+    }
+}
+
+/// Evict `shard` from `shards` on lease loss or post-expiry epoch advance,
+/// clearing `frozen` and failing any pending mutations with `CODE_NOT_OWNER`.
+fn evict_shard_for_epoch_change(
+    shards: &mut BTreeMap<FsShardId, LsmShard>,
+    inflight_ops: &mut HashMap<AsyncSnodeOpId, FsShardId>,
+    shard_id: FsShardId,
+    reason: &str,
+) -> Vec<(ReplyTarget, Reply)> {
+    let Some(mut shard) = shards.remove(&shard_id) else {
+        return Vec::new();
+    };
+    shard.frozen = false;
+    if let Some(op_id) = shard.in_flight_op_id() {
+        inflight_ops.remove(&op_id);
+    }
+    shard.fail_all_pending(CODE_NOT_OWNER, reason)
+}
+
 enum ControlEvent {
     LeaseLost(FsShardId),
     LeaseRenewed {
@@ -777,22 +839,42 @@ impl LaneState {
                         shard_id,
                         lease_epoch,
                     } => {
-                        if let Some(shard) = self.shards.get_mut(&shard_id) {
-                            shard.engine.set_lease_epoch(lease_epoch);
+                        let action = self
+                            .shards
+                            .get(&shard_id)
+                            .map(|s| classify_lease_renewal(s.engine.lease_epoch, lease_epoch));
+                        match action {
+                            Some(LeaseRenewalAction::Reload) => {
+                                // Lease expired and was reacquired at a higher epoch:
+                                // evict stale in-memory state + WAL/LSM handles and clear
+                                // any stale `frozen` flag so the next op reloads from
+                                // durable manifest + WAL (and only re-freezes if `Merging`).
+                                let failed = evict_shard_for_epoch_change(
+                                    &mut self.shards,
+                                    &mut self.inflight_ops,
+                                    shard_id,
+                                    &format!(
+                                        "lease renewed at higher epoch {lease_epoch} for shard {shard_id}; reloading"
+                                    ),
+                                );
+                                for (target, reply) in failed {
+                                    self.send_reply(target, reply, now);
+                                }
+                                self.push_ctrl_cmd(ControlCmd::UntrackShard { shard_id }, true);
+                                self.drain_pending_admin(shard_id, now);
+                            }
+                            Some(LeaseRenewalAction::IgnoreStale) | Some(LeaseRenewalAction::Keep) | None => {}
                         }
                     }
                     ControlEvent::LeaseLost(shard_id) => {
-                        if let Some(mut shard) = self.shards.remove(&shard_id) {
-                            if let Some(op_id) = shard.in_flight_op_id() {
-                                self.inflight_ops.remove(&op_id);
-                            }
-                            let failed = shard.fail_all_pending(
-                                CODE_NOT_OWNER,
-                                &format!("lease lost for shard {shard_id}"),
-                            );
-                            for (target, reply) in failed {
-                                self.send_reply(target, reply, now);
-                            }
+                        let failed = evict_shard_for_epoch_change(
+                            &mut self.shards,
+                            &mut self.inflight_ops,
+                            shard_id,
+                            &format!("lease lost for shard {shard_id}"),
+                        );
+                        for (target, reply) in failed {
+                            self.send_reply(target, reply, now);
                         }
                         self.drain_pending_admin(shard_id, now);
                     }
@@ -930,10 +1012,10 @@ impl LaneState {
         if let Some(shard) = self.shards.get_mut(&shard_id) {
             shard.reclaim_replies(replies);
             if shard.lsm_should_flush() {
-                if let Err(FsError::StaleLease(_)) =
-                    shard.flush_lsm_memtable_only(&self.store, &self.coord)
-                {
-                    stale_lease = true;
+                match shard.flush_lsm_memtable_only(&self.store, &self.coord) {
+                    Ok(_) => {}
+                    Err(FsError::StaleLease(_)) => stale_lease = true,
+                    Err(_) => self.metrics.inc_lsm_mirror_errors(),
                 }
             }
             if !stale_lease && shard.lsm_needs_compaction() && !shard.compact_inflight {
@@ -966,18 +1048,15 @@ impl LaneState {
             let mut ckpt_compact_cmd = None;
             let mut ckpt_stale = false;
             if let Some(shard) = self.shards.get_mut(&shard_id) {
-                if let Err(FsError::StaleLease(_)) =
-                    shard
-                        .engine
-                        .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)
-                {
-                    ckpt_stale = true;
-                } else if let Err(FsError::StaleLease(_)) =
-                    shard.flush_lsm_memtable_only(&self.store, &self.coord)
-                {
-                    ckpt_stale = true;
-                }
-                if !ckpt_stale && shard.lsm_needs_compaction() && !shard.compact_inflight {
+                let (stale, failed) = checkpoint_and_flush_shard(
+                    shard,
+                    ckpt_chunk,
+                    &self.coord,
+                    &self.store,
+                    &self.metrics,
+                );
+                ckpt_stale = stale;
+                if !ckpt_stale && !failed && shard.lsm_needs_compaction() && !shard.compact_inflight {
                     shard.compact_inflight = true;
                     ckpt_compact_cmd = Some(ControlCmd::CompactLsm {
                         lane_id: self.lane_id,
@@ -1568,7 +1647,12 @@ impl LaneState {
                         .checkpoint_and_gc(ckpt_chunk, &self.coord, &self.store)
                     {
                         Ok(()) => Reply::ok(FsResponse::Checkpoint(ckpt_chunk).to_capnp()),
-                        Err(e) => Self::err_to_reply(e),
+                        Err(e) => {
+                            if !matches!(e, FsError::StaleLease(_)) {
+                                self.metrics.inc_checkpoint_errors();
+                            }
+                            Self::err_to_reply(e)
+                        }
                     },
                     None => Reply::err_owned(CODE_NOT_OWNER, format!("shard {shard_id} evicted")),
                 };
@@ -2423,5 +2507,92 @@ mod tests {
         assert_eq!(u1, u2);
         assert!(matches!(u1, Reply::Ok { .. }));
         assert_eq!(shard.next_batch.len(), batch_len_after_u);
+    }
+
+    #[test]
+    fn classify_lease_renewal_actions() {
+        assert_eq!(classify_lease_renewal(3, 3), LeaseRenewalAction::Keep);
+        assert_eq!(classify_lease_renewal(3, 4), LeaseRenewalAction::Reload);
+        assert_eq!(classify_lease_renewal(3, 2), LeaseRenewalAction::IgnoreStale);
+    }
+
+    #[test]
+    fn evict_shard_for_epoch_change_clears_frozen_and_fails_pending() {
+        let mut inodes = BTreeMap::new();
+        inodes.insert(
+            1,
+            Inode::new_dir(1, None, InodeMeta::new(0, 0, 0o755, 1), None),
+        );
+        let engine = ShardEngine {
+            shard_id: 7,
+            root_inode: 1,
+            meta_pool_id: 1,
+            leader_lfsnode: 1,
+            lease_epoch: 2,
+            log_writer: None,
+            applied_lsn: 0,
+            next_inode: 2,
+            inode_hi: 1000,
+            inodes,
+            dir_entries: BTreeMap::new(),
+        };
+        let mut shard = LsmShard::new(engine);
+        shard.frozen = true;
+        let target = ReplyTarget {
+            from_lane: None,
+            peer_key: 1,
+            request_id: 99,
+            client_req_id: 99,
+            shard_id: 7,
+        };
+        shard
+            .enqueue_mutation(
+                FsRequest::Create {
+                    shard_id: 7,
+                    parent: 1,
+                    name: "blocked.txt".into(),
+                    meta: InodeMeta::new(0, 0, 0o644, 10),
+                    now_ms: 10,
+                    request_id: 99,
+                },
+                target,
+                10,
+            )
+            .expect_err("frozen shard rejects mutation");
+        shard.frozen = false;
+        shard
+            .enqueue_mutation(
+                FsRequest::Create {
+                    shard_id: 7,
+                    parent: 1,
+                    name: "pending.txt".into(),
+                    meta: InodeMeta::new(0, 0, 0o644, 10),
+                    now_ms: 10,
+                    request_id: 100,
+                },
+                target,
+                10,
+            )
+            .expect("enqueue succeeds when unfrozen");
+        shard.frozen = true;
+
+        let mut shards = BTreeMap::new();
+        shards.insert(7, shard);
+        let mut inflight_ops = HashMap::new();
+        let failed = evict_shard_for_epoch_change(
+            &mut shards,
+            &mut inflight_ops,
+            7,
+            "lease renewed at higher epoch",
+        );
+        assert!(shards.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(
+            failed[0].1,
+            Reply::Err {
+                code: CODE_NOT_OWNER,
+                ..
+            }
+        ));
     }
 }

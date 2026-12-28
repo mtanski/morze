@@ -1,6 +1,7 @@
 //! Generic-`cnode` KV repair queue with lease-fenced state transitions.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use cnode::{
     ClusterMap, CnodeCommand, DeviceId, DeviceState, KvCompare, KvEntry, KvOp, LeaseRecord,
@@ -16,6 +17,14 @@ use crate::priority::{compute_priority, min_recoverable_shards, RepairPriority};
 pub const JOB_KEY_PREFIX: &str = "rnode/jobs/";
 pub const JOB_LEASE_PREFIX: &str = "rnode/leases/job/";
 pub const WORKER_KEY_PREFIX: &str = "rnode/nodes/";
+
+/// Maximum number of `KvOp::Delete` entries included in a single GC `KvTxn`
+/// so serialized transactions stay well under the 65,507 B frame limit.
+pub const GC_TXN_BATCH_SIZE: usize = 64;
+
+/// Maximum number of highest-priority claimable jobs retained during a single
+/// `claim_next_job` scan.
+pub const MAX_CLAIM_SCAN_CANDIDATES: usize = 256;
 
 pub fn job_key(job_id: &str) -> String {
     format!("{JOB_KEY_PREFIX}{job_id}")
@@ -414,6 +423,119 @@ pub fn list_jobs_by_priority<C: RepairCoord + ?Sized>(
     Ok(out)
 }
 
+fn release_job_lease<C: RepairCoord + ?Sized>(
+    coord: &mut C,
+    key: &str,
+    owner: NodeId,
+    lease_epoch: u64,
+) {
+    let _ = coord.propose(CnodeCommand::ReleaseLease {
+        key: key.to_string(),
+        owner,
+        lease_epoch,
+    });
+}
+
+#[derive(Debug)]
+struct HeapCandidate {
+    priority: RepairPriority,
+    job: RepairJob,
+}
+
+impl PartialEq for HeapCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.job.job_id == other.job.job_id
+    }
+}
+
+impl Eq for HeapCandidate {}
+
+impl PartialOrd for HeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Higher priority wins; tie-break by lexicographically smaller job_id.
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.job.job_id.cmp(&self.job.job_id))
+    }
+}
+
+/// Select up to `max_candidates` highest-priority claimable jobs without
+/// materializing or sorting the entire job table.
+fn select_claim_candidates<C: RepairCoord + ?Sized>(
+    coord: &C,
+    leases: &BTreeMap<String, LeaseRecord>,
+    now_ms: u64,
+    pool_filter: Option<PoolId>,
+    supports_ec: bool,
+    max_candidates: usize,
+) -> Result<Vec<RepairJob>, RepairError> {
+    if max_candidates == 0 {
+        return Ok(Vec::new());
+    }
+    // Min-heap of the top `max_candidates` jobs (worst of the kept set sits at root).
+    let mut top: BinaryHeap<Reverse<HeapCandidate>> =
+        BinaryHeap::with_capacity(max_candidates.min(64));
+
+    for (_key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
+        let job: RepairJob = decode_repair_job(&entry.value).map_err(RepairError::Codec)?;
+        if !matches!(job.status, RepairStatus::Pending | RepairStatus::InProgress) {
+            continue;
+        }
+        if let Some(pid) = pool_filter {
+            if job.target.pool_id() != pid {
+                continue;
+            }
+        }
+        if !supports_ec
+            && matches!(
+                job.target.protection(),
+                ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. }
+            )
+        {
+            continue;
+        }
+        if job.status == RepairStatus::InProgress {
+            let lkey = job_lease_key(&job.job_id);
+            let expired = leases
+                .get(&lkey)
+                .map(|l| l.owner.is_none() || l.lease_until_ms <= now_ms)
+                .unwrap_or(true);
+            if !expired {
+                continue;
+            }
+        }
+        let Ok(priority) = compute_priority(
+            job.target.protection(),
+            job.surviving_shards,
+            job.domain_risk_bps,
+            job.is_meta_pool,
+            job.created_at_ms,
+        ) else {
+            continue;
+        };
+
+        let cand = HeapCandidate { priority, job };
+        if top.len() < max_candidates {
+            top.push(Reverse(cand));
+        } else if let Some(Reverse(worst)) = top.peek() {
+            if cand > *worst {
+                top.pop();
+                top.push(Reverse(cand));
+            }
+        }
+    }
+
+    let mut ranked: Vec<HeapCandidate> = top.into_iter().map(|Reverse(c)| c).collect();
+    ranked.sort_by(|a, b| b.cmp(a));
+    Ok(ranked.into_iter().map(|c| c.job).collect())
+}
+
 /// Claims the highest-priority `Pending` or lease-expired `InProgress` job.
 ///
 /// When `pool_filter` is `Some(pool_id)`, only jobs belonging to that pool are considered.
@@ -428,39 +550,15 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
     pool_filter: Option<PoolId>,
     supports_ec: bool,
 ) -> Result<Option<RepairJob>, RepairError> {
-    let ordered = list_jobs_by_priority(coord)?;
     let leases = coord.lease_list(JOB_LEASE_PREFIX)?;
-    let candidates: Vec<RepairJob> = ordered
-        .into_iter()
-        .filter_map(|(job, prio)| {
-            prio?;
-            if let Some(pid) = pool_filter {
-                if job.target.pool_id() != pid {
-                    return None;
-                }
-            }
-            if !supports_ec
-                && matches!(
-                    job.target.protection(),
-                    ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. }
-                )
-            {
-                return None;
-            }
-            match job.status {
-                RepairStatus::Pending => Some(job),
-                RepairStatus::InProgress => {
-                    let lkey = job_lease_key(&job.job_id);
-                    let expired = leases
-                        .get(&lkey)
-                        .map(|l| l.owner.is_none() || l.lease_until_ms <= now_ms)
-                        .unwrap_or(true);
-                    if expired { Some(job) } else { None }
-                }
-                RepairStatus::Completed | RepairStatus::Unrecoverable => None,
-            }
-        })
-        .collect();
+    let candidates = select_claim_candidates(
+        coord,
+        &leases,
+        now_ms,
+        pool_filter,
+        supports_ec,
+        MAX_CLAIM_SCAN_CANDIDATES,
+    )?;
 
     for mut job in candidates {
         let lkey = job_lease_key(&job.job_id);
@@ -485,8 +583,16 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
         let lease_epoch = lease.lease_epoch;
 
         let jkey = job_key(&job.job_id);
-        let Some(entry) = coord.kv_get(&jkey)? else {
-            continue;
+        let entry = match coord.kv_get(&jkey) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                release_job_lease(coord, &lkey, worker_id, lease_epoch);
+                continue;
+            }
+            Err(e) => {
+                release_job_lease(coord, &lkey, worker_id, lease_epoch);
+                return Err(e);
+            }
         };
         let version = entry.version;
 
@@ -494,7 +600,13 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
         job.assigned_worker = Some(worker_id);
         job.lease_epoch = lease_epoch;
 
-        let value = encode_repair_job(&job).map_err(RepairError::Codec)?;
+        let value = match encode_repair_job(&job).map_err(RepairError::Codec) {
+            Ok(v) => v,
+            Err(e) => {
+                release_job_lease(coord, &lkey, worker_id, lease_epoch);
+                return Err(e);
+            }
+        };
         match coord.propose(CnodeCommand::KvTxn {
             compares: vec![
                 KvCompare::LeaseEpochEq {
@@ -509,12 +621,18 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
             ops: vec![KvOp::Put {
                 key: jkey,
                 value,
-                lease_key: Some(lkey),
+                lease_key: Some(lkey.clone()),
             }],
         }) {
             Ok(_) => return Ok(Some(job)),
-            Err(RepairError::Map(MapError::TxnFailed(_))) => continue,
-            Err(e) => return Err(e),
+            Err(RepairError::Map(MapError::TxnFailed(_))) => {
+                release_job_lease(coord, &lkey, worker_id, lease_epoch);
+                continue;
+            }
+            Err(e) => {
+                release_job_lease(coord, &lkey, worker_id, lease_epoch);
+                return Err(e);
+            }
         }
     }
 
@@ -612,14 +730,14 @@ pub fn mark_unrecoverable<C: RepairCoord + ?Sized>(
     Ok(job)
 }
 
-/// Garbage-collects `Completed` repair jobs older than `max_age_ms`.
+/// Garbage-collects `Completed` repair jobs older than `max_age_ms` in bounded
+/// `KvTxn` batches of at most [`GC_TXN_BATCH_SIZE`] keys.
 pub fn gc_completed_jobs<C: RepairCoord + ?Sized>(
     coord: &mut C,
     max_age_ms: u64,
     now_ms: u64,
 ) -> Result<usize, RepairError> {
-    let mut ops = Vec::new();
-    let mut compares = Vec::new();
+    let mut pending: Vec<(String, u64)> = Vec::new();
     for (key, entry) in coord.kv_list(JOB_KEY_PREFIX)? {
         let Ok(job) = decode_repair_job(&entry.value) else {
             continue;
@@ -627,17 +745,202 @@ pub fn gc_completed_jobs<C: RepairCoord + ?Sized>(
         if job.status == RepairStatus::Completed
             && now_ms.saturating_sub(job.created_at_ms) >= max_age_ms
         {
-            compares.push(KvCompare::VersionEq {
-                key: key.clone(),
-                version: entry.version,
-            });
-            ops.push(KvOp::Delete { key });
+            pending.push((key, entry.version));
         }
     }
-    if ops.is_empty() {
+    if pending.is_empty() {
         return Ok(0);
     }
-    let count = ops.len();
-    coord.propose(CnodeCommand::KvTxn { compares, ops })?;
-    Ok(count)
+
+    let mut deleted = 0usize;
+    for chunk in pending.chunks(GC_TXN_BATCH_SIZE) {
+        let mut compares = Vec::with_capacity(chunk.len());
+        let mut ops = Vec::with_capacity(chunk.len());
+        for (key, version) in chunk {
+            compares.push(KvCompare::VersionEq {
+                key: key.clone(),
+                version: *version,
+            });
+            ops.push(KvOp::Delete { key: key.clone() });
+        }
+        let batch_len = ops.len();
+        coord.propose(CnodeCommand::KvTxn { compares, ops })?;
+        deleted += batch_len;
+    }
+    Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cnode::CnodeState;
+
+    struct RecordingCoord {
+        state: CnodeState,
+        txn_op_counts: Vec<usize>,
+        fail_next_kv_txn: bool,
+        release_lease_calls: Vec<String>,
+    }
+
+    impl RecordingCoord {
+        fn new() -> Self {
+            Self {
+                state: CnodeState::new(1),
+                txn_op_counts: Vec::new(),
+                fail_next_kv_txn: false,
+                release_lease_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl RepairCoord for RecordingCoord {
+        fn get_map(&self) -> &ClusterMap {
+            &self.state.map
+        }
+
+        fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
+            match &cmd {
+                CnodeCommand::KvTxn { ops, .. } => {
+                    self.txn_op_counts.push(ops.len());
+                    if self.fail_next_kv_txn {
+                        self.fail_next_kv_txn = false;
+                        return Err(RepairError::Map(MapError::TxnFailed(
+                            "injected CAS conflict".to_string(),
+                        )));
+                    }
+                }
+                CnodeCommand::ReleaseLease { key, .. } => {
+                    self.release_lease_calls.push(key.clone());
+                }
+                _ => {}
+            }
+            Ok(self.state.apply(cmd)?)
+        }
+
+        fn kv_get(&self, key: &str) -> Result<Option<KvEntry>, RepairError> {
+            Ok(self.state.kv.get(key).cloned())
+        }
+
+        fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, KvEntry>, RepairError> {
+            Ok(self
+                .state
+                .kv
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+
+        fn lease_get(&self, key: &str) -> Result<Option<LeaseRecord>, RepairError> {
+            Ok(self.state.leases.get(key).cloned())
+        }
+
+        fn lease_list(&self, prefix: &str) -> Result<BTreeMap<String, LeaseRecord>, RepairError> {
+            Ok(self
+                .state
+                .leases
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+    }
+
+    fn make_job(job_id: &str, status: RepairStatus, created_at_ms: u64, surviving: u8) -> RepairJob {
+        RepairJob {
+            job_id: job_id.to_string(),
+            target: RepairTarget::Pg {
+                pool_id: 1,
+                pg_id: 0,
+                failed_devices: vec![3],
+                protection: ProtectionSpec::Replicate { n: 3, w: 2 },
+            },
+            surviving_shards: surviving,
+            domain_risk_bps: 3333,
+            is_meta_pool: false,
+            created_at_ms,
+            status,
+            assigned_worker: None,
+            lease_epoch: 0,
+            repaired_chunks: 0,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn gc_completed_jobs_batches_into_bounded_txns() {
+        let mut coord = RecordingCoord::new();
+        let total = GC_TXN_BATCH_SIZE * 2 + 5;
+        for i in 0..total {
+            let job = make_job(&format!("done-{i:04}"), RepairStatus::Completed, 10, 2);
+            let value = encode_repair_job(&job).unwrap();
+            coord.state.kv.insert(
+                job_key(&job.job_id),
+                KvEntry {
+                    value,
+                    version: 1,
+                    lease_key: None,
+                },
+            );
+        }
+
+        let deleted = gc_completed_jobs(&mut coord, 100, 1_000).unwrap();
+        assert_eq!(deleted, total);
+        assert_eq!(coord.txn_op_counts, vec![GC_TXN_BATCH_SIZE, GC_TXN_BATCH_SIZE, 5]);
+        assert!(coord.kv_list(JOB_KEY_PREFIX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claim_next_job_releases_lease_on_cas_conflict() {
+        let mut coord = RecordingCoord::new();
+        let job = make_job("job-conflict", RepairStatus::Pending, 10, 2);
+        let value = encode_repair_job(&job).unwrap();
+        coord.state.kv.insert(
+            job_key(&job.job_id),
+            KvEntry {
+                value,
+                version: 1,
+                lease_key: None,
+            },
+        );
+
+        coord.fail_next_kv_txn = true;
+        let claimed = claim_next_job(&mut coord, 7, 100, 5_000, None, true).unwrap();
+        assert!(claimed.is_none());
+        assert_eq!(
+            coord.release_lease_calls,
+            vec![job_lease_key("job-conflict")]
+        );
+        let lease = coord
+            .lease_get(&job_lease_key("job-conflict"))
+            .unwrap()
+            .expect("lease exists");
+        assert_eq!(lease.owner, None);
+    }
+
+    #[test]
+    fn claim_next_job_bounds_scan_and_selects_highest_priority() {
+        let mut coord = RecordingCoord::new();
+        for i in 0..(MAX_CLAIM_SCAN_CANDIDATES + 20) {
+            let surviving = if i == MAX_CLAIM_SCAN_CANDIDATES + 10 { 1 } else { 2 };
+            let job = make_job(&format!("job-{i:04}"), RepairStatus::Pending, 100, surviving);
+            let value = encode_repair_job(&job).unwrap();
+            coord.state.kv.insert(
+                job_key(&job.job_id),
+                KvEntry {
+                    value,
+                    version: 1,
+                    lease_key: None,
+                },
+            );
+        }
+
+        let claimed = claim_next_job(&mut coord, 1, 500, 5_000, None, true)
+            .unwrap()
+            .expect("should claim highest-priority job");
+        assert_eq!(
+            claimed.job_id,
+            format!("job-{:04}", MAX_CLAIM_SCAN_CANDIDATES + 10)
+        );
+    }
 }

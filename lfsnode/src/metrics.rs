@@ -21,6 +21,7 @@ const IDX_OVERLOADED_TOTAL: usize = 7;
 const IDX_SPLITS_COMPLETED: usize = 8;
 const IDX_LSM_MIRROR_ERRORS: usize = 9;
 const IDX_FWD_REPLY_DROPS: usize = 10;
+const IDX_CHECKPOINT_ERRORS: usize = 11;
 
 const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new(
@@ -57,6 +58,10 @@ const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new(
         "fwd_reply_drops",
         "Total forwarded cross-lane replies dropped due to full ring/queue.",
+    ),
+    MetricDef::new(
+        "checkpoint_errors",
+        "Total non-StaleLease checkpoint errors encountered on lane threads.",
     ),
 ];
 
@@ -143,6 +148,18 @@ impl LaneMetrics {
     pub fn fwd_reply_drops(&self) -> u64 {
         self.registry
             .load_counter(self.lane_id, IDX_FWD_REPLY_DROPS)
+    }
+
+    #[inline]
+    pub fn inc_checkpoint_errors(&self) {
+        self.registry
+            .inc_counter_atomic(self.lane_id, IDX_CHECKPOINT_ERRORS);
+    }
+
+    #[inline]
+    pub fn checkpoint_errors(&self) -> u64 {
+        self.registry
+            .load_counter(self.lane_id, IDX_CHECKPOINT_ERRORS)
     }
 }
 

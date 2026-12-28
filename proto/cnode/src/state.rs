@@ -14,6 +14,9 @@ use crate::map::{
     Pool,
 };
 
+/// Maximum number of placement groups allowed per pool.
+pub const MAX_POOL_PG_COUNT: u64 = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CnodeState {
     pub map: ClusterMap,
@@ -198,7 +201,10 @@ impl CnodeState {
                 if self.map.pools.contains_key(&pool_id) {
                     return Err(MapError::PoolExists(pool_id));
                 }
-                if pg_count == 0 || !pg_count.is_power_of_two() {
+                if pg_count == 0
+                    || !pg_count.is_power_of_two()
+                    || pg_count > MAX_POOL_PG_COUNT
+                {
                     return Err(MapError::InvalidPgCount(pg_count));
                 }
                 policy.default_protection.validate()?;
@@ -307,5 +313,48 @@ impl CnodeState {
         } else {
             Ok((self.map.map_epoch, None))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{PoolPolicy, ProtectionSpec};
+    use diskio::FlushPolicy;
+
+    fn test_policy() -> PoolPolicy {
+        PoolPolicy {
+            device_class: None,
+            failure_domain_level: "rack".to_string(),
+            flush_policy: FlushPolicy::Fsync,
+            default_protection: ProtectionSpec::Replicate { n: 3, w: 2 },
+            allowed_protections: vec![ProtectionSpec::Replicate { n: 3, w: 2 }],
+            max_bytes: None,
+            domain_constraints: Vec::new(),
+            is_meta: false,
+        }
+    }
+
+    #[test]
+    fn create_pool_caps_pg_count() {
+        let mut state = CnodeState::new(42);
+        let ok = state.apply(CnodeCommand::CreatePool {
+            pool_id: 1,
+            name: "max-pg".to_string(),
+            policy: test_policy(),
+            pg_count: MAX_POOL_PG_COUNT,
+        });
+        assert!(ok.is_ok(), "MAX_POOL_PG_COUNT must be allowed");
+
+        let too_large = MAX_POOL_PG_COUNT * 2;
+        let err = state
+            .apply(CnodeCommand::CreatePool {
+                pool_id: 2,
+                name: "too-many-pg".to_string(),
+                policy: test_policy(),
+                pg_count: too_large,
+            })
+            .expect_err("pg_count above MAX_POOL_PG_COUNT must be rejected");
+        assert!(matches!(err, MapError::InvalidPgCount(v) if v == too_large));
     }
 }

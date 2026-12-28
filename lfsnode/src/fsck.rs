@@ -18,7 +18,7 @@ use crate::log_bridge::load_manifest_from_coord;
 use crate::lsm_store::{load_lsm_manifest, load_lsm_wal_state};
 use crate::model::{DirEntry, FsError, FsProtectionSpec, InodeKind};
 use crate::shard::ShardEngine;
-use crate::shard_table::{load_shard_table, FsShardId, InodeId, ShardState};
+use crate::shard_table::{load_shard_table_checked, FsShardId, InodeId, ShardState};
 use crate::traits::{CoordClient, ShardStore, StoreError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,7 +397,19 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
         }
     };
 
-    let shards = load_shard_table(coord);
+    let (shards, shard_decode_errors) = match load_shard_table_checked(coord) {
+        Ok(res) => res,
+        Err(e) => {
+            report.issues.push(FsckIssue::ReplayFailed {
+                shard_id: 0,
+                err: format!("failed loading shard table: {e}"),
+            });
+            return report;
+        }
+    };
+    for (shard_id, err) in shard_decode_errors {
+        report.issues.push(FsckIssue::ReplayFailed { shard_id, err });
+    }
     if !shards.contains_key(&0) {
         report.issues.push(FsckIssue::MissingRootShard);
         return report;
@@ -409,24 +421,32 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
     let mut referenced_data: BTreeMap<PoolId, BTreeSet<ChunkId>> = BTreeMap::new();
 
     // Protect Layer-2 log manifests stored under `fs/logs/{log_name}`.
-    if let Ok(entries) = coord.kv_list("fs/logs/") {
-        for (key, entry) in entries {
-            match morze_log::codec::decode_manifest(&entry.value) {
-                Ok(log_manifest) => {
-                    for seg in log_manifest.segments {
-                        referenced_meta
-                            .entry(seg.pool_id)
-                            .or_default()
-                            .insert(seg.chunk_id);
+    match coord.kv_list("fs/logs/") {
+        Ok(entries) => {
+            for (key, entry) in entries {
+                match morze_log::codec::decode_manifest(&entry.value) {
+                    Ok(log_manifest) => {
+                        for seg in log_manifest.segments {
+                            referenced_meta
+                                .entry(seg.pool_id)
+                                .or_default()
+                                .insert(seg.chunk_id);
+                        }
+                    }
+                    Err(e) => {
+                        report.issues.push(FsckIssue::ReplayFailed {
+                            shard_id: 0,
+                            err: format!("invalid log manifest {key}: {e}"),
+                        });
                     }
                 }
-                Err(e) => {
-                    report.issues.push(FsckIssue::ReplayFailed {
-                        shard_id: 0,
-                        err: format!("invalid log manifest {key}: {e}"),
-                    });
-                }
             }
+        }
+        Err(e) => {
+            report.issues.push(FsckIssue::ReplayFailed {
+                shard_id: 0,
+                err: format!("failed listing log manifests: {e}"),
+            });
         }
     }
 
@@ -661,9 +681,32 @@ pub fn check_cluster(coord: &dyn CoordClient, store: &dyn ShardStore) -> FsckRep
 
 /// Safely delete every orphan/leaked data chunk reported in `report`.
 ///
+/// Fails closed without deleting any chunk if `report` contains any shard-table,
+/// replay, manifest, delegation, duplicate-inode, or SST integrity error.
 /// Ignores `StoreError::NotFound` so repeated repairs are idempotent.
 /// Returns the number of chunks actually deleted.
 pub fn gc_orphan_chunks(store: &dyn ShardStore, report: &FsckReport) -> Result<usize, FsError> {
+    for issue in &report.issues {
+        match issue {
+            FsckIssue::MissingRootShard
+            | FsckIssue::ReplayFailed { .. }
+            | FsckIssue::InvalidLsmManifest { .. }
+            | FsckIssue::DuplicateInode { .. }
+            | FsckIssue::BrokenDelegation { .. }
+            | FsckIssue::MissingSstChunk { .. }
+            | FsckIssue::TruncatedSstChunk { .. } => {
+                return Err(FsError::InvalidState(format!(
+                    "refusing to GC orphan chunks with unsafe fsck issue: {issue:?}"
+                )));
+            }
+            FsckIssue::MissingExtentChunk { .. }
+            | FsckIssue::TruncatedExtentChunk { .. }
+            | FsckIssue::ExtentOverflow { .. }
+            | FsckIssue::LeakedMetaChunk { .. }
+            | FsckIssue::LeakedDataChunk { .. } => {}
+        }
+    }
+
     let mut deleted = 0usize;
     for issue in &report.issues {
         if let FsckIssue::LeakedDataChunk { pool_id, chunk_id } = *issue {
@@ -675,4 +718,208 @@ pub fn gc_orphan_chunks(store: &dyn ShardStore, report: &FsckReport) -> Result<u
         }
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    use cnode::CnodeCommand;
+
+    use crate::shard_table::init_fs_root;
+    use crate::traits::{CoordClient, CoordError};
+
+    struct MockCoord {
+        state: RefCell<cnode::CnodeState>,
+    }
+
+    impl MockCoord {
+        fn new() -> Self {
+            Self {
+                state: RefCell::new(cnode::CnodeState::new(1)),
+            }
+        }
+    }
+
+    impl CoordClient for MockCoord {
+        fn get_map(&self) -> Result<cnode::ClusterMap, CoordError> {
+            Ok(self.state.borrow().map.clone())
+        }
+        fn propose(&self, cmd: CnodeCommand) -> Result<cnode::MapEpoch, CoordError> {
+            self.state.borrow_mut().apply(cmd).map_err(CoordError::Map)
+        }
+        fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, CoordError> {
+            Ok(self.state.borrow().kv.get(key).cloned())
+        }
+        fn kv_list(&self, prefix: &str) -> Result<BTreeMap<String, cnode::KvEntry>, CoordError> {
+            Ok(self
+                .state
+                .borrow()
+                .kv
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+        fn lease_get(&self, key: &str) -> Result<Option<cnode::LeaseRecord>, CoordError> {
+            Ok(self.state.borrow().leases.get(key).cloned())
+        }
+        fn lease_list(
+            &self,
+            prefix: &str,
+        ) -> Result<BTreeMap<String, cnode::LeaseRecord>, CoordError> {
+            Ok(self
+                .state
+                .borrow()
+                .leases
+                .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockStore {
+        chunks: RefCell<BTreeMap<(PoolId, ChunkId), Vec<u8>>>,
+        deleted: RefCell<Vec<(PoolId, ChunkId)>>,
+    }
+
+    impl ShardStore for MockStore {
+        fn put_chunk(&self, pool_id: PoolId, chunk_id: ChunkId, data: &[u8]) -> Result<(), StoreError> {
+            self.chunks.borrow_mut().insert((pool_id, chunk_id), data.to_vec());
+            Ok(())
+        }
+        fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError> {
+            self.chunks
+                .borrow()
+                .get(&(pool_id, chunk_id))
+                .cloned()
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })
+        }
+        fn get_range(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, StoreError> {
+            let map = self.chunks.borrow();
+            let buf = map
+                .get(&(pool_id, chunk_id))
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })?;
+            let start = (offset as usize).min(buf.len());
+            let end = start.saturating_add(len).min(buf.len());
+            Ok(buf[start..end].to_vec())
+        }
+        fn append_chunk(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<u64, StoreError> {
+            let mut map = self.chunks.borrow_mut();
+            let buf = map.entry((pool_id, chunk_id)).or_default();
+            if buf.len() as u64 != offset {
+                return Err(StoreError::OffsetMismatch {
+                    expected: buf.len() as u64,
+                    got: offset,
+                });
+            }
+            buf.extend_from_slice(data);
+            Ok(buf.len() as u64)
+        }
+        fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            self.chunk_len(pool_id, chunk_id)
+        }
+        fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            self.chunks
+                .borrow()
+                .get(&(pool_id, chunk_id))
+                .map(|b| b.len() as u64)
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })
+        }
+        fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
+            Ok(self
+                .chunks
+                .borrow()
+                .keys()
+                .filter(|(p, _)| *p == pool_id)
+                .map(|(_, c)| *c)
+                .collect())
+        }
+        fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
+            self.deleted.borrow_mut().push((pool_id, chunk_id));
+            self.chunks
+                .borrow_mut()
+                .remove(&(pool_id, chunk_id))
+                .map(|_| ())
+                .ok_or(StoreError::NotFound { pool_id, chunk_id })
+        }
+    }
+
+    #[test]
+    fn fsck_reports_undecodable_shard_and_gc_fails_closed() {
+        let coord = MockCoord::new();
+        let store = MockStore::default();
+        const META_POOL: PoolId = 1;
+        const DATA_POOL: PoolId = 2;
+
+        init_fs_root(&coord, META_POOL, 1).expect("init_fs_root");
+        let policy: cnode::PoolPolicy = serde_json::from_value(serde_json::json!({
+            "device_class": null,
+            "failure_domain_level": "rack",
+            "flush_policy": "Fsync",
+            "default_protection": { "Replicate": { "n": 3, "w": 2 } },
+            "allowed_protections": [{ "Replicate": { "n": 3, "w": 2 } }],
+            "max_bytes": null,
+            "domain_constraints": [],
+            "is_meta": false
+        }))
+        .unwrap();
+        coord
+            .propose(CnodeCommand::CreatePool {
+                pool_id: DATA_POOL,
+                name: "data".into(),
+                policy,
+                pg_count: 16,
+            })
+            .unwrap();
+
+        // Inject an undecodable shard record for shard 99.
+        coord
+            .state
+            .borrow_mut()
+            .kv
+            .insert(
+                "fs/shards/99".to_string(),
+                cnode::KvEntry {
+                    value: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    version: 1,
+                    lease_key: None,
+                },
+            );
+        store.put_chunk(DATA_POOL, 0x1234, b"maybe-live").unwrap();
+
+        let report = check_cluster(&coord, &store);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| matches!(i, FsckIssue::ReplayFailed { shard_id: 99, .. })),
+            "expected ReplayFailed for undecodable shard 99, got {:?}",
+            report.issues
+        );
+
+        let err = gc_orphan_chunks(&store, &report)
+            .expect_err("gc_orphan_chunks must fail closed on ReplayFailed");
+        assert!(matches!(err, FsError::InvalidState(_)));
+        assert!(
+            store.deleted.borrow().is_empty(),
+            "no chunks may be deleted when GC fails closed"
+        );
+        assert!(store.chunk_len(DATA_POOL, 0x1234).is_ok());
+    }
 }
