@@ -13,18 +13,21 @@ use morze_ec::{
     decode_stripe, encode_stripe, parse_shard_header, reconstruct_ulrc_local_shard, EcCodec,
     RsCodec, UniformCauchyLrcCodec,
 };
-use shinkansen::bearer::{BatchIoUring, MuxBearer};
+use shinkansen::bearer::{BatchIoUring, Bearer, MuxBearer, QueueBearer};
 use shinkansen::client::session::SubmitError;
 use shinkansen::client::Session;
+use shinkansen::config::Limits;
 use shinkansen::rpc::dispatch::{Event, Reply, CODE_NOT_FOUND};
+use shinkansen::transport::Budget;
 
 use crate::{
     decode_u64_reply, decode_versioned_offset, encode_key_payload, encode_put_payload,
     full_replica_count, initial_write_seq, open_shared_session_on_ring, place_chunk_or_degraded,
-    read_quorum, resolve_target_addr, target_lane, write_append_payload, write_get_range_payload,
-    write_key_payload, write_quorum, write_versioned_put_payload, PlacementCacheKey, SessionKey,
-    SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED, CODE_STALE_EPOCH, DEFAULT_TIMEOUT_MS,
-    OP_POOL_APPEND, OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL,
+    read_quorum, resolve_target_addr, route_session_addr, target_lane, write_append_payload,
+    write_get_range_payload, write_key_payload, write_quorum, write_versioned_put_payload,
+    PlacementCacheKey, SessionKey, SnodeClientError, CODE_OFFSET_MISMATCH, CODE_SEALED,
+    CODE_STALE_EPOCH, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, DEFAULT_TIMEOUT_MS, OP_POOL_APPEND,
+    OP_POOL_DELETE, OP_POOL_GET, OP_POOL_GET_RANGE, OP_POOL_PUT, OP_POOL_SEAL,
     PLACEMENT_CACHE_CAP, VERSION_HEADER_LEN,
 };
 
@@ -52,8 +55,8 @@ pub enum AsyncSnodeOutcome {
     Error(SnodeClientError),
 }
 
-struct PeerState {
-    session: Session<MuxBearer<BatchIoUring>>,
+struct PeerState<B: Bearer<Peer = SocketAddr>> {
+    session: Session<MuxBearer<B>>,
     pending: VecDeque<(AsyncSnodeOpId, usize)>,
     in_flight: HashMap<u64, (AsyncSnodeOpId, usize)>,
 }
@@ -504,17 +507,26 @@ impl OpState {
     }
 }
 
+type OpenPeerFn<B> = fn(
+    &mut HashMap<SocketAddr, MuxBearer<B>>,
+    SocketAddr,
+    u8,
+    bool,
+    Option<&Arc<laneio::Ring>>,
+) -> Result<Session<MuxBearer<B>>, SnodeClientError>;
+
 /// Non-blocking, single-threaded, sans-sleep client for pool-aware `snode` RPCs.
 ///
-/// Owns one lazily opened `shinkansen::Session<MuxBearer<BatchIoUring>>` per
-/// `(addr, lane)` peer sharing a single `BatchIoUring` socket per bind scope,
-/// queues sends across `SubmitError::Handshake` / `SubmitError::NoCredit`, and
-/// completes operations via [`AsyncSnodeClient::poll_into`].
-pub struct AsyncSnodeClient {
+/// Defaults to `B = BatchIoUring` for direct `io_uring` lane execution (and
+/// [`crate::SnodeFiberReactor`]). Instantiate with `B = QueueBearer` via
+/// [`AsyncSnodeClient::from_map_sansio`] for pure sans-IO tests or external
+/// async runtimes such as Tokio.
+pub struct AsyncSnodeClient<B: Bearer<Peer = SocketAddr> = BatchIoUring> {
     map: ClusterMap,
     shared_ring: Option<Arc<laneio::Ring>>,
-    mux_bearers: HashMap<SocketAddr, MuxBearer<BatchIoUring>>,
-    peers: HashMap<SessionKey, PeerState>,
+    mux_bearers: HashMap<SocketAddr, MuxBearer<B>>,
+    open_peer: OpenPeerFn<B>,
+    peers: HashMap<SessionKey, PeerState<B>>,
     ops: HashMap<AsyncSnodeOpId, OpState>,
     immediate_completions: Vec<AsyncSnodeCompletion>,
     timeout_ms: u64,
@@ -533,7 +545,7 @@ pub struct AsyncSnodeClient {
     fail_scratch: Vec<(AsyncSnodeOpId, usize)>,
 }
 
-impl AsyncSnodeClient {
+impl AsyncSnodeClient<BatchIoUring> {
     /// Construct a client from a cluster [`Anchor`], fetching the initial [`ClusterMap`].
     pub fn from_anchor(anchor: &Anchor) -> Result<Self, SnodeClientError> {
         let mut cnode = CnodeClient::from_anchor(anchor)?;
@@ -543,7 +555,7 @@ impl AsyncSnodeClient {
 
     /// Construct a client from an already-fetched [`ClusterMap`].
     pub fn from_map(map: ClusterMap) -> Self {
-        Self::from_map_inner(map, None)
+        Self::from_map_inner(map, None, open_shared_session_on_ring)
     }
 
     /// Construct a client from an already-fetched [`ClusterMap`] whose lazily
@@ -553,15 +565,94 @@ impl AsyncSnodeClient {
     /// [`laneio::DOMAIN_NETWORK`], leaving `DOMAIN_TCP` and `DOMAIN_DEVICE`
     /// completions parked on the same ring undisturbed.
     pub fn from_map_on_ring(map: ClusterMap, ring: Arc<laneio::Ring>) -> Self {
-        Self::from_map_inner(map, Some(ring))
+        Self::from_map_inner(map, Some(ring), open_shared_session_on_ring)
+    }
+}
+
+fn open_queue_session(
+    mux_bearers: &mut HashMap<SocketAddr, MuxBearer<QueueBearer>>,
+    target: SocketAddr,
+    lane_id: u8,
+    port_per_lane: bool,
+    _shared_ring: Option<&Arc<laneio::Ring>>,
+) -> Result<Session<MuxBearer<QueueBearer>>, SnodeClientError> {
+    let dest = route_session_addr(target, lane_id, port_per_lane);
+    let bind_addr = morze_client_core::bind_addr_for(dest);
+    let mux = mux_bearers
+        .get(&bind_addr)
+        .expect("QueueBearer mux pre-inserted by from_map_sansio");
+    let mut session = Session::client(mux.slot(), Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU), dest);
+    let mut limits = Limits::default();
+    limits.max_outstanding_smalls = 256;
+    limits
+        .validate()
+        .expect("default limits with max_outstanding_smalls=256 are valid");
+    session.set_limits(limits);
+    if !port_per_lane {
+        session.set_target_lane(lane_id as usize);
+    }
+    Ok(session)
+}
+
+impl AsyncSnodeClient<QueueBearer> {
+    /// Construct a pure sans-IO `AsyncSnodeClient` backed by an in-memory
+    /// [`QueueBearer`] with the given per-direction queue capacity.
+    pub fn from_map_sansio(map: ClusterMap, max_queue_len: usize) -> Self {
+        let mut client = Self::from_map_inner(map, None, open_queue_session);
+        let v4_bind: SocketAddr = "0.0.0.0:0".parse().expect("valid v4 bind");
+        let v4_loop: SocketAddr = "127.0.0.1:0".parse().expect("valid v4 loop");
+        let v6_bind: SocketAddr = "[::]:0".parse().expect("valid v6 bind");
+        let v6_loop: SocketAddr = "[::1]:0".parse().expect("valid v6 loop");
+        let mux = MuxBearer::new(QueueBearer::new(65_507, max_queue_len));
+        client.mux_bearers.insert(v4_loop, mux.slot());
+        client.mux_bearers.insert(v4_bind, mux.slot());
+        client.mux_bearers.insert(v6_loop, mux.slot());
+        client.mux_bearers.insert(v6_bind, mux);
+        client
     }
 
-    fn from_map_inner(map: ClusterMap, shared_ring: Option<Arc<laneio::Ring>>) -> Self {
+    /// Push one inbound datagram received from a socket or test harness.
+    pub fn push_rx(&mut self, peer: SocketAddr, data: Vec<u8>) -> bool {
+        if let Some(mux) = self.mux_bearers.values().next() {
+            mux.with_inner(|q| q.push_rx(peer, data))
+        } else {
+            false
+        }
+    }
+
+    /// Pop the oldest outbound datagram produced by the client.
+    pub fn pop_tx(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        self.mux_bearers
+            .values()
+            .next()
+            .and_then(|mux| mux.with_inner(QueueBearer::pop_tx))
+    }
+
+    /// Drain all queued outbound datagrams into `out`.
+    pub fn drain_tx(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+        if let Some(mux) = self.mux_bearers.values().next() {
+            mux.with_inner(|q| q.drain_tx(out));
+        }
+    }
+
+    /// Earliest `now_ms` deadline across all in-flight operations, if any.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.ops.values().map(|o| o.deadline_ms).min()
+    }
+}
+
+impl<B: Bearer<Peer = SocketAddr>> AsyncSnodeClient<B> {
+    fn from_map_inner(
+        map: ClusterMap,
+        shared_ring: Option<Arc<laneio::Ring>>,
+        open_peer: OpenPeerFn<B>,
+    ) -> Self {
         let map_epoch = map.map_epoch;
         Self {
             map,
             shared_ring,
             mux_bearers: HashMap::new(),
+            open_peer,
             peers: HashMap::new(),
             ops: HashMap::new(),
             immediate_completions: Vec::new(),
@@ -621,7 +712,7 @@ impl AsyncSnodeClient {
         self.ops.len() + self.immediate_completions.len()
     }
 
-    /// Number of shared `BatchIoUring` bearers currently bound by this client.
+    /// Number of shared bearers currently bound by this client.
     pub fn shared_bearer_count(&self) -> usize {
         self.mux_bearers.len()
     }
@@ -1185,7 +1276,7 @@ impl AsyncSnodeClient {
                     self.peers.remove(&evict_key);
                 }
             }
-            let session = open_shared_session_on_ring(
+            let session = (self.open_peer)(
                 &mut self.mux_bearers,
                 addr.0,
                 addr.1,

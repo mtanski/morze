@@ -15,10 +15,12 @@ morze-rdma = { path = "../../blocks/rdma", optional = true }
 reactor = { path = "../../reactor" }
 shinkansen = { path = "../../shinkansen" }
 thiserror = "2"
+tokio = { workspace = true, optional = true }
 
 [features]
 default = []
 rdma = ["dep:morze-rdma"]
+tokio = ["dep:tokio", "morze-cnode-client/tokio"]
 
 [dev-dependencies]
 cnode-server = { package = "cnode", path = "../../cnode" }

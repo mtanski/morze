@@ -66,17 +66,7 @@ pub fn snode_get_range(
     len: u32,
     prot: ProtectionSpec,
 ) -> Result<Vec<u8>, SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::GetRange {
-        pool_id,
-        chunk_id,
-        offset,
-        len,
-        prot,
-    }) {
-        AsyncSnodeOutcome::GetOk { data } => Ok(data),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
-    }
+    FiberSnodeHandle::direct(api).get_range(pool_id, chunk_id, offset, len, prot)
 }
 
 /// Suspend the current fiber to execute a protected PUT.
@@ -88,16 +78,7 @@ pub fn snode_put(
     data: Vec<u8>,
     prot: ProtectionSpec,
 ) -> Result<(usize, bool), SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::Put {
-        pool_id,
-        chunk_id,
-        data,
-        prot,
-    }) {
-        AsyncSnodeOutcome::PutOk { acked, degraded } => Ok((acked, degraded)),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected PutOk")),
-    }
+    FiberSnodeHandle::direct(api).put(pool_id, chunk_id, data, prot)
 }
 
 /// Suspend the current fiber to execute a replicated APPEND.
@@ -110,17 +91,7 @@ pub fn snode_append(
     data: Vec<u8>,
     prot: ProtectionSpec,
 ) -> Result<(u64, bool), SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::Append {
-        pool_id,
-        chunk_id,
-        offset,
-        data,
-        prot,
-    }) {
-        AsyncSnodeOutcome::AppendOk { new_len, degraded } => Ok((new_len, degraded)),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected AppendOk")),
-    }
+    FiberSnodeHandle::direct(api).append(pool_id, chunk_id, offset, data, prot)
 }
 
 /// Suspend the current fiber to execute a replicated SEAL.
@@ -131,15 +102,7 @@ pub fn snode_seal(
     chunk_id: ChunkId,
     prot: ProtectionSpec,
 ) -> Result<u64, SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::Seal {
-        pool_id,
-        chunk_id,
-        prot,
-    }) {
-        AsyncSnodeOutcome::SealOk { final_len } => Ok(final_len),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected SealOk")),
-    }
+    FiberSnodeHandle::direct(api).seal(pool_id, chunk_id, prot)
 }
 
 /// Suspend the current fiber to execute a protected GET.
@@ -149,15 +112,7 @@ pub fn snode_get(
     chunk_id: ChunkId,
     prot: ProtectionSpec,
 ) -> Result<Vec<u8>, SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::Get {
-        pool_id,
-        chunk_id,
-        prot,
-    }) {
-        AsyncSnodeOutcome::GetOk { data } => Ok(data),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
-    }
+    FiberSnodeHandle::direct(api).get(pool_id, chunk_id, prot)
 }
 
 /// Suspend the current fiber to execute a protected DELETE.
@@ -168,14 +123,221 @@ pub fn snode_delete(
     chunk_id: ChunkId,
     prot: ProtectionSpec,
 ) -> Result<usize, SnodeClientError> {
-    match api.yield_op(SnodeFiberOp::Delete {
-        pool_id,
-        chunk_id,
-        prot,
-    }) {
-        AsyncSnodeOutcome::DeleteOk { acked } => Ok(acked),
-        AsyncSnodeOutcome::Error(err) => Err(err),
-        _ => Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
+    FiberSnodeHandle::direct(api).delete(pool_id, chunk_id, prot)
+}
+
+impl SnodeFiberOp {
+    /// Submit this operation onto an [`AsyncSnodeClient`], returning the
+    /// opaque [`AsyncSnodeOpId`] to match against future completions.
+    pub fn submit_to<B: shinkansen::bearer::Bearer<Peer = std::net::SocketAddr>>(
+        self,
+        client: &mut AsyncSnodeClient<B>,
+        now_ms: u64,
+    ) -> Result<AsyncSnodeOpId, SnodeClientError> {
+        match self {
+            SnodeFiberOp::GetRange {
+                pool_id,
+                chunk_id,
+                offset,
+                len,
+                prot,
+            } => client.submit_get_range_replicated(pool_id, chunk_id, offset, len, &prot, now_ms),
+            SnodeFiberOp::Put {
+                pool_id,
+                chunk_id,
+                data,
+                prot,
+            } => client.submit_put_protected(pool_id, chunk_id, &data, &prot, now_ms),
+            SnodeFiberOp::Append {
+                pool_id,
+                chunk_id,
+                offset,
+                data,
+                prot,
+            } => client.submit_append_replicated(pool_id, chunk_id, offset, &data, &prot, now_ms),
+            SnodeFiberOp::Seal {
+                pool_id,
+                chunk_id,
+                prot,
+            } => client.submit_seal_replicated(pool_id, chunk_id, &prot, now_ms),
+            SnodeFiberOp::Get {
+                pool_id,
+                chunk_id,
+                prot,
+            } => client.submit_get_protected(pool_id, chunk_id, &prot, now_ms),
+            SnodeFiberOp::Delete {
+                pool_id,
+                chunk_id,
+                prot,
+            } => client.submit_delete_protected(pool_id, chunk_id, &prot, now_ms),
+        }
+    }
+}
+
+/// Composable fiber handle for issuing `snode` storage RPCs from any
+/// [`GenericFiberApi`] whose op/result types embed [`SnodeFiberOp`] and
+/// [`AsyncSnodeOutcome`].
+pub struct FiberSnodeHandle<'a, 'y, Op, Res, Wrap, Unwrap> {
+    api: &'a mut GenericFiberApi<'y, Op, Res>,
+    wrap: Wrap,
+    unwrap: Unwrap,
+}
+
+impl<'a, 'y>
+    FiberSnodeHandle<
+        'a,
+        'y,
+        SnodeFiberOp,
+        AsyncSnodeOutcome,
+        fn(SnodeFiberOp) -> SnodeFiberOp,
+        fn(AsyncSnodeOutcome) -> AsyncSnodeOutcome,
+    >
+{
+    /// Construct a handle for fibers driven directly by [`SnodeFiberReactor`].
+    #[inline]
+    pub fn direct(api: &'a mut GenericFiberApi<'y, SnodeFiberOp, AsyncSnodeOutcome>) -> Self {
+        Self {
+            api,
+            wrap: std::convert::identity,
+            unwrap: std::convert::identity,
+        }
+    }
+}
+
+impl<'a, 'y, Op, Res, Wrap, Unwrap> FiberSnodeHandle<'a, 'y, Op, Res, Wrap, Unwrap>
+where
+    Wrap: FnMut(SnodeFiberOp) -> Op,
+    Unwrap: FnMut(Res) -> AsyncSnodeOutcome,
+{
+    /// Construct a handle adapting [`SnodeFiberOp`] / [`AsyncSnodeOutcome`]
+    /// into outer multi-domain fiber op/result enums.
+    #[inline]
+    pub fn new(api: &'a mut GenericFiberApi<'y, Op, Res>, wrap: Wrap, unwrap: Unwrap) -> Self {
+        Self { api, wrap, unwrap }
+    }
+
+    fn call(&mut self, op: SnodeFiberOp) -> AsyncSnodeOutcome {
+        let wrapped = (self.wrap)(op);
+        let res = self.api.yield_op(wrapped);
+        (self.unwrap)(res)
+    }
+
+    /// Execute a replicated byte-range GET.
+    pub fn get_range(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        len: u32,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        match self.call(SnodeFiberOp::GetRange {
+            pool_id,
+            chunk_id,
+            offset,
+            len,
+            prot,
+        }) {
+            AsyncSnodeOutcome::GetOk { data } => Ok(data),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+        }
+    }
+
+    /// Execute a protected PUT. Returns `(acked, degraded)`.
+    pub fn put(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        data: Vec<u8>,
+        prot: ProtectionSpec,
+    ) -> Result<(usize, bool), SnodeClientError> {
+        match self.call(SnodeFiberOp::Put {
+            pool_id,
+            chunk_id,
+            data,
+            prot,
+        }) {
+            AsyncSnodeOutcome::PutOk { acked, degraded } => Ok((acked, degraded)),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected PutOk")),
+        }
+    }
+
+    /// Execute a replicated APPEND. Returns `(new_len, degraded)`.
+    pub fn append(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        offset: u64,
+        data: Vec<u8>,
+        prot: ProtectionSpec,
+    ) -> Result<(u64, bool), SnodeClientError> {
+        match self.call(SnodeFiberOp::Append {
+            pool_id,
+            chunk_id,
+            offset,
+            data,
+            prot,
+        }) {
+            AsyncSnodeOutcome::AppendOk { new_len, degraded } => Ok((new_len, degraded)),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected AppendOk")),
+        }
+    }
+
+    /// Execute a replicated SEAL. Returns `final_len`.
+    pub fn seal(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<u64, SnodeClientError> {
+        match self.call(SnodeFiberOp::Seal {
+            pool_id,
+            chunk_id,
+            prot,
+        }) {
+            AsyncSnodeOutcome::SealOk { final_len } => Ok(final_len),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected SealOk")),
+        }
+    }
+
+    /// Execute a protected GET.
+    pub fn get(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<Vec<u8>, SnodeClientError> {
+        match self.call(SnodeFiberOp::Get {
+            pool_id,
+            chunk_id,
+            prot,
+        }) {
+            AsyncSnodeOutcome::GetOk { data } => Ok(data),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected GetOk")),
+        }
+    }
+
+    /// Execute a protected DELETE. Returns `acked`.
+    pub fn delete(
+        &mut self,
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        prot: ProtectionSpec,
+    ) -> Result<usize, SnodeClientError> {
+        match self.call(SnodeFiberOp::Delete {
+            pool_id,
+            chunk_id,
+            prot,
+        }) {
+            AsyncSnodeOutcome::DeleteOk { acked } => Ok(acked),
+            AsyncSnodeOutcome::Error(err) => Err(err),
+            _ => Err(SnodeClientError::UnexpectedReply("expected DeleteOk")),
+        }
     }
 }
 
@@ -304,54 +466,6 @@ impl<R: 'static> SnodeFiberReactor<R> {
     }
 
     fn submit_op(&mut self, op: SnodeFiberOp, now_ms: u64) -> Result<AsyncSnodeOpId, SnodeClientError> {
-        match op {
-            SnodeFiberOp::GetRange {
-                pool_id,
-                chunk_id,
-                offset,
-                len,
-                prot,
-            } => self
-                .client
-                .submit_get_range_replicated(pool_id, chunk_id, offset, len, &prot, now_ms),
-            SnodeFiberOp::Put {
-                pool_id,
-                chunk_id,
-                data,
-                prot,
-            } => self
-                .client
-                .submit_put_protected(pool_id, chunk_id, &data, &prot, now_ms),
-            SnodeFiberOp::Append {
-                pool_id,
-                chunk_id,
-                offset,
-                data,
-                prot,
-            } => self
-                .client
-                .submit_append_replicated(pool_id, chunk_id, offset, &data, &prot, now_ms),
-            SnodeFiberOp::Seal {
-                pool_id,
-                chunk_id,
-                prot,
-            } => self
-                .client
-                .submit_seal_replicated(pool_id, chunk_id, &prot, now_ms),
-            SnodeFiberOp::Get {
-                pool_id,
-                chunk_id,
-                prot,
-            } => self
-                .client
-                .submit_get_protected(pool_id, chunk_id, &prot, now_ms),
-            SnodeFiberOp::Delete {
-                pool_id,
-                chunk_id,
-                prot,
-            } => self
-                .client
-                .submit_delete_protected(pool_id, chunk_id, &prot, now_ms),
-        }
+        op.submit_to(&mut self.client, now_ms)
     }
 }

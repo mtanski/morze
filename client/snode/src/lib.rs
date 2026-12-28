@@ -8,9 +8,13 @@ pub use async_client::{
 };
 pub mod fiber_client;
 pub use fiber_client::{
-    snode_append, snode_delete, snode_get, snode_get_range, snode_put, snode_seal, SnodeFiberOp,
-    SnodeFiberReactor,
+    snode_append, snode_delete, snode_get, snode_get_range, snode_put, snode_seal,
+    FiberSnodeHandle, SnodeFiberOp, SnodeFiberReactor,
 };
+#[cfg(feature = "tokio")]
+pub mod tokio_client;
+#[cfg(feature = "tokio")]
+pub use tokio_client::TokioSnodeClient;
 
 #[cfg(feature = "rdma")]
 pub mod rdma;
