@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Mechanical hot-path syscall gate for `mdnode`.
+# Mechanical hot-path syscall gate for `dbnode`.
 #
 # Verifies via `strace` (if installed, otherwise prints SKIP and exits 0) that
-# `mdnode-lane-*` threads issue zero synchronous pread64/pwrite64/fsync/fdatasync
+# `dbnode-lane-*` threads issue zero synchronous pread64/pwrite64/fsync/fdatasync
 # syscalls during steady-state `morzedb-bench` load even with `--log-level debug`.
 #
 # Usage:
-#   ./scripts/check-hotpath-syscalls.sh
+#   ./db/scripts/check-hotpath-syscalls.sh
 set -euo pipefail
 
 if ! command -v strace >/dev/null 2>&1; then
@@ -14,9 +14,9 @@ if ! command -v strace >/dev/null 2>&1; then
   exit 0
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CAPPED="${MORZE_CAPPED:-$REPO_ROOT/../morze/scripts/capped.sh}"
-MDNODE_BIN="${MDNODE_BIN:-$REPO_ROOT/target/release/mdnode}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CAPPED="${MORZE_CAPPED:-$REPO_ROOT/scripts/capped.sh}"
+DBNODE_BIN="${DBNODE_BIN:-$REPO_ROOT/target/release/dbnode}"
 BENCH_BIN="${BENCH_BIN:-$REPO_ROOT/target/release/morzedb-bench}"
 
 if [ ! -x "$CAPPED" ]; then
@@ -24,8 +24,8 @@ if [ ! -x "$CAPPED" ]; then
   exit 0
 fi
 
-if [ ! -x "$MDNODE_BIN" ]; then
-  echo "SKIP: mdnode binary not built at $MDNODE_BIN"
+if [ ! -x "$DBNODE_BIN" ]; then
+  echo "SKIP: dbnode binary not built at $DBNODE_BIN"
   exit 0
 fi
 if [ ! -x "$BENCH_BIN" ]; then
@@ -46,11 +46,11 @@ check_strace_attach_err() {
 }
 
 tmpdir="$(mktemp -d /tmp/morzedb-syscall-gate-XXXXXX)"
-mdnode_log="$tmpdir/mdnode.log"
+dbnode_log="$tmpdir/dbnode.log"
 trace="$tmpdir/strace.log"
 strace_err="$tmpdir/strace.err"
 wrapper_pid=""
-mdnode_pid=""
+dbnode_pid=""
 strace_pid=""
 
 cleanup() {
@@ -58,8 +58,8 @@ cleanup() {
     kill -INT "$strace_pid" 2>/dev/null || true
     wait "$strace_pid" 2>/dev/null || true
   fi
-  if [ -n "$mdnode_pid" ]; then
-    kill -TERM "$mdnode_pid" 2>/dev/null || true
+  if [ -n "$dbnode_pid" ]; then
+    kill -TERM "$dbnode_pid" 2>/dev/null || true
   fi
   if [ -n "$wrapper_pid" ]; then
     kill -TERM "$wrapper_pid" 2>/dev/null || true
@@ -89,19 +89,19 @@ find_descendant_comm() {
   return 1
 }
 
-"$CAPPED" -m 4G -- "$MDNODE_BIN" \
+"$CAPPED" -m 4G -- "$DBNODE_BIN" \
   --id 1 \
   --bind 127.0.0.1:19450 \
   --data-dir "$tmpdir/data" \
   --lanes 2 \
   --log-level debug \
   --log-file "$tmpdir/debug.log" \
-  >"$mdnode_log" 2>&1 &
+  >"$dbnode_log" 2>&1 &
 wrapper_pid=$!
 
 ready=0
 for _ in $(seq 1 50); do
-  if grep -qE 'listening on' "$mdnode_log" 2>/dev/null; then
+  if grep -qE 'listening on' "$dbnode_log" 2>/dev/null; then
     ready=1
     break
   fi
@@ -111,23 +111,23 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 if [ "$ready" -ne 1 ]; then
-  echo "FAIL: mdnode failed to start within 5s:" >&2
-  cat "$mdnode_log" >&2
+  echo "FAIL: dbnode failed to start within 5s:" >&2
+  cat "$dbnode_log" >&2
   exit 1
 fi
 
-mdnode_pid="$(find_descendant_comm "$wrapper_pid" "mdnode" || true)"
-if [ -z "$mdnode_pid" ]; then
-  echo "FAIL: could not locate mdnode child process under wrapper pid $wrapper_pid:" >&2
-  cat "$mdnode_log" >&2
+dbnode_pid="$(find_descendant_comm "$wrapper_pid" "dbnode" || true)"
+if [ -z "$dbnode_pid" ]; then
+  echo "FAIL: could not locate dbnode child process under wrapper pid $wrapper_pid:" >&2
+  cat "$dbnode_log" >&2
   exit 1
 fi
 
 lane_tids=()
 p_args=()
-for comm_file in "/proc/$mdnode_pid/task"/*/comm; do
+for comm_file in "/proc/$dbnode_pid/task"/*/comm; do
   [ -r "$comm_file" ] || continue
-  if grep -qE '^mdnode-lane-' "$comm_file" 2>/dev/null; then
+  if grep -qE '^dbnode-lane-' "$comm_file" 2>/dev/null; then
     tid="$(basename "$(dirname "$comm_file")")"
     lane_tids+=("$tid")
     p_args+=("-p" "$tid")
@@ -135,7 +135,7 @@ for comm_file in "/proc/$mdnode_pid/task"/*/comm; do
 done
 
 if [ "${#lane_tids[@]}" -eq 0 ]; then
-  echo "FAIL: no mdnode-lane-* threads found under pid $mdnode_pid" >&2
+  echo "FAIL: no dbnode-lane-* threads found under pid $dbnode_pid" >&2
   exit 1
 fi
 
@@ -162,9 +162,9 @@ strace_pid=""
 check_strace_attach_err "$strace_err" "$trace"
 sync_count="$(grep -cE 'pread64|pwrite64|fsync|fdatasync' "$trace" || true)"
 if [ "$sync_count" -ne 0 ]; then
-  echo "FAIL: detected $sync_count synchronous I/O syscalls on mdnode-lane-* threads during load:" >&2
+  echo "FAIL: detected $sync_count synchronous I/O syscalls on dbnode-lane-* threads during load:" >&2
   head -n 20 "$trace" >&2
   exit 1
 fi
 
-echo "PASS: 0 synchronous pread64/pwrite64/fsync/fdatasync syscalls on ${#lane_tids[@]} mdnode-lane-* threads during steady-state load"
+echo "PASS: 0 synchronous pread64/pwrite64/fsync/fdatasync syscalls on ${#lane_tids[@]} dbnode-lane-* threads during steady-state load"

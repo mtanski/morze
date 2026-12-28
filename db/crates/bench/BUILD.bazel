@@ -5,10 +5,10 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
 
 _BENCH_DEPS = [
-    "//crates/client",
-    "//crates/mdnode:mdnode_lib",
-    "//crates/proto",
-    "//crates/sql",
+    "//db/crates/client",
+    "//db/crates/dbnode:dbnode_lib",
+    "//db/crates/proto",
+    "//db/crates/sql",
     "@crates//:serde",
     "@crates//:serde_json",
 ]

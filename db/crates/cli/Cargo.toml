@@ -17,4 +17,4 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-morzedb-mdnode = { path = "../mdnode" }
+morzedb-dbnode = { path = "../dbnode" }

@@ -162,8 +162,8 @@ USAGE:
 
 OPTIONS:
     --local <data_dir>       Run embedded local mode (default: ./morzedb-data)
-    --anchor <mdnode_addr>   Connect directly to mdnode cluster anchor(s)
-    --cnode-anchor <peers>   Discover mdnode anchors via cnode ([ID=]host:port,...)
+    --anchor <dbnode_addr>   Connect directly to dbnode cluster anchor(s)
+    --cnode-anchor <peers>   Discover dbnode anchors via cnode ([ID=]host:port,...)
     --tenant-id <tenant>     Tenant ID for --cnode-anchor discovery (default: default)
     -c <sql>                 Execute SQL statement(s) and exit
     -f <file.sql>            Execute SQL statements from file and exit

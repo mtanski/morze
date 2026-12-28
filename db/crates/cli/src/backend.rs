@@ -1226,7 +1226,7 @@ fn check_local_shard_bounds(shards: &[&LocalShardMeta]) -> (String, String) {
 const DEFAULT_CLUSTER_TX_TTL: Duration = Duration::from_secs(60);
 
 /// Cluster backend backed by [`MorzeDb`], routing SQL, DDL, interactive
-/// transactions, and admin commands over RPC to `mdnode` anchors.
+/// transactions, and admin commands over RPC to `dbnode` anchors.
 pub struct ClusterBackend<'a> {
     db: &'a MorzeDb,
     anchor_addrs: Vec<String>,

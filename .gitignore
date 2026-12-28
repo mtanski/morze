@@ -18,6 +18,9 @@ _apalache-out/
 /docs/archive/
 /CHANGELOG.md
 /REVIEW.md
+/TODO.md
+/db/TODO.md
+/db/REVIEW.md
 
 # Harness state
 /.kilo/

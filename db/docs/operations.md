@@ -1,9 +1,9 @@
 # Operations Guide
 
-## `mdnode.toml` Configuration
+## `dbnode.toml` Configuration
 
-`MdnodeConfig::from_toml` loads configuration with `deny_unknown_fields` and
-strict startup validation (`MdnodeConfig::validate`). Invalid values fail
+`DbnodeConfig::from_toml` loads configuration with `deny_unknown_fields` and
+strict startup validation (`DbnodeConfig::validate`). Invalid values fail
 startup immediately rather than being silently clamped.
 
 | Key | Default | Validation / Notes |
@@ -14,7 +14,7 @@ startup immediately rather than being silently clamped.
 | `cluster_uuid` | `0` | Decimal or `0x`-prefixed hex; must be non-zero when `cnode_peers` is set |
 | `bind_addr` | `127.0.0.1:9400` | SocketAddr; must differ from `metrics_bind` |
 | `cnode_peers` | `[]` | Unique list of `SocketAddr` strings |
-| `data_dir` | `./mdnode-data` | Local data directory |
+| `data_dir` | `./dbnode-data` | Local data directory |
 | `lanes` | `1` | Must be in `1..=253` (tags `254..=255` reserved for background chunk IDs) |
 | `lease_ttl_ms` | `3000` | Must be `>= 100` |
 | `ingress_channel_cap` | `1024` | Must be `> 0` |
@@ -72,7 +72,7 @@ startup immediately rather than being silently clamped.
     - `GET /debug/logs` -- inspect recent buffered log entries
 - **`morze-auth`:**
   - Single-tenant enforcement on lane handlers checks `Principal.tenant_id`
-    against the configured `mdnode` `tenant_id` and rejects mismatches.
+    against the configured `dbnode` `tenant_id` and rejects mismatches.
 
 ## `morzedb-fsck`
 
@@ -120,8 +120,8 @@ Workloads: `oltp-kv`, `range-scan`, `skip-scan`, `split-under-load`.
 ./scripts/check-hotpath-syscalls.sh
 ```
 
-Starts `mdnode` with 2 lanes and `--log-level debug` under `capped.sh`, attaches
-`strace` to `mdnode-lane-*` threads, runs `morzedb-bench --ops 1000`, and fails
+Starts `dbnode` with 2 lanes and `--log-level debug` under `capped.sh`, attaches
+`strace` to `dbnode-lane-*` threads, runs `morzedb-bench --ops 1000`, and fails
 if any `pread64`, `pwrite64`, `fsync`, or `fdatasync` syscall occurs on a lane
 thread.
 

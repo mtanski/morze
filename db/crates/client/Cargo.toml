@@ -11,4 +11,4 @@ morze-cnode-proto.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-morzedb-mdnode = { path = "../mdnode" }
+morzedb-dbnode = { path = "../dbnode" }

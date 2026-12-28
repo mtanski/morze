@@ -9,7 +9,7 @@ name = "morzedb-fsck"
 path = "src/main.rs"
 
 [dependencies]
-morzedb-mdnode = { path = "../mdnode" }
+morzedb-dbnode = { path = "../dbnode" }
 morze-cnode-proto.workspace = true
 morze-log.workspace = true
 morze-lsm.workspace = true

@@ -5,9 +5,9 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
 
 _CLI_DEPS = [
-    "//crates/client",
-    "//crates/sql",
-    "//crates/turso-lsm",
+    "//db/crates/client",
+    "//db/crates/sql",
+    "//db/crates/turso-lsm",
     "@crates//:rustyline",
     "@crates//:serde",
     "@crates//:serde_json",
@@ -38,7 +38,7 @@ rust_test(
 
 _CLI_TEST_DEPS = [
     ":cli_lib",
-    "//crates/mdnode:mdnode_lib",
+    "//db/crates/dbnode:dbnode_lib",
 ] + _CLI_DEPS
 
 [

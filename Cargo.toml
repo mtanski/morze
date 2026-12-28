@@ -24,6 +24,15 @@ members = [
     "client/snode",
     "client/tikv-adapter",
     "cnode",
+    "db/crates/bench",
+    "db/crates/cli",
+    "db/crates/client",
+    "db/crates/dbnode",
+    "db/crates/fsck",
+    "db/crates/proto",
+    "db/crates/snapshot",
+    "db/crates/sql",
+    "db/crates/turso-lsm",
     "diskio",
     "laneio",
     "lfsnode",
@@ -34,6 +43,46 @@ members = [
     "shinkansen",
     "snode",
 ]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+morze-lsm = { path = "blocks/lsm" }
+morze-log = { path = "blocks/log", default-features = false }
+morze-cnode-proto = { path = "proto/cnode" }
+morze-cnode-client = { path = "client/cnode" }
+morze-snode-client = { path = "client/snode" }
+morze-logging = { path = "blocks/logging" }
+morze-metrics = { path = "blocks/metrics" }
+morze-auth = { path = "blocks/auth" }
+laneio = { path = "laneio" }
+shinkansen = { path = "shinkansen" }
+reactor = { path = "reactor" }
+turso_core = { version = "0.8.4", default-features = false, features = [
+    "fs",
+    "json",
+    "uuid",
+    "time",
+    "series",
+    "autovacuum",
+    "percentile",
+] }
+turso_parser = "0.8.4"
+crc32fast = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+capnp = { version = "0.28", features = ["unaligned"] }
+rtrb = "0.3"
+rustyline = "15"
+
+[patch.crates-io]
+turso_core = { git = "https://github.com/mtanski/turso.git", rev = "8383e6cccb46511e04ef9150a855617a969a033a" }
 
 [profile.release]
 opt-level = 3

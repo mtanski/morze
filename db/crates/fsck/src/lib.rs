@@ -10,11 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morze_log::decode_manifest;
 use morze_lsm::{LsmManifest, ValueEntry};
-use morzedb_mdnode::meta::{
+use morzedb_dbnode::meta::{
     decode_log_manifest_pointer, decode_shard_record, decode_shared_sst_ref_record,
     read_sst_entries, RootMetaPointer, CF_LOG_MANIFESTS, CF_SHARDS, CF_SHARED_SST_REFS,
 };
-use morzedb_mdnode::{ClusterMetaStore, RealClusterStore, ShardRecord, ShardZero, TempPinTable};
+use morzedb_dbnode::{ClusterMetaStore, RealClusterStore, ShardRecord, ShardZero, TempPinTable};
 use serde::{Deserialize, Serialize};
 
 /// Consistency issue discovered while auditing a `morzedb` cluster.

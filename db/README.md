@@ -5,10 +5,10 @@ A distributed, shared-nothing transactional SQL tablet database built on
 
 ## Documentation
 
-- [Architecture](docs/architecture.md) -- crate layout, sans-IO core vs `mdnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox & GC
+- [Architecture](docs/architecture.md) -- crate layout, sans-IO core vs `dbnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox & GC
 - [Storage and Wire Formats](docs/storage-format.md) -- `MZMF` v2 manifest, `MZST` v2 SSTable, `memcomparable` keys, `MDBC` v2 WAL, `morzedb_rpc.capnp`
 - [Client, Snapshot Reader, and CLI](docs/client-and-cli.md) -- `morzedb-client`, `morzedb-snapshot`, `morzedb-cli` options and slash commands
-- [Operations Guide](docs/operations.md) -- `mdnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, syscall gate
+- [Operations Guide](docs/operations.md) -- `dbnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, syscall gate
 
 ## Architecture
 
@@ -30,12 +30,12 @@ A distributed, shared-nothing transactional SQL tablet database built on
     shard manifest with zero block mixing, correlated zero-copy `SPLIT AT`,
     shared single-shard ACID WAL, and `O(1)` `DROP TABLE` CF drop.
   - Single-tablet (`SHARD BY NONE`): multiple small tables in one tablet.
-- **Control & data plane (`morzedb-proto`, `morzedb-mdnode`):**
+- **Control & data plane (`morzedb-proto`, `morzedb-dbnode`):**
   - `cnode` Raft stores only tenant-namespaced cluster topology, host session
     leases (`morzedb/<tenant_id>/...`), and the root pointer to `Shard 0`.
   - `Shard 0` holds table groups, shard bounds/owners/epochs, `LogManifest`
     pointers (`ShardZeroLogManifestStore`), and `sys_shared_sst_refs`.
-  - `mdnode` runs shared-nothing `io_uring` lane threads (`laneio::LaneRuntime`,
+  - `dbnode` runs shared-nothing `io_uring` lane threads (`laneio::LaneRuntime`,
     `TcpSource::bind_reuseport`) with an `N x N` lock-free `rtrb` cross-lane
     steering mesh, multiplexed `reactor::GenericFiber` connections,
     lane-local `PreparedStmtCache` (cap 128), `ExecBatch`/`QueryOutbox`/`Drain`
@@ -90,7 +90,7 @@ crates/
   turso-lsm/               # memcomparable codec, MDBC v2 WAL, overlay, CursorTrait
   sql/                     # Extended DDL parser, catalog, UDFs, LocalTablet
   proto/                   # Bounded Cap'n Proto codecs + drift & fuzz tests
-  mdnode/                  # Multi-lane server, cleanup, outbox, chaos tests
+  dbnode/                  # Multi-lane server, cleanup, outbox, chaos tests
   snapshot/                # Pinned immutable snapshots & direct snode reader
   client/                  # Ergonomic Rust client + live TCP integration tests
   cli/                     # morzedb-cli (--local and --anchor)

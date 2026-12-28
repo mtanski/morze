@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use morzedb_client::{params, ClientConfig, MorzeDb};
 
-fn find_mdnode_bin() -> Option<PathBuf> {
+fn find_dbnode_bin() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
             for candidate in [
-                ancestor.join("mdnode"),
-                ancestor.join("debug").join("mdnode"),
-                ancestor.join("release").join("mdnode"),
+                ancestor.join("dbnode"),
+                ancestor.join("debug").join("dbnode"),
+                ancestor.join("release").join("dbnode"),
             ] {
                 if candidate.is_file() {
                     return Some(candidate);
@@ -57,16 +57,16 @@ fn wait_for_health(addr: &str, timeout: Duration) -> MorzeDb {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for mdnode at {addr} to become healthy"
+            "timed out waiting for dbnode at {addr} to become healthy"
         );
         thread::sleep(Duration::from_millis(25));
     }
 }
 
 #[test]
-fn mdnode_binary_process_e2e_crud_and_clean_restart() {
-    let Some(bin) = find_mdnode_bin() else {
-        eprintln!("skipping mdnode_binary_process_e2e_crud_and_clean_restart: mdnode binary not built");
+fn dbnode_binary_process_e2e_crud_and_clean_restart() {
+    let Some(bin) = find_dbnode_bin() else {
+        eprintln!("skipping dbnode_binary_process_e2e_crud_and_clean_restart: dbnode binary not built");
         return;
     };
 
@@ -94,7 +94,7 @@ fn mdnode_binary_process_e2e_crud_and_clean_restart() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mdnode");
+        .expect("spawn dbnode");
     let mut guard = ChildGuard(child);
 
     let db = wait_for_health(&addr, Duration::from_secs(10));
@@ -118,7 +118,7 @@ fn mdnode_binary_process_e2e_crud_and_clean_restart() {
     assert_eq!(rows[0].get::<i64>(0).unwrap(), 1);
     assert_eq!(rows[0].get::<String>(1).unwrap(), "widget");
 
-    // Terminate and restart mdnode cleanly on the same bind address and data dir.
+    // Terminate and restart dbnode cleanly on the same bind address and data dir.
     let _ = guard.0.kill();
     let _ = guard.0.wait();
     drop(guard);
@@ -137,7 +137,7 @@ fn mdnode_binary_process_e2e_crud_and_clean_restart() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("restart mdnode");
+        .expect("restart dbnode");
     let mut guard2 = ChildGuard(child2);
 
     let db2 = wait_for_health(&addr, Duration::from_secs(10));

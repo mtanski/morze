@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use morzedb_client::{params, ClientConfig, MorzeDb, MorzeDbError, RpcTransport, TcpTransport};
-use morzedb_mdnode::{MdnodeConfig, MdnodeServer};
+use morzedb_dbnode::{DbnodeConfig, DbnodeServer};
 use morzedb_proto::{OutboxEntry, RpcRequest, RpcResponse};
 use morzedb_sql::parse_statement;
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,7 @@ pub fn default_tmpfs_dir() -> PathBuf {
 }
 
 /// Executes the configured benchmark workload against either an external anchor
-/// address or a local in-process [`MdnodeServer`] backed by `config.data_dir`.
+/// address or a local in-process [`DbnodeServer`] backed by `config.data_dir`.
 pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
     if config.ops == 0 {
         return Err("ops must be > 0".to_string());
@@ -185,7 +185,7 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
             }
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("failed to create data_dir {}: {e}", dir.display()))?;
-            let server_cfg = MdnodeConfig {
+            let server_cfg = DbnodeConfig {
                 node_id: 1,
                 bind_addr: "127.0.0.1:0"
                     .parse()
@@ -201,9 +201,9 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
                 split_threshold_bytes: 64 * 1024 * 1024,
                 tombstone_compaction_ratio: 0.25,
                 clamped_waste_threshold: 0.50,
-                ..MdnodeConfig::default()
+                ..DbnodeConfig::default()
             };
-            let (srv, _store) = MdnodeServer::start_in_memory(server_cfg)?;
+            let (srv, _store) = DbnodeServer::start_in_memory(server_cfg)?;
             let addr = srv.local_addr().to_string();
             let cleanup = if auto_cleanup { Some(dir) } else { None };
             (Some(srv), addr, cleanup)

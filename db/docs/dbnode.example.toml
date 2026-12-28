@@ -1,0 +1,182 @@
+# Example production configuration for `morzedb` metadata node (`dbnode`).
+# All keys are optional; omitted keys fall back to the documented defaults.
+# Unknown keys are rejected strictly at startup.
+
+# Unique positive node identifier within the tenant cluster.
+# Default: 1
+node_id = 1
+
+# Tenant namespace (ASCII alphanumeric, '-', '_'; max 128 chars).
+# Default: "default"
+tenant_id = "default"
+
+# Storage pool ID used for SSTables and WAL chunks (> 0).
+# Default: 1
+pool_id = 1
+
+# Cluster UUID (decimal or 0x-prefixed hex). Must be non-zero when cnode_peers is set.
+# Default: "0"
+cluster_uuid = "0"
+
+# Client-facing TCP bind address (host:port).
+# Default: "127.0.0.1:9400"
+bind_addr = "127.0.0.1:9400"
+
+# Consensus node peer addresses (SocketAddr list; duplicates rejected).
+# Default: []
+cnode_peers = []
+
+# Local data directory for node state and scratch files.
+# Default: "./dbnode-data"
+data_dir = "./dbnode-data"
+
+# Number of shared-nothing reactor lane threads (1..=253).
+# Lane tags 254..=255 are reserved for background chunk IDs.
+# Default: 1
+lanes = 1
+
+# Host lease TTL in milliseconds (>= 100).
+# Default: 3000
+lease_ttl_ms = 3000
+
+# Bounded ingress channel capacity per lane (> 0).
+# Default: 1024
+ingress_channel_cap = 1024
+
+# Total in-memory SST block cache budget in bytes (> 0).
+# Also sets lsm.max_cached_bytes when omitted in [lsm].
+# Default: 67108864 (64 MiB)
+block_cache_bytes = 67108864
+
+# Total memtable memory budget across open shards in bytes (> 0).
+# Default: 67108864 (64 MiB)
+memtable_budget_bytes = 67108864
+
+# Optional cap on simultaneously open shards per lane (> 0 when set).
+# Default: unset (unlimited)
+# max_open_shards = 256
+
+# Approximate shard size in bytes that triggers automatic range split.
+# Set to 0 to disable auto-split.
+# Default: 67108864 (64 MiB)
+split_threshold_bytes = 67108864
+
+# Fraction of tombstones in an SSTable triggering compaction (strictly in 0.0..1.0).
+# Also sets lsm.tombstone_compaction_ratio when omitted in [lsm].
+# Default: 0.25
+tombstone_compaction_ratio = 0.25
+
+# Waste ratio triggering rewrite of clamped shared SSTables (strictly in 0.0..1.0).
+# Also sets lsm.clamped_waste_threshold when omitted in [lsm].
+# Default: 0.50
+clamped_waste_threshold = 0.50
+
+# Optional Prometheus metrics HTTP bind address (must differ from bind_addr).
+# Default: unset (disabled)
+# metrics_bind = "127.0.0.1:9401"
+
+# Emit per-lane Prometheus metric labels.
+# Default: false
+metrics_per_lane = false
+
+# Log verbosity: "off", "trace", "debug", "info", "warn", or "error".
+# Default: "info"
+log_level = "info"
+
+# Optional path for structured log file output.
+# Default: unset (stderr)
+# log_file = "/var/log/morzedb/dbnode.log"
+
+# Slow query warning threshold in milliseconds.
+# Default: 250
+slow_query_ms = 250
+
+# Optional Turso VM step budget per SQL statement (> 0 when set).
+# Default: 1000000
+max_vm_steps = 1000000
+
+# Optional path for the Tier-2 local NVMe ephemeral read cache.
+# Default: unset (disabled)
+# nvme_cache_path = "/var/cache/morzedb/nvme-cache"
+
+# Maximum size in bytes for the Tier-2 NVMe cache (> 0 when nvme_cache_path is set).
+# Default: 268435456 (256 MiB)
+nvme_cache_max_bytes = 268435456
+
+# Maximum concurrent client TCP connections (> 0).
+# Default: 256
+max_connections = 256
+
+# Per-request reply timeout in milliseconds (> 0).
+# Default: 10000
+reply_timeout_ms = 10000
+
+# Per-shard idempotency deduplication ring capacity (> 0).
+# Default: 1024
+dedupe_ring_cap = 1024
+
+# Grace window in milliseconds before obsolete manifest chunks are deleted (> 0).
+# Default: 5000
+manifest_gc_grace_ms = 5000
+
+# Autonomous dead-lease failover watchdog polling interval in milliseconds.
+# Set to 0 to disable background failover polling.
+# Default: 1000
+failover_poll_ms = 1000
+
+[lsm]
+# Number of LSM levels (> 0).
+# Default: 5
+num_levels = 5
+
+# Target SSTable data block size in bytes (> 0).
+# Default: 4096 (from morze_lsm::LsmConfig::default)
+# block_size = 4096
+
+# L0 file count triggering background compaction (> 0).
+# Default: 4
+l0_compaction_trigger = 4
+
+# L0 file count triggering write backpressure (>= l0_compaction_trigger).
+# Default: 16
+l0_backpressure_threshold = 16
+
+# Base byte size target for L1 (> 0).
+# Default: 67108864 (64 MiB)
+level_size_base_bytes = 67108864
+
+# Size multiplier between consecutive LSM levels (> 0).
+# Default: 10 (from morze_lsm::LsmConfig::default)
+# level_size_multiplier = 10
+
+# Target SSTable file size in bytes (> 0).
+# Default: 16777216 (16 MiB)
+target_sst_bytes = 16777216
+
+# Maximum cached data blocks when block-count limit is used.
+# Default: inherited from morze_lsm::LsmConfig::default
+# max_cached_blocks = 16384
+
+# Maximum cached data block bytes (> 0).
+# Default: 67108864 (64 MiB)
+max_cached_bytes = 67108864
+
+# Maximum cached SSTable metadata/index bytes (> 0).
+# Default: 16777216 (16 MiB)
+max_meta_cache_bytes = 16777216
+
+# Bloom filter bits per key (> 0).
+# Default: 10 (from morze_lsm::LsmConfig::default)
+# bits_per_key = 10
+
+# Fraction of tombstones triggering compaction (strictly in 0.0..1.0).
+# Default: 0.25
+tombstone_compaction_ratio = 0.25
+
+# Clamped shared SSTable waste ratio triggering rewrite (strictly in 0.0..1.0).
+# Default: 0.50
+clamped_waste_threshold = 0.50
+
+# Optional per-level storage pool ID overrides (every entry must be > 0).
+# Default: [] (all levels use pool_id)
+# level_pool_ids = [1, 1, 2, 2, 2]

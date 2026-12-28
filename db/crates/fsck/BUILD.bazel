@@ -5,12 +5,12 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
 
 _FSCK_DEPS = [
-    "//crates/mdnode:mdnode_lib",
+    "//db/crates/dbnode:dbnode_lib",
     "@crates//:serde",
     "@crates//:serde_json",
-    "@morze//blocks/log",
-    "@morze//blocks/lsm",
-    "@morze//proto/cnode",
+    "//blocks/log",
+    "//blocks/lsm",
+    "//proto/cnode",
 ]
 
 rust_library(

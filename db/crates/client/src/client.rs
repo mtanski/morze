@@ -181,8 +181,8 @@ impl MorzeDb {
         Self::with_transport(config, transport)
     }
 
-    /// Discovers live `mdnode` anchors from a `cnode` cluster for `tenant_id`
-    /// (`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/mdnode/`),
+    /// Discovers live `dbnode` anchors from a `cnode` cluster for `tenant_id`
+    /// (`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/dbnode/`),
     /// merges them into `cfg.anchor_addrs` (with the `shard0` owner first), and
     /// connects via [`Self::connect`].
     ///
@@ -269,10 +269,10 @@ impl MorzeDb {
             }
         }
 
-        // List all live host leases under morzedb/<tenant_id>/lease/mdnode/.
-        let prefix = format!("morzedb/{tenant_id}/lease/mdnode/");
+        // List all live host leases under morzedb/<tenant_id>/lease/dbnode/.
+        let prefix = format!("morzedb/{tenant_id}/lease/dbnode/");
         let records = cnode.lease_list(&prefix).map_err(|e| {
-            MorzeDbError::Cluster(format!("failed to list mdnode leases from cnode: {e}"))
+            MorzeDbError::Cluster(format!("failed to list dbnode leases from cnode: {e}"))
         })?;
         for (key, rec) in records {
             let Some(suffix) = key.strip_prefix(&prefix) else {
@@ -288,7 +288,7 @@ impl MorzeDb {
                 expired_count += 1;
                 continue;
             }
-            let akey = format!("morzedb/{tenant_id}/lease/mdnode/{node_id}/addr");
+            let akey = format!("morzedb/{tenant_id}/lease/dbnode/{node_id}/addr");
             match cnode.kv_get(&akey) {
                 Ok(Some(entry)) => {
                     if let Ok(addr_str) = String::from_utf8(entry.value) {
@@ -309,10 +309,10 @@ impl MorzeDb {
         if discovered.is_empty() {
             let mut msg = if expired_count > 0 {
                 format!(
-                    "no live mdnode anchors found in cnode for tenant '{tenant_id}' (skipped {expired_count} expired leases; verify client clock sync)"
+                    "no live dbnode anchors found in cnode for tenant '{tenant_id}' (skipped {expired_count} expired leases; verify client clock sync)"
                 )
             } else {
-                format!("no live mdnode anchors found in cnode for tenant '{tenant_id}'")
+                format!("no live dbnode anchors found in cnode for tenant '{tenant_id}'")
             };
             if rpc_errors > 0 {
                 if let Some(last) = last_rpc_err {

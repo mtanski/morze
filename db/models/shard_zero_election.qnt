@@ -3,7 +3,7 @@
 // write fencing.
 //
 // Invariants:
-//   - AtMostOneValidLeaseHolder: at most one mdnode holds the current valid lease.
+//   - AtMostOneValidLeaseHolder: at most one dbnode holds the current valid lease.
 //   - RootPointerMonotonic: authoritative root_ptr never regresses.
 //   - NoDivergentCatalog: no stale leader ever overwrites a newer root pointer.
 module shard_zero_election {
@@ -28,7 +28,7 @@ module shard_zero_election {
   var root_history: List[RootCommit]  // ordered authoritative root pointer commit log
   var now: int
 
-  // Per-mdnode local cached state (may become stale on lease expiry/partition)
+  // Per-dbnode local cached state (may become stale on lease expiry/partition)
   var local_bootstrapped: int -> bool
   var local_observed_empty: int -> bool
   var local_pending_shard: int -> int

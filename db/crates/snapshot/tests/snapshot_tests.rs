@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use morze_lsm::{LsmConfig, LsmEngine, LsmManifest};
-use morzedb_mdnode::{
+use morzedb_dbnode::{
     ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable,
     MAX_TEMP_PIN_ENTRIES,
 };

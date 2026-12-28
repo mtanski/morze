@@ -10,13 +10,13 @@ rust_library(
     crate_name = "morzedb_sql",
     edition = "2021",
     deps = [
-        "//crates/turso-lsm",
-        "//vendor/turso_core",
+        "//db/crates/turso-lsm",
+        "@crates//:turso_core",
         "@crates//:serde",
         "@crates//:thiserror",
         "@crates//:turso_parser",
         "@crates//:xxhash-rust",
-        "@morze//blocks/lsm",
+        "//blocks/lsm",
     ],
 )
 
@@ -31,12 +31,12 @@ rust_test(
     edition = "2021",
     deps = [
         ":sql",
-        "//crates/turso-lsm",
-        "//vendor/turso_core",
+        "//db/crates/turso-lsm",
+        "@crates//:turso_core",
         "@crates//:serde",
         "@crates//:thiserror",
         "@crates//:turso_parser",
         "@crates//:xxhash-rust",
-        "@morze//blocks/lsm",
+        "//blocks/lsm",
     ],
 )

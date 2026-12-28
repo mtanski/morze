@@ -10,8 +10,8 @@ use morze_cnode_proto::wire::AnchorPeer;
 use morzedb_fsck::{
     audit_cluster, gc_orphans_with_barrier, ChunkInventory, OutboxBarrier, SnodeChunkInventory,
 };
-use morzedb_mdnode::server::temp_pins_chunk_id;
-use morzedb_mdnode::{
+use morzedb_dbnode::server::temp_pins_chunk_id;
+use morzedb_dbnode::{
     ClusterMetaStore, RealClusterStore, ShardZero, TempPinTable, DEFAULT_TENANT_ID,
 };
 
@@ -329,7 +329,7 @@ fn parse_args() -> Result<CliArgs, String> {
                        --tenant-id T              Tenant ID to audit (default: default)\n\
                        --pool-id P                Storage pool ID (default: 1)\n\
                        --cluster-uuid U           Expected cluster UUID (decimal or 0x hex)\n\
-                       --node-id ID[,ID...]       Additional mdnode IDs whose temp pins to load\n\
+                       --node-id ID[,ID...]       Additional dbnode IDs whose temp pins to load\n\
                        --gc-orphans               Reap unreferenced orphan chunks older than --min-age-secs\n\
                        --dry-run                  Prevent any chunk deletions (report what would be reaped)\n\
                        --seen-state PATH          Persistent first-seen timestamp file for orphan GC\n\

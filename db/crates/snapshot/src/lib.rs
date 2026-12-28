@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use morze_lsm::{CursorStep, LsmConfig, LsmEngine, LsmError, LsmManifest, ManifestError, SstMeta};
-use morzedb_mdnode::{ClusterMetaStore, ShardZero, TempPinTable, MAX_TEMP_PIN_ENTRIES};
+use morzedb_dbnode::{ClusterMetaStore, ShardZero, TempPinTable, MAX_TEMP_PIN_ENTRIES};
 use thiserror::Error;
 
 /// Maximum consecutive metadata/block reload requests allowed for a single cursor step
@@ -312,7 +312,7 @@ pub fn plan_shard_splits(snapshot: &SnapshotHandle, cf_id: u32) -> Vec<ShardSpli
 ///
 /// Uses [`ClusterMetaStore::get_range`] to satisfy [`LsmCursor`](morze_lsm::LsmCursor)
 /// `NeedMeta`/`NeedBlock` steps directly from immutable SST chunks without routing
-/// any traffic through live `mdnode`s. Strictly enforces the SST's `[clamp_low, clamp_high)`
+/// any traffic through live `dbnode`s. Strictly enforces the SST's `[clamp_low, clamp_high)`
 /// bounds and prefetches sequential rows in batches so full-table scans avoid per-row
 /// re-seeking.
 pub struct SplitReader {

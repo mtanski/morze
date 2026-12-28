@@ -5,10 +5,10 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
 
 _CLIENT_DEPS = [
-    "//crates/proto",
+    "//db/crates/proto",
     "@crates//:thiserror",
-    "@morze//client/cnode",
-    "@morze//proto/cnode",
+    "//client/cnode",
+    "//proto/cnode",
 ]
 
 rust_library(
@@ -26,7 +26,7 @@ rust_test(
 
 _CLIENT_TEST_DEPS = [
     ":client",
-    "//crates/mdnode:mdnode_lib",
+    "//db/crates/dbnode:dbnode_lib",
 ] + _CLIENT_DEPS
 
 [

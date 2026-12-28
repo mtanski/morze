@@ -15,7 +15,7 @@ fn print_usage() {
            --ops <N>           Number of benchmark operations (default: 500)\n\
            --keys <N>          Number of distinct keys in the working set (default: 100)\n\
            --prefixes <N>      Number of distinct prefixes for scan workloads (default: 16)\n\
-           --anchor <ADDR>     Connect to an existing mdnode anchor address instead of in-process server\n\
+           --anchor <ADDR>     Connect to an existing dbnode anchor address instead of in-process server\n\
            --data-dir <PATH>   Data directory for in-process server (default: temp dir)\n\
            --auth-token <TOK>  Auth token for cluster RPCs (prefer MORZEDB_AUTH_TOKEN env var)\n\
            --json              Emit metrics as JSON\n\

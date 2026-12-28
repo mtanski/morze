@@ -10,7 +10,7 @@ built on `morze` storage, logging, reactor, metrics, logging, and auth crates.
 | `morzedb-turso-lsm` | `crates/turso-lsm` | `memcomparable` key codec, `MDBC` v2 WAL framing, MVCC/savepoint overlay, `CursorTrait` adapter over `morze-lsm` |
 | `morzedb-sql` | `crates/sql` | Extended DDL parser, schema catalog, UDFs, `LocalTablet` embedded SQL execution |
 | `morzedb-proto` | `crates/proto` | Bounded Cap'n Proto wire codecs for `proto/morzedb_rpc.capnp` |
-| `morzedb-mdnode` | `crates/mdnode` | Multi-lane server, `Shard 0` catalog, compaction/cleanup, exact-once outbox, host-lease thread |
+| `morzedb-dbnode` | `crates/dbnode` | Multi-lane server, `Shard 0` catalog, compaction/cleanup, exact-once outbox, host-lease thread |
 | `morzedb-snapshot` | `crates/snapshot` | Pinned immutable snapshots, split planning, direct-to-`snode` SST streaming reads |
 | `morzedb-client` | `crates/client` | Synchronous TCP client, `ShardRouter`, typed params/rows, retries, range/skip scans |
 | `morzedb-cli` | `crates/cli` | Interactive REPL and scriptable CLI (`--local` and `--anchor`) |
@@ -21,14 +21,14 @@ Vendored `turso_core 0.8.4` lives under `vendor/turso_core/` with a minimal
 `RowStorageEngine` hook that routes SQL table and index storage directly to
 `morze-lsm` column families.
 
-## Sans-IO Core vs. `mdnode` Shell
+## Sans-IO Core vs. `dbnode` Shell
 
 - **Sans-IO core (`morze-lsm`, `morzedb-turso-lsm`, `morzedb-sql`):**
   Pure state machines for key encoding, commit-batch framing/replay, SST and
   manifest encoding, k-way merge compaction, and SQL execution. No threads,
   sockets, or direct disk syscalls.
-- **`mdnode` lane/fiber shell (`morzedb-mdnode`):**
-  Runs shared-nothing `io_uring` lane threads (`mdnode-lane-*`) via
+- **`dbnode` lane/fiber shell (`morzedb-dbnode`):**
+  Runs shared-nothing `io_uring` lane threads (`dbnode-lane-*`) via
   `laneio::LaneRuntime` and `TcpSource::bind_reuseport` (`SO_REUSEPORT`), an
   `N x N` lock-free `rtrb` cross-lane steering mesh, multiplexed
   `reactor::GenericFiber` connection handlers, a lane-local `PreparedStmtCache`
@@ -49,8 +49,8 @@ Vendored `turso_core 0.8.4` lives under `vendor/turso_core/` with a minimal
 the root pointer to `Shard 0`. All keys are tenant-namespaced:
 
 - `morzedb/<tenant_id>/root_meta_shard` -- root pointer to `Shard 0`
-- `morzedb/<tenant_id>/lease/mdnode/<node_id>` -- host session lease
-- `morzedb/<tenant_id>/lease/mdnode/<node_id>/addr` -- owner address companion key
+- `morzedb/<tenant_id>/lease/dbnode/<node_id>` -- host session lease
+- `morzedb/<tenant_id>/lease/dbnode/<node_id>/addr` -- owner address companion key
 - `morzedb/<tenant_id>/lease/shard0` -- `Shard 0` leader lease
 
 Per-shard routing, manifest pointers, shared SST refcounts, and DDL history

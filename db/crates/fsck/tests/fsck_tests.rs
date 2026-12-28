@@ -10,10 +10,10 @@ use morzedb_fsck::{
     audit_cluster, gc_orphans_with_barrier, ChunkInventory, FsckIssue, InMemoryChunkInventory,
     OutboxBarrier, PoolChunkBackend, SnodeChunkInventory,
 };
-use morzedb_mdnode::meta::{
+use morzedb_dbnode::meta::{
     decode_shard_record, read_sst_entries, RootMetaPointer, CF_SHARDS,
 };
-use morzedb_mdnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable};
+use morzedb_dbnode::{ClusterMetaStore, InMemoryClusterStore, ShardRecord, ShardZero, TempPinTable};
 
 fn collect_root_chunks(store: &InMemoryClusterStore) -> Vec<u128> {
     let ptr_bytes = store.get_root_meta_pointer().unwrap().unwrap();

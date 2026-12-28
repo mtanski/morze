@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use morzedb_client::{params, ClientConfig, MorzeDb, RpcTransport, TcpTransport};
-use morzedb_mdnode::{MdnodeConfig, MdnodeServer};
+use morzedb_dbnode::{DbnodeConfig, DbnodeServer};
 use morzedb_proto::{OutboxEntry, RpcRequest};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -22,9 +22,9 @@ fn temp_data_dir(label: &str) -> std::path::PathBuf {
     dir
 }
 
-fn start_server(label: &str) -> (MdnodeServer, std::path::PathBuf) {
+fn start_server(label: &str) -> (DbnodeServer, std::path::PathBuf) {
     let data_dir = temp_data_dir(label);
-    let cfg = MdnodeConfig {
+    let cfg = DbnodeConfig {
         node_id: 1,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         cnode_peers: Vec::new(),
@@ -38,9 +38,9 @@ fn start_server(label: &str) -> (MdnodeServer, std::path::PathBuf) {
         split_threshold_bytes: 64 * 1024 * 1024,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
-        ..MdnodeConfig::default()
+        ..DbnodeConfig::default()
     };
-    let (server, _store) = MdnodeServer::start_in_memory(cfg).expect("start mdnode server");
+    let (server, _store) = DbnodeServer::start_in_memory(cfg).expect("start dbnode server");
     (server, data_dir)
 }
 

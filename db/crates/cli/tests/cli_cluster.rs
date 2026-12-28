@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use morzedb_mdnode::{MdnodeConfig, MdnodeServer};
+use morzedb_dbnode::{DbnodeConfig, DbnodeServer};
 
 const BIN: &str = env!("CARGO_BIN_EXE_morzedb-cli");
 
@@ -33,16 +33,16 @@ impl Drop for TempDir {
     }
 }
 
-fn start_test_server(label: &str) -> (MdnodeServer, TempDir) {
+fn start_test_server(label: &str) -> (DbnodeServer, TempDir) {
     let dir = TempDir::new(label);
-    let cfg = MdnodeConfig {
+    let cfg = DbnodeConfig {
         node_id: 1,
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         data_dir: dir.path.clone(),
         lanes: 1,
-        ..MdnodeConfig::default()
+        ..DbnodeConfig::default()
     };
-    let (server, _store) = MdnodeServer::start_in_memory(cfg).expect("start mdnode server");
+    let (server, _store) = DbnodeServer::start_in_memory(cfg).expect("start dbnode server");
     (server, dir)
 }
 

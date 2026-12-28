@@ -6,5 +6,5 @@ license.workspace = true
 
 [dependencies]
 morze-lsm.workspace = true
-morzedb-mdnode = { path = "../mdnode" }
+morzedb-dbnode = { path = "../dbnode" }
 thiserror.workspace = true

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use morzedb_client::{params, ClientConfig, MorzeDb, MorzeDbError, Row, RpcTransport, TcpTransport};
-use morzedb_mdnode::{InMemoryClusterStore, MdnodeConfig, MdnodeServer};
+use morzedb_dbnode::{InMemoryClusterStore, DbnodeConfig, DbnodeServer};
 use morzedb_proto::{RpcRequest, RpcResponse};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -24,8 +24,8 @@ fn temp_data_dir(label: &str) -> std::path::PathBuf {
     dir
 }
 
-fn node_config(node_id: u64, data_dir: std::path::PathBuf) -> MdnodeConfig {
-    MdnodeConfig {
+fn node_config(node_id: u64, data_dir: std::path::PathBuf) -> DbnodeConfig {
+    DbnodeConfig {
         node_id,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         cnode_peers: Vec::new(),
@@ -39,7 +39,7 @@ fn node_config(node_id: u64, data_dir: std::path::PathBuf) -> MdnodeConfig {
         split_threshold_bytes: 64 * 1024 * 1024,
         tombstone_compaction_ratio: 0.25,
         clamped_waste_threshold: 0.50,
-        ..MdnodeConfig::default()
+        ..DbnodeConfig::default()
     }
 }
 
@@ -49,7 +49,7 @@ fn failover_node1_to_node2_shared_cluster_store() {
     let shared_data_dir = temp_data_dir("failover");
 
     let mut server1 =
-        MdnodeServer::start_with_store(node_config(1, shared_data_dir.clone()), shared_store.clone())
+        DbnodeServer::start_with_store(node_config(1, shared_data_dir.clone()), shared_store.clone())
             .expect("start node 1");
     let addr1 = server1.local_addr().to_string();
 
@@ -81,7 +81,7 @@ fn failover_node1_to_node2_shared_cluster_store() {
 
     // Start node 2 against the same shared cluster store & data dir.
     let mut server2 =
-        MdnodeServer::start_with_store(node_config(2, shared_data_dir.clone()), shared_store)
+        DbnodeServer::start_with_store(node_config(2, shared_data_dir.clone()), shared_store)
             .expect("start node 2");
     let addr2 = server2.local_addr().to_string();
 
@@ -131,7 +131,7 @@ fn burst_overload_surfaces_overloaded_error() {
     let mut cfg = node_config(1, data_dir.clone());
     cfg.lanes = 1;
     cfg.ingress_channel_cap = 2;
-    let (mut server, _store) = MdnodeServer::start_in_memory(cfg).expect("start server");
+    let (mut server, _store) = DbnodeServer::start_in_memory(cfg).expect("start server");
     let addr = server.local_addr().to_string();
 
     let overloaded_hits = Arc::new(AtomicU64::new(0));
@@ -223,7 +223,7 @@ fn tiny_max_open_shards_multi_shard_torture() {
     let mut cfg = node_config(1, data_dir.clone());
     cfg.lanes = 1;
     cfg.max_open_shards = Some(2);
-    let (mut server, _store) = MdnodeServer::start_in_memory(cfg).expect("start server");
+    let (mut server, _store) = DbnodeServer::start_in_memory(cfg).expect("start server");
     let addr = server.local_addr().to_string();
 
     let transport = TcpTransport::new();

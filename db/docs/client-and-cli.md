@@ -22,9 +22,9 @@ let db = MorzeDb::connect(ClientConfig {
 
 `MorzeDb::connect` syncs `ShardRouteInfo` and `TableGroupInfo` from the anchor
 via `syncRoutes`, automatically populating the router from `table_groups`.
-To discover live `mdnode` anchors from `cnode`, use
+To discover live `dbnode` anchors from `cnode`, use
 `MorzeDb::connect_via_cnode_anchor(peers, tenant_id, cfg)`, which queries
-`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/mdnode/`.
+`morzedb/<tenant_id>/lease/shard0` and `morzedb/<tenant_id>/lease/dbnode/`.
 
 ### Typed Parameters and Rows
 
@@ -98,7 +98,7 @@ Requests carry `deadlineMs` and `authToken` in the `RpcRequest` envelope.
 ## `morzedb-snapshot`
 
 Direct-to-`snode` immutable snapshot reader (`crates/snapshot`) for analytical
-and bulk scans without routing data reads through `mdnode` lane reactors:
+and bulk scans without routing data reads through `dbnode` lane reactors:
 
 - `SnapshotHandle::capture(group_id, shard_zero, store, pin_table, now_ms, ttl_ms)`
   freezes all active shard manifests for a table group and pins every manifest
@@ -126,8 +126,8 @@ Interactive REPL and scriptable CLI for embedded (`--local`) and cluster
 | Flag | Description |
 | --- | --- |
 | `--local <data_dir>` | Run embedded local mode (default: `./morzedb-data`) |
-| `--anchor <addr>` | Connect to a `morzedb` `mdnode` anchor |
-| `--cnode-anchor <peers>` | Discover `mdnode` anchors via `cnode` (`[ID=]host:port,...`) |
+| `--anchor <addr>` | Connect to a `morzedb` `dbnode` anchor |
+| `--cnode-anchor <peers>` | Discover `dbnode` anchors via `cnode` (`[ID=]host:port,...`) |
 | `--tenant-id <tenant>` | Tenant namespace used with `--cnode-anchor` (1..=128 ASCII) |
 | `-c <sql>` | Execute SQL statement(s) and exit |
 | `-f <file.sql>` | Execute SQL statements from file and exit |

@@ -10,11 +10,11 @@ rust_library(
     crate_name = "morzedb_turso_lsm",
     edition = "2021",
     deps = [
-        "//vendor/turso_core",
+        "@crates//:turso_core",
         "@crates//:crc32fast",
         "@crates//:thiserror",
         "@crates//:xxhash-rust",
-        "@morze//blocks/lsm",
+        "//blocks/lsm",
     ],
 )
 
@@ -30,11 +30,11 @@ rust_test(
         edition = "2021",
         deps = [
             ":turso-lsm",
-            "//vendor/turso_core",
+            "@crates//:turso_core",
             "@crates//:crc32fast",
             "@crates//:thiserror",
             "@crates//:xxhash-rust",
-            "@morze//blocks/lsm",
+            "//blocks/lsm",
         ],
     )
     for t in [
