@@ -126,6 +126,9 @@ pub struct TcpSource {
     /// Reusable buffer for draining raw `(user_data, result)` pairs
     /// without allocating per round.
     scratch: Vec<(u64, i32)>,
+    /// Reusable buffer for draining raw `(user_data, result, flags)`
+    /// CQEs in `drain_all_for_drop` without allocating per round.
+    raw_scratch: Vec<(u64, i32, u32)>,
 }
 
 impl TcpSource {
@@ -134,6 +137,7 @@ impl TcpSource {
         Self {
             ring,
             scratch: Vec::new(),
+            raw_scratch: Vec::new(),
         }
     }
 
@@ -395,13 +399,14 @@ impl TcpSource {
     pub fn drain_all_for_drop(&mut self, out: &mut Vec<TcpCompletion>) {
         self.drain_completions(out);
         let ring = self.ring.clone();
-        let mut raw = Vec::new();
+        self.raw_scratch.clear();
         ring.with(|r| {
             let cq = r.completion();
-            raw.extend(cq.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
+            self.raw_scratch
+                .extend(cq.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
         });
-        ring.cqes_add(raw.len() as u64);
-        for (ud, result, flags) in raw {
+        ring.cqes_add(self.raw_scratch.len() as u64);
+        for &(ud, result, flags) in &self.raw_scratch {
             if domain_of(ud) == DOMAIN_TCP {
                 out.push(TcpCompletion {
                     token: ud & TCP_TOKEN_MASK,

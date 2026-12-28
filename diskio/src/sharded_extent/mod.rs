@@ -385,7 +385,10 @@ impl ExtentSuperblock {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.data_offset + self.unit_count as u64 * self.alloc_unit_bytes
+        (self.unit_count as u64)
+            .checked_mul(self.alloc_unit_bytes)
+            .and_then(|n| self.data_offset.checked_add(n))
+            .expect("superblock total_bytes overflow")
     }
 
     fn encode_payload(&self, buf: &mut [u8; EXTENT_SB_ENCODED_LEN - 4]) {
@@ -470,6 +473,16 @@ impl ExtentSuperblock {
                 "invalid superblock geometry",
             ));
         }
+        if (unit_count as u64)
+            .checked_mul(alloc_unit_bytes)
+            .and_then(|n| data_offset.checked_add(n))
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "superblock total_bytes overflow",
+            ));
+        }
 
         Ok(Self {
             magic,
@@ -549,7 +562,15 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
     let ext_count = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
     match flag {
         0 | 1 => {
-            let expected = 17 + ext_count * 4;
+            let expected = ext_count
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(17))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ChunkExtentMeta ext_count overflow",
+                    )
+                })?;
             if bytes.len() != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -573,7 +594,15 @@ pub fn decode_extent_meta(bytes: &[u8]) -> io::Result<ChunkExtentMeta> {
             })
         }
         2 | 3 => {
-            let expected = 17 + ext_count * 12;
+            let expected = ext_count
+                .checked_mul(12)
+                .and_then(|n| n.checked_add(17))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ChunkExtentMeta v2 ext_count overflow",
+                    )
+                })?;
             if bytes.len() != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1306,5 +1335,41 @@ impl Drop for LaneExtentStore {
         if !self.dev.attached() && self.has_inflight_io() {
             let _ = self.quiesce();
         }
+    }
+}
+
+#[cfg(test)]
+mod metadata_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn decode_extent_meta_rejects_ext_count_overflow() {
+        for flag in [0u8, 1u8, 2u8, 3u8] {
+            let mut raw = [0u8; 17];
+            raw[8] = flag;
+            raw[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+            let err = decode_extent_meta(&raw).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn decode_block_rejects_total_bytes_overflow() {
+        let sb = ExtentSuperblock {
+            magic: EXTENT_SB_MAGIC,
+            version: EXTENT_SB_VERSION,
+            device_class: device_class_to_u8(DeviceClass::Nvme),
+            shard_count: 1,
+            alloc_unit_bytes: 1 << 62,
+            unit_count: 16,
+            meta_offset: EXTENT_META_OFFSET,
+            shard_meta_len: 4096,
+            data_offset: 4096,
+            crc: 0,
+        };
+        let block = sb.encode_block();
+        let err = ExtentSuperblock::decode_block(&block).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("overflow"));
     }
 }

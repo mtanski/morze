@@ -263,7 +263,7 @@ impl BatchIoUring {
         let run_bytes: usize = items.iter().map(|(h, b)| h.len() + b.len()).sum();
         self.tx[slot_idx].last_total = run_bytes;
         self.tx[slot_idx].last_run = run;
-        if !self.ring.push(entry) {
+        if !self.ring.push_for(laneio::DOMAIN_NETWORK, entry) {
             self.tx[slot_idx].bodies.clear();
             self.tx[slot_idx].last_total = 0;
             self.tx_free.push(slot_idx as u32);
@@ -360,7 +360,7 @@ impl BatchIoUring {
         let entry = io_uring::opcode::SendMsg::new(self.fd, &slot.hdr as *const libc::msghdr)
             .build()
             .user_data(self.send_user_data | slot_idx as u64);
-        if !self.ring.push(entry) {
+        if !self.ring.push_for(laneio::DOMAIN_NETWORK, entry) {
             self.tx_free.push(slot_idx as u32);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

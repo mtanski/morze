@@ -94,6 +94,7 @@ pub struct TraceRing {
 
 impl TraceRing {
     pub fn new(lane: u8, capacity_pow2: u32) -> Self {
+        assert!(capacity_pow2 < 64, "TraceRing capacity_pow2 must be < 64");
         let cap = 1u64 << capacity_pow2;
         Self {
             buf: (0..cap as usize)
@@ -427,5 +428,11 @@ mod tests {
         }, 0);
         assert_eq!(count, 3, "one arg evaluation per recorded event");
         assert_eq!(ring.len(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity_pow2 must be < 64")]
+    fn new_rejects_shift_overflow() {
+        let _ = TraceRing::new(0, 64);
     }
 }

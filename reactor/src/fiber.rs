@@ -145,8 +145,8 @@ pub enum FiberOp {
         to: std::net::SocketAddr,
         data: Vec<u8>,
     },
-    /// Wake me no sooner than `deadline_ms` (millis since UNIX_EPOCH,
-    /// matching the executor's now parameter).
+    /// Wake me no sooner than `deadline_ms` (monotonic milliseconds
+    /// since the reactor's epoch, matching the executor's `now` parameter).
     Timer {
         deadline_ms: u64,
     },

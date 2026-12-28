@@ -57,7 +57,7 @@ impl BatchIoUring {
             )
             .build()
             .user_data(self.recv_user_data);
-            if !self.ring.push(entry) {
+            if !self.ring.push_for(laneio::DOMAIN_NETWORK, entry) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "submission queue full",
@@ -169,7 +169,7 @@ impl BatchIoUring {
                 if slot < self.tx_slots {
                     if result < 0 {
                         self.tx_failed += 1;
-                        self.tx_failed_errno = -result;
+                        self.tx_failed_errno = result.checked_neg().unwrap_or(libc::EIO);
                         let s = &self.tx[slot];
                         self.tx_failed_total = s.last_total;
                         self.tx_failed_run = s.last_run;
@@ -187,7 +187,7 @@ impl BatchIoUring {
                     self.tx_free.push(slot as u32);
                 } else if result < 0 {
                     self.tx_failed += 1;
-                    self.tx_failed_errno = -result;
+                    self.tx_failed_errno = result.checked_neg().unwrap_or(libc::EIO);
                     if let Some(t) = &self.trace {
                         trace!(t, Ev::Tx, 0, 0, self.tx_failed_errno as u64);
                     }
@@ -263,7 +263,8 @@ impl BatchIoUring {
                 }
                 _ => {
                     if res < 0 {
-                        let err = io::Error::from_raw_os_error(-res);
+                        let err =
+                            io::Error::from_raw_os_error(res.checked_neg().unwrap_or(libc::EIO));
                         if err.raw_os_error() == Some(libc::ENOBUFS) {
                             self.rx_enobufs += 1;
                             if let Some(t) = &self.trace {

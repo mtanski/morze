@@ -163,13 +163,17 @@ pub fn now_us() -> u64 {
     epoch().elapsed().as_micros() as u64
 }
 
+/// Maximum sleep interval (microseconds) even when the nearest timer
+/// deadline is far in the future, so `stop` is observed promptly.
+const MAX_SLEEP_US: u64 = 50_000;
+
 /// How long the next round sleeps, in microseconds.
 ///
 /// A task reporting [`TaskStatus::Ready`] means work happened this
 /// round and more may be queued: the loop re-polls immediately. A
-/// parked task's wake deadline is slept to exactly (0 = re-poll
-/// now). Only when everything is idle does the loop nap for
-/// [`IDLE_SLEEP_US`].
+/// parked task's wake deadline is slept to (0 = re-poll now), capped
+/// at [`MAX_SLEEP_US`] so `stop` is checked promptly. Only when
+/// everything is idle does the loop nap for [`IDLE_SLEEP_US`].
 fn sleep_for(
     poll: &ExecutorPoll,
     next_wake: Option<u64>,
@@ -185,7 +189,7 @@ fn sleep_for(
             if has_untimed_parked {
                 us.min(IDLE_SLEEP_US)
             } else {
-                us
+                us.min(MAX_SLEEP_US)
             }
         }
         None => IDLE_SLEEP_US,
@@ -369,6 +373,11 @@ mod tests {
         let now = 1000;
         // A wake 5 ms out is slept to the microsecond.
         assert_eq!(sleep_for(&quiet, Some(now + 5), false, now), 5000);
+        // A distant wake is capped at MAX_SLEEP_US so stop is observed promptly.
+        assert_eq!(
+            sleep_for(&quiet, Some(now + 10_000), false, now),
+            MAX_SLEEP_US
+        );
         // Untimed parked task caps sleep at IDLE_SLEEP_US.
         assert_eq!(sleep_for(&quiet, Some(now + 5), true, now), IDLE_SLEEP_US);
         // A due wake re-polls now.

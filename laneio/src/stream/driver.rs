@@ -966,7 +966,7 @@ impl TcpStreamDriver {
             out.push(TcpEvent::AcceptError {
                 owner: cfg.owner,
                 listener: lid,
-                errno: -result,
+                errno: result.checked_neg().unwrap_or(libc::EIO),
             });
         }
 
@@ -992,7 +992,7 @@ impl TcpStreamDriver {
                 conn: cid,
             });
         } else {
-            let err = io::Error::from_raw_os_error(-result);
+            let err = io::Error::from_raw_os_error(result.checked_neg().unwrap_or(libc::EIO));
             let owner = slot.owner;
             slot.closing = true;
             slot.clear_pending_on_close();
@@ -1040,7 +1040,7 @@ impl TcpStreamDriver {
             let err = if result == 0 {
                 io::Error::new(io::ErrorKind::WriteZero, "send returned 0 bytes")
             } else {
-                io::Error::from_raw_os_error(-result)
+                io::Error::from_raw_os_error(result.checked_neg().unwrap_or(libc::EIO))
             };
             let owner = slot.owner;
             slot.send_buf.clear();

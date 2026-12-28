@@ -205,21 +205,25 @@ pub struct BatchWrite<'a> {
 /// Safety: shared-nothing lane-owned state; `acquire` and `recycle` must
 /// run on the owning lane thread.
 pub struct AlignedBufPool {
-    owner: std::thread::ThreadId,
+    /// Lazily bound to the first thread that calls `acquire`, so a pool
+    /// created on a spawning thread and moved to a lane thread recycles
+    /// normally without permitting cross-thread access to `free`.
+    owner: std::sync::OnceLock<std::thread::ThreadId>,
     slot_size: usize,
     max_cached: usize,
     free: std::cell::UnsafeCell<Vec<AlignedBuf>>,
 }
 
 // SAFETY: one pool instance is owned per lane thread and only accessed there.
-// `recycle` checks `owner` before touching `free`, so cross-thread drops
-// deallocate directly without accessing the `UnsafeCell`.
+// `OnceLock` safely arbitrates one-time lazy owner binding; `acquire` asserts
+// `owner` and `recycle` checks `owner` before touching `free`, so cross-thread
+// drops deallocate directly without accessing the `UnsafeCell`.
 unsafe impl Sync for AlignedBufPool {}
 
 impl AlignedBufPool {
     pub fn new(slot_size: usize, max_cached: usize) -> Arc<Self> {
         Arc::new(Self {
-            owner: std::thread::current().id(),
+            owner: std::sync::OnceLock::new(),
             slot_size,
             max_cached,
             free: std::cell::UnsafeCell::new(Vec::with_capacity(max_cached.min(64))),
@@ -227,8 +231,14 @@ impl AlignedBufPool {
     }
 
     pub fn acquire(self: &Arc<Self>, len: usize) -> AlignedBuf {
+        let cur = std::thread::current().id();
+        let owner = *self.owner.get_or_init(|| cur);
+        assert_eq!(
+            owner, cur,
+            "AlignedBufPool::acquire called from non-owning thread"
+        );
         if len == self.slot_size {
-            // SAFETY: lane-local freelist; single-threaded access per lane.
+            // SAFETY: lane-local freelist; verified current thread owns `self`.
             let free = unsafe { &mut *self.free.get() };
             if let Some(mut buf) = free.pop() {
                 buf.pool = Some(Arc::clone(self));
@@ -246,7 +256,9 @@ impl AlignedBufPool {
 
     fn recycle(&self, mut buf: AlignedBuf) {
         buf.pool = None;
-        if buf.layout.size() != self.slot_size || std::thread::current().id() != self.owner {
+        if buf.layout.size() != self.slot_size
+            || self.owner.get().copied() != Some(std::thread::current().id())
+        {
             return;
         }
         // SAFETY: verified current thread is `self.owner`.
@@ -296,6 +308,10 @@ impl AlignedBuf {
     /// the pool's `UnsafeCell<Vec>`.
     pub fn detach_pool(&mut self) {
         self.pool = None;
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -379,6 +395,11 @@ impl bytes::Buf for AlignedOwner {
     }
 
     fn advance(&mut self, cnt: usize) {
+        assert!(
+            cnt <= self.remaining(),
+            "AlignedOwner::advance out of bounds: {cnt} > {}",
+            self.remaining()
+        );
         self.range.start += cnt;
     }
 }
@@ -414,6 +435,11 @@ impl bytes::Buf for FixedBufOwner {
     }
 
     fn advance(&mut self, cnt: usize) {
+        assert!(
+            cnt <= self.remaining(),
+            "FixedBufOwner::advance out of bounds: {cnt} > {}",
+            self.remaining()
+        );
         self.range.start += cnt;
     }
 }
@@ -452,7 +478,9 @@ pub fn is_attached_error(e: &io::Error) -> bool {
 /// WriteZero, mirroring the synchronous paths).
 fn write_result(result: i32, expected: i32) -> io::Result<()> {
     if result < 0 {
-        Err(io::Error::from_raw_os_error(-result))
+        Err(io::Error::from_raw_os_error(
+            result.checked_neg().unwrap_or(libc::EIO),
+        ))
     } else if result != expected {
         Err(io::Error::new(io::ErrorKind::WriteZero, "short direct write"))
     } else {
@@ -510,11 +538,9 @@ unsafe impl Sync for DirectDev {}
 /// token-tagged core below; completions land in a single done
 /// queue that both pollers and sync waiters consume from.
 struct DevState {
-    /// The owned (standalone) ring. While a lane source is
-    /// attached (`source` below) this holds a fresh, untouched
-    /// placeholder ring: nothing touches it until `detach_lane`
-    /// hands it back as the fresh owned ring.
-    ring: IoUring,
+    /// The owned (standalone) ring. `None` while a lane source is
+    /// attached (`source` below); recreated on `detach_lane`.
+    ring: Option<IoUring>,
     /// Registered fixed read-buffer pool for the active ring (owned
     /// standalone ring or attached lane ring). Declared *after* `ring`
     /// so Rust closes/unregisters the `io_uring` fd before dropping
@@ -955,7 +981,7 @@ impl BlockDevice {
             inner: Box::new(DirectDev {
                 file,
                 state: std::cell::UnsafeCell::new(DevState {
-                    ring,
+                    ring: Some(ring),
                     read_pool,
                     fallback_pool,
                     source: None,
@@ -1208,15 +1234,11 @@ impl DirectDev {
         if state.source.is_some() {
             return Err(invalid("device is already attached to a lane source"));
         }
-        // Close the owned ring: replace it with a fresh, untouched
-        // placeholder so the field stays total (arguments evaluate
-        // first, so a failed allocation leaves the owned ring in
-        // place and the attach aborts). The placeholder becomes
-        // the fresh owned ring at detach.
-        let owned = std::mem::replace(&mut state.ring, IoUring::new(RING_DEPTH)?);
-        drop(owned);
+        // Close the owned ring without allocating an unused placeholder.
         // Drop standalone pool *after* the owned ring is closed so
         // the kernel unregisters the buffers before any possible free.
+        let owned = state.ring.take();
+        drop(owned);
         state.read_pool = None;
         let pool_mib = std::env::var("SNODE_FIXED_READ_MIB")
             .ok()
@@ -1232,8 +1254,7 @@ impl DirectDev {
 
     /// Detach (see `BlockDevice::detach_lane`): refuses with
     /// operations in flight or not attached; drops the source
-    /// handle and keeps the attach's untouched placeholder ring as
-    /// the fresh owned ring.
+    /// handle and creates a fresh owned ring.
     fn detach_lane(&self) -> io::Result<()> {
         let state = self.state_mut();
         if state.live != 0 || state.pending_submit {
@@ -1241,21 +1262,27 @@ impl DirectDev {
                 "device has operations in flight: quiesce it before detaching the lane source",
             ));
         }
-        match state.source.take() {
-            Some(source) => {
-                // Release our cached reference to the lane ring's pool
-                // (the lane ring itself still owns it until dropped).
-                state.read_pool = None;
-                drop(source);
-                state.read_pool = register_read_pool_adaptive(
-                    &state.ring,
-                    DEFAULT_FIXED_READ_SLOTS,
-                    DEFAULT_FIXED_READ_SLOT_SIZE,
-                );
-                Ok(())
-            }
-            None => Err(invalid("device is not attached to a lane source")),
+        if state.source.is_none() {
+            return Err(invalid("device is not attached to a lane source"));
         }
+        // Build the replacement ring before dropping the attached source so a
+        // ring-creation failure leaves the device in its valid attached state.
+        let ring = match IoUring::builder().setup_coop_taskrun().build(RING_DEPTH) {
+            Ok(r) => r,
+            Err(_) => IoUring::new(RING_DEPTH)?,
+        };
+        let source = state.source.take().expect("checked above");
+        // Release our cached reference to the lane ring's pool
+        // (the lane ring itself still owns it until dropped).
+        state.read_pool = None;
+        drop(source);
+        state.read_pool = register_read_pool_adaptive(
+            &ring,
+            DEFAULT_FIXED_READ_SLOTS,
+            DEFAULT_FIXED_READ_SLOT_SIZE,
+        );
+        state.ring = Some(ring);
+        Ok(())
     }
 
     /// Whether a lane source is attached (see `attach_lane`).
@@ -1301,7 +1328,11 @@ impl DirectDev {
                 // scratch first (capacity retained: no steady-state
                 // allocation) and routed after.
                 let mut cqes = std::mem::take(&mut state.ring_scratch);
-                for cqe in state.ring.completion() {
+                let ring = state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached");
+                for cqe in ring.completion() {
                     cqes.push((cqe.user_data(), cqe.result()));
                 }
                 // The owned ring's drain is a plain-ring site: the
@@ -1360,7 +1391,9 @@ impl DirectDev {
             Inflight::Read { buf, expected } => DevCompletion::Read {
                 token,
                 result: if result < 0 {
-                    Err(io::Error::from_raw_os_error(-result))
+                    Err(io::Error::from_raw_os_error(
+                        result.checked_neg().unwrap_or(libc::EIO),
+                    ))
                 } else if result != expected {
                     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short direct read"))
                 } else {
@@ -1370,7 +1403,9 @@ impl DirectDev {
             Inflight::ReadFixed { lease, expected } => DevCompletion::ReadFixed {
                 token,
                 result: if result < 0 {
-                    Err(io::Error::from_raw_os_error(-result))
+                    Err(io::Error::from_raw_os_error(
+                        result.checked_neg().unwrap_or(libc::EIO),
+                    ))
                 } else if result != expected {
                     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short direct read"))
                 } else {
@@ -1380,7 +1415,9 @@ impl DirectDev {
             Inflight::Sync => DevCompletion::Sync {
                 token,
                 result: if result < 0 {
-                    Err(io::Error::from_raw_os_error(-result))
+                    Err(io::Error::from_raw_os_error(
+                        result.checked_neg().unwrap_or(libc::EIO),
+                    ))
                 } else {
                     Ok(())
                 },
@@ -1496,7 +1533,15 @@ impl DirectDev {
         };
         let pushed = match &state.source {
             Some(source) => source.push_sqe(entry.clone()),
-            None => unsafe { state.ring.submission().push(&entry) }.is_ok(),
+            None => unsafe {
+                state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .submission()
+                    .push(&entry)
+            }
+            .is_ok(),
         };
         if !pushed {
             match &state.source {
@@ -1504,13 +1549,25 @@ impl DirectDev {
                     let _ = source.submit();
                 }
                 None => {
-                    let _ = state.ring.submit();
+                    let _ = state
+                        .ring
+                        .as_mut()
+                        .expect("owned ring present when not attached")
+                        .submit();
                     Self::harvest_locked(state);
                 }
             }
             let pushed = match &state.source {
                 Some(source) => source.push_sqe(entry.clone()),
-                None => unsafe { state.ring.submission().push(&entry) }.is_ok(),
+                None => unsafe {
+                    state
+                        .ring
+                        .as_mut()
+                        .expect("owned ring present when not attached")
+                        .submission()
+                        .push(&entry)
+                }
+                .is_ok(),
             };
             if !pushed {
                 // Never submitted: recycle the slab slot.
@@ -1566,7 +1623,11 @@ impl DirectDev {
                     // Owned ring: a plain-ring site, counted in the
                     // global table (see `laneio::enters`).
                     laneio::enters::global_count(laneio::enters::G_OWNED_SUBMIT, false);
-                    state.ring.submit()
+                    state
+                        .ring
+                        .as_mut()
+                        .expect("owned ring present when not attached")
+                        .submit()
                 }
             };
             match result {
@@ -1621,7 +1682,11 @@ impl DirectDev {
                 // on the owned ring (refused in attached mode) --
                 // counted in the global table.
                 laneio::enters::global_count(laneio::enters::G_OWNED_SYNC, true);
-                state.ring.submit_and_wait(1)
+                state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .submit_and_wait(1)
             };
             match waited {
                 Ok(_) => state.pending_submit = false,
@@ -1645,7 +1710,11 @@ impl DirectDev {
                     // Standalone synchronous wait: counted in the
                     // global table (see `wait_for`).
                     laneio::enters::global_count(laneio::enters::G_OWNED_SYNC, true);
-                    state.ring.submit_and_wait(1)
+                    state
+                        .ring
+                        .as_mut()
+                        .expect("owned ring present when not attached")
+                        .submit_and_wait(1)
                 };
                 match waited {
                     Ok(_) => {
@@ -1675,16 +1744,16 @@ impl DirectDev {
         debug_assert_eq!(offset % ALIGN, 0, "submit_write offset must be aligned");
         debug_assert_eq!(len as u64 % ALIGN, 0, "submit_write length must be aligned");
         assert!(len <= data.len(), "submit_write len exceeds buffer");
-        let len_u32 = u32::try_from(len).map_err(|_| {
+        let len_i32 = i32::try_from(len).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "submit_write len exceeds u32::MAX",
+                "submit_write len exceeds i32::MAX",
             )
         })?;
         let entry = opcode::Write::new(
             types::Fd(self.file.as_raw_fd()),
             data.as_ptr(),
-            len_u32,
+            len_i32 as u32,
         )
         .offset(offset)
         .rw_flags(rw_flags)
@@ -1695,7 +1764,7 @@ impl DirectDev {
         match self.submit_entry(
             entry,
             Inflight::Write {
-                expected: len as i32,
+                expected: len_i32,
                 _buf: data,
             },
         ) {
@@ -1715,13 +1784,13 @@ impl DirectDev {
             0,
             "submit_read buffer length must be aligned"
         );
-        let len_u32 = match u32::try_from(buf.len()) {
+        let expected = match i32::try_from(buf.len()) {
             Ok(v) => v,
             Err(_) => {
                 return Err((
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "submit_read buffer length exceeds u32::MAX",
+                        "submit_read buffer length exceeds i32::MAX",
                     ),
                     Some(buf),
                 ));
@@ -1729,8 +1798,8 @@ impl DirectDev {
         };
         let entry = opcode::Read::new(
             types::Fd(self.file.as_raw_fd()),
-            buf.as_mut_slice().as_mut_ptr(),
-            len_u32,
+            buf.as_mut_ptr(),
+            expected as u32,
         )
         .offset(offset)
         .build();
@@ -1738,7 +1807,6 @@ impl DirectDev {
         // submit_entry before the entry can reach the kernel; the
         // map holds it until the CQE is harvested (or the push
         // fails and it comes back).
-        let expected = buf.len() as i32;
         match self.submit_entry(entry, Inflight::Read { expected, buf }) {
             Ok(token) => Ok(token),
             Err((e, Some(Inflight::Read { buf, .. }))) => Err((e, Some(buf))),
@@ -1764,13 +1832,13 @@ impl DirectDev {
             .as_ref()
             .and_then(|pool| pool.try_acquire(want));
         if let Some(mut lease) = maybe_lease {
-            let want_u32 = match u32::try_from(want) {
+            let expected = match i32::try_from(want) {
                 Ok(v) => v,
                 Err(_) => {
                     return Err((
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            "submit_read_auto length exceeds u32::MAX",
+                            "submit_read_auto length exceeds i32::MAX",
                         ),
                         fallback_buf,
                     ));
@@ -1779,12 +1847,11 @@ impl DirectDev {
             let entry = opcode::ReadFixed::new(
                 types::Fd(self.file.as_raw_fd()),
                 lease.as_mut_ptr(),
-                want_u32,
+                expected as u32,
                 lease.slot(),
             )
             .offset(offset)
             .build();
-            let expected = want as i32;
             return match self.submit_entry(entry, Inflight::ReadFixed { lease, expected }) {
                 Ok(token) => Ok(token),
                 // On WouldBlock or error, the lease drops here and
@@ -1842,14 +1909,28 @@ impl DirectDev {
             if state.done.is_empty()
                 && state.live != 0
                 && state.source.is_none()
-                && state.ring.completion().is_empty()
+                && state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .completion()
+                    .is_empty()
             {
-                let _ = state.ring.submit();
+                let _ = state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .submit();
             }
         }
         if blocking && state.done.is_empty() && state.live != 0 {
             loop {
-                match state.ring.submit_and_wait(1) {
+                match state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .submit_and_wait(1)
+                {
                     Ok(_) => {
                         state.pending_submit = false;
                         break;
@@ -1911,27 +1992,48 @@ impl DirectDev {
         if state.source.is_some() || state.live == 0 {
             return;
         }
-        for &tok in tokens {
-            let still_done = state.done.iter().any(|c| c.token() == tok);
-            if still_done {
-                continue;
+        {
+            let ring = state
+                .ring
+                .as_mut()
+                .expect("owned ring present when not attached");
+            for &tok in tokens {
+                let still_done = state.done.iter().any(|c| c.token() == tok);
+                if still_done {
+                    continue;
+                }
+                let cancel = opcode::AsyncCancel::new(tok).build().user_data(0);
+                unsafe {
+                    let _ = ring.submission().push(&cancel);
+                }
             }
-            let cancel = opcode::AsyncCancel::new(tok).build().user_data(0);
-            unsafe {
-                let _ = state.ring.submission().push(&cancel);
-            }
+            let _ = ring.submit();
         }
-        let _ = state.ring.submit();
         Self::harvest_locked(state);
         for &tok in tokens {
+            let mut retries = 0u32;
             while !state.done.iter().any(|c| c.token() == tok) && state.live > 0 {
-                match state.ring.submit_and_wait(1) {
+                let waited = state
+                    .ring
+                    .as_mut()
+                    .expect("owned ring present when not attached")
+                    .submit_and_wait(1);
+                match waited {
                     Ok(_) => {
                         state.pending_submit = false;
                         Self::harvest_locked(state);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(e) => {
+                        retries += 1;
+                        Self::harvest_locked(state);
+                        if retries >= 64 {
+                            panic!(
+                                "failed to cancel/drain in-flight WriteBorrowed DMA token {tok}: {e}; refusing to return with live caller buffer"
+                            );
+                        }
+                        std::thread::yield_now();
+                    }
                 }
             }
         }
@@ -1946,6 +2048,12 @@ impl DirectDev {
             return self.sync();
         }
         let padded = align_up(data.len() as u64, ALIGN) as usize;
+        let padded_i32 = i32::try_from(padded).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_all_sync len exceeds i32::MAX",
+            )
+        })?;
         let mut buf = AlignedBuf::zeroed(padded);
         buf.as_mut_slice()[..data.len()].copy_from_slice(data);
         // Borrowed write: `buf` outlives the flight by construction
@@ -1956,14 +2064,14 @@ impl DirectDev {
             let entry = opcode::Write::new(
                 types::Fd(self.file.as_raw_fd()),
                 buf.as_slice().as_ptr(),
-                padded as u32,
+                padded_i32 as u32,
             )
             .offset(offset)
             .build();
             match self.submit_entry(
                 entry,
                 Inflight::WriteBorrowed {
-                    expected: padded as i32,
+                    expected: padded_i32,
                 },
             ) {
                 Ok(t) => break t,
@@ -2010,10 +2118,20 @@ impl DirectDev {
                 0,
                 "batch data length must be aligned"
             );
+            let len_i32 = match i32::try_from(w.data.len()) {
+                Ok(v) => v,
+                Err(_) => {
+                    first_err = Some(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "write_batch entry len exceeds i32::MAX",
+                    ));
+                    break;
+                }
+            };
             let entry = opcode::Write::new(
                 types::Fd(self.file.as_raw_fd()),
                 w.data.as_ptr(),
-                w.data.len() as u32,
+                len_i32 as u32,
             )
             .offset(w.offset)
             .build();
@@ -2021,9 +2139,7 @@ impl DirectDev {
             // blocks in wait_for below before this call returns.
             match self.submit_entry(
                 entry,
-                Inflight::WriteBorrowed {
-                    expected: w.data.len() as i32,
-                },
+                Inflight::WriteBorrowed { expected: len_i32 },
             ) {
                 Ok(t) => {
                     tokens.push(t);
@@ -3317,5 +3433,62 @@ mod tests {
         // dropping it on another thread freed it directly instead of pushing
         // onto the lane-local freelist.
         assert_eq!(unsafe { (*pool.free.get()).len() }, 0);
+    }
+
+    #[test]
+    fn aligned_buf_pool_lazily_binds_to_worker_thread_and_recycles() {
+        let pool = AlignedBufPool::new(4096, 4);
+        let pool_worker = Arc::clone(&pool);
+        let recycled = std::thread::spawn(move || {
+            let b1 = pool_worker.acquire(4096);
+            let p1 = b1.as_slice().as_ptr();
+            drop(b1);
+            let b2 = pool_worker.acquire(4096);
+            let p2 = b2.as_slice().as_ptr();
+            drop(b2);
+            p1 == p2
+        })
+        .join()
+        .unwrap();
+        assert!(recycled, "pool moved to lane thread should recycle buffers");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-owning thread")]
+    fn aligned_buf_pool_rejects_cross_thread_acquire() {
+        let pool = AlignedBufPool::new(4096, 4);
+        let _b = pool.acquire(4096);
+        let pool_other = Arc::clone(&pool);
+        let res = std::thread::spawn(move || {
+            let _ = pool_other.acquire(4096);
+        })
+        .join();
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "AlignedOwner::advance out of bounds")]
+    fn aligned_owner_advance_bounds_checked() {
+        let buf = Arc::new(AlignedBuf::zeroed(4096));
+        let mut owner = AlignedOwner::new(buf, 0..16);
+        bytes::Buf::advance(&mut owner, 17);
+    }
+
+    #[test]
+    fn write_result_handles_i32_min_without_overflow() {
+        let err = write_result(i32::MIN, 4096).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn aligned_buf_as_mut_ptr_matches_allocation() {
+        let mut buf = unsafe { AlignedBuf::uninit(4096) };
+        let ptr = buf.as_mut_ptr();
+        assert!(!ptr.is_null());
+        assert_eq!((ptr as usize) % (ALIGN as usize), 0);
+        unsafe { std::ptr::write_bytes(ptr, 0xAB, 4096) };
+        assert!(buf.as_slice().iter().all(|&b| b == 0xAB));
     }
 }

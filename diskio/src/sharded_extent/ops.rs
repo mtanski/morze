@@ -322,10 +322,10 @@ impl LaneExtentStore {
 
     pub(super) fn flush_file_data(&self) -> io::Result<()> {
         if self.dev.attached() {
-            if let Some(&sid) = self.shard_ids.first() {
-                self.shard(sid)?.file.sync_data()?;
-            }
-            Ok(())
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synchronous flush_file_data is unsupported while attached to a lane ring",
+            ))
         } else {
             self.dev.sync()
         }
@@ -333,20 +333,10 @@ impl LaneExtentStore {
 
     fn sync_write_at(&mut self, shard: u16, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.dev.attached() {
-            let sh = self.shard(shard)?;
-            sh.file.write_all_at(data, offset)?;
-            match self.flush_policy {
-                FlushPolicy::Fsync => {
-                    sh.file.sync_data()?;
-                    self.dirty = false;
-                    self.last_sync = std::time::Instant::now();
-                }
-                FlushPolicy::None => {}
-                FlushPolicy::Delayed { .. } | FlushPolicy::Durable { .. } => {
-                    self.dirty = true;
-                }
-            }
-            Ok(())
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synchronous buffered write is unsupported while attached to a lane ring",
+            ))
         } else {
             match self.flush_policy {
                 FlushPolicy::Fsync => {
@@ -366,22 +356,27 @@ impl LaneExtentStore {
         }
     }
 
-    fn sync_read_at(&self, shard: u16, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    fn sync_read_at(&self, _shard: u16, buf: &mut [u8], offset: u64) -> io::Result<()> {
         if self.dev.attached() {
-            self.shard(shard)?.file.read_exact_at(buf, offset)
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "synchronous buffered read is unsupported while attached to a lane ring",
+            ))
         } else {
             self.dev.read_exact_at(buf, offset)
         }
     }
 
-    fn sync_data_for(&mut self, shard: u16) -> io::Result<()> {
+    fn sync_data_for(&mut self, _shard: u16) -> io::Result<()> {
         match self.flush_policy {
             FlushPolicy::Fsync => {
                 if self.dev.attached() {
-                    self.shard(shard)?.file.sync_data()?;
-                } else {
-                    self.dev.sync()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "synchronous sync_data_for is unsupported while attached to a lane ring",
+                    ));
                 }
+                self.dev.sync()?;
                 self.dirty = false;
                 self.last_sync = std::time::Instant::now();
                 Ok(())
