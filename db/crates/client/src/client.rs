@@ -106,6 +106,34 @@ impl std::fmt::Debug for ClientConfig {
     }
 }
 
+impl ClientConfig {
+    /// Creates a new `ClientConfig` with the given anchor addresses and default settings.
+    pub fn new(anchors: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            anchor_addrs: anchors.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the per-request RPC timeout.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum retry attempts for retryable errors.
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Sets the optional authentication token.
+    pub fn with_auth_token(mut self, token: Vec<u8>) -> Self {
+        self.auth_token = Some(token);
+        self
+    }
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
@@ -143,6 +171,11 @@ pub struct MorzeDb {
 impl MorzeDb {
     /// Connects using `TcpTransport` and performs an initial route sync.
     pub fn connect(config: ClientConfig) -> Result<Self, MorzeDbError> {
+        if config.anchor_addrs.is_empty() {
+            return Err(MorzeDbError::InvalidArgument(
+                "anchor_addrs must not be empty".to_string(),
+            ));
+        }
         let transport: Arc<dyn RpcTransport> =
             Arc::new(TcpTransport::new().with_auth_token(config.auth_token.clone()));
         Self::with_transport(config, transport)
@@ -785,6 +818,12 @@ impl MorzeDb {
         }
     }
 
+    /// Requests a graceful drain of all shards hosted by `addr` using a `Duration` timeout.
+    pub fn drain_node_for(&self, addr: &str, timeout: Duration) -> Result<DrainResult, MorzeDbError> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.drain_node(addr, timeout_ms)
+    }
+
     /// Queries the health endpoint of a specific node address.
     pub fn cluster_health(&self, addr: &str) -> Result<ClusterHealth, MorzeDbError> {
         let resp = self
@@ -832,6 +871,17 @@ impl MorzeDb {
                 "unexpected response to TempPin: {other:?}"
             ))),
         }
+    }
+
+    /// Issues a temporary pin lease on `addr` using a `Duration` TTL, returning `expires_at_ms`.
+    pub fn temp_pin_for(
+        &self,
+        addr: &str,
+        target_hash: &[u8],
+        ttl: Duration,
+    ) -> Result<u64, MorzeDbError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.temp_pin(addr, target_hash, ttl_ms)
     }
 
     pub(crate) fn alloc_request_id(&self) -> u64 {
@@ -1120,6 +1170,16 @@ impl<'a> PartitionHandle<'a> {
     }
 
     /// Executes a batch of DML statements atomically in a single RPC round-trip
+    /// with an auto-allocated non-zero idempotency `request_id`.
+    pub fn exec_batch_auto(
+        &self,
+        stmts: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<ExecBatchResult, MorzeDbError> {
+        let request_id = self.db.alloc_request_id();
+        self.exec_batch(stmts, request_id)
+    }
+
+    /// Executes a batch of DML statements atomically in a single RPC round-trip
     /// with idempotent deduplication keyed by `request_id`.
     pub fn exec_batch(
         &self,
@@ -1328,8 +1388,7 @@ impl<'a> PartitionHandle<'a> {
             let mut tx = match self.begin_tx(ttl) {
                 Ok(tx) => tx,
                 Err(err) => {
-                    let retryable =
-                        err.is_retryable() || matches!(err, MorzeDbError::Overloaded(_));
+                    let retryable = err.is_retryable();
                     if !retryable || attempt >= self.db.config.max_retries {
                         return Err(err);
                     }
@@ -1384,11 +1443,8 @@ impl<'a> PartitionHandle<'a> {
                 }
                 Err(err) => {
                     let _ = tx.rollback_with_timeout(self.db.tx_fast_rollback_timeout());
-                    let retryable = err.is_retryable()
-                        || matches!(
-                            err,
-                            MorzeDbError::Overloaded(_) | MorzeDbError::TxExpired(_)
-                        );
+                    let retryable =
+                        err.is_retryable() || matches!(err, MorzeDbError::TxExpired(_));
                     if !retryable || attempt >= self.db.config.max_retries {
                         return Err(err);
                     }

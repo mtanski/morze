@@ -1482,4 +1482,109 @@ fn fsck_cli_validates_flags_and_documents_outbox_barrier() {
         help.contains("--assume-outbox-caught-up"),
         "expected --assume-outbox-caught-up in --help: {help}"
     );
+    assert!(
+        help.contains("--dry-run"),
+        "expected --dry-run in --help: {help}"
+    );
+    assert!(
+        help.contains("Two-pass orphan GC runbook"),
+        "expected two-pass GC runbook in --help: {help}"
+    );
+    assert!(
+        help.contains("MORZEDB_AUTH_TOKEN"),
+        "expected MORZEDB_AUTH_TOKEN in --help: {help}"
+    );
+
+    // --dry-run with --gc-orphans still validates --seen-state requirement.
+    let out = Command::new(bin)
+        .args(["--cnode-peers", "1=127.0.0.1:9001", "--gc-orphans", "--dry-run"])
+        .output()
+        .expect("run morzedb-fsck --dry-run");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--seen-state"),
+        "expected --seen-state error with --dry-run, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fsck_issue_display_is_human_readable() {
+    let cases = vec![
+        (
+            FsckIssue::MissingRootMetaPointer,
+            "missing root metadata pointer",
+        ),
+        (
+            FsckIssue::CorruptRootMeta {
+                err: "bad crc".to_string(),
+            },
+            "bad crc",
+        ),
+        (
+            FsckIssue::OverlappingShards {
+                group_id: 7,
+                shard_a: 1,
+                shard_b: 2,
+            },
+            "overlapping shards in group 7: shard 1 and shard 2",
+        ),
+        (
+            FsckIssue::GapBetweenShards {
+                group_id: 3,
+                expected_low: vec![0xaa],
+                actual_low: vec![0xbb],
+            },
+            "key range gap in group 3: expected low key 0xaa but found 0xbb",
+        ),
+        (
+            FsckIssue::MissingSstChunk {
+                shard_id: 5,
+                sst_id: 9,
+                chunk_id: 0xdead,
+            },
+            "sst_id=9",
+        ),
+        (
+            FsckIssue::OrphanChunk {
+                chunk_id: 0x1234,
+                age_secs: 4200,
+            },
+            "age=4200s",
+        ),
+        (
+            FsckIssue::InvalidBarrierTimestamp { now_ms: u64::MAX },
+            "invalid orphan GC barrier timestamp",
+        ),
+    ];
+    for (issue, expected_substr) in cases {
+        let rendered = issue.to_string();
+        assert!(
+            rendered.contains(expected_substr),
+            "expected '{rendered}' to contain '{expected_substr}'"
+        );
+        assert!(
+            !rendered.contains("FsckIssue::"),
+            "Display output should be human-readable, got: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn fsck_audit_cluster_dry_run_never_deletes_orphans() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(&store).unwrap();
+
+    let orphan_cid = 0xCAFE_0001_u128;
+    let inv = InMemoryChunkInventory::new(vec![(orphan_cid, 9999)]);
+    let report = audit_cluster(&store, &sz, &[], Some(&inv), false, 60);
+    assert_eq!(report.reaped_orphans, 0);
+    assert!(inv.deleted().is_empty());
+    assert!(inv.contains(orphan_cid));
+    assert!(report.issues.iter().any(|i| matches!(
+        i,
+        FsckIssue::OrphanChunk { chunk_id, age_secs } if *chunk_id == orphan_cid && *age_secs == 9999
+    )));
 }

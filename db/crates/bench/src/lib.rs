@@ -69,6 +69,7 @@ pub struct BenchConfig {
     pub anchor_addr: Option<String>,
     pub data_dir: PathBuf,
     pub cleanup_data_dir: bool,
+    pub auth_token: Option<Vec<u8>>,
     pub json: bool,
 }
 
@@ -82,6 +83,7 @@ impl Default for BenchConfig {
             anchor_addr: None,
             data_dir: default_tmpfs_dir(),
             cleanup_data_dir: true,
+            auth_token: None,
             json: false,
         }
     }
@@ -208,7 +210,14 @@ pub fn run_bench(config: BenchConfig) -> Result<BenchReport, String> {
         }
     };
 
-    let result = run_against_anchor(config.workload, config.ops, keys, prefixes, &anchor_addr);
+    let result = run_against_anchor(
+        config.workload,
+        config.ops,
+        keys,
+        prefixes,
+        &anchor_addr,
+        config.auth_token,
+    );
 
     if let Some(mut srv) = server {
         srv.shutdown();
@@ -226,6 +235,7 @@ fn run_against_anchor(
     keys: usize,
     prefixes: usize,
     anchor_addr: &str,
+    auth_token: Option<Vec<u8>>,
 ) -> Result<BenchReport, String> {
     let db = MorzeDb::connect(ClientConfig {
         anchor_addrs: vec![anchor_addr.to_string()],
@@ -233,7 +243,7 @@ fn run_against_anchor(
         max_retries: 8,
         initial_backoff: Duration::from_millis(2),
         max_backoff: Duration::from_millis(50),
-        auth_token: None,
+        auth_token,
     })
     .map_err(|e| format!("failed to connect to {anchor_addr}: {e}"))?;
     db.register_group(DEFAULT_GROUP, DEFAULT_GROUP_ID);

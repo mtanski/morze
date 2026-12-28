@@ -48,6 +48,24 @@ impl ToSql for i16 {
     }
 }
 
+impl ToSql for i8 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Int(i64::from(*self)))
+    }
+}
+
+impl ToSql for u8 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Int(i64::from(*self)))
+    }
+}
+
+impl ToSql for u16 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Int(i64::from(*self)))
+    }
+}
+
 impl ToSql for u32 {
     fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
         Ok(SqlValue::Int(i64::from(*self)))
@@ -66,6 +84,12 @@ impl ToSql for u64 {
 impl ToSql for f64 {
     fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
         Ok(SqlValue::Real(*self))
+    }
+}
+
+impl ToSql for f32 {
+    fn to_sql(&self) -> Result<SqlValue, MorzeDbError> {
+        Ok(SqlValue::Real(f64::from(*self)))
     }
 }
 
@@ -199,6 +223,57 @@ impl FromSql for i16 {
     }
 }
 
+impl FromSql for i8 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Int(v) => i8::try_from(*v).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' value {v} out of range for i8"
+                ))
+            }),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "INT",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for u8 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Int(v) => u8::try_from(*v).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' value {v} out of range for u8"
+                ))
+            }),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "INT",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for u16 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Int(v) => u16::try_from(*v).map_err(|_| {
+                MorzeDbError::InvalidArgument(format!(
+                    "column '{column}' value {v} out of range for u16"
+                ))
+            }),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "INT",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
 impl FromSql for u32 {
     fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
         match value {
@@ -238,6 +313,27 @@ impl FromSql for f64 {
     fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
         match value {
             SqlValue::Real(v) => Ok(*v),
+            other => Err(MorzeDbError::TypeMismatch {
+                column: column.to_string(),
+                expected: "REAL",
+                got: sql_value_type_name(other),
+            }),
+        }
+    }
+}
+
+impl FromSql for f32 {
+    fn from_sql(column: &str, value: &SqlValue) -> Result<Self, MorzeDbError> {
+        match value {
+            SqlValue::Real(v) => {
+                let f = *v as f32;
+                if v.is_finite() && !f.is_finite() {
+                    return Err(MorzeDbError::InvalidArgument(format!(
+                        "column '{column}' value {v} out of range for f32"
+                    )));
+                }
+                Ok(f)
+            }
             other => Err(MorzeDbError::TypeMismatch {
                 column: column.to_string(),
                 expected: "REAL",
@@ -684,5 +780,27 @@ mod tests {
         let c3 = encode_partition_key(&[SqlValue::Int(2), SqlValue::Text("a".to_string())]).unwrap();
         assert!(c1 < c2);
         assert!(c2 < c3);
+    }
+
+    #[test]
+    fn from_sql_f32_rejects_finite_overflow() {
+        assert_eq!(f32::from_sql("c", &SqlValue::Real(1.5)).unwrap(), 1.5_f32);
+        assert_eq!(
+            f32::from_sql("c", &SqlValue::Real(f64::INFINITY)).unwrap(),
+            f32::INFINITY
+        );
+        assert_eq!(
+            f32::from_sql("c", &SqlValue::Real(f64::NEG_INFINITY)).unwrap(),
+            f32::NEG_INFINITY
+        );
+        assert!(f32::from_sql("c", &SqlValue::Real(f64::NAN))
+            .unwrap()
+            .is_nan());
+        for overflow in [f64::MAX, f64::MIN, 1e300, -1e300] {
+            assert!(
+                f32::from_sql("c", &SqlValue::Real(overflow)).is_err(),
+                "expected error for {overflow}"
+            );
+        }
     }
 }

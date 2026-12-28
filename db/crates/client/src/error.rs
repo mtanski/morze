@@ -81,10 +81,10 @@ impl MorzeDbError {
             | MorzeDbError::NotOwner { .. }
             | MorzeDbError::LeaseLost(_)
             | MorzeDbError::ShardSplitting(_)
+            | MorzeDbError::Overloaded(_)
             | MorzeDbError::Timeout(_) => true,
             MorzeDbError::Io(err) => is_transient_io(err),
             MorzeDbError::TxExpired(_)
-            | MorzeDbError::Overloaded(_)
             | MorzeDbError::InvalidArgument(_)
             | MorzeDbError::SqlError { .. }
             | MorzeDbError::TypeMismatch { .. }

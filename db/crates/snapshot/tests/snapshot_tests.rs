@@ -401,7 +401,7 @@ fn split_reader_from_shard_reconciles_l0_overwrites_and_tombstones() {
         .expect("capture l0 snapshot");
     let shard = snap.shard(1).expect("shard 1");
 
-    let rows = SplitReader::from_shard(shard, CF_DATA, &store)
+    let rows = SplitReader::from_shard(shard, CF_DATA)
         .collect_all(&store)
         .expect("collect merged shard");
     assert_eq!(
@@ -657,7 +657,7 @@ fn plan_shard_splits_and_batched_reader_reconcile_multi_level_overwrites_and_tom
     assert_eq!(shard_splits[0].snode_hint, "127.0.0.1:9701");
 
     let shard = snap.shard(shard_splits[0].shard_id).expect("shard 1");
-    let rows = SplitReader::from_shard(shard, CF_DATA, &store)
+    let rows = SplitReader::from_shard(shard, CF_DATA)
         .collect_all(&store)
         .expect("collect batched reconciled rows");
     let actual: BTreeMap<Vec<u8>, Vec<u8>> = rows.iter().cloned().collect();

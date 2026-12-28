@@ -9,8 +9,82 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use morzedb_client::{AnchorPeer, ClientConfig, MorzeDb};
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{Context, Editor, Helper};
+
+const SLASH_COMMANDS: &[&str] = &[
+    "\\help",
+    "\\h",
+    "\\?",
+    "\\quit",
+    "\\q",
+    "\\mode",
+    "\\x",
+    "\\timing",
+    "\\i",
+    "\\groups",
+    "\\tables",
+    "\\schema",
+    "\\shards",
+    "\\use",
+    "\\shard",
+    "\\scan",
+    "\\skipscan",
+    "\\explain",
+    "\\split",
+    "\\compact",
+    "\\health",
+    "\\stats",
+    "\\metrics",
+    "\\outbox",
+    "\\fsck",
+];
+
+struct SlashCompleter;
+
+impl Completer for SlashCompleter {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let prefix = &line[..pos];
+        if !prefix.starts_with('\\') || prefix.contains(char::is_whitespace) {
+            return Ok((pos, Vec::new()));
+        }
+        let matches = SLASH_COMMANDS
+            .iter()
+            .filter(|cmd| cmd.starts_with(prefix))
+            .map(|cmd| Pair {
+                display: (*cmd).to_string(),
+                replacement: (*cmd).to_string(),
+            })
+            .collect();
+        Ok((0, matches))
+    }
+}
+
+impl Hinter for SlashCompleter {
+    type Hint = String;
+}
+
+impl Highlighter for SlashCompleter {}
+
+impl Validator for SlashCompleter {}
+
+impl Helper for SlashCompleter {}
+
+fn cluster_history_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".morzedb_history"))
+}
 
 use crate::backend::{
     format_result_with_options, CliBackend, ClusterBackend, LocalBackend, OutputMode,
@@ -94,8 +168,9 @@ OPTIONS:
     -c <sql>                 Execute SQL statement(s) and exit
     -f <file.sql>            Execute SQL statements from file and exit
     --mode table|json|csv    Output format mode (default: table)
+    --json                   Alias for --mode json
     --timeout-ms <ms>        RPC request timeout in milliseconds
-    --auth-token <token>     Authentication token for cluster RPCs
+    --auth-token <token>     Auth token (prefer MORZEDB_AUTH_TOKEN env var over argv)
     --timing                 Print execution time after each command
     -h, --help               Show this help message
 "
@@ -181,6 +256,12 @@ where
             }
             "--mode" => {
                 cfg.mode = OutputMode::from_str(&take_val("--mode")?)?;
+            }
+            "--json" => {
+                if inline_val.is_some() {
+                    return Err("--json does not accept a value".to_string());
+                }
+                cfg.mode = OutputMode::Json;
             }
             "--timeout-ms" => {
                 let raw = take_val("--timeout-ms")?;
@@ -373,7 +454,8 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
             return exec_sql_and_print(&mut backend, &content, cfg.mode, cfg.timing);
         }
 
-        return run_repl(&mut backend, cfg.mode, cfg.timing, None);
+        let history_path = cluster_history_path();
+        return run_repl(&mut backend, cfg.mode, cfg.timing, history_path.as_deref());
     }
 
     if let Some(addr_list) = cfg.anchor_addr {
@@ -427,7 +509,8 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
             return exec_sql_and_print(&mut backend, &content, cfg.mode, cfg.timing);
         }
 
-        return run_repl(&mut backend, cfg.mode, cfg.timing, None);
+        let history_path = cluster_history_path();
+        return run_repl(&mut backend, cfg.mode, cfg.timing, history_path.as_deref());
     }
 
     let data_dir = cfg
@@ -488,8 +571,9 @@ pub fn run_repl(
     let mut expanded = false;
 
     if io::stdin().is_terminal() {
-        let mut editor =
-            DefaultEditor::new().map_err(|e| format!("failed to initialize line editor: {e}"))?;
+        let mut editor = Editor::<SlashCompleter, DefaultHistory>::new()
+            .map_err(|e| format!("failed to initialize line editor: {e}"))?;
+        editor.set_helper(Some(SlashCompleter));
         if let Some(path) = history_path {
             let _ = editor.load_history(path);
         }
@@ -502,7 +586,9 @@ pub fn run_repl(
             };
             match editor.readline(prompt) {
                 Ok(line) => {
-                    let _ = editor.add_history_entry(&line);
+                    if !line.trim().is_empty() {
+                        let _ = editor.add_history_entry(&line);
+                    }
                     match handle_repl_line(
                         backend,
                         &mut sql_buf,

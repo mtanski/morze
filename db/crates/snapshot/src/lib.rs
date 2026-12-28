@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use morze_lsm::{CursorStep, LsmConfig, LsmEngine, LsmError, LsmManifest, SstMeta};
+use morze_lsm::{CursorStep, LsmConfig, LsmEngine, LsmError, LsmManifest, ManifestError, SstMeta};
 use morzedb_mdnode::{ClusterMetaStore, ShardZero, TempPinTable, MAX_TEMP_PIN_ENTRIES};
 use thiserror::Error;
 
@@ -28,7 +28,8 @@ pub enum SnapshotError {
     CorruptManifestChunk {
         shard_id: u64,
         chunk_id: u128,
-        err: String,
+        #[source]
+        err: ManifestError,
     },
     /// Pinning snapshot chunks in [`TempPinTable`] failed (e.g. table full of live pins).
     #[error("pin failed: {0}")]
@@ -42,16 +43,10 @@ pub enum SnapshotError {
     },
     /// An [`LsmEngine`] / [`LsmCursor`](morze_lsm::LsmCursor) operation failed.
     #[error("lsm error: {0}")]
-    Lsm(String),
+    Lsm(#[from] LsmError),
     /// Cursor exceeded the reload safety cap while reading an SST chunk.
     #[error("exceeded max reload steps ({MAX_RELOAD_STEPS}) reading chunk {chunk_id:#x}")]
     TooManyReloads { chunk_id: u128 },
-}
-
-impl From<LsmError> for SnapshotError {
-    fn from(err: LsmError) -> Self {
-        Self::Lsm(err.to_string())
-    }
 }
 
 /// Frozen metadata view of a single active shard captured at snapshot time.
@@ -71,6 +66,7 @@ pub struct SnapshotShard {
 /// Every manifest chunk and referenced SST chunk is pinned in [`TempPinTable`] at capture
 /// time so compaction and orphan GC cannot delete them until [`Self::release`] is called
 /// (or the pin TTL expires).
+#[must_use = "SnapshotHandle holds chunk pins; call release() when done"]
 #[derive(Debug)]
 pub struct SnapshotHandle {
     pub group_id: u64,
@@ -122,7 +118,7 @@ impl SnapshotHandle {
                     SnapshotError::CorruptManifestChunk {
                         shard_id: rec.shard_id,
                         chunk_id: rec.manifest_chunk_id,
-                        err: e.to_string(),
+                        err: e,
                     }
                 })?;
                 unique_chunks.insert(rec.manifest_chunk_id);
@@ -344,11 +340,7 @@ impl SplitReader {
     /// Construct a streaming reader mounting all SSTs of `cf_id` from `shard`'s
     /// immutable manifest into a single [`LsmEngine`], so L0 newest-first
     /// overwrites and tombstones reconcile accurately without resurrecting deleted keys.
-    pub fn from_shard(
-        shard: &SnapshotShard,
-        cf_id: u32,
-        _store: &dyn ClusterMetaStore,
-    ) -> Self {
+    pub fn from_shard(shard: &SnapshotShard, cf_id: u32) -> Self {
         let cfg = LsmConfig::default();
         let src_levels = shard.manifest.cf_levels(cf_id);
         let num_levels = src_levels

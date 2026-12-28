@@ -270,8 +270,7 @@ impl LocalTablet {
         let next_chunk_id = self.alloc_chunk_id();
         let result = self
             .lsm
-            .build_compaction_cf(cf_id, &job, &inputs, next_chunk_id)
-            .map_err(|e| SqlError::Lsm(e.to_string()))?;
+            .build_compaction_cf(cf_id, &job, &inputs, next_chunk_id)?;
         let mut stored_chunks = BTreeSet::new();
         for (meta, bytes) in &result.new_ssts {
             let cid = meta.chunk_id_128();
@@ -492,11 +491,7 @@ impl LocalTablet {
         split_key: &[u8],
     ) -> Result<(LocalTablet, LocalTablet, Vec<u128>), SqlError> {
         self.flush_all()?;
-        let split = self
-            .lsm
-            .manifest()
-            .split_manifest(split_key)
-            .map_err(|e| SqlError::Lsm(e.to_string()))?;
+        let split = self.lsm.manifest().split_manifest(split_key)?;
 
         let mut shared_chunk_ids = Vec::new();
         {
@@ -612,7 +607,7 @@ impl LocalTablet {
                             }
                         }
                     }
-                    let quoted_name = quote_ident(&dt.name);
+                    let quoted_name = crate::quote_ident(&dt.name);
                     let drop_sql = if dt.if_exists {
                         format!("DROP TABLE IF EXISTS {quoted_name}")
                     } else {
@@ -695,7 +690,7 @@ impl LocalTablet {
                         )));
                     }
                     let db = self.ensure_sql_db()?;
-                    let quoted_name = quote_ident(&tt.name);
+                    let quoted_name = crate::quote_ident(&tt.name);
                     db.execute(&format!("DELETE FROM {quoted_name}"))
                         .map_err(|e| SqlError::Engine(e.to_string()))?;
                     results.push(ExecResult::DroppedChunks(dropped_chunks));
@@ -795,10 +790,6 @@ impl LocalTablet {
         *guard = guard.saturating_add(1);
         id
     }
-}
-
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn value_to_query_cell(value: Value) -> QueryCell {

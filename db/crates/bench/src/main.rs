@@ -17,6 +17,7 @@ fn print_usage() {
            --prefixes <N>      Number of distinct prefixes for scan workloads (default: 16)\n\
            --anchor <ADDR>     Connect to an existing mdnode anchor address instead of in-process server\n\
            --data-dir <PATH>   Data directory for in-process server (default: temp dir)\n\
+           --auth-token <TOK>  Auth token for cluster RPCs (prefer MORZEDB_AUTH_TOKEN env var)\n\
            --json              Emit metrics as JSON\n\
            -h, --help          Show this help message"
     );
@@ -77,11 +78,24 @@ where
                 cfg.data_dir = PathBuf::from(val);
                 cfg.cleanup_data_dir = false;
             }
+            "--auth-token" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --auth-token".to_string())?;
+                cfg.auth_token = Some(val.into_bytes());
+            }
             "--json" => {
                 cfg.json = true;
             }
             other => {
                 return Err(format!("unknown argument '{other}'"));
+            }
+        }
+    }
+    if cfg.auth_token.is_none() {
+        if let Ok(tok) = std::env::var("MORZEDB_AUTH_TOKEN") {
+            if !tok.is_empty() {
+                cfg.auth_token = Some(tok.into_bytes());
             }
         }
     }

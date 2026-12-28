@@ -574,6 +574,17 @@ impl RealClusterStore {
         cluster_uuid: u128,
         peers: Vec<AnchorPeer>,
     ) -> Result<Self, String> {
+        Self::connect_with_auth(tenant_id, pool_id, cluster_uuid, peers, None)
+    }
+
+    /// Connect to a `cnode` cluster with an optional anchor authentication token.
+    pub fn connect_with_auth(
+        tenant_id: String,
+        pool_id: PoolId,
+        cluster_uuid: u128,
+        peers: Vec<AnchorPeer>,
+        auth_token: Option<String>,
+    ) -> Result<Self, String> {
         crate::config::validate_tenant_id(&tenant_id)
             .map_err(|e| format!("RealClusterStore::connect: {e}"))?;
         if pool_id == 0 {
@@ -603,7 +614,7 @@ impl RealClusterStore {
         let anchor = Anchor {
             cluster_uuid,
             peers,
-            auth_token: None,
+            auth_token,
         };
         let cnode = CnodeClient::from_peers(addrs).map_err(|e| e.to_string())?;
         Ok(Self {

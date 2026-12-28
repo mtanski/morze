@@ -202,6 +202,7 @@ fn error_retryable_classification_and_rpc_mapping() {
         MorzeDbError::ShardSplitting("in progress".to_string()),
         MorzeDbError::Timeout("deadline".to_string()),
         MorzeDbError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+        MorzeDbError::Overloaded("busy".to_string()),
         MorzeDbError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe")),
     ];
     for err in &retryable {
@@ -210,7 +211,6 @@ fn error_retryable_classification_and_rpc_mapping() {
 
     let non_retryable = [
         MorzeDbError::TxExpired("expired".to_string()),
-        MorzeDbError::Overloaded("busy".to_string()),
         MorzeDbError::InvalidArgument("bad".to_string()),
         MorzeDbError::SqlError {
             message: "syntax".to_string(),
@@ -250,7 +250,7 @@ fn error_retryable_classification_and_rpc_mapping() {
         owner_addr: String::new(),
     });
     assert!(matches!(overloaded, MorzeDbError::Overloaded(_)));
-    assert!(!overloaded.is_retryable());
+    assert!(overloaded.is_retryable());
 }
 
 #[test]
@@ -327,4 +327,76 @@ fn client_config_debug_redacts_auth_token() {
     let cfg_none = morzedb_client::ClientConfig::default();
     let rendered_none = format!("{cfg_none:?}");
     assert!(rendered_none.contains("auth_token: None"), "got: {rendered_none}");
+}
+
+#[test]
+fn connect_rejects_empty_anchor_addrs() {
+    let cfg = morzedb_client::ClientConfig::new(Vec::<&str>::new());
+    let err = morzedb_client::MorzeDb::connect(cfg)
+        .err()
+        .expect("empty anchor_addrs must fail");
+    assert!(matches!(err, MorzeDbError::InvalidArgument(_)));
+    assert!(err.to_string().contains("anchor_addrs"), "got: {err}");
+}
+
+#[test]
+fn client_config_new_builder_sets_fields() {
+    let cfg = morzedb_client::ClientConfig::new(["127.0.0.1:9000", "127.0.0.1:9001"])
+        .with_request_timeout(std::time::Duration::from_secs(5))
+        .with_max_retries(3)
+        .with_auth_token(b"tok".to_vec());
+    assert_eq!(cfg.anchor_addrs, vec!["127.0.0.1:9000", "127.0.0.1:9001"]);
+    assert_eq!(cfg.request_timeout, std::time::Duration::from_secs(5));
+    assert_eq!(cfg.max_retries, 3);
+    assert_eq!(cfg.auth_token, Some(b"tok".to_vec()));
+}
+
+#[test]
+fn i8_u8_u16_f32_to_sql_and_from_sql_roundtrip_and_errors() {
+    let p = params![i8::MIN, u8::MAX, u16::MAX, 2.5_f32, "hi", &b"xy"[..]];
+    assert_eq!(p[0], SqlValue::Int(i64::from(i8::MIN)));
+    assert_eq!(p[1], SqlValue::Int(i64::from(u8::MAX)));
+    assert_eq!(p[2], SqlValue::Int(i64::from(u16::MAX)));
+    assert_eq!(p[3], SqlValue::Real(2.5_f64));
+    assert_eq!(p[4], SqlValue::Text("hi".to_string()));
+    assert_eq!(p[5], SqlValue::Blob(b"xy".to_vec()));
+
+    assert_eq!(i8::from_sql("c", &SqlValue::Int(i64::from(i8::MIN))).unwrap(), i8::MIN);
+    assert_eq!(i8::from_sql("c", &SqlValue::Int(i64::from(i8::MAX))).unwrap(), i8::MAX);
+    assert!(matches!(
+        i8::from_sql("c", &SqlValue::Int(128)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        i8::from_sql("c", &SqlValue::Text("nope".to_string())),
+        Err(MorzeDbError::TypeMismatch { expected: "INT", .. })
+    ));
+
+    assert_eq!(u8::from_sql("c", &SqlValue::Int(0)).unwrap(), 0);
+    assert_eq!(u8::from_sql("c", &SqlValue::Int(255)).unwrap(), 255);
+    assert!(matches!(
+        u8::from_sql("c", &SqlValue::Int(-1)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        u8::from_sql("c", &SqlValue::Int(256)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+
+    assert_eq!(u16::from_sql("c", &SqlValue::Int(0)).unwrap(), 0);
+    assert_eq!(u16::from_sql("c", &SqlValue::Int(65535)).unwrap(), 65535);
+    assert!(matches!(
+        u16::from_sql("c", &SqlValue::Int(-1)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        u16::from_sql("c", &SqlValue::Int(65536)),
+        Err(MorzeDbError::InvalidArgument(_))
+    ));
+
+    assert_eq!(f32::from_sql("c", &SqlValue::Real(2.5)).unwrap(), 2.5_f32);
+    assert!(matches!(
+        f32::from_sql("c", &SqlValue::Int(1)),
+        Err(MorzeDbError::TypeMismatch { expected: "REAL", .. })
+    ));
 }

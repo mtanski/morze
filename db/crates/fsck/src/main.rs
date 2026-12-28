@@ -22,9 +22,11 @@ struct CliArgs {
     cnode_peers: Vec<AnchorPeer>,
     node_ids: Vec<u64>,
     gc_orphans: bool,
+    dry_run: bool,
     assume_outbox_caught_up: bool,
     seen_state: Option<PathBuf>,
     min_age_secs: u64,
+    auth_token: Option<String>,
     json: bool,
 }
 
@@ -37,9 +39,11 @@ impl Default for CliArgs {
             cnode_peers: Vec::new(),
             node_ids: Vec::new(),
             gc_orphans: false,
+            dry_run: false,
             assume_outbox_caught_up: false,
             seen_state: None,
             min_age_secs: 3600,
+            auth_token: None,
             json: false,
         }
     }
@@ -263,8 +267,17 @@ fn parse_args() -> Result<CliArgs, String> {
             "--gc-orphans" => {
                 cfg.gc_orphans = true;
             }
+            "--dry-run" => {
+                cfg.dry_run = true;
+            }
             "--assume-outbox-caught-up" => {
                 cfg.assume_outbox_caught_up = true;
+            }
+            "--auth-token" => {
+                cfg.auth_token = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for flag '--auth-token'".to_string())?,
+                );
             }
             "--node-id" => {
                 let raw = args
@@ -299,11 +312,44 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--node-id ID[,ID...]] [--gc-orphans --seen-state PATH [--assume-outbox-caught-up]] [--min-age-secs N] [--json]"
+                    "usage: morzedb-fsck --cnode-peers [ID=]A,[ID=]B [--tenant-id T] [--pool-id P] [--cluster-uuid U] [--node-id ID[,ID...]] [--gc-orphans --seen-state PATH [--dry-run] [--assume-outbox-caught-up]] [--min-age-secs N] [--auth-token TOK] [--json]\n\
+                     \n\
+                     Options:\n\
+                       --cnode-peers [ID=]A,...   Cluster anchor peer addresses (required)\n\
+                       --tenant-id T              Tenant ID to audit (default: default)\n\
+                       --pool-id P                Storage pool ID (default: 1)\n\
+                       --cluster-uuid U           Expected cluster UUID (decimal or 0x hex)\n\
+                       --node-id ID[,ID...]       Additional mdnode IDs whose temp pins to load\n\
+                       --gc-orphans               Reap unreferenced orphan chunks older than --min-age-secs\n\
+                       --dry-run                  Prevent any chunk deletions (report what would be reaped)\n\
+                       --seen-state PATH          Persistent first-seen timestamp file for orphan GC\n\
+                       --assume-outbox-caught-up  Assert all global outbox consumers are caught up\n\
+                       --min-age-secs N           Minimum observed orphan age before reaping (default: 3600)\n\
+                       --auth-token TOK           Auth token (prefer MORZEDB_AUTH_TOKEN env var over argv)\n\
+                       --json                     Emit report as JSON\n\
+                     \n\
+                     Two-pass orphan GC runbook:\n\
+                       Pass 1 (seed first-seen ages, no deletions):\n\
+                         morzedb-fsck --cnode-peers <PEERS> --gc-orphans --dry-run --seen-state /var/lib/morzedb/fsck-seen.json\n\
+                       Wait at least --min-age-secs (default 3600s), then review Pass 2 dry-run:\n\
+                         morzedb-fsck --cnode-peers <PEERS> --gc-orphans --dry-run --seen-state /var/lib/morzedb/fsck-seen.json --assume-outbox-caught-up\n\
+                       Reap once satisfied (remove --dry-run):\n\
+                         morzedb-fsck --cnode-peers <PEERS> --gc-orphans --seen-state /var/lib/morzedb/fsck-seen.json --assume-outbox-caught-up\n\
+                     \n\
+                     WARNING: --assume-outbox-caught-up bypasses the global outbox barrier check.\n\
+                     Only pass it after confirming every cross-shard outbox consumer has caught up;\n\
+                     otherwise in-flight referenced chunks could be permanently deleted."
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+    if cfg.auth_token.is_none() {
+        if let Ok(tok) = std::env::var("MORZEDB_AUTH_TOKEN") {
+            if !tok.is_empty() {
+                cfg.auth_token = Some(tok);
+            }
         }
     }
     Ok(cfg)
@@ -339,11 +385,12 @@ fn main() -> ExitCode {
     }
 
     let tenant_id = cfg.tenant_id.clone();
-    let store = match RealClusterStore::connect(
+    let store = match RealClusterStore::connect_with_auth(
         cfg.tenant_id,
         cfg.pool_id,
         cfg.cluster_uuid,
         cfg.cnode_peers,
+        cfg.auth_token.clone(),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -382,6 +429,79 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let barrier = OutboxBarrier::new(cfg.assume_outbox_caught_up, current_unix_ms());
+        if cfg.dry_run {
+            let report = audit_cluster(&store, &shard_zero, &[], Some(&inv), false, cfg.min_age_secs);
+            let has_metadata_error = report.issues.iter().any(|i| {
+                matches!(
+                    i,
+                    morzedb_fsck::FsckIssue::MissingRootMetaPointer
+                        | morzedb_fsck::FsckIssue::CorruptRootMeta { .. }
+                        | morzedb_fsck::FsckIssue::MissingManifestChunk { .. }
+                        | morzedb_fsck::FsckIssue::CorruptManifestChunk { .. }
+                        | morzedb_fsck::FsckIssue::WatermarkRegression { .. }
+                )
+            });
+            let would_reap = if has_metadata_error || barrier.now_ms == u64::MAX {
+                0usize
+            } else {
+                report
+                    .issues
+                    .iter()
+                    .filter(|i| match i {
+                        morzedb_fsck::FsckIssue::OrphanChunk { chunk_id, age_secs } => {
+                            *age_secs >= cfg.min_age_secs
+                                && pin_table.can_gc_target(
+                                    &chunk_id.to_le_bytes(),
+                                    shard_zero.shared_ref_count(*chunk_id),
+                                    barrier.now_ms,
+                                    barrier.global_outbox_caught_up,
+                                )
+                        }
+                        _ => false,
+                    })
+                    .count()
+            };
+            if cfg.json {
+                match serde_json::to_value(&report) {
+                    Ok(mut val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("dry_run".to_string(), serde_json::Value::Bool(true));
+                            obj.insert(
+                                "would_reap".to_string(),
+                                serde_json::Value::Number((would_reap as u64).into()),
+                            );
+                        }
+                        match serde_json::to_string_pretty(&val) {
+                            Ok(text) => println!("{text}"),
+                            Err(e) => {
+                                eprintln!("morzedb-fsck: failed to serialize report: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("morzedb-fsck: failed to serialize report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "checked_shards={} checked_ssts={} reaped_orphans=0 would_reap={} dry_run=true issues={}",
+                    report.checked_shards,
+                    report.checked_ssts,
+                    would_reap,
+                    report.issues.len()
+                );
+                for issue in &report.issues {
+                    println!("  - {issue}");
+                }
+            }
+            return if report.is_clean() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
         gc_orphans_with_barrier(
             &store,
             &shard_zero,
@@ -412,7 +532,7 @@ fn main() -> ExitCode {
             report.issues.len()
         );
         for issue in &report.issues {
-            println!("  - {issue:?}");
+            println!("  - {issue}");
         }
     }
 

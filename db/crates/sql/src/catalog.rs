@@ -599,8 +599,7 @@ fn count_encoded_key_cols_with_specs(key: &[u8], specs: &[KeySpec]) -> Result<us
     let mut cols = 0usize;
     while pos < key.len() {
         let spec = specs.get(cols).copied().unwrap_or_default();
-        let len = encoded_key_prefix_len_with_specs(&key[pos..], 1, &[spec])
-            .map_err(|e| SqlError::Key(format!("invalid split key encoding: {e}")))?;
+        let len = encoded_key_prefix_len_with_specs(&key[pos..], 1, &[spec])?;
         if len == 0 {
             return Err(SqlError::Key(
                 "split key decoding made zero progress".to_string(),
@@ -691,8 +690,7 @@ pub fn validate_split_key_for_group(
         let mut pos = 0usize;
         let mut part_cols_parsed = 0usize;
         while pos < body.len() && part_cols_parsed < table.partition_cols.len() {
-            let len = encoded_key_prefix_len_with_specs(&body[pos..], 1, &[KeySpec::asc()])
-                .map_err(|e| SqlError::Key(format!("invalid split key encoding: {e}")))?;
+            let len = encoded_key_prefix_len_with_specs(&body[pos..], 1, &[KeySpec::asc()])?;
             if len == 0 {
                 return Err(SqlError::Key(
                     "split key decoding made zero progress".to_string(),

@@ -110,11 +110,11 @@ pub trait CliBackend {
     }
 
     fn use_route(&mut self, _group: &str, _key: &str) -> Result<CliResult, String> {
-        Err("\\use is only supported in cluster mode (--anchor)".to_string())
+        Err("\\use is only supported in cluster mode (--anchor or --cnode-anchor)".to_string())
     }
 
     fn use_shard(&mut self, _shard_id: u64) -> Result<CliResult, String> {
-        Err("\\shard is only supported in cluster mode (--anchor)".to_string())
+        Err("\\shard is only supported in cluster mode (--anchor or --cnode-anchor)".to_string())
     }
 
     fn scan_range(
@@ -124,7 +124,7 @@ pub trait CliBackend {
         _hi: &str,
         _limit: u32,
     ) -> Result<CliResult, String> {
-        Err("\\scan is only supported in cluster mode (--anchor)".to_string())
+        Err("\\scan is only supported in cluster mode (--anchor or --cnode-anchor)".to_string())
     }
 
     fn scan_range_cf(
@@ -145,7 +145,7 @@ pub trait CliBackend {
         _start: &str,
         _limit: u32,
     ) -> Result<CliResult, String> {
-        Err("\\skipscan is only supported in cluster mode (--anchor)".to_string())
+        Err("\\skipscan is only supported in cluster mode (--anchor or --cnode-anchor)".to_string())
     }
 
     fn skip_scan_cf(
@@ -160,7 +160,9 @@ pub trait CliBackend {
     }
 
     fn health(&self) -> Result<CliResult, String> {
-        Ok(CliResult::Message("local mode: ok".to_string()))
+        Ok(CliResult::Message(
+            "not applicable in --local mode".to_string(),
+        ))
     }
 
     fn stats(&self) -> Result<CliResult, String> {
@@ -169,12 +171,14 @@ pub trait CliBackend {
 
     fn outbox(&self, _shard_id: Option<u64>) -> Result<CliResult, String> {
         Ok(CliResult::Message(
-            "local mode: no cross-shard outbox entries".to_string(),
+            "not applicable in --local mode".to_string(),
         ))
     }
 
     fn fsck(&self) -> Result<CliResult, String> {
-        Ok(CliResult::Message("fsck: ok".to_string()))
+        Ok(CliResult::Message(
+            "not applicable in --local mode".to_string(),
+        ))
     }
 }
 

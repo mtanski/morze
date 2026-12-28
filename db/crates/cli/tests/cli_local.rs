@@ -561,3 +561,37 @@ CREATE TABLE tenants (tenant_id INT, name TEXT, PRIMARY KEY ((tenant_id))) IN TA
     assert!(stdout.contains("shards"), "got:\n{stdout}");
     assert!(stdout.contains("sst_count"), "got:\n{stdout}");
 }
+
+#[test]
+fn json_flag_alias_and_local_mode_messages() {
+    let cfg = morzedb_cli::repl::parse_args(["--json"]).unwrap();
+    assert_eq!(cfg.mode, morzedb_cli::backend::OutputMode::Json);
+
+    let err = morzedb_cli::repl::parse_args(["--json=true"]).unwrap_err();
+    assert!(err.contains("does not accept a value"), "got: {err}");
+
+    let dir = TempDir::new("json_alias");
+    let local = dir.path.to_str().unwrap();
+
+    let out = run_cli(&["--local", local, "--json", "-c", "SELECT 1 AS n;"]);
+    assert!(
+        out.status.success(),
+        "--json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).expect("valid json");
+    assert_eq!(parsed[0]["n"], 1);
+
+    let out_msgs = run_cli_stdin(&["--local", local], "\\health\n\\outbox\n\\scan g a b\n\\q\n");
+    let stdout = String::from_utf8_lossy(&out_msgs.stdout);
+    let stderr = String::from_utf8_lossy(&out_msgs.stderr);
+    assert!(
+        stdout.contains("not applicable in --local mode"),
+        "expected not applicable message, got stdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("--cnode-anchor"),
+        "expected --cnode-anchor hint, got stderr:\n{stderr}"
+    );
+}

@@ -392,7 +392,7 @@ fn retry_refreshes_route_and_preserves_request_id() {
 }
 
 #[test]
-fn overloaded_surfaces_without_retry() {
+fn overloaded_retries_and_succeeds() {
     let cluster = MockCluster::new(vec![route(1, 1, b"", b"", 1, "n1:9000", 1)], 1);
     *cluster.exec_failures.lock().unwrap() =
         vec![rpc_err(ErrorCode::Overloaded, "busy", 0, 0, "")];
@@ -401,18 +401,16 @@ fn overloaded_surfaces_without_retry() {
         .unwrap();
     db.register_group("users", 1);
 
-    let err = db
-        .partition("users", b"k1")
+    db.partition("users", b"k1")
         .exec("INSERT INTO users VALUES (1)", params![])
-        .unwrap_err();
-    assert!(matches!(err, MorzeDbError::Overloaded(_)));
+        .expect("Overloaded should be retried and succeed");
 
     let exec_count = cluster
         .recorded_calls()
         .iter()
         .filter(|(_, r)| matches!(r, RpcRequest::Exec { .. }))
         .count();
-    assert_eq!(exec_count, 1);
+    assert_eq!(exec_count, 2);
 }
 
 #[test]

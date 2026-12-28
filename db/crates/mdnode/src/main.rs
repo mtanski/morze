@@ -144,6 +144,11 @@ fn parse_args() -> Result<CliOptions, String> {
                     .parse()
                     .map_err(|e| format!("invalid --lease-ttl-ms: {e}"))?;
             }
+            "--failover-poll-ms" => {
+                cfg.failover_poll_ms = val()?
+                    .parse()
+                    .map_err(|e| format!("invalid --failover-poll-ms: {e}"))?;
+            }
             "--max-open-shards" => {
                 cfg.max_open_shards = Some(
                     val()?
@@ -216,7 +221,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 println!(
                     "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
                      [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
-                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
+                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--failover-poll-ms MS] [--max-open-shards N] \
                      [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
                      [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS] \
                      [--nvme-cache-path DIR] [--nvme-cache-max-bytes N] \
@@ -227,7 +232,7 @@ fn parse_args() -> Result<CliOptions, String> {
                 println!(
                     "usage: mdnode [--config PATH] [--id N] [--tenant-id ID] [--pool-id N] \
                      [--cluster-uuid U128] [--bind ADDR] [--cnode-anchor PATH] [--cnode-peers A,B] \
-                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--max-open-shards N] \
+                     [--data-dir PATH] [--lanes N] [--lease-ttl-ms MS] [--failover-poll-ms MS] [--max-open-shards N] \
                      [--split-threshold-bytes N] [--metrics-bind ADDR] [--metrics-per-lane] \
                      [--log-level LEVEL] [--log-file PATH] [--slow-query-ms MS] \
                      [--nvme-cache-path DIR] [--nvme-cache-max-bytes N] \
@@ -304,6 +309,9 @@ fn main() {
             }
         }
     } else if cfg.cnode_peers.is_empty() {
+        eprintln!(
+            "WARNING: mdnode starting in standalone IN-MEMORY mode (no --cnode-anchor or --cnode-peers); metadata is NOT durable and will be lost on exit!"
+        );
         let store = Arc::new(InMemoryClusterStore::new());
         MdnodeServer::start_with_store_and_options(cfg, store, LaneAuth::default(), runtime_opts)
     } else {

@@ -68,9 +68,9 @@ _MDNODE_TEST_DEPS = [
         "chaos_and_cleanup",
         "e2e_cluster_and_sim",
         "mdnode_tests",
-        "phase4_features",
-        "phase_b4_meta_and_cluster",
-        "phase_c_runtime_and_bg",
+        "meta_and_cluster",
+        "runtime_and_bg",
+        "sql_features_and_ddl",
     ]
 ]
 

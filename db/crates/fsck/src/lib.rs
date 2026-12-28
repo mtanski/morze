@@ -84,6 +84,120 @@ pub enum FsckIssue {
     InvalidBarrierTimestamp { now_ms: u64 },
 }
 
+fn format_key_preview(key: &[u8]) -> String {
+    if key.is_empty() {
+        return "<empty>".to_string();
+    }
+    let mut out = String::with_capacity(key.len() * 2 + 2);
+    out.push_str("0x");
+    for b in key.iter().take(32) {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    if key.len() > 32 {
+        out.push_str("...");
+    }
+    out
+}
+
+impl std::fmt::Display for FsckIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FsckIssue::MissingRootMetaPointer => {
+                write!(f, "missing root metadata pointer in cluster store")
+            }
+            FsckIssue::CorruptRootMeta { err } => {
+                write!(f, "corrupt root metadata: {err}")
+            }
+            FsckIssue::OverlappingShards {
+                group_id,
+                shard_a,
+                shard_b,
+            } => write!(
+                f,
+                "overlapping shards in group {group_id}: shard {shard_a} and shard {shard_b}"
+            ),
+            FsckIssue::GapBetweenShards {
+                group_id,
+                expected_low,
+                actual_low,
+            } => write!(
+                f,
+                "key range gap in group {group_id}: expected low key {} but found {}",
+                format_key_preview(expected_low),
+                format_key_preview(actual_low)
+            ),
+            FsckIssue::ShardRangeGap {
+                group_id,
+                boundary,
+                shard_id,
+                actual_key,
+            } => write!(
+                f,
+                "uncovered {boundary} boundary in group {group_id} at shard {shard_id} (key {})",
+                format_key_preview(actual_key)
+            ),
+            FsckIssue::MissingManifestChunk { shard_id, chunk_id } => write!(
+                f,
+                "missing manifest chunk {chunk_id:#034x} for shard {shard_id}"
+            ),
+            FsckIssue::CorruptManifestChunk {
+                shard_id,
+                chunk_id,
+                err,
+            } => write!(
+                f,
+                "corrupt manifest chunk {chunk_id:#034x} for shard {shard_id}: {err}"
+            ),
+            FsckIssue::MissingSstChunk {
+                shard_id,
+                sst_id,
+                chunk_id,
+            } => write!(
+                f,
+                "missing SST chunk {chunk_id:#034x} (sst_id={sst_id}) referenced by shard {shard_id}"
+            ),
+            FsckIssue::SstReadError {
+                shard_id,
+                sst_id,
+                chunk_id,
+                err,
+            } => write!(
+                f,
+                "failed to read SST chunk {chunk_id:#034x} (sst_id={sst_id}) for shard {shard_id}: {err}"
+            ),
+            FsckIssue::SharedRefCountMismatch {
+                chunk_id,
+                recorded,
+                actual,
+            } => write!(
+                f,
+                "shared SST refcount mismatch for chunk {chunk_id:#034x}: recorded={recorded}, actual={actual}"
+            ),
+            FsckIssue::WatermarkRegression {
+                source_shard_id,
+                watermark,
+                max_committed_seq,
+            } => write!(
+                f,
+                "outbox watermark regression for source shard {source_shard_id}: watermark={watermark} > max_committed_seq={max_committed_seq}"
+            ),
+            FsckIssue::OrphanChunk { chunk_id, age_secs } => write!(
+                f,
+                "orphan chunk {chunk_id:#034x} (age={age_secs}s)"
+            ),
+            FsckIssue::DeleteChunkError { chunk_id, err } => write!(
+                f,
+                "failed to delete orphan chunk {chunk_id:#034x}: {err}"
+            ),
+            FsckIssue::InvalidBarrierTimestamp { now_ms } => write!(
+                f,
+                "invalid orphan GC barrier timestamp: {now_ms}"
+            ),
+        }
+    }
+}
+
 /// Summary returned by [`audit_cluster`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FsckReport {
