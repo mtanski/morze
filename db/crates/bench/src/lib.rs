@@ -60,7 +60,7 @@ impl FromStr for Workload {
 }
 
 /// Configuration for a single benchmark run.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BenchConfig {
     pub workload: Workload,
     pub ops: usize,
@@ -71,6 +71,25 @@ pub struct BenchConfig {
     pub cleanup_data_dir: bool,
     pub auth_token: Option<Vec<u8>>,
     pub json: bool,
+}
+
+impl fmt::Debug for BenchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BenchConfig")
+            .field("workload", &self.workload)
+            .field("ops", &self.ops)
+            .field("keys", &self.keys)
+            .field("prefixes", &self.prefixes)
+            .field("anchor_addr", &self.anchor_addr)
+            .field("data_dir", &self.data_dir)
+            .field("cleanup_data_dir", &self.cleanup_data_dir)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("json", &self.json)
+            .finish()
+    }
 }
 
 impl Default for BenchConfig {
@@ -243,15 +262,15 @@ fn run_against_anchor(
         max_retries: 8,
         initial_backoff: Duration::from_millis(2),
         max_backoff: Duration::from_millis(50),
-        auth_token,
+        auth_token: auth_token.clone(),
     })
     .map_err(|e| format!("failed to connect to {anchor_addr}: {e}"))?;
     db.register_group(DEFAULT_GROUP, DEFAULT_GROUP_ID);
 
     match workload {
         Workload::OltpKv => run_oltp_kv(&db, ops, keys),
-        Workload::RangeScan => run_range_scan(&db, anchor_addr, ops, keys, prefixes),
-        Workload::SkipScan => run_skip_scan(&db, anchor_addr, ops, keys, prefixes),
+        Workload::RangeScan => run_range_scan(&db, anchor_addr, auth_token, ops, keys, prefixes),
+        Workload::SkipScan => run_skip_scan(&db, anchor_addr, auth_token, ops, keys, prefixes),
         Workload::SplitUnderLoad => run_split_under_load(&db, ops, keys),
     }
 }
@@ -352,8 +371,13 @@ fn run_oltp_kv(db: &MorzeDb, ops: usize, keys: usize) -> Result<BenchReport, Str
     ))
 }
 
-fn seed_kv_entries(anchor_addr: &str, keys: usize, prefixes: usize) -> Result<(), String> {
-    let transport = TcpTransport::new();
+fn seed_kv_entries(
+    anchor_addr: &str,
+    auth_token: Option<Vec<u8>>,
+    keys: usize,
+    prefixes: usize,
+) -> Result<(), String> {
+    let transport = TcpTransport::new().with_auth_token(auth_token);
     let timeout = Duration::from_secs(10);
     let mut seq: u64 = 1;
     let mut batch = Vec::with_capacity(SEED_CHUNK_SIZE);
@@ -404,11 +428,12 @@ fn flush_seed_batch(
 fn run_range_scan(
     db: &MorzeDb,
     anchor_addr: &str,
+    auth_token: Option<Vec<u8>>,
     ops: usize,
     keys: usize,
     prefixes: usize,
 ) -> Result<BenchReport, String> {
-    seed_kv_entries(anchor_addr, keys, prefixes)?;
+    seed_kv_entries(anchor_addr, auth_token, keys, prefixes)?;
 
     let mut latencies_us = Vec::with_capacity(ops);
     let mut ops_completed: u64 = 0;
@@ -468,11 +493,12 @@ fn run_range_scan(
 fn run_skip_scan(
     db: &MorzeDb,
     anchor_addr: &str,
+    auth_token: Option<Vec<u8>>,
     ops: usize,
     keys: usize,
     prefixes: usize,
 ) -> Result<BenchReport, String> {
-    seed_kv_entries(anchor_addr, keys, prefixes)?;
+    seed_kv_entries(anchor_addr, auth_token, keys, prefixes)?;
 
     let mut latencies_us = Vec::with_capacity(ops);
     let mut ops_completed: u64 = 0;
@@ -689,5 +715,21 @@ fn finalize_report(
         failed,
         stale_epoch_retries,
         overloaded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_config_debug_redacts_auth_token() {
+        let cfg = BenchConfig {
+            auth_token: Some(b"super-secret-token".to_vec()),
+            ..BenchConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("super-secret-token"));
     }
 }

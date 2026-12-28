@@ -747,10 +747,14 @@ impl CliBackend for LocalBackend {
                 .unwrap_or(sql.trim());
             match stmt {
                 MorzeStmt::Sql(ref s) if is_query_sql(s) => {
+                    let is_dml_returning = is_dml_returning_sql(s);
                     let (cols, cell_rows) = self
                         .tablet
                         .query_table_cells(s)
                         .map_err(|e| e.to_string())?;
+                    if is_dml_returning {
+                        self.record_committed_or_buffered(raw_sql)?;
+                    }
                     let mut str_rows = Vec::with_capacity(cell_rows.len());
                     let mut typed_rows = Vec::with_capacity(cell_rows.len());
                     for row in cell_rows {
@@ -1718,14 +1722,22 @@ impl CliBackend for ClusterBackend<'_> {
     fn health(&self) -> Result<CliResult, String> {
         let mut rows = Vec::with_capacity(self.anchor_addrs.len());
         for addr in &self.anchor_addrs {
-            let h = self.db.cluster_health(addr).map_err(|e| e.to_string())?;
-            rows.push(vec![
-                addr.clone(),
-                h.node_id.to_string(),
-                h.shard_count.to_string(),
-                h.uptime_ms.to_string(),
-                h.status,
-            ]);
+            match self.db.cluster_health(addr) {
+                Ok(h) => rows.push(vec![
+                    addr.clone(),
+                    h.node_id.to_string(),
+                    h.shard_count.to_string(),
+                    h.uptime_ms.to_string(),
+                    h.status,
+                ]),
+                Err(e) => rows.push(vec![
+                    addr.clone(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    format!("error: {e}"),
+                ]),
+            }
         }
         Ok(CliResult::Rows(QueryTable::new(
             vec![
@@ -1745,19 +1757,35 @@ impl CliBackend for ClusterBackend<'_> {
         let table_groups = self.db.router().table_groups().len();
         let mut rows = Vec::with_capacity(self.anchor_addrs.len());
         for addr in &self.anchor_addrs {
-            let h = self.db.cluster_health(addr).map_err(|e| e.to_string())?;
-            let overloaded = h.status.to_ascii_lowercase().contains("overload");
-            rows.push(vec![
-                addr.clone(),
-                h.node_id.to_string(),
-                h.shard_count.to_string(),
-                h.uptime_ms.to_string(),
-                route_epoch.to_string(),
-                cached_shards.to_string(),
-                table_groups.to_string(),
-                if overloaded { "true" } else { "false" }.to_string(),
-                h.status,
-            ]);
+            match self.db.cluster_health(addr) {
+                Ok(h) => {
+                    let overloaded = h.status.to_ascii_lowercase().contains("overload");
+                    rows.push(vec![
+                        addr.clone(),
+                        h.node_id.to_string(),
+                        h.shard_count.to_string(),
+                        h.uptime_ms.to_string(),
+                        route_epoch.to_string(),
+                        cached_shards.to_string(),
+                        table_groups.to_string(),
+                        if overloaded { "true" } else { "false" }.to_string(),
+                        h.status,
+                    ]);
+                }
+                Err(e) => {
+                    rows.push(vec![
+                        addr.clone(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        "-".to_string(),
+                        route_epoch.to_string(),
+                        cached_shards.to_string(),
+                        table_groups.to_string(),
+                        "-".to_string(),
+                        format!("error: {e}"),
+                    ]);
+                }
+            }
         }
         Ok(CliResult::Rows(QueryTable::new(
             vec![
@@ -2061,6 +2089,7 @@ fn strip_sql_literals_and_comments(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut in_single = false;
+    let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -2091,8 +2120,20 @@ fn strip_sql_literals_and_comments(sql: &str) -> String {
             }
             continue;
         }
+        if in_double {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                } else {
+                    in_double = false;
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
         match ch {
             '\'' => in_single = true,
+            '"' => in_double = true,
             '-' if chars.peek() == Some(&'-') => {
                 let _ = chars.next();
                 in_line_comment = true;
@@ -2109,6 +2150,33 @@ fn strip_sql_literals_and_comments(sql: &str) -> String {
     out
 }
 
+fn is_dml_returning_sql(sql: &str) -> bool {
+    let stripped = strip_leading_comments(sql);
+    let first_kw = stripped.split_whitespace().next().unwrap_or("");
+    if first_kw.eq_ignore_ascii_case("SELECT")
+        || first_kw.eq_ignore_ascii_case("PRAGMA")
+        || first_kw.eq_ignore_ascii_case("EXPLAIN")
+    {
+        return false;
+    }
+    let cleaned = strip_sql_literals_and_comments(stripped);
+    let has_returning = cleaned
+        .split_whitespace()
+        .any(|tok| tok.trim_end_matches(';').eq_ignore_ascii_case("RETURNING"));
+    if !has_returning {
+        return false;
+    }
+    if first_kw.eq_ignore_ascii_case("WITH") {
+        return cleaned.split_whitespace().any(|tok| {
+            let t = tok.trim_end_matches(';');
+            t.eq_ignore_ascii_case("INSERT")
+                || t.eq_ignore_ascii_case("UPDATE")
+                || t.eq_ignore_ascii_case("DELETE")
+        });
+    }
+    true
+}
+
 fn is_query_sql(sql: &str) -> bool {
     let stripped = strip_leading_comments(sql);
     let first_kw = stripped.split_whitespace().next().unwrap_or("");
@@ -2119,11 +2187,7 @@ fn is_query_sql(sql: &str) -> bool {
     {
         return true;
     }
-    // DML statements with a RETURNING clause yield rows.
-    let cleaned = strip_sql_literals_and_comments(stripped);
-    cleaned
-        .split_whitespace()
-        .any(|tok| tok.trim_end_matches(';').eq_ignore_ascii_case("RETURNING"))
+    is_dml_returning_sql(stripped)
 }
 
 fn first_keywords(sql: &str) -> Vec<String> {
@@ -2382,5 +2446,47 @@ mod tests {
         assert!(!is_query_sql(
             "INSERT INTO t VALUES (1) /* returning */;"
         ));
+        assert!(!is_query_sql(
+            "INSERT INTO t (\"returning\") VALUES (1);"
+        ));
+        assert!(!is_dml_returning_sql("SELECT * FROM t"));
+        assert!(is_dml_returning_sql(
+            "INSERT INTO t(id) VALUES (1) RETURNING id;"
+        ));
+    }
+
+    #[test]
+    fn local_backend_persists_dml_returning_in_wal() {
+        let dir = std::env::temp_dir().join(format!(
+            "morzedb-cli-returning-wal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut backend = LocalBackend::open(&dir).expect("open local");
+            backend
+                .execute_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")
+                .expect("create table");
+            let res = backend
+                .execute_sql("INSERT INTO items (id, name) VALUES (1, 'alpha') RETURNING id, name;")
+                .expect("insert returning");
+            assert!(matches!(&res[0], CliResult::Rows(t) if t.rows.len() == 1));
+        }
+        {
+            let mut backend = LocalBackend::open(&dir).expect("reopen local");
+            let res = backend
+                .execute_sql("SELECT id, name FROM items WHERE id = 1;")
+                .expect("select after reopen");
+            match &res[0] {
+                CliResult::Rows(t) => {
+                    assert_eq!(t.rows, vec![vec!["1".to_string(), "alpha".to_string()]]);
+                }
+                other => panic!("expected rows, got {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

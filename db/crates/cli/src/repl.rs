@@ -414,25 +414,18 @@ pub fn run_cli(cfg: CliConfig) -> Result<(), String> {
                 "failed to discover/connect via cnode anchor(s) '{raw_peers}' for tenant '{tenant_id}': {e}"
             )
         })?;
-        let anchors: Vec<String> = db
-            .list_shards(None)
-            .ok()
-            .map(|routes| {
-                routes
-                    .into_iter()
-                    .map(|r| r.owner_addr)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let initial_route = db.list_shards(None).ok().and_then(|routes| {
-            routes
-                .iter()
-                .find(|r| r.low_key.is_empty())
-                .cloned()
-                .or_else(|| routes.into_iter().next())
-        });
+        let routes = db.list_shards(None).unwrap_or_default();
+        let anchors: Vec<String> = routes
+            .iter()
+            .map(|r| r.owner_addr.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let initial_route = routes
+            .iter()
+            .find(|r| r.low_key.is_empty())
+            .cloned()
+            .or_else(|| routes.into_iter().next());
         let active_group = initial_route
             .as_ref()
             .map(|r| r.group_id.to_string())

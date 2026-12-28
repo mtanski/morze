@@ -349,8 +349,8 @@ impl MorzeDb {
             config,
             transport,
             router,
-            next_request_id: AtomicU64::new(1),
-            jitter_state: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
+            next_request_id: AtomicU64::new(crate::initial_request_id_seed()),
+            jitter_state: AtomicU64::new(crate::initial_request_id_seed()),
         };
         if !db.config.anchor_addrs.is_empty() {
             db.router.refresh()?;
@@ -885,7 +885,12 @@ impl MorzeDb {
     }
 
     pub(crate) fn alloc_request_id(&self) -> u64 {
-        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+        loop {
+            let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
     }
 
     /// Capped timeout for best-effort rollback RPCs on failed transaction steps
@@ -1008,11 +1013,26 @@ impl MorzeDb {
             .saturating_mul(factor)
             .min(self.config.max_backoff);
 
-        let mut x = self.jitter_state.load(Ordering::Relaxed);
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.jitter_state.store(x, Ordering::Relaxed);
+        let mut state = self.jitter_state.load(Ordering::Relaxed);
+        let x = loop {
+            let mut next = if state == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                state
+            };
+            next ^= next << 13;
+            next ^= next >> 7;
+            next ^= next << 17;
+            match self.jitter_state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => state = actual,
+            }
+        };
 
         let base_nanos = base.as_nanos() as u64;
         let half = base_nanos / 2;
@@ -2007,5 +2027,54 @@ fn min_upper_bound(a: &[u8], b: &[u8]) -> Vec<u8> {
         (true, false) => b.to_vec(),
         (false, true) => a.to_vec(),
         (false, false) => a.min(b).to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::MorzeDbError;
+    use morzedb_proto::{RpcRequest, RpcResponse};
+
+    struct NoopTransport;
+
+    impl RpcTransport for NoopTransport {
+        fn call(
+            &self,
+            _addr: &str,
+            _req: &RpcRequest,
+            _timeout: Duration,
+        ) -> Result<RpcResponse, MorzeDbError> {
+            Err(MorzeDbError::Cluster("noop".to_string()))
+        }
+    }
+
+    #[test]
+    fn request_id_seed_and_atomic_jitter_are_nonzero_and_thread_safe() {
+        let cfg = ClientConfig::default();
+        let db1 = MorzeDb::with_transport(cfg.clone(), Arc::new(NoopTransport)).unwrap();
+        let db2 = MorzeDb::with_transport(cfg, Arc::new(NoopTransport)).unwrap();
+        let r1 = db1.alloc_request_id();
+        let r2 = db2.alloc_request_id();
+        assert_ne!(r1, 0);
+        assert_ne!(r2, 0);
+        assert_ne!(r1, r2);
+
+        thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        for i in 0..32 {
+                            let d = db1.backoff_delay(i % 4);
+                            assert!(d <= db1.config.max_backoff);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_ne!(db1.jitter_state.load(Ordering::Relaxed), 0);
     }
 }
