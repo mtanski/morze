@@ -522,3 +522,262 @@ fn dedupe_ring_byte_cap_and_ddl_replay() {
         })
     );
 }
+
+#[test]
+fn query_and_outbox_apply_reject_locked_shard_without_wiping_tx() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, _sz, _bg_rx) = make_lane(store);
+    assert!(matches!(
+        lane.handle_request(RpcRequest::Ddl {
+            group_name: "g_lock".to_string(),
+            ddl_sql: "CREATE TABLE t_lock (id INTEGER PRIMARY KEY, v TEXT)".to_string(),
+            request_id: 1,
+        }),
+        RpcResponse::Ddl { .. }
+    ));
+    let tx_id = match lane.handle_request(RpcRequest::TxBegin {
+        shard_id: 1,
+        route_epoch: 0,
+        ttl_ms: 5_000,
+    }) {
+        RpcResponse::TxBegin { tx_id, .. } => tx_id,
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+    assert!(matches!(
+        lane.handle_request(RpcRequest::TxStep {
+            shard_id: 1,
+            tx_id,
+            sql: "INSERT INTO t_lock VALUES (1, 'uncommitted')".to_string(),
+            params: Vec::new(),
+            savepoint_op: morzedb_proto::SavepointOp::None,
+        }),
+        RpcResponse::TxStep { .. }
+    ));
+
+    // Concurrent Query must be rejected instead of reading uncommitted writes.
+    match lane.handle_request(RpcRequest::Query {
+        shard_id: 1,
+        route_epoch: 0,
+        sql: "SELECT * FROM t_lock".to_string(),
+        params: Vec::new(),
+        limit: 10,
+        cursor: Vec::new(),
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::Overloaded),
+        other => panic!("expected Overloaded on locked Query, got {other:?}"),
+    }
+
+    // Concurrent OutboxApply must be rejected without wiping the active tx.
+    match lane.handle_request(RpcRequest::OutboxApply {
+        target_shard_id: 1,
+        source_shard_id: 2,
+        entries: vec![OutboxEntry {
+            outbox_seq: 1,
+            op_kind: "inc".to_string(),
+            target_hash: b"k1".to_vec(),
+            delta: 1,
+        }],
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::Overloaded),
+        other => panic!("expected Overloaded on locked OutboxApply, got {other:?}"),
+    }
+
+    // Active tx must still commit cleanly with its staged write intact.
+    assert!(matches!(
+        lane.handle_request(RpcRequest::TxCommit {
+            shard_id: 1,
+            tx_id,
+            request_id: 2,
+        }),
+        RpcResponse::TxCommit { .. }
+    ));
+    match lane.handle_request(RpcRequest::Query {
+        shard_id: 1,
+        route_epoch: 0,
+        sql: "SELECT id, v FROM t_lock".to_string(),
+        params: Vec::new(),
+        limit: 10,
+        cursor: Vec::new(),
+    }) {
+        RpcResponse::Query { rows, .. } => assert_eq!(rows.len(), 1),
+        other => panic!("expected 1 row after commit, got {other:?}"),
+    }
+}
+
+#[test]
+fn exec_batch_and_tx_step_reject_tx_control_and_wrong_shard_preserves_tx() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, sz, _bg_rx) = make_lane(store);
+    sz.ensure_shard(2, 1, 1, "127.0.0.1:9001", 1);
+    assert!(matches!(
+        lane.handle_request(RpcRequest::Ddl {
+            group_name: "g_txctl".to_string(),
+            ddl_sql: "CREATE TABLE t_ctl (id INTEGER PRIMARY KEY)".to_string(),
+            request_id: 10,
+        }),
+        RpcResponse::Ddl { .. }
+    ));
+
+    // ExecBatch rejects explicit transaction control statements.
+    match lane.handle_request(RpcRequest::ExecBatch {
+        shard_id: 1,
+        route_epoch: 0,
+        request_id: 11,
+        statements: vec![morzedb_proto::BatchStmt {
+            sql: "COMMIT;".to_string(),
+            params: Vec::new(),
+        }],
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::SqlError),
+        other => panic!("expected SqlError in ExecBatch, got {other:?}"),
+    }
+
+    let tx_id = match lane.handle_request(RpcRequest::TxBegin {
+        shard_id: 1,
+        route_epoch: 0,
+        ttl_ms: 5_000,
+    }) {
+        RpcResponse::TxBegin { tx_id, .. } => tx_id,
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+
+    // TxStep rejects explicit transaction control statements.
+    match lane.handle_request(RpcRequest::TxStep {
+        shard_id: 1,
+        tx_id,
+        sql: "BEGIN IMMEDIATE;".to_string(),
+        params: Vec::new(),
+        savepoint_op: morzedb_proto::SavepointOp::None,
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::SqlError),
+        other => panic!("expected SqlError in TxStep, got {other:?}"),
+    }
+
+    // Wrong-shard TxStep and TxCommit return InvalidArgument without destroying tx.
+    match lane.handle_request(RpcRequest::TxStep {
+        shard_id: 2,
+        tx_id,
+        sql: "SELECT 1".to_string(),
+        params: Vec::new(),
+        savepoint_op: morzedb_proto::SavepointOp::None,
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
+        other => panic!("expected InvalidArgument on wrong-shard TxStep, got {other:?}"),
+    }
+    match lane.handle_request(RpcRequest::TxCommit {
+        shard_id: 2,
+        tx_id,
+        request_id: 12,
+    }) {
+        RpcResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
+        other => panic!("expected InvalidArgument on wrong-shard TxCommit, got {other:?}"),
+    }
+
+    // Original tx on shard 1 is still alive and commits cleanly.
+    assert!(matches!(
+        lane.handle_request(RpcRequest::TxStep {
+            shard_id: 1,
+            tx_id,
+            sql: "INSERT INTO t_ctl VALUES (42)".to_string(),
+            params: Vec::new(),
+            savepoint_op: morzedb_proto::SavepointOp::None,
+        }),
+        RpcResponse::TxStep { .. }
+    ));
+    assert!(matches!(
+        lane.handle_request(RpcRequest::TxCommit {
+            shard_id: 1,
+            tx_id,
+            request_id: 13,
+        }),
+        RpcResponse::TxCommit { .. }
+    ));
+}
+
+#[test]
+fn split_retry_remains_idempotent_after_parent_eviction() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, sz, _bg_rx) = make_lane(store.clone());
+    {
+        let st = unsafe { lane.get_mut() };
+        st.shard_zero.ensure_shard(1, 1, 1, &st.owner_addr, 1);
+        let mut next_cid = st.next_sst_chunk_id;
+        let shard = st.ensure_shard_open(1, 1).unwrap();
+        shard
+            .db
+            .engine
+            .with_lsm_mut(|lsm| {
+                lsm.put_cf(0, b"a".to_vec(), b"1".to_vec(), 1);
+                lsm.put_cf(0, b"z".to_vec(), b"2".to_vec(), 1);
+                let _ = flush_memtable_to_store(lsm, 0, 1, store.as_ref(), &mut next_cid).unwrap();
+            })
+            .unwrap();
+        st.next_sst_chunk_id = next_cid;
+    }
+
+    let first = lane.handle_request(RpcRequest::Split {
+        shard_id: 1,
+        split_key: b"m".to_vec(),
+        request_id: 555,
+    });
+    assert!(matches!(first, RpcResponse::Split { .. }), "got {first:?}");
+    assert_eq!(sz.get_shard(1).unwrap().state, "split");
+    assert!(
+        !unsafe { lane.get_mut().open_shards.contains(1) },
+        "split parent should be evicted from open_shards"
+    );
+
+    let retry = lane.handle_request(RpcRequest::Split {
+        shard_id: 1,
+        split_key: b"m".to_vec(),
+        request_id: 555,
+    });
+    assert_eq!(retry, first, "split retry must return cached Split response");
+}
+
+#[test]
+fn shard_open_fails_closed_on_missing_manifest_chunk() {
+    let store = Arc::new(FaultyStore::new());
+    let (lane, sz, _bg_rx) = make_lane(store);
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz.update_shard_manifest_fenced(1, 1, 1, 0, 0xDEAD_BEEF_u128, 100)
+        .unwrap();
+
+    let st = unsafe { lane.get_mut() };
+    let err = st
+        .ensure_shard_open(1, 1)
+        .err()
+        .expect("missing manifest chunk must fail closed");
+    assert!(
+        err.contains("DataCorruption"),
+        "expected DataCorruption error, got: {err}"
+    );
+}
+
+#[test]
+fn shard_zero_reload_preserves_dirty_local_state() {
+    let store = InMemoryClusterStore::new();
+    let sz_remote = ShardZero::new();
+    sz_remote.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz_remote.save_snapshot(&store).unwrap();
+
+    let sz_local = ShardZero::load_or_new(&store).unwrap();
+    // Mutate remote to a newer snapshot_gen.
+    sz_remote.ensure_shard(2, 1, 1, "127.0.0.1:9001", 1);
+    sz_remote.save_snapshot(&store).unwrap();
+
+    // Mutate local without persisting (marks dirty = true).
+    let (group, _seq) = sz_local.register_table_group_with_seq("local_grp", "Hash", "CREATE TABLE t (id INT)");
+    assert_eq!(group.group_name, "local_grp");
+
+    // reload_from_store must preserve dirty local state instead of overwriting it.
+    let reloaded = sz_local.reload_from_store(&store).unwrap();
+    assert!(!reloaded, "dirty local ShardZero must not be overwritten");
+    assert!(
+        sz_local
+            .table_groups()
+            .iter()
+            .any(|g| g.group_name == "local_grp"),
+        "local uncommitted table group must be preserved"
+    );
+}

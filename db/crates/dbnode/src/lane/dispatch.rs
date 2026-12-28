@@ -578,41 +578,73 @@ impl LaneInner {
         // 1. Install binary LsmManifest if present.
         let mut checkpoint_lsn = 0u64;
         if manifest_cid != 0 {
-            if let Some(bytes) = self.cluster_store.get_chunk(manifest_cid)? {
-                let manifest = LsmManifest::decode(&bytes)
-                    .map_err(|e| format!("decode shard {shard_id} LsmManifest: {e}"))?;
-                checkpoint_lsn = manifest.wal_checkpoint_lsn;
-                shard.next_lsn = shard.next_lsn.max(checkpoint_lsn.saturating_add(1));
-                shard
-                    .db
-                    .engine
-                    .install_manifest(manifest)
-                    .map_err(|e| e.to_string())?;
-                // Re-attach shared LaneBlockCache after install_manifest replaces LsmEngine.
-                let shared_bc = self.block_cache.clone();
-                let _ = shard
-                    .db
-                    .engine
-                    .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
-            }
+            let bytes = self
+                .cluster_store
+                .get_chunk(manifest_cid)?
+                .ok_or_else(|| {
+                    format!(
+                        "DataCorruption: missing shard {shard_id} LsmManifest chunk {manifest_cid}"
+                    )
+                })?;
+            let manifest = LsmManifest::decode(&bytes)
+                .map_err(|e| format!("decode shard {shard_id} LsmManifest: {e}"))?;
+            checkpoint_lsn = manifest.wal_checkpoint_lsn;
+            shard.next_lsn = shard.next_lsn.max(checkpoint_lsn.saturating_add(1));
+            shard
+                .db
+                .engine
+                .install_manifest(manifest)
+                .map_err(|e| e.to_string())?;
+            // Re-attach shared LaneBlockCache after install_manifest replaces LsmEngine.
+            let shared_bc = self.block_cache.clone();
+            let _ = shard
+                .db
+                .engine
+                .with_lsm_mut_no_bump(|lsm| lsm.set_shared_block_cache(shared_bc));
         }
 
         // 2. Load morze-log manifest and replay all segments with records >= checkpoint_lsn.
         if log_manifest_cid != 0 {
-            if let Some(lm_bytes) = self.cluster_store.get_chunk(log_manifest_cid)? {
-                let log_manifest = decode_log_manifest(&lm_bytes)
-                    .map_err(|e| format!("decode shard {shard_id} LogManifest: {e}"))?;
-                let mut frames: Vec<Vec<u8>> = Vec::new();
-                let mut next_log_lsn = log_manifest.trimmed_lsn.max(1);
-                for seg in &log_manifest.segments {
-                    if let Some(seg_bytes) = self.cluster_store.get_chunk(seg.chunk_id)? {
-                        let (recs, _valid_len) = decode_log_stream(&seg_bytes);
+            let lm_bytes = self
+                .cluster_store
+                .get_chunk(log_manifest_cid)?
+                .ok_or_else(|| {
+                    format!(
+                        "DataCorruption: missing shard {shard_id} LogManifest chunk {log_manifest_cid}"
+                    )
+                })?;
+            let log_manifest = decode_log_manifest(&lm_bytes)
+                .map_err(|e| format!("decode shard {shard_id} LogManifest: {e}"))?;
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut next_log_lsn = log_manifest.trimmed_lsn.max(1);
+            let seg_count = log_manifest.segments.len();
+            for (seg_idx, seg) in log_manifest.segments.iter().enumerate() {
+                let is_tail = seg_idx + 1 == seg_count;
+                match self.cluster_store.get_chunk(seg.chunk_id)? {
+                    Some(seg_bytes) => {
+                        let (recs, valid_len) = decode_log_stream(&seg_bytes);
+                        if (seg.sealed || !is_tail) && valid_len != seg_bytes.len() {
+                            return Err(format!(
+                                "DataCorruption: truncated or corrupt sealed WAL segment {} for shard {shard_id} (valid_len={valid_len}, byte_len={})",
+                                seg.chunk_id,
+                                seg_bytes.len()
+                            ));
+                        }
                         for rec in recs {
                             next_log_lsn = next_log_lsn.max(rec.lsn.saturating_add(1));
                             frames.push(rec.payload);
                         }
                     }
+                    None => {
+                        if seg.byte_len > 0 || seg.end_lsn.is_some() {
+                            return Err(format!(
+                                "DataCorruption: missing shard {shard_id} WAL segment chunk {} (byte_len={}, end_lsn={:?})",
+                                seg.chunk_id, seg.byte_len, seg.end_lsn
+                            ));
+                        }
+                    }
                 }
+            }
                 if !frames.is_empty() {
                     let frame_refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
                     let (summary, dedupe_entries) = shard
@@ -689,7 +721,6 @@ impl LaneInner {
                 shard
                     .wal_sink
                     .restore_manifest(restored_manifest, lm_gen, log_manifest_cid, synced_lsn);
-            }
         }
 
         // 3. Rebuild sqlite_schema, Catalog, watermarks, outbox ring, pins, LSN from SYS_META_CF_ID.

@@ -61,7 +61,7 @@ impl ShardWalInner {
         Ok(lm_chunk_id)
     }
 
-    fn retire_active_segment(&mut self) {
+    fn retire_active_segment(&mut self) -> Result<(), String> {
         if let Some(idx) = self.manifest.segments.iter().rposition(|s| !s.sealed) {
             let cid = self.manifest.segments[idx].chunk_id;
             let best_len = self
@@ -70,19 +70,30 @@ impl ShardWalInner {
                 .ok()
                 .flatten()
                 .unwrap_or(self.manifest.segments[idx].byte_len);
+            let prev_byte_len = self.manifest.segments[idx].byte_len;
+            let prev_sealed = self.manifest.segments[idx].sealed;
+            let prev_offset = self.active_offset;
+            let prev_needs_seal = self.needs_seal;
             self.manifest.segments[idx].byte_len = best_len;
             self.manifest.segments[idx].sealed = true;
             self.active_offset = 0;
             self.needs_seal = false;
-            let _ = self.persist_manifest();
+            if let Err(e) = self.persist_manifest() {
+                self.manifest.segments[idx].byte_len = prev_byte_len;
+                self.manifest.segments[idx].sealed = prev_sealed;
+                self.active_offset = prev_offset;
+                self.needs_seal = prev_needs_seal;
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
     fn ensure_active_segment(&mut self) -> Result<(u128, usize), String> {
         if self.needs_seal {
             if self.seal_active_segment().is_err() {
                 // Force rotation to a new segment without reusing the old offset.
-                self.retire_active_segment();
+                self.retire_active_segment()?;
             } else {
                 self.needs_seal = false;
             }
@@ -92,9 +103,9 @@ impl ShardWalInner {
             return Ok((cid, idx));
         }
         let seg_id = self.manifest.next_seg_id;
-        self.manifest.next_seg_id = self.manifest.next_seg_id.saturating_add(1);
         let log_name = self.log_name();
         let chunk_id = derive_log_chunk_id(self.node_id, self.epoch.max(1), seg_id, &log_name);
+        self.manifest.next_seg_id = seg_id.saturating_add(1);
         self.manifest.segments.push(SegmentMeta {
             seg_id,
             pool_id: self.pool_id,
@@ -104,8 +115,12 @@ impl ShardWalInner {
             byte_len: 0,
             sealed: false,
         });
+        if let Err(e) = self.persist_manifest() {
+            self.manifest.segments.pop();
+            self.manifest.next_seg_id = seg_id;
+            return Err(e);
+        }
         self.active_offset = 0;
-        self.persist_manifest()?;
         Ok((chunk_id, self.manifest.segments.len() - 1))
     }
 
@@ -160,7 +175,9 @@ impl ShardWalInner {
                 self.scratch.clear();
                 // Retire the active segment so subsequent writes never reuse a
                 // potentially dirty or partially written `active_offset`.
-                self.retire_active_segment();
+                if let Err(re) = self.retire_active_segment() {
+                    return Err(format!("{e}; retire_active_segment failed: {re}"));
+                }
                 return Err(e);
             }
         };

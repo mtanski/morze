@@ -318,7 +318,6 @@ pub fn plan_shard_splits(snapshot: &SnapshotHandle, cf_id: u32) -> Vec<ShardSpli
 pub struct SplitReader {
     engine: LsmEngine,
     cf_id: u32,
-    chunk_id: u128,
     resume_key: Option<Vec<u8>>,
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
     finished: bool,
@@ -347,16 +346,12 @@ impl SplitReader {
             .map(|levels| cfg.num_levels.max(levels.len()))
             .unwrap_or(cfg.num_levels);
         let mut manifest = LsmManifest::new(num_levels);
-        let mut first_chunk_id = 0u128;
         if let Some(levels) = src_levels {
             let dst_levels = manifest.cf_levels_mut(cf_id, num_levels);
             for (lvl_idx, level) in levels.iter().enumerate() {
                 for sst in level {
                     if sst.is_empty_effective_range() {
                         continue;
-                    }
-                    if first_chunk_id == 0 {
-                        first_chunk_id = sst.chunk_id_128();
                     }
                     dst_levels[lvl_idx].push(sst.clone());
                 }
@@ -366,7 +361,6 @@ impl SplitReader {
         Self {
             engine,
             cf_id,
-            chunk_id: first_chunk_id,
             resume_key: None,
             buf: VecDeque::new(),
             finished: false,
@@ -382,14 +376,12 @@ impl SplitReader {
         let cfg = LsmConfig::default();
         let num_levels = cfg.num_levels.max(sst.level as usize + 1);
         let mut manifest = LsmManifest::new(num_levels);
-        let chunk_id = sst.chunk_id_128();
         let lvl = sst.level as usize;
         manifest.cf_levels_mut(cf_id, num_levels)[lvl].push(sst);
         let engine = LsmEngine::open(cfg, manifest);
         Self {
             engine,
             cf_id,
-            chunk_id,
             resume_key: None,
             buf: VecDeque::new(),
             finished: false,
@@ -480,9 +472,7 @@ impl SplitReader {
                 Some((is_meta, sst_id, chunk_id, offset, len)) => {
                     reloads += 1;
                     if reloads > MAX_RELOAD_STEPS {
-                        return Err(SnapshotError::TooManyReloads {
-                            chunk_id: self.chunk_id,
-                        });
+                        return Err(SnapshotError::TooManyReloads { chunk_id });
                     }
                     let bytes = store
                         .get_range(chunk_id, offset, len)

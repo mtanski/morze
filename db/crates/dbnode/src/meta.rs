@@ -234,6 +234,8 @@ struct ShardZeroState {
     last_persisted_ptr: Option<[u8; ROOT_POINTER_LEN]>,
     leader_lease_epoch: Option<u64>,
     require_leader_lease: bool,
+    dirty: bool,
+    dirty_gen: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +647,8 @@ fn load_state_from_store(
         last_persisted_ptr: Some(ptr_arr),
         leader_lease_epoch: None,
         require_leader_lease: false,
+        dirty: false,
+        dirty_gen: 0,
     };
     Ok(Some((ptr, state)))
 }
@@ -1006,13 +1010,19 @@ impl ShardZero {
             .persist_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (expected, copy, next_gen, leader_epoch) = {
+        let (expected, copy, next_gen, leader_epoch, saved_dirty_gen) = {
             let st = self.inner.read().expect("shard 0 lock poisoned");
             let expected = st.last_persisted_ptr;
             let next_gen = st.snapshot_gen.saturating_add(1);
             let mut copy = st.clone();
             copy.snapshot_gen = next_gen;
-            (expected, copy, next_gen, st.leader_lease_epoch.unwrap_or(0))
+            (
+                expected,
+                copy,
+                next_gen,
+                st.leader_lease_epoch.unwrap_or(0),
+                st.dirty_gen,
+            )
         };
         let (ptr, manifest_chunk_id) = persist_state(
             &copy,
@@ -1025,6 +1035,9 @@ impl ShardZero {
             let mut st = self.inner.write().expect("shard 0 lock poisoned");
             st.snapshot_gen = st.snapshot_gen.max(next_gen);
             st.last_persisted_ptr = Some(ptr);
+            if st.dirty_gen == saved_dirty_gen {
+                st.dirty = false;
+            }
         }
         Ok(DurableSnapshotProof {
             manifest_chunk_id,
@@ -1056,6 +1069,9 @@ impl ShardZero {
             return Ok(false);
         };
         let mut local = self.inner.write().expect("shard 0 lock poisoned");
+        if local.dirty {
+            return Ok(false);
+        }
         if remote.snapshot_gen > local.snapshot_gen
             || (remote.snapshot_gen == local.snapshot_gen
                 && remote.latest_route_epoch > local.latest_route_epoch)
@@ -1133,6 +1149,8 @@ impl ShardZero {
             ddl_sql: ddl_sql.to_string(),
             applied_at_ms: ts,
         });
+        st.dirty = true;
+        st.dirty_gen = st.dirty_gen.wrapping_add(1);
         (rec, seq)
     }
 
@@ -1549,6 +1567,8 @@ impl ShardZero {
         }
         st.sys_shards.insert(left_shard.shard_id, left_shard);
         st.sys_shards.insert(right_shard.shard_id, right_shard);
+        st.dirty = true;
+        st.dirty_gen = st.dirty_gen.wrapping_add(1);
 
         let ts = now_ms();
         for &cid in shared_ssts {
@@ -1564,6 +1584,136 @@ impl ShardZero {
         self.route_gen.fetch_add(1, Ordering::Release);
 
         Ok(next_epoch)
+    }
+
+    /// Stage a split on a cloned `ShardZeroState`, persist `MZR2` and CAS the root
+    /// pointer FIRST, and commit to in-memory `ShardZero` only on success.
+    ///
+    /// Returns `Ok(Ok(new_route_epoch))` on full commit, `Ok(Err(validation_err))`
+    /// if the split failed local validation (no store write attempted), or
+    /// `Err(persist_err)` if persisting `ShardZero` failed (in-memory state unchanged).
+    pub fn apply_split_and_save(
+        &self,
+        parent_shard_id: u64,
+        split_key: &[u8],
+        mut left_shard: ShardRecord,
+        mut right_shard: ShardRecord,
+        shared_ssts: &[u128],
+        store: &dyn ClusterMetaStore,
+    ) -> Result<Result<u64, String>, String> {
+        if split_key.is_empty() {
+            return Ok(Err(
+                "apply_split rejected: split_key must be non-empty".to_string(),
+            ));
+        }
+        let _persist_guard = self
+            .persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (expected, copy, next_gen, next_epoch, saved_dirty_gen, committed_left, committed_right) = {
+            let st = self.inner.read().expect("shard 0 lock poisoned");
+            let parent = match st.sys_shards.get(&parent_shard_id) {
+                Some(p) => p.clone(),
+                None => {
+                    return Ok(Err(format!("parent shard {parent_shard_id} not found")));
+                }
+            };
+            if parent.state == "split" {
+                return Ok(Err(format!("parent shard {parent_shard_id} already split")));
+            }
+            if split_key <= parent.low_key.as_slice() {
+                return Ok(Err(format!(
+                    "apply_split rejected: split_key must be > parent.low_key for shard {parent_shard_id}"
+                )));
+            }
+            if !parent.high_key.is_empty() && split_key >= parent.high_key.as_slice() {
+                return Ok(Err(format!(
+                    "apply_split rejected: split_key must be < parent.high_key for shard {parent_shard_id}"
+                )));
+            }
+            let expected = st.last_persisted_ptr;
+            let saved_dirty_gen = st.dirty_gen;
+            let next_gen = st.snapshot_gen.saturating_add(1);
+            let mut copy = st.clone();
+            copy.snapshot_gen = next_gen;
+            let next_epoch = copy.latest_route_epoch.saturating_add(1);
+            copy.latest_route_epoch = next_epoch;
+
+            left_shard.low_key = parent.low_key.clone();
+            left_shard.high_key = split_key.to_vec();
+            left_shard.route_epoch = next_epoch;
+            left_shard.state = "active".to_string();
+
+            right_shard.low_key = split_key.to_vec();
+            right_shard.high_key = parent.high_key.clone();
+            right_shard.route_epoch = next_epoch;
+            right_shard.state = "active".to_string();
+
+            if let Some(p) = copy.sys_shards.get_mut(&parent_shard_id) {
+                p.state = "split".to_string();
+                p.route_epoch = next_epoch;
+            }
+            copy.sys_shards
+                .insert(left_shard.shard_id, left_shard.clone());
+            copy.sys_shards
+                .insert(right_shard.shard_id, right_shard.clone());
+            let ts = now_ms();
+            for &cid in shared_ssts {
+                let entry = copy.sys_shared_sst_refs.entry(cid).or_insert(SharedSstRefRecord {
+                    chunk_id: cid,
+                    ref_count: 1,
+                    created_at_ms: ts,
+                });
+                entry.ref_count = entry.ref_count.saturating_add(1);
+            }
+            copy.dirty = false;
+            (
+                expected,
+                copy,
+                next_gen,
+                next_epoch,
+                saved_dirty_gen,
+                left_shard,
+                right_shard,
+            )
+        };
+        let (ptr, _manifest_chunk_id) = persist_state(
+            &copy,
+            self.snapshot_salt,
+            next_gen,
+            expected.as_ref().map(|a| a.as_slice()),
+            store,
+        )?;
+        {
+            let mut st = self.inner.write().expect("shard 0 lock poisoned");
+            // Patch only split-owned fields so concurrent mutations made while
+            // persist_state I/O was in flight are never reverted.
+            if let Some(p) = st.sys_shards.get_mut(&parent_shard_id) {
+                p.state = "split".to_string();
+                p.route_epoch = p.route_epoch.max(next_epoch);
+            }
+            st.sys_shards
+                .insert(committed_left.shard_id, committed_left);
+            st.sys_shards
+                .insert(committed_right.shard_id, committed_right);
+            let ts = now_ms();
+            for &cid in shared_ssts {
+                let entry = st.sys_shared_sst_refs.entry(cid).or_insert(SharedSstRefRecord {
+                    chunk_id: cid,
+                    ref_count: 1,
+                    created_at_ms: ts,
+                });
+                entry.ref_count = entry.ref_count.saturating_add(1);
+            }
+            st.latest_route_epoch = st.latest_route_epoch.max(next_epoch);
+            st.snapshot_gen = st.snapshot_gen.max(next_gen);
+            st.last_persisted_ptr = Some(ptr);
+            if st.dirty_gen == saved_dirty_gen {
+                st.dirty = false;
+            }
+        }
+        self.route_gen.fetch_add(1, Ordering::Release);
+        Ok(Ok(next_epoch))
     }
 
     /// Update a shared SST chunk reference count (`2 -> 1 -> 0`).

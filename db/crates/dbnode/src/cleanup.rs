@@ -247,10 +247,18 @@ pub fn stage_compaction_job(
     }
 
     let out_chunk_id = *next_chunk_id;
-    *next_chunk_id = next_chunk_id.saturating_add(1);
     let result = lsm
         .build_compaction_cf(cf_id, job, &inputs, out_chunk_id)
         .map_err(|e| format!("build_compaction_cf failed: {e}"))?;
+    let max_used = result
+        .new_ssts
+        .iter()
+        .map(|(meta, _)| meta.chunk_id_128())
+        .max()
+        .unwrap_or(out_chunk_id);
+    *next_chunk_id = out_chunk_id
+        .saturating_add((result.new_ssts.len() as u128).max(1))
+        .max(max_used.saturating_add(1));
 
     let mut report = CompactionReport {
         files_compacted: job.input_ssts.len() as u64,
@@ -261,6 +269,15 @@ pub fn stage_compaction_job(
     let mut persisted_new: BTreeSet<u128> = BTreeSet::new();
     for (meta, bytes) in &result.new_ssts {
         let cid = meta.chunk_id_128();
+        if !persisted_new.insert(cid) {
+            for &written in &report.new_chunks {
+                let _ = store.delete_chunk(written);
+            }
+            return Err(format!(
+                "build_compaction_cf produced duplicate output chunk_id {cid} for sst {}",
+                meta.sst_id
+            ));
+        }
         if let Err(e) = store.put_chunk(cid, bytes.clone()) {
             for &written in &report.new_chunks {
                 let _ = store.delete_chunk(written);
@@ -268,9 +285,7 @@ pub fn stage_compaction_job(
             return Err(e);
         }
         report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes.len() as u64);
-        if persisted_new.insert(cid) {
-            report.new_chunks.push(cid);
-        }
+        report.new_chunks.push(cid);
     }
 
     let live_chunks = result.new_manifest.all_live_chunk_ids_128();

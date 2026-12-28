@@ -86,6 +86,12 @@ pub(super) fn handle_exec(
     let prev_ddl_len = shard.ddl_log.len();
     let prev_next_ddl_seq = shard.next_ddl_seq;
     let prev_approx = shard.approx_bytes;
+    let may_mutate_schema = contains_ascii_ci(&sql, b"create")
+        || contains_ascii_ci(&sql, b"alter")
+        || contains_ascii_ci(&sql, b"drop");
+    let prev_dropped_cfs = may_mutate_schema.then(|| shard.uncommitted_dropped_cfs.clone());
+    let prev_uncommitted_ssts = may_mutate_schema.then(|| shard.uncommitted_ssts.clone());
+    let prev_catalog = may_mutate_schema.then(|| shard.catalog.clone());
     let has_outbox = contains_ascii_ci(&sql, b"morze_ref_outbox");
     let tx_seq = base_committed_seq.max(shard.next_lsn);
     let _ = shard.db.engine.set_next_tx_seq(tx_seq);
@@ -131,6 +137,15 @@ pub(super) fn handle_exec(
                 shard.ddl_log.truncate(prev_ddl_len);
                 shard.next_ddl_seq = prev_next_ddl_seq;
                 shard.approx_bytes = prev_approx;
+                if let Some(prev) = prev_dropped_cfs {
+                    shard.uncommitted_dropped_cfs = prev;
+                }
+                if let Some(prev) = prev_uncommitted_ssts {
+                    shard.uncommitted_ssts = prev;
+                }
+                if let Some(prev) = prev_catalog {
+                    shard.catalog = prev;
+                }
                 shard.lock.release();
                 let msg = e.to_string();
                 let code = if msg.contains("wal") || msg.contains("append") || msg.contains("sealed")
@@ -166,6 +181,15 @@ pub(super) fn handle_exec(
             shard.ddl_log.truncate(prev_ddl_len);
             shard.next_ddl_seq = prev_next_ddl_seq;
             shard.approx_bytes = prev_approx;
+            if let Some(prev) = prev_dropped_cfs {
+                shard.uncommitted_dropped_cfs = prev;
+            }
+            if let Some(prev) = prev_uncommitted_ssts {
+                shard.uncommitted_ssts = prev;
+            }
+            if let Some(prev) = prev_catalog {
+                shard.catalog = prev;
+            }
             shard.lock.release();
             (
                 rpc_err(
@@ -270,6 +294,18 @@ pub(super) fn handle_exec_batch(
     let mut has_outbox = false;
 
     for stmt in &statements {
+        if has_top_level_tx_control(&stmt.sql) {
+            let _ = shard.db.execute("ROLLBACK");
+            let _ = shard.db.engine.rollback();
+            shard.lock.release();
+            return rpc_err(
+                ErrorCode::SqlError,
+                "explicit transaction control statements (BEGIN/COMMIT/ROLLBACK/END) are not allowed in ExecBatch",
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
         if contains_ascii_ci(&stmt.sql, b"morze_ref_outbox") {
             has_outbox = true;
         }
@@ -399,6 +435,15 @@ pub(super) fn handle_query(
             )
         }
     };
+    if shard.lock.locked {
+        return rpc_err(
+            ErrorCode::Overloaded,
+            format!("shard {shard_id} locked by active transaction"),
+            rec.route_epoch,
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
     let offset = decode_cursor_offset(&cursor);
     let page_limit = if limit == 0 {
         MAX_ROWS_PER_PAGE
@@ -532,7 +577,19 @@ pub(super) fn handle_tx_step(
                 st.owner_addr.clone(),
             );
         };
-        if tx.shard_id != shard_id || tx.expires_at_ms <= now {
+        if tx.shard_id != shard_id {
+            return rpc_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "transaction {tx_id} belongs to shard {}, not {shard_id}",
+                    tx.shard_id
+                ),
+                st.shard_zero.latest_route_epoch(),
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
+        if tx.expires_at_ms <= now {
             let expired_sid = tx.shard_id;
             st.tx_table.entries.remove(&tx_id);
             if let Some(shard) = st.open_shards.get_mut(expired_sid) {
@@ -640,6 +697,15 @@ pub(super) fn handle_tx_step(
             rows: Vec::new(),
         };
     }
+    if has_top_level_tx_control(trimmed) {
+        return rpc_err(
+            ErrorCode::SqlError,
+            "explicit transaction control statements (BEGIN/COMMIT/ROLLBACK/END) are not allowed in TxStep",
+            st.shard_zero.latest_route_epoch(),
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
 
     let first_kw = trimmed.split_whitespace().next().unwrap_or("");
     if first_kw.eq_ignore_ascii_case("SELECT")
@@ -734,21 +800,39 @@ pub(super) fn handle_tx_commit(
     if let Err(resp) = st.check_lease_valid() {
         return resp;
     }
+    let rec = match st.check_shard_epoch(shard_id, 0, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     if let Some(shard) = st.open_shards.get_mut(shard_id) {
         if let Some(cached) = shard.dedupe.get(request_id) {
             return cached;
+        }
+    }
+    if let Some(tx) = st.tx_table.entries.get(&tx_id) {
+        if tx.shard_id != shard_id {
+            return rpc_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "transaction {tx_id} belongs to shard {}, not {shard_id}",
+                    tx.shard_id
+                ),
+                rec.route_epoch,
+                st.node_id,
+                st.owner_addr.clone(),
+            );
         }
     }
     let Some(tx) = st.tx_table.entries.remove(&tx_id) else {
         return rpc_err(
             ErrorCode::TxExpired,
             format!("transaction {tx_id} not found or expired"),
-            st.shard_zero.latest_route_epoch(),
+            rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
     };
-    if tx.shard_id != shard_id || tx.expires_at_ms <= now_ms() {
+    if tx.expires_at_ms <= now_ms() {
         if let Some(shard) = st.open_shards.get_mut(tx.shard_id) {
             let _ = shard.db.execute("ROLLBACK");
             let _ = shard.db.engine.rollback();
@@ -757,7 +841,7 @@ pub(super) fn handle_tx_commit(
         return rpc_err(
             ErrorCode::TxExpired,
             format!("transaction {tx_id} expired"),
-            st.shard_zero.latest_route_epoch(),
+            rec.route_epoch,
             st.node_id,
             st.owner_addr.clone(),
         );
@@ -817,6 +901,8 @@ pub(super) fn handle_tx_commit(
             let resp = RpcResponse::TxCommit { committed_seq: seq };
             shard.dedupe.insert(request_id, resp.clone());
             st.committed_seq = st.committed_seq.max(next_lsn);
+            lane.apply_pending_reloads();
+            st.maybe_hint_bg(shard_id);
             resp
         }
         Err(e) => {

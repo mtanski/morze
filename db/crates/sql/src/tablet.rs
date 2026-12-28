@@ -272,13 +272,29 @@ impl LocalTablet {
             .lsm
             .build_compaction_cf(cf_id, &job, &inputs, next_chunk_id)?;
         let mut stored_chunks = BTreeSet::new();
+        let mut max_used = next_chunk_id;
+        for (meta, _) in &result.new_ssts {
+            let cid = meta.chunk_id_128();
+            if !stored_chunks.insert(cid) {
+                return Err(SqlError::Lsm(format!(
+                    "compaction produced duplicate output chunk_id {cid} for sst {}",
+                    meta.sst_id
+                )));
+            }
+            max_used = max_used.max(cid);
+        }
+        {
+            let mut guard = self.next_chunk_id.lock().expect("next_chunk_id lock poisoned");
+            let advance = next_chunk_id
+                .saturating_add((result.new_ssts.len() as u128).max(1))
+                .max(max_used.saturating_add(1));
+            *guard = (*guard).max(advance);
+        }
         for (meta, bytes) in &result.new_ssts {
             let cid = meta.chunk_id_128();
-            if stored_chunks.insert(cid) {
-                self.store
-                    .put_chunk(cid, bytes.clone())
-                    .map_err(SqlError::Lsm)?;
-            }
+            self.store
+                .put_chunk(cid, bytes.clone())
+                .map_err(SqlError::Lsm)?;
         }
         self.lsm
             .commit_compaction_cf(cf_id, result.new_manifest, &result.obsolete_ssts);

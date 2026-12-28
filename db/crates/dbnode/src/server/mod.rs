@@ -58,6 +58,8 @@ pub struct ServerRuntimeOptions {
     /// Adaptive busy-poll window in microseconds before parking on `eventfd`.
     /// Defaults to `0` (pure `eventfd` wakeup, ~5-15 us, 0% idle CPU).
     pub idle_poll_time_us: u64,
+    /// Optional auth token forwarded on outbound peer RPCs (e.g. remote outbox delivery).
+    pub auth_token: Option<Vec<u8>>,
     #[cfg(feature = "http-tls")]
     pub http_tls_cert: Option<std::path::PathBuf>,
     #[cfg(feature = "http-tls")]
@@ -458,6 +460,7 @@ impl DbnodeServer {
         let bg_s0 = shard_zero.clone();
         let bg_lease = Arc::clone(&lease_status);
         let bg_pins_chunk_id = temp_pins_chunk_id(&cfg.tenant_id, cfg.node_id);
+        let outbox_auth_token = opts.auth_token.clone().unwrap_or_default();
         let mut bg_logger = lane_loggers.remove(0);
         let lifecycle_logger = lane_loggers.remove(0);
         let initial_temp_pins = load_persisted_pins(bg_raw_store.as_ref(), bg_pins_chunk_id)?;
@@ -486,11 +489,23 @@ impl DbnodeServer {
                 // `dbnode-bg` never blocks on remote TCP I/O.
                 let (outbox_tx, outbox_rx) =
                     mpsc::sync_channel::<(SocketAddr, RpcRequest)>(OUTBOX_SENDER_CAP);
+                let outbox_err_count = Arc::new(AtomicU64::new(0));
+                let outbox_err_log = Arc::clone(&outbox_err_count);
                 let outbox_handle = thread::Builder::new()
                     .name(format!("dbnode-outbox-{bg_node_id}"))
                     .spawn(move || {
                         while let Ok((addr, req)) = outbox_rx.recv() {
-                            let _ = send_framed_request(addr, req, OUTBOX_REMOTE_TIMEOUT);
+                            if let Err(e) = send_framed_request(
+                                addr,
+                                req,
+                                &outbox_auth_token,
+                                OUTBOX_REMOTE_TIMEOUT,
+                            ) {
+                                let n = outbox_err_log.fetch_add(1, Ordering::Relaxed) + 1;
+                                eprintln!(
+                                    "dbnode-outbox: remote delivery to {addr} failed (total={n}): {e}"
+                                );
+                            }
                         }
                     })
                     .ok();

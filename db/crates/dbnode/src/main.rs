@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use morze_auth::{AclRule, Action, PolicyAclAuthorizer, Principal, StaticTokenAuth};
 use morze_cnode_proto::wire::{Anchor, AnchorPeer};
 use morzedb_dbnode::server::ServerRuntimeOptions;
 use morzedb_dbnode::{
@@ -41,7 +42,35 @@ fn install_signal_handlers() {}
 struct CliOptions {
     cfg: DbnodeConfig,
     cnode_anchor: Option<PathBuf>,
+    auth_token: Option<String>,
     runtime_opts: ServerRuntimeOptions,
+}
+
+fn build_lane_auth(tenant_id: &str, auth_token: Option<&str>) -> Result<LaneAuth, String> {
+    let Some(token) = auth_token.filter(|t| !t.is_empty()) else {
+        return Ok(LaneAuth::default());
+    };
+    let mut authn = StaticTokenAuth::new();
+    authn
+        .try_add_token(
+            token.as_bytes().to_vec(),
+            Principal {
+                subject_id: "cluster-token".to_string(),
+                tenant_id: tenant_id.to_string(),
+                roles: vec!["admin".to_string()],
+                expires_at_ms: None,
+            },
+        )
+        .map_err(|e| format!("invalid --auth-token: {e}"))?;
+    let mut authz = PolicyAclAuthorizer::new();
+    authz.add_rule(AclRule::new(
+        "admin",
+        vec![Action::Read, Action::Write, Action::Ddl, Action::Admin],
+    ));
+    Ok(LaneAuth {
+        authenticator: Arc::new(authn),
+        authorizer: Arc::new(authz),
+    })
 }
 
 fn load_anchor(path: &Path) -> Result<Anchor, String> {
@@ -80,6 +109,7 @@ fn parse_args() -> Result<CliOptions, String> {
     }
 
     let mut cnode_anchor: Option<PathBuf> = None;
+    let mut auth_token: Option<String> = None;
     let mut idle_poll_time_us: Option<u64> = None;
     let mut poll_mode: Option<String> = None;
     #[cfg(feature = "http-tls")]
@@ -119,6 +149,12 @@ fn parse_args() -> Result<CliOptions, String> {
             }
             "--cnode-anchor" => {
                 cnode_anchor = Some(PathBuf::from(val()?));
+            }
+            "--auth-token" => {
+                auth_token = Some(val()?);
+            }
+            other_flag if other_flag.starts_with("--auth-token=") => {
+                auth_token = Some(other_flag["--auth-token=".len()..].to_string());
             }
             "--cnode-peers" => {
                 let raw = val()?;
@@ -256,8 +292,16 @@ fn parse_args() -> Result<CliOptions, String> {
     if http_tls_cert.is_some() ^ http_tls_key.is_some() {
         return Err("both --http-tls-cert and --http-tls-key must be provided together".to_string());
     }
+    if auth_token.is_none() {
+        if let Ok(tok) = std::env::var("MORZEDB_AUTH_TOKEN") {
+            if !tok.is_empty() {
+                auth_token = Some(tok);
+            }
+        }
+    }
     let runtime_opts = ServerRuntimeOptions {
         idle_poll_time_us: resolved_idle_poll_us,
+        auth_token: auth_token.clone().map(String::into_bytes),
         #[cfg(feature = "http-tls")]
         http_tls_cert,
         #[cfg(feature = "http-tls")]
@@ -266,6 +310,7 @@ fn parse_args() -> Result<CliOptions, String> {
     Ok(CliOptions {
         cfg,
         cnode_anchor,
+        auth_token,
         runtime_opts,
     })
 }
@@ -280,6 +325,14 @@ fn main() {
     };
     let mut cfg = opts.cfg;
     let runtime_opts = opts.runtime_opts;
+    let auth_token = opts.auth_token;
+    let lane_auth = match build_lane_auth(&cfg.tenant_id, auth_token.as_deref()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("dbnode: {e}");
+            std::process::exit(2);
+        }
+    };
 
     let server = if let Some(anchor_path) = opts.cnode_anchor {
         match load_anchor(&anchor_path) {
@@ -290,11 +343,18 @@ fn main() {
                 let tenant_id = cfg.tenant_id.clone();
                 let pool_id = cfg.pool_id;
                 let cluster_uuid = cfg.cluster_uuid;
-                match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, anchor.peers) {
+                let effective_auth = auth_token.clone().or(anchor.auth_token);
+                match RealClusterStore::connect_with_auth(
+                    tenant_id,
+                    pool_id,
+                    cluster_uuid,
+                    anchor.peers,
+                    effective_auth,
+                ) {
                     Ok(store) => DbnodeServer::start_with_store_and_options(
                         cfg,
                         Arc::new(store),
-                        LaneAuth::default(),
+                        lane_auth,
                         runtime_opts,
                     ),
                     Err(e) => {
@@ -313,7 +373,7 @@ fn main() {
             "WARNING: dbnode starting in standalone IN-MEMORY mode (no --cnode-anchor or --cnode-peers); metadata is NOT durable and will be lost on exit!"
         );
         let store = Arc::new(InMemoryClusterStore::new());
-        DbnodeServer::start_with_store_and_options(cfg, store, LaneAuth::default(), runtime_opts)
+        DbnodeServer::start_with_store_and_options(cfg, store, lane_auth, runtime_opts)
     } else {
         let peers: Vec<AnchorPeer> = cfg
             .cnode_peers
@@ -327,11 +387,17 @@ fn main() {
         let tenant_id = cfg.tenant_id.clone();
         let pool_id = cfg.pool_id;
         let cluster_uuid = cfg.cluster_uuid;
-        match RealClusterStore::connect(tenant_id, pool_id, cluster_uuid, peers) {
+        match RealClusterStore::connect_with_auth(
+            tenant_id,
+            pool_id,
+            cluster_uuid,
+            peers,
+            auth_token,
+        ) {
             Ok(store) => DbnodeServer::start_with_store_and_options(
                 cfg,
                 Arc::new(store),
-                LaneAuth::default(),
+                lane_auth,
                 runtime_opts,
             ),
             Err(e) => {
@@ -359,4 +425,24 @@ fn main() {
         }
     }
     server.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_lane_auth_rejects_oversized_token() {
+        let oversized = "x".repeat(morze_auth::MAX_STATIC_TOKEN_LEN + 1);
+        let err = build_lane_auth("tenant-a", Some(&oversized))
+            .err()
+            .expect("oversized token must be rejected");
+        assert!(err.contains("invalid --auth-token"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_lane_auth_accepts_valid_token() {
+        assert!(build_lane_auth("tenant-a", Some("secret-token")).is_ok());
+        assert!(build_lane_auth("tenant-a", None).is_ok());
+    }
 }

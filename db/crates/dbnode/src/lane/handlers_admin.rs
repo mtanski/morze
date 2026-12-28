@@ -140,16 +140,27 @@ pub(super) fn handle_ddl(
 
     if target_shard_ids.is_empty() {
         let fallback_id = 1u64;
-        let shard_rec = st.shard_zero.ensure_shard(
-            fallback_id,
-            group_rec.group_id,
-            st.node_id,
-            &st.owner_addr,
-            st.lease_status.epoch(),
-        );
-        st.shard_zero
-            .set_owner_lane(fallback_id, st.owner_lane_for(fallback_id));
-        target_shard_ids.push((shard_rec.shard_id, shard_rec.group_id));
+        let can_use_fallback = match st.shard_zero.get_shard(fallback_id) {
+            None => true,
+            Some(existing) => {
+                existing.state != "split"
+                    && existing.group_id == group_rec.group_id
+                    && existing.owner_node_id == st.node_id
+                    && existing.owner_lane == st._lane_idx as u16
+            }
+        };
+        if can_use_fallback {
+            let shard_rec = st.shard_zero.ensure_shard(
+                fallback_id,
+                group_rec.group_id,
+                st.node_id,
+                &st.owner_addr,
+                st.lease_status.epoch(),
+            );
+            st.shard_zero
+                .set_owner_lane(fallback_id, st.owner_lane_for(fallback_id));
+            target_shard_ids.push((shard_rec.shard_id, shard_rec.group_id));
+        }
     }
 
     let max_vm_steps = st.max_vm_steps;
@@ -302,6 +313,15 @@ pub(super) fn handle_ddl(
     if st.open_shards.contains(0) {
         let _ = st.sync_sys_table_groups_on_shard0();
     }
+    if let Err(e) = st.shard_zero.save_snapshot(st.cluster_store.as_ref()) {
+        return rpc_err(
+            ErrorCode::IoError,
+            format!("persist ShardZero after DDL failed: {e}"),
+            st.shard_zero.latest_route_epoch(),
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
     resp
 }
 
@@ -315,6 +335,20 @@ pub(super) fn handle_split(
     st.metrics.inc_counter(M_CTR_SPLITS);
     if let Err(resp) = st.check_lease_valid() {
         return resp;
+    }
+    if request_id != 0 {
+        if let Some((_, cached)) = st
+            .split_dedupe
+            .iter()
+            .find(|((sid, rid), _)| *sid == shard_id && *rid == request_id)
+        {
+            return cached.clone();
+        }
+        if let Some(parent) = st.open_shards.get_mut(shard_id) {
+            if let Some(cached) = parent.dedupe.get(request_id) {
+                return cached;
+            }
+        }
     }
     let parent_rec = match st.check_shard_epoch(shard_id, 0, true) {
         Ok(r) => r,
@@ -543,17 +577,32 @@ pub(super) fn handle_split(
         state: "active".to_string(),
     };
 
-    let new_route_epoch = match st
-        .shard_zero
-        .apply_split(shard_id, &split_key, left_rec, right_rec, &shared_ssts)
-    {
-        Ok(ep) => ep,
-        Err(e) => {
+    let new_route_epoch = match st.shard_zero.apply_split_and_save(
+        shard_id,
+        &split_key,
+        left_rec,
+        right_rec,
+        &shared_ssts,
+        st.cluster_store.as_ref(),
+    ) {
+        Ok(Ok(ep)) => ep,
+        Ok(Err(e)) => {
             let _ = st.cluster_store.delete_chunk(left_cid);
             let _ = st.cluster_store.delete_chunk(right_cid);
             return rpc_err(
                 ErrorCode::InvalidArgument,
                 e,
+                st.shard_zero.latest_route_epoch(),
+                st.node_id,
+                st.owner_addr.clone(),
+            );
+        }
+        Err(e) => {
+            let _ = st.cluster_store.delete_chunk(left_cid);
+            let _ = st.cluster_store.delete_chunk(right_cid);
+            return rpc_err(
+                ErrorCode::IoError,
+                format!("persist ShardZero after Split failed: {e}"),
                 st.shard_zero.latest_route_epoch(),
                 st.node_id,
                 st.owner_addr.clone(),
@@ -585,9 +634,15 @@ pub(super) fn handle_split(
         right_shard_id: right_id,
         route_epoch: new_route_epoch,
     };
-    if let Some(p) = st.open_shards.get_mut(shard_id) {
-        p.dedupe.insert(request_id, resp.clone());
+    if request_id != 0 {
+        let cap = st.dedupe_ring_cap.max(1);
+        while st.split_dedupe.len() >= cap {
+            st.split_dedupe.pop_front();
+        }
+        st.split_dedupe
+            .push_back(((shard_id, request_id), resp.clone()));
     }
+    let _ = st.open_shards.remove(shard_id);
     resp
 }
 
@@ -1064,6 +1119,7 @@ pub(super) fn handle_outbox_apply(
         }
     }
     let base_committed_seq = st.committed_seq;
+    let store = Arc::clone(&st.cluster_store);
     let shard = match st.ensure_shard_open(target_shard_id, rec.group_id) {
         Ok(s) => s,
         Err(e) => {
@@ -1076,6 +1132,15 @@ pub(super) fn handle_outbox_apply(
             )
         }
     };
+    if !shard.lock.try_acquire() {
+        return rpc_err(
+            ErrorCode::Overloaded,
+            format!("shard {target_shard_id} locked by active transaction"),
+            rec.route_epoch,
+            st.node_id,
+            st.owner_addr.clone(),
+        );
+    }
     let mut watermark = shard
         .outbox_watermarks
         .get(&source_shard_id)
@@ -1093,18 +1158,95 @@ pub(super) fn handle_outbox_apply(
         let existing = if let Some(&v) = pending_refcounts.get(&key) {
             v
         } else {
-            shard
-                .db
-                .engine
-                .with_lsm_mut_no_bump(|lsm| lsm.get_cf(0, &key))
-                .ok()
-                .and_then(|g| match g {
-                    LsmGet::Hit(Some(v)) if v.len() >= 8 => {
-                        Some(i64::from_le_bytes(v[..8].try_into().unwrap()))
+            let mut loaded_val: Option<i64> = None;
+            let mut loaded = false;
+            let mut load_err: Option<String> = None;
+            for _step in 0..256 {
+                let get_res = shard
+                    .db
+                    .engine
+                    .with_lsm_mut_no_bump(|lsm| lsm.get_cf(0, &key));
+                match get_res {
+                    Ok(LsmGet::Hit(Some(v))) => {
+                        if v.len() >= 8 {
+                            loaded_val = Some(i64::from_le_bytes(v[..8].try_into().unwrap()));
+                        }
+                        loaded = true;
+                        break;
                     }
-                    _ => None,
-                })
-                .unwrap_or(0)
+                    Ok(LsmGet::Hit(None)) => {
+                        loaded = true;
+                        break;
+                    }
+                    Ok(LsmGet::NeedMeta {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    }) => match store.get_range(chunk_id, offset, len) {
+                        Ok(bytes) => {
+                            if let Err(e) = shard
+                                .db
+                                .engine
+                                .with_lsm_mut_no_bump(|lsm| lsm.on_meta_loaded(sst_id, &bytes))
+                            {
+                                load_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            load_err = Some(e);
+                            break;
+                        }
+                    },
+                    Ok(LsmGet::NeedBlock {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    }) => match store.get_range(chunk_id, offset, len) {
+                        Ok(bytes) => {
+                            if let Err(e) = shard.db.engine.with_lsm_mut_no_bump(|lsm| {
+                                lsm.on_block_loaded(sst_id, offset, &bytes)
+                            }) {
+                                load_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            load_err = Some(e);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        load_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = load_err {
+                let _ = shard.db.engine.rollback();
+                shard.lock.release();
+                return rpc_err(
+                    ErrorCode::IoError,
+                    format!("outbox refcount read failed: {e}"),
+                    rec.route_epoch,
+                    st.node_id,
+                    st.owner_addr.clone(),
+                );
+            }
+            if !loaded {
+                let _ = shard.db.engine.rollback();
+                shard.lock.release();
+                return rpc_err(
+                    ErrorCode::IoError,
+                    "outbox refcount read exceeded reload step limit",
+                    rec.route_epoch,
+                    st.node_id,
+                    st.owner_addr.clone(),
+                );
+            }
+            loaded_val.unwrap_or(0)
         };
         let updated = existing.saturating_add(entry.delta);
         if updated < 0 {
@@ -1118,6 +1260,7 @@ pub(super) fn handle_outbox_apply(
             Ok(v) => v,
             Err(e) => {
                 let _ = shard.db.engine.rollback();
+                shard.lock.release();
                 return rpc_err(
                     ErrorCode::InvalidArgument,
                     e,
@@ -1178,6 +1321,7 @@ pub(super) fn handle_outbox_apply(
         shard.db.engine.set_pending_flags(FLAG_HAS_OUTBOX_ROWS);
         if let Err(e) = shard.db.engine.commit() {
             let _ = shard.db.engine.rollback();
+            shard.lock.release();
             return rpc_err(
                 ErrorCode::IoError,
                 e.to_string(),
@@ -1205,6 +1349,7 @@ pub(super) fn handle_outbox_apply(
     } else {
         let _ = shard.db.engine.rollback();
     }
+    shard.lock.release();
     for _ in 0..committed_frames {
         st.metrics.inc_counter(M_CTR_WAL_COMMITS);
     }

@@ -439,14 +439,20 @@ fn gc_orphans_respects_min_age_and_preserves_live_chunks() {
     );
     assert_eq!(report.reaped_orphans, 1);
     assert_eq!(inv.deleted(), vec![old_orphan]);
-    assert!(report.issues.contains(&FsckIssue::OrphanChunk {
-        chunk_id: young_orphan,
-        age_secs: 100,
-    }));
-    assert!(report.issues.contains(&FsckIssue::OrphanChunk {
-        chunk_id: old_orphan,
-        age_secs: 7200,
-    }));
+    assert!(
+        !report.issues.contains(&FsckIssue::OrphanChunk {
+            chunk_id: young_orphan,
+            age_secs: 100,
+        }),
+        "young orphan below min_age_secs must not be reported as OrphanChunk"
+    );
+    assert!(
+        !report.issues.contains(&FsckIssue::OrphanChunk {
+            chunk_id: old_orphan,
+            age_secs: 7200,
+        }),
+        "cleanly reaped old orphan must not be reported as OrphanChunk"
+    );
 }
 
 #[test]
@@ -1587,4 +1593,36 @@ fn fsck_audit_cluster_dry_run_never_deletes_orphans() {
         i,
         FsckIssue::OrphanChunk { chunk_id, age_secs } if *chunk_id == orphan_cid && *age_secs == 9999
     )));
+}
+
+#[test]
+fn fsck_audit_cluster_cleanly_reaped_orphans_and_young_orphans_omit_orphan_issue() {
+    let store = InMemoryClusterStore::new();
+    let sz = ShardZero::new();
+    sz.ensure_shard(1, 1, 1, "127.0.0.1:9001", 1);
+    sz.save_snapshot(&store).unwrap();
+
+    let old_orphan = 0xCAFE_0010_u128;
+    let young_orphan = 0xCAFE_0011_u128;
+    let inv = InMemoryChunkInventory::new(vec![(old_orphan, 120), (young_orphan, 10)]);
+    let report = gc_orphans_with_barrier(
+        &store,
+        &sz,
+        &[],
+        &inv,
+        &TempPinTable::new(),
+        &OutboxBarrier::caught_up(1_000),
+        60,
+    );
+    assert_eq!(report.reaped_orphans, 1);
+    assert!(!inv.contains(old_orphan));
+    assert!(inv.contains(young_orphan));
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| matches!(i, FsckIssue::OrphanChunk { .. })),
+        "cleanly reaped and young orphans must not produce OrphanChunk issues: {:?}",
+        report.issues
+    );
 }

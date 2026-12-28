@@ -456,14 +456,25 @@ struct SeenState {
 pub struct SnodeChunkInventory<'a, B: PoolChunkBackend = RealClusterStore> {
     backend: &'a B,
     seen_state_path: PathBuf,
-    now_secs: u64,
+    now_secs: Option<u64>,
     state: Mutex<SeenState>,
 }
 
 impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
     /// Load or initialize persistent seen-state using the current unix epoch timestamp.
     pub fn new(backend: &'a B, seen_state_path: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::with_now_secs(backend, seen_state_path, current_unix_secs())
+        let path = seen_state_path.into();
+        let seen = load_seen_state(&path)?;
+        Ok(Self {
+            backend,
+            seen_state_path: path,
+            now_secs: None,
+            state: Mutex::new(SeenState {
+                seen,
+                snapshot: Vec::new(),
+                refreshed: false,
+            }),
+        })
     }
 
     /// Load or initialize persistent seen-state using an explicit unix epoch timestamp.
@@ -480,7 +491,7 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
         Ok(Self {
             backend,
             seen_state_path: path,
-            now_secs,
+            now_secs: Some(now_secs),
             state: Mutex::new(SeenState {
                 seen,
                 snapshot: Vec::new(),
@@ -493,6 +504,10 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
     /// chunk IDs, atomically persist the seen-state file, and cache the snapshot for
     /// [`ChunkInventory::list_chunks_with_age`].
     pub fn refresh(&self) -> Result<Vec<(u128, u64)>, String> {
+        let now_secs = self.now_secs.unwrap_or_else(current_unix_secs);
+        if now_secs == u64::MAX {
+            return Err("invalid now_secs timestamp: u64::MAX".to_string());
+        }
         let live_ids = self.backend.list_all_pool_chunks()?;
         let live_set: BTreeSet<u128> = live_ids.into_iter().collect();
 
@@ -501,9 +516,9 @@ impl<'a, B: PoolChunkBackend> SnodeChunkInventory<'a, B> {
         let mut snapshot: Vec<(u128, u64)> = Vec::with_capacity(live_set.len());
 
         for cid in live_set {
-            let first_seen = st.seen.get(&cid).copied().unwrap_or(self.now_secs);
+            let first_seen = st.seen.get(&cid).copied().unwrap_or(now_secs);
             new_seen.insert(cid, first_seen);
-            snapshot.push((cid, self.now_secs.saturating_sub(first_seen)));
+            snapshot.push((cid, now_secs.saturating_sub(first_seen)));
         }
 
         persist_seen_state(&self.seen_state_path, &new_seen)?;
@@ -1207,7 +1222,6 @@ fn audit_cluster_internal(
                 continue;
             }
             if !referenced_chunks.contains(&chunk_id) {
-                report.issues.push(FsckIssue::OrphanChunk { chunk_id, age_secs });
                 let guard_allows = match gc_guard {
                     None => true,
                     Some((pin_table, barrier)) => {
@@ -1220,13 +1234,23 @@ fn audit_cluster_internal(
                         )
                     }
                 };
-                if gc_orphans && !metadata_incomplete && age_secs >= min_age_secs && guard_allows {
-                    match inv.delete_chunk(chunk_id) {
-                        Ok(()) => report.reaped_orphans += 1,
-                        Err(err) => report.issues.push(FsckIssue::DeleteChunkError {
-                            chunk_id,
-                            err,
-                        }),
+                if age_secs >= min_age_secs {
+                    if gc_orphans && !metadata_incomplete && guard_allows {
+                        match inv.delete_chunk(chunk_id) {
+                            Ok(()) => report.reaped_orphans += 1,
+                            Err(err) => {
+                                report
+                                    .issues
+                                    .push(FsckIssue::OrphanChunk { chunk_id, age_secs });
+                                report
+                                    .issues
+                                    .push(FsckIssue::DeleteChunkError { chunk_id, err });
+                            }
+                        }
+                    } else {
+                        report
+                            .issues
+                            .push(FsckIssue::OrphanChunk { chunk_id, age_secs });
                     }
                 }
             }

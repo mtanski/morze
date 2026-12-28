@@ -799,10 +799,14 @@ pub(super) fn scan_flushed_outbox_entries(
     prefix.extend_from_slice(&target_shard_id.to_be_bytes());
     let mut entries = Vec::new();
     let mut chunk_cache: HashMap<u128, Vec<u8>> = HashMap::new();
-    for _step in 0..256 {
-        match lsm.scan_prefix(&prefix, None, 64) {
+    let mut cursor: Option<Vec<u8>> = None;
+    for _step in 0..4096 {
+        match lsm.scan_prefix(&prefix, cursor.as_deref(), 64) {
             LsmScan::Done(rows) => {
+                let page_len = rows.len();
+                let mut last_key: Option<Vec<u8>> = None;
                 for (k, v) in rows {
+                    last_key = Some(k.clone());
                     if k.len() >= 19 && v.len() >= 9 {
                         let seq = u64::from_be_bytes(k[11..19].try_into().unwrap());
                         let op_kind = if v[0] == 1 { "dec" } else { "inc" }.to_string();
@@ -816,7 +820,16 @@ pub(super) fn scan_flushed_outbox_entries(
                         });
                     }
                 }
-                break;
+                if page_len < 64 {
+                    break;
+                }
+                let Some(next_cursor) = last_key else {
+                    break;
+                };
+                if cursor.as_deref() == Some(next_cursor.as_slice()) {
+                    break;
+                }
+                cursor = Some(next_cursor);
             }
             LsmScan::NeedMeta {
                 sst_id,
@@ -870,6 +883,7 @@ pub(super) fn scan_flushed_outbox_entries(
 pub(super) fn send_framed_request(
     addr: SocketAddr,
     req: RpcRequest,
+    auth_token: &[u8],
     timeout: Duration,
 ) -> Result<RpcResponse, String> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
@@ -877,7 +891,8 @@ pub(super) fn send_framed_request(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let env = RequestEnvelope::new(req);
+    let mut env = RequestEnvelope::new(req);
+    env.auth_token = auth_token.to_vec();
     let payload = encode_request_envelope(&env).map_err(|e| e.to_string())?;
     let len = u32::try_from(payload.len()).map_err(|_| "request too large".to_string())?;
     stream

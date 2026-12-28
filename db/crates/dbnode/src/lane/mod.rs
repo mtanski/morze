@@ -19,7 +19,7 @@ mod tx;
 mod wal;
 
 use std::cell::UnsafeCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
@@ -294,6 +294,7 @@ pub(in crate::lane) struct LaneInner {
     pub(super) shard_route_cache: BTreeMap<u64, (u64, ShardRecord)>,
     pub(super) lease_status: Arc<LeaseStatus>,
     pub(super) open_shards: OpenShardCache,
+    pub(super) split_dedupe: VecDeque<((u64, u64), RpcResponse)>,
     pub(super) tx_table: TxTable,
     pub(super) block_cache: LaneBlockCache,
     pub(super) bg_tx: Producer<BgJob>,
@@ -355,6 +356,7 @@ impl LaneState {
                 shard_route_cache: BTreeMap::new(),
                 lease_status,
                 open_shards: OpenShardCache::new(cfg.max_open_shards),
+                split_dedupe: VecDeque::new(),
                 tx_table: TxTable::new(lane_idx),
                 block_cache,
                 bg_tx,
