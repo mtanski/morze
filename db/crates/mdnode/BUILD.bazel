@@ -66,6 +66,7 @@ _MDNODE_TEST_DEPS = [
     )
     for t in [
         "chaos_and_cleanup",
+        "cross_lane_latency",
         "e2e_cluster_and_sim",
         "mdnode_tests",
         "meta_and_cluster",

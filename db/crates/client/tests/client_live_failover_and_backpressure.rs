@@ -2,7 +2,7 @@
 //! handling, and tiny `max_open_shards` eviction torture tests.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -135,24 +135,35 @@ fn burst_overload_surfaces_overloaded_error() {
     let addr = server.local_addr().to_string();
 
     let overloaded_hits = Arc::new(AtomicU64::new(0));
-    let mut handles = Vec::new();
-    for t in 0..24u64 {
-        let addr_c = addr.clone();
+    let mut clients = Vec::with_capacity(24);
+    for _ in 0..24u64 {
+        match MorzeDb::connect(ClientConfig {
+            anchor_addrs: vec![addr.clone()],
+            request_timeout: Duration::from_secs(5),
+            max_retries: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..ClientConfig::default()
+        }) {
+            Ok(db) => {
+                db.register_group("orders", 1);
+                clients.push(db);
+            }
+            Err(MorzeDbError::Overloaded(_)) => {
+                overloaded_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => panic!("unexpected connect error during pre-warm: {e:?}"),
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(clients.len()));
+    let mut handles = Vec::with_capacity(clients.len());
+    for (t, db) in clients.into_iter().enumerate() {
         let hits = Arc::clone(&overloaded_hits);
+        let b = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
-            let db = match MorzeDb::connect(ClientConfig {
-                anchor_addrs: vec![addr_c],
-                request_timeout: Duration::from_secs(5),
-                max_retries: 0,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-                ..ClientConfig::default()
-            }) {
-                Ok(d) => d,
-                Err(_) => return,
-            };
-            db.register_group("orders", 1);
             let p = db.partition("orders", b"k");
+            b.wait();
             for i in 0..20u64 {
                 let err = p.exec(
                     "CREATE TABLE IF NOT EXISTS ov (id INTEGER PRIMARY KEY)",
@@ -161,7 +172,7 @@ fn burst_overload_surfaces_overloaded_error() {
                 if matches!(err, Err(MorzeDbError::Overloaded(_))) {
                     hits.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = t * 100 + i;
+                let _ = (t as u64) * 100 + i;
             }
         }));
     }

@@ -375,7 +375,7 @@ impl MorzeDb {
         key: &[u8],
         ttl: Duration,
     ) -> Result<InteractiveTx<'_>, MorzeDbError> {
-        let ttl_ms = ttl.as_millis().max(1) as u64;
+        let ttl_ms = u64::try_from(ttl.as_millis().max(1)).unwrap_or(u64::MAX);
         let (route, tx_id, expires_at_ms) = self.retry_with_refresh(|| {
             let route = self.resolve_route_with_refresh(group, key)?;
             let req = RpcRequest::TxBegin {
@@ -1256,7 +1256,8 @@ impl<'a> PartitionHandle<'a> {
             return Ok(result);
         }
 
-        let ttl_ms = self.db.config.request_timeout.as_millis().max(1000) as u64;
+        let ttl_ms =
+            u64::try_from(self.db.config.request_timeout.as_millis().max(1000)).unwrap_or(u64::MAX);
 
         self.db.retry_with_refresh(|| {
             let route = self

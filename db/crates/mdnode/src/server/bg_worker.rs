@@ -559,13 +559,25 @@ fn execute_bg_compact(
                     pending_durable_gc.push(*cid);
                 }
                 if shard_zero.leader_lease_epoch().is_some() {
-                    if let Ok(proof) = shard_zero.save_snapshot_with_proof(raw_store) {
-                        *shard_zero_dirty = false;
-                        for cid in pending_durable_gc.drain(..) {
-                            pending_gc.enqueue_after_snapshot(cid, now, &proof);
+                    match shard_zero.save_snapshot_with_proof(raw_store) {
+                        Ok(proof) => {
+                            *shard_zero_dirty = false;
+                            for cid in pending_durable_gc.drain(..) {
+                                pending_gc.enqueue_after_snapshot(cid, now, &proof);
+                            }
                         }
-                    } else {
-                        *shard_zero_dirty = true;
+                        Err(e) => {
+                            *shard_zero_dirty = true;
+                            logger.warn(
+                                ts_us,
+                                TAG_COMPACT,
+                                0,
+                                shard_id,
+                                ErrorCode::IoError as i64,
+                                0,
+                                &format!("bg save_snapshot_with_proof failed: {e}"),
+                            );
+                        }
                     }
                 } else {
                     *shard_zero_dirty = true;

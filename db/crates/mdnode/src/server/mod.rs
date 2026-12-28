@@ -25,7 +25,7 @@ use morze_logging::{
     LogControl, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_FAILOVER,
     TAG_LIFECYCLE,
 };
-use morze_metrics::{GaugeAgg, GaugeDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
+use morze_metrics::{MetricsRegistry, MetricsServer, MetricsServerConfig};
 use morzedb_proto::{ErrorCode, RpcRequest, RpcResponse};
 use reactor::AdaptiveSpinner;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -246,14 +246,10 @@ impl MdnodeServer {
         let logger_arc = Arc::new(logger_sys);
 
         // Start shared-nothing metrics registry and optional HTTP scrape/debug server.
-        let gauge_defs: Vec<GaugeDef> = METRIC_GAUGES
-            .iter()
-            .map(|d| GaugeDef::new(d.name, d.help, GaugeAgg::Sum))
-            .collect();
         let metrics = Arc::new(MetricsRegistry::new(
             "mdnode",
             METRIC_COUNTERS,
-            &gauge_defs,
+            METRIC_GAUGES,
             METRIC_HISTOGRAMS,
             cfg.lanes,
         ));
@@ -681,12 +677,24 @@ impl MdnodeServer {
 
                     if shard_zero_dirty {
                         if bg_s0.leader_lease_epoch().is_some() {
-                            if let Ok(proof) = bg_s0.save_snapshot_with_proof(bg_raw_store.as_ref())
-                            {
-                                shard_zero_dirty = false;
-                                let now = now_ms();
-                                for cid in pending_durable_gc.drain(..) {
-                                    pending_gc.enqueue_after_snapshot(cid, now, &proof);
+                            match bg_s0.save_snapshot_with_proof(bg_raw_store.as_ref()) {
+                                Ok(proof) => {
+                                    shard_zero_dirty = false;
+                                    let now = now_ms();
+                                    for cid in pending_durable_gc.drain(..) {
+                                        pending_gc.enqueue_after_snapshot(cid, now, &proof);
+                                    }
+                                }
+                                Err(e) => {
+                                    bg_logger.warn(
+                                        ts_us,
+                                        TAG_LIFECYCLE,
+                                        0,
+                                        0,
+                                        ErrorCode::IoError as i64,
+                                        0,
+                                        &format!("bg save_snapshot_with_proof failed: {e}"),
+                                    );
                                 }
                             }
                         } else if matches!(
@@ -881,7 +889,6 @@ impl MdnodeServer {
             .map_err(|e| format!("failed to spawn bg worker thread: {e}"))?;
 
         metrics.set_ready(true);
-        let _ = TAG_LIFECYCLE;
 
         let logger_opt = Arc::try_unwrap(logger_arc).ok();
         Ok(Self {

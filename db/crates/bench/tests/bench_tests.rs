@@ -62,6 +62,7 @@ fn smoke_oltp_kv() {
         data_dir: temp_dir("oltp-kv"),
         cleanup_data_dir: true,
         json: false,
+        auth_token: None,
     })
     .expect("run oltp-kv bench");
     assert_valid_report(&report, Workload::OltpKv, 24);
@@ -78,6 +79,7 @@ fn smoke_range_scan() {
         data_dir: temp_dir("range-scan"),
         cleanup_data_dir: true,
         json: false,
+        auth_token: None,
     })
     .expect("run range-scan bench");
     assert_valid_report(&report, Workload::RangeScan, 16);
@@ -94,6 +96,7 @@ fn smoke_skip_scan() {
         data_dir: temp_dir("skip-scan"),
         cleanup_data_dir: true,
         json: false,
+        auth_token: None,
     })
     .expect("run skip-scan bench");
     assert_valid_report(&report, Workload::SkipScan, 16);
@@ -110,6 +113,7 @@ fn smoke_split_under_load() {
         data_dir: temp_dir("split-under-load"),
         cleanup_data_dir: true,
         json: false,
+        auth_token: None,
     })
     .expect("run split-under-load bench");
     assert_valid_report(&report, Workload::SplitUnderLoad, 24);
@@ -148,6 +152,7 @@ fn caller_supplied_data_dir_is_not_wiped_or_deleted() {
         data_dir: dir.clone(),
         cleanup_data_dir: false,
         json: false,
+        auth_token: None,
     })
     .expect("run oltp-kv bench");
     assert_valid_report(&report, Workload::OltpKv, 8);

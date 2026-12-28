@@ -48,8 +48,10 @@ Always acquire locks in this strict hierarchy:
   `MZR2` CAS commits, manifest loads, and GC deletes so background tasks never
   observe stale read-cache entries or pollute the hot Tier-2 NVMe read cache.
 - `bg_store` (when wrapped with cache layers) is reserved for read paths where
-  immutable SSTable/block caching is safe. Never route `cas_root_meta_pointer`,
-  lease RPCs, or `delete_chunk` through a read-through cache.
+  immutable SSTable/block caching is safe. Never route `cas_root_meta_pointer`
+  or lease RPCs through a read-through cache; `delete_chunk` may route through
+  `NvmeCachingClusterStore` specifically to invalidate cached entries before
+  delegating to the underlying store.
 
 ## Hot-Path Discipline (Per-Lane Reactors)
 - Lane threads (`mdnode-lane-*`) are shared-nothing: no `Mutex`, `RwLock`,

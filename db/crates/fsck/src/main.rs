@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use morze_cnode_proto::wire::AnchorPeer;
-use morzedb_fsck::{audit_cluster, gc_orphans_with_barrier, OutboxBarrier, SnodeChunkInventory};
+use morzedb_fsck::{
+    audit_cluster, gc_orphans_with_barrier, ChunkInventory, OutboxBarrier, SnodeChunkInventory,
+};
 use morzedb_mdnode::server::temp_pins_chunk_id;
 use morzedb_mdnode::{
     ClusterMetaStore, RealClusterStore, ShardZero, TempPinTable, DEFAULT_TENANT_ID,
@@ -91,6 +93,7 @@ fn load_cluster_temp_pins(
     tenant_id: &str,
     shard_zero: &ShardZero,
     extra_node_ids: &[u64],
+    inventory_chunk_ids: &[u128],
 ) -> Result<TempPinTable, String> {
     let mut node_ids: BTreeSet<u64> = extra_node_ids.iter().copied().collect();
     for shard_id in shard_zero.all_shard_ids() {
@@ -112,22 +115,29 @@ fn load_cluster_temp_pins(
         node_ids.insert(1);
     }
 
-    let mut tables = Vec::new();
+    let mut pin_chunk_ids: BTreeSet<u128> = BTreeSet::new();
     for node_id in node_ids {
-        let pins_chunk_id = temp_pins_chunk_id(tenant_id, node_id);
+        pin_chunk_ids.insert(temp_pins_chunk_id(tenant_id, node_id));
+    }
+    for &cid in inventory_chunk_ids {
+        if (cid >> 124) == 0x4 {
+            pin_chunk_ids.insert(cid);
+        }
+    }
+
+    let mut tables = Vec::new();
+    for pins_chunk_id in pin_chunk_ids {
         match store.get_chunk(pins_chunk_id) {
             Ok(Some(bytes)) => {
                 let table = TempPinTable::deserialize(&bytes).map_err(|e| {
-                    format!(
-                        "corrupt persisted temp pin table for node {node_id} at chunk {pins_chunk_id:#x}: {e}"
-                    )
+                    format!("corrupt persisted temp pin table at chunk {pins_chunk_id:#x}: {e}")
                 })?;
                 tables.push(table);
             }
             Ok(None) => {}
             Err(e) => {
                 return Err(format!(
-                    "failed to load persisted temp pin table for node {node_id} at chunk {pins_chunk_id:#x}: {e}"
+                    "failed to load persisted temp pin table at chunk {pins_chunk_id:#x}: {e}"
                 ));
             }
         }
@@ -409,14 +419,6 @@ fn main() -> ExitCode {
 
     let report = if cfg.gc_orphans {
         let seen_path = cfg.seen_state.expect("seen_state validated above");
-        let pin_table = match load_cluster_temp_pins(&store, &tenant_id, &shard_zero, &cfg.node_ids)
-        {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("morzedb-fsck: refusing orphan GC: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
         let inv = match SnodeChunkInventory::new(&store, seen_path) {
             Ok(inv) => inv,
             Err(e) => {
@@ -428,6 +430,24 @@ fn main() -> ExitCode {
             eprintln!("morzedb-fsck: failed to list pool chunks: {e}");
             return ExitCode::FAILURE;
         }
+        let inventory_chunk_ids: Vec<u128> = inv
+            .list_chunks_with_age()
+            .into_iter()
+            .map(|(cid, _)| cid)
+            .collect();
+        let pin_table = match load_cluster_temp_pins(
+            &store,
+            &tenant_id,
+            &shard_zero,
+            &cfg.node_ids,
+            &inventory_chunk_ids,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("morzedb-fsck: refusing orphan GC: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let barrier = OutboxBarrier::new(cfg.assume_outbox_caught_up, current_unix_ms());
         if cfg.dry_run {
             let report = audit_cluster(&store, &shard_zero, &[], Some(&inv), false, cfg.min_age_secs);
