@@ -38,6 +38,81 @@ pub fn decode_user_data(user_data: u64) -> Option<u64> {
     }
 }
 
+/// Owned `sockaddr_storage` + length suitable for `io_uring::opcode::Connect`.
+///
+/// Heap-pin (`Box::new(SockAddrStorage::from_socket_addr(addr))`) before
+/// passing `as_ptr()` to [`TcpSource::queue_connect`] so the pointer remains
+/// valid and unmoved until the connect completion arrives (or is canceled and
+/// reaped).
+#[derive(Clone, Copy)]
+pub struct SockAddrStorage {
+    storage: libc::sockaddr_storage,
+    len: libc::socklen_t,
+}
+
+impl SockAddrStorage {
+    /// Convert a [`SocketAddr`] into a `libc::sockaddr_storage` pair.
+    pub fn from_socket_addr(addr: SocketAddr) -> Self {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = match addr {
+            SocketAddr::V4(v4) => {
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    std::ptr::write(
+                        (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>(),
+                        sa,
+                    );
+                }
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(v6) => {
+                let sa = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                unsafe {
+                    std::ptr::write(
+                        (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>(),
+                        sa,
+                    );
+                }
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        };
+        Self { storage, len }
+    }
+
+    /// Raw pointer to the stored socket address.
+    #[inline]
+    pub fn as_ptr(&self) -> *const libc::sockaddr {
+        (&self.storage as *const libc::sockaddr_storage).cast::<libc::sockaddr>()
+    }
+
+    /// Byte length of the initialized socket address.
+    #[inline]
+    pub fn len(&self) -> libc::socklen_t {
+        self.len
+    }
+
+    /// Returns `true` if the stored address length is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Decoded completion entry for a TCP SQE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpCompletion {
@@ -160,6 +235,64 @@ impl TcpSource {
         Ok(owned)
     }
 
+    /// Create a non-blocking `SOCK_STREAM` socket matching `addr`'s IP family
+    /// with `SOCK_CLOEXEC` and `TCP_NODELAY = 1`.
+    pub fn socket_nonblocking_tcp(addr: SocketAddr) -> io::Result<OwnedFd> {
+        let domain = match addr {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        let fd = unsafe {
+            libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::IPPROTO_TCP,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let one: libc::c_int = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+
+    /// Queue a `connect` SQE on `fd` targeting `[addr, addr + addr_len)`.
+    ///
+    /// Returns `false` if the SQ is full.
+    ///
+    /// # Safety
+    ///
+    /// - `addr` must point to a valid, initialized socket address of
+    ///   `addr_len` bytes and remain allocated, unmoved, and immutable until
+    ///   the corresponding completion arrives (or is canceled and reaped).
+    /// - `fd` must be a valid open socket descriptor owned by the caller until
+    ///   the corresponding completion arrives (or is canceled and reaped).
+    pub unsafe fn queue_connect(
+        &mut self,
+        fd: RawFd,
+        addr: *const libc::sockaddr,
+        addr_len: libc::socklen_t,
+        token: u64,
+    ) -> bool {
+        let entry = opcode::Connect::new(types::Fd(fd), addr, addr_len)
+            .build()
+            .user_data(encode_user_data(token));
+        self.ring.push_for(DOMAIN_TCP, entry)
+    }
+
     /// Queue an `accept4` SQE on `listen_fd` with `SOCK_NONBLOCK |
     /// SOCK_CLOEXEC`. Returns `false` if the SQ is full.
     pub fn queue_accept(&mut self, listen_fd: RawFd, token: u64) -> bool {
@@ -262,21 +395,20 @@ impl TcpSource {
     pub fn drain_all_for_drop(&mut self, out: &mut Vec<TcpCompletion>) {
         self.drain_completions(out);
         let ring = self.ring.clone();
-        self.scratch.clear();
+        let mut raw = Vec::new();
         ring.with(|r| {
             let cq = r.completion();
-            self.scratch
-                .extend(cq.map(|cqe| (cqe.user_data(), cqe.result())));
+            raw.extend(cq.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
         });
-        ring.cqes_add(self.scratch.len() as u64);
-        for (ud, result) in self.scratch.drain(..) {
+        ring.cqes_add(raw.len() as u64);
+        for (ud, result, flags) in raw {
             if domain_of(ud) == DOMAIN_TCP {
                 out.push(TcpCompletion {
                     token: ud & TCP_TOKEN_MASK,
                     result,
                 });
             } else {
-                ring.park(ud, result);
+                ring.park_with_flags(ud, result, flags);
             }
         }
     }
@@ -414,5 +546,92 @@ impl Source for TcpSource {
 
     fn ensure_tiered_read_buf_pool(&self, max_mib: usize) -> Option<Arc<FixedReadPool>> {
         self.ring.ensure_tiered_read_buf_pool(max_mib)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd;
+
+    fn wait_for_token(src: &mut TcpSource, target: u64) -> i32 {
+        let mut out = Vec::new();
+        let ring = src.ring().clone();
+        loop {
+            src.drain_all_for_drop(&mut out);
+            if let Some(pos) = out.iter().position(|c| c.token == target) {
+                return out.remove(pos).result;
+            }
+            let _ = ring.submit();
+            ring.wait(1, 50_000).expect("ring wait");
+        }
+    }
+
+    #[test]
+    fn queue_connect_send_recv_close_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).expect("server read");
+            assert_eq!(&buf, b"ping");
+            stream.write_all(b"pong").expect("server write");
+        });
+
+        let ring = Arc::new(Ring::new(16, 64).expect("ring"));
+        let mut src = TcpSource::new(ring.clone());
+        let fd = TcpSource::socket_nonblocking_tcp(addr).expect("socket");
+        let storage = Box::new(SockAddrStorage::from_socket_addr(addr));
+
+        assert!(unsafe { src.queue_connect(fd.as_raw_fd(), storage.as_ptr(), storage.len(), 1) });
+        ring.submit().expect("submit connect");
+        assert_eq!(wait_for_token(&mut src, 1), 0);
+
+        let payload = Box::new(*b"ping");
+        assert!(unsafe { src.queue_send(fd.as_raw_fd(), payload.as_ptr(), payload.len() as u32, 2) });
+        ring.submit().expect("submit send");
+        assert_eq!(wait_for_token(&mut src, 2), 4);
+
+        let mut recv_buf = Box::new([0u8; 4]);
+        assert!(unsafe {
+            src.queue_recv(
+                fd.as_raw_fd(),
+                recv_buf.as_mut_ptr(),
+                recv_buf.len() as u32,
+                3,
+            )
+        });
+        ring.submit().expect("submit recv");
+        let n = wait_for_token(&mut src, 3);
+        assert_eq!(n, 4);
+        assert_eq!(&recv_buf[..], b"pong");
+
+        let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(fd);
+        assert!(src.queue_close(raw_fd, 4));
+        ring.submit().expect("submit close");
+        assert_eq!(wait_for_token(&mut src, 4), 0);
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn queue_connect_refused_returns_negative_errno() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+
+        let ring = Arc::new(Ring::new(16, 64).expect("ring"));
+        let mut src = TcpSource::new(ring.clone());
+        let fd = TcpSource::socket_nonblocking_tcp(addr).expect("socket");
+        let storage = Box::new(SockAddrStorage::from_socket_addr(addr));
+
+        assert!(unsafe { src.queue_connect(fd.as_raw_fd(), storage.as_ptr(), storage.len(), 10) });
+        ring.submit().expect("submit connect");
+        let rc = wait_for_token(&mut src, 10);
+        assert!(rc < 0, "expected negative errno on refused connect, got {rc}");
+        assert_eq!(rc, -libc::ECONNREFUSED);
     }
 }

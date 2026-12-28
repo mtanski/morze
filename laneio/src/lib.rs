@@ -51,6 +51,7 @@ pub mod fixed_bufs;
 pub mod framing;
 pub mod resources;
 pub mod runtime;
+pub mod stream;
 pub mod tcp;
 pub mod wake;
 
@@ -67,7 +68,11 @@ pub use resources::{
     RING_TOKEN_ID_MASK,
 };
 pub use runtime::{CrossLaneMesh, LaneHandle, LaneMeshHandle, LaneRuntime, LaneRuntimeConfig};
-pub use tcp::{attach_reuseport_cbpf_src_port, TcpCompletion, TcpSource};
+pub use stream::{
+    ConnConfig, DrainReport, FiberStep, FiberTcpStream, ListenerConfig, TcpConnId, TcpEvent,
+    TcpFiberTable, TcpListenerId, TcpOwnerTag, TcpStreamDriver, TcpStreamOp,
+};
+pub use tcp::{attach_reuseport_cbpf_src_port, SockAddrStorage, TcpCompletion, TcpSource};
 pub use wake::{rtrb_push_with_retry, LaneWaker, WakingProducer};
 
 /// What one I/O domain (bearer, device) may do with the lane's
@@ -343,8 +348,9 @@ struct RingState {
     read_pool: Option<Arc<FixedReadPool>>,
     /// One inbox per registered domain (`DOMAIN_NETWORK` = 0,
     /// `DOMAIN_DEVICE` = 1, `DOMAIN_TCP` = 2, `DOMAIN_WAKE` = 3): completions
-    /// parked by the loop, keyed by the domain their `user_data` tag names.
-    inboxes: [Vec<(u64, i32)>; 4],
+    /// parked by the loop as `(user_data, result, flags)`, keyed by the domain
+    /// their `user_data` tag names.
+    inboxes: [Vec<(u64, i32, u32)>; 4],
     /// Catch-all for untagged and unknown-domain completions: kept
     /// readable via `take_unrouted` so nothing is ever dropped.
     unrouted: Vec<(u64, i32)>,
@@ -807,17 +813,63 @@ impl Ring {
     /// untagged or unknown-domain completion goes to the catch-all
     /// (`take_unrouted`) so nothing is ever dropped.
     pub fn park(&self, user_data: u64, result: i32) {
+        self.park_with_flags(user_data, result, 0);
+    }
+
+    /// Route one completion (preserving `cqe.flags()`) into its domain's inbox;
+    /// an untagged or unknown-domain completion goes to the catch-all
+    /// (`take_unrouted`) so nothing is ever dropped.
+    pub fn park_with_flags(&self, user_data: u64, result: i32, flags: u32) {
         let state = self.state_mut();
         if let Some(i) = domain_idx(domain_of(user_data)) {
-            state.inboxes[i].push((user_data, result));
+            state.inboxes[i].push((user_data, result, flags));
         } else {
             state.unrouted.push((user_data, result));
         }
     }
 
+    /// Reap all currently ready CQEs from the kernel completion queue and
+    /// park each entry (preserving `cqe.flags()`) into its domain inbox (or
+    /// the catch-all). Does not flush `COOP_TASKRUN` or `cq_overflow`; pair
+    /// with [`Self::wait_if_idle`] or [`Self::submit`] on the lane loop.
+    ///
+    /// Returns the number of CQEs reaped. Does not allocate in steady state.
+    pub fn reap_and_park(&self) -> usize {
+        let count = {
+            let state = self.state_mut();
+            let mut n = 0usize;
+            for cqe in state.ring.completion() {
+                let ud = cqe.user_data();
+                let result = cqe.result();
+                let flags = cqe.flags();
+                if let Some(idx) = domain_idx(domain_of(ud)) {
+                    state.inboxes[idx].push((ud, result, flags));
+                } else {
+                    state.unrouted.push((ud, result));
+                }
+                n += 1;
+            }
+            n
+        };
+        if count > 0 {
+            self.cqes_add(count as u64);
+        }
+        count
+    }
+
     /// Append `domain`'s parked completions to `out`, draining its
     /// inbox. Other domains' inboxes and the catch-all are untouched.
     pub fn take(&self, domain: u16, out: &mut Vec<(u64, i32)>) {
+        let state = self.state_mut();
+        if let Some(i) = domain_idx(domain) {
+            out.extend(state.inboxes[i].drain(..).map(|(ud, res, _)| (ud, res)));
+        }
+    }
+
+    /// Append `domain`'s parked completions (with `cqe.flags()`) to `out`,
+    /// draining its inbox. Other domains' inboxes and the catch-all are
+    /// untouched.
+    pub fn take_with_flags(&self, domain: u16, out: &mut Vec<(u64, i32, u32)>) {
         let state = self.state_mut();
         if let Some(i) = domain_idx(domain) {
             out.append(&mut state.inboxes[i]);
@@ -849,6 +901,17 @@ impl Ring {
     pub fn take_unrouted(&self, out: &mut Vec<(u64, i32)>) {
         let state = self.state_mut();
         out.append(&mut state.unrouted);
+    }
+
+    /// Submit queued SQEs and wait only if the kernel completion queue has no
+    /// ready CQEs right now. Checking `cq_ready()` (rather than parked domain
+    /// inboxes) avoids busy-spinning if an unconsumed domain, `unrouted`, or
+    /// evicted-bearer completion stays parked.
+    pub fn wait_if_idle(&self, min_complete: u32, timeout_us: u64) -> io::Result<usize> {
+        if self.cq_ready() > 0 {
+            return self.submit().map(|_| 0);
+        }
+        self.wait(min_complete, timeout_us)
     }
 
     /// The lane's blocking wait: one `io_uring_enter(min_complete,
@@ -1108,6 +1171,73 @@ mod tests {
         assert_eq!(stray, vec![(0x1234, 7)]);
 
         assert!(!ring.has_pending());
+    }
+
+    #[test]
+    fn reap_and_park_routes_multi_domain_nops() {
+        let ring = Ring::new(8, 16).unwrap();
+        assert_eq!(ring.reap_and_park(), 0);
+        let tcp_ud = tag(DOMAIN_TCP) | 11;
+        let net_ud = tag(DOMAIN_NETWORK) | 22;
+        let dev_ud = tag(DOMAIN_DEVICE) | 33;
+        let wake_ud = tag(DOMAIN_WAKE) | 44;
+        let odd_ud = 0x5555u64;
+        assert!(ring.push_for(DOMAIN_TCP, io_uring::opcode::Nop::new().build().user_data(tcp_ud)));
+        assert!(ring.push_for(DOMAIN_NETWORK, io_uring::opcode::Nop::new().build().user_data(net_ud)));
+        assert!(ring.push_for(DOMAIN_DEVICE, io_uring::opcode::Nop::new().build().user_data(dev_ud)));
+        assert!(ring.push_for(DOMAIN_WAKE, io_uring::opcode::Nop::new().build().user_data(wake_ud)));
+        assert!(ring.push(io_uring::opcode::Nop::new().build().user_data(odd_ud)));
+        ring.submit().unwrap();
+        let _ = ring.wait(5, 100_000).unwrap();
+
+        let reaped = ring.reap_and_park();
+        assert_eq!(reaped, 5);
+        assert_eq!(ring.enters_snapshot().cqes, 5);
+
+        let mut tcp_out = Vec::new();
+        let mut net_out = Vec::new();
+        let mut dev_out = Vec::new();
+        let mut wake_out = Vec::new();
+        let mut unrouted = Vec::new();
+        ring.take(DOMAIN_TCP, &mut tcp_out);
+        ring.take_with_flags(DOMAIN_NETWORK, &mut net_out);
+        ring.take(DOMAIN_DEVICE, &mut dev_out);
+        ring.take(DOMAIN_WAKE, &mut wake_out);
+        ring.take_unrouted(&mut unrouted);
+        assert_eq!(tcp_out, vec![(tcp_ud, 0)]);
+        assert_eq!(net_out, vec![(net_ud, 0, 0)]);
+        assert_eq!(dev_out, vec![(dev_ud, 0)]);
+        assert_eq!(wake_out, vec![(wake_ud, 0)]);
+        assert_eq!(unrouted, vec![(odd_ud, 0)]);
+        assert!(!ring.has_pending());
+    }
+
+    #[test]
+    fn park_with_flags_and_wait_if_idle_preserve_flags_without_blocking() {
+        let ring = Ring::new(8, 8).unwrap();
+        let ud = tag(DOMAIN_NETWORK) | 0x42;
+        ring.park_with_flags(ud, 128, 0xCAFE_0003);
+        let mut out = Vec::new();
+        ring.take_with_flags(DOMAIN_NETWORK, &mut out);
+        assert_eq!(out, vec![(ud, 128, 0xCAFE_0003)]);
+        assert!(!ring.parked());
+
+        // Ready kernel CQE: wait_if_idle returns immediately without blocking.
+        let nop_ud = tag(DOMAIN_TCP) | 0x99;
+        assert!(ring.push(opcode::Nop::new().build().user_data(nop_ud)));
+        ring.submit().unwrap();
+        let _ = ring.wait(1, 100_000).unwrap();
+        let t0 = std::time::Instant::now();
+        let n = ring.wait_if_idle(1, 500_000).unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "wait_if_idle blocked despite ready kernel CQE"
+        );
+        assert_eq!(ring.reap_and_park(), 1);
+        let mut tcp_out = Vec::new();
+        ring.take(DOMAIN_TCP, &mut tcp_out);
+        assert_eq!(tcp_out, vec![(nop_ud, 0)]);
     }
 
     #[test]

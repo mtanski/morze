@@ -29,3 +29,13 @@ rust_test(
         "@crates//:libc",
     ],
 )
+
+rust_test(
+    name = "stream_tests",
+    srcs = ["tests/stream_tests.rs"],
+    deps = [
+        ":laneio",
+        "//reactor",
+        "@crates//:libc",
+    ],
+)
