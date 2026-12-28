@@ -1,0 +1,59 @@
+# Example production configuration for morzedb dbnode.
+# All unknown keys are rejected strictly by DbnodeConfig::from_toml_file.
+
+node_id = 1
+tenant_id = "default"
+pool_id = 1
+cluster_uuid = "0x0102030405060708090a0b0c0d0e0f10"
+bind_addr = "127.0.0.1:9400"
+cnode_peers = ["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
+lanes = 4
+
+# Lease and autonomous dead-lease failover watchdog (production default: 1000 ms).
+lease_ttl_ms = 3000
+failover_poll_ms = 1000
+
+# Memory and concurrency limits.
+ingress_channel_cap = 1024
+block_cache_bytes = 67108864
+memtable_budget_bytes = 67108864
+max_connections = 256
+reply_timeout_ms = 10000
+dedupe_ring_cap = 1024
+max_vm_steps = 1000000
+slow_query_ms = 250
+
+# Compaction, WAL rollover, and deferred GC grace window.
+split_threshold_bytes = 67108864
+tombstone_compaction_ratio = 0.25
+clamped_waste_threshold = 0.50
+manifest_gc_grace_ms = 5000
+max_wal_seg_bytes = 8388608
+max_wal_seg_extents = 64
+
+# Observability.
+metrics_bind = "127.0.0.1:9401"
+metrics_per_lane = false
+log_level = "info"
+
+# Supply auth_token via MORZEDB_AUTH_TOKEN, --auth-token, --cnode-anchor,
+# or per-tenant entries below.
+# [[auth_tenants]]
+# tenant_id = "default"
+# token = "replace-with-secret-token"
+# capabilities = 0
+
+[lsm]
+num_levels = 5
+block_size = 16384
+l0_compaction_trigger = 4
+l0_backpressure_threshold = 16
+level_size_base_bytes = 67108864
+level_size_multiplier = 4
+target_sst_bytes = 16777216
+max_cached_bytes = 67108864
+max_meta_cache_bytes = 16777216
+bits_per_key = 10
+tombstone_compaction_ratio = 0.25
+clamped_waste_threshold = 0.50
+l2_compression = "zstd"

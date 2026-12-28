@@ -1,0 +1,77 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+_BENCH_ALIASES = {
+    "//cnode:cnode_lib": "cnode_server",
+    "//lfsnode:lfsnode_lib": "lfsnode_server",
+    "//proto/cnode": "cnode",
+}
+
+_BENCH_DEPS = [
+    "//blocks/metrics",
+    "//client/cli-args:cli_args",
+    "//client/cnode",
+    "//client/fs",
+    "//cnode:cnode_lib",
+    "//db/crates/client",
+    "//db/crates/dbnode",
+    "//db/crates/proto",
+    "//diskio",
+    "//lfsnode:lfsnode_lib",
+    "//proto/cnode",
+    "//shinkansen",
+    "//snode:snode_lib",
+    "@crates//:clap",
+    "@crates//:serde",
+    "@crates//:serde_json",
+]
+
+rust_library(
+    name = "bench",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = _BENCH_ALIASES,
+    crate_name = "morzedb_bench",
+    edition = "2021",
+    deps = _BENCH_DEPS,
+)
+
+rust_binary(
+    name = "morzedb_bench_bin",
+    srcs = ["src/main.rs"],
+    aliases = _BENCH_ALIASES,
+    edition = "2021",
+    deps = [":bench"] + _BENCH_DEPS,
+)
+
+rust_test(
+    name = "morzedb_bench_unit_test",
+    aliases = _BENCH_ALIASES,
+    crate = ":bench",
+    deps = _BENCH_DEPS,
+)
+
+morze_integration_test(
+    name = "bench_tests",
+    srcs = ["tests/bench_tests.rs"],
+    aliases = _BENCH_ALIASES,
+    crate_root = "tests/bench_tests.rs",
+    data = [":morzedb_bench_bin"],
+    edition = "2021",
+    env = {"MORZE_MORZEDB_BENCH_BIN": "$(rootpath :morzedb_bench_bin)"},
+    deps = [":bench"] + _BENCH_DEPS,
+)

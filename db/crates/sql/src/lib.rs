@@ -15,8 +15,8 @@ pub use catalog::{
     ShardStrategy, TableGroupMeta, TableMeta, TablePlacement, MAX_TABLE_ID, MIN_INLINED_TABLE_ID,
 };
 pub use ddl::{
-    parse_statement, parse_statements, CompactShardStmt, CreateTableGroupStmt, CreateTableStmt,
-    DropTableStmt, MorzeStmt, SplitAtStmt, TruncateTableStmt,
+    parse_statement, parse_statements, split_statements, CompactShardStmt, CreateTableGroupStmt,
+    CreateTableStmt, DropTableStmt, MorzeStmt, SplitAtStmt, TruncateTableStmt,
 };
 pub use tablet::{ExecResult, LocalTablet, QueryCell, SharedSstRefs};
 pub use udf::morze_next_prefix;

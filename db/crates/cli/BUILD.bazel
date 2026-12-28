@@ -1,0 +1,115 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+_CLI_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_CLI_DEPS = [
+    "//blocks/lsm",
+    "//client/cli-args:cli_args",
+    "//db/crates/client",
+    "//db/crates/dbnode",
+    "//db/crates/proto",
+    "//db/crates/sql",
+    "//db/crates/turso-lsm",
+    "//proto/cnode",
+    "@crates//:clap",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:thiserror",
+    "@crates//:turso_core",
+    "@crates//:turso_parser",
+]
+
+rust_library(
+    name = "cli",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = _CLI_ALIASES,
+    crate_name = "morzedb_cli",
+    edition = "2021",
+    deps = _CLI_DEPS,
+)
+
+rust_binary(
+    name = "morzedb_cli_bin",
+    srcs = ["src/main.rs"],
+    aliases = _CLI_ALIASES,
+    edition = "2021",
+    deps = [":cli"] + _CLI_DEPS,
+)
+
+rust_test(
+    name = "morzedb_cli_unit_test",
+    aliases = _CLI_ALIASES,
+    crate = ":cli",
+    deps = _CLI_DEPS,
+)
+
+rust_test(
+    name = "cli_local",
+    srcs = ["tests/cli_local.rs"],
+    aliases = _CLI_ALIASES,
+    data = [
+        ":morzedb_cli_bin",
+        "//:docs/db/dbnode.example.toml",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_DBNODE_EXAMPLE_TOML": "$(rootpath //:docs/db/dbnode.example.toml)",
+        "MORZE_MORZEDB_CLI_BIN": "$(rootpath :morzedb_cli_bin)",
+    },
+    deps = [":cli"] + _CLI_DEPS,
+)
+
+rust_test(
+    name = "cli_cluster",
+    srcs = ["tests/cli_cluster.rs"],
+    aliases = _CLI_ALIASES,
+    data = [":morzedb_cli_bin"],
+    edition = "2021",
+    env = {"MORZE_MORZEDB_CLI_BIN": "$(rootpath :morzedb_cli_bin)"},
+    deps = [":cli"] + _CLI_DEPS,
+)
+
+morze_integration_test(
+    name = "fsck_gc_e2e",
+    srcs = ["tests/fsck_gc_e2e.rs"],
+    aliases = _CLI_ALIASES,
+    data = [
+        ":morzedb_cli_bin",
+        "//cnode:cnode",
+        "//db/crates/dbnode:dbnode_bin",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_DBNODE_BIN": "$(rootpath //db/crates/dbnode:dbnode_bin)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_MORZEDB_CLI_BIN": "$(rootpath :morzedb_cli_bin)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    deps = [
+        ":cli",
+        "//client/cnode",
+        "//client/fs",
+        "//diskio",
+    ] + _CLI_DEPS,
+)

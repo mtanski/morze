@@ -491,6 +491,7 @@ dependencies = [
  "prost",
  "raft",
  "redb",
+ "ring",
  "shinkansen",
  "signal-hook",
  "slog",
@@ -696,9 +697,7 @@ dependencies = [
  "libc",
  "morze-mdb",
  "reactor",
- "rtrb",
  "rustc-hash",
- "rustix 1.1.7",
  "smallvec",
  "tempfile",
 ]
@@ -1325,6 +1324,7 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
+ "reactor",
 ]
 
 [[package]]
@@ -1353,7 +1353,6 @@ dependencies = [
  "morze-metrics",
  "morze-snode-client",
  "reactor",
- "rtrb",
  "serde",
  "serde_json",
  "shinkansen",
@@ -1672,6 +1671,7 @@ dependencies = [
  "morze-cnode-proto",
  "morze-ec",
  "morze-fs-client",
+ "morze-lfs-proto",
  "morze-rdma",
  "morze-snode-client",
  "thiserror 2.0.27",
@@ -1821,6 +1821,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "morzedb-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cnode",
+ "diskio",
+ "lfsnode",
+ "morze-cli-args",
+ "morze-cnode-client",
+ "morze-cnode-proto",
+ "morze-fs-client",
+ "morze-metrics",
+ "morzedb-client",
+ "morzedb-dbnode",
+ "morzedb-proto",
+ "serde",
+ "serde_json",
+ "shinkansen",
+ "snode",
+]
+
+[[package]]
+name = "morzedb-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "morze-cli-args",
+ "morze-cnode-proto",
+ "morze-lsm",
+ "morzedb-client",
+ "morzedb-dbnode",
+ "morzedb-proto",
+ "morzedb-sql",
+ "morzedb-turso-lsm",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "turso_core",
+ "turso_parser 0.8.4",
+]
+
+[[package]]
+name = "morzedb-client"
+version = "0.1.0"
+dependencies = [
+ "laneio",
+ "morze-client-core",
+ "morze-cnode-client",
+ "morze-cnode-proto",
+ "morzedb-dbnode",
+ "morzedb-proto",
+ "reactor",
+ "shinkansen",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
 name = "morzedb-dbnode"
 version = "0.1.0"
 dependencies = [
@@ -1846,7 +1904,6 @@ dependencies = [
  "morzedb-sql",
  "morzedb-turso-lsm",
  "reactor",
- "rtrb",
  "serde",
  "serde_json",
  "shinkansen",
@@ -1855,7 +1912,7 @@ dependencies = [
  "thiserror 2.0.27",
  "toml",
  "turso_core",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_parser 0.8.4",
 ]
 
 [[package]]
@@ -1876,7 +1933,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "turso_core",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_parser 0.8.4",
  "xxhash-rust",
 ]
 
@@ -2436,6 +2493,7 @@ dependencies = [
  "bytes",
  "corosensei",
  "libc",
+ "rtrb",
 ]
 
 [[package]]
@@ -3303,8 +3361,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ext",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
- "turso_parser 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
+ "turso_parser 0.8.4",
  "twox-hash",
  "uncased",
  "uuid",
@@ -3318,7 +3376,7 @@ source = "git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]
@@ -3354,7 +3412,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.27",
- "turso_macros 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]
@@ -3368,7 +3426,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.27",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]

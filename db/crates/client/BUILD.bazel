@@ -1,0 +1,85 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
+_CLIENT_ALIASES = {
+    "//proto/cnode": "cnode",
+}
+
+_CLIENT_DEPS = [
+    "//client/cnode",
+    "//client/core",
+    "//db/crates/proto",
+    "//laneio",
+    "//proto/cnode",
+    "//reactor",
+    "//shinkansen",
+    "@crates//:thiserror",
+    "@crates//:tokio",
+]
+
+rust_library(
+    name = "client",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _CLIENT_ALIASES,
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
+    crate_name = "morzedb_client",
+    edition = "2021",
+    deps = _CLIENT_DEPS,
+)
+
+_CLIENT_TEST_DEPS = [
+    ":client",
+    "//client/cnode",
+    "//client/core",
+    "//db/crates/dbnode",
+    "//db/crates/proto",
+    "//laneio",
+    "//proto/cnode",
+    "//reactor",
+    "//shinkansen",
+    "@crates//:thiserror",
+    "@crates//:tokio",
+]
+
+rust_test(
+    name = "morzedb_client_unit_test",
+    aliases = _CLIENT_ALIASES,
+    crate = ":client",
+    deps = _CLIENT_TEST_DEPS,
+)
+
+rust_test(
+    name = "client_unit_and_routing",
+    srcs = ["tests/client_unit_and_routing.rs"],
+    aliases = _CLIENT_ALIASES,
+    edition = "2021",
+    deps = _CLIENT_TEST_DEPS,
+)
+
+rust_test(
+    name = "client_live_e2e",
+    srcs = ["tests/client_live_e2e.rs"],
+    aliases = _CLIENT_ALIASES,
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
+    edition = "2021",
+    deps = _CLIENT_TEST_DEPS,
+)

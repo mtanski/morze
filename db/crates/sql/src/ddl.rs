@@ -3,6 +3,8 @@
 #[path = "ddl_parse.rs"]
 mod parse;
 
+pub use parse::split_statements;
+
 use turso_parser::token::TokenType;
 
 use crate::catalog::ShardStrategy;

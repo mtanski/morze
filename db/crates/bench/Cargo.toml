@@ -1,0 +1,31 @@
+[package]
+name = "morzedb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "morzedb_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "morzedb-bench"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
+cnode-server = { package = "cnode", path = "../../../cnode" }
+diskio = { path = "../../../diskio" }
+lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
+morze-cli-args = { path = "../../../client/cli-args" }
+morze-cnode-client = { path = "../../../client/cnode" }
+morze-fs-client = { path = "../../../client/fs" }
+morze-metrics = { path = "../../../blocks/metrics" }
+morzedb-client = { path = "../client" }
+morzedb-dbnode = { path = "../dbnode" }
+morzedb-proto = { path = "../proto" }
+serde.workspace = true
+serde_json = "1"
+shinkansen = { path = "../../../shinkansen" }
+snode = { path = "../../../snode" }

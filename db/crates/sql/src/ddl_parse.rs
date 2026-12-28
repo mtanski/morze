@@ -44,7 +44,7 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<SpannedToken<'_>>, SqlError> {
     Ok(out)
 }
 
-pub(super) fn split_statements(input: &str) -> Result<Vec<&str>, SqlError> {
+pub fn split_statements(input: &str) -> Result<Vec<&str>, SqlError> {
     let tokens = tokenize(input)?;
     let mut stmts = Vec::new();
     let mut seg_start = 0usize;
