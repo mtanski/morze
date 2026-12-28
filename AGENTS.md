@@ -73,6 +73,13 @@ hang indefinitely, and pass `--jobs=4` to `bazel test //...`.
   `rtrb` pushes from sibling lanes or background workers. Pair lock-free
   queues with an `eventfd` wakeup doorbell + Dekker `sleeping` flag (or a
   short adaptive busy-poll window before parking).
+- **Session-level auth (zero per-op hot-path auth):** Authenticate once at
+  session/connection establishment (`shinkansen` `Frame::Hello` handshake or
+  `morze_auth::ConnectionAuthMiddleware::authenticate_session`) and cache a
+  `Copy` `AuthenticatedSession` capability bitmask. Do NOT wrap every RPC in
+  a per-op auth envelope, allocate `Principal`/`Resource` strings, or
+  re-verify credentials on every op on `snode`, `cnode`, `lfsnode`, or
+  `dbnode` hot paths; per-op checks must be O(1) integer/bitmask checks only.
 
 ## Deliverables vs. harnesses
 - Harnesses, tests, models, and microbenchmarks validate the deliverable — they

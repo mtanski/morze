@@ -555,9 +555,221 @@ impl LaneAuthCache {
     }
 }
 
+/// FNV-1a 64-bit hash of a tenant identifier for zero-allocation hot-path checks.
+#[inline]
+pub fn hash_tenant_id(tenant_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in tenant_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Bitmask representation of [`Action`] for zero-allocation session checks.
+#[inline]
+const fn action_bit(action: Action) -> u8 {
+    match action {
+        Action::Read => 1 << 0,
+        Action::Write => 1 << 1,
+        Action::Ddl => 1 << 2,
+        Action::Admin => 1 << 3,
+    }
+}
+
+/// Compact `Copy` capability token produced once per connection/session handshake.
+///
+/// Hot-path handlers check [`Self::allows`] using integer/bitmask operations
+/// with zero heap allocations, zero locks, and zero string comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticatedSession {
+    action_mask: u8,
+    tenant_hash: u64,
+    allow_any_tenant: bool,
+    expires_at_ms: Option<u64>,
+}
+
+impl AuthenticatedSession {
+    /// Returns a permissive session allowing all actions and tenants (used when
+    /// authentication is disabled or backed by `AllowAllAuth`).
+    #[inline]
+    pub const fn allow_all() -> Self {
+        Self {
+            action_mask: 0x0f,
+            tenant_hash: 0,
+            allow_any_tenant: true,
+            expires_at_ms: None,
+        }
+    }
+
+    /// Returns the bitmask of permitted [`Action`]s.
+    #[inline]
+    pub const fn action_mask(&self) -> u8 {
+        self.action_mask
+    }
+
+    /// Returns the precomputed FNV-1a hash of the principal's tenant ID.
+    #[inline]
+    pub const fn tenant_hash(&self) -> u64 {
+        self.tenant_hash
+    }
+
+    /// Returns the session expiration timestamp, if any.
+    #[inline]
+    pub const fn expires_at_ms(&self) -> Option<u64> {
+        self.expires_at_ms
+    }
+
+    /// Checks whether this session permits `action` on `expected_tenant_hash` at `now_ms`.
+    ///
+    /// Runs in constant time with zero allocations, zero locks, and zero string compares.
+    #[inline]
+    pub fn allows(
+        &self,
+        action: Action,
+        expected_tenant_hash: u64,
+        now_ms: u64,
+    ) -> Result<(), AuthError> {
+        if let Some(expires_at_ms) = self.expires_at_ms {
+            if now_ms >= expires_at_ms {
+                return Err(AuthError::Expired {
+                    expires_at_ms,
+                    now_ms,
+                });
+            }
+        }
+        if !self.allow_any_tenant && self.tenant_hash != expected_tenant_hash {
+            return Err(AuthError::Denied("tenant mismatch"));
+        }
+        if (self.action_mask & action_bit(action)) == 0 {
+            return Err(AuthError::Denied("action not permitted"));
+        }
+        Ok(())
+    }
+}
+
+/// Reusable connection/session-level auth middleware.
+///
+/// Calls [`Authenticator::authenticate`] and computes the allowed [`Action`]
+/// bitmask **once** per connection/handshake via [`Self::authenticate_session`],
+/// so subsequent requests pay only [`AuthenticatedSession::allows`].
+#[derive(Clone)]
+pub struct ConnectionAuthMiddleware {
+    authenticator: Arc<dyn Authenticator>,
+    authorizer: Arc<dyn Authorizer>,
+}
+
+impl ConnectionAuthMiddleware {
+    /// Creates a new middleware wrapping the given authenticator and authorizer.
+    pub fn new(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
+        Self {
+            authenticator,
+            authorizer,
+        }
+    }
+
+    /// Authenticates `credential` once and precomputes the allowed action mask
+    /// for `tenant_id`.
+    pub fn authenticate_session(
+        &self,
+        credential: &[u8],
+        tenant_id: &str,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, AuthError> {
+        let principal = self.authenticator.authenticate(credential, now_ms)?;
+        if principal.is_expired(now_ms) {
+            return Err(AuthError::Expired {
+                expires_at_ms: principal.expires_at_ms.unwrap_or(0),
+                now_ms,
+            });
+        }
+        let allow_any_tenant = principal.tenant_id == "*" || principal.tenant_id.is_empty();
+        if !allow_any_tenant && principal.tenant_id != tenant_id {
+            return Err(AuthError::TenantMismatch {
+                expected: tenant_id.to_string(),
+                actual: principal.tenant_id,
+            });
+        }
+        let resource = Resource {
+            tenant_id: tenant_id.to_string(),
+            namespace: String::new(),
+            name: String::new(),
+        };
+        let mut action_mask = 0u8;
+        for action in [Action::Read, Action::Write, Action::Ddl, Action::Admin] {
+            if self.authorizer.authorize(&principal, &resource, action).is_ok() {
+                action_mask |= action_bit(action);
+            }
+        }
+        Ok(AuthenticatedSession {
+            action_mask,
+            tenant_hash: hash_tenant_id(tenant_id),
+            allow_any_tenant,
+            expires_at_ms: principal.expires_at_ms,
+        })
+    }
+
+    /// O(1) hot-path check against a previously authenticated session.
+    #[inline]
+    pub fn authorize_session(
+        &self,
+        session: &AuthenticatedSession,
+        action: Action,
+        expected_tenant_hash: u64,
+        now_ms: u64,
+    ) -> Result<(), AuthError> {
+        session.allows(action, expected_tenant_hash, now_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_auth_middleware_precomputes_mask_and_enforces_bounds() {
+        let mut authn = StaticTokenAuth::new();
+        authn.try_add_token(
+            b"reader-tok".to_vec(),
+            Principal {
+                tenant_id: "t1".into(),
+                subject_id: "u-read".into(),
+                roles: vec!["reader".into()],
+                expires_at_ms: Some(500),
+            },
+        ).expect("add token");
+        let mut authz = PolicyAclAuthorizer::new();
+        authz.add_rule(AclRule::new("reader", vec![Action::Read]));
+
+        let mw = ConnectionAuthMiddleware::new(Arc::new(authn), Arc::new(authz));
+        let sess = mw
+            .authenticate_session(b"reader-tok", "t1", 100)
+            .expect("auth should succeed");
+        let t1 = hash_tenant_id("t1");
+        let t2 = hash_tenant_id("t2");
+
+        assert!(mw.authorize_session(&sess, Action::Read, t1, 100).is_ok());
+        assert!(matches!(
+            mw.authorize_session(&sess, Action::Write, t1, 100),
+            Err(AuthError::Denied(_))
+        ));
+        assert!(matches!(
+            mw.authorize_session(&sess, Action::Read, t2, 100),
+            Err(AuthError::Denied(_))
+        ));
+        assert!(matches!(
+            mw.authorize_session(&sess, Action::Read, t1, 500),
+            Err(AuthError::Expired { .. })
+        ));
+        assert!(matches!(
+            mw.authenticate_session(b"reader-tok", "t2", 100),
+            Err(AuthError::TenantMismatch { .. })
+        ));
+        assert!(matches!(
+            mw.authenticate_session(b"wrong", "t1", 100),
+            Err(AuthError::InvalidCredential)
+        ));
+    }
 
     #[test]
     fn principal_expiry_and_roles() {
