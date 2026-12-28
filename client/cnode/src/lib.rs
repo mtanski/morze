@@ -1,5 +1,7 @@
 //! Client library for communicating with the `cnode` cluster control plane.
 
+pub mod discovery;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 

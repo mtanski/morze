@@ -1627,4 +1627,166 @@ mod tests {
             Err(SnodeClientError::RdmaFallbackRequired(_))
         ));
     }
+
+    #[test]
+    fn mock_rdma_scatter_gather_striped_get_range_healthy_and_degraded() {
+        use morze_ec::{encode_stripe, reconstruct_ulrc_local_shard, UniformCauchyLrcCodec};
+        use morze_rdma::mock::{MockFault, MockRdmaBackend};
+        use morze_rdma::{
+            MrPool, QpInitConfig, RdmaBackend, WcStatus, DEFAULT_MR_ACCESS,
+        };
+
+        let (k, l, g) = (4u8, 2u8, 1u8);
+        let codec = UniformCauchyLrcCodec::new(k, l, g).expect("ulrc codec");
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let encoded = encode_stripe(&codec, &payload).expect("encode");
+        let orig_len = payload.len() as u64;
+
+        let mut backend = MockRdmaBackend::new();
+        let cq = backend.create_cq(32, false).expect("create_cq");
+        let qp = backend
+            .create_qp(cq, cq, &QpInitConfig::default())
+            .expect("create_qp");
+        backend
+            .modify_qp_init(qp, 1, 0, DEFAULT_MR_ACCESS)
+            .expect("init");
+        let ep = RdmaEndpointInfo {
+            transport: RdmaTransport::RoceV2,
+            qpn: qp.qpn,
+            psn: 0,
+            lid: 0,
+            gid: [0; 16],
+            gid_index: 0,
+            mtu: 4096,
+        };
+        backend.modify_qp_rtr(qp, 1, &ep, 0).expect("rtr");
+        backend.modify_qp_rts(qp, 0, 14, 7, 7, 8).expect("rts");
+
+        // Destination MR simulating a caller-owned/GPU buffer receiving scatter-gather spans.
+        let mut dst_pool =
+            MrPool::new(&mut backend, 2048, 1, DEFAULT_MR_ACCESS).expect("dst pool");
+        let dst_slot = dst_pool.lease().expect("dst slot");
+
+        // Source MR holding each encoded shard on the "server".
+        let shard_size = encoded[0].len();
+        let mut src_pool =
+            MrPool::new(&mut backend, shard_size, encoded.len(), DEFAULT_MR_ACCESS)
+                .expect("src pool");
+        let mut src_slots = Vec::new();
+        src_pool
+            .lease_n(encoded.len(), &mut src_slots)
+            .expect("lease src slots");
+        for (i, slot) in src_slots.iter().enumerate() {
+            src_pool.slot_slice_mut(slot)[..encoded[i].len()].copy_from_slice(&encoded[i]);
+        }
+
+        // Cross-shard range [100..650) touching multiple data shards.
+        let req_off = 100u64;
+        let req_len = 550usize;
+        let dst_mr = RemoteMrSlice {
+            addr: dst_slot.info.addr,
+            len: req_len,
+            rkey: dst_slot.info.rkey,
+        };
+        let spans =
+            compute_striped_mr_spans(orig_len, k as usize, Some(req_off), dst_mr).expect("spans");
+        assert!(spans.len() >= 2, "expected cross-shard spans");
+
+        // Healthy scatter-gather: simulate server RDMA_WRITE into each span offset,
+        // including mlx5/irdma byte_len == 0 quirk on signaled RDMA_WRITE completions.
+        let mut wcs = Vec::new();
+        for (wr_idx, &(shard_idx, remote_off, sub_dst)) in spans.iter().enumerate() {
+            let payload_slice = SnodeClient::encode_rdma_get_range_payload(
+                1,
+                42,
+                remote_off,
+                &sub_dst.to_desc(qp.id).expect("desc"),
+            );
+            assert_eq!(payload_slice.len(), RDMA_OFFSET_DESC_PAYLOAD_LEN);
+            backend
+                .post_rdma_write(
+                    qp,
+                    wr_idx as u64 + 1,
+                    &src_slots[shard_idx].info,
+                    remote_off as usize,
+                    sub_dst.len,
+                    &sub_dst.to_desc(qp.id).expect("desc"),
+                    true,
+                )
+                .expect("post_rdma_write");
+        }
+        let n = backend.poll_cq_into(cq, &mut wcs, 16).expect("poll_cq");
+        assert_eq!(n, spans.len());
+        for wc in &wcs {
+            assert_eq!(wc.status, WcStatus::Success);
+            // MockRdmaBackend faithfully reports byte_len == 0 on RDMA_WRITE like mlx5/irdma.
+            assert_eq!(wc.byte_len, 0);
+        }
+        assert_eq!(
+            &dst_pool.slot_slice(&dst_slot)[..req_len],
+            &payload[req_off as usize..req_off as usize + req_len]
+        );
+
+        // Degraded scatter-gather: poison the first span with RemAccessErr while
+        // keeping healthy shards intact in the destination MR, then recover ONLY the
+        // failed shard via ULRC local-XOR and copy it into its span offset.
+        dst_pool.slot_slice_mut(&dst_slot)[..req_len].fill(0);
+        let failed_pos = 0usize;
+        let failed_shard_idx = spans[failed_pos].0;
+        let mut failed_spans = Vec::new();
+        for (pos, &(shard_idx, remote_off, sub_dst)) in spans.iter().enumerate() {
+            if pos == failed_pos {
+                backend
+                    .inject_fault(qp, MockFault::RemAccessErr)
+                    .expect("inject fault");
+            }
+            backend
+                .post_rdma_write(
+                    qp,
+                    100 + pos as u64,
+                    &src_slots[shard_idx].info,
+                    remote_off as usize,
+                    sub_dst.len,
+                    &sub_dst.to_desc(qp.id).expect("desc"),
+                    true,
+                )
+                .expect("post_rdma_write degraded");
+        }
+        let n = backend.poll_cq_into(cq, &mut wcs, 16).expect("poll_cq degraded");
+        assert_eq!(n, spans.len());
+        for (pos, wc) in wcs.iter().enumerate() {
+            if pos == failed_pos {
+                assert_eq!(wc.status, WcStatus::RemAccessErr);
+                failed_spans.push(spans[pos]);
+            } else {
+                assert_eq!(wc.status, WcStatus::Success);
+            }
+        }
+        assert_eq!(failed_spans.len(), 1);
+
+        // Reconstruct only the failed shard using ULRC local-group XOR helpers.
+        let helper_indices = codec.local_helpers_for(failed_shard_idx);
+        let helpers: Vec<(usize, &[u8])> = helper_indices
+            .iter()
+            .map(|&h| (h, encoded[h].as_slice()))
+            .collect();
+        let recovered =
+            reconstruct_ulrc_local_shard(&codec, failed_shard_idx, &helpers).expect("local xor");
+        let (_, remote_off, sub_dst) = failed_spans[0];
+        let dst_off = (sub_dst.addr - dst_slot.info.addr) as usize;
+        dst_pool.slot_slice_mut(&dst_slot)[dst_off..dst_off + sub_dst.len]
+            .copy_from_slice(&recovered[remote_off as usize..remote_off as usize + sub_dst.len]);
+
+        assert_eq!(
+            &dst_pool.slot_slice(&dst_slot)[..req_len],
+            &payload[req_off as usize..req_off as usize + req_len]
+        );
+
+        src_pool.release_n(&mut src_slots).expect("release src");
+        dst_pool.release(dst_slot).expect("release dst");
+        src_pool.deregister(&mut backend).expect("dereg src");
+        dst_pool.deregister(&mut backend).expect("dereg dst");
+        backend.destroy_qp(qp).expect("destroy qp");
+        backend.destroy_cq(cq).expect("destroy cq");
+    }
 }

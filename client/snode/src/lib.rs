@@ -15,7 +15,7 @@ pub mod rdma;
 #[cfg(feature = "rdma")]
 pub use rdma::{RdmaClientConfig, RdmaClientState, RemoteMrSlice};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -188,6 +188,10 @@ pub struct SnodeClient {
     payload_scratch: Vec<u8>,
     fanout_slots: Vec<FanoutSlot>,
     fanout_addrs: Vec<SessionKey>,
+    fanout_payloads: Vec<Vec<u8>>,
+    evict_scratch: Vec<SessionKey>,
+    stripe_shards_scratch: Vec<Option<Vec<u8>>>,
+    stripe_indices_scratch: Vec<usize>,
     #[cfg(feature = "rdma")]
     rdma_config: Option<RdmaClientConfig>,
     #[cfg(feature = "rdma")]
@@ -197,9 +201,15 @@ pub struct SnodeClient {
 impl SnodeClient {
     #[cfg(test)]
     pub(crate) fn from_map_for_test(anchor: &Anchor, map: ClusterMap) -> Self {
+        Self::from_map(anchor, map).expect("cnode client")
+    }
+
+    /// Construct a client from a cluster [`Anchor`] and an already-fetched
+    /// [`ClusterMap`] without issuing any network requests.
+    pub fn from_map(anchor: &Anchor, map: ClusterMap) -> Result<Self, SnodeClientError> {
         let map_epoch = map.map_epoch;
-        let cnode = CnodeClient::from_anchor(anchor).expect("cnode client");
-        Self {
+        let cnode = CnodeClient::from_anchor(anchor)?;
+        Ok(Self {
             cnode,
             map,
             mux_bearers: HashMap::new(),
@@ -217,11 +227,15 @@ impl SnodeClient {
             payload_scratch: Vec::new(),
             fanout_slots: Vec::new(),
             fanout_addrs: Vec::new(),
+            fanout_payloads: Vec::new(),
+            evict_scratch: Vec::new(),
+            stripe_shards_scratch: Vec::new(),
+            stripe_indices_scratch: Vec::new(),
             #[cfg(feature = "rdma")]
             rdma_config: None,
             #[cfg(feature = "rdma")]
             rdma_state: None,
-        }
+        })
     }
 
     /// Construct a client from a cluster [`Anchor`], fetching the initial [`ClusterMap`].
@@ -247,6 +261,10 @@ impl SnodeClient {
             payload_scratch: Vec::new(),
             fanout_slots: Vec::new(),
             fanout_addrs: Vec::new(),
+            fanout_payloads: Vec::new(),
+            evict_scratch: Vec::new(),
+            stripe_shards_scratch: Vec::new(),
+            stripe_indices_scratch: Vec::new(),
             #[cfg(feature = "rdma")]
             rdma_config: None,
             #[cfg(feature = "rdma")]
@@ -1181,23 +1199,8 @@ impl SnodeClient {
             let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
-            let mut acked = 0usize;
-            let mut stale = false;
-            let mut last_error = String::new();
-
-            for (i, addr) in addrs.iter().take(total).enumerate() {
-                let call_res = self.call_put_shard_addr(*addr, pool_id, chunk_id, epoch, &shards[i]);
-                match call_res {
-                    Ok(_) => acked += 1,
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
-            }
+            let (acked, stale, last_error) =
+                self.fanout_put_shards(&addrs, pool_id, chunk_id, epoch, &shards[..total.min(shards.len())]);
 
             if acked >= need {
                 return Ok((acked, acked < total));
@@ -1238,52 +1241,66 @@ impl SnodeClient {
             let cache_idx = self.resolve_cached_targets(pool_id, chunk_id, &protection, need)?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
-            let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
-            let mut have = 0usize;
+            let mut shards = std::mem::take(&mut self.stripe_shards_scratch);
+            shards.clear();
+            shards.resize(total, None);
             let mut stale = false;
             let mut last_error = String::new();
 
-            // Fetch data shards 0..k first, then parity shards k..k+m only as needed.
-            for &addr in addrs.iter().take(total) {
-                if have >= need {
-                    break;
-                }
-                match self.call_get_shard_addr(addr, pool_id, chunk_id, epoch, &key_payload) {
-                    Ok(body) => match parse_shard_header(&body) {
-                        Ok(hdr)
-                            if hdr.k == k
-                                && hdr.m == m
-                                && (hdr.shard_idx as usize) < total =>
-                        {
-                            let idx = hdr.shard_idx as usize;
-                            if shards[idx].is_none() {
-                                shards[idx] = Some(body);
-                                have += 1;
-                            }
-                        }
-                        Ok(hdr) => {
-                            last_error = format!(
-                                "unexpected shard geometry RS({},{}) idx={}",
-                                hdr.k, hdr.m, hdr.shard_idx
-                            );
-                        }
-                        Err(e) => {
-                            last_error = e.to_string();
-                        }
-                    },
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
+            // Phase 1: fetch systematic data shards 0..k concurrently.
+            let mut indices = std::mem::take(&mut self.stripe_indices_scratch);
+            indices.clear();
+            let data_end = need.min(addrs.len());
+            indices.extend(0..data_end);
+            self.fanout_get_shards(
+                &addrs,
+                &indices,
+                pool_id,
+                chunk_id,
+                epoch,
+                &key_payload,
+                k,
+                m,
+                total,
+                need,
+                &mut shards,
+                &mut stale,
+                &mut last_error,
+            );
+
+            // Phase 2: speculatively fetch parity shards k..total concurrently if
+            // any data shard failed or did not satisfy quorum.
+            let mut have = shards.iter().filter(|s| s.is_some()).count();
+            if have < need && addrs.len() > data_end {
+                indices.clear();
+                indices.extend(data_end..total.min(addrs.len()));
+                self.fanout_get_shards(
+                    &addrs,
+                    &indices,
+                    pool_id,
+                    chunk_id,
+                    epoch,
+                    &key_payload,
+                    k,
+                    m,
+                    total,
+                    need,
+                    &mut shards,
+                    &mut stale,
+                    &mut last_error,
+                );
+                have = shards.iter().filter(|s| s.is_some()).count();
             }
+            self.stripe_indices_scratch = indices;
 
             if have >= need {
-                return Ok(decode_stripe(&codec, &shards)?);
+                let decoded = decode_stripe(&codec, &shards);
+                shards.clear();
+                self.stripe_shards_scratch = shards;
+                return Ok(decoded?);
             }
+            shards.clear();
+            self.stripe_shards_scratch = shards;
             if stale && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
@@ -1506,23 +1523,8 @@ impl SnodeClient {
             )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
-            let mut acked = 0usize;
-            let mut stale = false;
-            let mut last_error = String::new();
-
-            for (i, addr) in addrs.iter().take(total).enumerate() {
-                let call_res = self.call_put_shard_addr(*addr, pool_id, chunk_id, epoch, &shards[i]);
-                match call_res {
-                    Ok(_) => acked += 1,
-                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                        stale = true;
-                        last_error = format!("stale epoch (code={code:#x})");
-                    }
-                    Err(e) => {
-                        last_error = e.to_string();
-                    }
-                }
-            }
+            let (acked, stale, last_error) =
+                self.fanout_put_shards(&addrs, pool_id, chunk_id, epoch, &shards[..total.min(shards.len())]);
 
             if acked >= need {
                 return Ok((acked, acked < total));
@@ -1539,99 +1541,6 @@ impl SnodeClient {
                 last_status_code: None,
             });
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_ulrc_slot(
-        &mut self,
-        addrs: &[SessionKey],
-        slot_idx: usize,
-        k: u8,
-        m: u8,
-        total: usize,
-        epoch: u64,
-        key_payload: &[u8; 20],
-        fetched: &mut [bool],
-        shards: &mut [Option<Vec<u8>>],
-        stale: &mut bool,
-        last_error: &mut String,
-    ) {
-        if slot_idx >= addrs.len() || fetched[slot_idx] {
-            return;
-        }
-        fetched[slot_idx] = true;
-        let pool_id = PoolId::from_le_bytes([
-            key_payload[0],
-            key_payload[1],
-            key_payload[2],
-            key_payload[3],
-        ]);
-        let chunk_id = ChunkId::from_le_bytes(
-            key_payload[4..20]
-                .try_into()
-                .expect("key_payload chunk_id slice is 16 bytes"),
-        );
-        match self.call_get_shard_addr(addrs[slot_idx], pool_id, chunk_id, epoch, key_payload) {
-            Ok(body) => match parse_shard_header(&body) {
-                Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
-                    let idx = hdr.shard_idx as usize;
-                    if shards[idx].is_none() {
-                        shards[idx] = Some(body);
-                    }
-                }
-                Ok(hdr) => {
-                    *last_error = format!(
-                        "unexpected shard geometry ULRC({},{}) idx={}",
-                        hdr.k, hdr.m, hdr.shard_idx
-                    );
-                }
-                Err(e) => {
-                    *last_error = e.to_string();
-                }
-            },
-            Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
-                *stale = true;
-                *last_error = format!("stale epoch (code={code:#x})");
-            }
-            Err(e) => {
-                *last_error = e.to_string();
-            }
-        }
-    }
-
-    fn call_put_shard_addr(
-        &mut self,
-        addr: SessionKey,
-        pool_id: PoolId,
-        chunk_id: ChunkId,
-        epoch: u64,
-        shard: &[u8],
-    ) -> Result<(), SnodeClientError> {
-        #[cfg(feature = "rdma")]
-        if let Some(res) = self.try_rdma_put_from_slice(addr, pool_id, chunk_id, epoch, shard) {
-            return res;
-        }
-        write_put_payload(&mut self.payload_scratch, pool_id, chunk_id, shard);
-        let payload = std::mem::take(&mut self.payload_scratch);
-        let res = self.call_addr(addr, OP_POOL_PUT, epoch, &payload);
-        self.payload_scratch = payload;
-        res.map(|_| ())
-    }
-
-    #[cfg_attr(not(feature = "rdma"), allow(unused_variables))]
-    fn call_get_shard_addr(
-        &mut self,
-        addr: SessionKey,
-        pool_id: PoolId,
-        chunk_id: ChunkId,
-        epoch: u64,
-        key_payload: &[u8; 20],
-    ) -> Result<Vec<u8>, SnodeClientError> {
-        #[cfg(feature = "rdma")]
-        if let Some(res) = self.try_rdma_get_to_vec(addr, pool_id, chunk_id, epoch) {
-            return res;
-        }
-        self.call_addr(addr, OP_POOL_GET, epoch, key_payload)
     }
 
     pub(crate) fn call_get_range_addr(
@@ -1696,38 +1605,80 @@ impl SnodeClient {
             )?;
             let addrs = self.placement_cache[cache_idx].1.clone();
             let epoch = self.map.map_epoch;
-            let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+            let mut shards = std::mem::take(&mut self.stripe_shards_scratch);
+            shards.clear();
+            shards.resize(total, None);
             let mut fetched: Vec<bool> = vec![false; total];
             let mut stale = false;
             let mut last_error = String::new();
 
-            // Step 1: fetch systematic data shards 0..k.
+            // Step 1: fetch systematic data shards 0..k concurrently.
+            let mut indices = std::mem::take(&mut self.stripe_indices_scratch);
+            indices.clear();
             for slot_idx in 0..need.min(addrs.len()) {
-                self.fetch_ulrc_slot(
-                    &addrs,
-                    slot_idx,
-                    k,
-                    m,
-                    total,
-                    epoch,
-                    &key_payload,
-                    &mut fetched,
-                    &mut shards,
-                    &mut stale,
-                    &mut last_error,
-                );
+                fetched[slot_idx] = true;
+                indices.push(slot_idx);
             }
+            self.fanout_get_shards(
+                &addrs,
+                &indices,
+                pool_id,
+                chunk_id,
+                epoch,
+                &key_payload,
+                k,
+                m,
+                total,
+                need,
+                &mut shards,
+                &mut stale,
+                &mut last_error,
+            );
             if shards[..need].iter().all(Option::is_some) {
-                return Ok(decode_stripe(&codec, &shards)?);
+                let decoded = decode_stripe(&codec, &shards);
+                shards.clear();
+                self.stripe_shards_scratch = shards;
+                self.stripe_indices_scratch = indices;
+                return Ok(decoded?);
             }
 
             // Step 2: attempt pure-XOR local-group recovery for every group missing
-            // only 1 data shard (fetching only its missing local siblings).
+            // only 1 data shard (fetching all missing local siblings concurrently).
             let mut missing_by_group: Vec<Vec<usize>> = vec![Vec::new(); l as usize];
             for idx in 0..need {
                 if shards[idx].is_none() {
                     missing_by_group[codec.group_of(idx)].push(idx);
                 }
+            }
+            indices.clear();
+            for grp_missing in &missing_by_group {
+                if grp_missing.len() != 1 {
+                    continue;
+                }
+                let missing_idx = grp_missing[0];
+                for &h in &codec.local_helpers_for(missing_idx) {
+                    if h < addrs.len() && shards[h].is_none() && !fetched[h] {
+                        fetched[h] = true;
+                        indices.push(h);
+                    }
+                }
+            }
+            if !indices.is_empty() {
+                self.fanout_get_shards(
+                    &addrs,
+                    &indices,
+                    pool_id,
+                    chunk_id,
+                    epoch,
+                    &key_payload,
+                    k,
+                    m,
+                    total,
+                    total,
+                    &mut shards,
+                    &mut stale,
+                    &mut last_error,
+                );
             }
             for grp_missing in &missing_by_group {
                 if grp_missing.len() != 1 {
@@ -1735,23 +1686,6 @@ impl SnodeClient {
                 }
                 let missing_idx = grp_missing[0];
                 let helper_indices = codec.local_helpers_for(missing_idx);
-                for &h in &helper_indices {
-                    if shards[h].is_none() {
-                        self.fetch_ulrc_slot(
-                            &addrs,
-                            h,
-                            k,
-                            m,
-                            total,
-                            epoch,
-                            &key_payload,
-                            &mut fetched,
-                            &mut shards,
-                            &mut stale,
-                            &mut last_error,
-                        );
-                    }
-                }
                 if helper_indices.iter().all(|&h| shards[h].is_some()) {
                     let helpers: Vec<(usize, &[u8])> = helper_indices
                         .iter()
@@ -1764,11 +1698,14 @@ impl SnodeClient {
                 }
             }
             if shards[..need].iter().all(Option::is_some) {
-                return Ok(decode_stripe(&codec, &shards)?);
+                let decoded = decode_stripe(&codec, &shards);
+                shards.clear();
+                self.stripe_shards_scratch = shards;
+                self.stripe_indices_scratch = indices;
+                return Ok(decoded?);
             }
 
-            // Step 3: global fallback across remaining unfetched shards until all
-            // missing data shards are globally reconstructible.
+            // Step 3: global fallback across remaining unfetched shards concurrently.
             let can_decode = |s: &[Option<Vec<u8>>]| -> bool {
                 let have = s.iter().filter(|x| x.is_some()).count();
                 if have < need {
@@ -1779,35 +1716,47 @@ impl SnodeClient {
             };
 
             if !can_decode(&shards) {
+                indices.clear();
                 for slot_idx in 0..addrs.len().min(total) {
-                    if can_decode(&shards) {
-                        break;
+                    if !fetched[slot_idx] {
+                        fetched[slot_idx] = true;
+                        indices.push(slot_idx);
                     }
-                    self.fetch_ulrc_slot(
+                }
+                if !indices.is_empty() {
+                    self.fanout_get_shards(
                         &addrs,
-                        slot_idx,
+                        &indices,
+                        pool_id,
+                        chunk_id,
+                        epoch,
+                        &key_payload,
                         k,
                         m,
                         total,
-                        epoch,
-                        &key_payload,
-                        &mut fetched,
+                        total,
                         &mut shards,
                         &mut stale,
                         &mut last_error,
                     );
                 }
             }
+            self.stripe_indices_scratch = indices;
 
             if can_decode(&shards) {
-                return Ok(decode_stripe(&codec, &shards)?);
+                let decoded = decode_stripe(&codec, &shards);
+                shards.clear();
+                self.stripe_shards_scratch = shards;
+                return Ok(decoded?);
             }
+            let have = shards.iter().filter(|x| x.is_some()).count();
+            shards.clear();
+            self.stripe_shards_scratch = shards;
             if stale && !refreshed {
                 refreshed = true;
                 self.refresh_map()?;
                 continue;
             }
-            let have = shards.iter().filter(|x| x.is_some()).count();
             return Err(SnodeClientError::QuorumNotReached {
                 acked: have,
                 need,
@@ -2482,6 +2431,88 @@ impl SnodeClient {
         self.list_pool_chunks(addr, pool_id, cursor, limit)
     }
 
+    /// Enumerate all chunk IDs in `pool_id` across every matching `Up` and
+    /// `Draining` snode device in the cached cluster map, using monotonic `u128`
+    /// pagination across 256-carry boundaries.
+    ///
+    /// Fails closed if any `Down` node holds a matching non-`Out` device for
+    /// `pool_id`, so callers (such as GC or inventory) never observe an
+    /// incomplete chunk set silently.
+    pub fn list_all_pool_chunks(
+        &mut self,
+        pool_id: PoolId,
+    ) -> Result<Vec<ChunkId>, SnodeClientError> {
+        const PAGE_LIMIT: u32 = 1024;
+        let pool = self.map.pools.get(&pool_id).ok_or_else(|| SnodeClientError::Rpc {
+            code: CODE_NOT_FOUND,
+            message: format!("unknown pool {pool_id}"),
+        })?;
+        let required_class = pool.policy.device_class;
+
+        let mut addrs: Vec<SocketAddr> = Vec::new();
+        for node in self.map.nodes.values() {
+            let matching_devs: Vec<_> = node
+                .devices
+                .values()
+                .filter(|d| {
+                    d.state != cnode::map::DeviceState::Out
+                        && required_class.map_or(true, |c| d.caps.device_class == c)
+                })
+                .collect();
+            if matching_devs.is_empty() {
+                continue;
+            }
+            if node.state == cnode::map::NodeState::Down {
+                return Err(SnodeClientError::AllReplicasFailed {
+                    chunk_id: 0,
+                    last_error: format!(
+                        "node {} ({}) is Down with {} matching non-Out device(s) for pool {pool_id}",
+                        node.node_id,
+                        node.addr,
+                        matching_devs.len()
+                    ),
+                    last_status_code: None,
+                });
+            }
+            // Include both Up and Draining nodes so migrating chunks are never skipped.
+            for dev in matching_devs {
+                let ip: IpAddr = node.addr.parse().map_err(|e: std::net::AddrParseError| {
+                    SnodeClientError::InvalidAddr {
+                        addr: node.addr.clone(),
+                        port: dev.udp_port,
+                        message: e.to_string(),
+                    }
+                })?;
+                let sock = SocketAddr::new(ip, dev.udp_port);
+                if !addrs.contains(&sock) {
+                    addrs.push(sock);
+                }
+            }
+        }
+
+        let mut all_ids: BTreeSet<ChunkId> = BTreeSet::new();
+        for addr in addrs {
+            let mut cursor: ChunkId = 0;
+            loop {
+                let page = self.list_pool_chunks(addr, pool_id, cursor, PAGE_LIMIT)?;
+                let page_len = page.len();
+                let last_id = page.last().copied();
+                all_ids.extend(page);
+                if (page_len as u32) < PAGE_LIMIT {
+                    break;
+                }
+                let Some(last) = last_id else {
+                    break;
+                };
+                match next_pool_list_cursor(cursor, last)? {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+        }
+        Ok(all_ids.into_iter().collect())
+    }
+
     /// Fetch raw chunk bytes (including any version header) directly from a single `snode` device.
     pub fn get_from_device(
         &mut self,
@@ -2937,6 +2968,568 @@ impl SnodeClient {
                 self.fanout_slots = slots;
                 self.fanout_addrs = unique_addrs;
                 return result;
+            }
+
+            if backoff.wait() {
+                clock_tick = 0;
+            }
+        }
+    }
+
+    /// Pipelined multi-shard `OP_POOL_PUT` fan-out across `addrs[0..shards.len()]`.
+    ///
+    /// Attempts zero-copy RDMA per shard when enabled and falls back to concurrent
+    /// multiplexed UDP sessions for all remaining shards, reusing `self.fanout_slots`.
+    fn fanout_put_shards(
+        &mut self,
+        addrs: &[SessionKey],
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+        shards: &[Vec<u8>],
+    ) -> (usize, bool, String) {
+        let count = addrs.len().min(shards.len());
+        if count == 0 {
+            return (0, false, String::new());
+        }
+        let mut acked = 0usize;
+        let mut stale = false;
+        let mut last_error = String::new();
+
+        let mut slots = std::mem::take(&mut self.fanout_slots);
+        let mut unique_addrs = std::mem::take(&mut self.fanout_addrs);
+        unique_addrs.clear();
+        let mut payloads = std::mem::take(&mut self.fanout_payloads);
+        let mut payload_count = 0usize;
+        let mut slot_count = 0usize;
+
+        for i in 0..count {
+            let addr = addrs[i];
+            #[cfg(feature = "rdma")]
+            if let Some(res) =
+                self.try_rdma_put_from_slice(addr, pool_id, chunk_id, epoch, &shards[i])
+            {
+                match res {
+                    Ok(()) => acked += 1,
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        stale = true;
+                        last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => last_error = e.to_string(),
+                }
+                continue;
+            }
+            if let Err(e) = self.ensure_session(addr, &unique_addrs) {
+                last_error = e.to_string();
+                continue;
+            }
+            if !unique_addrs.contains(&addr) {
+                unique_addrs.push(addr);
+            }
+            if payload_count < payloads.len() {
+                payloads[payload_count].clear();
+                write_put_payload(&mut payloads[payload_count], pool_id, chunk_id, &shards[i]);
+            } else {
+                let mut payload = Vec::new();
+                write_put_payload(&mut payload, pool_id, chunk_id, &shards[i]);
+                payloads.push(payload);
+            }
+            payload_count += 1;
+            if slot_count < slots.len() {
+                let slot = &mut slots[slot_count];
+                slot.addr = addr;
+                slot.state = SlotState::NeedSubmit;
+                slot.stream_buf.clear();
+            } else {
+                slots.push(FanoutSlot {
+                    addr,
+                    state: SlotState::NeedSubmit,
+                    stream_buf: Vec::new(),
+                });
+            }
+            slot_count += 1;
+        }
+
+        if slot_count == 0 {
+            self.fanout_slots = slots;
+            self.fanout_addrs = unique_addrs;
+            self.fanout_payloads = payloads;
+            return (acked, stale, last_error);
+        }
+
+        let active_slots = &mut slots[..slot_count];
+        let mut remaining = slot_count;
+        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
+        let mut now = now_ms();
+        let mut backoff = PollBackoff::new();
+        let mut clock_tick: usize = 0;
+        let mut evict_addrs = std::mem::take(&mut self.evict_scratch);
+        evict_addrs.clear();
+
+        loop {
+            if clock_tick == 0 {
+                now = now_ms();
+            }
+            clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
+
+            for (idx, slot) in active_slots.iter_mut().enumerate() {
+                if slot.state != SlotState::NeedSubmit {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&slot.addr) else {
+                    slot.state = SlotState::Done;
+                    remaining = remaining.saturating_sub(1);
+                    continue;
+                };
+                if let Some(&pos) = self.session_ring_index.get(&slot.addr) {
+                    self.session_ring[pos].1 = true;
+                }
+                let payload = &payloads[idx];
+                let res = if payload.len() > 8192 {
+                    session.submit_stream_idempotent(
+                        OP_POOL_PUT,
+                        0,
+                        epoch,
+                        payload,
+                        self.timeout_ms,
+                        now,
+                        true,
+                    )
+                } else {
+                    session.submit_small(OP_POOL_PUT, 0, epoch, payload, self.timeout_ms, now, true)
+                };
+                match res {
+                    Ok(id) => slot.state = SlotState::InFlight(id),
+                    Err(shinkansen::client::session::SubmitError::Handshake)
+                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {}
+                    Err(e) => {
+                        last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                        slot.state = SlotState::Done;
+                        remaining = remaining.saturating_sub(1);
+                    }
+                }
+            }
+
+            evict_addrs.clear();
+            for &addr in &unique_addrs {
+                if !active_slots
+                    .iter()
+                    .any(|s| s.addr == addr && s.state != SlotState::Done)
+                {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&addr) else {
+                    continue;
+                };
+                for event in session.poll(now) {
+                    match event {
+                        Event::HandshakeFailed { reason } => {
+                            last_error = SnodeClientError::Handshake(format!("{reason:?}")).to_string();
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
+                            }
+                        }
+                        Event::Completed { request_id, reply } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                match reply {
+                                    Reply::Ok { .. } => acked += 1,
+                                    Reply::Err { code, message } => {
+                                        if code == CODE_STALE_EPOCH {
+                                            stale = true;
+                                            last_error = format!("stale epoch (code={code:#x})");
+                                        } else {
+                                            last_error =
+                                                SnodeClientError::Rpc { code, message }.to_string();
+                                        }
+                                    }
+                                    Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                        last_error =
+                                            SnodeClientError::UnexpectedReply("chunk").to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamChunk {
+                            request_id, reply, ..
+                        } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                if let Reply::Err { code, message }
+                                | Reply::ChunkErr { code, message } = reply
+                                {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                    if code == CODE_STALE_EPOCH {
+                                        stale = true;
+                                        last_error = format!("stale epoch (code={code:#x})");
+                                    } else {
+                                        last_error =
+                                            SnodeClientError::Rpc { code, message }.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamCompleted { request_id, .. } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                acked += 1;
+                            }
+                        }
+                        Event::TimedOut { request_id, .. }
+                            if active_slots.iter().any(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) =>
+                        {
+                            last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for addr in evict_addrs.drain(..) {
+                self.remove_session(&addr);
+            }
+
+            if remaining == 0 || now >= deadline_ms {
+                if now >= deadline_ms {
+                    for slot in active_slots.iter() {
+                        if slot.state != SlotState::Done {
+                            self.remove_session(&slot.addr);
+                        }
+                    }
+                    if last_error.is_empty() {
+                        last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                    }
+                }
+                self.fanout_slots = slots;
+                self.fanout_addrs = unique_addrs;
+                self.fanout_payloads = payloads;
+                self.evict_scratch = evict_addrs;
+                return (acked, stale, last_error);
+            }
+
+            if backoff.wait() {
+                clock_tick = 0;
+            }
+        }
+    }
+
+    /// Parallel multi-shard `OP_POOL_GET` fan-out across `slot_indices`.
+    ///
+    /// Attempts zero-copy RDMA per slot when enabled, issues all remaining reads
+    /// concurrently via shared `mux_bearers` / `Session`s, and returns early as
+    /// soon as `early_stop_count` unique valid shards are populated in `shards`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "rdma"), allow(unused_variables))]
+    fn fanout_get_shards(
+        &mut self,
+        addrs: &[SessionKey],
+        slot_indices: &[usize],
+        pool_id: PoolId,
+        chunk_id: ChunkId,
+        epoch: u64,
+        key_payload: &[u8; 20],
+        k: u8,
+        m: u8,
+        total: usize,
+        early_stop_count: usize,
+        shards: &mut [Option<Vec<u8>>],
+        stale: &mut bool,
+        last_error: &mut String,
+    ) {
+        let mut have = shards.iter().filter(|s| s.is_some()).count();
+        if have >= early_stop_count || slot_indices.is_empty() {
+            return;
+        }
+
+        let mut slots = std::mem::take(&mut self.fanout_slots);
+        let mut unique_addrs = std::mem::take(&mut self.fanout_addrs);
+        unique_addrs.clear();
+        let mut slot_count = 0usize;
+
+        for &slot_idx in slot_indices {
+            if have >= early_stop_count {
+                break;
+            }
+            if slot_idx >= addrs.len() {
+                continue;
+            }
+            let addr = addrs[slot_idx];
+            #[cfg(feature = "rdma")]
+            if let Some(res) = self.try_rdma_get_to_vec(addr, pool_id, chunk_id, epoch) {
+                match res {
+                    Ok(body) => match parse_shard_header(&body) {
+                        Ok(hdr)
+                            if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total =>
+                        {
+                            let idx = hdr.shard_idx as usize;
+                            if shards[idx].is_none() {
+                                shards[idx] = Some(body);
+                                have += 1;
+                            }
+                        }
+                        Ok(hdr) => {
+                            *last_error = format!(
+                                "unexpected shard geometry ({},{}) idx={}",
+                                hdr.k, hdr.m, hdr.shard_idx
+                            );
+                        }
+                        Err(e) => *last_error = e.to_string(),
+                    },
+                    Err(SnodeClientError::Rpc { code, .. }) if code == CODE_STALE_EPOCH => {
+                        *stale = true;
+                        *last_error = format!("stale epoch (code={code:#x})");
+                    }
+                    Err(e) => *last_error = e.to_string(),
+                }
+                continue;
+            }
+            if let Err(e) = self.ensure_session(addr, &unique_addrs) {
+                *last_error = e.to_string();
+                continue;
+            }
+            if !unique_addrs.contains(&addr) {
+                unique_addrs.push(addr);
+            }
+            if slot_count < slots.len() {
+                let slot = &mut slots[slot_count];
+                slot.addr = addr;
+                slot.state = SlotState::NeedSubmit;
+                slot.stream_buf.clear();
+            } else {
+                slots.push(FanoutSlot {
+                    addr,
+                    state: SlotState::NeedSubmit,
+                    stream_buf: Vec::new(),
+                });
+            }
+            slot_count += 1;
+        }
+
+        if slot_count == 0 || have >= early_stop_count {
+            self.fanout_slots = slots;
+            self.fanout_addrs = unique_addrs;
+            return;
+        }
+
+        let active_slots = &mut slots[..slot_count];
+        let mut remaining = slot_count;
+        let deadline_ms = now_ms().saturating_add(self.timeout_ms);
+        let mut now = now_ms();
+        let mut backoff = PollBackoff::new();
+        let mut clock_tick: usize = 0;
+        let mut evict_addrs = std::mem::take(&mut self.evict_scratch);
+        evict_addrs.clear();
+
+        let record_body = |body: Vec<u8>,
+                               shards: &mut [Option<Vec<u8>>],
+                               have: &mut usize,
+                               last_error: &mut String| {
+            match parse_shard_header(&body) {
+                Ok(hdr) if hdr.k == k && hdr.m == m && (hdr.shard_idx as usize) < total => {
+                    let idx = hdr.shard_idx as usize;
+                    if shards[idx].is_none() {
+                        shards[idx] = Some(body);
+                        *have += 1;
+                    }
+                }
+                Ok(hdr) => {
+                    *last_error = format!(
+                        "unexpected shard geometry ({},{}) idx={}",
+                        hdr.k, hdr.m, hdr.shard_idx
+                    );
+                }
+                Err(e) => *last_error = e.to_string(),
+            }
+        };
+
+        loop {
+            if clock_tick == 0 {
+                now = now_ms();
+            }
+            clock_tick = (clock_tick + 1) & (POLL_CLOCK_STRIDE - 1);
+
+            for slot in active_slots.iter_mut() {
+                if slot.state != SlotState::NeedSubmit {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&slot.addr) else {
+                    slot.state = SlotState::Done;
+                    remaining = remaining.saturating_sub(1);
+                    continue;
+                };
+                if let Some(&pos) = self.session_ring_index.get(&slot.addr) {
+                    self.session_ring[pos].1 = true;
+                }
+                match session.submit_small(
+                    OP_POOL_GET,
+                    0,
+                    epoch,
+                    key_payload,
+                    self.timeout_ms,
+                    now,
+                    true,
+                ) {
+                    Ok(id) => slot.state = SlotState::InFlight(id),
+                    Err(shinkansen::client::session::SubmitError::Handshake)
+                    | Err(shinkansen::client::session::SubmitError::NoCredit) => {}
+                    Err(e) => {
+                        *last_error = SnodeClientError::Submit(format!("{e:?}")).to_string();
+                        slot.state = SlotState::Done;
+                        remaining = remaining.saturating_sub(1);
+                    }
+                }
+            }
+
+            evict_addrs.clear();
+            for &addr in &unique_addrs {
+                if !active_slots
+                    .iter()
+                    .any(|s| s.addr == addr && s.state != SlotState::Done)
+                {
+                    continue;
+                }
+                let Some(session) = self.sessions.get_mut(&addr) else {
+                    continue;
+                };
+                for event in session.poll(now) {
+                    match event {
+                        Event::HandshakeFailed { reason } => {
+                            *last_error =
+                                SnodeClientError::Handshake(format!("{reason:?}")).to_string();
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
+                            }
+                        }
+                        Event::Completed { request_id, reply } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                match reply {
+                                    Reply::Ok { body } => {
+                                        record_body(body.to_vec(), shards, &mut have, last_error);
+                                    }
+                                    Reply::Err { code, message } => {
+                                        if code == CODE_STALE_EPOCH {
+                                            *stale = true;
+                                            *last_error = format!("stale epoch (code={code:#x})");
+                                        } else {
+                                            *last_error =
+                                                SnodeClientError::Rpc { code, message }.to_string();
+                                        }
+                                    }
+                                    Reply::Chunk { .. } | Reply::ChunkErr { .. } => {
+                                        *last_error =
+                                            SnodeClientError::UnexpectedReply("chunk").to_string();
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamChunk {
+                            request_id, reply, ..
+                        } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                match reply {
+                                    Reply::Ok { body } | Reply::Chunk { body } => {
+                                        slot.stream_buf.extend_from_slice(&body);
+                                    }
+                                    Reply::Err { code, message }
+                                    | Reply::ChunkErr { code, message } => {
+                                        slot.state = SlotState::Done;
+                                        remaining = remaining.saturating_sub(1);
+                                        if code == CODE_STALE_EPOCH {
+                                            *stale = true;
+                                            *last_error = format!("stale epoch (code={code:#x})");
+                                        } else {
+                                            *last_error =
+                                                SnodeClientError::Rpc { code, message }.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Event::StreamCompleted { request_id, .. } => {
+                            if let Some(slot) = active_slots.iter_mut().find(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) {
+                                slot.state = SlotState::Done;
+                                remaining = remaining.saturating_sub(1);
+                                let body = std::mem::take(&mut slot.stream_buf);
+                                record_body(body, shards, &mut have, last_error);
+                            }
+                        }
+                        Event::TimedOut { request_id, .. }
+                            if active_slots.iter().any(|s| {
+                                s.addr == addr && s.state == SlotState::InFlight(request_id)
+                            }) =>
+                        {
+                            *last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                            for slot in active_slots.iter_mut() {
+                                if slot.addr == addr && slot.state != SlotState::Done {
+                                    slot.state = SlotState::Done;
+                                    remaining = remaining.saturating_sub(1);
+                                }
+                            }
+                            if !evict_addrs.contains(&addr) {
+                                evict_addrs.push(addr);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for addr in evict_addrs.drain(..) {
+                self.remove_session(&addr);
+            }
+
+            if have >= early_stop_count || remaining == 0 || now >= deadline_ms {
+                if now >= deadline_ms {
+                    for slot in active_slots.iter() {
+                        if slot.state != SlotState::Done {
+                            self.remove_session(&slot.addr);
+                        }
+                    }
+                    if last_error.is_empty() {
+                        *last_error = SnodeClientError::Timeout(self.timeout_ms).to_string();
+                    }
+                }
+                self.fanout_slots = slots;
+                self.fanout_addrs = unique_addrs;
+                self.evict_scratch = evict_addrs;
+                return;
             }
 
             if backoff.wait() {
@@ -4163,6 +4756,97 @@ mod tests {
     }
 
     #[test]
+    fn list_all_pool_chunks_fails_closed_on_down_node() {
+        let mut map = ClusterMap::new(1);
+        map.map_epoch = 1;
+        let pool_id = 7;
+        map.pools.insert(
+            pool_id,
+            cnode::map::Pool {
+                pool_id,
+                name: "p".into(),
+                policy: cnode::map::PoolPolicy {
+                    device_class: Some(diskio::DeviceClass::Nvme),
+                    failure_domain_level: String::new(),
+                    flush_policy: diskio::FlushPolicy::None,
+                    default_protection: ProtectionSpec::Replicate { n: 1, w: 1 },
+                    allowed_protections: vec![ProtectionSpec::Replicate { n: 1, w: 1 }],
+                    max_bytes: None,
+                    domain_constraints: Vec::new(),
+                    is_meta: false,
+                },
+                pg_count: 1,
+            },
+        );
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            10,
+            cnode::map::DeviceRecord {
+                device_id: 10,
+                udp_port: 19001,
+                caps: cnode::map::DriveCaps {
+                    device_class: diskio::DeviceClass::Nvme,
+                    alloc_unit_bytes: 4 * 1024 * 1024,
+                    lanes: 1,
+                },
+                shard_count: 1,
+                capacity_bytes: 1 << 30,
+                used_bytes: 0,
+                state: cnode::map::DeviceState::In,
+                rdma: None,
+            },
+        );
+        map.nodes.insert(
+            1,
+            cnode::map::NodeRecord {
+                node_id: 1,
+                addr: "127.0.0.1".into(),
+                failure_domain: cnode::map::FailureDomain::default(),
+                state: cnode::map::NodeState::Down,
+                lease_until_ms: 0,
+                devices,
+            },
+        );
+
+        let anchor = cnode::wire::Anchor {
+            cluster_uuid: 1,
+            peers: vec![cnode::wire::AnchorPeer {
+                id: 1,
+                addr: "127.0.0.1:19999".into(),
+            }],
+            auth_token: None,
+        };
+        let mut client = SnodeClient::from_map_for_test(&anchor, map);
+        let err = client
+            .list_all_pool_chunks(pool_id)
+            .expect_err("Down node with non-Out matching device must fail closed");
+        assert!(
+            matches!(err, SnodeClientError::AllReplicasFailed { .. }),
+            "expected AllReplicasFailed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn pool_list_cursor_advances_across_256_carry_and_rejects_non_monotonic() {
+        assert_eq!(next_pool_list_cursor(0, 255).unwrap(), Some(256));
+        assert_eq!(next_pool_list_cursor(255, 255).unwrap(), Some(256));
+        assert_eq!(next_pool_list_cursor(256, 256).unwrap(), Some(257));
+        assert_eq!(next_pool_list_cursor(256, ChunkId::MAX).unwrap(), None);
+        assert!(matches!(
+            next_pool_list_cursor(256, 255),
+            Err(SnodeClientError::MalformedResponse(
+                "non-monotonic OP_POOL_LIST page"
+            ))
+        ));
+        assert!(matches!(
+            next_pool_list_cursor(10, 0),
+            Err(SnodeClientError::MalformedResponse(
+                "non-monotonic OP_POOL_LIST page"
+            ))
+        ));
+    }
+
+    #[test]
     fn get_range_phase2_prefers_phase1_winning_versioned_replica() {
         let stale: SessionKey = ("127.0.0.1:10001".parse().unwrap(), 0);
         let fresh: SessionKey = ("127.0.0.1:10002".parse().unwrap(), 0);
@@ -4197,6 +4881,22 @@ mod tests {
         .expect("fallback");
         assert_eq!(fallback, b"stale-longer-body");
     }
+}
+
+fn next_pool_list_cursor(
+    cursor: ChunkId,
+    last: ChunkId,
+) -> Result<Option<ChunkId>, SnodeClientError> {
+    if last == ChunkId::MAX {
+        return Ok(None);
+    }
+    let next = last.saturating_add(1);
+    if next <= cursor {
+        return Err(SnodeClientError::MalformedResponse(
+            "non-monotonic OP_POOL_LIST page",
+        ));
+    }
+    Ok(Some(next))
 }
 
 fn select_range_probe_winners(

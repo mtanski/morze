@@ -1357,3 +1357,62 @@ fn delayed_policy_continuous_writes_trigger_cow_without_would_block() {
     mgr.shutdown();
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn alloc_chunks_bulk_success_and_atomic_rollback_on_enospc() {
+    let path = temp_path("alloc_chunks_bulk_enospc");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024,
+        // Total capacity: 4 units = 1 MiB.
+        unit_count: 4,
+        shard_meta_len: 256 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+    lanes[0].drain_standby();
+
+    // Mixed zero, small (packed), and large (free-extent) batch that fits.
+    let batch = lanes[0]
+        .alloc_chunks_bulk(0, &[0, 4096, 8192, 256 * 1024])
+        .expect("bulk alloc fitting in 4 units must succeed");
+    assert_eq!(batch.len(), 4);
+    assert!(batch[0].is_empty());
+    assert!(!batch[1].is_empty());
+    assert!(!batch[2].is_empty());
+    assert!(!batch[3].is_empty());
+    lanes[0].free_extents_bulk(batch);
+
+    // Oversized batch must fail with ENOSPC and roll back every previously
+    // allocated extent so no units are leaked.
+    let err = lanes[0]
+        .alloc_chunks_bulk(
+            0,
+            &[256 * 1024, 256 * 1024, 256 * 1024, 256 * 1024, 256 * 1024],
+        )
+        .expect_err("oversized bulk alloc must fail with ENOSPC");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+
+    // Allow background UnitManager to recycle released units, then verify all 4 are free.
+    let mut retry_ok = false;
+    for _ in 0..50 {
+        lanes[0].drain_standby();
+        if let Ok(retry) = lanes[0].alloc_chunks_bulk(
+            0,
+            &[256 * 1024, 256 * 1024, 256 * 1024, 256 * 1024],
+        ) {
+            assert_eq!(retry.len(), 4);
+            lanes[0].free_extents_bulk(retry);
+            retry_ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(retry_ok, "all 4 units must be free after atomic rollback");
+
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}

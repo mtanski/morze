@@ -1,0 +1,8 @@
+[package]
+name = "morze-testkit"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Split chunk-store traits, InMemoryCluster, and deterministic FaultInjectStore for tests"
+
+[dependencies]

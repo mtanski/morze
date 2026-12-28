@@ -10,7 +10,8 @@ use cnode::placement::chunk_pg;
 use cnode::wire::Anchor;
 use morze_cnode_client::CnodeClient;
 use morze_ec::{
-    decode_stripe, encode_stripe, parse_shard_header, EcCodec, RsCodec, UniformCauchyLrcCodec,
+    decode_stripe, encode_stripe, parse_shard_header, reconstruct_ulrc_local_shard, EcCodec,
+    RsCodec, UniformCauchyLrcCodec,
 };
 use shinkansen::bearer::{BatchIoUring, MuxBearer};
 use shinkansen::client::session::SubmitError;
@@ -94,6 +95,26 @@ struct OpSlot {
     stream_buf: Vec<u8>,
 }
 
+/// Typed two-phase state machine for replicated byte-range reads.
+///
+/// Phase 1 (`Probing`) records the winning `(epoch, seq)` slots whose header
+/// format matches the newest replica. Transitioning to Phase 2 (`Fetching`)
+/// consumes `winning_slots` directly so Phase 2 can never ignore Phase 1 winners.
+#[derive(Debug, Default)]
+enum RangeFetchPhase {
+    #[default]
+    None,
+    Probing {
+        best: Option<((u64, u32), usize, usize)>,
+        winning_slots: Vec<usize>,
+    },
+    Fetching {
+        winning_slots: Vec<usize>,
+        best: Option<Bytes>,
+        best_from_winner: bool,
+    },
+}
+
 struct OpState {
     kind: OpKind,
     op_code: u8,
@@ -114,10 +135,7 @@ struct OpState {
     priority_rpc_error: Option<(u16, String)>,
     not_found_error: Option<(u16, String)>,
     versioned_reads: Vec<((u64, u32), Bytes)>,
-    range_best: Option<Bytes>,
-    range_best_from_winner: bool,
-    range_probe_best: Option<((u64, u32), usize, usize)>,
-    range_probe_winners: Vec<usize>,
+    range_phase: RangeFetchPhase,
     ec_shards: Vec<Option<Vec<u8>>>,
 }
 
@@ -219,18 +237,24 @@ impl OpState {
                     }),
                 }
             }
-            OpKind::GetRangeReplicated { max_len, .. } => match self.range_best.take() {
-                Some(data) => {
-                    let mut out = Vec::from(data);
-                    out.truncate(max_len as usize);
-                    AsyncSnodeOutcome::GetOk { data: out }
+            OpKind::GetRangeReplicated { max_len, .. } => {
+                let best = match &mut self.range_phase {
+                    RangeFetchPhase::Fetching { best, .. } => best.take(),
+                    _ => None,
+                };
+                match best {
+                    Some(data) => {
+                        let mut out = Vec::from(data);
+                        out.truncate(max_len as usize);
+                        AsyncSnodeOutcome::GetOk { data: out }
+                    }
+                    None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
+                        chunk_id: self.chunk_id,
+                        last_error: self.last_error.clone(),
+                        last_status_code: self.last_status_code,
+                    }),
                 }
-                None => AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
-                    chunk_id: self.chunk_id,
-                    last_error: self.last_error.clone(),
-                    last_status_code: self.last_status_code,
-                }),
-            },
+            }
             OpKind::GetRangeProbe { .. } => {
                 AsyncSnodeOutcome::Error(SnodeClientError::AllReplicasFailed {
                     chunk_id: self.chunk_id,
@@ -246,10 +270,38 @@ impl OpState {
                 Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
             },
             OpKind::GetUlrc { k, l, g } => match UniformCauchyLrcCodec::new(k, l, g) {
-                Ok(codec) => match decode_stripe(&codec, &self.ec_shards) {
-                    Ok(data) => AsyncSnodeOutcome::GetOk { data },
-                    Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
-                },
+                Ok(codec) => {
+                    let need = k as usize;
+                    // Fast path: if any local group is missing exactly 1 data shard
+                    // and has all local sibling helpers, recover it via pure XOR first.
+                    for grp in 0..(l as usize) {
+                        let missing: Vec<usize> = (0..need)
+                            .filter(|&i| codec.group_of(i) == grp && self.ec_shards[i].is_none())
+                            .collect();
+                        if missing.len() == 1 {
+                            let missing_idx = missing[0];
+                            let helper_indices = codec.local_helpers_for(missing_idx);
+                            if helper_indices
+                                .iter()
+                                .all(|&h| self.ec_shards.get(h).and_then(|s| s.as_ref()).is_some())
+                            {
+                                let helpers: Vec<(usize, &[u8])> = helper_indices
+                                    .iter()
+                                    .map(|&h| (h, self.ec_shards[h].as_deref().unwrap()))
+                                    .collect();
+                                if let Ok(recovered) =
+                                    reconstruct_ulrc_local_shard(&codec, missing_idx, &helpers)
+                                {
+                                    self.ec_shards[missing_idx] = Some(recovered);
+                                }
+                            }
+                        }
+                    }
+                    match decode_stripe(&codec, &self.ec_shards) {
+                        Ok(data) => AsyncSnodeOutcome::GetOk { data },
+                        Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
+                    }
+                }
                 Err(e) => AsyncSnodeOutcome::Error(SnodeClientError::Ec(e)),
             },
             OpKind::SealReplicated => AsyncSnodeOutcome::SealOk {
@@ -291,27 +343,42 @@ impl OpState {
                     let (ver, hdr_len) = decode_versioned_offset(&body);
                     self.versioned_reads.push((ver, body.slice(hdr_len..)));
                     self.acked += 1;
-                    // Reuse range_best to keep the highest (epoch, seq, len) reply
-                    // alongside versioned_reads so finalize_success works uniformly.
                     let best = self
                         .versioned_reads
                         .iter()
                         .max_by_key(|((epoch, seq), data)| (*epoch, *seq, data.len()))
                         .map(|(_, data)| data.clone());
-                    self.range_best = best;
-                } else {
-                    let from_winner = self.range_probe_winners.contains(&slot_idx);
-                    let replace = match self.range_best.as_ref() {
-                        None => true,
-                        Some(b) => {
-                            (from_winner && !self.range_best_from_winner)
-                                || (from_winner == self.range_best_from_winner
-                                    && body.len() > b.len())
-                        }
+                    self.range_phase = RangeFetchPhase::Fetching {
+                        winning_slots: Vec::new(),
+                        best,
+                        best_from_winner: true,
                     };
-                    if replace {
-                        self.range_best = Some(body);
-                        self.range_best_from_winner = from_winner;
+                } else {
+                    if !matches!(self.range_phase, RangeFetchPhase::Fetching { .. }) {
+                        self.range_phase = RangeFetchPhase::Fetching {
+                            winning_slots: Vec::new(),
+                            best: None,
+                            best_from_winner: false,
+                        };
+                    }
+                    if let RangeFetchPhase::Fetching {
+                        winning_slots,
+                        best,
+                        best_from_winner,
+                    } = &mut self.range_phase
+                    {
+                        let from_winner = winning_slots.contains(&slot_idx);
+                        let replace = match best.as_ref() {
+                            None => true,
+                            Some(b) => {
+                                (from_winner && !*best_from_winner)
+                                    || (from_winner == *best_from_winner && body.len() > b.len())
+                            }
+                        };
+                        if replace {
+                            *best = Some(body);
+                            *best_from_winner = from_winner;
+                        }
                     }
                     self.acked += 1;
                 }
@@ -320,20 +387,32 @@ impl OpState {
                 let (ver, hdr_len) = decode_versioned_offset(&body);
                 let data_len = body.len().saturating_sub(hdr_len);
                 let candidate = (ver, data_len, hdr_len);
-                match self.range_probe_best {
-                    None => {
-                        self.range_probe_best = Some((ver, hdr_len, data_len));
-                        self.range_probe_winners.clear();
-                        self.range_probe_winners.push(slot_idx);
-                    }
-                    Some((bv, bh, bd)) => {
-                        let best = (bv, bd, bh);
-                        if candidate > best {
-                            self.range_probe_best = Some((ver, hdr_len, data_len));
-                            self.range_probe_winners.clear();
-                            self.range_probe_winners.push(slot_idx);
-                        } else if ver == bv && hdr_len == bh {
-                            self.range_probe_winners.push(slot_idx);
+                if !matches!(self.range_phase, RangeFetchPhase::Probing { .. }) {
+                    self.range_phase = RangeFetchPhase::Probing {
+                        best: None,
+                        winning_slots: Vec::new(),
+                    };
+                }
+                if let RangeFetchPhase::Probing {
+                    best,
+                    winning_slots,
+                } = &mut self.range_phase
+                {
+                    match *best {
+                        None => {
+                            *best = Some((ver, hdr_len, data_len));
+                            winning_slots.clear();
+                            winning_slots.push(slot_idx);
+                        }
+                        Some((bv, bh, bd)) => {
+                            let cur_best = (bv, bd, bh);
+                            if candidate > cur_best {
+                                *best = Some((ver, hdr_len, data_len));
+                                winning_slots.clear();
+                                winning_slots.push(slot_idx);
+                            } else if ver == bv && hdr_len == bh {
+                                winning_slots.push(slot_idx);
+                            }
                         }
                     }
                 }
@@ -718,10 +797,7 @@ impl AsyncSnodeClient {
                 priority_rpc_error: None,
                 not_found_error: None,
                 versioned_reads: Vec::new(),
-                range_best: None,
-                range_best_from_winner: false,
-                range_probe_best: None,
-                range_probe_winners: Vec::new(),
+                range_phase: RangeFetchPhase::None,
                 ec_shards: Vec::new(),
             },
         );
@@ -1227,10 +1303,7 @@ impl AsyncSnodeClient {
                 priority_rpc_error: None,
                 not_found_error: None,
                 versioned_reads: Vec::new(),
-                range_best: None,
-                range_best_from_winner: false,
-                range_probe_best: None,
-                range_probe_winners: Vec::new(),
+                range_phase: RangeFetchPhase::None,
                 ec_shards,
             },
         );
@@ -1513,7 +1586,12 @@ impl AsyncSnodeClient {
                     len,
                 } = op.kind
                 {
-                    let hdr_len = op.range_probe_best.map(|(_, h, _)| h).unwrap_or(0);
+                    let hdr_len = match &op.range_phase {
+                        RangeFetchPhase::Probing { best, .. } => {
+                            best.map(|(_, h, _)| h).unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
                     Some((pool_id, chunk_id, offset, len, hdr_len))
                 } else {
                     None
@@ -1534,6 +1612,10 @@ impl AsyncSnodeClient {
             };
             let mut slot_addrs = Vec::new();
             let need = if let Some(op) = self.ops.get_mut(&op_id) {
+                let winning_slots = match std::mem::take(&mut op.range_phase) {
+                    RangeFetchPhase::Probing { winning_slots, .. } => winning_slots,
+                    _ => Vec::new(),
+                };
                 op.kind = OpKind::GetRangeReplicated {
                     strip_header: false,
                     max_len: len,
@@ -1541,9 +1623,11 @@ impl AsyncSnodeClient {
                 write_get_range_payload(&mut op.shared_payload, pool_id, chunk_id, raw_offset, len);
                 op.acked = 0;
                 op.remaining = 0;
-                op.range_best = None;
-                op.range_best_from_winner = false;
-                op.range_probe_best = None;
+                op.range_phase = RangeFetchPhase::Fetching {
+                    winning_slots,
+                    best: None,
+                    best_from_winner: false,
+                };
                 op.versioned_reads.clear();
                 for (slot_idx, slot) in op.slots.iter_mut().enumerate() {
                     if self.peers.contains_key(&slot.addr) {
@@ -1628,10 +1712,7 @@ mod tests {
             priority_rpc_error: None,
             not_found_error: None,
             versioned_reads: Vec::new(),
-            range_best: None,
-            range_best_from_winner: false,
-            range_probe_best: None,
-            range_probe_winners: Vec::new(),
+            range_phase: RangeFetchPhase::None,
             ec_shards: vec![None; codec.total_shards()],
         };
 
@@ -1682,10 +1763,10 @@ mod tests {
             priority_rpc_error: None,
             not_found_error: None,
             versioned_reads: Vec::new(),
-            range_best: None,
-            range_best_from_winner: false,
-            range_probe_best: None,
-            range_probe_winners: Vec::new(),
+            range_phase: RangeFetchPhase::Probing {
+                best: None,
+                winning_slots: Vec::new(),
+            },
             ec_shards: Vec::new(),
         };
 
@@ -1694,18 +1775,24 @@ mod tests {
         let versioned_probe = Bytes::from(crate::encode_versioned_data(2, 1, b"new"));
         op.apply_ok_reply(0, unversioned_probe);
         op.apply_ok_reply(1, versioned_probe);
-        assert_eq!(op.range_probe_winners, vec![1]);
+        let winning_slots = match std::mem::take(&mut op.range_phase) {
+            RangeFetchPhase::Probing { winning_slots, .. } => winning_slots,
+            other => panic!("expected Probing phase, got {other:?}"),
+        };
+        assert_eq!(winning_slots, vec![1]);
 
-        // Transition to Phase 2 keeping `range_probe_winners`.
+        // Transition to Phase 2 carrying `winning_slots` from Phase 1.
         op.kind = OpKind::GetRangeReplicated {
             strip_header: false,
             max_len: 16,
         };
         op.acked = 0;
         op.remaining = 2;
-        op.range_best = None;
-        op.range_best_from_winner = false;
-        op.range_probe_best = None;
+        op.range_phase = RangeFetchPhase::Fetching {
+            winning_slots,
+            best: None,
+            best_from_winner: false,
+        };
 
         // Slot 0 (stale) arrives first with a longer body, then slot 1 (winner) with shorter.
         op.apply_ok_reply(0, Bytes::from_static(b"stale-longer-body"));

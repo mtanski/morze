@@ -11,6 +11,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod epoch_alloc;
+pub mod host_lease;
+pub mod leader_root;
+
+pub use epoch_alloc::MonotonicEpochAllocator;
+pub use host_lease::{HostLeaseConfig, HostLeaseManager, LeaseGrant, LeaseTransport};
+pub use leader_root::{
+    CasError, DurableSnapshotProof, InMemoryKvCas, KvCas, LeaderRootPointer, RootCodec,
+};
+
 /// Maximum representable physical timestamp in [`HlcTimestamp`] (48 bits).
 pub const MAX_PHYSICAL_MS: u64 = (1u64 << 48) - 1;
 
@@ -77,6 +87,18 @@ pub enum CoordError {
     },
     /// Lease epoch reached `u64::MAX` and cannot be incremented.
     LeaseEpochOverflow { job_id: u64, epoch: u64 },
+    /// Host lease transport error.
+    LeaseTransport(String),
+    /// Host lease was lost and latched.
+    HostLeaseLost { key: String, reason: String },
+    /// Caller does not currently hold leadership for the root pointer.
+    NotLeader { key: String },
+    /// CAS failed after exhausting bounded retries.
+    CasConflict { key: String, attempts: usize },
+    /// Underlying CAS backend error.
+    CasBackend(String),
+    /// Monotonic epoch allocator reached `u64::MAX`.
+    EpochAllocatorOverflow { key: String },
 }
 
 impl fmt::Display for CoordError {
@@ -143,6 +165,18 @@ impl fmt::Display for CoordError {
             ),
             CoordError::LeaseEpochOverflow { job_id, epoch } => {
                 write!(f, "lease epoch overflow for job {job_id} at epoch={epoch}")
+            }
+            CoordError::LeaseTransport(msg) => write!(f, "lease transport error: {msg}"),
+            CoordError::HostLeaseLost { key, reason } => {
+                write!(f, "host lease {key:?} lost: {reason}")
+            }
+            CoordError::NotLeader { key } => write!(f, "not leader for root pointer {key:?}"),
+            CoordError::CasConflict { key, attempts } => {
+                write!(f, "CAS conflict for {key:?} after {attempts} attempts")
+            }
+            CoordError::CasBackend(msg) => write!(f, "CAS backend error: {msg}"),
+            CoordError::EpochAllocatorOverflow { key } => {
+                write!(f, "monotonic epoch allocator {key:?} overflowed u64::MAX")
             }
         }
     }

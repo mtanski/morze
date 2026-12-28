@@ -1,0 +1,8 @@
+[package]
+name = "morze-cli-args"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+description = "Dependency-free shared cnode CLI connection argument parsing and validation"
+
+[dependencies]

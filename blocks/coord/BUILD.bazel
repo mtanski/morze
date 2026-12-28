@@ -21,3 +21,9 @@ rust_test(
     srcs = ["tests/coord_tests.rs"],
     deps = [":coord"],
 )
+
+rust_test(
+    name = "platform_coord_tests",
+    srcs = ["tests/platform_coord_tests.rs"],
+    deps = [":coord"],
+)

@@ -1040,6 +1040,10 @@ name = "morze-auth"
 version = "0.1.0"
 
 [[package]]
+name = "morze-cli-args"
+version = "0.1.0"
+
+[[package]]
 name = "morze-client-core"
 version = "0.1.0"
 dependencies = [
@@ -1143,6 +1147,7 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "morze-cnode-proto",
+ "morze-ec",
  "morze-fs-client",
  "morze-rdma",
  "morze-snode-client",
@@ -1269,6 +1274,10 @@ dependencies = [
  "shinkansen",
  "thiserror 2.0.24",
 ]
+
+[[package]]
+name = "morze-testkit"
+version = "0.1.0"
 
 [[package]]
 name = "morze-tikv-adapter"

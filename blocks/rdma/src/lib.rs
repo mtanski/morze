@@ -525,6 +525,71 @@ impl MrPool {
         Ok(())
     }
 
+    /// Lease `n` free slots into `out` atomically.
+    ///
+    /// If fewer than `n` slots are available, any partially leased slots are
+    /// rolled back to the free list and `Err(RdmaError::PoolExhausted)` is returned
+    /// without modifying `out` or leaking slots.
+    pub fn lease_n(&mut self, n: usize, out: &mut Vec<MrSlot>) -> Result<(), RdmaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if self.free_list.len() < n {
+            return Err(RdmaError::PoolExhausted);
+        }
+        let start_len = out.len();
+        out.reserve(n);
+        for _ in 0..n {
+            match self.lease() {
+                Ok(slot) => out.push(slot),
+                Err(err) => {
+                    for slot in out.drain(start_len..) {
+                        let _ = self.release(slot);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return all slots in `slots` back to the free list.
+    ///
+    /// Validates every slot before mutating pool state so an invalid slot in
+    /// the batch fails cleanly without partially releasing the batch.
+    pub fn release_n(&mut self, slots: &mut Vec<MrSlot>) -> Result<(), RdmaError> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        for slot in slots.iter() {
+            if slot.pool_id != self.pool_id {
+                return Err(RdmaError::InvalidArgument(format!(
+                    "MrSlot pool_id {} does not match MrPool pool_id {}",
+                    slot.pool_id, self.pool_id
+                )));
+            }
+            if slot.index >= self.slot_count {
+                return Err(RdmaError::InvalidArgument(format!(
+                    "slot index {} out of range {}",
+                    slot.index, self.slot_count
+                )));
+            }
+            if !self.leased[slot.index] {
+                return Err(RdmaError::InvalidArgument(
+                    "double release of MrPool slot".into(),
+                ));
+            }
+        }
+        if self.free_list.len() + slots.len() > self.slot_count {
+            return Err(RdmaError::InvalidArgument("MR pool free list full".into()));
+        }
+        for slot in slots.drain(..) {
+            self.leased[slot.index] = false;
+            self.free_list.push(slot.index);
+        }
+        Ok(())
+    }
+
     /// Borrow a slot's backing memory as a shared slice.
     pub fn slot_slice(&self, slot: &MrSlot) -> &[u8] {
         assert_eq!(slot.pool_id, self.pool_id, "MrSlot pool_id mismatch");
@@ -646,4 +711,97 @@ pub fn discover_gid_index_in(
         dev: dev_name.to_string(),
         ip: target_ip,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockRdmaBackend;
+
+    #[test]
+    fn mr_pool_lease_n_and_release_n_exact_capacity() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = MrPool::new(&mut backend, 4096, 4, DEFAULT_MR_ACCESS).unwrap();
+        let mut slots = Vec::new();
+
+        pool.lease_n(0, &mut slots).unwrap();
+        assert!(slots.is_empty());
+        assert_eq!(pool.available(), 4);
+
+        pool.lease_n(4, &mut slots).unwrap();
+        assert_eq!(slots.len(), 4);
+        assert_eq!(pool.available(), 0);
+        // Distinct indices and non-overlapping offsets.
+        let mut seen = [false; 4];
+        for s in &slots {
+            assert!(!seen[s.index]);
+            seen[s.index] = true;
+            assert_eq!(s.offset, s.index * 4096);
+        }
+
+        pool.release_n(&mut slots).unwrap();
+        assert!(slots.is_empty());
+        assert_eq!(pool.available(), 4);
+
+        pool.deregister(&mut backend).unwrap();
+    }
+
+    #[test]
+    fn mr_pool_lease_n_rollback_on_exhaustion() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = MrPool::new(&mut backend, 4096, 3, DEFAULT_MR_ACCESS).unwrap();
+        let mut slots = Vec::new();
+
+        pool.lease_n(2, &mut slots).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(pool.available(), 1);
+
+        // Request 2 more when only 1 is free: must fail atomically and preserve existing slots.
+        let err = pool.lease_n(2, &mut slots).unwrap_err();
+        assert!(matches!(err, RdmaError::PoolExhausted));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(pool.available(), 1);
+
+        // The 1 remaining slot is still leasable.
+        pool.lease_n(1, &mut slots).unwrap();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(pool.available(), 0);
+
+        pool.release_n(&mut slots).unwrap();
+        assert_eq!(pool.available(), 3);
+
+        // Exhaustion from empty pool leaves pool untouched.
+        let err = pool.lease_n(4, &mut slots).unwrap_err();
+        assert!(matches!(err, RdmaError::PoolExhausted));
+        assert!(slots.is_empty());
+        assert_eq!(pool.available(), 3);
+
+        pool.deregister(&mut backend).unwrap();
+    }
+
+    #[test]
+    fn mr_pool_release_n_rejects_foreign_pool_atomically() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool_a = MrPool::new(&mut backend, 4096, 2, DEFAULT_MR_ACCESS).unwrap();
+        let mut pool_b = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+        let mut slots = Vec::new();
+        pool_a.lease_n(1, &mut slots).unwrap();
+        slots.push(pool_b.lease().unwrap());
+
+        let err = pool_a.release_n(&mut slots).unwrap_err();
+        assert!(matches!(err, RdmaError::InvalidArgument(_)));
+        // Neither slot was mutated or dropped.
+        assert_eq!(slots.len(), 2);
+        assert_eq!(pool_a.available(), 1);
+        assert_eq!(pool_b.available(), 0);
+
+        let foreign = slots.pop().unwrap();
+        pool_b.release(foreign).unwrap();
+        pool_a.release_n(&mut slots).unwrap();
+        assert_eq!(pool_a.available(), 2);
+        assert_eq!(pool_b.available(), 1);
+
+        pool_a.deregister(&mut backend).unwrap();
+        pool_b.deregister(&mut backend).unwrap();
+    }
 }

@@ -8,6 +8,7 @@ description = "Opt-in GPUDirect RDMA client library (runtime dlopen libcuda.so.1
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
 libloading = "0.8"
+morze-ec = { path = "../../blocks/ec" }
 morze-fs-client = { path = "../fs", features = ["rdma"] }
 morze-rdma = { path = "../../blocks/rdma" }
 morze-snode-client = { path = "../snode", features = ["rdma"] }

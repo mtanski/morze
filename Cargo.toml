@@ -12,6 +12,8 @@ members = [
     "blocks/metrics",
     "blocks/placement",
     "blocks/rdma",
+    "blocks/testkit",
+    "client/cli-args",
     "client/cnode",
     "client/core",
     "client/fs",

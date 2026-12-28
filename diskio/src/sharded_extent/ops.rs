@@ -763,6 +763,74 @@ impl LaneExtentStore {
         self.zone_alloc.gc_candidate(shard, max_live_pct)
     }
 
+    /// Bulk-allocate variable 4 KiB-aligned extents for a batch of chunk sizes.
+    ///
+    /// Small chunks (`<= PACKED_THRESHOLD_BYTES`) are placed in `ZoneKind::Packed`
+    /// zones; larger chunks use `ZoneKind::FreeExtent`. On any error (such as
+    /// `ENOSPC`), all previously allocated extents in the batch are rolled back
+    /// atomically before returning the error.
+    pub fn alloc_chunks_bulk(
+        &mut self,
+        shard: u16,
+        byte_sizes: &[usize],
+    ) -> io::Result<Vec<ExtentList>> {
+        let _ = self.shard(shard)?;
+        let align_sz = ALIGN as usize;
+        let zone_blocks = self.zone_alloc.zone_blocks();
+        let min_ext = (256 * 1024 / align_sz).max(1) as u32;
+        let mut plan: Vec<(usize, u32)> = Vec::with_capacity(byte_sizes.len());
+        for &size in byte_sizes {
+            if size == 0 {
+                plan.push((0, 0));
+                continue;
+            }
+            let aligned_len = size
+                .checked_add(align_sz - 1)
+                .map(|v| (v / align_sz) * align_sz)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "size overflow"))?;
+            let want_blocks = u32::try_from(aligned_len / align_sz)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "size exceeds u32 blocks"))?;
+            plan.push((aligned_len, want_blocks));
+        }
+
+        let mut allocated: Vec<ExtentList> = Vec::with_capacity(byte_sizes.len());
+        for (aligned_len, want_blocks) in plan {
+            if aligned_len == 0 {
+                allocated.push(ExtentList::Empty);
+                continue;
+            }
+            let res = if aligned_len <= PACKED_THRESHOLD_BYTES && want_blocks <= zone_blocks {
+                self.zone_alloc
+                    .alloc_packed(shard, want_blocks, &mut self.unit_cache)
+                    .map(ExtentList::Single)
+            } else {
+                self.zone_alloc
+                    .allocate(shard, want_blocks, min_ext, &mut self.unit_cache)
+            };
+            match res {
+                Ok(exts) => allocated.push(exts),
+                Err(err) => {
+                    for exts in allocated.drain(..) {
+                        if !exts.is_empty() {
+                            self.zone_alloc.free_extents(&exts, &mut self.unit_cache);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(allocated)
+    }
+
+    /// Release a batch of extent lists previously returned by [`Self::alloc_chunks_bulk`].
+    pub fn free_extents_bulk(&mut self, lists: Vec<ExtentList>) {
+        for exts in lists {
+            if !exts.is_empty() {
+                self.zone_alloc.free_extents(&exts, &mut self.unit_cache);
+            }
+        }
+    }
+
     fn resolve_single_dev_off(
         &self,
         meta: &ChunkExtentMeta,
