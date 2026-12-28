@@ -6,6 +6,9 @@ exports_files(["Cargo.toml"])
 
 _CLIENT_DEPS = [
     "//db/crates/proto",
+    "//laneio",
+    "//reactor",
+    "@crates//:libc",
     "@crates//:thiserror",
     "//client/cnode",
     "//proto/cnode",
@@ -45,5 +48,7 @@ _CLIENT_TEST_DEPS = [
         "client_process_e2e",
         "client_router_and_retries",
         "client_types_and_errors",
+        "reactor_client_live",
+        "tokio_client_live",
     ]
 ]

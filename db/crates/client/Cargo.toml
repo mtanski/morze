@@ -5,10 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+laneio.workspace = true
+libc = "0.2"
 morzedb-proto = { path = "../proto" }
 morze-cnode-client.workspace = true
 morze-cnode-proto.workspace = true
+reactor.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+tokio = ["dep:tokio"]
 
 [dev-dependencies]
 morzedb-dbnode = { path = "../dbnode" }
