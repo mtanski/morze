@@ -1,17 +1,23 @@
 //! Frames: the typed message the header carries. The body is opaque to
 //! this crate; this file defines the fixed part of every frame.
 
+/// Maximum allowed length in bytes of the handshake authentication token
+/// carried in `Frame::Hello`. Enforced before allocating on decode.
+pub const MAX_HELLO_AUTH_TOKEN_BYTES: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
-    /// 34-byte body: nonce(8) versions(2) features(8) max_message(4)
-    /// frame_size(4) time(8). Sent by a client session on first
-    /// poll and retried every 100 ms until HELLO_ACK assigns a
-    /// session (protocol.md, section 5). `frame_size` is the
+    /// 36-byte fixed body + auth_token bytes: nonce(8) versions(2)
+    /// features(8) max_message(4) frame_size(4) time(8)
+    /// auth_token_len(2) auth_token(auth_token_len). Sent by a client
+    /// session on first poll and retried every 100 ms until HELLO_ACK
+    /// assigns a session (protocol.md, section 5). `frame_size` is the
     /// client's preferred frame size in bytes (its path-MTU-derived
     /// `frame_bytes()`; REVIEW.md R1 step 2, wire v2), not a raw
     /// bearer packet cap; the server negotiates the min of the two
     /// offers. Valid range 1024..=64512, else the HELLO is
-    /// malformed.
+    /// malformed. `auth_token` is verified once during the handshake
+    /// when the server configures a token (zero per-op overhead).
     Hello {
         nonce: u64,
         versions: u16,
@@ -19,6 +25,7 @@ pub enum Frame {
         max_message: u32,
         frame_size: u32,
         time: u64,
+        auth_token: Vec<u8>,
     },
     /// 53-byte body: session_id(8) version(1) features(8)
     /// initial_packet_number(8) time(8) reset_token(16)

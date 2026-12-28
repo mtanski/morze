@@ -167,3 +167,65 @@ async fn tokio_cnode_client_live() {
     handle.stop();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn cnode_client_auth_token_handshake_enforced() {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let data_dir = std::env::temp_dir().join(format!(
+        "morze-cnode-client-auth-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).expect("mkdir");
+    let rpc_addr = free_udp_addr();
+    let anchor = Anchor {
+        cluster_uuid: 0xC40D_EAAA_0000_0000u128 + seq as u128,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: rpc_addr.to_string(),
+        }],
+        auth_token: Some("cluster-secret-token".to_string()),
+    };
+    let db_path = data_dir.join("cnode-1.redb");
+    let handle =
+        CnodeServer::spawn(CnodeConfig::new(1, anchor.clone(), db_path, rpc_addr))
+            .expect("spawn auth cnode");
+
+    // Matching token from anchor succeeds.
+    let mut authed = CnodeClient::from_anchor(&anchor).expect("authed client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(st) = authed.status() {
+            assert_eq!(st.node_id, 1);
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "auth cnode failed to elect leader");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Missing token fails to handshake.
+    let mut no_auth = CnodeClient::from_peers(vec![rpc_addr])
+        .expect("no-auth client")
+        .with_timeout_ms(400);
+    assert!(
+        no_auth.status().is_err(),
+        "client without auth_token must fail handshake against authenticated cnode"
+    );
+
+    // Wrong token fails to handshake.
+    let mut bad_auth = CnodeClient::from_peers_with_auth(
+        vec![rpc_addr],
+        Some(b"wrong-token".to_vec()),
+    )
+    .expect("bad-auth client")
+    .with_timeout_ms(400);
+    assert!(
+        bad_auth.status().is_err(),
+        "client with wrong auth_token must fail handshake against authenticated cnode"
+    );
+
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

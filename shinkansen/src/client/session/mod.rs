@@ -456,6 +456,12 @@ pub struct Session<B: Bearer> {
     /// is bounded by `FRAME_BYTES_MAX` and a full frame always fits
     /// a pool slot.
     link: LinkParams,
+    /// Optional shared secret verified once during the `Frame::Hello`
+    /// handshake (never per-op on `FRAME_TYPE_DATA`).
+    auth_token: Option<Vec<u8>>,
+    /// Server-side count of `Frame::Hello` handshakes rejected due to a
+    /// missing or mismatched `auth_token`.
+    hello_auth_rejected: u64,
 }
 
 /// Hash one peer to the u64 discriminator the dedup table keys by
@@ -615,6 +621,8 @@ impl<B: Bearer> Session<B> {
             peer_key_cache: None,
             trace: None,
             link,
+            auth_token: None,
+            hello_auth_rejected: 0,
         }
     }
 
@@ -647,6 +655,24 @@ impl<B: Bearer> Session<B> {
         session.direction = Direction::Server;
         session.next_session_id = handshake::fresh_server_session_seed(0, 1);
         session
+    }
+
+    /// Configure an optional shared secret verified once during the
+    /// `Frame::Hello` handshake (zero per-op overhead on `FRAME_TYPE_DATA`).
+    ///
+    /// Empty tokens are normalized to `None`. Panics if the token exceeds
+    /// `MAX_HELLO_AUTH_TOKEN_BYTES`.
+    pub fn set_auth_token(&mut self, token: Option<Vec<u8>>) {
+        let normalized = token.filter(|t| !t.is_empty());
+        if let Some(ref t) = normalized {
+            assert!(
+                t.len() <= crate::rpc::MAX_HELLO_AUTH_TOKEN_BYTES,
+                "auth token length {} exceeds MAX_HELLO_AUTH_TOKEN_BYTES ({})",
+                t.len(),
+                crate::rpc::MAX_HELLO_AUTH_TOKEN_BYTES
+            );
+        }
+        self.auth_token = normalized;
     }
 
     /// Server side: configure single-port reuseport lane steering so

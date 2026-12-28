@@ -58,6 +58,12 @@ impl<B: Bearer> Session<B> {
         self.shed_streams
     }
 
+    /// Number of `Frame::Hello` handshakes rejected by the server due to a
+    /// missing or mismatched `auth_token`.
+    pub fn hello_auth_rejected(&self) -> u64 {
+        self.hello_auth_rejected
+    }
+
     /// Replays the dedup table could not serve: a finished stream
     /// whose bodies are gone, or a replay of a pending request whose
     /// reply does not exist yet (both answered with no stored data;

@@ -1210,6 +1210,7 @@ fn send_hello_on(raw: &mut SimBearer, addr: &u32, nonce: u64, versions: u16, pac
             // The preferred frame size (wire v2): the loopback 63 KiB.
             frame_size: 64512,
             time: 0,
+            auth_token: Vec::new(),
         },
         &[],
         &mut body,

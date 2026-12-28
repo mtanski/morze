@@ -53,13 +53,25 @@ impl TokioCnodeClient {
                     })?;
             peers.push(addr);
         }
-        Self::from_peers(peers).await
+        Self::from_peers_with_auth(peers, crate::anchor_auth_token(anchor)).await
     }
 
-    /// Construct a client from an explicit list of `cnode` peer addresses.
+    /// Construct a client from an explicit list of `cnode` peer addresses
+    /// without handshake authentication.
     ///
     /// Must be called inside a Tokio runtime.
     pub async fn from_peers(peers: Vec<SocketAddr>) -> Result<Self, CnodeClientError> {
+        Self::from_peers_with_auth(peers, None).await
+    }
+
+    /// Construct a client from an explicit list of `cnode` peer addresses and
+    /// an optional handshake auth token.
+    ///
+    /// Must be called inside a Tokio runtime.
+    pub async fn from_peers_with_auth(
+        peers: Vec<SocketAddr>,
+        auth_token: Option<Vec<u8>>,
+    ) -> Result<Self, CnodeClientError> {
         let first = *peers.first().ok_or(CnodeClientError::NoPeers)?;
         let bind_addr = bind_addr_for(first);
         let socket = UdpSocket::bind(bind_addr)
@@ -68,7 +80,8 @@ impl TokioCnodeClient {
                 addr: bind_addr,
                 source,
             })?;
-        let core = CnodeClientCore::new_sansio(peers, SANSIO_QUEUE_CAP)?;
+        let core = CnodeClientCore::new_sansio(peers, SANSIO_QUEUE_CAP)?
+            .with_auth_token(auth_token);
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
         tokio::spawn(run_driver(core, socket, cmd_rx));
         Ok(Self { cmd_tx })

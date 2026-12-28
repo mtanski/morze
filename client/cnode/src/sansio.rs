@@ -107,6 +107,7 @@ pub struct CnodeClientCore<B: Bearer<Peer = SocketAddr>> {
     mux: MuxBearer<B>,
     session_addr: SocketAddr,
     session: Session<MuxBearer<B>>,
+    auth_token: Option<Vec<u8>>,
     timeout_ms: u64,
     next_op_id: u64,
     queue: VecDeque<ActiveOp>,
@@ -118,13 +119,14 @@ pub struct CnodeClientCore<B: Bearer<Peer = SocketAddr>> {
 impl<B: Bearer<Peer = SocketAddr>> CnodeClientCore<B> {
     fn from_parts(peers: Vec<SocketAddr>, mux: MuxBearer<B>, timeout_ms: u64) -> Result<Self, CnodeClientError> {
         let first = *peers.first().ok_or(CnodeClientError::NoPeers)?;
-        let session = make_session(&mux, first);
+        let session = make_session(&mux, first, None);
         Ok(Self {
             peers,
             leader_idx: 0,
             mux,
             session_addr: first,
             session,
+            auth_token: None,
             timeout_ms,
             next_op_id: 1,
             queue: VecDeque::new(),
@@ -132,6 +134,14 @@ impl<B: Bearer<Peer = SocketAddr>> CnodeClientCore<B> {
             completions: VecDeque::new(),
             events_scratch: Vec::new(),
         })
+    }
+
+    /// Configure an optional handshake auth token applied to the active session
+    /// and any subsequent reconnected sessions.
+    pub fn with_auth_token(mut self, token: Option<Vec<u8>>) -> Self {
+        self.auth_token = token.filter(|t| !t.is_empty());
+        self.session.set_auth_token(self.auth_token.clone());
+        self
     }
 
     /// Current cached leader address.
@@ -297,7 +307,7 @@ impl<B: Bearer<Peer = SocketAddr>> CnodeClientCore<B> {
 
         if let Some(target) = self.active_target() {
             if self.session_addr != target {
-                self.session = make_session(&self.mux, target);
+                self.session = make_session(&self.mux, target, self.auth_token.as_deref());
                 self.session_addr = target;
             }
         }
@@ -677,7 +687,7 @@ impl<B: Bearer<Peer = SocketAddr>> CnodeClientCore<B> {
 
         if retry_rotate && op.fixed_addr.is_none() && op.attempts < op.max_attempts {
             let next_addr = self.peers[self.leader_idx];
-            self.session = make_session(&self.mux, next_addr);
+            self.session = make_session(&self.mux, next_addr, self.auth_token.as_deref());
             self.session_addr = next_addr;
             op.req_id = None;
             op.deadline_ms = now_ms.saturating_add(self.timeout_ms);
@@ -704,7 +714,7 @@ impl<B: Bearer<Peer = SocketAddr>> CnodeClientCore<B> {
             err,
             CnodeClientError::Timeout(_) | CnodeClientError::Handshake(_)
         ) {
-            self.session = make_session(&self.mux, self.session_addr);
+            self.session = make_session(&self.mux, self.session_addr, self.auth_token.as_deref());
         }
 
         let terminal_err = if matches!(err, CnodeClientError::Rpc { code, .. } if code == CODE_NOT_LEADER)
@@ -776,6 +786,7 @@ impl CnodeClientCore<BatchIoUring> {
 fn make_session<B: Bearer<Peer = SocketAddr>>(
     mux: &MuxBearer<B>,
     target: SocketAddr,
+    auth_token: Option<&[u8]>,
 ) -> Session<MuxBearer<B>> {
     let mut session = Session::client(mux.slot(), Budget::new(DEFAULT_MAX_INFLIGHT, DEFAULT_MTU), target);
     let mut limits = Limits::default();
@@ -784,6 +795,7 @@ fn make_session<B: Bearer<Peer = SocketAddr>>(
         .validate()
         .expect("default limits with max_outstanding_smalls=256 are valid");
     session.set_limits(limits);
+    session.set_auth_token(auth_token.map(|t| t.to_vec()));
     session
 }
 

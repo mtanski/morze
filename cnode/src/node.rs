@@ -290,6 +290,7 @@ pub struct CnodeServer {
     incoming_rx: mpsc::Receiver<IncomingReq>,
     peers: HashMap<u64, SocketAddr>,
     peer_clients: HashMap<u64, Session<BatchIoUring>>,
+    auth_token: Option<Vec<u8>>,
     outbound_queues: HashMap<u64, VecDeque<(u8, Vec<u8>)>>,
     next_snap_transfer_id: u64,
     snap_reassembler: RaftSnapReassembler,
@@ -374,7 +375,26 @@ impl CnodeServer {
 
         let bearer = BatchIoUring::bind(config.bind, SERVER_FRAME_SIZE)?;
         let local_addr = bearer.local_addr();
+        let auth_token = config
+            .anchor
+            .auth_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| t.as_bytes().to_vec());
+        if let Some(ref tok) = auth_token {
+            if tok.len() > shinkansen::rpc::MAX_HELLO_AUTH_TOKEN_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "anchor auth_token length {} exceeds MAX_HELLO_AUTH_TOKEN_BYTES ({})",
+                        tok.len(),
+                        shinkansen::rpc::MAX_HELLO_AUTH_TOKEN_BYTES
+                    ),
+                ));
+            }
+        }
         let mut server = Session::server(bearer, Budget::new(128, SERVER_FRAME_SIZE));
+        server.set_auth_token(auth_token.clone());
 
         let (incoming_tx, incoming_rx) = mpsc::sync_channel(4096);
         for (op, name) in [
@@ -439,6 +459,7 @@ impl CnodeServer {
             incoming_rx,
             peers,
             peer_clients: HashMap::new(),
+            auth_token,
             outbound_queues: HashMap::new(),
             next_snap_transfer_id: 1,
             snap_reassembler: RaftSnapReassembler::new(),
@@ -1199,10 +1220,10 @@ impl CnodeServer {
                 let local = peer_client_bind_addr(addr);
                 match BatchIoUring::bind(local, CLIENT_FRAME_SIZE) {
                     Ok(bearer) => {
-                        self.peer_clients.insert(
-                            to,
-                            Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr),
-                        );
+                        let mut client =
+                            Session::client(bearer, Budget::new(32, CLIENT_FRAME_SIZE), addr);
+                        client.set_auth_token(self.auth_token.clone());
+                        self.peer_clients.insert(to, client);
                     }
                     Err(e) => {
                         eprintln!(

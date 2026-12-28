@@ -235,3 +235,65 @@ fn an_ack_naming_more_than_the_client_asked_is_malformed() {
     assert_eq!(client.negotiated_frame_bytes(), Some(4096));
     assert_eq!(client.frame_bytes(), 4096);
 }
+
+#[test]
+fn hello_auth_rejects_missing_and_wrong_token_and_accepts_match() {
+    let (server_bearer, server_sends, server_last) = counting_null();
+    let mut server = Session::server(server_bearer, Budget::new(64, 4096));
+    server.set_auth_token(Some(b"secret".to_vec()));
+    let mut events = Vec::new();
+
+    // Missing token HELLO is dropped with no HELLO_ACK.
+    let (b_missing, sends_missing, last_missing) = counting_null();
+    let mut c_missing = Session::client(b_missing, Budget::new(64, 4096), 7u32);
+    let _ = c_missing.poll(0);
+    assert_eq!(sends_missing.load(Ordering::Relaxed), 1);
+    let hello_missing = last_missing.lock().unwrap().clone();
+    server.handle_datagram(&hello_missing, 10u32, 0, &mut events, None);
+    let _ = server.poll(0);
+    assert_eq!(server.hello_auth_rejected(), 1);
+    assert_eq!(server_sends.load(Ordering::Relaxed), 0);
+
+    // Wrong token HELLO is dropped with no HELLO_ACK.
+    let (b_wrong, sends_wrong, last_wrong) = counting_null();
+    let mut c_wrong = Session::client(b_wrong, Budget::new(64, 4096), 7u32);
+    c_wrong.set_auth_token(Some(b"secreT".to_vec()));
+    let _ = c_wrong.poll(0);
+    assert_eq!(sends_wrong.load(Ordering::Relaxed), 1);
+    let hello_wrong = last_wrong.lock().unwrap().clone();
+    server.handle_datagram(&hello_wrong, 11u32, 0, &mut events, None);
+    let _ = server.poll(0);
+    assert_eq!(server.hello_auth_rejected(), 2);
+    assert_eq!(server_sends.load(Ordering::Relaxed), 0);
+
+    // Matching token HELLO establishes the session and emits HELLO_ACK.
+    let (b_ok, sends_ok, last_ok) = counting_null();
+    let mut c_ok = Session::client(b_ok, Budget::new(64, 4096), 7u32);
+    c_ok.set_auth_token(Some(b"secret".to_vec()));
+    let _ = c_ok.poll(0);
+    assert_eq!(sends_ok.load(Ordering::Relaxed), 1);
+    let hello_ok = last_ok.lock().unwrap().clone();
+    server.handle_datagram(&hello_ok, 12u32, 0, &mut events, None);
+    let _ = server.poll(0);
+    assert_eq!(server.hello_auth_rejected(), 2);
+    assert_eq!(server_sends.load(Ordering::Relaxed), 1);
+    let ack = server_last.lock().unwrap().clone();
+    assert_eq!(Header::from_bytes(&ack[..HEADER_LEN]).unwrap().type_, FRAME_TYPE_HELLO_ACK);
+    c_ok.handle_datagram(&ack, 7u32, 1, &mut events, None);
+    assert!(c_ok.established());
+}
+
+#[test]
+fn hello_without_server_auth_token_accepts_any_client() {
+    let mut server = Session::server(NullBearer, Budget::new(64, 4096));
+    let mut events = Vec::new();
+
+    let (b_client, _, last_client) = counting_null();
+    let mut client = Session::client(b_client, Budget::new(64, 4096), 7u32);
+    client.set_auth_token(Some(b"anything".to_vec()));
+    let _ = client.poll(0);
+    let hello = last_client.lock().unwrap().clone();
+    server.handle_datagram(&hello, 20u32, 0, &mut events, None);
+    assert_eq!(server.hello_auth_rejected(), 0);
+    assert_eq!(server.peer_frame_bytes(&20u32), 64512);
+}

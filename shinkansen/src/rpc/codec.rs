@@ -2,7 +2,7 @@
 //!
 //! Wire layout (N4):
 //!   HELLO:        nonce(8) versions(2) features(8) max_message(4)
-//!                 frame_size(4) time(8)
+//!                 frame_size(4) time(8) auth_token_len(2) auth_token(...)
 //!   HELLO_ACK:    session_id(8) version(1) features(8)
 //!                 initial_packet_number(8) time(8) reset_token(16)
 //!                 frame_size(4)
@@ -26,7 +26,7 @@ use super::frame::{
     FRAME_TYPE_DATA, FRAME_TYPE_ACK, FRAME_TYPE_GRANT, FRAME_TYPE_FIN,
     FRAME_TYPE_RESET_STREAM, FRAME_TYPE_PING, FRAME_TYPE_PONG, FRAME_TYPE_HELLO,
     FRAME_TYPE_HELLO_ACK, FRAME_TYPE_LIMIT, FRAME_TYPE_REPORT, FRAME_TYPE_RESEND,
-    FRAME_TYPE_ASM_REPORT,
+    FRAME_TYPE_ASM_REPORT, MAX_HELLO_AUTH_TOKEN_BYTES,
 };
 use super::header::VER;
 
@@ -45,14 +45,20 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
     out.clear();
     match frame {
         // HELLO body: nonce(8) versions(2) features(8) max_message(4)
-        // frame_size(4) time(8).
-        Frame::Hello { nonce, versions, features, max_message, frame_size, time } => {
+        // frame_size(4) time(8) auth_token_len(2) auth_token(...).
+        Frame::Hello { nonce, versions, features, max_message, frame_size, time, auth_token } => {
+            assert!(
+                auth_token.len() <= MAX_HELLO_AUTH_TOKEN_BYTES,
+                "HELLO auth_token exceeds MAX_HELLO_AUTH_TOKEN_BYTES"
+            );
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(&versions.to_le_bytes());
             out.extend_from_slice(&features.to_le_bytes());
             out.extend_from_slice(&max_message.to_le_bytes());
             out.extend_from_slice(&frame_size.to_le_bytes());
             out.extend_from_slice(&time.to_le_bytes());
+            out.extend_from_slice(&(auth_token.len() as u16).to_le_bytes());
+            out.extend_from_slice(auth_token);
         }
         // HELLO_ACK body: session_id(8) version(1) features(8)
         // initial_packet_number(8) time(8) reset_token(16)
@@ -165,7 +171,10 @@ pub fn encode_frame(frame: &Frame, payload: &[u8], out: &mut Vec<u8>) -> usize {
 pub fn decode_body(frame_type: u8, bytes: &[u8]) -> Option<(Frame, &[u8])> {
     match frame_type {
         FRAME_TYPE_HELLO => {
-            if bytes.len() != 34 { return None; }
+            if bytes.len() < 36 { return None; }
+            let token_len = u16::from_le_bytes([bytes[34], bytes[35]]) as usize;
+            if token_len > MAX_HELLO_AUTH_TOKEN_BYTES { return None; }
+            if bytes.len() != 36 + token_len { return None; }
             let nonce = u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ]);
@@ -185,7 +194,8 @@ pub fn decode_body(frame_type: u8, bytes: &[u8]) -> Option<(Frame, &[u8])> {
             // step 2): a HELLO offering anything outside them is
             // malformed, not merely a tiny offer.
             if !(FRAME_SIZE_MIN..=FRAME_SIZE_MAX).contains(&frame_size) { return None; }
-            Some((Frame::Hello { nonce, versions, features, max_message, frame_size, time }, &[]))
+            let auth_token = bytes[36..36 + token_len].to_vec();
+            Some((Frame::Hello { nonce, versions, features, max_message, frame_size, time, auth_token }, &[]))
         }
         FRAME_TYPE_HELLO_ACK => {
             if bytes.len() != 53 { return None; }
@@ -834,20 +844,40 @@ mod tests {
 
     #[test]
     fn hello_round_trip() {
-        let frame = Frame::Hello {
-            nonce: u64::MAX,
-            versions: 0b11,
-            features: 1 << 63,
-            max_message: u32::MAX,
-            frame_size: 64512,
-            time: 1234,
-        };
+        for auth_token in [Vec::new(), b"cluster-secret-token".to_vec()] {
+            let frame = Frame::Hello {
+                nonce: u64::MAX,
+                versions: 0b11,
+                features: 1 << 63,
+                max_message: u32::MAX,
+                frame_size: 64512,
+                time: 1234,
+                auth_token: auth_token.clone(),
+            };
+            let mut buf = Vec::new();
+            let n = encode_frame(&frame, &[], &mut buf);
+            assert_eq!(n, 36 + auth_token.len());
+            let (parsed, rest) = decode_body(FRAME_TYPE_HELLO, &buf).expect("parses");
+            assert!(rest.is_empty());
+            assert_eq!(parsed, frame);
+        }
+    }
+
+    #[test]
+    fn hello_with_oversized_auth_token_is_rejected() {
+        let oversized = (MAX_HELLO_AUTH_TOKEN_BYTES + 1) as u16;
         let mut buf = Vec::new();
-        let n = encode_frame(&frame, &[], &mut buf);
-        assert_eq!(n, 34);
-        let (parsed, rest) = decode_body(FRAME_TYPE_HELLO, &buf).expect("parses");
-        assert!(rest.is_empty());
-        assert_eq!(parsed, frame);
+        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // nonce
+        buf.extend_from_slice(&(1u16 << VER).to_le_bytes()); // versions
+        buf.extend_from_slice(&[0u8; 8]); // features
+        buf.extend_from_slice(&65536u32.to_le_bytes()); // max_message
+        buf.extend_from_slice(&64512u32.to_le_bytes()); // frame_size
+        buf.extend_from_slice(&0u64.to_le_bytes()); // time
+        buf.extend_from_slice(&oversized.to_le_bytes()); // auth_token_len > MAX
+        // Rejected before allocating or reading trailing bytes.
+        assert!(decode_body(FRAME_TYPE_HELLO, &buf).is_none());
+        buf.extend(std::iter::repeat_n(0x41u8, oversized as usize));
+        assert!(decode_body(FRAME_TYPE_HELLO, &buf).is_none());
     }
 
     /// The HELLO offer's wire bounds (REVIEW.md R1 step 2): 1024 is
@@ -863,7 +893,8 @@ mod tests {
             buf.extend_from_slice(&65536u32.to_le_bytes()); // max_message
             buf.extend_from_slice(&frame_size.to_le_bytes()); // frame_size
             buf.extend_from_slice(&0u64.to_le_bytes()); // time
-            assert_eq!(buf.len(), 34, "frame_size {frame_size}");
+            buf.extend_from_slice(&0u16.to_le_bytes()); // auth_token_len
+            assert_eq!(buf.len(), 36, "frame_size {frame_size}");
             assert!(
                 decode_body(FRAME_TYPE_HELLO, &buf).is_none(),
                 "frame_size {frame_size} is malformed"
@@ -930,18 +961,18 @@ mod tests {
         assert!(decode_body(FRAME_TYPE_HELLO_ACK, &buf).is_none());
     }
 
-    /// Hand-built bodies: 33 and 35 bytes, both rejected (the exact
-    /// length is 34).
+    /// Hand-built bodies: 35 and 37 bytes (auth_token_len=0), both
+    /// rejected (the empty-token length is 36).
     #[test]
     fn hello_with_33_and_35_bytes_is_rejected() {
         let mut buf = Vec::new();
-        buf.extend_from_slice(&[0u8; 33]);
+        buf.extend_from_slice(&[0u8; 35]);
         assert!(decode_body(FRAME_TYPE_HELLO, &buf).is_none());
         buf.extend_from_slice(&[0u8; 2]);
         assert!(decode_body(FRAME_TYPE_HELLO, &buf).is_none());
     }
 
-    /// Hand-built: a valid 34-byte HELLO whose versions bitmask is 0
+    /// Hand-built: a valid 36-byte HELLO whose versions bitmask is 0
     /// (the frame size is a valid 64512, so only the mask can reject).
     #[test]
     fn hello_with_zero_versions_is_rejected() {
@@ -952,7 +983,8 @@ mod tests {
         buf.extend_from_slice(&u32::MAX.to_le_bytes()); // max_message
         buf.extend_from_slice(&64512u32.to_le_bytes()); // frame_size
         buf.extend_from_slice(&0u64.to_le_bytes()); // time
-        assert_eq!(buf.len(), 34);
+        buf.extend_from_slice(&0u16.to_le_bytes()); // auth_token_len
+        assert_eq!(buf.len(), 36);
         assert!(decode_body(FRAME_TYPE_HELLO, &buf).is_none());
     }
 

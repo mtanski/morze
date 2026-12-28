@@ -121,6 +121,12 @@ impl CnodeFiberReactor {
         })
     }
 
+    /// Configure an optional handshake auth token on the underlying client.
+    pub fn with_auth_token(mut self, token: Option<Vec<u8>>) -> Self {
+        self.client = self.client.with_auth_token(token);
+        self
+    }
+
     /// Spawn a new fiber driven by this reactor.
     pub fn spawn<F>(&mut self, body: F)
     where

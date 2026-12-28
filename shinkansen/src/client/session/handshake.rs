@@ -6,6 +6,19 @@ use crate::rpc::dispatch::{Event, HandshakeReason};
 use crate::rpc::frame::{Frame, FRAME_TYPE_HELLO, FRAME_TYPE_HELLO_ACK};
 use crate::rpc::header::VER;
 
+/// Constant-time byte-slice equality for handshake token verification.
+/// Does not short-circuit on length inequality.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= std::hint::black_box((x ^ y) as usize);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// A fresh HELLO nonce: splitmix64 over (wall-clock nanos, a
 /// process counter, the destination's peer key). Fresh across
 /// restarts (the clock term) so a restarted client never replays
@@ -120,6 +133,7 @@ impl<B: Bearer> Session<B> {
                     // answers with the min of the two offers.
                     frame_size: self.frame_bytes() as u32,
                     time: now_ms,
+                    auth_token: self.auth_token.clone().unwrap_or_default(),
                 },
                 FRAME_TYPE_HELLO,
                 &destination,
@@ -212,12 +226,18 @@ impl<B: Bearer> Session<B> {
             self.malformed += 1;
             return;
         };
-        let Frame::Hello { nonce, versions, frame_size, .. } = frame else {
+        let Frame::Hello { nonce, versions, frame_size, auth_token, .. } = frame else {
             return;
         };
         if versions & (1u16 << VER) == 0 {
             self.malformed += 1;
             return;
+        }
+        if let Some(ref expected) = self.auth_token {
+            if !expected.is_empty() && !ct_eq(&auth_token, expected) {
+                self.hello_auth_rejected += 1;
+                return;
+            }
         }
         // Negotiate the frame size (REVIEW.md R1 step 2, decision
         // D1): the min of the client's HELLO offer and this server's

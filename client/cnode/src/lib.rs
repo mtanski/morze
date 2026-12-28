@@ -79,7 +79,16 @@ pub struct CnodeClient {
     leader_idx: usize,
     target_addr: SocketAddr,
     session: Session<BatchIoUring>,
+    auth_token: Option<Vec<u8>>,
     timeout_ms: u64,
+}
+
+pub(crate) fn anchor_auth_token(anchor: &Anchor) -> Option<Vec<u8>> {
+    anchor
+        .auth_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.as_bytes().to_vec())
 }
 
 impl CnodeClient {
@@ -96,20 +105,39 @@ impl CnodeClient {
                     })?;
             peers.push(addr);
         }
-        Self::from_peers(peers)
+        Self::from_peers_with_auth(peers, anchor_auth_token(anchor))
     }
 
-    /// Construct a client from an explicit list of `cnode` RPC addresses.
+    /// Construct a client from an explicit list of `cnode` RPC addresses
+    /// without handshake authentication.
     pub fn from_peers(peers: Vec<SocketAddr>) -> Result<Self, CnodeClientError> {
+        Self::from_peers_with_auth(peers, None)
+    }
+
+    /// Construct a client from an explicit list of `cnode` RPC addresses and an
+    /// optional handshake auth token.
+    pub fn from_peers_with_auth(
+        peers: Vec<SocketAddr>,
+        auth_token: Option<Vec<u8>>,
+    ) -> Result<Self, CnodeClientError> {
         let first = *peers.first().ok_or(CnodeClientError::NoPeers)?;
-        let session = open_session(first)?;
+        let auth_token = auth_token.filter(|t| !t.is_empty());
+        let session = open_session(first, auth_token.as_deref())?;
         Ok(Self {
             peers,
             leader_idx: 0,
             target_addr: first,
             session,
+            auth_token,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         })
+    }
+
+    /// Configure an optional handshake auth token for this client.
+    pub fn with_auth_token(mut self, token: Option<Vec<u8>>) -> Self {
+        self.auth_token = token.filter(|t| !t.is_empty());
+        self.session.set_auth_token(self.auth_token.clone());
+        self
     }
 
     /// Set the per-RPC timeout in milliseconds.
@@ -615,7 +643,7 @@ impl CnodeClient {
         payload: &[u8],
     ) -> Result<Vec<u8>, CnodeClientError> {
         if self.target_addr != addr {
-            self.session = open_session(addr)?;
+            self.session = open_session(addr, self.auth_token.as_deref())?;
             self.target_addr = addr;
         }
 
@@ -624,7 +652,7 @@ impl CnodeClient {
                 err,
                 RpcCallError::Timeout(_) | RpcCallError::Handshake(_) | RpcCallError::Submit(_)
             ) {
-                if let Ok(new_session) = open_session(addr) {
+                if let Ok(new_session) = open_session(addr, self.auth_token.as_deref()) {
                     self.session = new_session;
                     self.target_addr = addr;
                 }
@@ -640,13 +668,20 @@ impl CnodeClient {
     }
 }
 
-fn open_session(target: SocketAddr) -> Result<Session<BatchIoUring>, CnodeClientError> {
+fn open_session(
+    target: SocketAddr,
+    auth_token: Option<&[u8]>,
+) -> Result<Session<BatchIoUring>, CnodeClientError> {
     let bind_addr = bind_addr_for(target);
-    open_udp_session(target, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None)
-        .map_err(|source| CnodeClientError::Bind {
-            addr: bind_addr,
-            source,
-        })
+    let mut session =
+        open_udp_session(target, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None).map_err(
+            |source| CnodeClientError::Bind {
+                addr: bind_addr,
+                source,
+            },
+        )?;
+    session.set_auth_token(auth_token.map(|t| t.to_vec()));
+    Ok(session)
 }
 
 /// Extract an optional `SocketAddr` leader hint from a `CODE_NOT_LEADER` error message.
