@@ -81,7 +81,7 @@ when a fragment is lost.
 
 ```sh
 cd shinkansen
-../scripts/capped.sh -m 4G -- cargo test --test sim_net       # gate: 10 shapes x 8 seeds
+cargo test --test sim_net                                    # gate: 10 shapes x 8 seeds
 SIM_SEED=7 cargo test --test sim_net -- --nocapture          # single seed across all shapes
 SIM_SEEDS=64 cargo test --test sim_net -- --nocapture        # 64-seed sweep
 cargo test --test sim_net -- --ignored --nocapture           # recorded reproducers
@@ -94,7 +94,6 @@ Environment variables:
 - `SIM_SEEDS`: seed count per shape (default `8`).
 - `SIM_SEED`: run one specific seed across every shape.
 
-Always run through `scripts/capped.sh` (`scripts/sim.sh` wraps it).
 When a property fails, the runner prints:
 
 - seed and shape name

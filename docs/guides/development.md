@@ -47,8 +47,8 @@ bearers   pluggable: io_uring UDP, AF_XDP, and opt-in RDMA (IB/RoCEv2/rxe)
   +--------------------+  +----------------------------+
 ```
 
-The full figures index lives in [docs/README.md](README.md).
-Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
+The full figures index lives in [docs/README.md](../README.md).
+Protocol terms are defined in [docs/network/protocol.md](../network/protocol.md).
 
 ## Repository Layout
 
@@ -63,6 +63,11 @@ Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
 | `blocks/log/` | 3-layer sans-IO/direct/manifest append log (`morze-log`) |
 | `blocks/placement/` | Weighted HRW, hierarchical/overlapping failure domains (`morze-placement`) |
 | `blocks/rdma/` | Opt-in `libibverbs` (`rdma-core`) wrapper (`morze-rdma`): IB, RoCEv2, `rdma_rxe`, `MockRdmaBackend` |
+| `blocks/coord/` | Zero-dep HLC, `EpochIdGen`, `JobRunner`, `HostLeaseManager`, `LeaderRootPointer`, `MonotonicEpochAllocator` |
+| `blocks/testkit/` | `ImmutableChunkStore`, `AppendableLogStore`, `InMemoryCluster`, deterministic `FaultInjectStore` |
+| `client/cli-args/` | Shared dependency-free `CnodeConnectArgs` (`--cnode-anchor`, `--cnode-peers`, `MORZE_AUTH_TOKEN`) |
+| `db/` | Built-in distributed SQL tablet database (`dbnode`, `morzedb-{client,cli,fsck,bench,snapshot,sql,proto,turso-lsm}`) |
+| `db/models/` | Quint models for `dbnode` split/failover, outbox GC barrier, and `ShardZero` election |
 | `shinkansen/` | Network engine crate (bearers, transport, RPC, client library) |
 | `proto/cnode/` | ClusterMap, pool policies, `RdmaCaps`, placement, and wire types |
 | `proto/lfsnode/` | `lfsnode` wire types, shared model enums (`InodeKind`, `AppendCommitMode`), and Cap'n Proto codecs |
@@ -86,8 +91,8 @@ Protocol terms are defined in [docs/network/protocol.md](network/protocol.md).
 | `models/snode/` | Storage Quint specs (`flush.qnt`, `diskstore.qnt`, `extent_store.qnt`) |
 | `models/lfs_multilane/` | Multi-lane `lfsnode` group commit, fencing, and warm follower Quint spec |
 | `models/rdma_rendezvous/` | RDMA rendezvous, MR slot conservation, and durable-ack Quint spec |
-| `docs/` | Design docs; start at [docs/README.md](README.md) |
-| `scripts/` | Memory cap (`capped.sh`), syscall gate, veth/AF_XDP setup, integration harness |
+| `docs/` | Design docs; start at [docs/README.md](../README.md) |
+| `scripts/` | Syscall gate, veth/AF_XDP setup, integration harness, and local dev helpers |
 | `justfile` | Command runner (`just --list`) |
 
 ## Build and Test
@@ -102,6 +107,7 @@ bazel build //...
 
 # Fast default unit tests across all languages
 bazel test //...
+bazel test --jobs=4 --test_output=errors //db/...
 
 # Optimized release binaries (-c opt + thin LTO)
 bazel build --config=release //:snode //:snode-bench //:cnode //:lfsnode //:rnode //:morze-ctl
@@ -118,8 +124,6 @@ bazel run //:gazelle -- -mode=diff
 
 ### Cargo (Rust Workspace)
 
-Always run project test binaries, benchmarks, and daemons under `scripts/capped.sh` so a runaway process cannot OOM the host:
-
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
 
@@ -127,11 +131,12 @@ export CARGO_TARGET_DIR="$PWD/target"
 just validate
 
 # Targeted crate tests
-./scripts/capped.sh -m 4G -- cargo test -p morze-mdb
-./scripts/capped.sh -m 4G -- cargo test -p morze-lsm
-./scripts/capped.sh -m 4G -- cargo test -p morze-rdma
-./scripts/capped.sh -m 4G -- cargo test -p snode --lib
-./scripts/capped.sh -m 4G -- cargo test -p lfsnode --lib
+cargo test -p morze-mdb
+cargo test -p morze-lsm
+cargo test -p morze-rdma
+cargo test -p snode --lib
+cargo test -p lfsnode --lib
+cargo test -p morzedb-{turso-lsm,sql,proto,dbnode,client,cli,fsck,bench,snapshot}
 ```
 
 ### Opt-in RDMA and GPUDirect RDMA Builds
@@ -146,17 +151,16 @@ bazel build --config=gpu-rdma //client/lang/ffi:all //client/lang/python:all
 # Cargo
 cargo build --release -p snode --features rdma
 cargo build --release -p lfsnode --features rdma
-./scripts/capped.sh -m 4G -- cargo test -p snode --features rdma --test rdma_lane_tests
-./scripts/capped.sh -m 4G -- cargo test -p morze-snode-client --lib --features rdma
-./scripts/capped.sh -m 4G -- cargo test -p morze-fs-client --lib --features rdma
-./scripts/capped.sh -m 4G -- cargo test -p morze-gpu-rdma
-```
+cargo test -p snode --features rdma --test rdma_lane_tests
+cargo test -p morze-snode-client --lib --features rdma
+cargo test -p morze-fs-client --lib --features rdma
+cargo test -p morze-gpu-rdma
 
 # C/C++ shared library with RDMA + GPUDirect RDMA
 cargo build --release --manifest-path client/lang/ffi/Cargo.toml --features gpu-rdma
 
 # Python client tests (uses target/release/libmorze_ffi.so)
-cd client/lang/python && ../../../scripts/capped.sh -m 4G -- python3 -m unittest discover -s tests -v
+cd client/lang/python && python3 -m unittest discover -s tests -v
 ```
 
 ### Integration and Benchmark Harness

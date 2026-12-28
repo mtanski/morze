@@ -319,27 +319,18 @@ via `cuDeviceGetPCIBusId` and each HCA's PCIe BDF from
 sharing the nearest PCIe root complex / switch (longest common sysfs ancestor
 path) to avoid unnecessary UPI/QPI or cross-socket traffic.
 
-## 7. Erasure Coding (`ec:k:m`) Behavior
+## 7. Erasure Coding (`ec:k:m`) & Uniform LRC (`ulrc:k:l:g`) Behavior
 
-Erasure-coded pools (`ProtectionSpec::Ec { k, m, stripe_unit }`) interact with
-RDMA as follows:
+Erasure-coded and Uniform LRC pools (`ProtectionSpec::Ec`, `ProtectionSpec::UniformLrc`) interact with RDMA as follows:
 
-- **Direct-shard path**: For reads of a single aligned shard or writes where
-  the client already holds all `k + m` encoded shards (e.g., GPU-resident
-  shards or pre-encoded buffers), each shard transfer uses RDMA directly
-  against its owning `snode` lane.
-- **Host-staging path**: When parity encoding/decoding runs on the host CPU
-  (Reed-Solomon encode on write, or degraded reconstruction on read), shards
-  stage through registered host RAM buffers on the client. For GPU callers,
-  the final reconstructed buffer is copied to VRAM (or staged directly in
-  `AllowHostStaging` mode).
-- Unaligned `GET_RANGE` across multiple stripe units fetches the covering
-  shards over RDMA into the client staging buffer and delivers the requested
-  byte slice.
+- **Direct zero-copy reads (`get_into_mr` / `get_range_into_mr`)**: Probes the 16-byte `MZEC` header, computes the touched data-shard byte spans (`compute_striped_mr_spans`), and issues `OP_POOL_GET_RANGE_RDMA` directly into the caller's `RemoteMrSlice` (skipping the `MZEC` header). On closed device, placement mismatch, header error, short read, or any shard failure, returns `SnodeClientError::RdmaFallbackRequired` so callers fall back cleanly to host-side reconstruction.
+- **Host-memory RDMA with per-shard UDP fallback**: Standard `put_ec`, `get_ec`, `put_ulrc`, `get_ulrc`, and `get_range_ulrc` use the pre-registered host `MrPool` (`try_rdma_get_to_vec`, `try_rdma_get_range_to_vec`, `try_rdma_put_from_slice`) and fall back transparently to `shinkansen` UDP on transport/QP/slot/`CODE_RDMA_FAILED`/`CODE_UNKNOWN_OP`/`CODE_OVERLOADED` errors (propagating `CODE_STALE_EPOCH`, `CODE_NOT_FOUND`, `CODE_SEALED`, `CODE_OFFSET_MISMATCH`).
+- **Write guards**: `put_from_mr` and `append_from_mr` explicitly return `RdmaFallbackRequired` for EC/ULRC since parity encoding runs on the host CPU.
+- **Bulk MR slot allocation**: `MrPool::lease_n` and `MrPool::release_n` provide atomic batched slot acquisition and release for multi-shard fan-out (rolling back on `PoolExhausted` or foreign-pool errors).
+- **GPU-RDMA fallback & partial CPU recovery**: Under `GpuRdmaMode::AllowHostStaging`, `GpuSnodeClient::{get_into_gpu, get_range_into_gpu, put_from_gpu}` and `GpuFsClient::{read_file_into_gpu, read_at_into_gpu}` catch fallback-eligible errors and delegate to host-staged `get_protected`/`get_range_protected`/`put_protected`. `recover_missing_spans_on_cpu` + `copy_recovered_spans_to_gpu` allow reconstructing only missing spans on CPU (local-XOR for ULRC or RS decode for EC) instead of re-fetching healthy spans.
+- **Validation**: `MockRdmaBackend` scatter-gather unit tests cover both healthy (including `wc.byte_len == 0`) and degraded EC/ULRC range reads; SoftRoCE (`rdma_rxe`) / real-HCA hardware validation remains optional.
 
 ## 8. Testing Strategy and Formal Verification
-
-All tests and binaries execute under `scripts/capped.sh` per repository rules.
 
 ### 8.1 Automated and Hardware Test Layers
 

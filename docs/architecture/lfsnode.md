@@ -243,7 +243,7 @@ Validation is organized into five tiers:
    simulation and E2E test.
 4. **Real-binary E2E and chaos suite (`client/fs/tests/e2e_fs.rs`,
    `lfsnode/tests/battle_e2e.rs`)**: runs real `cnode + snode + lfsnode`
-   processes under `scripts/capped.sh`. Implemented coverage includes
+   processes. Implemented coverage includes
    rolling/in-place tail appends, graceful-stop `lfsnode` failover with WAL
    replay, live split/merge with low thresholds, and 1-of-3 `snode` outage.
    Planned (not yet implemented): crash-before-commit visibility tests,

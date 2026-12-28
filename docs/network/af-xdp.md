@@ -237,7 +237,7 @@ AF_XDP bypasses kernel checksum offload unless the driver supports
 
 ### Verification
 
-- **Unit tests** (`scripts/capped.sh`): `xdp_pkt` round-trip,
+- **Unit tests**: `xdp_pkt` round-trip,
   checksum, and malformed-packet tests; UMEM ring wraparound and
   `slot_rejections() == (0, 0, 0)`; clean probe error when
   unprivileged or unsupported.

@@ -108,7 +108,7 @@ Workload generator supporting in-process servers or live `--anchor <addr>`
 targets:
 
 ```bash
-./scripts/capped.sh -m 6G -- ./target/release/morzedb-bench \
+./target/release/morzedb-bench \
   --workload oltp-kv --ops 500 --keys 100 --prefixes 16 --json
 ```
 
@@ -120,7 +120,7 @@ Workloads: `oltp-kv`, `range-scan`, `skip-scan`, `split-under-load`.
 ./scripts/check-hotpath-syscalls.sh
 ```
 
-Starts `dbnode` with 2 lanes and `--log-level debug` under `capped.sh`, attaches
+Starts `dbnode` with 2 lanes and `--log-level debug`, attaches
 `strace` to `dbnode-lane-*` threads, runs `morzedb-bench --ops 1000`, and fails
 if any `pread64`, `pwrite64`, `fsync`, or `fdatasync` syscall occurs on a lane
 thread.
@@ -128,7 +128,7 @@ thread.
 ## Quint Formal Verification
 
 ```bash
-./scripts/capped.sh -m 4G -- bash scripts/quint.sh
+bash scripts/quint.sh
 ```
 
 Parses, typechecks, simulates invariants, and verifies reachability witnesses
@@ -144,5 +144,5 @@ for `models/split_and_failover.qnt`, `models/outbox_gc_barrier.qnt`, and
 - Native Rust client and CLI only (no PostgreSQL or MySQL wire protocol).
 - Single-tenant `Principal.tenant_id` check only; no full multi-tenant RBAC,
   mTLS, backup/PITR, or multi-region WAN replication.
-- `vendor/turso_core` remains vendored in-tree until extracted to a pinned git
-  fork.
+- `turso_core` is pulled from the pinned `mtanski/turso` fork
+  (`morze-row-engine` branch, `[patch.crates-io]` in root `Cargo.toml`).

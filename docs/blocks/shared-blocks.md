@@ -47,11 +47,13 @@ Shared-nothing, non-blocking structured logger (`blocks/logging/src/lib.rs`).
 - **Subsystem tags**: `TAG_RPC`, `TAG_SLOW_QUERY`, `TAG_SPLIT`, `TAG_FAILOVER`,
   `TAG_SEAL`, `TAG_COMPACT`, `TAG_OUTBOX`, `TAG_GC`, `TAG_AUTH`, `TAG_LEASE`,
   `TAG_LIFECYCLE`, `TAG_SYSTEM` (mapped via `tag_name`).
-- **Background writer**: `LoggerSystem` (alias `LogWriterHandle`) drains all
+- **Background writer & fluent builder**: `LoggerSystem` (alias `LogWriterHandle`) drains all
   lane rings on a background thread (`DEFAULT_FLUSH_INTERVAL = 50ms`), stores
   recent events in a bounded in-memory flight recorder
   (`DEFAULT_FLIGHT_RECORDER_CAP = 1024`), and formats single-line ASCII
-  `LogFormat::Kv` or `LogFormat::Json` output.
+  `LogFormat::Kv` or `LogFormat::Json` output. `LogFields<'a>` provides a
+  fluent zero-allocation builder (`LogEvent::from_fields`,
+  `LaneLogger::*_fields`) alongside the positional APIs.
 - **Dynamic control**: `LogControl` allows cold callers (such as
   `MetricsServer`) to read or update the active `LogLevel`.
 
@@ -67,11 +69,15 @@ Shared-nothing per-lane metrics and HTTP scrape/debug server
   no allocations, and no atomic RMW instructions.
 - **Publication**: `LaneMetricsWriter::flush_to_shared` writes store-only
   `Ordering::Relaxed` values into cache-line-aligned (`#[repr(align(64))]`)
-  `PaddedAtomicU64` / `HistogramMirror` slots in `MetricsRegistry`.
-  `MetricsRegistry::render_prometheus(per_lane)` aggregates on the cold scrape
-  path.
+  `PaddedAtomicU64` / `HistogramMirror` slots in `MetricsRegistry`. Gauges
+  require explicit `GaugeDef::new(name, help, GaugeAgg::Sum | GaugeAgg::Max)`
+  (no implicit `Sum` default), and zero-cost `CounterId` / `GaugeId` /
+  `HistogramId` newtypes guard slot indexing. `MetricsRegistry::render_prometheus(per_lane)`
+  aggregates on the cold scrape path.
 - **HTTP server**: `MetricsServer` wraps `morze_http::server::HttpServer`
-  (`METRICS_MAX_REQUEST_BYTES = 4096`) and serves:
+  (`METRICS_MAX_REQUEST_BYTES = 4096`, optional `tls_cert`/`tls_key` behind
+  `--features tls`) and serves:
+  - `GET /` (plain-text endpoint index)
   - `GET /metrics` (optional `?per_lane=1|true|yes`) and `GET /metrics/lanes`
   - `GET /healthz` (`200 ok`) and `GET /readyz` (`200 ready` or `503 not ready`)
   - `GET`/`POST /debug/log-level` (uses `LogControl`; `GET ?set=...` returns
@@ -112,9 +118,19 @@ Pure sans-IO, zero-dependency coordination primitives
 - **`EpochIdGen`**: monotonic 64-bit ID generator packing
   `(node_id: 12b, epoch: 20b, seq: 32b)` (`MAX_NODE_ID = 4095`,
   `MAX_EPOCH = 1_048_575`) with explicit overflow and epoch-regression checks.
-- **Lease-fenced jobs**: `JobState`, `JobProgress`, `JobLeaseStore` trait,
-  `InMemoryJobStore`, and `JobRunner<S: JobLeaseStore>` implementing
-  lease-fenced lifecycle transitions and checkpoint-based failover resume.
+- **Lease-fenced jobs & platform primitives**: `JobState`, `JobProgress`,
+  `JobLeaseStore` trait, `InMemoryJobStore`, and `JobRunner<S: JobLeaseStore>`
+  implementing lease-fenced lifecycle transitions and checkpoint-based failover
+  resume; `HostLeaseManager` (isolated renewal thread, sticky `lease_lost`
+  latch, separate `host_lease_epoch` vs `fencing_epoch`, release on `Drop`);
+  `LeaderRootPointer` + `DurableSnapshotProof` (private constructor); and
+  `MonotonicEpochAllocator`.
+- **Companion helper crates**:
+  - `blocks/testkit` (`morze-testkit`): `ImmutableChunkStore`,
+    `AppendableLogStore`, `InMemoryCluster`, and deterministic seeded
+    `FaultInjectStore`.
+  - `client/cli-args` (`morze-cli-args`): dependency-free `CnodeConnectArgs`
+    (`--cnode-anchor`, `--cnode-peers`, `MORZE_AUTH_TOKEN`).
 
 ## 6. `LaneRuntime`, `laneio::tcp`, and `GenericFiber`
 
@@ -131,6 +147,16 @@ Reusable thread-per-core execution primitives split between `laneio` and
   TCP_TOKEN_MASK)`), provides `bind_reuseport` (`SO_REUSEADDR`, `SO_REUSEPORT`,
   `SOCK_NONBLOCK`, `SOCK_CLOEXEC`), and drains `TcpCompletion` values into a
   reusable scratch buffer.
+- **`laneio` wakeup & safety primitives**: `DOMAIN_WAKE` + `LaneWaker`
+  (`eventfd` + `SeqCst` Dekker barriers; one-shot `PollAdd` must be re-armed
+  after each wakeup), `WakingProducer<T>`, `PinnedIoResource<T>` with
+  `DrainProof` quarantine-on-drop, `RingToken`/`BearerLease`, and bounded
+  `framing.rs`.
+- **`reactor::AdaptiveSpinner` & `reactor::LaneCell<T>`**: `AdaptiveSpinner`
+  defaults to `idle_poll_time_us = 0` (pure `eventfd` wakeup, 0% idle CPU).
+  `LaneCell<T>` tracks active borrows and triggers release-mode `assert!`
+  inside `FiberApi::yield_op` / `GenericFiberApi::yield_op` if borrowed across
+  a yield.
 - **`GenericFiber` (`reactor/src/fiber.rs`)**: parameterized stackful coroutine
   `GenericFiber<Op, Res, R>` using `corosensei` and a thread-local
   `PooledStack` (1 MiB usable stack + guard page, capped at

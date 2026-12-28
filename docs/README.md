@@ -43,6 +43,17 @@ and docs cannot silently drift apart.
 | [blocks/placement.md](blocks/placement.md) | `blocks/placement`: hierarchical vs overlapping failure domains, `DomainConstraint`/`PlacementCandidate`, weighted HRW, ULRC `GroupAntiAffinity`, and `PlacementAudit` | 1-6 |
 | [blocks/shared-blocks.md](blocks/shared-blocks.md) | Shared crates and lane runtime: `morze-http` (`fiber_server`, `client`), `morze-logging`, `morze-metrics`, `morze-auth`, `morze-coord`, `LaneRuntime`, `laneio::tcp`, and `GenericFiber` | 1-6 |
 
+### Database (`db/` / `dbnode`)
+
+| File | Summary | Sections |
+| --- | --- | --- |
+| [db/README.md](db/README.md) | `morzedb` overview, scaling limits, benchmark snapshot, and quick build/test commands | |
+| [db/architecture.md](db/architecture.md) | Crate layout, sans-IO core vs `dbnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox, and GC | |
+| [db/storage-format.md](db/storage-format.md) | `MZMF` v2 manifest, `MZST` v2 SSTable, `memcomparable` keys, `MDBC` v2 WAL, and `morzedb_rpc.capnp` | |
+| [db/client-and-cli.md](db/client-and-cli.md) | `morzedb-client`, `morzedb-snapshot`, and `morzedb-cli` options and slash commands | |
+| [db/operations.md](db/operations.md) | `dbnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, and syscall gate | |
+| [db/dbnode.example.toml](db/dbnode.example.toml) | Annotated example configuration for `dbnode` | |
+
 ### Network
 
 | File | Summary | Sections |
@@ -111,5 +122,5 @@ Wire and client vocabulary (unit, class, grant, credit, report, client mode) is 
 ## Tooling
 
 Run tasks from the repository root with `just` (see `just --list`).
-Quint models live under `models/shinkansen/`, `models/snode/`, and `models/rdma_rendezvous/`.
+Quint models live under `models/shinkansen/`, `models/snode/`, `models/rdma_rendezvous/`, and `db/models/`.
 The main network crate lives in `shinkansen/`.

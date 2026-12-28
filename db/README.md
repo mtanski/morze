@@ -5,15 +5,17 @@ A distributed, shared-nothing transactional SQL tablet database built on
 
 ## Documentation
 
-- [Architecture](docs/architecture.md) -- crate layout, sans-IO core vs `dbnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox & GC
-- [Storage and Wire Formats](docs/storage-format.md) -- `MZMF` v2 manifest, `MZST` v2 SSTable, `memcomparable` keys, `MDBC` v2 WAL, `morzedb_rpc.capnp`
-- [Client, Snapshot Reader, and CLI](docs/client-and-cli.md) -- `morzedb-client`, `morzedb-snapshot`, `morzedb-cli` options and slash commands
-- [Operations Guide](docs/operations.md) -- `dbnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, syscall gate
+- [Database Docs Overview](../docs/db/README.md) -- overview, scaling limits, benchmark snapshot, and quickstart
+- [Architecture](../docs/db/architecture.md) -- crate layout, sans-IO core vs `dbnode` lanes, `cnode` keys, `Shard 0`, `TABLE GROUP`, splits, failover, outbox & GC
+- [Storage and Wire Formats](../docs/db/storage-format.md) -- `MZMF` v2 manifest, `MZST` v2 SSTable, `memcomparable` keys, `MDBC` v2 WAL, `morzedb_rpc.capnp`
+- [Client, Snapshot Reader, and CLI](../docs/db/client-and-cli.md) -- `morzedb-client`, `morzedb-snapshot`, `morzedb-cli` options and slash commands
+- [Operations Guide](../docs/db/operations.md) -- `dbnode.toml`, `morze-metrics`, `morze-logging`, `morze-auth`, `morzedb-fsck`, `morzedb-bench`, syscall gate
 
 ## Architecture
 
 - **Storage engine (`morze-lsm` + `morzedb-turso-lsm`):**
-  Pure-Rust `turso_core 0.8.4` wired through a minimal `RowStorageEngine`
+  Pure-Rust `turso_core 0.8.4` (pinned fork `mtanski/turso`, branch
+  `morze-row-engine`) wired through a minimal `RowStorageEngine`
   hook to store SQL rows directly in `morze-lsm` column families using
   `MZST` v2 SSTables (prefix-delta LEB128, LZ4 block compression, restart
   points every 16 keys), `MZMF` v2 manifests, and `memcomparable` keys
@@ -80,12 +82,10 @@ A distributed, shared-nothing transactional SQL tablet database built on
 ```text
 models/                    # Quint models (split/failover, outbox/GC, Shard 0)
 proto/morzedb_rpc.capnp    # Cap'n Proto RPC schema
-docs/                      # Architecture, formats, client/CLI, operations docs
-scripts/capped.sh          # Hard MemoryMax cgroup test/bench wrapper
+../docs/db/                # Architecture, formats, client/CLI, operations docs
 scripts/check-hotpath-syscalls.sh # Lane reactor syscall gate
 scripts/gen-capnp.sh       # Cap'n Proto Rust codegen sync script
 scripts/quint.sh           # Quint parse/typecheck/invariant/witness runner
-vendor/turso_core/         # Vendored turso_core 0.8.4 with RowStorageEngine hook
 crates/
   turso-lsm/               # memcomparable codec, MDBC v2 WAL, overlay, CursorTrait
   sql/                     # Extended DDL parser, catalog, UDFs, LocalTablet
@@ -100,12 +100,10 @@ crates/
 
 ## Build & Test
 
-Every test, benchmark, and server process runs under `scripts/capped.sh`:
-
 ```bash
 # Run full workspace tests (Cargo or Bazel)
-./scripts/capped.sh -m 6G -- cargo test --workspace --offline
-./scripts/capped.sh -m 6G -- bazel test --jobs=4 --test_output=errors //...
+cargo test --workspace --offline
+bazel test --jobs=4 --test_output=errors //...
 
 # Build binaries
 cargo build --release --workspace
@@ -145,14 +143,14 @@ tx.commit()?;
 
 ```bash
 # Local embedded mode
-./scripts/capped.sh -m 4G -- cargo run -p morzedb-cli -- --local /tmp/morzedb-local \
+cargo run -p morzedb-cli -- --local /tmp/morzedb-local \
   --mode json -c "CREATE TABLE kv (k INT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES (1, 'ok'); SELECT * FROM kv;"
 
 # Cluster mode
-./scripts/capped.sh -m 4G -- cargo run -p morzedb-cli -- --anchor 127.0.0.1:7100
+cargo run -p morzedb-cli -- --anchor 127.0.0.1:7100
 
 # Benchmark on tmpfs
-./scripts/capped.sh -m 6G -- cargo run --release -p morzedb-bench -- \
+cargo run --release -p morzedb-bench -- \
   --workload oltp-kv --ops 1000 --keys 200
 ```
 
