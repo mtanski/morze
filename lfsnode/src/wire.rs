@@ -10,6 +10,7 @@ impl From<SubtreeSnapshot> for SubtreeSnapshotWire {
         Self {
             child_shard: s.child_shard,
             child_root_inode: s.child_root_inode,
+            applied_lsn: s.applied_lsn,
             inodes: s.inodes,
             dir_entries: s.dir_entries,
             chunks_to_gc: s.chunks_to_gc,
@@ -22,6 +23,7 @@ impl From<SubtreeSnapshotWire> for SubtreeSnapshot {
         Self {
             child_shard: s.child_shard,
             child_root_inode: s.child_root_inode,
+            applied_lsn: s.applied_lsn,
             inodes: s.inodes,
             dir_entries: s.dir_entries,
             chunks_to_gc: s.chunks_to_gc,

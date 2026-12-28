@@ -1212,6 +1212,9 @@ impl LaneState {
             let lease_epoch = engine.lease_epoch;
             let meta_pool_id = engine.meta_pool_id;
             let mut lsm_shard = LsmShard::new(engine);
+            if rec.state == shard_table::ShardState::Merging {
+                lsm_shard.frozen = true;
+            }
             if self.use_lsm {
                 let lsm_cfg = LsmStoreConfig::new(shard_id, meta_pool_id);
                 let lsm = match LsmMetadataStore::open_with_wal(lsm_cfg, &self.coord, &self.store) {

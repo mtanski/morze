@@ -103,6 +103,7 @@ pub struct LfsStatus {
 pub struct SubtreeSnapshotWire {
     pub child_shard: FsShardId,
     pub child_root_inode: InodeId,
+    pub applied_lsn: u64,
     pub inodes: Vec<Inode>,
     pub dir_entries: Vec<((InodeId, String), DirEntry)>,
     pub chunks_to_gc: Vec<ChunkId>,

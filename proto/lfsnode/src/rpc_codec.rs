@@ -483,6 +483,7 @@ fn read_inode(r: cp::inode::Reader<'_>) -> Result<Inode, String> {
 fn write_snapshot(s: &SubtreeSnapshotWire, mut b: cp::subtree_snapshot::Builder<'_>) {
     b.set_child_shard(s.child_shard);
     b.set_child_root_inode(s.child_root_inode);
+    b.set_applied_lsn(s.applied_lsn);
     if !s.inodes.is_empty() {
         let mut inos = b.reborrow().init_inodes(s.inodes.len() as u32);
         for (i, ino) in s.inodes.iter().enumerate() {
@@ -545,6 +546,7 @@ fn read_snapshot(r: cp::subtree_snapshot::Reader<'_>) -> Result<SubtreeSnapshotW
     Ok(SubtreeSnapshotWire {
         child_shard: r.get_child_shard(),
         child_root_inode: r.get_child_root_inode(),
+        applied_lsn: r.get_applied_lsn(),
         inodes,
         dir_entries,
         chunks_to_gc,
@@ -1559,6 +1561,7 @@ mod tests {
                 snapshot: SubtreeSnapshotWire {
                     child_shard: 9,
                     child_root_inode: 100,
+                    applied_lsn: 42,
                     inodes: vec![Inode::new_dir(100, None, meta.clone(), Some(settings))],
                     dir_entries: vec![((100, "x".into()), DirEntry::Inode(101))],
                     chunks_to_gc: vec![ext.chunk_id],
@@ -1616,6 +1619,7 @@ mod tests {
                 FsResponse::PrepareMerge(SubtreeSnapshotWire {
                     child_shard: 9,
                     child_root_inode: 100,
+                    applied_lsn: 42,
                     inodes: Vec::new(),
                     dir_entries: Vec::new(),
                     chunks_to_gc: vec![ext.chunk_id],

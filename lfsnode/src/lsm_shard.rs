@@ -1661,14 +1661,18 @@ impl LsmShard {
     }
 
     fn effective_dir_has_children(&self, dir: InodeId) -> bool {
-        if self.engine.dir_entries.keys().any(|(p, name)| {
-            *p == dir
-                && self
-                    .overlay_dirents
-                    .get(&(*p, name.clone()))
-                    .is_none_or(Option::is_some)
-        }) {
-            return true;
+        let start = (dir, String::new());
+        for ((p, name), _) in self.engine.dir_entries.range(start..) {
+            if *p != dir {
+                break;
+            }
+            if self
+                .overlay_dirents
+                .get(&(dir, name.clone()))
+                .is_none_or(Option::is_some)
+            {
+                return true;
+            }
         }
         self.overlay_dirents
             .iter()
@@ -1845,22 +1849,30 @@ impl LsmShard {
                 let src_kind = self
                     .effective_inode_exists(inode)
                     .ok_or(FsError::InodeNotFound(inode))?;
-                let replaced_inode = match self.effective_dir_entry(new_parent, &new_name) {
-                    None => None,
-                    Some(DirEntry::Inode(existing_id))
-                        if src_kind == InodeKind::File
-                            && self.effective_inode_exists(existing_id) == Some(InodeKind::File) =>
-                    {
-                        Some(existing_id)
-                    }
-                    Some(_) => {
-                        return Err(FsError::AlreadyExists {
-                            parent: new_parent,
-                            name: new_name,
-                        });
+                let is_self_rename = old_parent == new_parent && old_name == new_name;
+                let replaced_inode = if is_self_rename {
+                    None
+                } else {
+                    match self.effective_dir_entry(new_parent, &new_name) {
+                        None => None,
+                        Some(DirEntry::Inode(existing_id))
+                            if existing_id != inode
+                                && src_kind == InodeKind::File
+                                && self.effective_inode_exists(existing_id)
+                                    == Some(InodeKind::File) =>
+                        {
+                            Some(existing_id)
+                        }
+                        Some(DirEntry::Inode(existing_id)) if existing_id == inode => None,
+                        Some(_) => {
+                            return Err(FsError::AlreadyExists {
+                                parent: new_parent,
+                                name: new_name,
+                            });
+                        }
                     }
                 };
-                if src_kind == InodeKind::Dir {
+                if !is_self_rename && src_kind == InodeKind::Dir {
                     let mut cur = Some(new_parent);
                     while let Some(id) = cur {
                         if id == inode {
@@ -1935,7 +1947,12 @@ impl LsmShard {
                         got: extent.file_offset,
                     });
                 }
-                let new_size = node.meta.size + extent.len;
+                let new_size = node.meta.size.checked_add(extent.len).ok_or_else(|| {
+                    FsError::InvalidState(format!(
+                        "file size overflow for inode {inode}: {} + {}",
+                        node.meta.size, extent.len
+                    ))
+                })?;
                 let op = WalOp::CommitRollingAppend {
                     inode,
                     extent,
@@ -2667,5 +2684,268 @@ mod tests {
         assert!(shard.virtual_next_inode.is_none());
         assert!(!shard.lsm_should_flush());
         assert!(!shard.lsm_needs_compaction());
+    }
+
+    #[test]
+    fn rename_self_preserves_file_and_dir_and_rejects_missing_or_delegated() {
+        let mut shard = make_test_shard(false);
+        let mut file = Inode::new_file(2, 1, InodeMeta::new(0, 0, 0o644, 1), None);
+        file.meta.size = 4096;
+        file.extents.push(crate::model::FileExtent {
+            file_offset: 0,
+            pool_id: 1,
+            chunk_id: 99,
+            chunk_offset: 0,
+            len: 4096,
+            protection: crate::model::FsProtectionSpec::Replicate { n: 1, w: 1 },
+            sealed: true,
+        });
+        shard.engine.inodes.insert(2, file);
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "a".into()), DirEntry::Inode(2));
+        shard
+            .engine
+            .inodes
+            .insert(3, Inode::new_dir(3, Some(1), InodeMeta::new(0, 0, 0o755, 1), None));
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "d".into()), DirEntry::Inode(3));
+        shard.engine.dir_entries.insert(
+            (1, "del".into()),
+            DirEntry::Delegation {
+                child_shard: 7,
+                child_root_inode: 70,
+            },
+        );
+        shard.engine.next_inode = 4;
+
+        // Self-rename on file succeeds as a no-op without setting replaced_inode.
+        shard
+            .enqueue_mutation(
+                FsRequest::Rename {
+                    shard_id: 1,
+                    old_parent: 1,
+                    old_name: "a".into(),
+                    new_parent: 1,
+                    new_name: "a".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                20,
+            )
+            .expect("rename(a, a) succeeds");
+        assert_eq!(shard.next_batch.len(), 1);
+        match &shard.next_batch[0].op {
+            WalOp::Rename { replaced_inode, .. } => assert_eq!(*replaced_inode, None),
+            other => panic!("expected Rename WAL op, got {other:?}"),
+        }
+        assert_eq!(shard.effective_dir_entry(1, "a"), Some(DirEntry::Inode(2)));
+        let preserved = shard.effective_inode(2).expect("file 2 preserved");
+        assert_eq!(preserved.meta.size, 4096);
+        assert_eq!(preserved.extents.len(), 1);
+        assert_eq!(preserved.extents[0].chunk_id, 99);
+
+        // Apply the queued Rename op to engine state and verify inode 2 is intact.
+        let op = shard.next_batch[0].op.clone();
+        apply_and_mirror_wal_op(
+            &mut shard.engine,
+            &mut shard.hot_cache,
+            shard.lsm.as_mut(),
+            1,
+            &op,
+        )
+        .expect("apply");
+        assert_eq!(shard.engine.inodes.get(&2).map(|n| n.meta.size), Some(4096));
+        assert_eq!(
+            shard.engine.dir_entries.get(&(1, "a".into())),
+            Some(&DirEntry::Inode(2))
+        );
+
+        // Self-rename on directory succeeds without triggering cycle error.
+        shard
+            .enqueue_mutation(
+                FsRequest::Rename {
+                    shard_id: 1,
+                    old_parent: 1,
+                    old_name: "d".into(),
+                    new_parent: 1,
+                    new_name: "d".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                21,
+            )
+            .expect("rename(d, d) succeeds");
+
+        // Self-rename on missing entry returns NotFound.
+        let err = shard
+            .enqueue_mutation(
+                FsRequest::Rename {
+                    shard_id: 1,
+                    old_parent: 1,
+                    old_name: "missing".into(),
+                    new_parent: 1,
+                    new_name: "missing".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                22,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FsError::NotFound { parent: 1, .. }));
+
+        // Self-rename on delegated entry returns Delegated.
+        let err = shard
+            .enqueue_mutation(
+                FsRequest::Rename {
+                    shard_id: 1,
+                    old_parent: 1,
+                    old_name: "del".into(),
+                    new_parent: 1,
+                    new_name: "del".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                23,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FsError::Delegated { child_shard: 7, .. }));
+    }
+
+    #[test]
+    fn commit_rolling_append_rejects_overflow() {
+        let mut shard = make_test_shard(false);
+        let mut file = Inode::new_file(2, 1, InodeMeta::new(0, 0, 0o644, 1), None);
+        file.meta.size = u64::MAX - 10;
+        shard.engine.inodes.insert(2, file);
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "big".into()), DirEntry::Inode(2));
+
+        let err = shard
+            .enqueue_mutation(
+                FsRequest::CommitRollingAppend {
+                    shard_id: 1,
+                    inode: 2,
+                    extent: crate::model::FileExtent {
+                        file_offset: u64::MAX - 10,
+                        pool_id: 1,
+                        chunk_id: 55,
+                        chunk_offset: 0,
+                        len: 20,
+                        protection: crate::model::FsProtectionSpec::Replicate { n: 1, w: 1 },
+                        sealed: true,
+                    },
+                    mtime_ms: 100,
+                    request_id: 0,
+                },
+                dummy_target(),
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidState(_)));
+    }
+
+    #[test]
+    fn frozen_shard_rejects_mutations() {
+        let mut shard = make_test_shard(false);
+        shard.frozen = true;
+        let err = shard
+            .enqueue_mutation(
+                FsRequest::Create {
+                    shard_id: 1,
+                    parent: 1,
+                    name: "f".into(),
+                    meta: InodeMeta::new(0, 0, 0o644, 1),
+                    now_ms: 1,
+                    request_id: 0,
+                },
+                dummy_target(),
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidState(_)));
+    }
+
+    #[test]
+    fn rmdir_bounded_range_handles_adjacent_dirs() {
+        let mut shard = make_test_shard(false);
+        // Dir 10 empty, dirs 9 and 11 non-empty.
+        shard
+            .engine
+            .inodes
+            .insert(9, Inode::new_dir(9, Some(1), InodeMeta::new(0, 0, 0o755, 1), None));
+        shard
+            .engine
+            .inodes
+            .insert(10, Inode::new_dir(10, Some(1), InodeMeta::new(0, 0, 0o755, 1), None));
+        shard
+            .engine
+            .inodes
+            .insert(11, Inode::new_dir(11, Some(1), InodeMeta::new(0, 0, 0o755, 1), None));
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "d9".into()), DirEntry::Inode(9));
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "d10".into()), DirEntry::Inode(10));
+        shard
+            .engine
+            .dir_entries
+            .insert((1, "d11".into()), DirEntry::Inode(11));
+        shard
+            .engine
+            .dir_entries
+            .insert((9, "a".into()), DirEntry::Inode(100));
+        shard
+            .engine
+            .dir_entries
+            .insert((11, "b".into()), DirEntry::Inode(101));
+
+        // d10 is empty -> rmdir succeeds; d9 and d11 fail with DirNotEmpty.
+        assert!(matches!(
+            shard.enqueue_mutation(
+                FsRequest::Rmdir {
+                    shard_id: 1,
+                    parent: 1,
+                    name: "d9".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                2,
+            ),
+            Err(FsError::DirNotEmpty(9))
+        ));
+        assert!(matches!(
+            shard.enqueue_mutation(
+                FsRequest::Rmdir {
+                    shard_id: 1,
+                    parent: 1,
+                    name: "d11".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                3,
+            ),
+            Err(FsError::DirNotEmpty(11))
+        ));
+        shard
+            .enqueue_mutation(
+                FsRequest::Rmdir {
+                    shard_id: 1,
+                    parent: 1,
+                    name: "d10".into(),
+                    request_id: 0,
+                },
+                dummy_target(),
+                4,
+            )
+            .expect("empty dir 10 between non-empty dirs 9 and 11 can be removed");
     }
 }

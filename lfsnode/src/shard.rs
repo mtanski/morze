@@ -77,6 +77,7 @@ impl LogManifestStore for StaticManifestStore<'_> {
 pub struct SubtreeSnapshot {
     pub child_shard: FsShardId,
     pub child_root_inode: InodeId,
+    pub applied_lsn: u64,
     pub inodes: Vec<Inode>,
     pub dir_entries: Vec<((InodeId, String), DirEntry)>,
     pub chunks_to_gc: Vec<ChunkId>,
@@ -874,7 +875,8 @@ impl ShardEngine {
         {
             None => None,
             Some(DirEntry::Inode(existing_id))
-                if self.stat(inode)?.kind == InodeKind::File
+                if *existing_id != inode
+                    && self.stat(inode)?.kind == InodeKind::File
                     && self.stat(*existing_id)?.kind == InodeKind::File =>
             {
                 Some(*existing_id)
@@ -1345,6 +1347,7 @@ impl ShardEngine {
         Ok(SubtreeSnapshot {
             child_shard: self.shard_id,
             child_root_inode: self.root_inode,
+            applied_lsn: self.applied_lsn,
             inodes,
             dir_entries,
             chunks_to_gc,
@@ -1375,6 +1378,22 @@ impl ShardEngine {
                 "child shard {} expected Merging, got {:?}",
                 snapshot.child_shard, child_rec.state
             )));
+        }
+        if child_rec.applied_lsn > snapshot.applied_lsn {
+            return Err(FsError::InvalidState(format!(
+                "child shard {} advanced past snapshot lsn (snapshot={}, persisted={})",
+                snapshot.child_shard, snapshot.applied_lsn, child_rec.applied_lsn
+            )));
+        }
+        match self.dir_entries.get(&(parent_dir, name.to_string())) {
+            Some(DirEntry::Delegation { child_shard, .. })
+                if *child_shard == snapshot.child_shard => {}
+            other => {
+                return Err(FsError::InvalidState(format!(
+                    "parent entry ({parent_dir}, {name:?}) does not delegate to child shard {} (found {other:?})",
+                    snapshot.child_shard
+                )));
+            }
         }
         self.commit_wal(
             WalOp::RemoveDelegationAndImport {
@@ -1672,5 +1691,135 @@ mod tests {
             all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             expected_names
         );
+    }
+
+    #[derive(Default)]
+    struct MemCoord {
+        kvs: RefCell<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl CoordClient for MemCoord {
+        fn get_map(&self) -> Result<cnode::ClusterMap, crate::traits::CoordError> {
+            Ok(cnode::ClusterMap::new(0))
+        }
+
+        fn propose(&self, _cmd: cnode::CnodeCommand) -> Result<cnode::MapEpoch, crate::traits::CoordError> {
+            Ok(0)
+        }
+
+        fn kv_get(&self, key: &str) -> Result<Option<cnode::KvEntry>, crate::traits::CoordError> {
+            Ok(self.kvs.borrow().get(key).map(|v| cnode::KvEntry {
+                value: v.clone(),
+                version: 1,
+                lease_key: None,
+            }))
+        }
+
+        fn kv_list(
+            &self,
+            prefix: &str,
+        ) -> Result<BTreeMap<String, cnode::KvEntry>, crate::traits::CoordError> {
+            Ok(self
+                .kvs
+                .borrow()
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        cnode::KvEntry {
+                            value: v.clone(),
+                            version: 1,
+                            lease_key: None,
+                        },
+                    )
+                })
+                .collect())
+        }
+
+        fn lease_get(
+            &self,
+            _key: &str,
+        ) -> Result<Option<cnode::LeaseRecord>, crate::traits::CoordError> {
+            Ok(None)
+        }
+
+        fn lease_list(
+            &self,
+            _prefix: &str,
+        ) -> Result<BTreeMap<String, cnode::LeaseRecord>, crate::traits::CoordError> {
+            Ok(BTreeMap::new())
+        }
+    }
+
+    #[test]
+    fn complete_merge_rejects_missing_or_mismatched_delegation_and_stale_lsn() {
+        let store = MemStore::default();
+        let coord = MemCoord::default();
+        let child_rec = shard_table::FsShardRecord {
+            shard_id: 2,
+            root_inode: 10,
+            parent_shard: Some(0),
+            leader_lfsnode: Some(1),
+            lease_epoch: 1,
+            lease_until_ms: 1000,
+            state: ShardState::Merging,
+            meta_pool_id: 1,
+            checkpoint_chunk: None,
+            applied_lsn: 5,
+            next_inode_lo: 11,
+            next_inode_hi: 100,
+        };
+        coord.kvs.borrow_mut().insert(
+            shard_table::shard_key(2),
+            crate::disk_codec::encode_shard_record_packed(&child_rec).unwrap(),
+        );
+
+        let mut parent =
+            ShardEngine::replay_readonly_manifest(0, 1, 1, None, None, 2, 100, &store).unwrap();
+        let snap = SubtreeSnapshot {
+            child_shard: 2,
+            child_root_inode: 10,
+            applied_lsn: 5,
+            inodes: Vec::new(),
+            dir_entries: Vec::new(),
+            chunks_to_gc: Vec::new(),
+        };
+
+        // Missing delegation entry on parent must be rejected.
+        let err = parent
+            .complete_merge(1, "sub", snap.clone(), &coord, &store)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidState(_)));
+
+        // Delegation pointing to a different child shard must be rejected.
+        parent.dir_entries.insert(
+            (1, "sub".into()),
+            DirEntry::Delegation {
+                child_shard: 99,
+                child_root_inode: 10,
+            },
+        );
+        let err = parent
+            .complete_merge(1, "sub", snap.clone(), &coord, &store)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidState(_)));
+
+        // Delegation matching child shard 2, but snapshot lsn < persisted lsn, must be rejected.
+        parent.dir_entries.insert(
+            (1, "sub".into()),
+            DirEntry::Delegation {
+                child_shard: 2,
+                child_root_inode: 10,
+            },
+        );
+        let stale_snap = SubtreeSnapshot {
+            applied_lsn: 4,
+            ..snap
+        };
+        let err = parent
+            .complete_merge(1, "sub", stale_snap, &coord, &store)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidState(_)));
     }
 }

@@ -150,6 +150,7 @@ struct SubtreeSnapshot {
   inodes @2 :List(Inode);
   dirEntries @3 :List(SubtreeDirEntry);
   chunksToGc @4 :List(Data);
+  appliedLsn @5 :UInt64;
 }
 
 struct LfsStatus {
