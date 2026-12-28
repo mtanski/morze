@@ -781,3 +781,140 @@ fn shard_zero_reload_preserves_dirty_local_state() {
         "local uncommitted table group must be preserved"
     );
 }
+
+#[test]
+fn lane_session_cache_reuses_session_and_enforces_actions_expiry_and_token_switch() {
+    use morze_auth::{
+        Action, AuthError, Authenticator, PolicyAclAuthorizer, Principal, StaticTokenAuth,
+    };
+
+    struct CountingAuth {
+        inner: StaticTokenAuth,
+        calls: AtomicU64,
+    }
+
+    impl Authenticator for CountingAuth {
+        fn authenticate(&self, credential: &[u8], now_ms: u64) -> Result<Principal, AuthError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.authenticate(credential, now_ms)
+        }
+    }
+
+    let mut inner = StaticTokenAuth::new();
+    inner.add_token(
+        b"reader-tok".to_vec(),
+        Principal {
+            tenant_id: "tenant-a".to_string(),
+            subject_id: "u-reader".to_string(),
+            roles: vec!["reader".to_string()],
+            expires_at_ms: Some(1_000),
+        },
+    );
+    inner.add_token(
+        b"writer-tok".to_vec(),
+        Principal {
+            tenant_id: "tenant-a".to_string(),
+            subject_id: "u-writer".to_string(),
+            roles: vec!["writer".to_string()],
+            expires_at_ms: None,
+        },
+    );
+    inner.add_token(
+        b"other-tenant-tok".to_vec(),
+        Principal {
+            tenant_id: "tenant-b".to_string(),
+            subject_id: "u-other".to_string(),
+            roles: vec!["writer".to_string()],
+            expires_at_ms: None,
+        },
+    );
+
+    let authn = Arc::new(CountingAuth {
+        inner,
+        calls: AtomicU64::new(0),
+    });
+    let auth = LaneAuth {
+        authenticator: authn.clone(),
+        authorizer: Arc::new(PolicyAclAuthorizer::new()),
+    };
+
+    let cfg = DbnodeConfig {
+        tenant_id: "tenant-a".to_string(),
+        ..DbnodeConfig::default()
+    };
+    let store = Arc::new(FaultyStore::new());
+    let sz = ShardZero::new().with_node_id(1);
+    let lease = Arc::new(LeaseStatus::new(1, u64::MAX / 2, true));
+    let (bg_tx, _bg_rx) = rtrb::RingBuffer::<BgJob>::new(BG_RING_CAP);
+    let (_log_sys, mut loggers) = morze_logging::LoggerSystem::start(morze_logging::LoggerConfig {
+        num_lanes: 1,
+        output: morze_logging::LogOutput::None,
+        ..morze_logging::LoggerConfig::default()
+    })
+    .expect("start logger");
+    let registry = Arc::new(MetricsRegistry::new(
+        "dbnode",
+        METRIC_COUNTERS,
+        METRIC_GAUGES,
+        METRIC_HISTOGRAMS,
+        1,
+    ));
+    let metrics = registry.lane_writer(0);
+    let lane = LaneState::new(
+        0,
+        &cfg,
+        store,
+        sz,
+        lease,
+        bg_tx,
+        auth,
+        loggers.remove(0),
+        metrics,
+    );
+
+    let st = unsafe { lane.get_mut() };
+
+    // First Read with reader-tok authenticates once and succeeds.
+    assert!(st.check_auth(b"reader-tok", Action::Read, 1, 1, 100).is_ok());
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 1);
+
+    // Repeated Read with same token hits cached session (zero extra auth calls).
+    assert!(st.check_auth(b"reader-tok", Action::Read, 2, 1, 200).is_ok());
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 1);
+
+    // Write with cached reader-tok is denied with PermissionDenied (zero extra auth calls).
+    let denied = st
+        .check_auth(b"reader-tok", Action::Write, 3, 1, 300)
+        .expect_err("reader must not write");
+    assert!(
+        matches!(denied, RpcResponse::Error(ref e) if e.code == ErrorCode::PermissionDenied),
+        "expected PermissionDenied, got {denied:?}"
+    );
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 1);
+
+    // Expired cached reader-tok returns Unauthenticated (zero extra auth calls).
+    let expired = st
+        .check_auth(b"reader-tok", Action::Read, 4, 1, 1_000)
+        .expect_err("expired session must fail");
+    assert!(
+        matches!(expired, RpcResponse::Error(ref e) if e.code == ErrorCode::Unauthenticated),
+        "expected Unauthenticated on expiry, got {expired:?}"
+    );
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 1);
+
+    // Switching to writer-tok re-authenticates once and permits Read + Write.
+    assert!(st.check_auth(b"writer-tok", Action::Write, 5, 1, 1_000).is_ok());
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 2);
+    assert!(st.check_auth(b"writer-tok", Action::Read, 6, 1, 1_500).is_ok());
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 2);
+
+    // Switching to wrong-tenant token returns PermissionDenied.
+    let tenant_err = st
+        .check_auth(b"other-tenant-tok", Action::Read, 7, 1, 1_500)
+        .expect_err("wrong tenant must fail");
+    assert!(
+        matches!(tenant_err, RpcResponse::Error(ref e) if e.code == ErrorCode::PermissionDenied),
+        "expected PermissionDenied on tenant mismatch, got {tenant_err:?}"
+    );
+    assert_eq!(authn.calls.load(Ordering::SeqCst), 3);
+}

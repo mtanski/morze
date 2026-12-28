@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use morze_auth::{Action, AuthError, Resource};
+use morze_auth::{Action, AuthError};
 use morze_log::{decode_manifest as decode_log_manifest, decode_stream as decode_log_stream};
 use morze_logging::{TAG_AUTH, TAG_COMPACT, TAG_LEASE, TAG_SLOW_QUERY};
 use morze_lsm::{LsmConfig, LsmManifest};
@@ -23,6 +23,33 @@ use morzedb_proto::SqlValue;
 impl LaneInner {
     pub(super) fn owner_lane_for(&self, shard_id: u64) -> u16 {
         (shard_id as usize % self.lane_count.max(1)) as u16
+    }
+
+    fn auth_error_to_rpc(&mut self, e: AuthError, req_id: u64, shard_id: u64) -> RpcResponse {
+        self.metrics.inc_counter(M_CTR_AUTH_DENIED);
+        let msg = e.to_string();
+        let code = match e {
+            AuthError::MissingCredential
+            | AuthError::InvalidCredential
+            | AuthError::Expired { .. } => ErrorCode::Unauthenticated,
+            AuthError::TenantMismatch { .. } | AuthError::Denied(_) => ErrorCode::PermissionDenied,
+        };
+        self.logger.debug(
+            self.cached_ts_us,
+            TAG_AUTH,
+            req_id,
+            shard_id,
+            code as i64,
+            0,
+            &msg,
+        );
+        rpc_err(
+            code,
+            msg,
+            self.shard_zero.latest_route_epoch(),
+            self.node_id,
+            self.owner_addr.clone(),
+        )
     }
 
     pub(super) fn check_auth(
@@ -53,143 +80,43 @@ impl LaneInner {
             ));
         }
 
-        let principal = if token.is_empty() {
-            match self.auth.authenticator.authenticate(&[], now_ms) {
-                Ok(p) => Arc::new(p),
-                Err(e) => {
-                    self.metrics.inc_counter(M_CTR_AUTH_DENIED);
-                    let msg = e.to_string();
-                    self.logger.debug(
-                        self.cached_ts_us,
-                        TAG_AUTH,
-                        req_id,
-                        shard_id,
-                        ErrorCode::Unauthenticated as i64,
-                        0,
-                        &msg,
-                    );
-                    return Err(rpc_err(
-                        ErrorCode::Unauthenticated,
-                        msg,
-                        self.shard_zero.latest_route_epoch(),
-                        self.node_id,
-                        self.owner_addr.clone(),
-                    ));
-                }
+        // Fast path: reuse cached `AuthenticatedSession` with zero allocations,
+        // zero locks, and O(1) bitmask/tenant-hash/expiry checks.
+        if token.is_empty() {
+            if let Some(session) = self.allow_all_session {
+                return match session.allows(action, self.tenant_hash, now_ms) {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.auth_error_to_rpc(e, req_id, shard_id)),
+                };
             }
-        } else if let Some(cached) = self.auth_cache.get(token, now_ms) {
-            cached
-        } else {
-            match self.auth.authenticator.authenticate(token, now_ms) {
-                Ok(p) => match self.auth_cache.insert(token, p, now_ms) {
-                    Ok(arc_p) => arc_p,
-                    Err(e) => {
-                        self.metrics.inc_counter(M_CTR_AUTH_DENIED);
-                        let msg = e.to_string();
-                        self.logger.debug(
-                            self.cached_ts_us,
-                            TAG_AUTH,
-                            req_id,
-                            shard_id,
-                            ErrorCode::Unauthenticated as i64,
-                            0,
-                            &msg,
-                        );
-                        return Err(rpc_err(
-                            ErrorCode::Unauthenticated,
-                            msg,
-                            self.shard_zero.latest_route_epoch(),
-                            self.node_id,
-                            self.owner_addr.clone(),
-                        ));
-                    }
-                },
-                Err(e) => {
-                    self.metrics.inc_counter(M_CTR_AUTH_DENIED);
-                    let msg = e.to_string();
-                    self.logger.debug(
-                        self.cached_ts_us,
-                        TAG_AUTH,
-                        req_id,
-                        shard_id,
-                        ErrorCode::Unauthenticated as i64,
-                        0,
-                        &msg,
-                    );
-                    return Err(rpc_err(
-                        ErrorCode::Unauthenticated,
-                        msg,
-                        self.shard_zero.latest_route_epoch(),
-                        self.node_id,
-                        self.owner_addr.clone(),
-                    ));
-                }
+        } else if let Some((cached_tok, session)) = self.cached_auth.as_ref() {
+            if morze_auth::ct_eq(cached_tok, token) {
+                let session = *session;
+                return match session.allows(action, self.tenant_hash, now_ms) {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.auth_error_to_rpc(e, req_id, shard_id)),
+                };
             }
+        }
+
+        let session = match self
+            .auth_middleware
+            .authenticate_session(token, &self.tenant_id, now_ms)
+        {
+            Ok(s) => s,
+            Err(e) => return Err(self.auth_error_to_rpc(e, req_id, shard_id)),
         };
 
-        // Enforce tenant isolation when principal specifies a tenant_id.
-        if !principal.tenant_id.is_empty() && principal.tenant_id != self.tenant_id {
-            self.metrics.inc_counter(M_CTR_AUTH_DENIED);
-            let msg = format!(
-                "tenant mismatch: principal='{}' server='{}'",
-                principal.tenant_id, self.tenant_id
-            );
-            self.logger.debug(
-                self.cached_ts_us,
-                TAG_AUTH,
-                req_id,
-                shard_id,
-                ErrorCode::PermissionDenied as i64,
-                0,
-                &msg,
-            );
-            return Err(rpc_err(
-                ErrorCode::PermissionDenied,
-                msg,
-                self.shard_zero.latest_route_epoch(),
-                self.node_id,
-                self.owner_addr.clone(),
-            ));
+        if token.is_empty() && session.expires_at_ms().is_none() {
+            self.allow_all_session = Some(session);
+        } else {
+            self.cached_auth = Some((token.to_vec(), session));
         }
 
-        let resource = Resource::new(
-            if principal.tenant_id.is_empty() {
-                ""
-            } else {
-                self.tenant_id.as_str()
-            },
-            "shard",
-            shard_id.to_string(),
-        );
-        if let Err(e) = self.auth.authorizer.authorize(&principal, &resource, action) {
-            self.metrics.inc_counter(M_CTR_AUTH_DENIED);
-            let msg = e.to_string();
-            let code = match e {
-                AuthError::MissingCredential
-                | AuthError::InvalidCredential
-                | AuthError::Expired { .. } => ErrorCode::Unauthenticated,
-                AuthError::TenantMismatch { .. } | AuthError::Denied(_) => {
-                    ErrorCode::PermissionDenied
-                }
-            };
-            self.logger.debug(
-                self.cached_ts_us,
-                TAG_AUTH,
-                req_id,
-                shard_id,
-                code as i64,
-                0,
-                &msg,
-            );
-            return Err(rpc_err(
-                code,
-                msg,
-                self.shard_zero.latest_route_epoch(),
-                self.node_id,
-                self.owner_addr.clone(),
-            ));
+        match session.allows(action, self.tenant_hash, now_ms) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.auth_error_to_rpc(e, req_id, shard_id)),
         }
-        Ok(())
     }
 
     pub(super) fn check_lease_valid(&mut self) -> Result<(), RpcResponse> {

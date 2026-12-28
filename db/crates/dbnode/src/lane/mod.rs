@@ -24,14 +24,16 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
 
-use morze_auth::{Action, AllowAllAuth, Authenticator, Authorizer, LaneAuthCache};
+use morze_auth::{
+    hash_tenant_id, Action, AllowAllAuth, AuthenticatedSession, Authenticator, Authorizer,
+    ConnectionAuthMiddleware,
+};
 use morze_log::DEFAULT_MAX_SEGMENT_BYTES;
 use morze_logging::{LaneLogger, TAG_COMPACT, TAG_SEAL};
 use morze_lsm::{LaneBlockCache, LsmManifest};
 use morze_metrics::{LaneMetricsWriter, MetricDef};
 use morzedb_proto::{
-    ErrorCode, OutboxEntry, RpcErrorPayload, RpcRequest, RpcResponse, MAX_AUTH_TOKEN_BYTES,
-    MAX_ROWS_PER_PAGE,
+    ErrorCode, OutboxEntry, RpcErrorPayload, RpcRequest, RpcResponse, MAX_ROWS_PER_PAGE,
 };
 use morzedb_turso_lsm::store::SstChunkStore;
 use rtrb::Producer;
@@ -69,10 +71,6 @@ pub const BG_RING_CAP: usize = 256;
 const DEFAULT_TEMP_PIN_TTL_MS: u64 = 10_000;
 /// Maximum number of recently applied outbox records retained per shard.
 const MAX_OUTBOX_APPLIED: usize = 1_024;
-/// Maximum number of cached entries in a lane-local `LaneAuthCache`.
-const AUTH_CACHE_MAX_ENTRIES: usize = 1_024;
-/// TTL for cached authenticated principals on a lane (ms).
-const AUTH_CACHE_TTL_MS: u64 = 30_000;
 /// Maximum number of `MDBC` v2 WAL frames retained in a shard snapshot.
 pub const MAX_RETAINED_WAL_FRAMES: usize = 512;
 
@@ -300,8 +298,10 @@ pub(in crate::lane) struct LaneInner {
     pub(super) bg_tx: Producer<BgJob>,
     pub(super) committed_seq: u64,
     pub(super) next_sst_chunk_id: u128,
-    pub(super) auth: LaneAuth,
-    pub(super) auth_cache: LaneAuthCache,
+    pub(super) auth_middleware: ConnectionAuthMiddleware,
+    pub(super) tenant_hash: u64,
+    pub(super) allow_all_session: Option<AuthenticatedSession>,
+    pub(super) cached_auth: Option<(Vec<u8>, AuthenticatedSession)>,
     pub(super) logger: LaneLogger,
     pub(super) metrics: LaneMetricsWriter,
     pub(super) reqs_since_metrics_flush: u64,
@@ -362,12 +362,13 @@ impl LaneState {
                 bg_tx,
                 committed_seq: 1,
                 next_sst_chunk_id: next_sst_chunk_base(cfg.node_id, lane_idx),
-                auth,
-                auth_cache: LaneAuthCache::new(
-                    AUTH_CACHE_MAX_ENTRIES,
-                    MAX_AUTH_TOKEN_BYTES,
-                    AUTH_CACHE_TTL_MS,
+                auth_middleware: ConnectionAuthMiddleware::new(
+                    auth.authenticator,
+                    auth.authorizer,
                 ),
+                tenant_hash: hash_tenant_id(&cfg.tenant_id),
+                allow_all_session: None,
+                cached_auth: None,
                 logger,
                 metrics,
                 reqs_since_metrics_flush: 0,
@@ -960,7 +961,7 @@ fn dispatch_request_inner(
         ));
     }
 
-    // 2. Authentication & authorization via lane-local LaneAuthCache.
+    // 2. Authentication & authorization via lane-local ConnectionAuthMiddleware session cache.
     if !matches!(req, RpcRequest::Health) {
         let action = action_for_request(&req);
         if let Err(err_resp) = st.check_auth(auth_token, action, req_id, req_shard_id, now) {
