@@ -1,4 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:defs.bzl", "morze_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -52,3 +53,27 @@ _CLIENT_TEST_DEPS = [
         "tokio_client_live",
     ]
 ]
+
+rust_test(
+    name = "shared_lane_gateway_live",
+    srcs = ["tests/shared_lane_gateway_live.rs"],
+    edition = "2021",
+    deps = _CLIENT_TEST_DEPS + ["//blocks/http"],
+)
+
+morze_integration_test(
+    name = "shared_lane_full_gateway_live",
+    srcs = ["tests/shared_lane_full_gateway_live.rs"],
+    aliases = {
+        "//cnode:cnode_lib": "cnode_server",
+    },
+    data = ["//snode:snode"],
+    edition = "2021",
+    env = {"MORZE_SNODE_BIN": "$(rootpath //snode:snode)"},
+    deps = _CLIENT_TEST_DEPS + [
+        "//blocks/http",
+        "//client/snode",
+        "//cnode:cnode_lib",
+        "//diskio",
+    ],
+)

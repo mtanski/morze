@@ -19,4 +19,8 @@ default = []
 tokio = ["dep:tokio"]
 
 [dev-dependencies]
+cnode-server = { package = "cnode", path = "../../../cnode" }
+diskio = { path = "../../../diskio" }
+morze-http = { path = "../../../blocks/http" }
+morze-snode-client = { path = "../../../client/snode" }
 morzedb-dbnode = { path = "../dbnode" }
