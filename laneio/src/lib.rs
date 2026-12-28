@@ -49,6 +49,7 @@ pub mod domains;
 pub mod enters;
 pub mod fixed_bufs;
 pub mod framing;
+pub mod guard;
 pub mod resources;
 pub mod runtime;
 pub mod stream;
@@ -56,6 +57,7 @@ pub mod tcp;
 pub mod wake;
 
 pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK, DOMAIN_TCP, DOMAIN_WAKE};
+pub use guard::{assert_not_on_lane_thread, enter_lane_thread, is_on_lane_thread, LaneThreadGuard};
 pub use fixed_bufs::{
     FixedBufLease, FixedReadPool, DEFAULT_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE,
 };

@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-QUINT="${QUINT:-../morze/models/shinkansen/node_modules/.bin/quint}"
+QUINT="${QUINT:-../models/shinkansen/node_modules/.bin/quint}"
 QUINT_SAMPLES="${QUINT_SAMPLES:-2000}"
 WITNESS_SAMPLES="${WITNESS_SAMPLES:-500}"
 QUINT_STEPS="${QUINT_STEPS:-40}"
