@@ -299,6 +299,7 @@ struct ScanState {
     done_ssts: BTreeSet<u64>,
     next_block_idx: HashMap<u64, usize>,
     merged: BTreeMap<Vec<u8>, ValueEntry>,
+    live_count: usize,
     cutoff: Option<Vec<u8>>,
     mem_merged: bool,
 }
@@ -318,6 +319,7 @@ pub struct LsmEngine {
     block_cache: BlockCache,
     shared_block_cache: Option<LaneBlockCache>,
     meta_cache: ByteMetaCache<CachedSstMeta>,
+    cursor_sst_snapshots: HashMap<u32, (u64, Arc<[SstMeta]>)>,
     scan_state: Option<ScanState>,
 }
 
@@ -354,6 +356,7 @@ impl LsmEngine {
             block_cache: BlockCache::with_limits(cache_cap, cache_bytes),
             shared_block_cache: None,
             meta_cache: ByteMetaCache::new(meta_bytes, 1),
+            cursor_sst_snapshots: HashMap::new(),
             scan_state: None,
         }
     }
@@ -464,6 +467,29 @@ impl LsmEngine {
     /// Create a bidirectional sans-IO cursor over `cf_id`.
     pub fn cursor_cf(&mut self, cf_id: u32) -> LsmCursor<'_> {
         LsmCursor::new(self, cf_id)
+    }
+
+    pub(crate) fn cursor_sst_snapshot(&mut self, cf_id: u32) -> Arc<[SstMeta]> {
+        let gen = self.manifest.manifest_gen;
+        if let Some((cached_gen, snap)) = self.cursor_sst_snapshots.get(&cf_id) {
+            if *cached_gen == gen {
+                return Arc::clone(snap);
+            }
+        }
+        let mut snapshot = Vec::new();
+        if let Some(levels) = self.manifest.cf_levels(cf_id) {
+            if let Some(l0) = levels.first() {
+                let mut l0_sorted: Vec<SstMeta> = l0.clone();
+                l0_sorted.sort_by_key(|a| Reverse(a.sst_id));
+                snapshot.extend(l0_sorted);
+            }
+            for level in levels.iter().skip(1) {
+                snapshot.extend(level.iter().cloned());
+            }
+        }
+        let arc: Arc<[SstMeta]> = snapshot.into();
+        self.cursor_sst_snapshots.insert(cf_id, (gen, Arc::clone(&arc)));
+        arc
     }
 
     /// Number of entries currently in the active MemTable for CF `0`.
@@ -579,6 +605,7 @@ impl LsmEngine {
         }
         self.meta_cache.compact_queues();
         self.manifest = new_manifest;
+        self.cursor_sst_snapshots.clear();
         self.scan_state = None;
     }
 
@@ -796,6 +823,7 @@ impl LsmEngine {
         if checkpoint_lsn > self.manifest.wal_checkpoint_lsn {
             self.manifest.wal_checkpoint_lsn = checkpoint_lsn;
         }
+        self.cursor_sst_snapshots.remove(&cf_id);
         self.manifest.clone()
     }
 
@@ -995,6 +1023,7 @@ impl LsmEngine {
                 done_ssts: BTreeSet::new(),
                 next_block_idx: HashMap::new(),
                 merged: BTreeMap::new(),
+                live_count: 0,
                 cutoff: None,
                 mem_merged: false,
             });
@@ -1017,6 +1046,7 @@ impl LsmEngine {
                     && !maybe_insert_merged(
                         &mut state.merged,
                         state.limit,
+                        &mut state.live_count,
                         &mut state.cutoff,
                         k,
                         v,
@@ -1034,6 +1064,7 @@ impl LsmEngine {
                         && !maybe_insert_merged(
                             &mut state.merged,
                             state.limit,
+                            &mut state.live_count,
                             &mut state.cutoff,
                             k,
                             v,
@@ -1117,6 +1148,7 @@ impl LsmEngine {
                         && !maybe_insert_merged_borrowed(
                             &mut state.merged,
                             state.limit,
+                            &mut state.live_count,
                             &mut state.cutoff,
                             k,
                             v_opt,
@@ -1619,6 +1651,7 @@ impl LsmEngine {
             self.meta_cache.remove(meta.sst_id);
         }
         self.meta_cache.compact_queues();
+        self.cursor_sst_snapshots.clear();
         if cf_id == 0 {
             self.scan_state = None;
         }
@@ -1650,6 +1683,7 @@ impl LsmEngine {
             self.meta_cache.remove(meta.sst_id);
         }
         self.meta_cache.compact_queues();
+        self.cursor_sst_snapshots.remove(&cf_id);
         removed
     }
 }
@@ -1935,6 +1969,7 @@ fn key_matches_scan(key: &[u8], prefix: &[u8], cursor: Option<&[u8]>) -> bool {
 fn maybe_insert_merged(
     merged: &mut BTreeMap<Vec<u8>, ValueEntry>,
     limit: usize,
+    live_count: &mut usize,
     cutoff: &mut Option<Vec<u8>>,
     k: &[u8],
     v: &ValueEntry,
@@ -1945,7 +1980,10 @@ fn maybe_insert_merged(
         }
         merged.insert(k.to_vec(), v.clone());
         if matches!(v, ValueEntry::Put(_)) {
-            *cutoff = prune_merged(merged, limit);
+            *live_count += 1;
+            if *live_count >= limit {
+                *cutoff = prune_merged_tail(merged, limit, live_count);
+            }
         }
     }
     true
@@ -1954,6 +1992,7 @@ fn maybe_insert_merged(
 fn maybe_insert_merged_borrowed(
     merged: &mut BTreeMap<Vec<u8>, ValueEntry>,
     limit: usize,
+    live_count: &mut usize,
     cutoff: &mut Option<Vec<u8>>,
     k: &[u8],
     v_opt: Option<&[u8]>,
@@ -1969,31 +2008,38 @@ fn maybe_insert_merged_borrowed(
         };
         merged.insert(k.to_vec(), entry);
         if is_put {
-            *cutoff = prune_merged(merged, limit);
+            *live_count += 1;
+            if *live_count >= limit {
+                *cutoff = prune_merged_tail(merged, limit, live_count);
+            }
         }
     }
     true
 }
 
-fn prune_merged(merged: &mut BTreeMap<Vec<u8>, ValueEntry>, limit: usize) -> Option<Vec<u8>> {
-    let mut live = 0usize;
-    let mut cutoff = None;
-    for (k, v) in merged.iter() {
-        if matches!(v, ValueEntry::Put(_)) {
-            live += 1;
-            if live == limit {
-                cutoff = Some(k.clone());
-                break;
+/// Pop excess live entries and any trailing tombstones from the tail in `O(log n)` per pop.
+fn prune_merged_tail(
+    merged: &mut BTreeMap<Vec<u8>, ValueEntry>,
+    limit: usize,
+    live_count: &mut usize,
+) -> Option<Vec<u8>> {
+    while *live_count > limit {
+        match merged.pop_last() {
+            Some((_, ValueEntry::Put(_))) => {
+                *live_count -= 1;
             }
+            Some((_, ValueEntry::Tombstone)) => {}
+            None => break,
         }
     }
-    if let Some(ref c) = cutoff {
-        let tail = merged.split_off(c);
-        if let Some((k, v)) = tail.into_iter().next() {
-            merged.insert(k, v);
-        }
+    while let Some((_, ValueEntry::Tombstone)) = merged.last_key_value() {
+        let _ = merged.pop_last();
     }
-    cutoff
+    if *live_count == limit {
+        merged.last_key_value().map(|(k, _)| k.clone())
+    } else {
+        None
+    }
 }
 
 fn has_overlap_below(
@@ -2216,5 +2262,97 @@ mod unit_tests {
             matches!(second, Err(LsmError::BlockCycle { sst_id, .. }) if sst_id == meta.sst_id),
             "{second:?}"
         );
+    }
+
+    #[test]
+    fn cursor_reuses_arc_sst_snapshot_across_instances() {
+        let mut engine = LsmEngine::new(LsmConfig::default());
+        engine.put(b"a".to_vec(), b"1".to_vec(), 1);
+        engine.freeze_memtable();
+        let (meta, _) = engine.build_l0_sst(1).unwrap();
+        engine.commit_flush(meta, 1);
+
+        let snap1 = engine.cursor_sst_snapshot(0);
+        let snap2 = engine.cursor_sst_snapshot(0);
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        // Flushing invalidates the cached snapshot for CF 0.
+        engine.put(b"b".to_vec(), b"2".to_vec(), 2);
+        engine.freeze_memtable();
+        let (meta2, _) = engine.build_l0_sst(2).unwrap();
+        engine.commit_flush(meta2, 2);
+
+        let snap3 = engine.cursor_sst_snapshot(0);
+        assert!(!Arc::ptr_eq(&snap1, &snap3));
+        assert_eq!(snap3.len(), 2);
+    }
+
+    #[test]
+    fn prune_merged_tail_trims_excess_live_and_trailing_tombstones() {
+        let mut merged = BTreeMap::new();
+        let mut live_count = 0usize;
+        let mut cutoff = None;
+
+        // Insert newest-first keys including a tombstone between live entries.
+        assert!(maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k3",
+            &ValueEntry::Put(b"v3".to_vec()),
+        ));
+        assert!(maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k4",
+            &ValueEntry::Tombstone,
+        ));
+        assert!(maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k2",
+            &ValueEntry::Put(b"v2".to_vec()),
+        ));
+        assert_eq!(live_count, 2);
+        assert_eq!(cutoff.as_deref(), Some(b"k3".as_slice()));
+
+        // Past cutoff is rejected immediately.
+        assert!(!maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k5",
+            &ValueEntry::Put(b"v5".to_vec()),
+        ));
+
+        // Inserting an earlier tombstone and live key evicts k3 and trailing k4.
+        assert!(maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k1",
+            &ValueEntry::Tombstone,
+        ));
+        assert!(maybe_insert_merged(
+            &mut merged,
+            2,
+            &mut live_count,
+            &mut cutoff,
+            b"k0",
+            &ValueEntry::Put(b"v0".to_vec()),
+        ));
+        assert_eq!(live_count, 2);
+        assert_eq!(cutoff.as_deref(), Some(b"k2".as_slice()));
+        assert!(!merged.contains_key(b"k3".as_slice()));
+        assert!(!merged.contains_key(b"k4".as_slice()));
+        assert!(merged.contains_key(b"k0".as_slice()));
+        assert!(merged.contains_key(b"k2".as_slice()));
     }
 }

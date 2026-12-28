@@ -117,19 +117,33 @@ pub enum QpState {
     Error = 6,
 }
 
-/// Subset of `ibv_wc_status` codes surfaced to callers.
+/// `ibv_wc_status` codes matching Linux `rdma-core` `<infiniband/verbs.h>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WcStatus {
     Success,
     LocLenErr,
     LocQpOpErr,
+    LocEecOpErr,
     LocProtErr,
     WrFlushErr,
+    MwBindErr,
+    BadRespErr,
+    LocAccessErr,
+    RemInvReqErr,
     RemAccessErr,
     RemOpErr,
     RetryExcErr,
     RnrRetryExcErr,
-    BadRespErr,
+    LocRddViolErr,
+    RemInvRdReqErr,
+    RemAbortErr,
+    InvEecnErr,
+    InvEecStateErr,
+    FatalErr,
+    RespTimeoutErr,
+    GeneralErr,
+    TmErr,
+    TmRndvIncomplete,
     Other(i32),
 }
 
@@ -140,13 +154,27 @@ impl WcStatus {
             0 => Self::Success,
             1 => Self::LocLenErr,
             2 => Self::LocQpOpErr,
+            3 => Self::LocEecOpErr,
             4 => Self::LocProtErr,
             5 => Self::WrFlushErr,
+            6 => Self::MwBindErr,
+            7 => Self::BadRespErr,
+            8 => Self::LocAccessErr,
+            9 => Self::RemInvReqErr,
             10 => Self::RemAccessErr,
             11 => Self::RemOpErr,
             12 => Self::RetryExcErr,
             13 => Self::RnrRetryExcErr,
-            9 => Self::BadRespErr,
+            14 => Self::LocRddViolErr,
+            15 => Self::RemInvRdReqErr,
+            16 => Self::RemAbortErr,
+            17 => Self::InvEecnErr,
+            18 => Self::InvEecStateErr,
+            19 => Self::FatalErr,
+            20 => Self::RespTimeoutErr,
+            21 => Self::GeneralErr,
+            22 => Self::TmErr,
+            23 => Self::TmRndvIncomplete,
             other => Self::Other(other),
         }
     }
@@ -915,5 +943,42 @@ mod tests {
         }));
         assert!(res.is_err(), "expected panic on unleased slot");
         pool.deregister(&mut backend).unwrap();
+    }
+
+    #[test]
+    fn wc_status_from_raw_matches_rdma_core_exhaustive() {
+        let expected = [
+            (0, WcStatus::Success),
+            (1, WcStatus::LocLenErr),
+            (2, WcStatus::LocQpOpErr),
+            (3, WcStatus::LocEecOpErr),
+            (4, WcStatus::LocProtErr),
+            (5, WcStatus::WrFlushErr),
+            (6, WcStatus::MwBindErr),
+            (7, WcStatus::BadRespErr),
+            (8, WcStatus::LocAccessErr),
+            (9, WcStatus::RemInvReqErr),
+            (10, WcStatus::RemAccessErr),
+            (11, WcStatus::RemOpErr),
+            (12, WcStatus::RetryExcErr),
+            (13, WcStatus::RnrRetryExcErr),
+            (14, WcStatus::LocRddViolErr),
+            (15, WcStatus::RemInvRdReqErr),
+            (16, WcStatus::RemAbortErr),
+            (17, WcStatus::InvEecnErr),
+            (18, WcStatus::InvEecStateErr),
+            (19, WcStatus::FatalErr),
+            (20, WcStatus::RespTimeoutErr),
+            (21, WcStatus::GeneralErr),
+            (22, WcStatus::TmErr),
+            (23, WcStatus::TmRndvIncomplete),
+        ];
+        for (raw, status) in expected {
+            assert_eq!(WcStatus::from_raw(raw), status, "raw code {raw}");
+        }
+        assert_eq!(WcStatus::from_raw(-1), WcStatus::Other(-1));
+        assert_eq!(WcStatus::from_raw(24), WcStatus::Other(24));
+        assert_eq!(WcStatus::from_raw(i32::MIN), WcStatus::Other(i32::MIN));
+        assert_eq!(WcStatus::from_raw(i32::MAX), WcStatus::Other(i32::MAX));
     }
 }

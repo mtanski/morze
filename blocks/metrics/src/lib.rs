@@ -651,6 +651,7 @@ pub struct LaneMetricsWriter {
     lane_id: usize,
     counters: Vec<LocalCounter>,
     gauges: Vec<LocalGauge>,
+    gauge_dirty: Vec<bool>,
     histograms: Vec<LocalHistogram>,
 }
 
@@ -663,12 +664,14 @@ impl LaneMetricsWriter {
         );
         let counters = vec![LocalCounter::new(); registry.counter_count()];
         let gauges = vec![LocalGauge::new(); registry.gauge_count()];
+        let gauge_dirty = vec![false; registry.gauge_count()];
         let histograms = vec![LocalHistogram::new(); registry.histogram_count()];
         Self {
             registry,
             lane_id,
             counters,
             gauges,
+            gauge_dirty,
             histograms,
         }
     }
@@ -691,16 +694,19 @@ impl LaneMetricsWriter {
     #[inline]
     pub fn set_gauge(&mut self, idx: usize, val: u64) {
         self.gauges[idx].set(val);
+        self.gauge_dirty[idx] = true;
     }
 
     #[inline]
     pub fn inc_gauge(&mut self, idx: usize) {
         self.gauges[idx].inc();
+        self.gauge_dirty[idx] = true;
     }
 
     #[inline]
     pub fn dec_gauge(&mut self, idx: usize) {
         self.gauges[idx].dec();
+        self.gauge_dirty[idx] = true;
     }
 
     #[inline]
@@ -768,8 +774,16 @@ impl LaneMetricsWriter {
         for (slot, counter) in mirror.counters.iter().zip(self.counters.iter()) {
             slot.store_relaxed(counter.get());
         }
-        for (slot, gauge) in mirror.gauges.iter().zip(self.gauges.iter()) {
-            slot.store_relaxed(gauge.get());
+        for ((slot, gauge), dirty) in mirror
+            .gauges
+            .iter()
+            .zip(self.gauges.iter())
+            .zip(self.gauge_dirty.iter_mut())
+        {
+            if *dirty {
+                slot.store_relaxed(gauge.get());
+                *dirty = false;
+            }
         }
         for (slot, hist) in mirror.histograms.iter().zip(self.histograms.iter()) {
             slot.store_relaxed(hist);
@@ -790,6 +804,10 @@ pub struct MetricsServerConfig {
     pub log_control: Option<Arc<LogControl>>,
     pub debug_logs_fn: Option<DebugLogsFn>,
     pub debug_trace_fn: Option<DebugTraceFn>,
+    /// Optional bearer token required (`Authorization: Bearer <token>`) on `/debug/*` endpoints.
+    pub debug_auth_token: Option<String>,
+    /// Allow `POST /debug/log-level` to set the log level to `off`.
+    pub allow_debug_log_off: bool,
     #[cfg(feature = "tls")]
     pub tls_cert: Option<std::path::PathBuf>,
     #[cfg(feature = "tls")]
@@ -804,6 +822,8 @@ impl MetricsServerConfig {
             log_control: None,
             debug_logs_fn: None,
             debug_trace_fn: None,
+            debug_auth_token: None,
+            allow_debug_log_off: false,
             #[cfg(feature = "tls")]
             tls_cert: None,
             #[cfg(feature = "tls")]
@@ -824,6 +844,8 @@ impl MetricsServer {
         let log_control = cfg.log_control;
         let debug_logs_fn = cfg.debug_logs_fn;
         let debug_trace_fn = cfg.debug_trace_fn;
+        let debug_auth_token = cfg.debug_auth_token;
+        let allow_debug_log_off = cfg.allow_debug_log_off;
 
         let handler: HttpHandler = Arc::new(move |head: &HttpRequestHead, body: &[u8]| {
             route_request(
@@ -834,6 +856,8 @@ impl MetricsServer {
                 log_control.as_deref(),
                 debug_logs_fn.as_deref(),
                 debug_trace_fn.as_deref(),
+                debug_auth_token.as_deref(),
+                allow_debug_log_off,
             )
         });
 
@@ -884,6 +908,48 @@ fn parse_bool_flag(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_debug_auth(
+    head: &HttpRequestHead,
+    expected_token: Option<&str>,
+) -> Option<HttpResponseData> {
+    let expected = expected_token?;
+    let auth = head
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("authorization"))
+        .map(|h| h.value.as_str());
+    let authorized = auth
+        .and_then(|v| {
+            let (scheme, token) = v.trim().split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            Some(token.trim())
+        })
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+    if authorized {
+        None
+    } else {
+        Some(HttpResponseData::text(
+            401,
+            "Unauthorized",
+            b"unauthorized\n".to_vec(),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_request(
     head: &HttpRequestHead,
     body: &[u8],
@@ -892,6 +958,8 @@ fn route_request(
     log_control: Option<&LogControl>,
     debug_logs_fn: Option<&(dyn Fn(usize, LogFormat) -> String + Send + Sync)>,
     debug_trace_fn: Option<&(dyn Fn(usize) -> String + Send + Sync)>,
+    debug_auth_token: Option<&str>,
+    allow_debug_log_off: bool,
 ) -> HttpResponseData {
     let (path, query) = split_path_query(&head.target);
     let is_get_or_head = head.method == "GET" || head.method == "HEAD";
@@ -924,6 +992,9 @@ fn route_request(
             }
         }
         "/debug/log-level" => {
+            if let Some(resp) = check_debug_auth(head, debug_auth_token) {
+                return resp;
+            }
             let Some(ctrl) = log_control else {
                 return HttpResponseData::text(
                     404,
@@ -944,6 +1015,11 @@ fn route_request(
             } else if head.method == "POST" {
                 let raw = std::str::from_utf8(body).unwrap_or("");
                 match LogLevel::parse_level(raw) {
+                    Some(LogLevel::Off) if !allow_debug_log_off => HttpResponseData::text(
+                        400,
+                        "Bad Request",
+                        b"log level 'off' is disallowed\n".to_vec(),
+                    ),
                     Some(level) => {
                         ctrl.set_level(level);
                         HttpResponseData::text(200, "OK", format!("{}\n", level.as_str()))
@@ -961,6 +1037,9 @@ fn route_request(
             }
         }
         "/debug/logs" if is_get_or_head => {
+            if let Some(resp) = check_debug_auth(head, debug_auth_token) {
+                return resp;
+            }
             let Some(dump) = debug_logs_fn else {
                 return HttpResponseData::text(
                     404,
@@ -995,6 +1074,9 @@ fn route_request(
             HttpResponseData::ok(content_type, dump(limit, format).into_bytes())
         }
         "/debug/trace" if is_get_or_head => {
+            if let Some(resp) = check_debug_auth(head, debug_auth_token) {
+                return resp;
+            }
             let Some(dump) = debug_trace_fn else {
                 return HttpResponseData::text(
                     404,
@@ -1093,7 +1175,17 @@ mod tests {
     #[test]
     fn debug_trace_endpoint_unconfigured_returns_404() {
         let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
-        let resp = route_request(&req_get("/debug/trace"), &[], &reg, false, None, None, None);
+        let resp = route_request(
+            &req_get("/debug/trace"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
         assert_eq!(resp.status, 404);
     }
 
@@ -1110,6 +1202,8 @@ mod tests {
             None,
             None,
             Some(&dump),
+            None,
+            false,
         );
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "text/plain; charset=utf-8");
@@ -1123,6 +1217,8 @@ mod tests {
             None,
             None,
             Some(&dump),
+            None,
+            false,
         );
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"limit=5\n");
@@ -1136,6 +1232,8 @@ mod tests {
             None,
             None,
             Some(&dump),
+            None,
+            false,
         );
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"limit=1\n");
@@ -1148,6 +1246,8 @@ mod tests {
             None,
             None,
             Some(&dump),
+            None,
+            false,
         );
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, format!("limit={MAX_DEBUG_TRACE_LIMIT}\n").into_bytes());
@@ -1161,6 +1261,8 @@ mod tests {
             None,
             None,
             Some(&dump),
+            None,
+            false,
         );
         assert_eq!(resp.status, 400);
     }
@@ -1168,7 +1270,17 @@ mod tests {
     #[test]
     fn root_endpoint_lists_all_routes() {
         let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
-        let resp = route_request(&req_get("/"), &[], &reg, false, None, None, None);
+        let resp = route_request(
+            &req_get("/"),
+            &[],
+            &reg,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "text/plain; charset=utf-8");
         let body = String::from_utf8(resp.body).unwrap();
@@ -1220,5 +1332,145 @@ mod tests {
         assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"0\"} 50\n"), "{per_lane}");
         assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"1\"} 80\n"), "{per_lane}");
         assert!(per_lane.contains("snode_storage_pressure_pct{lane=\"2\"} 30\n"), "{per_lane}");
+    }
+
+    #[test]
+    fn lane_flush_does_not_clobber_process_level_gauges() {
+        const GAUGES: &[GaugeDef] = &[
+            GaugeDef::new("ready", "Ready flag.", GaugeAgg::Max),
+            GaugeDef::new("uptime_s", "Uptime seconds.", GaugeAgg::Max),
+            GaugeDef::new("lanes", "Lane count.", GaugeAgg::Max),
+            GaugeDef::new("inflight", "Lane inflight ops.", GaugeAgg::Sum),
+        ];
+        let reg = Arc::new(MetricsRegistry::new("snode", &[], GAUGES, &[], 2));
+        reg.store_gauge(0, 0, 1);
+        reg.store_gauge(0, 1, 123);
+        reg.store_gauge(0, 2, 2);
+
+        let mut w0 = reg.lane_writer(0);
+        w0.set_gauge(3, 7);
+        w0.flush_to_shared();
+
+        assert_eq!(reg.load_gauge(0, 0), 1);
+        assert_eq!(reg.load_gauge(0, 1), 123);
+        assert_eq!(reg.load_gauge(0, 2), 2);
+        assert_eq!(reg.load_gauge(0, 3), 7);
+
+        // Updating process-level gauge after flush is also preserved on next flush.
+        reg.store_gauge(0, 1, 456);
+        w0.flush_to_shared();
+        assert_eq!(reg.load_gauge(0, 1), 456);
+    }
+
+    #[test]
+    fn debug_endpoints_require_bearer_token_and_reject_off_by_default() {
+        let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
+        let ctrl = LogControl::new(LogLevel::Info, 1);
+        let dump_logs = |_limit: usize, _fmt: LogFormat| "logline\n".to_string();
+        let dump_trace = |_limit: usize| "traceline\n".to_string();
+
+        // Missing token -> 401 on all /debug/* endpoints.
+        for path in ["/debug/log-level", "/debug/logs", "/debug/trace"] {
+            let resp = route_request(
+                &req_get(path),
+                &[],
+                &reg,
+                false,
+                Some(&ctrl),
+                Some(&dump_logs),
+                Some(&dump_trace),
+                Some("s3cr3t"),
+                false,
+            );
+            assert_eq!(resp.status, 401, "expected 401 for {path}");
+        }
+
+        // Wrong token -> 401.
+        let mut bad = req_get("/debug/logs");
+        bad.headers.push(morze_http::Header {
+            name: "Authorization".to_string(),
+            value: "Bearer wrong!".to_string(),
+        });
+        let resp = route_request(
+            &bad,
+            &[],
+            &reg,
+            false,
+            Some(&ctrl),
+            Some(&dump_logs),
+            Some(&dump_trace),
+            Some("s3cr3t"),
+            false,
+        );
+        assert_eq!(resp.status, 401);
+
+        // Non-debug path still accessible without token.
+        let resp = route_request(
+            &req_get("/metrics"),
+            &[],
+            &reg,
+            false,
+            Some(&ctrl),
+            Some(&dump_logs),
+            Some(&dump_trace),
+            Some("s3cr3t"),
+            false,
+        );
+        assert_eq!(resp.status, 200);
+
+        // Correct token -> 200.
+        let mut ok = req_get("/debug/trace");
+        ok.headers.push(morze_http::Header {
+            name: "Authorization".to_string(),
+            value: "Bearer s3cr3t".to_string(),
+        });
+        let resp = route_request(
+            &ok,
+            &[],
+            &reg,
+            false,
+            Some(&ctrl),
+            Some(&dump_logs),
+            Some(&dump_trace),
+            Some("s3cr3t"),
+            false,
+        );
+        assert_eq!(resp.status, 200);
+
+        // POST off disallowed by default.
+        let mut post_off = req_get("/debug/log-level");
+        post_off.method = "POST".to_string();
+        post_off.headers.push(morze_http::Header {
+            name: "Authorization".to_string(),
+            value: "Bearer s3cr3t".to_string(),
+        });
+        let resp = route_request(
+            &post_off,
+            b"off",
+            &reg,
+            false,
+            Some(&ctrl),
+            Some(&dump_logs),
+            Some(&dump_trace),
+            Some("s3cr3t"),
+            false,
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(ctrl.get_level(), LogLevel::Info);
+
+        // POST off allowed when explicitly opted in.
+        let resp = route_request(
+            &post_off,
+            b"off",
+            &reg,
+            false,
+            Some(&ctrl),
+            Some(&dump_logs),
+            Some(&dump_trace),
+            Some("s3cr3t"),
+            true,
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(ctrl.get_level(), LogLevel::Off);
     }
 }

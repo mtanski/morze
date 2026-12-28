@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use crate::manifest::SstMeta;
 use crate::sstable::{next_prefix, ValueEntry};
@@ -64,7 +65,7 @@ pub struct LsmCursor<'a> {
     scratch_key: Vec<u8>,
     bound_key: Vec<u8>,
     valid: bool,
-    sst_snapshot: Vec<SstMeta>,
+    sst_snapshot: Arc<[SstMeta]>,
     seen_blocks: BTreeSet<(u128, u64)>,
     pending_seek: PendingSeek,
 }
@@ -182,17 +183,7 @@ impl BestCandidate {
 
 impl<'a> LsmCursor<'a> {
     pub(crate) fn new(engine: &'a mut LsmEngine, cf_id: u32) -> Self {
-        let mut sst_snapshot = Vec::new();
-        if let Some(levels) = engine.manifest().cf_levels(cf_id) {
-            if let Some(l0) = levels.first() {
-                let mut l0_sorted: Vec<SstMeta> = l0.clone();
-                l0_sorted.sort_by_key(|a| std::cmp::Reverse(a.sst_id));
-                sst_snapshot.extend(l0_sorted);
-            }
-            for level in levels.iter().skip(1) {
-                sst_snapshot.extend(level.iter().cloned());
-            }
-        }
+        let sst_snapshot = engine.cursor_sst_snapshot(cf_id);
         Self {
             engine,
             cf_id,
@@ -352,7 +343,7 @@ impl<'a> LsmCursor<'a> {
             }
 
             // 3. SSTables (L0 newest-first, then L1..Lk).
-            for meta in &self.sst_snapshot {
+            for meta in self.sst_snapshot.iter() {
                 if meta.is_empty_effective_range() {
                     rank += 1;
                     continue;
@@ -509,7 +500,7 @@ impl<'a> LsmCursor<'a> {
             }
 
             // 3. SSTables (L0 newest-first, then L1..Lk).
-            for meta in &self.sst_snapshot {
+            for meta in self.sst_snapshot.iter() {
                 if meta.is_empty_effective_range() {
                     rank += 1;
                     continue;

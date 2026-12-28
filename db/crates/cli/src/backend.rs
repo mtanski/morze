@@ -2223,9 +2223,18 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Split SQL text on top-level semicolons, respecting quotes and line/block comments.
+/// Split SQL text on top-level semicolons, respecting quotes, line/block comments,
+/// and `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END;` bodies.
 /// Comment-only segments are omitted so results stay aligned with `parse_statements`.
 pub(crate) fn split_sql_statements(input: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TriggerHeaderState {
+        Start,
+        SawCreate,
+        InTriggerHeader,
+        NotTrigger,
+    }
+
     let mut out = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
@@ -2233,6 +2242,66 @@ pub(crate) fn split_sql_statements(input: &str) -> Vec<String> {
     let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut header_state = TriggerHeaderState::Start;
+    let mut in_trigger_body = false;
+    let mut case_depth = 0usize;
+    let mut nested_begin_depth = 0usize;
+    let mut word = String::new();
+
+    let flush_word = |word: &mut String,
+                      header_state: &mut TriggerHeaderState,
+                      in_trigger_body: &mut bool,
+                      case_depth: &mut usize,
+                      nested_begin_depth: &mut usize| {
+        if word.is_empty() {
+            return;
+        }
+        if *in_trigger_body {
+            if word.eq_ignore_ascii_case("CASE") {
+                *case_depth += 1;
+            } else if word.eq_ignore_ascii_case("BEGIN") {
+                *nested_begin_depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                if *case_depth > 0 {
+                    *case_depth -= 1;
+                } else if *nested_begin_depth > 0 {
+                    *nested_begin_depth -= 1;
+                } else {
+                    *in_trigger_body = false;
+                }
+            }
+        } else {
+            match *header_state {
+                TriggerHeaderState::Start => {
+                    if word.eq_ignore_ascii_case("CREATE") {
+                        *header_state = TriggerHeaderState::SawCreate;
+                    } else {
+                        *header_state = TriggerHeaderState::NotTrigger;
+                    }
+                }
+                TriggerHeaderState::SawCreate => {
+                    if word.eq_ignore_ascii_case("TEMP")
+                        || word.eq_ignore_ascii_case("TEMPORARY")
+                    {
+                        // stay in SawCreate
+                    } else if word.eq_ignore_ascii_case("TRIGGER") {
+                        *header_state = TriggerHeaderState::InTriggerHeader;
+                    } else {
+                        *header_state = TriggerHeaderState::NotTrigger;
+                    }
+                }
+                TriggerHeaderState::InTriggerHeader => {
+                    if word.eq_ignore_ascii_case("BEGIN") {
+                        *in_trigger_body = true;
+                        *case_depth = 0;
+                        *nested_begin_depth = 0;
+                    }
+                }
+                TriggerHeaderState::NotTrigger => {}
+            }
+        }
+        word.clear();
+    };
 
     while let Some(ch) = chars.next() {
         if in_line_comment {
@@ -2272,6 +2341,18 @@ pub(crate) fn split_sql_statements(input: &str) -> Vec<String> {
             }
             continue;
         }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            current.push(ch);
+            continue;
+        }
+        flush_word(
+            &mut word,
+            &mut header_state,
+            &mut in_trigger_body,
+            &mut case_depth,
+            &mut nested_begin_depth,
+        );
         match ch {
             '-' if chars.peek() == Some(&'-') => {
                 current.push(ch);
@@ -2291,16 +2372,26 @@ pub(crate) fn split_sql_statements(input: &str) -> Vec<String> {
                 in_double = true;
                 current.push(ch);
             }
-            ';' => {
+            ';' if !in_trigger_body => {
                 let trimmed = current.trim();
                 if !strip_leading_comments(trimmed).is_empty() {
                     out.push(trimmed.to_string());
                 }
                 current.clear();
+                header_state = TriggerHeaderState::Start;
+                case_depth = 0;
+                nested_begin_depth = 0;
             }
             _ => current.push(ch),
         }
     }
+    flush_word(
+        &mut word,
+        &mut header_state,
+        &mut in_trigger_body,
+        &mut case_depth,
+        &mut nested_begin_depth,
+    );
     let trimmed = current.trim();
     if !strip_leading_comments(trimmed).is_empty() {
         out.push(trimmed.to_string());
@@ -2377,6 +2468,30 @@ mod tests {
         assert_eq!(stmts, vec!["/* c1 */ SELECT 1"]);
         assert_eq!(strip_leading_comments("/* a */ -- b\nBEGIN"), "BEGIN");
         assert_eq!(first_keywords("/* comment */ -- line\nBEGIN;"), vec!["BEGIN"]);
+    }
+
+    #[test]
+    fn split_sql_statements_preserves_trigger_begin_end_and_case() {
+        let sql = concat!(
+            "BEGIN; SELECT 1; COMMIT; ",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN ",
+            "UPDATE s SET v = CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END; ",
+            "INSERT INTO log VALUES ('END;'); ",
+            "/* END; */ ",
+            "END; ",
+            "CREATE TEMP TRIGGER tr2 BEFORE DELETE ON t BEGIN DELETE FROM log WHERE id = OLD.id; END; ",
+            "SELECT 2;"
+        );
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 6, "{stmts:?}");
+        assert_eq!(stmts[0], "BEGIN");
+        assert_eq!(stmts[1], "SELECT 1");
+        assert_eq!(stmts[2], "COMMIT");
+        assert!(stmts[3].starts_with("CREATE TRIGGER tr "));
+        assert!(stmts[3].ends_with("END"));
+        assert!(stmts[4].starts_with("CREATE TEMP TRIGGER tr2 "));
+        assert!(stmts[4].ends_with("END"));
+        assert_eq!(stmts[5], "SELECT 2");
     }
 
     #[test]
