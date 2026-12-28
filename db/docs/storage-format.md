@@ -38,13 +38,11 @@ Block layout and features:
 - Prefix-delta key encoding with unsigned LEB128 varints and restart points
   every 16 keys for binary search within a block.
 - Per-block framing: `[codec: u8][uncomp_len: u32 LE][body...][crc32: u32 LE]`.
-  `CompressionCodec::None` (`0`), `CompressionCodec::Lz4` (`1`), or optional
-  `CompressionCodec::Zstd` (`2`, behind `morze-lsm` `zstd` feature, defaulting
-  to `LsmConfig::l2_compression` for L2+ levels). Non-shrinking blocks fall
-  back to `None`, and Zstd builds without the `zstd` feature fall back to LZ4
-  on encode and return `InvalidEncoding` when decoding tag `2`. Zstd decode
-  streams via `.take(uncomp_len + 1)` and LZ4 checks a compression-ratio bound
-  before pre-allocating.
+  `CompressionCodec::None` (`0`), `CompressionCodec::Lz4` (`1`), or
+  `CompressionCodec::Zstd` (`2`, always enabled, selectable for L2+ via
+  `LsmConfig::l2_compression`). Non-shrinking blocks fall back to `None`.
+  Zstd decode streams via `.take(uncomp_len + 1)` and LZ4 checks a
+  compression-ratio bound before pre-allocating.
 - Flat zero-copy `SstBlock` backed by `Arc<[u8]>` data and `Arc<[u32]>` restart
   offsets (no per-entry heap allocations).
 - Shortest-separator keys in `SstIndex`.
