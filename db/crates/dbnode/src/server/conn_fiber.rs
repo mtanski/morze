@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use laneio::stream::{FiberTcpStream, TcpStreamOp};
 use morzedb_proto::{
     decode_request_envelope, encode_response, ErrorCode, RpcErrorPayload, RpcRequest, RpcResponse,
     MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -17,14 +18,7 @@ use super::{
 };
 
 pub(super) enum DbnodeConnOp {
-    Recv {
-        ptr: *mut u8,
-        len: u32,
-    },
-    Send {
-        ptr: *const u8,
-        len: u32,
-    },
+    Stream(TcpStreamOp),
     ExecLocal {
         req: RpcRequest,
         deadline_ms: u64,
@@ -41,7 +35,6 @@ pub(super) enum DbnodeConnOp {
         deadline_ms: u64,
         auth_token: Vec<u8>,
     },
-    Close,
 }
 
 pub(super) enum DbnodeConnRes {
@@ -77,42 +70,32 @@ pub(super) fn err_resp(
     })
 }
 
+fn unwrap_io_rc(res: DbnodeConnRes) -> i32 {
+    match res {
+        DbnodeConnRes::Io(n) => n,
+        _ => -5, // EIO
+    }
+}
+
 fn recv_exact_fiber(
     api: &mut GenericFiberApi<'_, DbnodeConnOp, DbnodeConnRes>,
     buf: &mut [u8],
 ) -> bool {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let len = (buf.len() - offset).min(u32::MAX as usize) as u32;
-        let ptr = unsafe { buf.as_mut_ptr().add(offset) };
-        match api.yield_op(DbnodeConnOp::Recv { ptr, len }) {
-            DbnodeConnRes::Io(n) if n > 0 => {
-                offset = offset.saturating_add((n as usize).min(buf.len() - offset));
-            }
-            _ => return false,
-        }
-    }
-    true
+    let mut stream = FiberTcpStream::new(api, DbnodeConnOp::Stream, unwrap_io_rc);
+    stream.read_exact(buf).is_ok()
 }
 
 fn send_all_fiber(
     api: &mut GenericFiberApi<'_, DbnodeConnOp, DbnodeConnRes>,
-    mut data: &[u8],
+    data: &[u8],
 ) -> bool {
-    while !data.is_empty() {
-        let len = data.len().min(u32::MAX as usize) as u32;
-        match api.yield_op(DbnodeConnOp::Send {
-            ptr: data.as_ptr(),
-            len,
-        }) {
-            DbnodeConnRes::Io(n) if n > 0 => {
-                let sent = (n as usize).min(data.len());
-                data = &data[sent..];
-            }
-            _ => return false,
-        }
-    }
-    true
+    let mut stream = FiberTcpStream::new(api, DbnodeConnOp::Stream, unwrap_io_rc);
+    stream.write_all(data).is_ok()
+}
+
+fn close_fiber(api: &mut GenericFiberApi<'_, DbnodeConnOp, DbnodeConnRes>) {
+    let mut stream = FiberTcpStream::new(api, DbnodeConnOp::Stream, unwrap_io_rc);
+    stream.close();
 }
 
 fn write_resp_fiber(
@@ -142,7 +125,7 @@ pub(super) fn spawn_dbnode_conn_fiber(ctx: Arc<ConnCtx>) -> DbnodeConnFiber {
         let mut write_buf = Vec::with_capacity(512);
         loop {
             if !recv_exact_fiber(api, &mut len_buf) {
-                let _ = api.yield_op(DbnodeConnOp::Close);
+                close_fiber(api);
                 return;
             }
             let frame_len = u32::from_le_bytes(len_buf) as usize;
@@ -155,7 +138,7 @@ pub(super) fn spawn_dbnode_conn_fiber(ctx: Arc<ConnCtx>) -> DbnodeConnFiber {
                     &ctx.owner_addr,
                 );
                 let _ = write_resp_fiber(api, &resp, &mut write_buf);
-                let _ = api.yield_op(DbnodeConnOp::Close);
+                close_fiber(api);
                 return;
             }
             payload.clear();
@@ -168,12 +151,12 @@ pub(super) fn spawn_dbnode_conn_fiber(ctx: Arc<ConnCtx>) -> DbnodeConnFiber {
                     &ctx.owner_addr,
                 );
                 let _ = write_resp_fiber(api, &resp, &mut write_buf);
-                let _ = api.yield_op(DbnodeConnOp::Close);
+                close_fiber(api);
                 return;
             }
             payload.resize(frame_len, 0);
             if !recv_exact_fiber(api, &mut payload[..frame_len]) {
-                let _ = api.yield_op(DbnodeConnOp::Close);
+                close_fiber(api);
                 return;
             }
             let resp = match decode_request_envelope(&payload[..frame_len]) {
@@ -254,7 +237,7 @@ pub(super) fn spawn_dbnode_conn_fiber(ctx: Arc<ConnCtx>) -> DbnodeConnFiber {
                 payload.shrink_to(CONN_PAYLOAD_SHRINK_TO);
             }
             if !write_resp_fiber(api, &resp, &mut write_buf) {
-                let _ = api.yield_op(DbnodeConnOp::Close);
+                close_fiber(api);
                 return;
             }
         }

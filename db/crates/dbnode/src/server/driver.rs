@@ -1,12 +1,19 @@
 //! Per-lane `io_uring` TCP + fiber reactor driver (`LaneFiberDriver`).
+//!
+//! Built on [`laneio::stream::TcpStreamDriver`] so token tracking, accept,
+//! partial sends, SQ-full cancel retries, and `Drop` drain/quarantine live in
+//! one audited implementation shared across Morze services.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use laneio::tcp::{TcpCompletion, TcpSource, TCP_TOKEN_MASK};
+use laneio::stream::{
+    ListenerConfig, TcpConnId, TcpEvent, TcpListenerId, TcpOwnerTag, TcpStreamDriver, TcpStreamOp,
+};
+use laneio::tcp::TcpSource;
 use laneio::{LaneMeshHandle, LaneWaker, DOMAIN_WAKE};
 use morze_metrics::MetricsRegistry;
 use morzedb_proto::{ErrorCode, RpcResponse};
@@ -18,13 +25,12 @@ use crate::lane::{BgOffloadReq, BgOffloadResp, LaneControl, LaneState, LaneStepO
 use super::conn_fiber::{
     err_resp, spawn_dbnode_conn_fiber, ConnCtx, DbnodeConnFiber, DbnodeConnOp, DbnodeConnRes,
 };
-use super::{
-    set_tcp_nodelay, CrossLaneMsg, ACCEPT_TOKEN, DROP_CANCEL_DEADLINE, DROP_CANCEL_MAX_ATTEMPTS,
-    MESH_RETRY_CAP, WAKE_TOKEN,
-};
+use super::{CrossLaneMsg, MESH_RETRY_CAP, WAKE_TOKEN};
+
+const DBNODE_OWNER_TAG: TcpOwnerTag = TcpOwnerTag(0x4442_4E44);
 
 enum WaiterTarget {
-    LocalFiber(u64),
+    LocalFiber(TcpConnId),
     Remote { from_lane: usize, token: u64 },
 }
 
@@ -34,29 +40,21 @@ struct PendingOffload {
 }
 
 struct PendingRemote {
-    conn_token: u64,
+    conn_id: TcpConnId,
     deadline_at: Instant,
 }
 
 struct PendingDrain {
-    conn_token: u64,
+    conn_id: TcpConnId,
     remaining: usize,
     total_drained: u32,
     all_ok: bool,
     deadline_at: Instant,
 }
 
-struct ConnSlot {
-    fd: RawFd,
-    fiber: DbnodeConnFiber,
-    closing: bool,
-    close_pending: bool,
-    op_in_flight: bool,
-}
-
 pub(super) struct LaneFiberDriver {
-    listen_fd: OwnedFd,
-    pub(super) tcp: TcpSource,
+    pub(super) driver: TcpStreamDriver,
+    listener_id: TcpListenerId,
     pub(super) waker: Arc<LaneWaker>,
     pub(super) wake_armed: bool,
     wake_scratch: Vec<(u64, i32)>,
@@ -72,15 +70,12 @@ pub(super) struct LaneFiberDriver {
     max_ingress_per_lane: usize,
     round_reqs: usize,
     reply_timeout: Duration,
-    conns: HashMap<u64, ConnSlot>,
-    pending_closes: Vec<RawFd>,
+    conns: HashMap<TcpConnId, DbnodeConnFiber>,
     pending_remotes: HashMap<u64, PendingRemote>,
     pending_offloads: HashMap<u64, PendingOffload>,
     pending_drains: HashMap<u64, PendingDrain>,
-    next_token: u64,
     next_wait_id: u64,
-    accept_armed: bool,
-    completions: Vec<TcpCompletion>,
+    events: Vec<TcpEvent>,
     inbox: Vec<CrossLaneMsg>,
     expired_scratch: Vec<u64>,
 }
@@ -102,9 +97,18 @@ impl LaneFiberDriver {
         max_ingress_per_lane: usize,
         reply_timeout: Duration,
     ) -> Self {
-        Self {
+        let mut driver = TcpStreamDriver::from_source(tcp, true);
+        let listener_id = driver.add_listener(
             listen_fd,
-            tcp,
+            ListenerConfig {
+                tcp_nodelay: true,
+                owner: DBNODE_OWNER_TAG,
+                ..ListenerConfig::default()
+            },
+        );
+        Self {
+            driver,
+            listener_id,
             waker,
             wake_armed: false,
             wake_scratch: Vec::new(),
@@ -121,29 +125,13 @@ impl LaneFiberDriver {
             round_reqs: 0,
             reply_timeout,
             conns: HashMap::new(),
-            pending_closes: Vec::new(),
             pending_remotes: HashMap::new(),
             pending_offloads: HashMap::new(),
             pending_drains: HashMap::new(),
-            next_token: 1,
             next_wait_id: 1,
-            accept_armed: false,
-            completions: Vec::new(),
+            events: Vec::new(),
             inbox: Vec::new(),
             expired_scratch: Vec::new(),
-        }
-    }
-
-    fn alloc_token(&mut self) -> u64 {
-        loop {
-            let tok = self.next_token & TCP_TOKEN_MASK;
-            self.next_token = self.next_token.wrapping_add(1) & TCP_TOKEN_MASK;
-            if tok == ACCEPT_TOKEN {
-                continue;
-            }
-            if !self.conns.contains_key(&tok) {
-                return tok;
-            }
         }
     }
 
@@ -202,16 +190,10 @@ impl LaneFiberDriver {
         id
     }
 
-    fn arm_accept(&mut self) {
-        if !self.accept_armed && self.tcp.queue_accept(self.listen_fd.as_raw_fd(), ACCEPT_TOKEN) {
-            self.accept_armed = true;
-        }
-    }
-
     pub(super) fn arm_wake(&mut self) {
         if !self.wake_armed
             && self
-                .tcp
+                .driver
                 .ring()
                 .push_for(DOMAIN_WAKE, self.waker.poll_add_sqe(WAKE_TOKEN))
         {
@@ -221,7 +203,7 @@ impl LaneFiberDriver {
 
     fn drain_wake_completions(&mut self) -> bool {
         self.wake_scratch.clear();
-        self.tcp.ring().take(DOMAIN_WAKE, &mut self.wake_scratch);
+        self.driver.ring().take(DOMAIN_WAKE, &mut self.wake_scratch);
         if self.wake_scratch.is_empty() {
             return false;
         }
@@ -235,28 +217,7 @@ impl LaneFiberDriver {
             || !self.mesh_retry.is_empty()
             || !self.bg_offload_rx.is_empty()
             || !self.lane_ctrl_rx.is_empty()
-            || self.tcp.ring().parked()
-    }
-
-    fn retry_pending_closes(&mut self) {
-        while !self.pending_closes.is_empty() {
-            let fd = self.pending_closes[0];
-            let token = self.alloc_token();
-            if self.tcp.queue_close(fd, token) {
-                self.pending_closes.swap_remove(0);
-            } else {
-                return;
-            }
-        }
-        for (&token, slot) in &mut self.conns {
-            if slot.close_pending {
-                if self.tcp.queue_close(slot.fd, token) {
-                    slot.close_pending = false;
-                } else {
-                    return;
-                }
-            }
-        }
+            || self.driver.ring().parked()
     }
 
     pub(super) fn run_round(&mut self) -> bool {
@@ -266,57 +227,52 @@ impl LaneFiberDriver {
         if self.flush_mesh_retry() {
             did_work = true;
         }
-        self.retry_pending_closes();
-        self.arm_accept();
         self.arm_wake();
 
-        // 1. Harvest raw CQEs from the lane io_uring CQ (parking foreign domains)
-        //    and drain all DOMAIN_TCP and DOMAIN_WAKE completions.
-        self.completions.clear();
-        self.tcp.drain_all_for_drop(&mut self.completions);
+        // 1. Poll the shared TcpStreamDriver (reaping raw CQEs and parking
+        //    foreign domains such as DOMAIN_WAKE).
+        self.events.clear();
+        if self.driver.poll_into(&mut self.events) > 0 {
+            did_work = true;
+        }
         if self.drain_wake_completions() {
             did_work = true;
             self.arm_wake();
         }
-        if !self.completions.is_empty() {
-            did_work = true;
-        }
-        for i in 0..self.completions.len() {
-            let c = self.completions[i];
-            if c.token == ACCEPT_TOKEN {
-                self.accept_armed = false;
-                if c.result >= 0 {
-                    let fd = c.result;
+        let mut i = 0;
+        while i < self.events.len() {
+            let ev = std::mem::replace(
+                &mut self.events[i],
+                TcpEvent::AcceptError {
+                    owner: DBNODE_OWNER_TAG,
+                    listener: self.listener_id,
+                    errno: 0,
+                },
+            );
+            i += 1;
+            match ev {
+                TcpEvent::Accepted { conn, .. } => {
                     if self.conns.len() >= self.max_conns {
-                        let tok = self.alloc_token();
-                        if !self.tcp.queue_close(fd, tok) {
-                            self.pending_closes.push(fd);
-                        }
+                        self.driver.close(conn);
                     } else {
-                        set_tcp_nodelay(fd);
-                        let tok = self.alloc_token();
                         let mut fiber = spawn_dbnode_conn_fiber(Arc::clone(&self.conn_ctx));
                         let status = fiber.start();
-                        let slot = ConnSlot {
-                            fd,
-                            fiber,
-                            closing: false,
-                            close_pending: false,
-                            op_in_flight: false,
-                        };
-                        self.conns.insert(tok, slot);
-                        self.drive_fiber_status(tok, status);
+                        self.conns.insert(conn, fiber);
+                        self.drive_fiber_status(conn, status);
                     }
                 }
-                self.arm_accept();
-            } else if let Some(slot) = self.conns.get_mut(&c.token) {
-                if slot.closing {
-                    self.conns.remove(&c.token);
-                    continue;
+                TcpEvent::RawOpDone { conn, result, .. } => {
+                    let status = if let Some(fiber) = self.conns.get_mut(&conn) {
+                        fiber.resume(DbnodeConnRes::Io(result))
+                    } else {
+                        continue;
+                    };
+                    self.drive_fiber_status(conn, status);
                 }
-                slot.op_in_flight = false;
-                let status = slot.fiber.resume(DbnodeConnRes::Io(c.result));
-                self.drive_fiber_status(c.token, status);
+                TcpEvent::Closed { conn, .. } => {
+                    self.conns.remove(&conn);
+                }
+                _ => {}
             }
         }
 
@@ -324,9 +280,9 @@ impl LaneFiberDriver {
         self.inbox.clear();
         if self.mesh.drain_inbox(&mut self.inbox) > 0 {
             did_work = true;
-            for i in 0..self.inbox.len() {
+            for j in 0..self.inbox.len() {
                 let msg = std::mem::replace(
-                    &mut self.inbox[i],
+                    &mut self.inbox[j],
                     CrossLaneMsg::DrainResp {
                         token: 0,
                         drained_shards: 0,
@@ -357,8 +313,11 @@ impl LaneFiberDriver {
         self.reap_expired_waiters();
 
         // 6. Submit queued SQEs.
-        let _ = self.tcp.ring().submit();
-        did_work || self.tcp.ring().parked() || self.mesh.has_pending() || !self.mesh_retry.is_empty()
+        let _ = self.driver.ring().submit();
+        did_work
+            || self.driver.ring().parked()
+            || self.mesh.has_pending()
+            || !self.mesh_retry.is_empty()
     }
 
     fn bg_offload_to_rpc(&self, result: Result<u64, String>) -> RpcResponse {
@@ -383,8 +342,8 @@ impl LaneFiberDriver {
 
     fn complete_waiter(&mut self, target: WaiterTarget, resp: RpcResponse) {
         match target {
-            WaiterTarget::LocalFiber(conn_tok) => {
-                self.resume_conn_rpc(conn_tok, resp);
+            WaiterTarget::LocalFiber(conn_id) => {
+                self.resume_conn_rpc(conn_id, resp);
             }
             WaiterTarget::Remote { from_lane, token } => {
                 let _ = self.send_mesh_reliable(from_lane, CrossLaneMsg::Response { token, resp });
@@ -392,17 +351,14 @@ impl LaneFiberDriver {
         }
     }
 
-    fn resume_conn_rpc(&mut self, conn_tok: u64, resp: RpcResponse) {
+    fn resume_conn_rpc(&mut self, conn_id: TcpConnId, resp: RpcResponse) {
         let status = {
-            let Some(slot) = self.conns.get_mut(&conn_tok) else {
+            let Some(fiber) = self.conns.get_mut(&conn_id) else {
                 return;
             };
-            if slot.closing {
-                return;
-            }
-            slot.fiber.resume(DbnodeConnRes::Rpc(resp))
+            fiber.resume(DbnodeConnRes::Rpc(resp))
         };
-        self.drive_fiber_status(conn_tok, status);
+        self.drive_fiber_status(conn_id, status);
     }
 
     fn handle_mesh_msg(&mut self, msg: CrossLaneMsg) {
@@ -465,7 +421,7 @@ impl LaneFiberDriver {
             }
             CrossLaneMsg::Response { token, resp } => {
                 if let Some(waiter) = self.pending_remotes.remove(&token) {
-                    self.resume_conn_rpc(waiter.conn_token, resp);
+                    self.resume_conn_rpc(waiter.conn_id, resp);
                 }
             }
             CrossLaneMsg::DrainReq { from_lane, token } => {
@@ -506,7 +462,7 @@ impl LaneFiberDriver {
                 if finished {
                     if let Some(d) = self.pending_drains.remove(&token) {
                         self.resume_conn_rpc(
-                            d.conn_token,
+                            d.conn_id,
                             RpcResponse::Drain {
                                 drained_shards: d.total_drained,
                                 ok: d.all_ok,
@@ -520,41 +476,26 @@ impl LaneFiberDriver {
 
     fn drive_fiber_status(
         &mut self,
-        conn_tok: u64,
+        conn_id: TcpConnId,
         mut status: GenericFiberStatus<DbnodeConnOp, ()>,
     ) {
         loop {
             match status {
-                GenericFiberStatus::Waiting(DbnodeConnOp::Recv { ptr, len }) => {
-                    let Some(slot) = self.conns.get_mut(&conn_tok) else {
-                        return;
-                    };
-                    // SAFETY: `slot.fiber` remains boxed and suspended inside
-                    // `self.conns` until its completion arrives (or is canceled
-                    // and reaped in `Drop`).
-                    if unsafe { self.tcp.queue_recv(slot.fd, ptr, len, conn_tok) } {
-                        slot.op_in_flight = true;
-                    } else {
-                        slot.op_in_flight = false;
-                        slot.closing = true;
-                        slot.close_pending = !self.tcp.queue_close(slot.fd, conn_tok);
+                GenericFiberStatus::Waiting(DbnodeConnOp::Stream(
+                    op @ (TcpStreamOp::Recv { .. } | TcpStreamOp::Send { .. }),
+                )) => {
+                    // SAFETY: `self.conns[conn_id]` remains boxed and suspended
+                    // until `TcpEvent::RawOpDone` arrives (or is quarantined in
+                    // `Drop` via `DrainReport::unclosed_raw_conns`).
+                    if !unsafe { self.driver.submit_raw_op(conn_id, op) } {
+                        self.conns.remove(&conn_id);
                     }
                     return;
                 }
-                GenericFiberStatus::Waiting(DbnodeConnOp::Send { ptr, len }) => {
-                    let Some(slot) = self.conns.get_mut(&conn_tok) else {
-                        return;
-                    };
-                    // SAFETY: `slot.fiber` remains boxed and suspended inside
-                    // `self.conns` until its completion arrives (or is canceled
-                    // and reaped in `Drop`).
-                    if unsafe { self.tcp.queue_send(slot.fd, ptr, len, conn_tok) } {
-                        slot.op_in_flight = true;
-                    } else {
-                        slot.op_in_flight = false;
-                        slot.closing = true;
-                        slot.close_pending = !self.tcp.queue_close(slot.fd, conn_tok);
-                    }
+                GenericFiberStatus::Waiting(DbnodeConnOp::Stream(TcpStreamOp::Close))
+                | GenericFiberStatus::Done(()) => {
+                    self.driver.close(conn_id);
+                    self.conns.remove(&conn_id);
                     return;
                 }
                 GenericFiberStatus::Waiting(DbnodeConnOp::ExecLocal {
@@ -570,10 +511,10 @@ impl LaneFiberDriver {
                             self.conn_ctx.node_id,
                             &self.conn_ctx.owner_addr,
                         );
-                        let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                        let Some(fiber) = self.conns.get_mut(&conn_id) else {
                             return;
                         };
-                        status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                        status = fiber.resume(DbnodeConnRes::Rpc(resp));
                         continue;
                     }
                     match self
@@ -581,10 +522,10 @@ impl LaneFiberDriver {
                         .handle_request_with_bg_offload(req, deadline_ms, &auth_token)
                     {
                         LaneStepOutcome::Done(resp) => {
-                            let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                            let Some(fiber) = self.conns.get_mut(&conn_id) else {
                                 return;
                             };
-                            status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                            status = fiber.resume(DbnodeConnRes::Rpc(resp));
                             continue;
                         }
                         LaneStepOutcome::OffloadBg(job) => {
@@ -594,7 +535,7 @@ impl LaneFiberDriver {
                                     self.pending_offloads.insert(
                                         oid,
                                         PendingOffload {
-                                            target: WaiterTarget::LocalFiber(conn_tok),
+                                            target: WaiterTarget::LocalFiber(conn_id),
                                             deadline_at: Instant::now() + self.reply_timeout,
                                         },
                                     );
@@ -608,10 +549,10 @@ impl LaneFiberDriver {
                                         self.conn_ctx.node_id,
                                         &self.conn_ctx.owner_addr,
                                     );
-                                    let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                                    let Some(fiber) = self.conns.get_mut(&conn_id) else {
                                         return;
                                     };
-                                    status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                                    status = fiber.resume(DbnodeConnRes::Rpc(resp));
                                     continue;
                                 }
                             }
@@ -632,10 +573,10 @@ impl LaneFiberDriver {
                             self.conn_ctx.node_id,
                             &self.conn_ctx.owner_addr,
                         );
-                        let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                        let Some(fiber) = self.conns.get_mut(&conn_id) else {
                             return;
                         };
-                        status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                        status = fiber.resume(DbnodeConnRes::Rpc(resp));
                         continue;
                     }
                     let rtok = self.alloc_wait_id();
@@ -651,7 +592,7 @@ impl LaneFiberDriver {
                             self.pending_remotes.insert(
                                 rtok,
                                 PendingRemote {
-                                    conn_token: conn_tok,
+                                    conn_id,
                                     deadline_at: Instant::now() + self.reply_timeout,
                                 },
                             );
@@ -665,10 +606,10 @@ impl LaneFiberDriver {
                                 self.conn_ctx.node_id,
                                 &self.conn_ctx.owner_addr,
                             );
-                            let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                            let Some(fiber) = self.conns.get_mut(&conn_id) else {
                                 return;
                             };
-                            status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                            status = fiber.resume(DbnodeConnRes::Rpc(resp));
                             continue;
                         }
                     }
@@ -682,10 +623,10 @@ impl LaneFiberDriver {
                         self.lane_state
                             .authorize_request(&req, deadline_ms, &auth_token)
                     {
-                        let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                        let Some(fiber) = self.conns.get_mut(&conn_id) else {
                             return;
                         };
-                        status = slot.fiber.resume(DbnodeConnRes::Rpc(resp));
+                        status = fiber.resume(DbnodeConnRes::Rpc(resp));
                         continue;
                     }
                     self.conn_ctx.draining.store(true, Ordering::Release);
@@ -693,10 +634,10 @@ impl LaneFiberDriver {
                     let (local_drained, local_ok) = self.lane_state.drain_shards();
                     let other_lanes = self.conn_ctx.lane_count.saturating_sub(1);
                     if other_lanes == 0 {
-                        let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                        let Some(fiber) = self.conns.get_mut(&conn_id) else {
                             return;
                         };
-                        status = slot.fiber.resume(DbnodeConnRes::Rpc(RpcResponse::Drain {
+                        status = fiber.resume(DbnodeConnRes::Rpc(RpcResponse::Drain {
                             drained_shards: local_drained,
                             ok: local_ok,
                         }));
@@ -722,10 +663,10 @@ impl LaneFiberDriver {
                         }
                     }
                     if sent == 0 {
-                        let Some(slot) = self.conns.get_mut(&conn_tok) else {
+                        let Some(fiber) = self.conns.get_mut(&conn_id) else {
                             return;
                         };
-                        status = slot.fiber.resume(DbnodeConnRes::Rpc(RpcResponse::Drain {
+                        status = fiber.resume(DbnodeConnRes::Rpc(RpcResponse::Drain {
                             drained_shards: local_drained,
                             ok: all_ok,
                         }));
@@ -734,21 +675,13 @@ impl LaneFiberDriver {
                     self.pending_drains.insert(
                         dtok,
                         PendingDrain {
-                            conn_token: conn_tok,
+                            conn_id,
                             remaining: sent,
                             total_drained: local_drained,
                             all_ok,
                             deadline_at: Instant::now() + self.reply_timeout,
                         },
                     );
-                    return;
-                }
-                GenericFiberStatus::Waiting(DbnodeConnOp::Close) | GenericFiberStatus::Done(()) => {
-                    if let Some(slot) = self.conns.get_mut(&conn_tok) {
-                        slot.op_in_flight = false;
-                        slot.closing = true;
-                        slot.close_pending = !self.tcp.queue_close(slot.fd, conn_tok);
-                    }
                     return;
                 }
             }
@@ -781,7 +714,7 @@ impl LaneFiberDriver {
                         self.conn_ctx.node_id,
                         &self.conn_ctx.owner_addr,
                     );
-                    self.resume_conn_rpc(w.conn_token, resp);
+                    self.resume_conn_rpc(w.conn_id, resp);
                 }
             }
         }
@@ -819,7 +752,7 @@ impl LaneFiberDriver {
                 let tok = self.expired_scratch[i];
                 if let Some(d) = self.pending_drains.remove(&tok) {
                     self.resume_conn_rpc(
-                        d.conn_token,
+                        d.conn_id,
                         RpcResponse::Drain {
                             drained_shards: d.total_drained,
                             ok: false,
@@ -829,140 +762,16 @@ impl LaneFiberDriver {
             }
         }
     }
-
-    fn drain_tcp_for_drop(
-        &mut self,
-        pending_tokens: &mut HashSet<u64>,
-        cancel_tokens: &mut HashSet<u64>,
-        inflight_fds: &mut HashMap<u64, RawFd>,
-        close_fds: &mut Vec<RawFd>,
-    ) -> bool {
-        self.completions.clear();
-        self.tcp.drain_all_for_drop(&mut self.completions);
-        if self.completions.is_empty() {
-            return false;
-        }
-        for c in &self.completions {
-            if cancel_tokens.remove(&c.token) {
-                continue;
-            }
-            if pending_tokens.remove(&c.token) {
-                if c.token == ACCEPT_TOKEN {
-                    if c.result >= 0 {
-                        close_fds.push(c.result);
-                    }
-                } else if let Some(fd) = inflight_fds.remove(&c.token) {
-                    close_fds.push(fd);
-                }
-            }
-        }
-        true
-    }
 }
 
 impl Drop for LaneFiberDriver {
     fn drop(&mut self) {
-        let mut pending_tokens: HashSet<u64> = HashSet::new();
-        let mut cancel_tokens: HashSet<u64> = HashSet::new();
-        let mut inflight_fds: HashMap<u64, RawFd> = HashMap::new();
-        let mut close_fds: Vec<RawFd> = Vec::new();
-        let mut to_cancel: Vec<u64> = Vec::new();
-
-        if self.accept_armed {
-            pending_tokens.insert(ACCEPT_TOKEN);
-            to_cancel.push(ACCEPT_TOKEN);
-        }
-        for (&token, slot) in &self.conns {
-            if slot.op_in_flight {
-                pending_tokens.insert(token);
-                inflight_fds.insert(token, slot.fd);
-                to_cancel.push(token);
-            } else if slot.closing && !slot.close_pending {
-                pending_tokens.insert(token);
-            } else {
-                close_fds.push(slot.fd);
-            }
-        }
-        close_fds.extend(self.pending_closes.drain(..));
-
-        if !pending_tokens.is_empty() {
-            let ring = self.tcp.ring().clone();
-            let _ = ring.submit();
-            let deadline = Instant::now() + DROP_CANCEL_DEADLINE;
-
-            for target_token in to_cancel {
-                let ctok = self.alloc_token();
-                let mut attempts = 0u32;
-                let mut queued = false;
-                while attempts < DROP_CANCEL_MAX_ATTEMPTS && Instant::now() < deadline {
-                    if self.tcp.queue_cancel(target_token, ctok) {
-                        queued = true;
-                        break;
-                    }
-                    attempts += 1;
-                    let _ = ring.submit();
-                    self.drain_tcp_for_drop(
-                        &mut pending_tokens,
-                        &mut cancel_tokens,
-                        &mut inflight_fds,
-                        &mut close_fds,
-                    );
-                }
-                if queued {
-                    cancel_tokens.insert(ctok);
-                }
-            }
-
-            let _ = ring.submit();
-            let mut empty_waits = 0u32;
-            while (!pending_tokens.is_empty() || !cancel_tokens.is_empty())
-                && Instant::now() < deadline
-            {
-                let progressed = self.drain_tcp_for_drop(
-                    &mut pending_tokens,
-                    &mut cancel_tokens,
-                    &mut inflight_fds,
-                    &mut close_fds,
-                );
-                if pending_tokens.is_empty() && cancel_tokens.is_empty() {
-                    break;
-                }
-                if !progressed {
-                    match ring.wait(1, 50_000) {
-                        Ok(0) => {
-                            empty_waits += 1;
-                            if empty_waits >= 20 {
-                                break;
-                            }
-                        }
-                        Ok(_) => {
-                            empty_waits = 0;
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-
-        // Any remaining `pending_tokens` timed out before cancel completions arrived;
-        // quarantine both their fiber stacks AND their fds so neither is recycled
-        // while a kernel SQE could still reference them.
-        if !pending_tokens.is_empty() {
-            for token in pending_tokens {
-                inflight_fds.remove(&token);
-                if let Some(slot) = self.conns.remove(&token) {
-                    std::mem::forget(slot.fiber);
-                }
-            }
-        }
-
-        for fd in close_fds {
-            // SAFETY: `fd` is owned by this lane and no in-flight SQE references it.
-            unsafe {
-                TcpSource::close_fd_sync(fd);
+        let report = self.driver.shutdown_and_drain();
+        for conn in report.unclosed_raw_conns {
+            if let Some(fiber) = self.conns.remove(&conn) {
+                std::mem::forget(fiber);
             }
         }
         self.conns.clear();
-        self.accept_armed = false;
     }
 }

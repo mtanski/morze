@@ -12,7 +12,7 @@ mod tests;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -65,7 +65,6 @@ pub struct ServerRuntimeOptions {
 }
 
 const LISTEN_BACKLOG: i32 = 128;
-const ACCEPT_TOKEN: u64 = 0;
 const WAKE_TOKEN: u64 = 0;
 const MESH_RING_CAP: usize = 1024;
 const MESH_RETRY_CAP: usize = 1024;
@@ -79,8 +78,6 @@ const OUTBOX_SENDER_CAP: usize = 64;
 const IDLE_SAFETY_TIMEOUT_US: u64 = 100_000;
 const BG_IDLE_SLEEP_MS: u64 = 10;
 const AUTO_SPLIT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
-const DROP_CANCEL_MAX_ATTEMPTS: u32 = 64;
-const DROP_CANCEL_DEADLINE: Duration = Duration::from_millis(200);
 const CONN_PAYLOAD_SHRINK_THRESHOLD: usize = 64 * 1024;
 const CONN_PAYLOAD_SHRINK_TO: usize = 4 * 1024;
 const OUTBOX_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,35 +91,6 @@ fn bind_reuseport_with_addr(addr: SocketAddr, backlog: i32) -> io::Result<(Owned
     let local_addr = listener.local_addr()?;
     Ok((OwnedFd::from(listener), local_addr))
 }
-
-#[cfg(unix)]
-fn set_tcp_nodelay(fd: RawFd) {
-    const IPPROTO_TCP: i32 = 6;
-    const TCP_NODELAY: i32 = 1;
-    extern "C" {
-        fn setsockopt(
-            socket: i32,
-            level: i32,
-            option_name: i32,
-            option_value: *const std::ffi::c_void,
-            option_len: u32,
-        ) -> i32;
-    }
-    let one: i32 = 1;
-    // SAFETY: `fd` is a valid TCP socket owned by this lane; `one` lives for the call.
-    unsafe {
-        let _ = setsockopt(
-            fd,
-            IPPROTO_TCP,
-            TCP_NODELAY,
-            (&one as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn set_tcp_nodelay(_fd: RawFd) {}
 
 enum CrossLaneMsg {
     Request {
@@ -431,11 +399,11 @@ impl DbnodeServer {
                         continue;
                     }
                     driver.arm_wake();
-                    let _ = driver.tcp.ring().submit();
+                    let _ = driver.driver.ring().submit();
                     if !driver.wake_armed {
                         driver.arm_wake();
                         if driver.wake_armed {
-                            let _ = driver.tcp.ring().submit();
+                            let _ = driver.driver.ring().submit();
                         }
                     }
                     driver.waker.enter_sleep();
