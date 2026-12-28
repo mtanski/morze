@@ -74,6 +74,18 @@ pub struct LogManifest {
     pub segments: Vec<SegmentMeta>,
 }
 
+impl LogManifest {
+    /// Encode this manifest using self-contained packed Cap'n Proto framing.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        crate::codec::encode_manifest(self)
+    }
+
+    /// Decode a manifest from self-contained packed Cap'n Proto bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        crate::codec::decode_manifest(bytes)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairHint {
     pub pool_id: PoolId,
@@ -85,4 +97,32 @@ pub struct RepairHint {
 pub struct AppendOutcome {
     pub new_len: u64,
     pub degraded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_manifest_encode_decode_roundtrip_and_rejects_corrupt() {
+        let m = LogManifest {
+            log_name: "wal-test".to_string(),
+            epoch: 5,
+            next_seg_id: 2,
+            trimmed_lsn: 10,
+            segments: vec![SegmentMeta {
+                seg_id: 1,
+                pool_id: 0,
+                chunk_id: 0x0102_0304,
+                start_lsn: 10,
+                end_lsn: Some(20),
+                byte_len: 1024,
+                sealed: true,
+            }],
+        };
+        let bytes = m.encode().unwrap();
+        assert_eq!(LogManifest::decode(&bytes).unwrap(), m);
+        assert!(LogManifest::decode(&[]).is_err());
+        assert!(LogManifest::decode(b"corrupt").is_err());
+    }
 }

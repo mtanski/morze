@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use cnode::node::{CnodeConfig, CnodeServer};
 use cnode::wire::{Anchor, AnchorPeer};
 use morze_logging::{LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE};
-use morze_metrics::{MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
+use morze_metrics::{GaugeAgg, GaugeDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -23,11 +23,12 @@ extern "C" fn handle_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-const GAUGE_DEFS: &[MetricDef] = &[
-    MetricDef::new("ready", "Whether the cnode server is ready (1 or 0)."),
-    MetricDef::new(
+const GAUGE_DEFS: &[GaugeDef] = &[
+    GaugeDef::new("ready", "Whether the cnode server is ready (1 or 0).", GaugeAgg::Max),
+    GaugeDef::new(
         "start_time_seconds",
         "Unix timestamp in seconds when the cnode server became ready.",
+        GaugeAgg::Max,
     ),
 ];
 const GAUGE_READY: usize = 0;

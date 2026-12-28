@@ -1,11 +1,15 @@
 //! Bidirectional sans-IO cursor over an [`LsmEngine`] column family.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use crate::manifest::SstMeta;
 use crate::sstable::{next_prefix, ValueEntry};
 use crate::{LsmEngine, LsmError};
+
+/// Maximum distinct `NeedBlock` requests tracked per logical cursor step before
+/// declaring a cycle.
+pub const MAX_CURSOR_SEEN_BLOCKS: usize = 4096;
 
 /// Step result returned by [`LsmCursor`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +48,15 @@ pub enum CursorStep {
 /// Strictly enforces per-SST `[clamp_low, clamp_high)` bounds, deduplicates
 /// identical keys (newest source wins), skips tombstones, and bumps S3-FIFO
 /// `freq` on every block cache hit via `get_arc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingSeek {
+    None,
+    SeekGe,
+    SeekLt,
+    First,
+    Last,
+}
+
 pub struct LsmCursor<'a> {
     engine: &'a mut LsmEngine,
     cf_id: u32,
@@ -52,6 +65,8 @@ pub struct LsmCursor<'a> {
     bound_key: Vec<u8>,
     valid: bool,
     sst_snapshot: Vec<SstMeta>,
+    seen_blocks: BTreeSet<(u128, u64)>,
+    pending_seek: PendingSeek,
 }
 
 enum BestCandidate {
@@ -186,11 +201,47 @@ impl<'a> LsmCursor<'a> {
             bound_key: Vec::new(),
             valid: false,
             sst_snapshot,
+            seen_blocks: BTreeSet::new(),
+            pending_seek: PendingSeek::None,
         }
+    }
+
+    /// Clear the internal `NeedBlock` cycle-detection set.
+    pub fn reset_seen_blocks(&mut self) {
+        self.seen_blocks.clear();
+        self.pending_seek = PendingSeek::None;
+    }
+
+    fn record_need_block(
+        &mut self,
+        sst_id: u64,
+        chunk_id: u128,
+        offset: u64,
+        len: u32,
+    ) -> Result<CursorStep, LsmError> {
+        if self.seen_blocks.len() >= MAX_CURSOR_SEEN_BLOCKS
+            || !self.seen_blocks.insert((chunk_id, offset))
+        {
+            return Err(LsmError::BlockCycle {
+                sst_id,
+                chunk_id,
+                offset,
+            });
+        }
+        Ok(CursorStep::NeedBlock {
+            sst_id,
+            chunk_id,
+            offset,
+            len,
+        })
     }
 
     /// Position at the first live key `>= key`.
     pub fn seek_ge(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+        if self.pending_seek != PendingSeek::SeekGe || self.bound_key.as_slice() != key {
+            self.seen_blocks.clear();
+            self.pending_seek = PendingSeek::SeekGe;
+        }
         self.bound_key.clear();
         self.bound_key.extend_from_slice(key);
         self.step_forward_with_bound(true, false)
@@ -198,6 +249,10 @@ impl<'a> LsmCursor<'a> {
 
     /// Position at the last live key strictly `< key`.
     pub fn seek_lt(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+        if self.pending_seek != PendingSeek::SeekLt || self.bound_key.as_slice() != key {
+            self.seen_blocks.clear();
+            self.pending_seek = PendingSeek::SeekLt;
+        }
         self.bound_key.clear();
         self.bound_key.extend_from_slice(key);
         self.step_reverse_with_bound(true, true)
@@ -205,11 +260,19 @@ impl<'a> LsmCursor<'a> {
 
     /// Position at the smallest live key in the column family.
     pub fn first(&mut self) -> Result<CursorStep, LsmError> {
+        if self.pending_seek != PendingSeek::First {
+            self.seen_blocks.clear();
+            self.pending_seek = PendingSeek::First;
+        }
         self.step_forward_with_bound(false, false)
     }
 
     /// Position at the largest live key in the column family.
     pub fn last(&mut self) -> Result<CursorStep, LsmError> {
+        if self.pending_seek != PendingSeek::Last {
+            self.seen_blocks.clear();
+            self.pending_seek = PendingSeek::Last;
+        }
         self.step_reverse_with_bound(false, false)
     }
 
@@ -218,6 +281,7 @@ impl<'a> LsmCursor<'a> {
         if !self.valid {
             return Ok(CursorStep::Ready(None));
         }
+        self.pending_seek = PendingSeek::None;
         self.bound_key.clear();
         self.bound_key.extend_from_slice(&self.current_key);
         self.step_forward_with_bound(true, true)
@@ -228,6 +292,7 @@ impl<'a> LsmCursor<'a> {
         if !self.valid {
             return Ok(CursorStep::Ready(None));
         }
+        self.pending_seek = PendingSeek::None;
         self.bound_key.clear();
         self.bound_key.extend_from_slice(&self.current_key);
         self.step_reverse_with_bound(true, true)
@@ -239,6 +304,7 @@ impl<'a> LsmCursor<'a> {
         if !self.valid {
             return Ok(CursorStep::Ready(None));
         }
+        self.pending_seek = PendingSeek::None;
         let plen = prefix_len.min(self.current_key.len());
         self.scratch_key.clear();
         self.scratch_key.extend_from_slice(&self.current_key[..plen]);
@@ -355,12 +421,12 @@ impl<'a> LsmCursor<'a> {
                         self.engine
                             .get_block_arc(meta.chunk_id_128(), meta.sst_id, ie.offset)
                     else {
-                        return Ok(CursorStep::NeedBlock {
-                            sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id_128(),
-                            offset: ie.offset,
-                            len: ie.len,
-                        });
+                        return self.record_need_block(
+                            meta.sst_id,
+                            meta.chunk_id_128(),
+                            ie.offset,
+                            ie.len,
+                        );
                     };
                     if let Some(entry) = block.first_entry_ge(
                         bound,
@@ -378,6 +444,8 @@ impl<'a> LsmCursor<'a> {
             match best {
                 BestCandidate::None => {
                     self.valid = false;
+                    self.seen_blocks.clear();
+                    self.pending_seek = PendingSeek::None;
                     return Ok(CursorStep::Ready(None));
                 }
                 BestCandidate::Found {
@@ -397,6 +465,8 @@ impl<'a> LsmCursor<'a> {
                     self.current_key.clear();
                     self.current_key.extend_from_slice(&key);
                     self.valid = true;
+                    self.seen_blocks.clear();
+                    self.pending_seek = PendingSeek::None;
                     return Ok(CursorStep::Ready(Some((key, value))));
                 }
             }
@@ -521,12 +591,12 @@ impl<'a> LsmCursor<'a> {
                         self.engine
                             .get_block_arc(meta.chunk_id_128(), meta.sst_id, ie.offset)
                     else {
-                        return Ok(CursorStep::NeedBlock {
-                            sst_id: meta.sst_id,
-                            chunk_id: meta.chunk_id_128(),
-                            offset: ie.offset,
-                            len: ie.len,
-                        });
+                        return self.record_need_block(
+                            meta.sst_id,
+                            meta.chunk_id_128(),
+                            ie.offset,
+                            ie.len,
+                        );
                     };
                     if let Some(entry) = block.last_entry_le(
                         bound,
@@ -548,6 +618,8 @@ impl<'a> LsmCursor<'a> {
             match best {
                 BestCandidate::None => {
                     self.valid = false;
+                    self.seen_blocks.clear();
+                    self.pending_seek = PendingSeek::None;
                     return Ok(CursorStep::Ready(None));
                 }
                 BestCandidate::Found {
@@ -567,6 +639,8 @@ impl<'a> LsmCursor<'a> {
                     self.current_key.clear();
                     self.current_key.extend_from_slice(&key);
                     self.valid = true;
+                    self.seen_blocks.clear();
+                    self.pending_seek = PendingSeek::None;
                     return Ok(CursorStep::Ready(Some((key, value))));
                 }
             }

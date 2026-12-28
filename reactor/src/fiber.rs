@@ -241,6 +241,10 @@ pub struct FiberApi<'a> {
 
 impl<'a> FiberApi<'a> {
     fn suspend_map(&self, op: FiberOp) -> Result<FiberResult, FiberStop> {
+        assert!(
+            !crate::cell::has_active_lane_cell_borrow(),
+            "cannot yield fiber while a LaneCell borrow is active"
+        );
         match self.yielder.suspend(op) {
             FiberResult::Stopped => Err(FiberStop),
             r => Ok(r),
@@ -516,6 +520,10 @@ impl<'a, Op, Res> GenericFiberApi<'a, Op, Res> {
     /// provided by the lane scheduler on the next `resume`.
     #[inline]
     pub fn yield_op(&mut self, op: Op) -> Res {
+        assert!(
+            !crate::cell::has_active_lane_cell_borrow(),
+            "cannot yield fiber while a LaneCell borrow is active"
+        );
         self.yielder
             .suspend(op)
             .expect("GenericFiber resumed with None after start")
@@ -949,5 +957,45 @@ mod tests {
         assert_eq!(f.resume_with(FiberResult::Sent(64)), FiberStatus::Done);
         assert!(!f.is_waiting());
         assert!(f.peek_waiting().is_none());
+    }
+
+    #[test]
+    fn generic_fiber_yield_panics_while_lane_cell_borrowed() {
+        let mut f = GenericFiber::spawn(|api: &mut GenericFiberApi<'_, u32, u32>| {
+            let cell = crate::cell::LaneCell::new(7u32);
+            let _guard = cell.borrow();
+            let _ = api.yield_op(1);
+        });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.start();
+        }));
+        assert!(
+            panicked.is_err(),
+            "yielding with an active LaneCell borrow must panic"
+        );
+        assert!(
+            !crate::cell::has_active_lane_cell_borrow(),
+            "guard drop during unwind must clear borrow depth"
+        );
+    }
+
+    #[test]
+    fn generic_fiber_yield_panics_while_lane_cell_mut_borrowed() {
+        let mut f = GenericFiber::spawn(|api: &mut GenericFiberApi<'_, u32, u32>| {
+            let cell = crate::cell::LaneCell::new(7u32);
+            let _guard = cell.borrow_mut();
+            let _ = api.yield_op(1);
+        });
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.start();
+        }));
+        assert!(
+            panicked.is_err(),
+            "yielding with an active LaneCell mutable borrow must panic"
+        );
+        assert!(
+            !crate::cell::has_active_lane_cell_borrow(),
+            "guard drop during unwind must clear borrow depth"
+        );
     }
 }

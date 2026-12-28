@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use diskio::device::IoCounters;
-use morze_metrics::{GaugeAgg, MetricDef};
+use morze_metrics::{GaugeAgg, GaugeDef, MetricDef};
 use shinkansen::bearer::Bearer;
 use shinkansen::client::Session;
 use shinkansen::reactor::trace;
@@ -58,16 +58,20 @@ pub const SNODE_CTR_ERRORS: usize = 5;
 pub const SNODE_CTR_STALLS: usize = 6;
 
 /// Shared gauge definitions for `snode` lane and process metrics.
-pub const SNODE_GAUGE_DEFS: &[MetricDef] = &[
-    MetricDef::new("ready", "Whether the snode server is ready (1 or 0)."),
-    MetricDef::new("uptime_s", "Server uptime in seconds."),
-    MetricDef::new("lanes", "Number of active lane threads."),
-    MetricDef::new("in_flight", "Current in-flight RPCs and backend tickets."),
-    MetricDef::new(
+pub const SNODE_GAUGE_DEFS: &[GaugeDef] = &[
+    GaugeDef::new("ready", "Whether the snode server is ready (1 or 0).", GaugeAgg::Max),
+    GaugeDef::new("uptime_s", "Server uptime in seconds.", GaugeAgg::Max),
+    GaugeDef::new("lanes", "Number of active lane threads.", GaugeAgg::Max),
+    GaugeDef::new(
+        "in_flight",
+        "Current in-flight RPCs and backend tickets.",
+        GaugeAgg::Sum,
+    ),
+    GaugeDef::new(
         "storage_pressure_pct",
         "Current lane storage write pressure percent (0-100).",
-    )
-    .with_agg(GaugeAgg::Max),
+        GaugeAgg::Max,
+    ),
 ];
 pub const SNODE_GAUGE_READY: usize = 0;
 pub const SNODE_GAUGE_UPTIME_S: usize = 1;

@@ -5,6 +5,10 @@ edition = "2021"
 license-file = "../../LICENSE"
 description = "Shared-nothing per-lane metrics registry and Prometheus/debug HTTP server"
 
+[features]
+default = []
+tls = ["morze-http/tls"]
+
 [dependencies]
 morze-http = { path = "../http" }
 morze-logging = { path = "../logging" }

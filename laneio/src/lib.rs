@@ -46,15 +46,27 @@ use std::sync::Arc;
 pub mod domains;
 pub mod enters;
 pub mod fixed_bufs;
+pub mod framing;
+pub mod resources;
 pub mod runtime;
 pub mod tcp;
+pub mod wake;
 
-pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK, DOMAIN_TCP};
+pub use domains::{domain_of, tag, DOMAIN_DEVICE, DOMAIN_NETWORK, DOMAIN_TCP, DOMAIN_WAKE};
 pub use fixed_bufs::{
     FixedBufLease, FixedReadPool, DEFAULT_FIXED_READ_SLOTS, DEFAULT_FIXED_READ_SLOT_SIZE,
 };
+pub use framing::{
+    decode_frame_from, encode_frame_into, maybe_shrink_scratch, try_reserve_frame,
+    DEFAULT_SCRATCH_SHRINK_THRESHOLD, FRAME_HEADER_LEN, MAX_FRAME_BYTES,
+};
+pub use resources::{
+    quarantined_resource_count, BearerLease, DrainProof, PinnedIoResource, RingToken,
+    RING_TOKEN_ID_MASK,
+};
 pub use runtime::{CrossLaneMesh, LaneHandle, LaneMeshHandle, LaneRuntime, LaneRuntimeConfig};
-pub use tcp::{TcpCompletion, TcpSource};
+pub use tcp::{attach_reuseport_cbpf_src_port, TcpCompletion, TcpSource};
+pub use wake::{rtrb_push_with_retry, LaneWaker, WakingProducer};
 
 /// What one I/O domain (bearer, device) may do with the lane's
 /// ring: queue SQEs, submit them, and take back the completions
@@ -316,6 +328,7 @@ const fn domain_idx(domain: u16) -> Option<usize> {
         DOMAIN_NETWORK => Some(0),
         DOMAIN_DEVICE => Some(1),
         DOMAIN_TCP => Some(2),
+        DOMAIN_WAKE => Some(3),
         _ => None,
     }
 }
@@ -327,9 +340,9 @@ struct RingState {
     /// `io_uring` fd before dropping this `Arc<FixedReadPool>`.
     read_pool: Option<Arc<FixedReadPool>>,
     /// One inbox per registered domain (`DOMAIN_NETWORK` = 0,
-    /// `DOMAIN_DEVICE` = 1, `DOMAIN_TCP` = 2): completions parked by
-    /// the loop, keyed by the domain their `user_data` tag names.
-    inboxes: [Vec<(u64, i32)>; 3],
+    /// `DOMAIN_DEVICE` = 1, `DOMAIN_TCP` = 2, `DOMAIN_WAKE` = 3): completions
+    /// parked by the loop, keyed by the domain their `user_data` tag names.
+    inboxes: [Vec<(u64, i32)>; 4],
     /// Catch-all for untagged and unknown-domain completions: kept
     /// readable via `take_unrouted` so nothing is ever dropped.
     unrouted: Vec<(u64, i32)>,
@@ -337,7 +350,7 @@ struct RingState {
     /// behind `RingSource`'s fair-share cap and `queued_of`).
     /// Incremented per counted push (see `push_for`), decremented
     /// when the kernel consumes the entry.
-    sq_queued: [u32; 3],
+    sq_queued: [u32; 4],
     /// The SQ's contents in QUEUE ORDER, one element per unsent
     /// entry: `Some(domain)` = counted toward that domain
     /// (`push_for`/`push_many_for`), `None` = uncounted (the plain
@@ -419,9 +432,9 @@ impl Ring {
             state: UnsafeCell::new(RingState {
                 ring,
                 read_pool: None,
-                inboxes: [Vec::new(), Vec::new(), Vec::new()],
+                inboxes: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
                 unrouted: Vec::new(),
-                sq_queued: [0; 3],
+                sq_queued: [0; 4],
                 sq_domains: VecDeque::new(),
             }),
             in_with: Cell::new(false),
@@ -643,6 +656,7 @@ impl Ring {
         !state.inboxes[0].is_empty()
             || !state.inboxes[1].is_empty()
             || !state.inboxes[2].is_empty()
+            || !state.inboxes[3].is_empty()
             || !state.unrouted.is_empty()
     }
 
@@ -822,6 +836,7 @@ impl Ring {
         !state.inboxes[0].is_empty()
             || !state.inboxes[1].is_empty()
             || !state.inboxes[2].is_empty()
+            || !state.inboxes[3].is_empty()
             || !state.unrouted.is_empty()
             || !state.ring.submission().is_empty()
     }

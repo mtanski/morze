@@ -20,6 +20,7 @@ fn test_server_config() -> HttpServerConfig {
         read_timeout: Duration::from_secs(2),
         write_timeout: Duration::from_secs(2),
         max_conns: 16,
+        ..HttpServerConfig::default()
     }
 }
 

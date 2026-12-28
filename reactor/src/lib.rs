@@ -13,6 +13,7 @@
 //! - `runtime`: the self-owned `Reactor::run()` loop.
 
 pub mod buf;
+pub mod cell;
 pub mod engine;
 pub mod executor;
 pub mod fiber;
@@ -20,11 +21,12 @@ pub mod runtime;
 pub mod trace;
 
 pub use buf::{Buf, BufArena};
+pub use cell::{has_active_lane_cell_borrow, LaneCell, LaneRef, LaneRefMut};
 pub use engine::Engine;
 pub use executor::{Executor, ExecutorPoll, PollTask, TaskStatus};
 pub use fiber::{
     Fiber, FiberApi, FiberBody, FiberOp, FiberResult, FiberRpcError, FiberStatus, FiberStop,
     GenericFiber, GenericFiberApi, GenericFiberStatus, RpcReply, WaitQueue,
 };
-pub use runtime::{now_us, pin_current_thread, pin_next_thread, Reactor};
+pub use runtime::{now_us, pin_current_thread, pin_next_thread, AdaptiveSpinner, Reactor};
 pub use trace::{Ev, Rec, TraceRing};

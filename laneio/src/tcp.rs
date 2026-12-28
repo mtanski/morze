@@ -291,6 +291,84 @@ impl TcpSource {
     pub unsafe fn close_fd_sync(fd: RawFd) {
         libc::close(fd);
     }
+
+    /// Best-effort attach of a classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter
+    /// steering incoming TCP connections by `client_src_port % lanes`.
+    ///
+    /// Returns `Ok(true)` if attached, `Ok(false)` when `lanes <= 1` or when
+    /// the kernel does not support/permit the filter.
+    pub fn attach_reuseport_cbpf(fd: RawFd, lanes: usize) -> io::Result<bool> {
+        attach_reuseport_cbpf_src_port(fd, lanes)
+    }
+}
+
+/// Best-effort attach of a classic BPF `SO_ATTACH_REUSEPORT_CBPF` filter
+/// selecting `client_src_port % lanes` on a `SO_REUSEPORT` TCP listening
+/// socket. Returns `Ok(false)` when unsupported or when `lanes <= 1`.
+pub fn attach_reuseport_cbpf_src_port(fd: RawFd, lanes: usize) -> io::Result<bool> {
+    if lanes <= 1 {
+        return Ok(false);
+    }
+    if lanes > u32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("reuseport lane count {lanes} exceeds u32::MAX"),
+        ));
+    }
+    // Classic BPF opcodes (from linux/filter.h):
+    //   ldh [0]       ; TCP source port (network byte order, offset 0)
+    //   mod #lanes    ; client_src_port % lanes
+    //   ret a
+    const BPF_LD: u16 = 0x00;
+    const BPF_H: u16 = 0x08;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_MOD: u16 = 0x90;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const BPF_A: u16 = 0x10;
+
+    let mut filter = [
+        libc::sock_filter {
+            code: BPF_LD | BPF_H | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: BPF_ALU | BPF_MOD | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: lanes as u32,
+        },
+        libc::sock_filter {
+            code: BPF_RET | BPF_A,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+    ];
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_CBPF,
+            (&prog as *const libc::sock_fprog).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EINVAL | libc::EPERM) => Ok(false),
+        _ => Err(err),
+    }
 }
 
 impl Source for TcpSource {

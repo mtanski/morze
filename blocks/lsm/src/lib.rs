@@ -5,6 +5,7 @@
 
 pub mod bloom;
 pub mod cache;
+pub mod codec;
 pub mod cursor;
 pub mod manifest;
 pub mod sstable;
@@ -18,7 +19,8 @@ pub use bloom::{BloomError, BloomFilter, DEFAULT_BITS_PER_KEY};
 pub use cache::{
     BlockCache, BlockKey, ByteMetaCache, LaneBlockCache, SharedBlockCache, SharedBlockKey,
 };
-pub use cursor::{CursorStep, LsmCursor};
+pub use codec::{push_u32_len, try_with_cap_capped};
+pub use cursor::{CursorStep, LsmCursor, MAX_CURSOR_SEEN_BLOCKS};
 pub use manifest::{
     LsmManifest, ManifestError, SplitManifestResult, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION,
     MAX_CFS, MAX_KEY_BYTES, MAX_LEVELS, MAX_SSTS_PER_LEVEL,
@@ -129,6 +131,15 @@ pub enum LsmError {
     },
     /// Required input SSTable bytes were omitted from a compaction call.
     MissingCompactionInput(u64),
+    /// Cursor observed a repeated `NeedBlock` for the same block without forward progress.
+    BlockCycle {
+        /// SSTable identifier.
+        sst_id: u64,
+        /// Full 128-bit chunk identifier.
+        chunk_id: u128,
+        /// Byte offset of the repeating data block.
+        offset: u64,
+    },
 }
 
 impl fmt::Display for LsmError {
@@ -142,6 +153,17 @@ impl fmt::Display for LsmError {
             }
             LsmError::MissingCompactionInput(id) => {
                 write!(f, "missing compaction input bytes for SSTable {}", id)
+            }
+            LsmError::BlockCycle {
+                sst_id,
+                chunk_id,
+                offset,
+            } => {
+                write!(
+                    f,
+                    "cursor NeedBlock cycle on sst {} (chunk {:#x}) at offset {}",
+                    sst_id, chunk_id, offset
+                )
             }
         }
     }
@@ -252,13 +274,16 @@ pub struct CompactionResult {
 pub(crate) struct MemTable {
     pub(crate) entries: BTreeMap<Vec<u8>, ValueEntry>,
     pub(crate) max_lsn: u64,
+    pub(crate) mem_bytes: usize,
 }
 
 #[derive(Debug, Default)]
 struct CfMemTables {
     active: BTreeMap<Vec<u8>, ValueEntry>,
     active_max_lsn: u64,
+    active_mem_bytes: usize,
     frozen: VecDeque<MemTable>,
+    frozen_mem_bytes: usize,
 }
 
 pub(crate) struct CachedSstMeta {
@@ -284,8 +309,11 @@ pub struct LsmEngine {
     manifest: LsmManifest,
     active_memtable: BTreeMap<Vec<u8>, ValueEntry>,
     active_max_lsn: u64,
+    active_mem_bytes: usize,
     frozen_memtables: VecDeque<MemTable>,
+    frozen_mem_bytes: usize,
     extra_cf_memtables: BTreeMap<u32, CfMemTables>,
+    pending_cf_drops: BTreeSet<u32>,
     block_cache: BlockCache,
     shared_block_cache: Option<LaneBlockCache>,
     meta_cache: ByteMetaCache<CachedSstMeta>,
@@ -317,8 +345,11 @@ impl LsmEngine {
             manifest,
             active_memtable: BTreeMap::new(),
             active_max_lsn: 0,
+            active_mem_bytes: 0,
             frozen_memtables: VecDeque::new(),
+            frozen_mem_bytes: 0,
             extra_cf_memtables: BTreeMap::new(),
+            pending_cf_drops: BTreeSet::new(),
             block_cache: BlockCache::with_limits(cache_cap, cache_bytes),
             shared_block_cache: None,
             meta_cache: ByteMetaCache::new(meta_bytes, 1),
@@ -444,6 +475,112 @@ impl LsmEngine {
         self.frozen_memtables.len()
     }
 
+    /// Total live key+value bytes across active and frozen MemTables for `cf_id`.
+    /// Maintained incrementally on insert/delete/freeze/flush/drop with zero full scan.
+    #[inline]
+    pub fn memtable_bytes(&self, cf_id: u32) -> usize {
+        if cf_id == 0 {
+            self.active_mem_bytes.saturating_add(self.frozen_mem_bytes)
+        } else {
+            self.extra_cf_memtables
+                .get(&cf_id)
+                .map(|m| m.active_mem_bytes.saturating_add(m.frozen_mem_bytes))
+                .unwrap_or(0)
+        }
+    }
+
+    /// Live key+value bytes in the active MemTable for `cf_id`.
+    #[inline]
+    pub fn active_memtable_bytes(&self, cf_id: u32) -> usize {
+        if cf_id == 0 {
+            self.active_mem_bytes
+        } else {
+            self.extra_cf_memtables
+                .get(&cf_id)
+                .map(|m| m.active_mem_bytes)
+                .unwrap_or(0)
+        }
+    }
+
+    /// Return the set of column families dropped locally awaiting manifest commit.
+    pub fn pending_drops(&self) -> &BTreeSet<u32> {
+        &self.pending_cf_drops
+    }
+
+    /// Clear a column family from the pending-drop set once its drop is committed.
+    pub fn clear_pending_drop(&mut self, cf_id: u32) {
+        self.pending_cf_drops.remove(&cf_id);
+    }
+
+    /// Replace the engine's manifest (e.g. after reloading/rebasing against a newer
+    /// durable snapshot) while preserving all live active/frozen MemTables and any
+    /// uncommitted local column-family drops.
+    ///
+    /// SSTables that are no longer present in `new_manifest` (or whose chunk/size
+    /// changed) are evicted from block and metadata caches.
+    pub fn replace_manifest_preserve_memtables(&mut self, mut new_manifest: LsmManifest) {
+        if new_manifest.levels.len() < self.config.num_levels {
+            new_manifest
+                .levels
+                .resize_with(self.config.num_levels, Vec::new);
+        }
+        for levels in new_manifest.extra_cfs.values_mut() {
+            if levels.len() < self.config.num_levels {
+                levels.resize_with(self.config.num_levels, Vec::new);
+            }
+        }
+        // Re-apply uncommitted local drops so a rebase cannot resurrect them.
+        let drops: Vec<u32> = self.pending_cf_drops.iter().copied().collect();
+        for cf_id in drops {
+            new_manifest.drop_cf(cf_id);
+        }
+
+        // Collect SST signatures from the new manifest to evict only stale entries.
+        let mut live_ssts: HashMap<u64, (u128, u64)> = HashMap::new();
+        for level in &new_manifest.levels {
+            for m in level {
+                live_ssts.insert(m.sst_id, (m.chunk_id_128(), m.size_bytes));
+            }
+        }
+        for levels in new_manifest.extra_cfs.values() {
+            for level in levels {
+                for m in level {
+                    live_ssts.insert(m.sst_id, (m.chunk_id_128(), m.size_bytes));
+                }
+            }
+        }
+
+        let mut stale: Vec<(u64, u128)> = Vec::new();
+        for level in &self.manifest.levels {
+            for m in level {
+                if live_ssts.get(&m.sst_id) != Some(&(m.chunk_id_128(), m.size_bytes)) {
+                    stale.push((m.sst_id, m.chunk_id_128()));
+                }
+            }
+        }
+        for levels in self.manifest.extra_cfs.values() {
+            for level in levels {
+                for m in level {
+                    if live_ssts.get(&m.sst_id) != Some(&(m.chunk_id_128(), m.size_bytes)) {
+                        stale.push((m.sst_id, m.chunk_id_128()));
+                    }
+                }
+            }
+        }
+
+        for (sst_id, chunk_id) in stale {
+            if let Some(ref sc) = self.shared_block_cache {
+                sc.with_cache_mut(|c| c.evict_chunk(chunk_id));
+            } else {
+                self.block_cache.evict_sst(sst_id);
+            }
+            self.meta_cache.remove(sst_id);
+        }
+        self.meta_cache.compact_queues();
+        self.manifest = new_manifest;
+        self.scan_state = None;
+    }
+
     /// Insert or overwrite a key in CF `0`'s active MemTable.
     pub fn put(&mut self, key: Vec<u8>, val: Vec<u8>, lsn: u64) {
         self.put_cf(0, key, val, lsn);
@@ -451,15 +588,29 @@ impl LsmEngine {
 
     /// Insert or overwrite a key in `cf_id`'s active MemTable.
     pub fn put_cf(&mut self, cf_id: u32, key: Vec<u8>, val: Vec<u8>, lsn: u64) {
+        self.pending_cf_drops.remove(&cf_id);
+        let entry = ValueEntry::Put(val);
+        let key_len = key.len();
+        let new_bytes = entry_mem_bytes(key_len, &entry);
         if cf_id == 0 {
-            self.active_memtable.insert(key, ValueEntry::Put(val));
+            if let Some(old) = self.active_memtable.insert(key, entry) {
+                self.active_mem_bytes = self
+                    .active_mem_bytes
+                    .saturating_sub(entry_mem_bytes(key_len, &old));
+            }
+            self.active_mem_bytes = self.active_mem_bytes.saturating_add(new_bytes);
             if lsn > self.active_max_lsn {
                 self.active_max_lsn = lsn;
             }
             self.scan_state = None;
         } else {
             let cf = self.extra_cf_memtables.entry(cf_id).or_default();
-            cf.active.insert(key, ValueEntry::Put(val));
+            if let Some(old) = cf.active.insert(key, entry) {
+                cf.active_mem_bytes = cf
+                    .active_mem_bytes
+                    .saturating_sub(entry_mem_bytes(key_len, &old));
+            }
+            cf.active_mem_bytes = cf.active_mem_bytes.saturating_add(new_bytes);
             if lsn > cf.active_max_lsn {
                 cf.active_max_lsn = lsn;
             }
@@ -473,15 +624,28 @@ impl LsmEngine {
 
     /// Record a tombstone for `key` in `cf_id`'s active MemTable.
     pub fn delete_cf(&mut self, cf_id: u32, key: Vec<u8>, lsn: u64) {
+        self.pending_cf_drops.remove(&cf_id);
+        let key_len = key.len();
+        let new_bytes = entry_mem_bytes(key_len, &ValueEntry::Tombstone);
         if cf_id == 0 {
-            self.active_memtable.insert(key, ValueEntry::Tombstone);
+            if let Some(old) = self.active_memtable.insert(key, ValueEntry::Tombstone) {
+                self.active_mem_bytes = self
+                    .active_mem_bytes
+                    .saturating_sub(entry_mem_bytes(key_len, &old));
+            }
+            self.active_mem_bytes = self.active_mem_bytes.saturating_add(new_bytes);
             if lsn > self.active_max_lsn {
                 self.active_max_lsn = lsn;
             }
             self.scan_state = None;
         } else {
             let cf = self.extra_cf_memtables.entry(cf_id).or_default();
-            cf.active.insert(key, ValueEntry::Tombstone);
+            if let Some(old) = cf.active.insert(key, ValueEntry::Tombstone) {
+                cf.active_mem_bytes = cf
+                    .active_mem_bytes
+                    .saturating_sub(entry_mem_bytes(key_len, &old));
+            }
+            cf.active_mem_bytes = cf.active_mem_bytes.saturating_add(new_bytes);
             if lsn > cf.active_max_lsn {
                 cf.active_max_lsn = lsn;
             }
@@ -505,7 +669,13 @@ impl LsmEngine {
             }
             let entries = std::mem::take(&mut self.active_memtable);
             let max_lsn = std::mem::take(&mut self.active_max_lsn);
-            self.frozen_memtables.push_back(MemTable { entries, max_lsn });
+            let mem_bytes = std::mem::take(&mut self.active_mem_bytes);
+            self.frozen_mem_bytes = self.frozen_mem_bytes.saturating_add(mem_bytes);
+            self.frozen_memtables.push_back(MemTable {
+                entries,
+                max_lsn,
+                mem_bytes,
+            });
             self.scan_state = None;
         } else if let Some(cf) = self.extra_cf_memtables.get_mut(&cf_id) {
             if cf.active.is_empty() {
@@ -513,7 +683,13 @@ impl LsmEngine {
             }
             let entries = std::mem::take(&mut cf.active);
             let max_lsn = std::mem::take(&mut cf.active_max_lsn);
-            cf.frozen.push_back(MemTable { entries, max_lsn });
+            let mem_bytes = std::mem::take(&mut cf.active_mem_bytes);
+            cf.frozen_mem_bytes = cf.frozen_mem_bytes.saturating_add(mem_bytes);
+            cf.frozen.push_back(MemTable {
+                entries,
+                max_lsn,
+                mem_bytes,
+            });
         }
     }
 
@@ -594,13 +770,13 @@ impl LsmEngine {
         checkpoint_lsn: u64,
     ) -> LsmManifest {
         if cf_id == 0 {
-            if !self.frozen_memtables.is_empty() {
-                self.frozen_memtables.pop_front();
+            if let Some(popped) = self.frozen_memtables.pop_front() {
+                self.frozen_mem_bytes = self.frozen_mem_bytes.saturating_sub(popped.mem_bytes);
             }
             self.scan_state = None;
         } else if let Some(cf) = self.extra_cf_memtables.get_mut(&cf_id) {
-            if !cf.frozen.is_empty() {
-                cf.frozen.pop_front();
+            if let Some(popped) = cf.frozen.pop_front() {
+                cf.frozen_mem_bytes = cf.frozen_mem_bytes.saturating_sub(popped.mem_bytes);
             }
             if cf.active.is_empty() && cf.frozen.is_empty() {
                 self.extra_cf_memtables.remove(&cf_id);
@@ -1396,11 +1572,14 @@ impl LsmEngine {
         if cf_id == 0 {
             self.active_memtable.clear();
             self.active_max_lsn = 0;
+            self.active_mem_bytes = 0;
             self.frozen_memtables.clear();
+            self.frozen_mem_bytes = 0;
             self.scan_state = None;
         } else {
             self.extra_cf_memtables.remove(&cf_id);
         }
+        self.pending_cf_drops.insert(cf_id);
         let removed = self.manifest.drop_cf(cf_id);
         for meta in &removed {
             if let Some(ref sc) = self.shared_block_cache {
@@ -1628,6 +1807,14 @@ fn lookup_in_sst(
 }
 
 #[inline]
+fn entry_mem_bytes(key_len: usize, entry: &ValueEntry) -> usize {
+    match entry {
+        ValueEntry::Put(val) => key_len.saturating_add(val.len()),
+        ValueEntry::Tombstone => key_len,
+    }
+}
+
+#[inline]
 fn entry_to_opt(entry: &ValueEntry) -> Option<Vec<u8>> {
     match entry {
         ValueEntry::Put(val) => Some(val.clone()),
@@ -1843,4 +2030,132 @@ fn estimate_key_span_waste(
     let full_span = (full_hi - full_lo) as f64;
     let live_span = (eff_hi - eff_lo) as f64;
     (1.0 - (live_span / full_span)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn memtable_bytes_tracked_incrementally() {
+        let mut engine = LsmEngine::new(LsmConfig::default());
+        assert_eq!(engine.memtable_bytes(0), 0);
+        assert_eq!(engine.memtable_bytes(7), 0);
+
+        engine.put(b"k1".to_vec(), b"value".to_vec(), 1);
+        assert_eq!(engine.memtable_bytes(0), 7);
+        assert_eq!(engine.active_memtable_bytes(0), 7);
+
+        // Overwrite shrinks bytes accurately.
+        engine.put(b"k1".to_vec(), b"v".to_vec(), 2);
+        assert_eq!(engine.memtable_bytes(0), 3);
+
+        // Delete replaces value bytes with tombstone (key bytes only).
+        engine.delete(b"k1".to_vec(), 3);
+        assert_eq!(engine.memtable_bytes(0), 2);
+
+        // Extra CF tracking is independent.
+        engine.put_cf(7, b"abc".to_vec(), b"12345".to_vec(), 4);
+        assert_eq!(engine.memtable_bytes(7), 8);
+        assert_eq!(engine.memtable_bytes(0), 2);
+
+        // Freeze preserves total memtable_bytes and zeroes active_memtable_bytes.
+        engine.freeze_memtable();
+        assert_eq!(engine.active_memtable_bytes(0), 0);
+        assert_eq!(engine.memtable_bytes(0), 2);
+        assert_eq!(engine.active_memtable_bytes(7), 0);
+        assert_eq!(engine.memtable_bytes(7), 8);
+
+        // Flush decrements frozen bytes.
+        let (meta, _bytes) = engine.build_l0_sst(10).unwrap();
+        engine.commit_flush(meta, 3);
+        assert_eq!(engine.memtable_bytes(0), 0);
+        assert_eq!(engine.memtable_bytes(7), 8);
+
+        // Drop clears extra CF bytes and records pending drop.
+        engine.drop_cf(7);
+        assert_eq!(engine.memtable_bytes(7), 0);
+        assert!(engine.pending_drops().contains(&7));
+    }
+
+    #[test]
+    fn replace_manifest_preserves_memtables_and_pending_drops() {
+        let mut engine = LsmEngine::new(LsmConfig::default());
+        // Seed CF 7 with an SST and drop it locally (uncommitted drop).
+        engine.put_cf(7, b"old".to_vec(), b"sst".to_vec(), 1);
+        engine.freeze_memtable_cf(7);
+        let (old_meta, _old_bytes) = engine.build_l0_sst_cf(7, 1, 0).unwrap();
+        let manifest_with_cf7 = engine.commit_flush_cf(7, old_meta, 1);
+        engine.drop_cf(7);
+        assert!(engine.pending_drops().contains(&7));
+
+        // Add live active & frozen data on CF 0 and CF 3.
+        engine.put(b"a".to_vec(), b"frozen-val".to_vec(), 2);
+        engine.freeze_memtable_cf(0);
+        engine.put(b"b".to_vec(), b"active-val".to_vec(), 3);
+        engine.put_cf(3, b"x".to_vec(), b"y".to_vec(), 4);
+
+        // Rebase onto a manifest that still has CF 7 and a new manifest_gen.
+        let mut rebased = manifest_with_cf7;
+        rebased.manifest_gen = 99;
+        engine.replace_manifest_preserve_memtables(rebased);
+
+        // Re-applying the pending drop of CF 7 bumps manifest_gen by 1.
+        assert_eq!(engine.manifest().manifest_gen, 100);
+        // Uncommitted drop of CF 7 must not be resurrected.
+        assert!(engine.manifest().cf_levels(7).is_none());
+        // Live memtables must remain readable.
+        assert_eq!(engine.get(b"a"), LsmGet::Hit(Some(b"frozen-val".to_vec())));
+        assert_eq!(engine.get(b"b"), LsmGet::Hit(Some(b"active-val".to_vec())));
+        assert_eq!(engine.get_cf(3, b"x"), LsmGet::Hit(Some(b"y".to_vec())));
+    }
+
+    #[test]
+    fn delete_cf_clears_pending_drop_and_preserves_tombstone_on_rebase() {
+        let mut engine = LsmEngine::new(LsmConfig::default());
+        // Seed CF 7 with a live key flushed to an SSTable.
+        engine.put_cf(7, b"k".to_vec(), b"v".to_vec(), 1);
+        engine.freeze_memtable_cf(7);
+        let (old_meta, _old_bytes) = engine.build_l0_sst_cf(7, 1, 0).unwrap();
+        let manifest_with_cf7 = engine.commit_flush_cf(7, old_meta, 1);
+
+        // Drop CF 7, then write a newer tombstone on CF 7.
+        engine.drop_cf(7);
+        assert!(engine.pending_drops().contains(&7));
+        engine.delete_cf(7, b"k".to_vec(), 2);
+        assert!(!engine.pending_drops().contains(&7));
+
+        // Rebasing onto the older manifest must preserve CF 7 and its newer tombstone.
+        let mut rebased = manifest_with_cf7;
+        rebased.manifest_gen = 50;
+        engine.replace_manifest_preserve_memtables(rebased);
+        assert_eq!(engine.manifest().manifest_gen, 50);
+        assert!(engine.manifest().cf_levels(7).is_some());
+        assert_eq!(engine.get_cf(7, b"k"), LsmGet::Hit(None));
+    }
+
+    #[test]
+    fn cursor_detects_repeated_need_block_cycle() {
+        let mut engine = LsmEngine::new(LsmConfig::default());
+        engine.put(b"k1".to_vec(), b"v1".to_vec(), 1);
+        engine.put(b"k2".to_vec(), b"v2".to_vec(), 2);
+        engine.freeze_memtable();
+        let (meta, sst_bytes) = engine.build_l0_sst(42).unwrap();
+        let (m_off, m_len) = meta.meta_region();
+        engine.commit_flush(meta.clone(), 2);
+        engine
+            .on_meta_loaded(meta.sst_id, &sst_bytes[m_off as usize..(m_off + m_len as u64) as usize])
+            .unwrap();
+
+        let mut cursor = engine.cursor();
+        let first = cursor.seek_ge(b"k1").unwrap();
+        assert!(matches!(first, CursorStep::NeedBlock { .. }), "{first:?}");
+
+        // Retrying without populating the block cache must fail with BlockCycle.
+        let second = cursor.seek_ge(b"k1");
+        assert!(
+            matches!(second, Err(LsmError::BlockCycle { sst_id, .. }) if sst_id == meta.sst_id),
+            "{second:?}"
+        );
+    }
 }

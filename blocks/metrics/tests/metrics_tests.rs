@@ -4,15 +4,19 @@ use std::sync::{Arc, Mutex};
 
 use morze_logging::{LogControl, LogFormat, LogLevel};
 use morze_metrics::{
-    bucket_for_us, LocalHistogram, MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig,
-    HISTOGRAM_BUCKETS, MAX_DEBUG_LOG_LIMIT,
+    bucket_for_us, GaugeAgg, GaugeDef, LocalHistogram, MetricDef, MetricsRegistry, MetricsServer,
+    MetricsServerConfig, HISTOGRAM_BUCKETS, MAX_DEBUG_LOG_LIMIT,
 };
 
 const COUNTERS: &[MetricDef] = &[
     MetricDef::new("ops_total", "Total operations."),
     MetricDef::new("errors_total", "Total errors."),
 ];
-const GAUGES: &[MetricDef] = &[MetricDef::new("inflight", "Current inflight ops.")];
+const GAUGES: &[GaugeDef] = &[GaugeDef::new(
+    "inflight",
+    "Current inflight ops.",
+    GaugeAgg::Sum,
+)];
 const HISTS: &[MetricDef] = &[MetricDef::new("op_latency_us", "Op latency in microseconds.")];
 
 fn http_request(addr: SocketAddr, req: &str) -> String {

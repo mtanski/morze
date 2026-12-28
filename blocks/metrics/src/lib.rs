@@ -213,34 +213,55 @@ impl LocalHistogram {
     }
 }
 
+/// Zero-cost typed index for a registered counter metric.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CounterId(pub usize);
+
+/// Zero-cost typed index for a registered gauge metric.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GaugeId(pub usize);
+
+/// Zero-cost typed index for a registered histogram metric.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HistogramId(pub usize);
+
 /// How a gauge is aggregated across lanes when `per_lane` is `false`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// There is intentionally no `Default` implementation so every gauge
+/// declaration chooses `Sum` or `Max` explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GaugeAgg {
-    #[default]
     Sum,
     Max,
 }
 
-/// Metadata definition for a counter, gauge, or histogram metric.
+/// Metadata definition for a counter or histogram metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetricDef {
+    pub name: &'static str,
+    pub help: &'static str,
+}
+
+impl MetricDef {
+    pub const fn new(name: &'static str, help: &'static str) -> Self {
+        Self { name, help }
+    }
+}
+
+/// Metadata definition for a gauge metric requiring an explicit [`GaugeAgg`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaugeDef {
     pub name: &'static str,
     pub help: &'static str,
     pub agg: GaugeAgg,
 }
 
-impl MetricDef {
-    pub const fn new(name: &'static str, help: &'static str) -> Self {
-        Self {
-            name,
-            help,
-            agg: GaugeAgg::Sum,
-        }
-    }
-
-    pub const fn with_agg(mut self, agg: GaugeAgg) -> Self {
-        self.agg = agg;
-        self
+impl GaugeDef {
+    pub const fn new(name: &'static str, help: &'static str, agg: GaugeAgg) -> Self {
+        Self { name, help, agg }
     }
 }
 
@@ -314,7 +335,7 @@ impl LaneMirror {
 pub struct MetricsRegistry {
     service_name: String,
     counter_defs: Box<[MetricDef]>,
-    gauge_defs: Box<[MetricDef]>,
+    gauge_defs: Box<[GaugeDef]>,
     histogram_defs: Box<[MetricDef]>,
     lanes: Box<[LaneSlot<LaneMirror>]>,
     ready: AtomicBool,
@@ -338,7 +359,7 @@ impl MetricsRegistry {
     pub fn new(
         service_name: impl Into<String>,
         counter_defs: &[MetricDef],
-        gauge_defs: &[MetricDef],
+        gauge_defs: &[GaugeDef],
         histogram_defs: &[MetricDef],
         num_lanes: usize,
     ) -> Self {
@@ -440,6 +461,36 @@ impl MetricsRegistry {
             .and_then(|l| l.0.counters.get(idx))
             .map(PaddedAtomicU64::load_relaxed)
             .unwrap_or(0)
+    }
+
+    /// Direct relaxed store into a lane counter mirror slot using a typed [`CounterId`].
+    #[inline]
+    pub fn store_counter_id(&self, lane_id: usize, id: CounterId, val: u64) {
+        self.store_counter(lane_id, id.0, val);
+    }
+
+    /// Direct relaxed atomic increment into a lane counter mirror slot using a typed [`CounterId`].
+    #[inline]
+    pub fn inc_counter_id_atomic(&self, lane_id: usize, id: CounterId) {
+        self.inc_counter_atomic(lane_id, id.0);
+    }
+
+    /// Direct relaxed store into a lane gauge mirror slot using a typed [`GaugeId`].
+    #[inline]
+    pub fn store_gauge_id(&self, lane_id: usize, id: GaugeId, val: u64) {
+        self.store_gauge(lane_id, id.0, val);
+    }
+
+    /// Load a single lane counter value using a typed [`CounterId`].
+    #[inline]
+    pub fn load_counter_id(&self, lane_id: usize, id: CounterId) -> u64 {
+        self.load_counter(lane_id, id.0)
+    }
+
+    /// Load a single lane gauge value using a typed [`GaugeId`].
+    #[inline]
+    pub fn load_gauge_id(&self, lane_id: usize, id: GaugeId) -> u64 {
+        self.load_gauge(lane_id, id.0)
     }
 
     /// Load a single lane gauge value from its shared mirror.
@@ -666,6 +717,47 @@ impl LaneMetricsWriter {
         self.histograms[idx].observe_sampled(us, sample_seq, sample_mask);
     }
 
+    #[inline]
+    pub fn inc_counter_id(&mut self, id: CounterId) {
+        self.inc_counter(id.0);
+    }
+
+    #[inline]
+    pub fn add_counter_id(&mut self, id: CounterId, delta: u64) {
+        self.add_counter(id.0, delta);
+    }
+
+    #[inline]
+    pub fn set_gauge_id(&mut self, id: GaugeId, val: u64) {
+        self.set_gauge(id.0, val);
+    }
+
+    #[inline]
+    pub fn inc_gauge_id(&mut self, id: GaugeId) {
+        self.inc_gauge(id.0);
+    }
+
+    #[inline]
+    pub fn dec_gauge_id(&mut self, id: GaugeId) {
+        self.dec_gauge(id.0);
+    }
+
+    #[inline]
+    pub fn observe_histogram_id_us(&mut self, id: HistogramId, us: u64) {
+        self.observe_histogram_us(id.0, us);
+    }
+
+    #[inline]
+    pub fn observe_histogram_id_sampled(
+        &mut self,
+        id: HistogramId,
+        us: u64,
+        sample_seq: u64,
+        sample_mask: u64,
+    ) {
+        self.observe_histogram_sampled(id.0, us, sample_seq, sample_mask);
+    }
+
     /// Publish all lane-local metrics into the shared mirror using store-only
     /// `Ordering::Relaxed` writes.
     #[inline]
@@ -696,6 +788,10 @@ pub struct MetricsServerConfig {
     pub log_control: Option<Arc<LogControl>>,
     pub debug_logs_fn: Option<DebugLogsFn>,
     pub debug_trace_fn: Option<DebugTraceFn>,
+    #[cfg(feature = "tls")]
+    pub tls_cert: Option<std::path::PathBuf>,
+    #[cfg(feature = "tls")]
+    pub tls_key: Option<std::path::PathBuf>,
 }
 
 impl MetricsServerConfig {
@@ -706,6 +802,10 @@ impl MetricsServerConfig {
             log_control: None,
             debug_logs_fn: None,
             debug_trace_fn: None,
+            #[cfg(feature = "tls")]
+            tls_cert: None,
+            #[cfg(feature = "tls")]
+            tls_key: None,
         }
     }
 }
@@ -738,6 +838,24 @@ impl MetricsServer {
         let http_cfg = HttpServerConfig {
             bind_addr: cfg.bind_addr,
             max_request_bytes: METRICS_MAX_REQUEST_BYTES,
+            #[cfg(feature = "tls")]
+            tls_config: match (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref()) {
+                (None, None) => None,
+                (Some(cert_path), Some(key_path)) => {
+                    let cert_pem = std::fs::read(cert_path)?;
+                    let key_pem = std::fs::read(key_path)?;
+                    let tls_cfg =
+                        morze_http::tls::build_server_config_pem(&cert_pem, &key_pem, None)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    Some(tls_cfg)
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "both tls_cert and tls_key must be provided together",
+                    ));
+                }
+            },
             ..HttpServerConfig::default()
         };
         let inner = HttpServer::start(http_cfg, handler)?;
@@ -777,6 +895,10 @@ fn route_request(
     let is_get_or_head = head.method == "GET" || head.method == "HEAD";
 
     match path {
+        "/" if is_get_or_head => {
+            const INDEX: &[u8] = b"/metrics\n/metrics/lanes\n/healthz\n/readyz\n/debug/trace\n/debug/logs\n/debug/log-level\n";
+            HttpResponseData::text(200, "OK", INDEX.to_vec())
+        }
         "/metrics" if is_get_or_head => {
             let per_lane = match query_param(query, "per_lane") {
                 Some(v) => parse_bool_flag(v),
@@ -915,25 +1037,28 @@ mod tests {
     #[test]
     fn local_primitives_and_flush() {
         const COUNTERS: &[MetricDef] = &[MetricDef::new("ops_total", "Total ops.")];
-        const GAUGES: &[MetricDef] = &[MetricDef::new("inflight", "Inflight ops.")];
+        const GAUGES: &[GaugeDef] = &[GaugeDef::new("inflight", "Inflight ops.", GaugeAgg::Sum)];
         const HISTS: &[MetricDef] = &[MetricDef::new("lat_us", "Latency us.")];
 
         let reg = Arc::new(MetricsRegistry::new("svc", COUNTERS, GAUGES, HISTS, 2));
         let mut w0 = reg.lane_writer(0);
         let mut w1 = reg.lane_writer(1);
 
-        w0.inc_counter(0);
-        w0.add_counter(0, 4);
-        w0.set_gauge(0, 3);
-        w0.inc_gauge(0);
-        w0.dec_gauge(0);
-        w0.observe_histogram_us(0, 10);
+        w0.inc_counter_id(CounterId(0));
+        w0.add_counter_id(CounterId(0), 4);
+        w0.set_gauge_id(GaugeId(0), 3);
+        w0.inc_gauge_id(GaugeId(0));
+        w0.dec_gauge_id(GaugeId(0));
+        w0.observe_histogram_id_us(HistogramId(0), 10);
         w0.flush_to_shared();
 
         w1.add_counter(0, 7);
         w1.set_gauge(0, 9);
         w1.observe_histogram_us(0, 100);
         w1.flush_to_shared();
+
+        assert_eq!(reg.load_counter_id(0, CounterId(0)), 5);
+        assert_eq!(reg.load_gauge_id(1, GaugeId(0)), 9);
 
         let agg = reg.render_prometheus(false);
         assert!(agg.contains("svc_ops_total 12\n"), "{agg}");
@@ -1039,11 +1164,34 @@ mod tests {
     }
 
     #[test]
+    fn root_endpoint_lists_all_routes() {
+        let reg = MetricsRegistry::new("svc", &[], &[], &[], 1);
+        let resp = route_request(&req_get("/"), &[], &reg, false, None, None, None);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, "text/plain; charset=utf-8");
+        let body = String::from_utf8(resp.body).unwrap();
+        for route in [
+            "/metrics",
+            "/metrics/lanes",
+            "/healthz",
+            "/readyz",
+            "/debug/trace",
+            "/debug/logs",
+            "/debug/log-level",
+        ] {
+            assert!(body.contains(route), "missing {route} in index:\n{body}");
+        }
+    }
+
+    #[test]
     fn gauge_aggregation_supports_sum_and_max() {
-        const GAUGES: &[MetricDef] = &[
-            MetricDef::new("in_flight", "Sum gauge across lanes."),
-            MetricDef::new("storage_pressure_pct", "Max gauge across lanes.")
-                .with_agg(GaugeAgg::Max),
+        const GAUGES: &[GaugeDef] = &[
+            GaugeDef::new("in_flight", "Sum gauge across lanes.", GaugeAgg::Sum),
+            GaugeDef::new(
+                "storage_pressure_pct",
+                "Max gauge across lanes.",
+                GaugeAgg::Max,
+            ),
         ];
         let reg = Arc::new(MetricsRegistry::new("snode", &[], GAUGES, &[], 3));
 

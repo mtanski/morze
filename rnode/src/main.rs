@@ -12,7 +12,9 @@ use cnode::wire::{Anchor, AnchorPeer};
 use cnode::{CnodeCommand, KvOp};
 use morze_cnode_client::CnodeClient;
 use morze_logging::{LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE};
-use morze_metrics::{MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig};
+use morze_metrics::{
+    GaugeAgg, GaugeDef, MetricDef, MetricsRegistry, MetricsServer, MetricsServerConfig,
+};
 use morze_snode_client::SnodeClient;
 use rnode::{
     gc_completed_jobs, worker_key, CnodeRepairCoord, RepairCoord, RepairWorker, SnodeRepairStore,
@@ -29,9 +31,9 @@ const COUNTER_DEFS: &[MetricDef] = &[
     MetricDef::new("jobs_completed_total", "Total repair jobs completed."),
     MetricDef::new("tick_errors_total", "Total repair worker tick errors."),
 ];
-const GAUGE_DEFS: &[MetricDef] = &[
-    MetricDef::new("ready", "Whether the rnode worker is ready (1 or 0)."),
-    MetricDef::new("uptime_s", "Worker uptime in seconds."),
+const GAUGE_DEFS: &[GaugeDef] = &[
+    GaugeDef::new("ready", "Whether the rnode worker is ready (1 or 0).", GaugeAgg::Max),
+    GaugeDef::new("uptime_s", "Worker uptime in seconds.", GaugeAgg::Max),
 ];
 const CTR_TICKS: usize = 0;
 const CTR_JOBS_COMPLETED: usize = 1;

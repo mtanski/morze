@@ -16,13 +16,29 @@ const READ_SCRATCH_SIZE: usize = 4096;
 const SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Configuration for the isolated blocking HTTP/1.1 server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpServerConfig {
     pub bind_addr: SocketAddr,
     pub max_request_bytes: usize,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
     pub max_conns: usize,
+    #[cfg(feature = "tls")]
+    pub tls_config: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl std::fmt::Debug for HttpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("HttpServerConfig");
+        ds.field("bind_addr", &self.bind_addr)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("max_conns", &self.max_conns);
+        #[cfg(feature = "tls")]
+        ds.field("tls_enabled", &self.tls_config.is_some());
+        ds.finish()
+    }
 }
 
 impl Default for HttpServerConfig {
@@ -33,6 +49,42 @@ impl Default for HttpServerConfig {
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             max_conns: 64,
+            #[cfg(feature = "tls")]
+            tls_config: None,
+        }
+    }
+}
+
+enum ConnStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.flush(),
         }
     }
 }
@@ -203,12 +255,31 @@ fn accept_loop(
                 let conn_shutdown = Arc::clone(&shutdown);
                 let max_req = cfg.max_request_bytes;
                 let read_timeout = cfg.read_timeout;
+                #[cfg(feature = "tls")]
+                let tls_config = cfg.tls_config.clone();
                 if let Ok(handle) = thread::Builder::new()
                     .name("morze-http-conn".to_string())
                     .spawn(move || {
                         let _guard = guard;
+                        let conn = {
+                            #[cfg(feature = "tls")]
+                            {
+                                if let Some(tcfg) = tls_config {
+                                    let Ok(sc) = rustls::ServerConnection::new(tcfg) else {
+                                        return;
+                                    };
+                                    ConnStream::Tls(Box::new(rustls::StreamOwned::new(sc, stream)))
+                                } else {
+                                    ConnStream::Plain(stream)
+                                }
+                            }
+                            #[cfg(not(feature = "tls"))]
+                            {
+                                ConnStream::Plain(stream)
+                            }
+                        };
                         handle_connection(
-                            stream,
+                            conn,
                             max_req,
                             read_timeout,
                             &conn_handler,
@@ -236,7 +307,7 @@ fn accept_loop(
     }
 }
 
-fn send_error(stream: &mut TcpStream, out: &mut Vec<u8>, status: u16, reason: &str, body: &[u8]) {
+fn send_error(stream: &mut ConnStream, out: &mut Vec<u8>, status: u16, reason: &str, body: &[u8]) {
     out.clear();
     if write_response(out, status, reason, "text/plain; charset=utf-8", body, false).is_ok() {
         let _ = stream.write_all(out);
@@ -253,7 +324,7 @@ enum PollRead {
 }
 
 fn read_with_shutdown(
-    stream: &mut TcpStream,
+    stream: &mut ConnStream,
     buf: &mut [u8],
     deadline: Instant,
     shutdown: &AtomicBool,
@@ -283,7 +354,7 @@ fn read_with_shutdown(
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    mut stream: ConnStream,
     max_request_bytes: usize,
     read_timeout: Duration,
     handler: &HttpHandler,

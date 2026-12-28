@@ -133,6 +133,65 @@ pub enum LogFormat {
     Json,
 }
 
+/// Fluent, zero-allocation builder for the structured fields of a [`LogEvent`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogFields<'a> {
+    pub req_id: u64,
+    pub shard_id: u64,
+    pub code: i64,
+    pub latency_us: u64,
+    pub msg: &'a [u8],
+}
+
+impl<'a> LogFields<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            req_id: 0,
+            shard_id: 0,
+            code: 0,
+            latency_us: 0,
+            msg: b"",
+        }
+    }
+
+    #[inline]
+    pub const fn req_id(mut self, req_id: u64) -> Self {
+        self.req_id = req_id;
+        self
+    }
+
+    #[inline]
+    pub const fn shard_id(mut self, shard_id: u64) -> Self {
+        self.shard_id = shard_id;
+        self
+    }
+
+    #[inline]
+    pub const fn code(mut self, code: i64) -> Self {
+        self.code = code;
+        self
+    }
+
+    #[inline]
+    pub const fn latency_us(mut self, latency_us: u64) -> Self {
+        self.latency_us = latency_us;
+        self
+    }
+
+    #[inline]
+    pub const fn msg(mut self, msg: &'a str) -> Self {
+        self.msg = msg.as_bytes();
+        self
+    }
+
+    #[inline]
+    pub const fn msg_bytes(mut self, msg: &'a [u8]) -> Self {
+        self.msg = msg;
+        self
+    }
+}
+
 /// Fixed-size, zero-allocation log event passed across lane SPSC rings.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +239,28 @@ impl LogEvent {
             msg_len: len as u8,
             msg: buf,
         }
+    }
+
+    /// Construct a new fixed-size event from a fluent [`LogFields`] builder.
+    #[inline]
+    pub fn from_fields(
+        ts_us: u64,
+        level: LogLevel,
+        lane_id: u16,
+        tag: u16,
+        fields: LogFields<'_>,
+    ) -> Self {
+        Self::new(
+            ts_us,
+            level,
+            lane_id,
+            tag,
+            fields.req_id,
+            fields.shard_id,
+            fields.code,
+            fields.latency_us,
+            fields.msg,
+        )
     }
 
     /// Return the populated message slice.
@@ -421,6 +502,49 @@ impl LaneLogger {
         if self.producer.push(ev).is_err() {
             self.dropped_local = self.dropped_local.saturating_add(1);
         }
+    }
+
+    /// Emit a structured log event built with [`LogFields`] if `level` is enabled.
+    #[inline]
+    pub fn log_fields(
+        &mut self,
+        ts_us: u64,
+        level: LogLevel,
+        tag: u16,
+        fields: LogFields<'_>,
+    ) {
+        if !self.enabled(level) {
+            return;
+        }
+        let ev = LogEvent::from_fields(ts_us, level, self.lane_id, tag, fields);
+        if self.producer.push(ev).is_err() {
+            self.dropped_local = self.dropped_local.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn error_fields(&mut self, ts_us: u64, tag: u16, fields: LogFields<'_>) {
+        self.log_fields(ts_us, LogLevel::Error, tag, fields);
+    }
+
+    #[inline]
+    pub fn warn_fields(&mut self, ts_us: u64, tag: u16, fields: LogFields<'_>) {
+        self.log_fields(ts_us, LogLevel::Warn, tag, fields);
+    }
+
+    #[inline]
+    pub fn info_fields(&mut self, ts_us: u64, tag: u16, fields: LogFields<'_>) {
+        self.log_fields(ts_us, LogLevel::Info, tag, fields);
+    }
+
+    #[inline]
+    pub fn debug_fields(&mut self, ts_us: u64, tag: u16, fields: LogFields<'_>) {
+        self.log_fields(ts_us, LogLevel::Debug, tag, fields);
+    }
+
+    #[inline]
+    pub fn trace_fields(&mut self, ts_us: u64, tag: u16, fields: LogFields<'_>) {
+        self.log_fields(ts_us, LogLevel::Trace, tag, fields);
     }
 
     /// Emit a pre-built [`LogEvent`] if its level is enabled.
@@ -930,5 +1054,36 @@ fn push_i64(out: &mut Vec<u8>, v: i64) {
         push_u64(out, v.unsigned_abs());
     } else {
         push_u64(out, v as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_fields_builder_matches_positional_event() {
+        let fields = LogFields::new()
+            .req_id(42)
+            .shard_id(7)
+            .code(-3)
+            .latency_us(125)
+            .msg("hello");
+        let built = LogEvent::from_fields(999, LogLevel::Warn, 2, TAG_RPC, fields);
+        let positional = LogEvent::new(999, LogLevel::Warn, 2, TAG_RPC, 42, 7, -3, 125, "hello");
+        assert_eq!(built, positional);
+    }
+
+    #[test]
+    fn log_fields_truncates_oversized_msg() {
+        let long = "x".repeat(LOG_MSG_CAP + 32);
+        let ev = LogEvent::from_fields(
+            1,
+            LogLevel::Info,
+            0,
+            TAG_SYSTEM,
+            LogFields::new().msg(&long),
+        );
+        assert_eq!(ev.msg_bytes().len(), LOG_MSG_CAP);
     }
 }

@@ -1733,7 +1733,7 @@
           "@@//blocks/logging/Cargo.toml": "19d94bfcf73a1e387b157dcd3a4f7bb2f8976eaa2e23aa5665157ab4300cb03c",
           "@@//blocks/lsm/Cargo.toml": "038eb692803695e7a2a7d7a00d656ca7f50502ff0de81a1230d520cc952d71d4",
           "@@//blocks/mdb/Cargo.toml": "197c24a455b6329b1021a729d690be3abbcd458d822b82c0536047467a90f0ef",
-          "@@//blocks/metrics/Cargo.toml": "e4d4e0392c4ea637ba7c131a0c9a5d5b53ed0621d647902d3a8df67ae2469b18",
+          "@@//blocks/metrics/Cargo.toml": "eda76931c602443c333fc5485f3c3526d7fe3b93e88b8bd2850455da4280f9dc",
           "@@//blocks/placement/Cargo.toml": "e92f5c32d57ddc8fcc14ce56c8de96e11e0459f8739e3229042f535b58257286",
           "@@//blocks/rdma/Cargo.toml": "92b350242d7ec8209c055872663cad4a48748f9fcf678596905d6f485a753a66",
           "@@//client/cnode/Cargo.toml": "2d7fe978c0f4a08420fff3813cae1b515ff3b3cf9e15ba97afcc4481e4fb1da9",
@@ -1754,7 +1754,7 @@
           "@@//reactor/Cargo.toml": "b841bc006bff96f7b9eba46448b8bb6021f46f051254b08f90503ed708c5182e",
           "@@//rnode/Cargo.toml": "f685232bef37b9cbd1e51eba24bef5bb75fdd4f2c4490021471151292583b503",
           "@@//shinkansen/Cargo.toml": "ee394e912290167a70d0700e512821a9bc415cfe8fd052bf36ab645306af19ff",
-          "@@//snode/Cargo.toml": "e4c2a46525db6ea19a975d7cde0f8e88f612a66f7d1bb02931b7f4db2ebd57a3"
+          "@@//snode/Cargo.toml": "85c20638837be06e73f29675d45173b239413ef2df7e37bafc87397a422f941d"
         },
         "recordedDirentsInputs": {},
         "envVariables": {

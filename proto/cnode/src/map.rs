@@ -438,6 +438,26 @@ impl ClusterMap {
         }
     }
 
+    /// Encode this `ClusterMap` into self-contained Cap'n Proto bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        self.to_capnp()
+    }
+
+    /// Decode a `ClusterMap` from self-contained Cap'n Proto bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MapError> {
+        Self::from_capnp(bytes)
+    }
+
+    /// Serialize this `ClusterMap` to JSON for CLI/debug output.
+    pub fn to_json(&self) -> Result<String, MapError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Deserialize a `ClusterMap` from JSON for CLI/config input.
+    pub fn from_json(s: &str) -> Result<Self, MapError> {
+        Ok(serde_json::from_str(s)?)
+    }
+
     pub fn apply(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, MapError> {
         let mut state = crate::state::CnodeState::from_map(std::mem::replace(self, Self::new(0)));
         let res = state.apply(cmd);
@@ -705,5 +725,27 @@ mod tests {
         let legacy: DeviceRecord = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.rdma, None);
         assert_eq!(legacy.device_id, 42);
+    }
+
+    #[test]
+    fn cluster_map_binary_encode_decode_and_rejects_corrupt() {
+        let mut map = ClusterMap::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        map.apply(CnodeCommand::RegisterNode {
+            node_id: 1,
+            addr: "127.0.0.1:7000".to_string(),
+            failure_domain: FailureDomain(vec![("rack".to_string(), "r1".to_string())]),
+            devices: vec![sample_device(10)],
+            lease_until_ms: 9000,
+        })
+        .unwrap();
+        let bytes = map.encode();
+        let decoded = ClusterMap::decode(&bytes).unwrap();
+        assert_eq!(decoded, map);
+
+        let json = map.to_json().unwrap();
+        assert_eq!(ClusterMap::from_json(&json).unwrap(), map);
+
+        assert!(ClusterMap::decode(&[]).is_err());
+        assert!(ClusterMap::decode(b"not-a-cluster-map").is_err());
     }
 }

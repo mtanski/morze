@@ -28,6 +28,7 @@ tikv-jemallocator = "0.6"
 [features]
 default = []
 rdma = ["dep:morze-rdma"]
+http-tls = ["morze-metrics/tls"]
 
 [dev-dependencies]
 # The lane-ring unit test pushes a probe SQE; io-uring is already

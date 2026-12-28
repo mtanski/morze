@@ -22,6 +22,10 @@ pub const DOMAIN_DEVICE: u16 = 0x4456;
 /// SQE it submits through a lane ring).
 pub const DOMAIN_TCP: u16 = 0x5443;
 
+/// "WK": the lane wakeup doorbell domain (`LaneWaker` stamps this
+/// into `PollAdd` SQEs for its `eventfd`).
+pub const DOMAIN_WAKE: u16 = 0x574B;
+
 /// Stamp `domain` into the TOP 16 bits of a `user_data` value: the
 /// low 48 bits stay the domain's own token space.
 #[inline]

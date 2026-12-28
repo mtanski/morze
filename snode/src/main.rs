@@ -226,6 +226,16 @@ struct Cli {
     /// Optional log file path (defaults to stderr).
     #[arg(long)]
     log_file: Option<PathBuf>,
+
+    /// Optional PEM certificate chain for HTTPS observability endpoint (requires --features http-tls).
+    #[cfg(feature = "http-tls")]
+    #[arg(long)]
+    http_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key for HTTPS observability endpoint (requires --features http-tls).
+    #[cfg(feature = "http-tls")]
+    #[arg(long)]
+    http_tls_key: Option<PathBuf>,
 }
 
 struct Observability {
@@ -248,6 +258,8 @@ impl Observability {
         num_lanes: usize,
         node_id: u64,
         trace_enabled: bool,
+        #[cfg(feature = "http-tls")] http_tls_cert: Option<PathBuf>,
+        #[cfg(feature = "http-tls")] http_tls_key: Option<PathBuf>,
     ) -> Result<Self, String> {
         let lane_count = num_lanes.max(1);
         let parsed_level = LogLevel::parse_level(log_level).ok_or_else(|| {
@@ -294,6 +306,11 @@ impl Observability {
             let rings_for_dump = trace_rings.clone();
             let mut mcfg = MetricsServerConfig::new(mbind);
             mcfg.default_per_lane = metrics_per_lane;
+            #[cfg(feature = "http-tls")]
+            {
+                mcfg.tls_cert = http_tls_cert;
+                mcfg.tls_key = http_tls_key;
+            }
             mcfg.log_control = Some(logger.control());
             mcfg.debug_logs_fn = Some(Arc::new(move |limit: usize, format: LogFormat| {
                 log_for_dump.dump_flight_recorder(limit, format)
@@ -1173,6 +1190,10 @@ fn main() {
         obs_num_lanes,
         cli.node_id,
         cli.trace,
+        #[cfg(feature = "http-tls")]
+        cli.http_tls_cert.clone(),
+        #[cfg(feature = "http-tls")]
+        cli.http_tls_key.clone(),
     ) {
         Ok(o) => o,
         Err(e) => {

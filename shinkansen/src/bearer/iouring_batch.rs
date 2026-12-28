@@ -212,6 +212,49 @@ fn publish(arena: &BufArena, buf_len: usize, bid: u16, tail: u16, ring_entries: 
     unsafe { io_uring::types::BufRingEntry::publish_tail(entries, tail.wrapping_add(1)) };
 }
 
+/// State machine for the multishot `RecvMsgMulti` SQE on the lane ring.
+///
+/// Transitions:
+/// - `Idle` -> `QueuedInSq`: `RecvMsgMulti` SQE pushed onto the SQ.
+/// - `QueuedInSq` -> `Armed`: `submit_at(ARM_MULTISHOT)` succeeded (or SQ drained).
+/// - `Armed` -> `Idle`: multishot completion arrived without `MORE` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultishotState {
+    Idle,
+    QueuedInSq,
+    Armed,
+}
+
+impl MultishotState {
+    #[inline]
+    const fn needs_arm(self) -> bool {
+        !matches!(self, Self::Armed)
+    }
+
+    #[inline]
+    const fn is_queued(self) -> bool {
+        matches!(self, Self::QueuedInSq)
+    }
+
+    #[inline]
+    const fn on_push_ok(self) -> Self {
+        let _ = self;
+        Self::QueuedInSq
+    }
+
+    #[inline]
+    const fn on_submit_ok(self) -> Self {
+        let _ = self;
+        Self::Armed
+    }
+
+    #[inline]
+    const fn on_stopped(self) -> Self {
+        let _ = self;
+        Self::Idle
+    }
+}
+
 pub struct BatchIoUring {
     /// The lane's shared ring (`laneio::Ring`): this bearer is its
     /// network domain and no longer owns a private io_uring. The
@@ -285,17 +328,11 @@ pub struct BatchIoUring {
     /// the read-back.
     sq_entries: u32,
     cq_entries: u32,
-    /// The multishot has not been armed yet, or it stopped and no
-    /// re-arm has succeeded since; the next poll_recv arms it as that
-    /// poll's FIRST action. Set at bind: the ARM belongs to the owning
-    /// thread -- the lane calls `arm_receive_on_owner` at the hand-off,
-    /// a bare bearer's first poll covers it (see the tail of
-    /// `bind_with_sizing`).
-    needs_rearm: bool,
-    /// True after `arm_multishot_inner` has pushed a `RecvMsgMulti`
-    /// SQE onto the ring and before `submit_at` succeeds, preventing
-    /// duplicate multishot SQEs when a transient submit error retries.
-    rearm_queued: bool,
+    /// State of the multishot `RecvMsgMulti` SQE: `Idle` before initial
+    /// arm or after a `!MORE` stop completion, `QueuedInSq` after pushing
+    /// the SQE onto the SQ but before `submit_at` succeeds, and `Armed`
+    /// once submitted to the kernel.
+    multishot_state: MultishotState,
     /// TX scratch: `tx_slots` entries, each holding one SendMsg's
     /// msghdr, up to TX_IOVS iovecs, the destination and the
     /// UDP_SEGMENT cmsg at STABLE addresses. The kernel reads these
@@ -945,8 +982,7 @@ impl BatchIoUring {
             tx_slots,
             sq_entries,
             cq_entries,
-            needs_rearm: false,
-            rearm_queued: false,
+            multishot_state: MultishotState::Idle,
             tx: std::mem::ManuallyDrop::new(
                 (0..tx_slots)
                     .map(|_| TxSlot {
@@ -1012,7 +1048,7 @@ impl BatchIoUring {
         // REVIEW.md R5). Bind performs NO ring enter (bind may run on
         // any thread); the owner pays ONE arm submit at ownership,
         // before it can serve or sleep on any datagram.
-        bearer.needs_rearm = true;
+        bearer.multishot_state = MultishotState::Idle;
         Ok(bearer)
     }
 
@@ -1205,13 +1241,12 @@ impl BatchIoUring {
     }
 
     fn arm_multishot_inner(&mut self) -> io::Result<()> {
-        if self.rearm_queued && self.ring.sq_len() == 0 {
-            self.rearm_queued = false;
-            self.needs_rearm = false;
+        if self.multishot_state.is_queued() && self.ring.sq_len() == 0 {
+            self.multishot_state = self.multishot_state.on_submit_ok();
             self.tx_unsent = 0;
             return Ok(());
         }
-        if !self.rearm_queued {
+        if !self.multishot_state.is_queued() {
             let entry = io_uring::opcode::RecvMsgMulti::new(
                 self.fd,
                 self.recv_msghdr.as_ref() as *const libc::msghdr,
@@ -1228,14 +1263,13 @@ impl BatchIoUring {
                     "submission queue full",
                 ));
             }
-            self.rearm_queued = true;
+            self.multishot_state = self.multishot_state.on_push_ok();
         }
-        // The SQE is now queued in the ring: clear `rearm_queued` and
-        // `needs_rearm` only after submit succeeds so a failed submit
-        // retries the submit without pushing a duplicate SQE (R38).
+        // The SQE is now queued in the ring: transition to `Armed` only
+        // after submit succeeds so a failed submit retries without pushing
+        // a duplicate SQE (R38).
         self.ring.submit_at(enters::ARM_MULTISHOT)?;
-        self.rearm_queued = false;
-        self.needs_rearm = false;
+        self.multishot_state = self.multishot_state.on_submit_ok();
         self.tx_unsent = 0;
         Ok(())
     }
@@ -1255,9 +1289,8 @@ impl BatchIoUring {
     /// arm failure (SQ full) leaves `needs_rearm` set and the
     /// owner's next poll retries.
     pub fn arm_receive_on_owner(&mut self) -> io::Result<()> {
-        if self.needs_rearm {
+        if self.multishot_state.needs_arm() {
             self.arm_multishot()?;
-            self.needs_rearm = false;
         }
         Ok(())
     }
@@ -1612,14 +1645,12 @@ impl BatchIoUring {
                 .fetch_add(n_cqes, Ordering::Relaxed);
         }
         if stopped {
-            if self.rearm_queued && self.ring.sq_len() == 0 {
-                self.rearm_queued = false;
+            if !self.multishot_state.is_queued() || self.ring.sq_len() == 0 {
+                // Transition first: if the arm fails, the next poll_recv
+                // retries instead of leaving RX dead.
+                self.multishot_state = self.multishot_state.on_stopped();
             }
-            // Flag first: if the arm fails, the next poll_recv
-            // retries instead of leaving RX dead.
-            self.needs_rearm = true;
             self.arm_multishot()?;
-            self.needs_rearm = false;
         }
         Ok(())
     }
@@ -1636,9 +1667,8 @@ impl BatchIoUring {
         // thread, and nothing is served (or slept on) while the
         // socket has no receive armed. On a failure the flag stays
         // set and the next poll retries.
-        if self.needs_rearm {
+        if self.multishot_state.needs_arm() {
             self.arm_multishot()?;
-            self.needs_rearm = false;
         }
         // Skip the completion scan while `ready` has backlog (the
         // drain-loop steady state), but ALWAYS drain the recycle
@@ -1686,9 +1716,8 @@ impl BatchIoUring {
         // An arm still due runs FIRST, as this poll's very first
         // action (same contract as `poll_recv` above): one enter at
         // the arm site, before any reap or handout this round.
-        if self.needs_rearm {
+        if self.multishot_state.needs_arm() {
             self.arm_multishot()?;
-            self.needs_rearm = false;
         }
         // Same discipline as poll_recv: always drain recycle (ring
         // liveness), scan completions only when `ready` runs dry --
@@ -2265,7 +2294,7 @@ impl Drop for BatchIoUring {
         // Stop the multishot receive and any in-flight TX SQEs before the
         // arena, recv_msghdr, or TX slots go away.
         let mut cancel_expected = 0usize;
-        let mut rx_done = self.needs_rearm;
+        let mut rx_done = matches!(self.multishot_state, MultishotState::Idle);
         if !rx_done {
             let rx_cancel = io_uring::opcode::AsyncCancel2::new(
                 io_uring::types::CancelBuilder::user_data(self.recv_user_data),
@@ -3505,5 +3534,27 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(bearer.tx_unsent, 0);
+    }
+
+    #[test]
+    fn multishot_state_transitions_preserve_queued_invariant() {
+        let s = MultishotState::Idle;
+        assert!(s.needs_arm());
+        assert!(!s.is_queued());
+
+        let s = s.on_push_ok();
+        assert_eq!(s, MultishotState::QueuedInSq);
+        assert!(s.needs_arm());
+        assert!(s.is_queued());
+
+        let s = s.on_submit_ok();
+        assert_eq!(s, MultishotState::Armed);
+        assert!(!s.needs_arm());
+        assert!(!s.is_queued());
+
+        let s = s.on_stopped();
+        assert_eq!(s, MultishotState::Idle);
+        assert!(s.needs_arm());
+        assert!(!s.is_queued());
     }
 }

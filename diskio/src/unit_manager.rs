@@ -375,10 +375,26 @@ impl FreeUnitPool {
 /// Handle to the running background `UnitManager` thread.
 pub struct UnitManagerHandle {
     stop: Arc<AtomicBool>,
+    wakers: Arc<Vec<std::sync::OnceLock<Arc<laneio::LaneWaker>>>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl UnitManagerHandle {
+    /// Register a per-lane [`laneio::LaneWaker`] doorbell so the background
+    /// `UnitManager` thread wakes `lane` immediately when pushing grants or
+    /// reclaim requests (Dekker sleeping-flag check, zero mutex on hot path).
+    pub fn set_lane_waker(&self, lane: usize, waker: Arc<laneio::LaneWaker>) -> bool {
+        let Some(slot) = self.wakers.get(lane) else {
+            return false;
+        };
+        slot.set(waker).is_ok()
+    }
+
+    /// Retrieve the registered [`laneio::LaneWaker`] for `lane`, if set.
+    pub fn lane_waker(&self, lane: usize) -> Option<Arc<laneio::LaneWaker>> {
+        self.wakers.get(lane).and_then(|s| s.get().cloned())
+    }
+
     /// Spawn the background `UnitManager` thread and return one
     /// `LaneUnitCache` per lane.
     pub fn spawn(
@@ -388,6 +404,12 @@ impl UnitManagerHandle {
     ) -> (Self, Vec<LaneUnitCache>) {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let wakers: Arc<Vec<std::sync::OnceLock<Arc<laneio::LaneWaker>>>> = Arc::new(
+            (0..cfg.lane_count)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        );
+        let wakers_bg = Arc::clone(&wakers);
 
         let mut pool = FreeUnitPool::new(cfg.unit_count, pre_used);
         let mut mgr_channels = Vec::with_capacity(cfg.lane_count);
@@ -451,13 +473,22 @@ impl UnitManagerHandle {
                                     reclaim_sent[lane_idx] = false;
                                     let granted = pool.alloc_batch(want);
                                     if !granted.is_empty() {
-                                        if let Err(rtrb::PushError::Full(MgrToLane::Grant {
-                                            units,
-                                        })) = ch.tx.push(MgrToLane::Grant { units: granted })
-                                        {
-                                            for unit in units {
-                                                pool.mark_free(unit);
+                                        match ch.tx.push(MgrToLane::Grant { units: granted }) {
+                                            Ok(()) => {
+                                                if let Some(w) =
+                                                    wakers_bg.get(lane_idx).and_then(|s| s.get())
+                                                {
+                                                    w.wake();
+                                                }
                                             }
+                                            Err(rtrb::PushError::Full(MgrToLane::Grant {
+                                                units,
+                                            })) => {
+                                                for unit in units {
+                                                    pool.mark_free(unit);
+                                                }
+                                            }
+                                            Err(rtrb::PushError::Full(_)) => unreachable!(),
                                         }
                                     } else if lane_count > 1 && pending_releases.is_empty() {
                                         starved_lanes.push(lane_idx);
@@ -476,6 +507,9 @@ impl UnitManagerHandle {
                                 && ch.tx.push(MgrToLane::Reclaim { want: 1 }).is_ok()
                             {
                                 reclaim_sent[lane_idx] = true;
+                                if let Some(w) = wakers_bg.get(lane_idx).and_then(|s| s.get()) {
+                                    w.wake();
+                                }
                             }
                         }
                     }
@@ -533,6 +567,7 @@ impl UnitManagerHandle {
         (
             Self {
                 stop,
+                wakers,
                 join: Some(join),
             },
             lane_caches,
@@ -649,5 +684,45 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = prepare_blk_zone_range(4096, 513).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unit_manager_wakes_sleeping_lane_on_grant() {
+        let cfg = UnitManagerConfig {
+            lane_count: 1,
+            unit_count: 4,
+            alloc_unit_bytes: 4096,
+            data_offset: 8192,
+            standby_target: 1,
+            ring_capacity: 16,
+        };
+        let (mgr, mut caches) = UnitManagerHandle::spawn(
+            cfg,
+            Box::new(MockDiscarder {
+                discarded: Arc::new(Mutex::new(Vec::new())),
+            }),
+            &[],
+        );
+        let waker = Arc::new(laneio::LaneWaker::new().expect("eventfd"));
+        assert!(mgr.set_lane_waker(0, Arc::clone(&waker)));
+        assert!(mgr.lane_waker(0).is_some());
+        assert!(mgr.lane_waker(1).is_none());
+
+        // Put the lane in sleeping state before requesting refill.
+        waker.enter_sleep();
+        let cache = &mut caches[0];
+        assert!(cache.request_refill(1));
+
+        let mut woke = false;
+        for _ in 0..200 {
+            if waker.drain() > 0 {
+                woke = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        waker.exit_sleep();
+        assert!(woke, "UnitManager must wake sleeping lane on Grant");
+        mgr.shutdown();
     }
 }
