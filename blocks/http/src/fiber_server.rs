@@ -1,19 +1,30 @@
 //! Per-lane `io_uring` TCP + [`GenericFiber`] HTTP/1.1 server driver.
 //!
-//! Shares the exact same sans-IO parser/formatter core
+//! Built on [`laneio::stream::TcpStreamDriver`] and [`laneio::stream::FiberTcpStream`],
+//! sharing the exact same sans-IO parser/formatter core
 //! ([`parse_request_head_from`], [`ContentLengthDecoder`], [`ChunkedDecoder`],
 //! [`write_response`], [`write_response_head`]) as [`crate::server::HttpServer`],
 //! while running one stackful coroutine per connection on a single lane thread
 //! with zero mutexes or cross-thread atomics.
+//!
+//! Callers can either:
+//! - run [`FiberHttpServer`] standalone (`bind` / `from_listener`),
+//! - share one [`TcpStreamDriver`] across multiple listeners and clients via
+//!   [`FiberHttpServer::with_external_driver`] + [`FiberHttpServer::dispatch_events`], or
+//! - embed [`serve_http_conn`] directly inside a custom multi-domain fiber whose
+//!   handler suspends on database/storage ops without blocking the lane thread.
 
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
-use laneio::tcp::{TcpCompletion, TcpSource};
-use reactor::{GenericFiber, GenericFiberApi, GenericFiberStatus};
+use laneio::stream::{
+    ConnConfig, DrainReport, FiberTcpStream, ListenerConfig, TcpEvent, TcpFiberTable,
+    TcpListenerId, TcpOwnerTag, TcpStreamDriver, TcpStreamOp,
+};
+use laneio::tcp::TcpSource;
+use reactor::{GenericFiber, GenericFiberApi};
 
 use crate::server::HttpResponseData;
 use crate::{
@@ -24,7 +35,8 @@ use crate::{
 
 const READ_SCRATCH_SIZE: usize = 4096;
 const CHUNK_WRITE_SIZE: usize = 16 * 1024;
-const ACCEPT_TOKEN: u64 = 0;
+/// Default [`TcpOwnerTag`] used by standalone [`FiberHttpServer`] instances.
+pub const HTTP_OWNER_TAG: TcpOwnerTag = TcpOwnerTag(0x4854_5450);
 
 /// Configuration for [`FiberHttpServer`].
 #[derive(Debug, Clone, Copy)]
@@ -42,17 +54,11 @@ impl Default for FiberHttpConfig {
     }
 }
 
-/// Operation yielded by a connection fiber to the lane [`TcpSource`] driver.
+/// Operation yielded by an HTTP connection fiber.
 ///
-/// The raw pointers refer to stack buffers living inside the suspended fiber's
-/// stack frame and remain valid and unmoved until the driver resumes the fiber
-/// with the completion result (`i32` byte count or negative errno).
-#[derive(Debug, Clone, Copy)]
-pub enum HttpConnOp {
-    Recv { ptr: *mut u8, len: u32 },
-    Send { ptr: *const u8, len: u32 },
-    Close,
-}
+/// Alias for [`laneio::stream::TcpStreamOp`] so callers and tests remain
+/// source-compatible while sharing the single `laneio::stream` driver contract.
+pub type HttpConnOp = TcpStreamOp;
 
 /// Connection fiber handle wrapping [`GenericFiber`].
 pub type HttpConnFiber = GenericFiber<HttpConnOp, i32, ()>;
@@ -65,52 +71,92 @@ pub type FiberHttpHandler = Rc<dyn Fn(&HttpRequestHead, &[u8]) -> HttpResponseDa
 /// socket using the shared sans-IO parser/formatter core.
 pub fn spawn_http_conn_fiber(cfg: FiberHttpConfig, handler: FiberHttpHandler) -> HttpConnFiber {
     GenericFiber::spawn(move |api: &mut GenericFiberApi<'_, HttpConnOp, i32>| {
-        run_http_conn(api, cfg.max_request_bytes, &handler);
+        serve_http_conn(
+            api,
+            cfg.max_request_bytes,
+            std::convert::identity,
+            std::convert::identity,
+            |_api, head, body| handler(head, body),
+        );
     })
 }
 
-fn send_all(api: &mut GenericFiberApi<'_, HttpConnOp, i32>, mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        let len = data.len().min(u32::MAX as usize) as u32;
-        let rc = api.yield_op(HttpConnOp::Send {
-            ptr: data.as_ptr(),
-            len,
-        });
-        if rc <= 0 {
-            return false;
-        }
-        let sent = (rc as usize).min(data.len());
-        data = &data[sent..];
-    }
-    true
-}
-
-fn send_error(
-    api: &mut GenericFiberApi<'_, HttpConnOp, i32>,
+fn send_error<Op, Res, WrapOp, UnwrapRes>(
+    api: &mut GenericFiberApi<'_, Op, Res>,
+    wrap_op: &mut WrapOp,
+    unwrap_res: &mut UnwrapRes,
     out: &mut Vec<u8>,
     status: u16,
     reason: &str,
     body: &[u8],
-) {
+) where
+    WrapOp: FnMut(TcpStreamOp) -> Op,
+    UnwrapRes: FnMut(Res) -> i32,
+{
     out.clear();
     if write_response(out, status, reason, "text/plain; charset=utf-8", body, false).is_ok() {
-        let _ = send_all(api, out);
+        let mut stream = FiberTcpStream::new(api, wrap_op, unwrap_res);
+        let _ = stream.write_all(out);
     }
 }
 
-fn recv_into(api: &mut GenericFiberApi<'_, HttpConnOp, i32>, buf: &mut [u8]) -> i32 {
-    let len = buf.len().min(u32::MAX as usize) as u32;
-    api.yield_op(HttpConnOp::Recv {
-        ptr: buf.as_mut_ptr(),
-        len,
-    })
+fn read_chunk<Op, Res, WrapOp, UnwrapRes>(
+    api: &mut GenericFiberApi<'_, Op, Res>,
+    wrap_op: &mut WrapOp,
+    unwrap_res: &mut UnwrapRes,
+    buf: &mut [u8],
+) -> io::Result<usize>
+where
+    WrapOp: FnMut(TcpStreamOp) -> Op,
+    UnwrapRes: FnMut(Res) -> i32,
+{
+    let mut stream = FiberTcpStream::new(api, wrap_op, unwrap_res);
+    stream.read(buf)
 }
 
-fn run_http_conn(
-    api: &mut GenericFiberApi<'_, HttpConnOp, i32>,
+fn write_all_checked<Op, Res, WrapOp, UnwrapRes>(
+    api: &mut GenericFiberApi<'_, Op, Res>,
+    wrap_op: &mut WrapOp,
+    unwrap_res: &mut UnwrapRes,
+    data: &[u8],
+) -> bool
+where
+    WrapOp: FnMut(TcpStreamOp) -> Op,
+    UnwrapRes: FnMut(Res) -> i32,
+{
+    let mut stream = FiberTcpStream::new(api, wrap_op, unwrap_res);
+    stream.write_all(data).is_ok()
+}
+
+fn close_stream<Op, Res, WrapOp, UnwrapRes>(
+    api: &mut GenericFiberApi<'_, Op, Res>,
+    wrap_op: &mut WrapOp,
+    unwrap_res: &mut UnwrapRes,
+) where
+    WrapOp: FnMut(TcpStreamOp) -> Op,
+    UnwrapRes: FnMut(Res) -> i32,
+{
+    let mut stream = FiberTcpStream::new(api, wrap_op, unwrap_res);
+    stream.close();
+}
+
+/// Drive an HTTP/1.1 keep-alive connection loop on any [`GenericFiberApi`]
+/// whose op/result types carry [`TcpStreamOp`] and raw `i32` completions.
+///
+/// Because `handler` receives `&mut GenericFiberApi<'_, Op, Res>`, it may
+/// suspend the fiber on database, storage, or RPC operations without blocking
+/// the lane thread.
+pub fn serve_http_conn<Op, Res, WrapOp, UnwrapRes, H>(
+    api: &mut GenericFiberApi<'_, Op, Res>,
     max_request_bytes: usize,
-    handler: &FiberHttpHandler,
-) {
+    mut wrap_op: WrapOp,
+    mut unwrap_res: UnwrapRes,
+    mut handler: H,
+) where
+    WrapOp: FnMut(TcpStreamOp) -> Op,
+    UnwrapRes: FnMut(Res) -> i32,
+    H: FnMut(&mut GenericFiberApi<'_, Op, Res>, &HttpRequestHead, &[u8]) -> HttpResponseData,
+{
     let mut read_buf = Vec::with_capacity(READ_SCRATCH_SIZE);
     let mut body_buf = Vec::new();
     let mut write_buf = Vec::with_capacity(512);
@@ -124,45 +170,66 @@ fn run_http_conn(
                 Ok(Some(parsed)) => break parsed,
                 Ok(None) => {
                     if read_buf.len() >= MAX_HEADER_BYTES {
-                        send_error(api, &mut write_buf, 400, "Bad Request", b"header too large\n");
-                        let _ = api.yield_op(HttpConnOp::Close);
+                        send_error(
+                            api,
+                            &mut wrap_op,
+                            &mut unwrap_res,
+                            &mut write_buf,
+                            400,
+                            "Bad Request",
+                            b"header too large\n",
+                        );
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
                         return;
                     }
                     let max_read = (MAX_HEADER_BYTES - read_buf.len()).min(scratch.len());
-                    let n = recv_into(api, &mut scratch[..max_read]);
-                    if n > 0 {
-                        read_buf.extend_from_slice(&scratch[..n as usize]);
-                    } else if n == 0 {
-                        if !read_buf.is_empty() {
-                            send_error(
-                                api,
-                                &mut write_buf,
-                                400,
-                                "Bad Request",
-                                b"truncated request\n",
-                            );
+                    match read_chunk(api, &mut wrap_op, &mut unwrap_res, &mut scratch[..max_read]) {
+                        Ok(n) if n > 0 => read_buf.extend_from_slice(&scratch[..n]),
+                        Ok(_) => {
+                            if !read_buf.is_empty() {
+                                send_error(
+                                    api,
+                                    &mut wrap_op,
+                                    &mut unwrap_res,
+                                    &mut write_buf,
+                                    400,
+                                    "Bad Request",
+                                    b"truncated request\n",
+                                );
+                            }
+                            close_stream(api, &mut wrap_op, &mut unwrap_res);
+                            return;
                         }
-                        let _ = api.yield_op(HttpConnOp::Close);
-                        return;
-                    } else {
-                        let _ = api.yield_op(HttpConnOp::Close);
-                        return;
+                        Err(_) => {
+                            close_stream(api, &mut wrap_op, &mut unwrap_res);
+                            return;
+                        }
                     }
                 }
                 Err(HttpError::HeaderTooLarge) => {
-                    send_error(api, &mut write_buf, 400, "Bad Request", b"header too large\n");
-                    let _ = api.yield_op(HttpConnOp::Close);
+                    send_error(
+                        api,
+                        &mut wrap_op,
+                        &mut unwrap_res,
+                        &mut write_buf,
+                        400,
+                        "Bad Request",
+                        b"header too large\n",
+                    );
+                    close_stream(api, &mut wrap_op, &mut unwrap_res);
                     return;
                 }
                 Err(_) => {
                     send_error(
                         api,
+                        &mut wrap_op,
+                        &mut unwrap_res,
                         &mut write_buf,
                         400,
                         "Bad Request",
                         b"malformed request\n",
                     );
-                    let _ = api.yield_op(HttpConnOp::Close);
+                    close_stream(api, &mut wrap_op, &mut unwrap_res);
                     return;
                 }
             }
@@ -175,12 +242,14 @@ fn run_http_conn(
             if cl > max_request_bytes as u64 {
                 send_error(
                     api,
+                    &mut wrap_op,
+                    &mut unwrap_res,
                     &mut write_buf,
                     413,
                     "Payload Too Large",
                     b"request body too large\n",
                 );
-                let _ = api.yield_op(HttpConnOp::Close);
+                close_stream(api, &mut wrap_op, &mut unwrap_res);
                 return;
             }
         }
@@ -188,8 +257,8 @@ fn run_http_conn(
         if head.expect_100_continue && (head.content_length.unwrap_or(0) > 0 || head.chunked) {
             write_buf.clear();
             write_100_continue(&mut write_buf);
-            if !send_all(api, &write_buf) {
-                let _ = api.yield_op(HttpConnOp::Close);
+            if !write_all_checked(api, &mut wrap_op, &mut unwrap_res, &write_buf) {
+                close_stream(api, &mut wrap_op, &mut unwrap_res);
                 return;
             }
         }
@@ -211,41 +280,49 @@ fn run_http_conn(
                     Err(HttpError::BodyTooLarge) => {
                         send_error(
                             api,
+                            &mut wrap_op,
+                            &mut unwrap_res,
                             &mut write_buf,
                             413,
                             "Payload Too Large",
                             b"request body too large\n",
                         );
-                        let _ = api.yield_op(HttpConnOp::Close);
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
                         return;
                     }
                     Err(_) => {
                         send_error(
                             api,
+                            &mut wrap_op,
+                            &mut unwrap_res,
                             &mut write_buf,
                             400,
                             "Bad Request",
                             b"malformed chunked body\n",
                         );
-                        let _ = api.yield_op(HttpConnOp::Close);
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
                         return;
                     }
                 }
-                let n = recv_into(api, &mut scratch);
-                if n > 0 {
-                    read_buf.extend_from_slice(&scratch[..n as usize]);
-                } else {
-                    if n == 0 {
+                match read_chunk(api, &mut wrap_op, &mut unwrap_res, &mut scratch) {
+                    Ok(n) if n > 0 => read_buf.extend_from_slice(&scratch[..n]),
+                    Ok(_) => {
                         send_error(
                             api,
+                            &mut wrap_op,
+                            &mut unwrap_res,
                             &mut write_buf,
                             400,
                             "Bad Request",
                             b"truncated chunked body\n",
                         );
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
+                        return;
                     }
-                    let _ = api.yield_op(HttpConnOp::Close);
-                    return;
+                    Err(_) => {
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
+                        return;
+                    }
                 }
             }
         } else if let Some(cl) = head.content_length {
@@ -260,27 +337,31 @@ fn run_http_conn(
                     break;
                 }
                 let to_read = (dec.remaining() as usize).min(scratch.len());
-                let n = recv_into(api, &mut scratch[..to_read]);
-                if n > 0 {
-                    read_buf.extend_from_slice(&scratch[..n as usize]);
-                } else {
-                    if n == 0 {
+                match read_chunk(api, &mut wrap_op, &mut unwrap_res, &mut scratch[..to_read]) {
+                    Ok(n) if n > 0 => read_buf.extend_from_slice(&scratch[..n]),
+                    Ok(_) => {
                         send_error(
                             api,
+                            &mut wrap_op,
+                            &mut unwrap_res,
                             &mut write_buf,
                             400,
                             "Bad Request",
                             b"truncated request body\n",
                         );
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
+                        return;
                     }
-                    let _ = api.yield_op(HttpConnOp::Close);
-                    return;
+                    Err(_) => {
+                        close_stream(api, &mut wrap_op, &mut unwrap_res);
+                        return;
+                    }
                 }
             }
         }
 
-        // 4. Invoke handler and format response using the shared sans-IO core.
-        let resp = handler(&head, &body_buf);
+        // 4. Invoke handler (may suspend fiber on app ops) and format response.
+        let resp = handler(api, &head, &body_buf);
         let is_head = head.method == "HEAD";
         let keep_alive = head.keep_alive && resp.status != 503;
 
@@ -316,8 +397,11 @@ fn run_http_conn(
             &heap_hdrs[..]
         };
 
+        let no_body_status =
+            (100..=199).contains(&resp.status) || resp.status == 204 || resp.status == 304;
         let use_chunked = resp.chunked
             && !is_head
+            && !no_body_status
             && !(resp.status == 206
                 && hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-range")));
         let write_res = if use_chunked {
@@ -337,17 +421,22 @@ fn run_http_conn(
                 write_chunk_end(&mut write_buf);
             })
         } else {
+            let content_length = if no_body_status {
+                None
+            } else {
+                Some(resp.body.len() as u64)
+            };
             write_response_head(
                 &mut write_buf,
                 resp.status,
                 &resp.reason,
                 hdrs,
-                Some(resp.body.len() as u64),
+                content_length,
                 false,
                 keep_alive,
             )
             .map(|()| {
-                if !is_head {
+                if !is_head && !no_body_status {
                     write_buf.extend_from_slice(&resp.body);
                 }
             })
@@ -355,56 +444,80 @@ fn run_http_conn(
         if write_res.is_err() {
             send_error(
                 api,
+                &mut wrap_op,
+                &mut unwrap_res,
                 &mut write_buf,
                 500,
                 "Internal Server Error",
                 b"invalid response headers\n",
             );
-            let _ = api.yield_op(HttpConnOp::Close);
+            close_stream(api, &mut wrap_op, &mut unwrap_res);
             return;
         }
 
-        if !send_all(api, &write_buf) || !keep_alive {
-            let _ = api.yield_op(HttpConnOp::Close);
+        if !write_all_checked(api, &mut wrap_op, &mut unwrap_res, &write_buf) || !keep_alive {
+            close_stream(api, &mut wrap_op, &mut unwrap_res);
             return;
         }
     }
 }
 
-struct ConnSlot {
-    fd: RawFd,
-    fiber: HttpConnFiber,
-    closing: bool,
-    /// True if a `Close` SQE still needs to be queued (SQ was full earlier).
-    close_pending: bool,
-    /// True while a `Recv` or `Send` SQE referencing `fiber`'s stack is in flight.
-    op_in_flight: bool,
-}
-
-/// Per-lane `io_uring` HTTP/1.1 server built on [`TcpSource`] and
+/// Per-lane `io_uring` HTTP/1.1 server built on [`TcpStreamDriver`] and
 /// [`GenericFiber`].
 ///
-/// Owns its `SO_REUSEPORT` listener and all active connection fibers on a
-/// single lane thread (no mutexes, no cross-thread atomics).
+/// Can either own its [`TcpStreamDriver`] (`bind` / `from_listener`) or share
+/// an externally owned [`TcpStreamDriver`] alongside other listeners and
+/// clients (`with_external_driver` + `dispatch_events`).
 ///
 /// # Cancellation Safety
 ///
-/// Connection fibers pass pointers to stack buffers living inside their
-/// `GenericFiber` (`PooledStack`) frames to `io_uring` `Recv`/`Send` SQEs.
-/// Dropping `FiberHttpServer` cancels all in-flight `DOMAIN_TCP` SQEs and
-/// drains their completions before dropping any `ConnSlot` / `HttpConnFiber`
-/// so an orphaned `Recv` SQE can never overwrite a recycled stack.
+/// Dropping a standalone `FiberHttpServer` calls
+/// [`TcpStreamDriver::shutdown_and_drain`] and quarantines any fibers whose raw
+/// SQEs did not finish canceling before the drain deadline. When using
+/// [`FiberHttpServer::with_external_driver`], the caller must call
+/// `driver.shutdown_and_drain()` and pass the resulting [`DrainReport`] to
+/// [`FiberHttpServer::quarantine_unclosed`] before dropping the server.
 pub struct FiberHttpServer {
-    listen_fd: OwnedFd,
-    tcp: TcpSource,
+    driver: Option<TcpStreamDriver>,
+    listener_id: TcpListenerId,
+    owner: TcpOwnerTag,
     cfg: FiberHttpConfig,
     handler: FiberHttpHandler,
-    conns: HashMap<u64, ConnSlot>,
-    /// Rejected fds whose `Close` SQE could not be queued because SQ was full.
-    pending_closes: Vec<RawFd>,
-    next_token: u64,
-    accept_armed: bool,
-    completions: Vec<TcpCompletion>,
+    conns: TcpFiberTable<HttpConnOp, i32>,
+    events: Vec<TcpEvent>,
+}
+
+fn dispatch_http_events(
+    conns: &mut TcpFiberTable<HttpConnOp, i32>,
+    driver: &mut TcpStreamDriver,
+    owner: TcpOwnerTag,
+    listener_id: TcpListenerId,
+    cfg: FiberHttpConfig,
+    handler: &FiberHttpHandler,
+    events: &[TcpEvent],
+) {
+    for ev in events {
+        if ev.owner() != owner {
+            continue;
+        }
+        match *ev {
+            TcpEvent::Accepted { listener, conn, .. } if listener == listener_id => {
+                if conns.len() >= cfg.max_conns {
+                    driver.close(conn);
+                } else {
+                    let fiber = spawn_http_conn_fiber(cfg, Rc::clone(handler));
+                    let _ = conns.start(driver, conn, fiber, Ok);
+                }
+            }
+            TcpEvent::RawOpDone { conn, result, .. } => {
+                let _ = conns.resume_io(driver, conn, result, Ok);
+            }
+            TcpEvent::Closed { conn, .. } => {
+                conns.on_closed(conn);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl FiberHttpServer {
@@ -417,37 +530,66 @@ impl FiberHttpServer {
         handler: FiberHttpHandler,
     ) -> io::Result<Self> {
         let listen_fd = TcpSource::bind_reuseport(addr, backlog)?;
-        Ok(Self {
-            listen_fd,
-            tcp,
-            cfg,
-            handler,
-            conns: HashMap::new(),
-            pending_closes: Vec::new(),
-            next_token: 1,
-            accept_armed: false,
-            completions: Vec::new(),
-        })
+        Ok(Self::from_listener(listen_fd, tcp, cfg, handler))
     }
 
-    /// Wrap an already-bound listener fd.
+    /// Wrap an already-bound listener fd with a privately owned [`TcpStreamDriver`].
     pub fn from_listener(
         listen_fd: OwnedFd,
         tcp: TcpSource,
         cfg: FiberHttpConfig,
         handler: FiberHttpHandler,
     ) -> Self {
-        Self {
+        let mut driver = TcpStreamDriver::from_source(tcp, false);
+        let listener_id = driver.add_listener(
             listen_fd,
-            tcp,
+            ListenerConfig {
+                tcp_nodelay: true,
+                owner: HTTP_OWNER_TAG,
+                ..ListenerConfig::default()
+            },
+        );
+        Self {
+            driver: Some(driver),
+            listener_id,
+            owner: HTTP_OWNER_TAG,
             cfg,
             handler,
-            conns: HashMap::new(),
-            pending_closes: Vec::new(),
-            next_token: 1,
-            accept_armed: false,
-            completions: Vec::new(),
+            conns: TcpFiberTable::new(),
+            events: Vec::new(),
         }
+    }
+
+    /// Attach a `FiberHttpServer` to a listener already registered on an
+    /// externally owned [`TcpStreamDriver`] (shared with DB clients or other
+    /// HTTP listeners on the same lane ring).
+    pub fn with_external_driver(
+        listener_id: TcpListenerId,
+        owner: TcpOwnerTag,
+        cfg: FiberHttpConfig,
+        handler: FiberHttpHandler,
+    ) -> Self {
+        Self {
+            driver: None,
+            listener_id,
+            owner,
+            cfg,
+            handler,
+            conns: TcpFiberTable::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Return the [`TcpOwnerTag`] used by this server.
+    #[inline]
+    pub fn owner_tag(&self) -> TcpOwnerTag {
+        self.owner
+    }
+
+    /// Return the [`TcpListenerId`] served by this instance.
+    #[inline]
+    pub fn listener_id(&self) -> TcpListenerId {
+        self.listener_id
     }
 
     /// Number of active connection fibers.
@@ -456,280 +598,103 @@ impl FiberHttpServer {
         self.conns.len()
     }
 
-    /// Borrow the underlying [`TcpSource`].
+    /// Borrow the underlying [`TcpSource`] (standalone mode only).
     #[inline]
     pub fn tcp(&self) -> &TcpSource {
-        &self.tcp
+        self.driver
+            .as_ref()
+            .expect("FiberHttpServer::tcp called on external-driver instance")
+            .tcp()
     }
 
-    /// Arm the next `accept4` SQE if not already armed.
+    /// Borrow the privately owned [`TcpStreamDriver`], if present.
+    #[inline]
+    pub fn driver(&self) -> Option<&TcpStreamDriver> {
+        self.driver.as_ref()
+    }
+
+    /// Arm the next `accept4` SQE if not already armed (standalone mode).
     pub fn arm_accept(&mut self) {
-        if !self.accept_armed {
-            use std::os::fd::AsRawFd;
-            if self.tcp.queue_accept(self.listen_fd.as_raw_fd(), ACCEPT_TOKEN) {
-                self.accept_armed = true;
-            }
+        if let Some(driver) = self.driver.as_mut() {
+            driver.arm_accepts();
         }
     }
 
-    fn retry_pending_closes(&mut self) {
-        let i = 0;
-        while i < self.pending_closes.len() {
-            let fd = self.pending_closes[i];
-            let token = self.alloc_token();
-            if self.tcp.queue_close(fd, token) {
-                self.pending_closes.swap_remove(i);
-            } else {
-                // SQ is still full; stop retrying until next poll.
-                return;
-            }
-        }
-
-        for (&token, slot) in &mut self.conns {
-            if slot.close_pending {
-                if self.tcp.queue_close(slot.fd, token) {
-                    slot.close_pending = false;
-                } else {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Drain completed TCP SQEs and advance connection fibers accordingly.
+    /// Drain completed TCP SQEs and advance connection fibers (standalone mode).
     pub fn poll(&mut self) {
-        self.retry_pending_closes();
-        self.arm_accept();
-        self.completions.clear();
-        self.tcp.drain_completions(&mut self.completions);
-
-        for i in 0..self.completions.len() {
-            let c = self.completions[i];
-            if c.token == ACCEPT_TOKEN {
-                self.accept_armed = false;
-                if c.result >= 0 {
-                    let fd = c.result;
-                    if self.conns.len() >= self.cfg.max_conns {
-                        let token = self.alloc_token();
-                        if !self.tcp.queue_close(fd, token) {
-                            self.pending_closes.push(fd);
-                        }
-                    } else {
-                        let token = self.alloc_token();
-                        let mut fiber = spawn_http_conn_fiber(self.cfg, Rc::clone(&self.handler));
-                        let status = fiber.start();
-                        let mut slot = ConnSlot {
-                            fd,
-                            fiber,
-                            closing: false,
-                            close_pending: false,
-                            op_in_flight: false,
-                        };
-                        if self.dispatch_status(token, &mut slot, status) {
-                            self.conns.insert(token, slot);
-                        }
-                    }
-                }
-                self.arm_accept();
-            } else if let Some(mut slot) = self.conns.remove(&c.token) {
-                if slot.closing {
-                    continue;
-                }
-                slot.op_in_flight = false;
-                let status = slot.fiber.resume(c.result);
-                if self.dispatch_status(c.token, &mut slot, status) {
-                    self.conns.insert(c.token, slot);
-                }
-            }
-        }
-    }
-
-    /// Consume an `OwnedFd` into a connection fiber directly (useful for
-    /// tests or pre-accepted sockets).
-    pub fn attach_fd(&mut self, fd: OwnedFd) -> u64 {
-        let token = self.alloc_token();
-        let raw = fd.into_raw_fd();
-        let mut fiber = spawn_http_conn_fiber(self.cfg, Rc::clone(&self.handler));
-        let status = fiber.start();
-        let mut slot = ConnSlot {
-            fd: raw,
-            fiber,
-            closing: false,
-            close_pending: false,
-            op_in_flight: false,
+        let Some(driver) = self.driver.as_mut() else {
+            return;
         };
-        if self.dispatch_status(token, &mut slot, status) {
-            self.conns.insert(token, slot);
-        }
-        token
+        // Borrow disjoint fields directly (never `self.driver.take()`) so a
+        // panic inside `handler` still allows `Drop` to drain and quarantine.
+        self.events.clear();
+        driver.poll_into(&mut self.events);
+        dispatch_http_events(
+            &mut self.conns,
+            driver,
+            self.owner,
+            self.listener_id,
+            self.cfg,
+            &self.handler,
+            &self.events,
+        );
+        self.events.clear();
     }
 
-    fn alloc_token(&mut self) -> u64 {
-        let tok = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        tok
+    /// Process a batch of [`TcpEvent`]s produced by a shared
+    /// [`TcpStreamDriver`], ignoring events belonging to other owners or
+    /// listeners.
+    pub fn dispatch_events(&mut self, driver: &mut TcpStreamDriver, events: &[TcpEvent]) {
+        dispatch_http_events(
+            &mut self.conns,
+            driver,
+            self.owner,
+            self.listener_id,
+            self.cfg,
+            &self.handler,
+            events,
+        );
     }
 
-    /// Returns `true` if `slot` should remain tracked in `self.conns`.
-    fn dispatch_status(
-        &mut self,
-        token: u64,
-        slot: &mut ConnSlot,
-        status: GenericFiberStatus<HttpConnOp, ()>,
-    ) -> bool {
-        match status {
-            GenericFiberStatus::Waiting(HttpConnOp::Recv { ptr, len }) => {
-                // SAFETY: `slot.fiber` remains boxed and suspended inside
-                // `self.conns` until its completion arrives (or is canceled
-                // and reaped in `Drop`).
-                if unsafe { self.tcp.queue_recv(slot.fd, ptr, len, token) } {
-                    slot.op_in_flight = true;
-                    true
-                } else {
-                    slot.op_in_flight = false;
-                    slot.closing = true;
-                    slot.close_pending = !self.tcp.queue_close(slot.fd, token);
-                    true
-                }
-            }
-            GenericFiberStatus::Waiting(HttpConnOp::Send { ptr, len }) => {
-                // SAFETY: `slot.fiber` remains boxed and suspended inside
-                // `self.conns` until its completion arrives (or is canceled
-                // and reaped in `Drop`).
-                if unsafe { self.tcp.queue_send(slot.fd, ptr, len, token) } {
-                    slot.op_in_flight = true;
-                    true
-                } else {
-                    slot.op_in_flight = false;
-                    slot.closing = true;
-                    slot.close_pending = !self.tcp.queue_close(slot.fd, token);
-                    true
-                }
-            }
-            GenericFiberStatus::Waiting(HttpConnOp::Close) | GenericFiberStatus::Done(()) => {
-                slot.op_in_flight = false;
-                slot.closing = true;
-                slot.close_pending = !self.tcp.queue_close(slot.fd, token);
-                true
-            }
-        }
+    /// Close all active connections on an externally owned [`TcpStreamDriver`].
+    ///
+    /// Call `driver.shutdown_and_drain()` followed by
+    /// [`Self::quarantine_unclosed`] before dropping this server when using
+    /// an external driver.
+    pub fn close_all(&mut self, driver: &mut TcpStreamDriver) {
+        self.conns.close_all(driver);
     }
 
-    fn drain_tcp_for_drop(
-        &mut self,
-        pending_tokens: &mut HashSet<u64>,
-        cancel_tokens: &mut HashSet<u64>,
-        close_fds: &mut Vec<RawFd>,
-    ) -> bool {
-        self.completions.clear();
-        self.tcp.drain_all_for_drop(&mut self.completions);
-        if self.completions.is_empty() {
-            return false;
-        }
-        for c in &self.completions {
-            if cancel_tokens.remove(&c.token) {
-                continue;
-            }
-            if pending_tokens.remove(&c.token) && c.token == ACCEPT_TOKEN && c.result >= 0 {
-                close_fds.push(c.result);
-            }
-        }
-        true
+    /// Leak fibers listed in [`DrainReport::unclosed_raw_conns`] so their stacks
+    /// are never recycled while an unreaped kernel SQE could still touch them.
+    pub fn quarantine_unclosed(&mut self, report: &DrainReport) {
+        self.conns.quarantine_unclosed(report);
+    }
+
+    /// Consume an `OwnedFd` into a connection fiber directly (standalone mode).
+    pub fn attach_fd(&mut self, fd: OwnedFd) -> u64 {
+        let Some(driver) = self.driver.as_mut() else {
+            panic!("FiberHttpServer::attach_fd called on external-driver instance");
+        };
+        let conn = driver.attach_fd(
+            fd,
+            ConnConfig {
+                recv_buf_len: 0,
+                owner: self.owner,
+            },
+        );
+        let fiber = spawn_http_conn_fiber(self.cfg, Rc::clone(&self.handler));
+        let _ = self.conns.start(driver, conn, fiber, Ok);
+        conn.0
     }
 }
 
 impl Drop for FiberHttpServer {
     fn drop(&mut self) {
-        let mut pending_tokens: HashSet<u64> = HashSet::new();
-        let mut cancel_tokens: HashSet<u64> = HashSet::new();
-        let mut close_fds: Vec<RawFd> = Vec::new();
-        let mut to_cancel: Vec<u64> = Vec::new();
-
-        if self.accept_armed {
-            pending_tokens.insert(ACCEPT_TOKEN);
-            to_cancel.push(ACCEPT_TOKEN);
+        if let Some(mut driver) = self.driver.take() {
+            let report = driver.shutdown_and_drain();
+            self.quarantine_unclosed(&report);
         }
-        for (&token, slot) in &self.conns {
-            if slot.op_in_flight {
-                pending_tokens.insert(token);
-                to_cancel.push(token);
-                close_fds.push(slot.fd);
-            } else if slot.closing && !slot.close_pending {
-                pending_tokens.insert(token);
-            } else {
-                close_fds.push(slot.fd);
-            }
-        }
-        close_fds.extend(self.pending_closes.drain(..));
-
-        if !pending_tokens.is_empty() {
-            let ring = self.tcp.ring().clone();
-            // Ensure queued SQEs are submitted before issuing AsyncCancel.
-            let _ = ring.submit();
-
-            for target_token in to_cancel {
-                let ctok = self.alloc_token();
-                while !self.tcp.queue_cancel(target_token, ctok) {
-                    let _ = ring.submit();
-                    self.drain_tcp_for_drop(
-                        &mut pending_tokens,
-                        &mut cancel_tokens,
-                        &mut close_fds,
-                    );
-                }
-                cancel_tokens.insert(ctok);
-            }
-
-            let _ = ring.submit();
-            let mut empty_waits = 0u32;
-            while !pending_tokens.is_empty() || !cancel_tokens.is_empty() {
-                let progressed = self.drain_tcp_for_drop(
-                    &mut pending_tokens,
-                    &mut cancel_tokens,
-                    &mut close_fds,
-                );
-                if pending_tokens.is_empty() && cancel_tokens.is_empty() {
-                    break;
-                }
-                if !progressed {
-                    match ring.wait(1, 50_000) {
-                        Ok(0) => {
-                            empty_waits += 1;
-                            if empty_waits >= 20 {
-                                break;
-                            }
-                        }
-                        Ok(_) => {
-                            empty_waits = 0;
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-
-        // Any remaining `pending_tokens` timed out before cancel completions arrived;
-        // leak those fibers so their stacks are never returned to PooledStack
-        // while an in-flight kernel SQE could still write into them.
-        if !pending_tokens.is_empty() {
-            for token in pending_tokens {
-                if let Some(slot) = self.conns.remove(&token) {
-                    std::mem::forget(slot.fiber);
-                }
-            }
-        }
-
-        // All reaped Recv/Send ops are done; close remaining fds and let
-        // `self.conns` drop the remaining fibers.
-        for fd in close_fds {
-            // SAFETY: `fd` is owned by this server and no in-flight SQE
-            // references it (either reaped above or never submitted).
-            unsafe {
-                TcpSource::close_fd_sync(fd);
-            }
-        }
-        self.conns.clear();
-        self.accept_armed = false;
     }
 }
 
