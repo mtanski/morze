@@ -711,6 +711,129 @@ class TestMorzePythonClient(unittest.TestCase):
                 {"w": _FakeTensor(contiguous=False)},
             )
 
+    def test_gpu_tensor_finalizer_evicts_on_transfer_error(self) -> None:
+        class _FailingNativeGpuClient:
+            def __init__(self) -> None:
+                self.evicted: list[tuple[int, int]] = []
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+            def read_into_ptr(
+                self,
+                path: str,
+                offset: int,
+                length: int,
+                dev_ptr: int,
+                stream: int | None = None,
+            ) -> int:
+                raise RuntimeError("injected read error")
+
+            def write_from_ptr(
+                self,
+                path: str,
+                dev_ptr: int,
+                length: int,
+                stream: int | None = None,
+            ) -> int:
+                raise RuntimeError("injected write error")
+
+            def append_from_ptr(
+                self,
+                path: str,
+                dev_ptr: int,
+                length: int,
+                stream: int | None = None,
+            ) -> int:
+                raise RuntimeError("injected append error")
+
+            def evict_ptr(self, dev_ptr: int, length: int) -> bool:
+                self.evicted.append((dev_ptr, length))
+                return True
+
+        nc = _FailingNativeGpuClient()
+        gpu = morze.GpuFsClient(_native_client=nc)
+
+        t_r = _FakeTensor(ptr=0xC000, numel=4, element_size=4, is_cuda=True)
+        t_w = _FakeTensor(ptr=0xD000, numel=4, element_size=4, is_cuda=True)
+        t_a = _FakeTensor(ptr=0xE000, numel=4, element_size=4, is_cuda=True)
+
+        with self.assertRaises(RuntimeError):
+            gpu.read_into_tensor("/r.bin", t_r)
+        with self.assertRaises(RuntimeError):
+            gpu.write_from_tensor("/w.bin", t_w)
+        with self.assertRaises(RuntimeError):
+            gpu.append_from_tensor("/a.bin", t_a)
+
+        del t_r, t_w, t_a
+        gc.collect()
+        self.assertEqual(
+            set(nc.evicted),
+            {(0xC000, 16), (0xD000, 16), (0xE000, 16)},
+        )
+
+    def test_pytorch_save_and_load_zero_element_tensor(self) -> None:
+        class _FakeCkptFs:
+            def __init__(self) -> None:
+                self.files: dict[str, bytearray] = {}
+
+            def mkdir(self, path: str) -> None:
+                return None
+
+            def create(self, path: str) -> None:
+                self.files[path] = bytearray()
+
+            def write_append(self, path: str, data: bytes) -> int:
+                buf = self.files[path]
+                buf.extend(data)
+                return len(buf)
+
+            def read_file(self, path: str) -> bytes:
+                return bytes(self.files[path])
+
+        class _StrictNonEmptyGpuFs:
+            def __init__(self) -> None:
+                self.append_calls: int = 0
+                self.read_calls: int = 0
+
+            def append_from_tensor(
+                self, path: str, tensor: _FakeTensor, stream: object = None
+            ) -> int:
+                if tensor.numel() == 0:
+                    raise ValueError("len > 0")
+                self.append_calls += 1
+                return 0
+
+            def read_into_tensor(
+                self,
+                path: str,
+                tensor: _FakeTensor,
+                offset: int = 0,
+                stream: object = None,
+            ) -> int:
+                if tensor.numel() == 0:
+                    raise ValueError("len > 0")
+                self.read_calls += 1
+                return 0
+
+        fs = _FakeCkptFs()
+        gpu_fs = _StrictNonEmptyGpuFs()
+        empty = _FakeTensor(
+            ptr=0,
+            numel=0,
+            element_size=4,
+            dtype="torch.float32",
+            shape=(0,),
+            data=b"",
+        )
+        manifest = save_state_dict(fs, gpu_fs, "/ckpt/empty", {"zero": empty})
+        self.assertEqual(gpu_fs.append_calls, 0)
+        self.assertEqual(manifest["tensors"]["zero"]["nbytes"], 0)
+        loaded = load_state_dict(fs, gpu_fs, "/ckpt/empty", {"zero": empty})
+        self.assertEqual(loaded, 0)
+        self.assertEqual(gpu_fs.read_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

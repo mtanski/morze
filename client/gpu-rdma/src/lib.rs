@@ -415,6 +415,11 @@ impl GpuSnodeClient {
             let dst = dev_ptr.checked_add(span.dst_offset as u64).ok_or_else(|| {
                 GpuRdmaError::InvalidArgument("GPU recovered span offset overflow".into())
             })?;
+            // Ensure the previous async HtoD copy from `self.staging` has
+            // completed before reusing or reallocating the staging buffer.
+            if total_bytes > 0 {
+                self.cuda.stream_synchronize(cuda_stream)?;
+            }
             self.staging.ensure_len(&self.cuda, span.data.len())?;
             self.staging.as_mut_slice()[..span.data.len()].copy_from_slice(&span.data);
             self.cuda.memcpy_htod_async(
@@ -661,14 +666,19 @@ impl GpuSnodeClient {
             len,
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
-            let new_len = self.inner.append_from_mr(
+            match self.inner.append_from_mr(
                 pool_id,
                 chunk_id,
                 offset,
                 to_remote_mr_slice(slice),
                 protection,
-            )?;
-            return Ok((new_len, slice.kind));
+            ) {
+                Ok(new_len) => return Ok((new_len, slice.kind)),
+                Err(err)
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(
@@ -894,9 +904,16 @@ impl GpuFsClient {
         )? {
             self.cuda.stream_synchronize(cuda_stream)?;
             let mut handle = self.inner.open_append(path, AppendOpts::default())?;
-            handle.append_from_mr(&mut self.inner, to_remote_mr_slice(slice))?;
-            let written = handle.close(&mut self.inner)?;
-            return Ok((written, slice.kind));
+            match handle
+                .append_from_mr(&mut self.inner, to_remote_mr_slice(slice))
+                .and_then(|_| handle.close(&mut self.inner))
+            {
+                Ok(written) => return Ok((written, slice.kind)),
+                Err(FsClientError::Snode(ref err))
+                    if self.cfg.mode == GpuRdmaMode::AllowHostStaging
+                        && is_gpu_fallback_eligible(err) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         self.staging.ensure_len(&self.cuda, len)?;
         self.cuda.memcpy_dtoh_async(

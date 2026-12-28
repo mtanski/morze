@@ -362,14 +362,44 @@ pub trait RdmaBackend {
 /// A leased fixed-size slot from `MrPool`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MrSlot {
-    pub pool_id: u64,
-    pub index: usize,
-    pub offset: usize,
+    pool_id: u64,
+    index: usize,
+    offset: usize,
     pub len: usize,
     pub info: MrInfo,
 }
 
 impl MrSlot {
+    /// Return the owning `MrPool` identifier.
+    pub fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    /// Return the slot index inside its owning `MrPool`.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Return the byte offset of this slot inside the slab.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Return the length of this slot in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return whether this slot has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Return the MR metadata for this slot.
+    pub fn info(&self) -> &MrInfo {
+        &self.info
+    }
+
     /// Return a remote descriptor covering the first `len` bytes of this slot.
     pub fn remote_desc(&self, len: u32, qp_id: u32) -> Result<RdmaDesc, RdmaError> {
         if len as usize > self.len {
@@ -561,30 +591,41 @@ impl MrPool {
         if slots.is_empty() {
             return Ok(());
         }
+        let mut marked = 0usize;
         for slot in slots.iter() {
-            if slot.pool_id != self.pool_id {
-                return Err(RdmaError::InvalidArgument(format!(
+            let err = if slot.pool_id != self.pool_id {
+                Some(RdmaError::InvalidArgument(format!(
                     "MrSlot pool_id {} does not match MrPool pool_id {}",
                     slot.pool_id, self.pool_id
-                )));
-            }
-            if slot.index >= self.slot_count {
-                return Err(RdmaError::InvalidArgument(format!(
+                )))
+            } else if slot.index >= self.slot_count {
+                Some(RdmaError::InvalidArgument(format!(
                     "slot index {} out of range {}",
                     slot.index, self.slot_count
-                )));
+                )))
+            } else if !self.leased[slot.index] {
+                Some(RdmaError::InvalidArgument(
+                    "double or duplicate release of MrPool slot".into(),
+                ))
+            } else {
+                None
+            };
+            if let Some(err) = err {
+                for prev in &slots[..marked] {
+                    self.leased[prev.index] = true;
+                }
+                return Err(err);
             }
-            if !self.leased[slot.index] {
-                return Err(RdmaError::InvalidArgument(
-                    "double release of MrPool slot".into(),
-                ));
-            }
+            self.leased[slot.index] = false;
+            marked += 1;
         }
         if self.free_list.len() + slots.len() > self.slot_count {
+            for prev in &slots[..marked] {
+                self.leased[prev.index] = true;
+            }
             return Err(RdmaError::InvalidArgument("MR pool free list full".into()));
         }
         for slot in slots.drain(..) {
-            self.leased[slot.index] = false;
             self.free_list.push(slot.index);
         }
         Ok(())
@@ -592,7 +633,13 @@ impl MrPool {
 
     /// Borrow a slot's backing memory as a shared slice.
     pub fn slot_slice(&self, slot: &MrSlot) -> &[u8] {
+        assert!(!self.deregistered, "MrPool is already deregistered");
         assert_eq!(slot.pool_id, self.pool_id, "MrSlot pool_id mismatch");
+        assert!(
+            slot.index < self.slot_count && self.leased[slot.index],
+            "MrSlot index {} is not currently leased",
+            slot.index
+        );
         assert!(
             slot.offset
                 .checked_add(slot.len)
@@ -605,7 +652,13 @@ impl MrPool {
 
     /// Borrow a slot's backing memory as a mutable slice.
     pub fn slot_slice_mut(&mut self, slot: &MrSlot) -> &mut [u8] {
+        assert!(!self.deregistered, "MrPool is already deregistered");
         assert_eq!(slot.pool_id, self.pool_id, "MrSlot pool_id mismatch");
+        assert!(
+            slot.index < self.slot_count && self.leased[slot.index],
+            "MrSlot index {} is not currently leased",
+            slot.index
+        );
         assert!(
             slot.offset
                 .checked_add(slot.len)
@@ -803,5 +856,64 @@ mod tests {
 
         pool_a.deregister(&mut backend).unwrap();
         pool_b.deregister(&mut backend).unwrap();
+    }
+
+    #[test]
+    fn mr_pool_release_n_rejects_duplicate_index_atomically() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = MrPool::new(&mut backend, 4096, 2, DEFAULT_MR_ACCESS).unwrap();
+        let s0 = pool.lease().unwrap();
+        let dup = MrSlot {
+            pool_id: s0.pool_id,
+            index: s0.index,
+            offset: s0.offset,
+            len: s0.len,
+            info: s0.info,
+        };
+        let mut batch = vec![s0, dup];
+
+        let err = pool.release_n(&mut batch).unwrap_err();
+        assert!(matches!(err, RdmaError::InvalidArgument(_)));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(pool.available(), 1);
+        assert!(pool.leased[batch[0].index]);
+
+        batch.pop();
+        pool.release_n(&mut batch).unwrap();
+        assert_eq!(pool.available(), 2);
+
+        pool.deregister(&mut backend).unwrap();
+    }
+
+    #[test]
+    fn mr_pool_slot_slice_panics_when_deregistered() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+        let slot = pool.lease().unwrap();
+        pool.deregister(&mut backend).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.slot_slice(&slot);
+        }));
+        assert!(res.is_err(), "expected panic on deregistered pool");
+    }
+
+    #[test]
+    fn mr_pool_slot_slice_mut_panics_when_unleased() {
+        let mut backend = MockRdmaBackend::new();
+        let mut pool = MrPool::new(&mut backend, 4096, 1, DEFAULT_MR_ACCESS).unwrap();
+        let slot = pool.lease().unwrap();
+        let forged = MrSlot {
+            pool_id: slot.pool_id,
+            index: slot.index,
+            offset: slot.offset,
+            len: slot.len,
+            info: slot.info,
+        };
+        pool.release(slot).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.slot_slice_mut(&forged);
+        }));
+        assert!(res.is_err(), "expected panic on unleased slot");
+        pool.deregister(&mut backend).unwrap();
     }
 }

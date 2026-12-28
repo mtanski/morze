@@ -477,7 +477,8 @@ fn snode_err(err: SnodeClientError) -> (i32, String) {
 #[no_mangle]
 pub extern "C" fn morze_bytes_free(buf: MorzeBytes) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !buf.ptr.is_null() && buf.cap > 0 {
+        if !buf.ptr.is_null() && buf.cap > 0 && buf.len <= buf.cap && buf.cap <= isize::MAX as usize
+        {
             unsafe {
                 drop(Vec::from_raw_parts(buf.ptr, buf.len, buf.cap));
             }
@@ -1835,6 +1836,45 @@ pub unsafe extern "C" fn morze_gpu_fs_append_from_ptr(
     })
 }
 
+/// Evict and deregister any cached GPU MR covering `[gpu_dev_ptr, gpu_dev_ptr + len)`.
+///
+/// # Safety
+/// `client` must be null or a live pointer returned by `morze_gpu_fs_open`.
+/// `out_evicted` must be null or writable for one `i32`.
+#[no_mangle]
+pub unsafe extern "C" fn morze_gpu_fs_evict_ptr(
+    client: *mut MorzeGpuFsClient,
+    gpu_dev_ptr: *const std::ffi::c_void,
+    len: usize,
+    out_evicted: *mut i32,
+) -> i32 {
+    run_i32(|| {
+        let _client = mut_ref(client, "client")?;
+        if len > 0 && gpu_dev_ptr.is_null() {
+            return Err((
+                MORZE_ERR_INVALID_ARG,
+                "gpu_dev_ptr is null with len > 0".to_string(),
+            ));
+        }
+        #[cfg(feature = "gpu-rdma")]
+        {
+            let evicted = _client.0.evict_ptr(gpu_dev_ptr as u64, len);
+            if !out_evicted.is_null() {
+                unsafe { *out_evicted = i32::from(evicted) };
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu-rdma"))]
+        {
+            let _ = (gpu_dev_ptr, len, out_evicted);
+            Err((
+                MORZE_ERR_IO,
+                "morze-ffi was built without feature \"gpu-rdma\"".to_string(),
+            ))
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2124,5 +2164,26 @@ mod tests {
             closer.join().unwrap();
             assert!(unsafe { PoolGuard::acquire(handle as *mut MorzeFsPool) }.is_err());
         }
+    }
+
+    #[test]
+    fn test_bytes_free_rejects_len_gt_cap() {
+        let mut backing = vec![1u8, 2, 3, 4];
+        let bad = MorzeBytes {
+            ptr: backing.as_mut_ptr(),
+            len: 8,
+            cap: 4,
+        };
+        // Must not call Vec::from_raw_parts with len > cap (would be UB / double-free here).
+        morze_bytes_free(bad);
+        assert_eq!(backing, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_gpu_fs_evict_ptr_null_client() {
+        let mut evicted = -1i32;
+        let rc = unsafe { morze_gpu_fs_evict_ptr(ptr::null_mut(), ptr::null(), 0, &mut evicted) };
+        assert_eq!(rc, MORZE_ERR_INVALID_ARG);
+        assert_eq!(evicted, -1);
     }
 }

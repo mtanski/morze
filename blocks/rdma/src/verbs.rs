@@ -419,6 +419,9 @@ type FnDestroyCompChannel = unsafe extern "C" fn(*mut IbvCompChannel) -> c_int;
 type FnCreateCq =
     unsafe extern "C" fn(*mut IbvContext, c_int, *mut c_void, *mut IbvCompChannel, c_int) -> *mut IbvCq;
 type FnDestroyCq = unsafe extern "C" fn(*mut IbvCq) -> c_int;
+type FnGetCqEvent =
+    unsafe extern "C" fn(*mut IbvCompChannel, *mut *mut IbvCq, *mut *mut c_void) -> c_int;
+type FnAckCqEvents = unsafe extern "C" fn(*mut IbvCq, u32);
 type FnCreateQp = unsafe extern "C" fn(*mut IbvPd, *mut IbvQpInitAttr) -> *mut IbvQp;
 type FnModifyQp = unsafe extern "C" fn(*mut IbvQp, *mut IbvQpAttr, c_int) -> c_int;
 type FnDestroyQp = unsafe extern "C" fn(*mut IbvQp) -> c_int;
@@ -442,6 +445,8 @@ struct VerbsSyms {
     destroy_comp_channel: FnDestroyCompChannel,
     create_cq: FnCreateCq,
     destroy_cq: FnDestroyCq,
+    get_cq_event: Option<FnGetCqEvent>,
+    ack_cq_events: Option<FnAckCqEvents>,
     create_qp: FnCreateQp,
     modify_qp: FnModifyQp,
     destroy_qp: FnDestroyQp,
@@ -461,6 +466,8 @@ impl VerbsSyms {
             .map_err(|e| RdmaError::LibLoad(format!("{LIBIBVERBS_SONAME}: {e}")))?;
         unsafe {
             let reg_dmabuf_mr = lib.get::<FnRegDmabufMr>(b"ibv_reg_dmabuf_mr\0").ok().map(|s| *s);
+            let get_cq_event = lib.get::<FnGetCqEvent>(b"ibv_get_cq_event\0").ok().map(|s| *s);
+            let ack_cq_events = lib.get::<FnAckCqEvents>(b"ibv_ack_cq_events\0").ok().map(|s| *s);
             Ok(Self {
                 get_device_list: Self::load_sym(&lib, b"ibv_get_device_list\0")?,
                 free_device_list: Self::load_sym(&lib, b"ibv_free_device_list\0")?,
@@ -479,6 +486,8 @@ impl VerbsSyms {
                 destroy_comp_channel: Self::load_sym(&lib, b"ibv_destroy_comp_channel\0")?,
                 create_cq: Self::load_sym(&lib, b"ibv_create_cq\0")?,
                 destroy_cq: Self::load_sym(&lib, b"ibv_destroy_cq\0")?,
+                get_cq_event,
+                ack_cq_events,
                 create_qp: Self::load_sym(&lib, b"ibv_create_qp\0")?,
                 modify_qp: Self::load_sym(&lib, b"ibv_modify_qp\0")?,
                 destroy_qp: Self::load_sym(&lib, b"ibv_destroy_qp\0")?,
@@ -523,6 +532,7 @@ pub fn list_devices() -> Result<Vec<String>, RdmaError> {
 struct CqEntry {
     cq: *mut IbvCq,
     channel: *mut IbvCompChannel,
+    unacked_events: u32,
 }
 
 /// Real `libibverbs` backend loaded dynamically at runtime.
@@ -691,6 +701,15 @@ impl VerbsBackend {
                 local.len
             )));
         }
+        if len > remote.len as usize {
+            return Err(RdmaError::InvalidArgument(format!(
+                "transfer len {len} exceeds remote descriptor len {}",
+                remote.len
+            )));
+        }
+        remote.remote_addr.checked_add(len as u64).ok_or_else(|| {
+            RdmaError::InvalidArgument("remote RDMA range overflow".into())
+        })?;
 
         let mut sge = IbvSge {
             addr: local.addr + local_offset as u64,
@@ -721,6 +740,64 @@ impl VerbsBackend {
                 op: "ibv_post_send",
                 errno: rc.abs(),
             });
+        }
+        Ok(())
+    }
+    /// Wait for and consume one completion channel event for `cq`.
+    ///
+    /// Tracks the unacknowledged event count so `destroy_cq` / `Drop` can call
+    /// `ibv_ack_cq_events` before `ibv_destroy_cq` and avoid deadlocking.
+    pub fn get_cq_event(&mut self, cq: CqHandle) -> Result<(), RdmaError> {
+        let get_ev = self.syms.get_cq_event.ok_or_else(|| {
+            RdmaError::NotAvailable("ibv_get_cq_event symbol not present".into())
+        })?;
+        let channel = {
+            let entry = self
+                .cqs
+                .get(&cq.id)
+                .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown cq {}", cq.id)))?;
+            if entry.channel.is_null() {
+                return Err(RdmaError::InvalidArgument(
+                    "CQ has no completion channel".into(),
+                ));
+            }
+            entry.channel
+        };
+        let mut ev_cq: *mut IbvCq = ptr::null_mut();
+        let mut ev_ctx: *mut c_void = ptr::null_mut();
+        let rc = unsafe { get_ev(channel, &mut ev_cq, &mut ev_ctx) };
+        if rc != 0 {
+            return Err(RdmaError::Syscall {
+                op: "ibv_get_cq_event",
+                errno: last_errno(),
+            });
+        }
+        if let Some(entry) = self.cqs.values_mut().find(|e| e.cq == ev_cq) {
+            entry.unacked_events = entry.unacked_events.saturating_add(1);
+        } else if let Some(ack_fn) = self.syms.ack_cq_events {
+            if !ev_cq.is_null() {
+                unsafe { ack_fn(ev_cq, 1) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Acknowledge up to `count` completion channel events for `cq`.
+    pub fn ack_cq_events(&mut self, cq: CqHandle, count: u32) -> Result<(), RdmaError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let ack_fn = self.syms.ack_cq_events.ok_or_else(|| {
+            RdmaError::NotAvailable("ibv_ack_cq_events symbol not present".into())
+        })?;
+        let entry = self
+            .cqs
+            .get_mut(&cq.id)
+            .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown cq {}", cq.id)))?;
+        let to_ack = count.min(entry.unacked_events);
+        if to_ack > 0 {
+            unsafe { ack_fn(entry.cq, to_ack) };
+            entry.unacked_events -= to_ack;
         }
         Ok(())
     }
@@ -831,6 +908,12 @@ impl RdmaBackend for VerbsBackend {
     }
 
     fn create_cq(&mut self, depth: u32, use_comp_channel: bool) -> Result<CqHandle, RdmaError> {
+        if depth == 0 || depth > c_int::MAX as u32 {
+            return Err(RdmaError::InvalidArgument(format!(
+                "cq depth {depth} out of range [1, {}]",
+                c_int::MAX
+            )));
+        }
         let channel = if use_comp_channel {
             let ch = unsafe { (self.syms.create_comp_channel)(self.ctx) };
             if ch.is_null() {
@@ -859,7 +942,14 @@ impl RdmaBackend for VerbsBackend {
         let id = self.next_cq_id;
         self.next_cq_id += 1;
         let actual_depth = unsafe { (*cq).cqe.max(1) as u32 };
-        self.cqs.insert(id, CqEntry { cq, channel });
+        self.cqs.insert(
+            id,
+            CqEntry {
+                cq,
+                channel,
+                unacked_events: 0,
+            },
+        );
         Ok(CqHandle {
             id,
             depth: actual_depth,
@@ -867,13 +957,21 @@ impl RdmaBackend for VerbsBackend {
     }
 
     fn destroy_cq(&mut self, cq: CqHandle) -> Result<(), RdmaError> {
-        let (cq_ptr, channel) = {
+        let (cq_ptr, channel, unacked) = {
             let entry = self
                 .cqs
                 .get(&cq.id)
                 .ok_or_else(|| RdmaError::InvalidArgument(format!("unknown cq {}", cq.id)))?;
-            (entry.cq, entry.channel)
+            (entry.cq, entry.channel, entry.unacked_events)
         };
+        if unacked > 0 {
+            if let Some(ack_fn) = self.syms.ack_cq_events {
+                unsafe { ack_fn(cq_ptr, unacked) };
+            }
+            if let Some(entry) = self.cqs.get_mut(&cq.id) {
+                entry.unacked_events = 0;
+            }
+        }
         let rc = unsafe { (self.syms.destroy_cq)(cq_ptr) };
         if rc != 0 {
             return Err(RdmaError::Syscall {
@@ -1127,30 +1225,40 @@ impl RdmaBackend for VerbsBackend {
         let poll_cq = unsafe { (*self.ctx).ops.poll_cq }
             .ok_or_else(|| RdmaError::NotAvailable("ctx.ops.poll_cq is null".into()))?;
 
-        let want = max_entries.min(self.wc_scratch.len());
         out.clear();
-        if want == 0 {
+        if max_entries == 0 {
             return Ok(0);
         }
 
-        let n = unsafe { poll_cq(cq_ptr, want as c_int, self.wc_scratch.as_mut_ptr()) };
-        if n < 0 {
-            return Err(RdmaError::Syscall {
-                op: "ibv_poll_cq",
-                errno: (-n),
-            });
+        let mut total = 0usize;
+        while total < max_entries {
+            let want = (max_entries - total).min(self.wc_scratch.len());
+            let n = unsafe { poll_cq(cq_ptr, want as c_int, self.wc_scratch.as_mut_ptr()) };
+            if n < 0 {
+                if total > 0 {
+                    return Ok(total);
+                }
+                return Err(RdmaError::Syscall {
+                    op: "ibv_poll_cq",
+                    errno: last_errno(),
+                });
+            }
+            let n = n as usize;
+            for raw in &self.wc_scratch[..n] {
+                out.push(WorkCompletion {
+                    wr_id: raw.wr_id,
+                    status: WcStatus::from_raw(raw.status),
+                    opcode: raw.opcode as u32,
+                    byte_len: raw.byte_len,
+                    qp_num: raw.qp_num,
+                });
+            }
+            total += n;
+            if n < want {
+                break;
+            }
         }
-        let n = n as usize;
-        for raw in &self.wc_scratch[..n] {
-            out.push(WorkCompletion {
-                wr_id: raw.wr_id,
-                status: WcStatus::from_raw(raw.status),
-                opcode: raw.opcode as u32,
-                byte_len: raw.byte_len,
-                qp_num: raw.qp_num,
-            });
-        }
-        Ok(n)
+        Ok(total)
     }
 
     fn req_notify_cq(&mut self, cq: CqHandle, solicited_only: bool) -> Result<(), RdmaError> {
@@ -1189,6 +1297,11 @@ impl Drop for VerbsBackend {
                 (self.syms.destroy_qp)(qp);
             }
             for (_, entry) in self.cqs.drain() {
+                if entry.unacked_events > 0 {
+                    if let Some(ack_fn) = self.syms.ack_cq_events {
+                        ack_fn(entry.cq, entry.unacked_events);
+                    }
+                }
                 (self.syms.destroy_cq)(entry.cq);
                 if !entry.channel.is_null() {
                     (self.syms.destroy_comp_channel)(entry.channel);

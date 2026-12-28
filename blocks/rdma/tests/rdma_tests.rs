@@ -85,12 +85,12 @@ fn mr_pool_lease_release_and_exhaustion() {
     pool.slot_slice_mut(&s0)[..5].copy_from_slice(b"morze");
     assert_eq!(&pool.slot_slice(&s0)[..5], b"morze");
 
-    let s2_index = s2.index;
+    let s2_index = s2.index();
     pool.release(s1).unwrap();
     pool.release(s2).unwrap();
     assert_eq!(pool.available(), 2);
     let reused = pool.lease().unwrap();
-    assert_eq!(reused.index, s2_index);
+    assert_eq!(reused.index(), s2_index);
     pool.release(reused).unwrap();
     pool.release(s0).unwrap();
     pool.release(s3).unwrap();
@@ -117,7 +117,7 @@ fn mr_pool_double_release_rejected_no_aliasing() {
 
     let s0 = pool.lease().unwrap();
     let s1 = pool.lease().unwrap();
-    assert_ne!(s0.index, s1.index);
+    assert_ne!(s0.index(), s1.index());
     assert_eq!(pool.available(), 0);
 
     // First release succeeds; MrSlot is non-Copy/non-Clone so double release
@@ -130,7 +130,7 @@ fn mr_pool_double_release_rejected_no_aliasing() {
     assert_eq!(pool.available(), 2);
     let a = pool.lease().unwrap();
     let b = pool.lease().unwrap();
-    assert_ne!(a.index, b.index, "concurrent leases must not alias the same slot");
+    assert_ne!(a.index(), b.index(), "concurrent leases must not alias the same slot");
     assert!(matches!(pool.lease(), Err(RdmaError::PoolExhausted)));
 
     pool.release(a).unwrap();
@@ -379,6 +379,100 @@ fn mr_pool_slot_slice_out_of_bounds_panics() {
     slot.len = 4096;
     pool.release(slot).unwrap();
     pool.deregister(&mut backend).unwrap();
+}
+
+#[test]
+fn mock_rejects_reg_dmabuf_mr() {
+    let mut backend = MockRdmaBackend::new();
+    let err = backend
+        .reg_dmabuf_mr(3, 0, 4096, 0x1000_0000, DEFAULT_MR_ACCESS)
+        .unwrap_err();
+    assert!(matches!(err, RdmaError::NotAvailable(_)), "got {err:?}");
+}
+
+#[test]
+fn mock_rejects_len_exceeding_remote_desc_len() {
+    let mut backend = MockRdmaBackend::new();
+    let cq = backend.create_cq(8, false).unwrap();
+    let qp = backend.create_qp(cq, cq, &QpInitConfig::default()).unwrap();
+    let ep = RdmaEndpointInfo {
+        qpn: qp.qpn,
+        psn: 0,
+        gid: [0; 16],
+        lid: 0,
+        mtu: 4096,
+        gid_index: 0,
+        transport: RdmaTransport::RoceV2,
+    };
+    backend.modify_qp_init(qp, 1, 0, DEFAULT_MR_ACCESS).unwrap();
+    backend.modify_qp_rtr(qp, 1, &ep, 0).unwrap();
+    backend.modify_qp_rts(qp, 0, 14, 7, 7, 4).unwrap();
+
+    let mut pool = MrPool::new(&mut backend, 4096, 2, DEFAULT_MR_ACCESS).unwrap();
+    let src = pool.lease().unwrap();
+    let dst = pool.lease().unwrap();
+    let short_desc = dst.remote_desc(1024, qp.id).unwrap();
+
+    let err = backend
+        .post_rdma_write(qp, 1, &src.info, 0, 2048, &short_desc, true)
+        .unwrap_err();
+    assert!(matches!(err, RdmaError::InvalidArgument(_)), "got {err:?}");
+
+    let err = backend
+        .post_rdma_read(qp, 2, &src.info, 0, 2048, &short_desc, true)
+        .unwrap_err();
+    assert!(matches!(err, RdmaError::InvalidArgument(_)), "got {err:?}");
+
+    pool.release(src).unwrap();
+    pool.release(dst).unwrap();
+    pool.deregister(&mut backend).unwrap();
+    backend.destroy_qp(qp).unwrap();
+    backend.destroy_cq(cq).unwrap();
+}
+
+#[test]
+fn mock_rdma_read_checks_local_write_access() {
+    let mut backend = MockRdmaBackend::new();
+    let cq = backend.create_cq(8, false).unwrap();
+    let qp = backend.create_qp(cq, cq, &QpInitConfig::default()).unwrap();
+    let ep = RdmaEndpointInfo {
+        qpn: qp.qpn,
+        psn: 0,
+        gid: [0; 16],
+        lid: 0,
+        mtu: 4096,
+        gid_index: 0,
+        transport: RdmaTransport::RoceV2,
+    };
+    backend.modify_qp_init(qp, 1, 0, DEFAULT_MR_ACCESS).unwrap();
+    backend.modify_qp_rtr(qp, 1, &ep, 0).unwrap();
+    backend.modify_qp_rts(qp, 0, 14, 7, 7, 4).unwrap();
+
+    let mut ro_buf = vec![0u8; 4096];
+    let mut remote_buf = vec![7u8; 4096];
+    let local_ro = unsafe { backend.reg_mr(ro_buf.as_mut_ptr(), ro_buf.len(), 0) }.unwrap();
+    let remote = unsafe {
+        backend.reg_mr(
+            remote_buf.as_mut_ptr(),
+            remote_buf.len(),
+            IBV_ACCESS_REMOTE_READ,
+        )
+    }
+    .unwrap();
+    let rdesc = remote.info.remote_desc(0, 4096, qp.id).unwrap();
+
+    backend
+        .post_rdma_read(qp, 42, &local_ro.info, 0, 4096, &rdesc, true)
+        .unwrap();
+    let mut wcs = Vec::with_capacity(4);
+    assert_eq!(backend.poll_cq_into(cq, &mut wcs, 4).unwrap(), 1);
+    assert_eq!(wcs[0].wr_id, 42);
+    assert_eq!(wcs[0].status, WcStatus::LocProtErr);
+
+    backend.dereg_mr(local_ro).unwrap();
+    backend.dereg_mr(remote).unwrap();
+    backend.destroy_qp(qp).unwrap();
+    backend.destroy_cq(cq).unwrap();
 }
 
 #[test]

@@ -114,7 +114,8 @@ def save_state_dict(
     offset = 0
     for name, tensor in state_dict.items():
         nbytes, dtype_str, shape_list = _validate_ckpt_tensor(name, tensor)
-        gpu_fs.append_from_tensor(weights_path, tensor, stream=stream)
+        if nbytes > 0:
+            gpu_fs.append_from_tensor(weights_path, tensor, stream=stream)
         tensors_meta[name] = {
             "dtype": dtype_str,
             "shape": shape_list,
@@ -250,6 +251,8 @@ def load_state_dict(
 
     total_bytes = 0
     for name, tensor, entry_offset, entry_nbytes in plan:
+        if entry_nbytes == 0:
+            continue
         read_bytes = int(
             gpu_fs.read_into_tensor(
                 weights_path, tensor, offset=entry_offset, stream=stream

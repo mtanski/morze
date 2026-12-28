@@ -264,9 +264,9 @@ class GpuFsClient:
     ) -> int:
         """Read from path at offset into a contiguous duck-typed CUDA tensor."""
         ptr, nbytes = _validate_tensor(tensor)
-        res = self.read_into_ptr(path, ptr, nbytes, offset=offset, stream=stream)
+        # Register before the native call so mid-transfer errors still evict cached MRs.
         self._register_tensor_finalizer(tensor, ptr, nbytes)
-        return res
+        return self.read_into_ptr(path, ptr, nbytes, offset=offset, stream=stream)
 
     def write_from_tensor(
         self,
@@ -276,9 +276,9 @@ class GpuFsClient:
     ) -> int:
         """Write a contiguous duck-typed CUDA tensor to path."""
         ptr, nbytes = _validate_tensor(tensor)
-        res = self.write_from_ptr(path, ptr, nbytes, stream=stream)
+        # Register before the native call so mid-transfer errors still evict cached MRs.
         self._register_tensor_finalizer(tensor, ptr, nbytes)
-        return res
+        return self.write_from_ptr(path, ptr, nbytes, stream=stream)
 
     def append_from_tensor(
         self,
@@ -288,6 +288,6 @@ class GpuFsClient:
     ) -> int:
         """Append a contiguous duck-typed CUDA tensor to path and return new size."""
         ptr, nbytes = _validate_tensor(tensor)
-        res = self.append_from_ptr(path, ptr, nbytes, stream=stream)
+        # Register before the native call so mid-transfer errors still evict cached MRs.
         self._register_tensor_finalizer(tensor, ptr, nbytes)
-        return res
+        return self.append_from_ptr(path, ptr, nbytes, stream=stream)

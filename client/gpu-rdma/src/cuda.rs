@@ -37,6 +37,7 @@ type FnCuCtxGetCurrent = unsafe extern "C" fn(pctx: *mut CuContext) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "C" fn(ctx: CuContext) -> CuResult;
 type FnCuDevicePrimaryCtxRetain =
     unsafe extern "C" fn(pctx: *mut CuContext, dev: CuDevice) -> CuResult;
+type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(dev: CuDevice) -> CuResult;
 type FnCuDeviceGet = unsafe extern "C" fn(device: *mut CuDevice, ordinal: c_int) -> CuResult;
 type FnCuDeviceGetPciBusId =
     unsafe extern "C" fn(pci_bus_id: *mut c_char, len: c_int, dev: CuDevice) -> CuResult;
@@ -90,6 +91,34 @@ pub enum CudaError {
     InvalidArgument(String),
 }
 
+struct RetainedPrimaryContexts {
+    release: Option<FnCuDevicePrimaryCtxRelease>,
+    devices: std::sync::Mutex<Vec<CuDevice>>,
+}
+
+impl RetainedPrimaryContexts {
+    fn record(&self, dev: CuDevice) {
+        if let Ok(mut guard) = self.devices.lock() {
+            guard.push(dev);
+        }
+    }
+}
+
+impl Drop for RetainedPrimaryContexts {
+    fn drop(&mut self) {
+        let Some(release_fn) = self.release else {
+            return;
+        };
+        if let Ok(mut guard) = self.devices.lock() {
+            for dev in guard.drain(..) {
+                unsafe {
+                    let _ = release_fn(dev);
+                }
+            }
+        }
+    }
+}
+
 /// Dynamically loaded CUDA Driver API (`libcuda.so.1`).
 #[derive(Clone)]
 pub struct CudaDriver {
@@ -98,6 +127,8 @@ pub struct CudaDriver {
     cu_ctx_get_current: FnCuCtxGetCurrent,
     cu_ctx_set_current: Option<FnCuCtxSetCurrent>,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
+    cu_device_primary_ctx_release: Option<FnCuDevicePrimaryCtxRelease>,
+    retained_primary: Arc<RetainedPrimaryContexts>,
     cu_device_get: FnCuDeviceGet,
     cu_device_get_pci_bus_id: FnCuDeviceGetPciBusId,
     cu_mem_alloc_v2: FnCuMemAllocV2,
@@ -140,6 +171,10 @@ impl CudaDriver {
                 b"cuDevicePrimaryCtxRetain\0",
                 "cuDevicePrimaryCtxRetain",
             )?;
+            let cu_device_primary_ctx_release = lib
+                .get::<FnCuDevicePrimaryCtxRelease>(b"cuDevicePrimaryCtxRelease\0")
+                .ok()
+                .map(|s| *s);
             let cu_device_get =
                 *load_sym::<FnCuDeviceGet>(&lib, b"cuDeviceGet\0", "cuDeviceGet")?;
             let cu_device_get_pci_bus_id = *load_sym::<FnCuDeviceGetPciBusId>(
@@ -190,6 +225,11 @@ impl CudaDriver {
                 cu_ctx_get_current,
                 cu_ctx_set_current,
                 cu_device_primary_ctx_retain,
+                cu_device_primary_ctx_release,
+                retained_primary: Arc::new(RetainedPrimaryContexts {
+                    release: cu_device_primary_ctx_release,
+                    devices: std::sync::Mutex::new(Vec::new()),
+                }),
                 cu_device_get,
                 cu_device_get_pci_bus_id,
                 cu_mem_alloc_v2,
@@ -237,12 +277,21 @@ impl CudaDriver {
         if let Some(ctx) = self.ctx_get_current()? {
             return Ok(ctx);
         }
+        let set_fn = self.cu_ctx_set_current.ok_or_else(|| {
+            CudaError::MissingSymbol("cuCtxSetCurrent", "symbol not loaded".into())
+        })?;
         let dev = self.device_get(device_ordinal)?;
         let ctx = self.device_primary_ctx_retain(dev)?;
-        if let Some(set_fn) = self.cu_ctx_set_current {
-            let rc = unsafe { set_fn(ctx) };
-            check_cu("cuCtxSetCurrent", rc)?;
+        let rc = unsafe { set_fn(ctx) };
+        if let Err(err) = check_cu("cuCtxSetCurrent", rc) {
+            if let Some(release_fn) = self.cu_device_primary_ctx_release {
+                unsafe {
+                    let _ = release_fn(dev);
+                }
+            }
+            return Err(err);
         }
+        self.retained_primary.record(dev);
         Ok(ctx)
     }
 

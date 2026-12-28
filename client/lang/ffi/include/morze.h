@@ -173,6 +173,7 @@ void morze_gpu_fs_free(MorzeGpuFsClient* client);
 int32_t morze_gpu_fs_read_into_ptr(MorzeGpuFsClient* client, const char* path, uint64_t offset, size_t len, void* gpu_dev_ptr, void* cuda_stream, size_t* out_bytes_read);
 int32_t morze_gpu_fs_write_from_ptr(MorzeGpuFsClient* client, const char* path, const void* gpu_dev_ptr, size_t len, void* cuda_stream);
 int32_t morze_gpu_fs_append_from_ptr(MorzeGpuFsClient* client, const char* path, const void* gpu_dev_ptr, size_t len, void* cuda_stream, uint64_t* out_new_size);
+int32_t morze_gpu_fs_evict_ptr(MorzeGpuFsClient* client, const void* gpu_dev_ptr, size_t len, int32_t* out_evicted);
 
 #ifdef __cplusplus
 }

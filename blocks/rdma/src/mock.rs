@@ -264,6 +264,13 @@ impl MockRdmaBackend {
             MockFault::None => {}
         }
 
+        if len > remote.len as usize {
+            return Err(RdmaError::InvalidArgument(format!(
+                "transfer len {len} exceeds remote descriptor len {}",
+                remote.len
+            )));
+        }
+
         let local_mr = self
             .find_mr_by_lkey(local.lkey)
             .ok_or_else(|| RdmaError::InvalidArgument("unknown local lkey".into()))?;
@@ -272,6 +279,20 @@ impl MockRdmaBackend {
             .checked_add(local_offset as u64)
             .ok_or_else(|| RdmaError::InvalidArgument("local addr overflow".into()))?;
         let _ = Self::check_range(local_addr, len, local_mr)?;
+
+        if !is_write && (local_mr.access & crate::IBV_ACCESS_LOCAL_WRITE) == 0 {
+            self.push_wc(
+                send_cq,
+                WorkCompletion {
+                    wr_id,
+                    status: WcStatus::LocProtErr,
+                    opcode: 2,
+                    byte_len: 0,
+                    qp_num: qpn,
+                },
+            )?;
+            return Ok(());
+        }
 
         let remote_mr = match self.find_mr_by_rkey(remote.rkey) {
             Some(mr) => mr,
@@ -398,33 +419,14 @@ impl RdmaBackend for MockRdmaBackend {
     fn reg_dmabuf_mr(
         &mut self,
         _fd: RawFd,
-        offset: u64,
-        len: usize,
-        iova: u64,
-        access: u32,
+        _offset: u64,
+        _len: usize,
+        _iova: u64,
+        _access: u32,
     ) -> Result<MrHandle, RdmaError> {
-        if len == 0 {
-            return Err(RdmaError::InvalidArgument("dmabuf len must be > 0".into()));
-        }
-        let id = self.next_mr_id;
-        self.next_mr_id += 1;
-        let key = self.next_key;
-        self.next_key += 1;
-        let mr = MockMr {
-            addr: iova.wrapping_add(offset),
-            len,
-            lkey: key,
-            rkey: key,
-            access,
-        };
-        let info = MrInfo {
-            addr: mr.addr,
-            len: mr.len,
-            lkey: mr.lkey,
-            rkey: mr.rkey,
-        };
-        self.mrs.insert(id, mr);
-        Ok(MrHandle { id, info })
+        Err(RdmaError::NotAvailable(
+            "MockRdmaBackend does not support reg_dmabuf_mr".into(),
+        ))
     }
 
     fn dereg_mr(&mut self, mr: MrHandle) -> Result<(), RdmaError> {
