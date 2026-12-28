@@ -84,7 +84,14 @@ fn under(dir: &Path, suffix: &str) -> Vec<PathBuf> {
 fn documents(root: &Path) -> BTreeMap<PathBuf, Doc> {
     let mut paths = under(&root.join("docs"), ".md");
     for extra in [
+        "README.md",
+        "TODO.md",
+        "models/blocks/README.md",
+        "models/cnode/README.md",
+        "models/lfsnode/README.md",
+        "models/rnode/README.md",
         "models/shinkansen/README.md",
+        "models/snode/README.md",
         "shinkansen/README.md",
     ] {
         paths.push(root.join(extra));

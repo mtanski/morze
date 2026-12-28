@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # GitHub-hosted ubuntu-latest runners lack delegated user systemd cgroup v2 scopes.
+  CAPPED_ALLOW_UNCAPPED: "1"
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run repository hygiene checks
+        run: ./scripts/check-hygiene.sh
+
+  quint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: models/shinkansen/package-lock.json
+      - name: Install Quint CLI
+        working-directory: models/shinkansen
+        run: npm ci --no-audit --no-fund
+      - name: Run unified Quint model gate
+        run: timeout 600 ./scripts/capped.sh -m 6G -- bash scripts/quint.sh
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bazelbuild/setup-bazelisk@v3
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/bazel-disk
+            ~/.cache/bazel-repo
+          key: bazel-docs-${{ runner.os }}-${{ hashFiles('MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: bazel-docs-${{ runner.os }}-
+      - name: Run documentation citation and encoding gate
+        run: >-
+          timeout 360 ./scripts/capped.sh -m 6G --
+          bazel test --jobs=4 --config=integration
+          --disk_cache=$HOME/.cache/bazel-disk
+          --repository_cache=$HOME/.cache/bazel-repo
+          //shinkansen:docs
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bazelbuild/setup-bazelisk@v3
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/bazel-disk
+            ~/.cache/bazel-repo
+          key: bazel-unit-${{ runner.os }}-${{ hashFiles('MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: bazel-unit-${{ runner.os }}-
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto protobuf-compiler nasm python3-dev
+      - name: Run Bazel unit tests
+        run: >-
+          timeout 1200 ./scripts/capped.sh -m 6G --
+          bazel test --jobs=4
+          --disk_cache=$HOME/.cache/bazel-disk
+          --repository_cache=$HOME/.cache/bazel-repo
+          //...
+      - name: Enforce disallowed-types clippy policy
+        run: cargo clippy --workspace --lib --bins -- -D clippy::disallowed_types
+      - name: Check Cargo workspace targets
+        run: cargo check --workspace --all-targets
+
+  e2e:
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bazelbuild/setup-bazelisk@v3
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/bazel-disk
+            ~/.cache/bazel-repo
+          key: bazel-unit-${{ runner.os }}-${{ hashFiles('MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: bazel-unit-${{ runner.os }}-
+      - name: Run Bazel integration and E2E suite
+        run: >-
+          timeout 900 ./scripts/capped.sh -m 6G --
+          bazel test --jobs=4 --config=integration
+          --disk_cache=$HOME/.cache/bazel-disk
+          --repository_cache=$HOME/.cache/bazel-repo
+          //...
+
+  syscalls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace and native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace capnproto protobuf-compiler nasm
+      - name: Build release daemons
+        run: >-
+          cargo build --release -j 2
+          -p snode --bin snode --bin snode-bench --bin snode-fsck
+          -p cnode --bin cnode
+          -p lfsnode --bin lfsnode --bin lfsnode-bench
+          -p morzedb-dbnode --bin dbnode
+      - name: Run snode hot-path syscall gate
+        run: timeout 180 ./scripts/capped.sh -m 6G -- ./scripts/check-hotpath-syscalls.sh
+      - name: Run lfsnode hot-path syscall gate
+        run: timeout 180 ./scripts/capped.sh -m 6G -- ./scripts/check-hotpath-syscalls.sh --lfsnode
+      - name: Run dbnode hot-path syscall gate
+        run: timeout 180 ./scripts/capped.sh -m 6G -- ./scripts/check-dbnode-syscalls.sh

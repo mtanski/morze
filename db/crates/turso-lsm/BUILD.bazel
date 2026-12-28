@@ -4,6 +4,14 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+filegroup(
+    name = "doc_sources",
+    srcs = glob([
+        "src/**/*.rs",
+        "tests/**/*.rs",
+    ]),
+)
+
 rust_library(
     name = "turso-lsm",
     srcs = glob(["src/**/*.rs"]),

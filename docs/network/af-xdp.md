@@ -210,7 +210,7 @@ UMEMs, zero shared rings, zero cross-lane handoff, and full
 - **Real NICs**: program hardware flow-director rules:
   `ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>`.
 - **veth testbench**: configure `K` queues with `ethtool -L` and steer
-  on the peer veth with `tc` egress:
+  on the peer veth with `tc` egress via `scripts/setup-veth-afxdp.sh`:
   `tc filter add dev <peer> egress protocol ip flower ip_proto udp dst_port <P+i> action skbedit queue_mapping <i>`.
 - **Multi-drive host limits**: Linux allows one XDP program per NIC
   (use one multi-drive process per host or a pinned shared

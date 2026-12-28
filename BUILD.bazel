@@ -16,11 +16,13 @@ gazelle_binary(
         "@gazelle//language/go",
         "@gazelle_rust//rust_language",
     ],
+    tags = ["manual"],
 )
 
 gazelle(
     name = "gazelle",
     gazelle = ":gazelle_bin",
+    tags = ["manual"],
 )
 
 gazelle(
@@ -28,6 +30,7 @@ gazelle(
     command = "fix",
     extra_args = ["-mode=diff"],
     gazelle = ":gazelle_bin",
+    tags = ["manual"],
 )
 
 exports_files([
@@ -40,20 +43,18 @@ exports_files([
 
 filegroup(
     name = "docs_files",
-    srcs = glob([
-        "README.md",
-        "docs/**/*.md",
-        "models/cnode/README.md",
-        "models/cnode/*.qnt",
-        "models/lfs_multilane/*.qnt",
-        "models/lsm.qnt",
-        "models/mdb.qnt",
-        "models/shinkansen/README.md",
-        "models/shinkansen/*.qnt",
-        "models/snode/README.md",
-        "models/snode/*.qnt",
-        "scripts/*.sh",
-    ]) + [
+    srcs = glob(
+        [
+            "README.md",
+            "TODO.md",
+            "docs/**/*.md",
+            "models/**/*.md",
+            "models/**/*.qnt",
+            "db/models/*.qnt",
+            "scripts/*.sh",
+        ],
+        exclude = ["models/**/node_modules/**"],
+    ) + [
         "//blocks/cache:doc_sources",
         "//blocks/ec:doc_sources",
         "//blocks/http:doc_sources",
@@ -68,9 +69,15 @@ filegroup(
         "//client/cnode:doc_sources",
         "//client/core:doc_sources",
         "//client/fs:doc_sources",
+        "//client/gpu-rdma:doc_sources",
         "//client/morze-ctl:doc_sources",
         "//client/snode:doc_sources",
         "//cnode:doc_sources",
+        "//db/crates/bench:doc_sources",
+        "//db/crates/cli:doc_sources",
+        "//db/crates/client:doc_sources",
+        "//db/crates/dbnode:doc_sources",
+        "//db/crates/turso-lsm:doc_sources",
         "//diskio:doc_sources",
         "//laneio:doc_sources",
         "//lfsnode:doc_sources",
@@ -80,5 +87,116 @@ filegroup(
         "//rnode:doc_sources",
         "//shinkansen:doc_sources",
         "//snode:doc_sources",
+    ],
+)
+
+alias(
+    name = "snode",
+    actual = "//snode:snode",
+)
+
+alias(
+    name = "snode-bench",
+    actual = "//snode:snode-bench",
+)
+
+alias(
+    name = "snode-fsck",
+    actual = "//snode:snode-fsck",
+)
+
+alias(
+    name = "cnode",
+    actual = "//cnode:cnode",
+)
+
+alias(
+    name = "lfsnode",
+    actual = "//lfsnode:lfsnode",
+)
+
+alias(
+    name = "lfsnode-bench",
+    actual = "//lfsnode:lfsnode-bench",
+)
+
+alias(
+    name = "rnode",
+    actual = "//rnode:rnode",
+)
+
+alias(
+    name = "morze-ctl",
+    actual = "//client/morze-ctl:morze-ctl",
+)
+
+alias(
+    name = "dbnode",
+    actual = "//db/crates/dbnode:dbnode_bin",
+)
+
+alias(
+    name = "morzedb-bench",
+    actual = "//db/crates/bench:morzedb_bench_bin",
+)
+
+alias(
+    name = "morzedb-cli",
+    actual = "//db/crates/cli:morzedb_cli_bin",
+)
+
+test_suite(
+    name = "e2e",
+    tags = ["manual"],
+    tests = [
+        "//blocks/log:e2e_log",
+        "//blocks/log:sim_log",
+        "//blocks/rdma:rdma_tests",
+        "//client/fs:battle_e2e",
+        "//client/fs:e2e_ec_reencode",
+        "//client/fs:e2e_fiber_fs",
+        "//client/fs:e2e_fs",
+        "//client/fs:e2e_log_layer2",
+        "//client/gpu-rdma:gpu_rdma_tests",
+        "//client/lang/cpp:e2e_cpp",
+        "//client/lang/go:morze_test",
+        "//client/lang/python:test_morze",
+        "//client/snode:async_client",
+        "//client/snode:e2e_async_ec",
+        "//client/snode:e2e_ec",
+        "//client/snode:e2e_encoding_tag",
+        "//client/snode:e2e_extent_durable",
+        "//client/snode:e2e_replicated",
+        "//client/snode:fiber_client_test",
+        "//client/snode:tokio_client",
+        "//cnode:cluster_raft_test",
+        "//db/crates/bench:bench_tests",
+        "//db/crates/dbnode:e2e_dbnode_on_lfs",
+        "//db/crates/dbnode:e2e_lfs_storage",
+        "//lfsnode:battle_sim_test",
+        "//lfsnode:extent_snode_e2e_test",
+        "//lfsnode:lsm_store_tests",
+        "//lfsnode:multilane_chaos_test",
+        "//lfsnode:sim_harness_test",
+        "//rnode:e2e_repair_test",
+        "//rnode:sim_repair_test",
+        "//shinkansen:docs",
+        "//snode:rdma_lane_tests",
+    ],
+)
+
+test_suite(
+    name = "rdma_e2e",
+    tags = ["manual"],
+    tests = [
+        "//blocks/rdma:morze_rdma_unit_test",
+        "//blocks/rdma:rdma_tests",
+        "//client/gpu-rdma:gpu_cluster_e2e",
+        "//client/gpu-rdma:gpu_rdma_tests",
+        "//client/gpu-rdma:gpu_rdma_unit_test",
+        "//client/lang/python:test_morze",
+        "//client/lang/python:test_pytorch_cluster_e2e",
+        "//client/snode:e2e_rdma_rxe",
+        "//snode:rdma_lane_tests",
     ],
 )
