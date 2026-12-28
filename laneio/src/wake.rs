@@ -115,7 +115,8 @@ impl LaneWaker {
         }
     }
 
-    /// Build a `DOMAIN_WAKE`-tagged `POLLIN` SQE to wake an `io_uring::wait`.
+    /// Build a one-shot `DOMAIN_WAKE`-tagged `POLLIN` SQE to wake an
+    /// `io_uring::wait`. Callers must re-arm this SQE after each wakeup.
     #[inline]
     pub fn poll_add_sqe(&self, token_id: u64) -> io_uring::squeue::Entry {
         const TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;

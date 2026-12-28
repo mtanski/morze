@@ -48,8 +48,8 @@ fn dec_borrow_depth() {
 /// - `> 0`: number of active shared [`LaneRef`] borrows
 /// - `-1`: one active exclusive [`LaneRefMut`] borrow
 ///
-/// Intentionally `!Sync` and `!Send` when `T` is; lane-owned state stays
-/// on its single owning lane thread.
+/// Intentionally `!Sync` (lane-owned state stays on its single owning lane
+/// thread). `Send` follows `T`.
 pub struct LaneCell<T> {
     value: UnsafeCell<T>,
     borrow: Cell<isize>,
