@@ -51,6 +51,9 @@ project code does, including the examples.
 A test binary that grew to 23 GiB once OOM-killed the whole session.
 Never run project code bare, and never widen a
 limit to make a failing run pass: report the failure.
+Wrap test, benchmark, and server commands in `timeout <secs>` (e.g.
+`timeout 180 ./scripts/capped.sh -m 4G -- ...`) so a deadlocked process cannot
+hang indefinitely, and pass `--jobs=4` to `bazel test //...`.
 
 ## Hot-path discipline (shared-nothing, no mutexes)
 - Do NOT put `Mutex`, `RwLock`, or cross-thread atomics on per-lane hot paths.
@@ -66,6 +69,10 @@ limit to make a failing run pass: report the failure.
 - Do NOT allocate a fresh `Vec` per round or per op on hot paths. Reuse
   scratch buffers (`poll_completions_into`, `poll_read_completions_into`,
   `drain_completions_into`).
+- Do NOT rely on a multi-millisecond `io_uring::wait` timeout to observe
+  `rtrb` pushes from sibling lanes or background workers. Pair lock-free
+  queues with an `eventfd` wakeup doorbell + Dekker `sleeping` flag (or a
+  short adaptive busy-poll window before parking).
 
 ## Deliverables vs. harnesses
 - Harnesses, tests, models, and microbenchmarks validate the deliverable — they
@@ -110,6 +117,31 @@ limit to make a failing run pass: report the failure.
 - **Avoid stale-binary e2e flakes:** Prefer `bazel test --config=e2e //:e2e`.
   When running `cargo test` for e2e suites that spawn `target/{debug,release}`
   binaries, rebuild those binaries first.
+- **Durability ordering & fail-closed GC:** Validate invariants first, then
+  persist/CAS durable state, then commit in-memory state, and only then
+  enqueue/delete obsolete chunks (gated on durable root commit). GC and
+  inventory paths must fail closed on unreachable/`Down` peers or missing
+  pin/barrier state.
+- **Safe concurrent state transitions:** Never snapshot-and-overwrite a whole
+  shared struct across I/O (patch only owned fields on commit). Never replace
+  a live `LsmEngine` in place while memtables, overlays, or uncommitted
+  `DropCf`s exist. Serialize in-process CAS callers sharing one handle.
+- **Production-safe defaults & no silent shortcuts:** `Default` configs must
+  be safe for production (tests override to `0`/in-memory, never vice versa).
+  Never leave ignored `let _ = param;` arguments or swallow errors on
+  state-mutating calls. Do not satisfy a hot-path feature with a
+  background-only or Cargo-only shortcut without reporting the gap honestly.
+- **Modularity, reuse & CLI/API consistency:** Split files before
+  ~1,000-1,500 lines instead of appending new subsystems to monoliths. Reuse
+  or extract shared helpers (`now_ms`, test harnesses, codecs) before writing
+  duplicates. Name tests by subsystem/behavior (never `phase*`/`wave*`). Keep
+  CLI flags consistent across binaries (`--cnode-anchor <path>`,
+  `--cnode-peers <[id=]addr,...>`, env-var auth tokens, `--flag=value`, exit
+  code `2` on usage errors) and use `Duration` (not raw `u64` ms) in public
+  Rust APIs.
+- **Never shrug off a flake:** Never dismiss a test failure that passes on
+  rerun as transient/unrelated. Root-cause it and verify the fix with a
+  5-10x repeat loop before moving on.
 
 ## Testing, Fuzzing & Hardware Emulation
 - **Adversarial & negative protocol tests:** Every RPC handler, wire codec, and

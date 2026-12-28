@@ -13,6 +13,7 @@ rust_library(
         "@crates//:crc32fast",
         "@crates//:lz4_flex",
         "@crates//:rustc-hash",
+        "@crates//:zstd",
     ],
 )
 

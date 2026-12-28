@@ -3,7 +3,7 @@
 //! Format v2 features:
 //! - Prefix-delta key encoding with unsigned LEB128 varints and restart points
 //!   every [`RESTART_INTERVAL`] entries.
-//! - Per-block compression (`None`, `Lz4`, or optional `Zstd`) with automatic
+//! - Per-block compression (`None`, `Lz4`, or `Zstd`) with automatic
 //!   fallback to `None` when compression does not shrink the block.
 //! - Flat zero-copy [`SstBlock`] backed by `Arc<[u8]>` + `Arc<[u32]>` restart
 //!   offsets (no per-entry heap allocations).
@@ -45,12 +45,7 @@ pub enum CompressionCodec {
     None = 0,
     /// Pure-Rust LZ4 block compression via `lz4_flex`.
     Lz4 = 1,
-    /// Optional Zstd block compression via `zstd` (requires the `zstd` feature).
-    ///
-    /// When the `zstd` feature is disabled, encoding falls back cleanly to
-    /// [`CompressionCodec::Lz4`] (or [`CompressionCodec::None`] when LZ4 does
-    /// not shrink the block) and decoding tag `2` returns
-    /// [`SstError::InvalidEncoding`].
+    /// Zstd block compression via `zstd`.
     Zstd = 2,
 }
 
@@ -181,27 +176,20 @@ fn encode_framed_block(
             encode_lz4_or_raw(raw, uncomp_len, out);
         }
         CompressionCodec::Zstd => {
-            #[cfg(feature = "zstd")]
-            {
-                if let Ok(compressed) = zstd::bulk::compress(raw, 3) {
-                    if compressed.len() < raw.len() {
-                        out.push(CompressionCodec::Zstd as u8);
-                        out.extend_from_slice(&uncomp_len.to_le_bytes());
-                        out.extend_from_slice(&compressed);
-                    } else {
-                        out.push(CompressionCodec::None as u8);
-                        out.extend_from_slice(&uncomp_len.to_le_bytes());
-                        out.extend_from_slice(raw);
-                    }
+            if let Ok(compressed) = zstd::bulk::compress(raw, 3) {
+                if compressed.len() < raw.len() {
+                    out.push(CompressionCodec::Zstd as u8);
+                    out.extend_from_slice(&uncomp_len.to_le_bytes());
+                    out.extend_from_slice(&compressed);
                 } else {
                     out.push(CompressionCodec::None as u8);
                     out.extend_from_slice(&uncomp_len.to_le_bytes());
                     out.extend_from_slice(raw);
                 }
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                encode_lz4_or_raw(raw, uncomp_len, out);
+            } else {
+                out.push(CompressionCodec::None as u8);
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+                out.extend_from_slice(raw);
             }
         }
         CompressionCodec::None => {
@@ -249,26 +237,18 @@ fn decode_framed_block(bytes: &[u8]) -> Result<Vec<u8>, SstError> {
             Ok(decompressed)
         }
         CompressionCodec::Zstd => {
-            #[cfg(feature = "zstd")]
-            {
-                use std::io::Read;
-                let decoder = zstd::stream::read::Decoder::new(body)
-                    .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
-                let mut decompressed = Vec::with_capacity(body.len().min(uncomp_len));
-                decoder
-                    .take((uncomp_len as u64).saturating_add(1))
-                    .read_to_end(&mut decompressed)
-                    .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
-                if decompressed.len() != uncomp_len {
-                    return Err(SstError::InvalidEncoding("zstd output length mismatch"));
-                }
-                Ok(decompressed)
+            use std::io::Read;
+            let decoder = zstd::stream::read::Decoder::new(body)
+                .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
+            let mut decompressed = Vec::with_capacity(body.len().min(uncomp_len));
+            decoder
+                .take((uncomp_len as u64).saturating_add(1))
+                .read_to_end(&mut decompressed)
+                .map_err(|_| SstError::InvalidEncoding("zstd decompress failed"))?;
+            if decompressed.len() != uncomp_len {
+                return Err(SstError::InvalidEncoding("zstd output length mismatch"));
             }
-            #[cfg(not(feature = "zstd"))]
-            {
-                let _ = body;
-                Err(SstError::InvalidEncoding("zstd feature not enabled"))
-            }
+            Ok(decompressed)
         }
     }
 }
