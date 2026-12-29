@@ -1,70 +1,96 @@
-# `blocks/log` Design
+# Replicated Append-Only Log (`morze-log`)
 
-Durable, replicated append-only log built on `cnode` pool placement and `snode`
-segmented pool chunks.
+`blocks/log` implements a durable, replicated append-only log over `cnode`
+manifests and `snode` segmented pool chunks. Core state transitions are pure
+sans-IO Rust; production network/storage adapters sit behind the `clients`
+Cargo feature.
 
-## 1. Layered Architecture
+## 1. When to use
 
-`blocks/log` separates pure log state transitions from network/storage adapters:
+- Building replicated WALs, metadata journals, or event streams on top of
+  `snode` pool chunks with single-writer lease fencing and automatic segment
+  rollover.
+- Testing log recovery, torn tails, and stale-writer fencing deterministically
+  in-memory by plugging mock `LogManifestStore` / `LogChunkStore` impls into
+  `LogWriter` and `LogReader`.
 
-- **Core (sans-IO):** [`LogWriter`](../../blocks/log/src/writer.rs),
-  [`LogReader`](../../blocks/log/src/reader.rs), and
-  [`codec`](../../blocks/log/src/codec.rs). Zero threads, zero locks, zero
-  async runtime. All I/O goes through [`LogManifestStore`] and [`LogChunkStore`]
-  in [`traits.rs`](../../blocks/log/src/traits.rs).
-- **Production adapters (`clients` feature):**
-  [`CnodeManifestStore`](../../blocks/log/src/snode_adapter.rs) stores packed
-  Cap'n Proto manifests (`blocks/log/schema/log_manifest.capnp`) in `cnode` KV
-  guarded by lease epochs, while
-  [`SnodeLogStore`](../../blocks/log/src/snode_adapter.rs) appends, seals,
-  range-reads, and deletes chunks directly on `snode`.
+## 2. Why This (and Not X)
 
-## 2. Wire Framing
+- **Layered sans-IO log over shared pool chunks vs Raft per shard:** Running a
+  consensus group inside every storage shard multiplies heartbeat traffic,
+  thread/timer overhead, and failure-domain coupling. Separating a single
+  fenced writer (`cnode` epoch lease + `OP_POOL_SEAL` quorum fencing on `snode`)
+  keeps steady-state appends at zero manifest RPCs while reusing Morze's
+  existing replication layer.
+- **Sans-IO core vs bundled async runtime:** `LogWriter`, `LogReader`, and
+  `codec` own zero threads, locks, or sockets, so callers can run them under
+  fibers, sync tests, or custom `snode` adapters.
 
-Every record appended to a log segment uses a fixed 28-byte little-endian header
-followed by raw payload bytes:
+## 3. Core concepts
 
-```text
-+---------------+---------------+---------------+---------------+---------------+---------------+
-| magic: MZLG   | len: u32 LE   | crc32: u32 LE | epoch: u64 LE | lsn: u64 LE   | payload       |
-| (4 bytes)     | (4 bytes)     | (4 bytes)     | (8 bytes)     | (8 bytes)     | (`len` bytes) |
-+---------------+---------------+---------------+---------------+---------------+---------------+
+- **Traits and adapters (`blocks/log/src/traits.rs`, `snode_adapter.rs`)**:
+  - Core depends only on `LogManifestStore` and `LogChunkStore`.
+  - With `feature = "clients"`, `CnodeManifestStore` stores packed Cap'n Proto
+    manifests (`blocks/log/schema/log_manifest.capnp`) guarded by lease epochs,
+    and `SnodeLogStore` performs chunk append, seal, range-read, and delete RPCs.
+- **Wire framing (`blocks/log/src/codec.rs`)**:
+  Every record has a 28-byte little-endian header (`HEADER_LEN = 28`):
+
+  ```text
+  [magic: "MZLG" (4B)][len: u32 LE][crc32: u32 LE][epoch: u64 LE][lsn: u64 LE][payload]
+  ```
+
+  `crc32` is IEEE CRC32 over `[epoch][lsn][payload]`. Readers stop scanning a
+  segment at the first invalid magic, truncated frame, or CRC mismatch.
+- **Quorum seal fencing (`OP_POOL_SEAL`)**:
+  1. On `LogWriter::open`, the new writer acquires a strictly higher `epoch`
+     from `cnode` and issues `OP_POOL_SEAL` on any unsealed segment.
+  2. Once a quorum (`W = 2` of `N = 3`) seals the chunk, replicas reject stale
+     appends immediately with `CODE_SEALED`.
+  3. The new writer reconciles the committed tail (bounded by
+     `MAX_RECONCILE_SEGMENT_BYTES = 256 MiB`), advances `next_lsn`, and opens a
+     fresh active segment.
+- **Rollover and poisoning**:
+  - `append_batch` pre-rolls before pushing a non-empty segment past
+    `max_segment_bytes` and post-rolls after degraded writes (`W < N`) or when
+    `active_offset >= max_segment_bytes`.
+  - If `seal_chunk` succeeds during rollover and `cas_manifest` fails, the
+    writer records the segment sealed locally and poisons itself so no future
+    append can touch the sealed chunk.
+
+## 4. Minimal Rust example
+
+```rust
+use cnode::ProtectionSpec;
+use morze_log::{LogConfig, LogError, LogWriter};
+# use morze_log::{LogChunkStore, LogManifestStore};
+
+fn write_and_trim<M: LogManifestStore, C: LogChunkStore>(
+    manifests: &mut M,
+    chunks: &mut C,
+) -> Result<(), LogError> {
+    let cfg = LogConfig::new(0, ProtectionSpec::Replicate { n: 3, w: 2 });
+    let mut writer = LogWriter::open("wal-main", 1, cfg, 30_000, 1_000, manifests, chunks)?;
+
+    let first_lsn = writer.append(b"entry-1", manifests, chunks)?;
+    let _range = writer.append_batch(&[b"entry-2", b"entry-3"], manifests, chunks)?;
+
+    // Commits updated manifest FIRST, then deletes sealed segments < lsn.
+    let _deleted_segs = writer.trim_before(first_lsn + 1, manifests, chunks)?;
+    Ok(())
+}
 ```
 
-- `magic`: ASCII bytes `0x4D, 0x5A, 0x4C, 0x47` (`MZLG`).
-- `len`: byte length of `payload` only (excludes the 28-byte header).
-- `crc32`: IEEE CRC32 over `[epoch][lsn][payload]`.
-- `epoch`: strictly monotonic writer epoch assigned during takeover.
-- `lsn`: strictly monotonic log sequence number within the log stream.
+## 5. Key invariants & limits
 
-Manifests use packed Cap'n Proto (`schema/log_manifest.capnp`) with bounded
-segment list decoding. Readers stop scanning a segment at the first invalid
-magic, truncated frame, or CRC mismatch.
-
-## 3. Quorum Seal Fencing (`OP_POOL_SEAL`)
-
-1. A new writer acquires the next strictly higher `epoch` from `cnode` and
-   issues `OP_POOL_SEAL` on any unsealed segment.
-2. Once a quorum (`W=2` of `N=3`) acknowledges `OP_POOL_SEAL`, replicas reject
-   subsequent appends from a stale writer with `CODE_SEALED` immediately.
-3. The new writer reconciles the committed prefix (bounded by
-   `MAX_RECONCILE_SEGMENT_BYTES = 256 MiB`), advances `next_lsn`, and opens a
-   fresh active segment at the new `epoch`.
-
-## 4. Rollover & Poisoning Discipline
-
-- `append_batch` pre-rolls to a new segment before pushing a non-empty segment
-  past `max_segment_bytes`, and post-rolls after degraded writes (`W < N`) or
-  when `active_offset >= max_segment_bytes`.
-- If `seal_chunk` succeeds during `roll_segment` and `cas_manifest` subsequently
-  fails, the segment is recorded as sealed locally and the writer is marked
-  poisoned so no subsequent append or `try_prepare_append` can write to the
-  sealed chunk.
-- `commit_prepared_append` validates active segment identity, offset, LSN, and
-  acknowledged `new_len`, poisoning the writer on mismatch.
-
-## 5. Manifest-First GC (`trim_before`)
-
-`trim_before(lsn)` commits the updated manifest **first**, removing sealed
-segments whose `end_lsn < lsn`, and only deletes underlying chunks after
-`cas_manifest` succeeds.
+- **Defaults:** `DEFAULT_MAX_SEGMENT_BYTES = 64 MiB`,
+  `DEFAULT_MAX_RPC_BYTES = 960 KiB`,
+  `MAX_RECONCILE_SEGMENT_BYTES = 256 MiB`.
+- **Manifest-first GC:** `trim_before(lsn)` commits `cas_manifest` before
+  deleting any underlying chunk, so a crash never leaves a live manifest
+  pointing at deleted segments.
+- **Fail-closed poisoning:** `commit_prepared_append` verifies active segment
+  identity, offset, LSN, and acknowledged `new_len`, poisoning the writer on
+  any mismatch instead of silently continuing.
+- **Zero hot-path manifest RPCs:** Steady-state `append` / `append_batch` talk
+  only to `snode` replicas until rollover or trim.
