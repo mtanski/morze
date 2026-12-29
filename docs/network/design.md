@@ -55,12 +55,12 @@ Figure S1. Four layers, two bearers.
 ```
 
 - A **flow** is always `(session, class)`.
-- **One engine per NIC queue** owns sockets, sessions, streams, credits,
-  frame pools, and RDMA queue pairs.
-- **One reactor per lane** owns devices, `io_uring`, checksums, index,
-  commits, GC, scrub, and repair jobs.
-- Both roles share the same small runtime (pollers, timer wheel, SPSC
-  rings) and talk exclusively over SPSC rings (`docs/reactor/reactor.md`).
+- **One pinned lane per core** owns its network bearer, sessions,
+  streams, credits, frame pools, optional RDMA queue pairs, and local
+  storage or metadata shards on one shared `io_uring` ring.
+- **Cross-lane forwarding and off-lane workers** communicate over
+  lock-free `rtrb` SPSC rings paired with `laneio::WakeDoorbell`
+  (`docs/reactor/reactor.md`).
 
 ## N4. Wire format
 
@@ -447,8 +447,9 @@ Rules keeping the crate reusable:
    frames.
 
 Service integration:
-- **Node daemon:** engines embedded next to lanes (`docs/reactor/reactor.md`),
-  serving all storage ops.
+- **Node daemon:** transport sessions fused directly onto each storage
+  or metadata lane on one shared `io_uring` ring
+  (`docs/reactor/reactor.md`), serving all storage ops.
 - **S3 front end:** client library; HTTPS stays outside.
 - **NVMe-oF service:** client library toward nodes; SPDK target toward
   hosts initially.
@@ -777,7 +778,7 @@ Out of scope: migration, path validation, selective ACKs beyond
 
 | Paper | Key contribution we use |
 | --- | --- |
-| Snap and Pony Express (SOSP 2019) | Engine/lane split, SPSC queues, flows vs streams, posted credits, just-in-time packets, batching. |
+| Seastar / ScyllaDB | Shared-nothing thread-per-core reactor, per-core SPSC forwarding mesh, lock-free sharded ownership. |
 | Swift (SIGCOMM 2020) | Separate fabric/endpoint delay targets, immediate ACKs, pacing, no PFC. |
 | eRPC (NSDI 2019) | Packet credits per flow, fixed concurrent request slots, client-owned recovery state. |
 | MTP (NSDI 2025) | Message-granularity reliability and credit independent of packet numbers. |

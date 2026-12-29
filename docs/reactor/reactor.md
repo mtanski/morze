@@ -1,186 +1,155 @@
-# The Reactor: One Thread per Core
+# The Reactor: Shared-Nothing Thread per Core
 
 Locks, cross-thread buffer copies, and general-purpose async runtimes
-add tail latency and hide `io_uring` control. The reactor gives each
-core one thread, one loop, and exclusive ownership of its resources.
+add tail latency and hide `io_uring` control. Inspired by Seastar and
+ScyllaDB, Morze runs one pinned thread per core. Each lane owns its own
+`laneio::Ring` (`io_uring`), network socket or queue (`shinkansen` UDP
+`SO_REUSEPORT` cBPF, `AF_XDP` 1:1 queue, and optional RDMA CQ),
+registered buffer pools, and local storage or metadata shards.
 
 The `reactor` crate provides the scheduling primitives and `laneio`
-provides the shared per-lane `io_uring` ring. Higher layers -- the
-storage lane engine and the network transport engine -- are not part of
-this base layer and build on top of these two crates.
+provides the shared per-lane `io_uring` ring, domain accounting, and
+wakeup doorbell. Storage (`snode`), filesystem (`lfsnode`), and database
+(`dbnode`) daemons fuse their network sessions and shard state directly
+onto these per-core lanes.
 
-Two roles share the same reactor loop model:
+## Why This (and Not X)
 
-- **Lane reactor**: owns storage devices, `io_uring` rings, checksums,
-  codecs, indexes, commits, GC, scrub, and repair jobs. One thread per
-  core, with zero or more lanes per reactor.
-- **Transport engine**: owns sockets, sessions, streams, credits, frame
-  pools, and RDMA queue pairs and completion queues. One thread per NIC
-  queue (or per NUMA node, whichever is smaller). The engine never
-  touches storage devices.
+| Choice | Why this | Why not the obvious alternative |
+| --- | --- | --- |
+| Fused shared-nothing per-core lane | Steering packets directly to the owning shard lane removes cross-thread hops on the common path and lets one `io_uring_enter` drive both network and disk I/O. | Separate transport and application threads (as in Pony Express) force a cross-core queue hop on every RPC even when the packet already belongs to the local shard. |
+| `UnsafeCell` + lock-free `rtrb` SPSC mesh | Exclusive lane ownership eliminates hot-path mutexes, `RwLock`s, and cache-line bouncing while preserving deterministic p99 latency under PCIe 5.0 NVMe saturation. | Tokio or mutex-guarded threadpools introduce work-stealing jitter, shared-state contention, and unpredictable tail spikes. |
+| Stackful fibers (`corosensei`) for cold paths | Multi-step metadata, WAL rollover, and repair logic stays straight-line while yielding asynchronously on the lane ring. | Blocking the lane stalls every shard on that core; coloring every protocol state machine with `async` adds boilerplate and complexity. |
 
-Both roles use the same runtime primitives: pollers, wake deadlines,
-and SPSC rings.
-
-## R1. The loop, both roles
+## R1. The Per-Core Lane Loop
 
 ```text
-+--------------------------------------------------------------------+
-|                One Thread per Core (Single-Lane Loop)              |
-|                                                                    |
-|  1. Poll CQs          ->  2. Drain SPSC queues ->  3. Run tasks    |
-|     - io_uring CQ            - cmd in (descs)         - token      |
-|     - bearer CQ              - cpl out (descs)          bucket     |
-|     - cross-role SPSC                                   budgets    |
-|         ^                                                  |       |
-|         |                                                  v       |
-|  6. Advance timers    <-  5. Reap CQEs         <-  4. Submit SQEs  |
-|     - deadlines/leases       - return buffers         - fg batch   |
-|     - idle wake via          - advance streams        - bg batch   |
-|       io_uring_enter         - check deadlines        (isolated)   |
-+--------------------------------------------------------------------+
-
-  lane reactor: polls io_uring rings and lane SPSC rings
-  engine:       polls bearer CQs and lane SPSC rings
++----------------------------------------------------------------------+
+|                One Thread per Core (Single-Lane Loop)                |
+|                                                                      |
+|  1. Reap CQEs         ->  2. Drain SPSC rings  ->  3. Run ready work |
+|     - io_uring CQ            - cross-lane mesh        - state machs  |
+|       (NET / DEV /           - bg worker replies      - shard fibers |
+|        WakeDoorbell)           (e.g. UnitManager)     - budgets      |
+|     - opt. RDMA/AF_XDP                                       |       |
+|         ^                                                    v       |
+|         |                                                    |       |
+|  6. Park on ring      <-  5. Timers & flushes  <-  4. Submit SQEs    |
+|     - arm WakeDoorbell       - deadlines/leases       - net + disk   |
+|     - io_uring_enter         - dirty metrics/logs       batched on   |
+|       (min_complete=1)                                  one Ring     |
++----------------------------------------------------------------------+
 ```
 
-Both roles execute the same six steps in order:
+Every attached lane repeats the same six steps:
 
-1. **Poll completion queues**: `io_uring` rings, transport bearer CQs,
-   and cross-role SPSC rings.
-2. **Drain cross-role queues**: commands in and completions out. SPSC
-   rings carry buffer descriptors, never data copies.
-3. **Run ready tasks**: execute due tasks under budgets so background
-   work cannot starve foreground I/O.
-4. **Submit `io_uring` SQEs**: foreground and background work use
-   separate SQE batches and priorities.
-5. **Reap CQEs and return credits**: return buffers to pools, advance
-   streams, and check deadlines.
-6. **Advance timers**: fire due deadlines and leases. Wake no later
-   than the next timer.
-
-Batching amortizes syscall cost. Idle lanes sharing an `io_uring` ring
-block in `io_uring_enter(min_complete=1, timeout)` through
-`laneio::Ring::wait` or `laneio::Ring::wait_if_idle`. Bearers without
-an in-kernel wait fall back to the executor's short nap.
+1. **Reap completions:** drain the lane's `io_uring` CQ (routed by the
+   top 16 bits of `user_data` into `DOMAIN_NETWORK`, `DOMAIN_DEVICE`,
+   and `WakeDoorbell`) and poll any attached `AF_XDP` or RDMA CQ.
+2. **Drain SPSC rings:** process cross-lane forwarding requests and
+   background-worker replies (such as `UnitManager` unit grants) over
+   lock-free `rtrb` SPSC rings carrying descriptors or owned messages.
+3. **Run ready work:** advance protocol state machines and per-shard
+   fibers under foreground and background budgets so maintenance work
+   cannot starve foreground I/O.
+4. **Submit SQEs:** push batched network and disk submissions into the
+   lane's single `laneio::Ring`.
+5. **Advance timers and flushes:** fire due deadlines and leases and
+   publish dirty-tracked metrics and non-blocking log ring entries.
+6. **Park cleanly:** arm `WakeDoorbell` (Dekker `SeqCst` sleeping flag
+   plus bufferless `eventfd` poll SQE) and block in
+   `io_uring_enter(min_complete=1, timeout)` via `laneio::Ring::wait`
+   or `wait_if_idle`. Sibling lanes and background workers wake parked
+   lanes immediately without multi-millisecond polling delays.
 
 ## Invariants
 
-- **Exclusive ownership**: one reactor owns each lane; one engine owns
-  each session.
-- **Lock-free hot path**: cross-thread traffic uses SPSC rings of
-  buffer descriptors. Ownership moves with the descriptor; data stays
-  in place.
-- **One core, one thread, one loop**: no general-purpose async runtime
-  is used on either role.
-- **No blocking calls on lane threads**: threads running a reactor lane
-  mark themselves with `reactor::enter_reactor_lane()`. Blocking paths
-  guard entry with `reactor::assert_not_in_reactor_lane(op)`, which
-  panics in both debug and release builds.
-- **Pinned threads**: engine threads pin to the NIC's NUMA node; lane
-  threads pin to the device's NUMA node (`pin_current_thread` and
-  `pin_next_thread`).
-- **Isolated background work**: GC, scrub, destage, and jobs use
-  separate SQE batches and token-bucket budgets.
-- **Off-loop codecs**: EC math, compression, and encryption run on a
-  small worker pool fed by reactors.
-- **Registered memory**: per-lane pools of aligned buffers are
-  registered once with `io_uring` via `laneio::FixedReadPool` to avoid
-  pinning and unpinning DMA pages on every `O_DIRECT` read.
-
-## Compositions
-
-An upper-layer transport engine can attach to the host reactor in three
-ways:
-
-- **Embedded**: spawn the engine thread beside lane reactors and
-  communicate over SPSC rings.
-- **Fused**: drive the engine directly from the host reactor loop with
-  no extra thread.
-- **External**: run a separate engine process serving multiple client
-  processes over shared-memory rings.
+- **Exclusive lane ownership:** lane-owned state uses `UnsafeCell` +
+  `unsafe impl Sync` (one instance per lane thread). Re-entering
+  `Ring::with` panics unconditionally in both debug and release builds.
+- **No blocking calls on lane threads:** mutexes, `RwLock`, `std::fs`,
+  `eprintln!`, and synchronous disk or DB syscalls are forbidden on
+  attached lane threads. Lanes register with
+  `reactor::enter_reactor_lane()`; blocking entry points call
+  `reactor::assert_not_in_reactor_lane(op)`, which panics in both
+  debug and release builds. Verified in CI by
+  `scripts/check-hotpath-syscalls.sh` and
+  `scripts/check-dbnode-syscalls.sh`.
+- **Safe SQE lifetime boundary:** buffer-bearing
+  `Ring::{push, push_for, push_many}` and `Source::{push_sqe, push_sqes}`
+  are `unsafe fn` so callers must uphold kernel-borrow lifetimes.
+  Bufferless helpers (`push_nop`, `push_nop_for`,
+  `push_async_cancel_ud`, `push_async_cancel_fd_all`, and
+  `ArmedDoorbell`) remain safe.
+- **Lost-wakeup-free signaling:** lock-free `rtrb` SPSC queues pair
+  with `laneio::WakeDoorbell` (Dekker `SeqCst` flag + `eventfd`). The
+  protocol is checked in `models/reactor/wakeup_doorbell.qnt`, including
+  an unfenced counterexample that proves omitting the fence can lose
+  wakeups (see [models/reactor/README.md](../../models/reactor/README.md)).
+- **Pinned threads and registered memory:** lanes pin to physical cores
+  on their device/NIC NUMA node (`pin_current_thread` and
+  `pin_next_thread`). Per-lane `laneio::FixedReadPool` buffers are
+  registered once with `io_uring` for `opcode::ReadFixed` to avoid
+  per-read page pinning.
 
 ## Implementation
 
 ### `reactor` (`reactor/src`)
 
-The `reactor` crate implements pure scheduling -- no transport and no
-protocol:
+Pure scheduling primitives with no transport or storage logic:
 
-- **Adaptive loop (`runtime.rs`)**: `Reactor::run()` re-polls
-  immediately while any task reports `TaskStatus::Ready`, sleeps to the
-  next due wake deadline (capped at 50 ms so `stop` is observed
-  promptly), and naps 50 us when idle. `AdaptiveSpinner` provides an
-  optional busy-poll window before parking (defaults to `0` us).
-- **Lane guard (`lib.rs`)**: a thread-local flag tracks whether the
-  current thread is a reactor lane:
-  - `reactor::enter_reactor_lane()` marks the current thread as a
-    reactor lane thread.
-  - `reactor::in_reactor_lane()` reports whether the current thread is
-    marked.
-  - `reactor::assert_not_in_reactor_lane(op: &'static str)` panics via
-    `assert!` (active in both debug and release builds) if a blocking
-    operation is invoked on a lane thread.
-- **Tasks (`executor.rs`)**: `PollTask` implementations and
-  `FnMut(u64) -> TaskStatus` closures run inside `Executor`.
-- **Single-round driver (`engine.rs`)**: `Engine` exposes a
-  caller-driven iteration of the loop.
-- **Buffers (`buf.rs`)**: `BufArena` allocates one anonymous mmap with
-  a page-aligned prefix for an `io_uring` provided-buffer ring and
-  fixed-size buffers behind it. Dropping a `Buf` returns its ID to a
-  LIFO free list with no zeroing or per-message allocation.
-- **Fibers (`fiber.rs`)**: wraps `corosensei` so straight-line logic
-  can yield `FiberOp`s to a host. Protocol state machines stay
-  stackless.
-- **Tracing (`trace.rs`)**: `TraceRing` records lightweight ring-buffer
-  events (`Ev`, `Rec`) for debugging and timing analysis.
+- **`lib.rs`:** thread-local lane guards (`enter_reactor_lane`,
+  `in_reactor_lane`, `assert_not_in_reactor_lane`).
+- **`runtime.rs`:** `Reactor::run()` adaptive loop (re-polls while any
+  task returns `TaskStatus::Ready`, caps sleep at 50 ms so stop flags
+  are observed promptly, naps 50 us when idle).
+- **`executor.rs`:** `Executor` driving `PollTask` implementations and
+  `FnMut(u64) -> TaskStatus` closures.
+- **`engine.rs`:** `Engine` single-round caller-driven loop helper.
+- **`buf.rs`:** `BufArena` anonymous mmap arena with page-aligned
+  prefix for provided-buffer rings and LIFO free-list recycling.
+- **`fiber.rs`:** `corosensei` wrapper allowing straight-line logic to
+  yield `FiberOp`s back to a host lane while protocol state machines
+  stay stackless.
+- **`trace.rs`:** `TraceRing` lightweight ring-buffer events (`Ev`,
+  `Rec`) for timing and debugging.
 
 ### `laneio` (`laneio/src`)
 
-The `laneio` crate provides one shared `io_uring` ring per lane,
-borrowable by multiple I/O domains:
+Shared per-lane `io_uring` ring borrowable across multiple I/O domains:
 
-- **`laneio::Ring`**: owns one `io_uring::IoUring` inside `UnsafeCell`
-  with `unsafe impl Sync` (one-writer discipline: no mutex on the lane
-  hot path, and re-entry during `Ring::with` panics unconditionally).
-  Built with `setup_coop_taskrun`, `setup_taskrun_flag`, and
-  `setup_cqsize`, with fallbacks for older kernels. Each CQE is routed
-  into a per-domain inbox (`DOMAIN_NETWORK`, `DOMAIN_DEVICE`) or an
-  `unrouted` catch-all using the top 16 bits of `user_data`
-  (`domains::domain_of`). Key loop methods are `submit`,
-  `reap_and_park`, `take` / `take_with_flags`, `wait`, and
-  `wait_if_idle`.
-- **`laneio::RingSource`**: one domain's `Source` borrow of an
-  `Arc<Ring>`. Pushes are tag-tracked per domain (`Ring::queued_of`),
-  and `RingSource::with_cap` enforces a fair-share cap on unsent SQEs
-  so one domain cannot crowd out another.
-- **`laneio::Demand` and `laneio::Budget`**: each domain declares a
-  `Demand { sq, cq }` covering its maximum unsent SQEs and outstanding
-  undispatched completions. `Budget` sums both domains' demands plus
-  margins; `Budget::check` enforces that SQ and CQ sizes cover the
-  summed demands, and `Ring::for_budget` refuses to build an undersized
-  ring.
-- **`laneio::FixedReadPool`**: a pool of 4 KiB-aligned buffers
-  registered once with the ring for `opcode::ReadFixed`. Supports
-  single-class pools (`register`) and two-class tiered `4 KiB` +
-  `64 KiB` pools (`register_tiered`). Stored behind
-  `Arc<FixedReadPool>` and declared after `ring: IoUring` so the kernel
-  unregisters the buffers before the allocation drops; each
-  `FixedBufLease` returns its slot to a lock-free atomic bitmap on
-  drop. `Ring::ensure_read_buf_pool` and
-  `Ring::ensure_tiered_read_buf_pool` step down pool sizes on
-  registration failure (such as `ENOMEM` under a tight
-  `RLIMIT_MEMLOCK`).
+- **`lib.rs`:** `Ring` (`UnsafeCell<IoUring>` + `unsafe impl Sync`),
+  `RingSource` fair-share `Source` borrows with `with_cap`, `Demand` /
+  `Budget` sizing checks (`Ring::for_budget`), `unsafe` buffer-bearing
+  push APIs, and safe bufferless helpers (`push_nop`, `push_nop_for`,
+  `push_async_cancel_ud`, `push_async_cancel_fd_all`).
+- **`domains.rs`:** top-16-bit `user_data` domain routing
+  (`DOMAIN_NETWORK`, `DOMAIN_DEVICE`, `unrouted`).
+- **`doorbell.rs`:** `WakeDoorbell` (`OwnedFd` + Dekker `SeqCst` flag)
+  and drop-safe `ArmedDoorbell` (bufferless `PollAdd` with
+  `AsyncCancel2` and CQE drain).
+- **`enters.rs`:** `io_uring_enter` accounting helpers.
+- **`fixed_bufs.rs`:** `FixedReadPool` single-class and two-class
+  tiered (`4 KiB` + `64 KiB`) registered read buffer pools behind
+  `Arc<FixedReadPool>`, declared after `ring: IoUring` so buffers
+  unregister before drop; `FixedBufLease` recycles slots via a
+  lock-free atomic bitmap.
 
 ## Terminology
 
 | Term | Meaning |
 | --- | --- |
-| Lane reactor | Thread-per-core owner of storage devices, `io_uring` rings, index, and commit protocol |
-| Transport engine | Thread-per-NIC-queue owner of sockets, sessions, streams, credits, frame pools, and RDMA queues |
+| Lane reactor | Pinned thread-per-core owner of one `laneio::Ring`, network bearer/sessions, registered buffer pools, and local storage/metadata shards |
 | Domain | I/O producer tag carried in the top 16 bits of `user_data` (`DOMAIN_NETWORK`, `DOMAIN_DEVICE`) |
-| SPSC ring | Single-producer, single-consumer ring used for lock-free cross-thread handoff |
+| SPSC mesh | Matrix of lock-free `rtrb` single-producer, single-consumer rings for cross-lane request forwarding and background-worker handoff |
+| `WakeDoorbell` | `eventfd` + Dekker `SeqCst` sleeping flag that wakes a parked lane without polling delays |
 
 ## References
 
-- Pony Express (SOSP 2019): transport/application thread split
+- **Seastar / ScyllaDB:** shared-nothing thread-per-core reactor,
+  per-core SPSC forwarding mesh, and lock-free sharded ownership.
+- **Linux `io_uring`:** unified asynchronous submission and completion
+  rings, registered fixed buffers (`IORING_OP_READ_FIXED`), and
+  single-syscall submit-and-wait.
+- **Formal model:** [models/reactor/README.md](../../models/reactor/README.md)
+  (`models/reactor/wakeup_doorbell.qnt`).
