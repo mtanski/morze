@@ -53,10 +53,13 @@ restart with zero data copy (`lane = shard % K`). Code defaults for
 
 Notes:
 
-- **PCIe 5.0 NVMe reference (measured):** 4 pinned lanes on a Ryzen
-  9800X3D with a Samsung 9100 PRO reach `10.47 GB/s` 64 KiB cold read with
-  CRC32 enabled, `878k-926k` 4 KiB cold read IOPS over UDP, and `2.75M`
-  4 KiB IOPS / `13.17 GB/s` in storage-only `diskio` measurements.
+- **PCIe 5.0 NVMe reference (measured 2026-12-23):** 4 pinned lanes on a
+  Ryzen 9800X3D with a Samsung 9100 PRO (`/dev/nvme0n1p4`) reached
+  `10.47 GB/s` 64 KiB cold read with CRC32 enabled, `878k-926k` 4 KiB cold
+  read IOPS over UDP, and `2.75M` 4 KiB IOPS / `13.17 GB/s` in storage-only
+  `diskio` measurements. See [perf.md](perf.md) for the side-by-side
+  comparison with the earlier 2026-12-21 `perf.md` snapshot (`9.98 GB/s`,
+  `2.30M` 4 KiB IOPS, `13.63 GB/s`).
 - **Dense 12-24 drive hosts:** total serving lanes equal
   `drives * lanes_per_drive`. Cap `--lanes` so serving threads stay on
   dedicated physical cores with headroom for OS, NIC IRQs, and background
@@ -64,6 +67,13 @@ Notes:
 - **`--unit-mib`:** pick a unit size large enough to keep unit tables small
   on 60-122 TB drives (e.g. `64` MiB) and aligned to the device's physical
   zone/RU size on ZNS and HM-SMR drives.
+
+### Why Fixed Shards + Power-of-Two Runtime Lanes
+
+| Choice | Why this | Why not the obvious alternative |
+| --- | --- | --- |
+| Format `M` shards once, choose `K` lanes at startup (`shard % K`) | You can tune CPU core allocation across `1, 2, 4, 8, 16` lanes on restart with zero data copy or reformat. | Coupling on-disk layout to lane count forces a full drain-and-reformat whenever you move a drive between CPU generations or change lane density. |
+| Power-of-two `K` (`1, 2, 4, 8, 16`) | `SO_REUSEPORT` cBPF steers UDP packets to the owning lane in 3 instructions (`udp_payload[16] & (K - 1)`) on a single port `P`. | Arbitrary lane counts require division/modulo in BPF or one UDP port per lane, complicating firewall rules and client endpoint discovery. |
 
 ## 3. Durability and Power-Loss Protection (PLP)
 

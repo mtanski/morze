@@ -33,7 +33,7 @@ docs:
 hygiene:
     bash scripts/check-hygiene.sh
 
-# Run the unified Quint model gate across all 18 specs (+ smalls_shrunk.qnt).
+# Run the unified Quint model gate across all 22 specs + reachability checks + unfenced doorbell counterexample.
 quint *ARGS:
     bash scripts/capped.sh -m 6G -- bash scripts/quint.sh {{ARGS}}
 

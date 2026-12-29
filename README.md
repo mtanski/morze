@@ -86,7 +86,7 @@ Using `just`:
 
 ```sh
 just hygiene       # Hot-path rules, ASCII/LF, file sizes, no tracked *_capnp.rs
-just quint         # Parse, typecheck, and simulate all 18 Quint specs (+ smalls_shrunk.qnt)
+just quint         # Parse, typecheck, and simulate all 22 Quint specs + reachability checks + unfenced doorbell counterexample
 just syscalls      # Verify zero forbidden sync syscalls on snode, lfsnode, and dbnode lanes
 just docs          # Check doc citations, ASCII encoding, and LF endings
 just bazel-test    # Bazel unit test suite across the workspace
@@ -103,42 +103,44 @@ cargo build --release --workspace
 ./scripts/capped.sh -m 6G -- bazel test --jobs=4 --config=integration //shinkansen:docs
 ```
 
+## Why Morze Is Layered This Way
+
+| Choice | Why this | Why not the obvious alternative |
+| --- | --- | --- |
+| Strict `cnode <- snode <- {rnode, lfsnode <- dbnode}` | Each layer has a narrow, testable contract (Raft map, immutable chunks, repair workers, sharded filesystem, SQL tablets). | A monolithic server tangles consensus, disk I/O, and SQL scheduling; putting `dbnode` directly on `snode` would duplicate manifests, reflinks, and GC already solved by `lfsnode`. |
+| Shared-nothing per-core `io_uring` lanes | Each core owns its ring, buffers, and device shards with zero mutexes or cross-thread locks on the hot path. | Tokio or mutex-guarded threadpools add scheduler jitter, cache-line bouncing, and tail-latency spikes under PCIe 5.0 NVMe saturation. |
+| `shinkansen` UDP / `AF_XDP` (+ opt-in RDMA) | Loss-tolerant framing, single-port `SO_REUSEPORT` cBPF lane steering, and session-level `HELLO` auth avoid per-op overhead and head-of-line blocking. | Plain TCP couples unrelated streams behind one congestion window and forces per-connection kernel state across every lane. |
+
 ## Documentation
 
-- **Architecture:**
-  - [Control plane (`cnode`)](docs/architecture/cnode.md)
-  - [Distributed filesystem (`lfsnode`)](docs/architecture/lfs.md)
-  - [Multi-lane extent storage (`snode`)](docs/architecture/multi-lane-storage.md)
-  - [Placement, replication, and erasure codes](docs/architecture/placement-replication-codes.md)
-  - [Repair daemon (`rnode`)](docs/architecture/rnode.md)
-- **Building blocks:**
-  - [Cache (`blocks/cache`)](docs/blocks/cache.md)
-  - [Disk I/O (`diskio`)](docs/blocks/diskio.md)
-  - [Erasure coding (`blocks/ec`)](docs/blocks/ec.md)
-  - [HTTP/TLS (`blocks/http`)](docs/blocks/http.md)
-  - [Replicated log (`blocks/log`)](docs/blocks/log.md)
-  - [Structured logging (`blocks/logging`)](docs/blocks/logging.md)
-  - [LSM engine (`blocks/lsm`)](docs/blocks/lsm.md)
-  - [Metadata B+Tree (`blocks/mdb`)](docs/blocks/mdb.md)
-  - [Shared blocks overview](docs/blocks/shared-blocks.md)
-- **Networking and reactor:**
-  - [Shinkansen design](docs/network/design.md)
-  - [Protocol specification](docs/network/protocol.md)
-  - [AF_XDP bearer](docs/network/af-xdp.md)
-  - [RDMA rendezvous](docs/network/rdma.md)
-  - [Reactor runtime](docs/reactor/reactor.md)
-  - [Durable acknowledgements](docs/reactor/durable-acks.md)
-- **Database (`morzedb`):**
-  - [Database documentation index](docs/db/README.md)
-- **Guides and roadmap:**
-  - [Hardware and lane sizing guide](docs/guides/hardware.md)
-  - [LFS client guide](docs/guides/lfs-client.md)
-  - [Performance guide](docs/guides/perf.md)
-  - [Roadmap / TODO](TODO.md)
-- **Formal models (Quint):**
-  - [blocks models](models/blocks/README.md)
-  - [cnode model](models/cnode/README.md)
-  - [lfsnode model](models/lfsnode/README.md)
-  - [rnode model](models/rnode/README.md)
-  - [shinkansen models](models/shinkansen/README.md)
-  - [snode extent store model](models/snode/README.md)
+Start with the full index in [docs/README.md](docs/README.md).
+
+### Operators
+- [Operator quickstart](docs/guides/quickstart.md) -- bring up `cnode`, `snode`, `rnode`, `lfsnode`, and `dbnode` end to end
+- [CLI reference](docs/guides/cli-reference.md) -- man-page style reference for all cluster and database binaries
+- [Hardware and lane sizing guide](docs/guides/hardware.md) -- lanes, shards, flush modes, `RLIMIT_MEMLOCK`, and NIC queues
+- [System limits and sizing guide](docs/guides/limits.md) -- hard limits, `UniformLrc`, 200k-drive placement, and RAM formulas
+- [Performance guide](docs/guides/perf.md) -- integration harness, device ceilings, and recorded baselines
+
+### Client & Application Developers
+- [Clients overview](docs/guides/clients.md) -- Rust, C, C++, Go, and Python SDKs and session modes
+- [LFS client guide](docs/guides/lfs-client.md) -- non-POSIX contract, handles, sharding, and failover
+- [Database (`morzedb`) docs](docs/db/README.md) -- SQL architecture, storage format, client/CLI, and operations
+
+### Core Contributors & Architecture
+- [Development guide](docs/guides/development.md) -- workspace layout, Bazel/Cargo/RDMA/FFI builds, and quality gates
+- [Dev environment guide](docs/guides/dev-environment.md) -- emulation tiers, software RDMA, profiling, and veth harness
+- **Architecture:** [control plane (`cnode`)](docs/architecture/cnode.md), [multi-lane storage (`snode`)](docs/architecture/multi-lane-storage.md), [repair daemon (`rnode`)](docs/architecture/rnode.md), [distributed filesystem (`lfsnode`)](docs/architecture/lfs.md), [placement, replication, and erasure codes](docs/architecture/placement-replication-codes.md)
+- **Building blocks:** [shared blocks](docs/blocks/shared-blocks.md), [auth](docs/blocks/auth.md), [cache](docs/blocks/cache.md), [diskio](docs/blocks/diskio.md), [ec](docs/blocks/ec.md), [http](docs/blocks/http.md), [log](docs/blocks/log.md), [logging](docs/blocks/logging.md), [lsm](docs/blocks/lsm.md), [mdb](docs/blocks/mdb.md), [placement](docs/blocks/placement.md)
+- **Network & reactor:** [Shinkansen design](docs/network/design.md), [protocol](docs/network/protocol.md), [RPC layer](docs/network/rpc-layer.md), [AF_XDP](docs/network/af-xdp.md), [RDMA](docs/network/rdma.md), [reactor](docs/reactor/reactor.md), [durable acks](docs/reactor/durable-acks.md)
+- [Roadmap / TODO](TODO.md)
+
+### Formal Models (Quint)
+- [blocks models](models/blocks/README.md) -- replicated log and EC re-encoding
+- [cnode model](models/cnode/README.md) -- Raft `ClusterMap` CAS fencing and dedup
+- [snode model](models/snode/README.md) -- extent store and replicated extent durability
+- [rnode model](models/rnode/README.md) -- repair queue and lease fencing
+- [lfsnode models](models/lfsnode/README.md) -- subtree split/merge and reflink pending GC
+- [reactor model](models/reactor/README.md) -- Dekker wakeup doorbell and non-vacuous counterexample
+- [shinkansen models](models/shinkansen/README.md) -- transport, flow control, handshake, and lane rings
+- [dbnode models](db/models/README.md) -- `ShardZero` election, split/failover, outbox GC, and LSM schema flush

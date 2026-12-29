@@ -55,22 +55,34 @@ Configuration: 1 pinned lane core, MTU `9000`, `devW=0.00`, `err=0/0`.
 Single-lane server CPU breakdown: >85% kernel UDP/IOMMU and AVX-512 CRC32; <10% userspace.
 
 Active data-path mechanisms in these measurements:
-- **Storage (`diskio/`, `blocks/mdb/`)**: `ShardedExtentStore` + `morze-mdb` (sans-IO CoW B+tree + async delta WAL, zero `redb` in `diskio`), 4 KiB-aligned `O_DIRECT` extents, `opcode::ReadFixed` (`128 x 64 KiB` registered buffer pool with `Bytes::from_owner` lease recycling), and strict `data_fsync -> meta_sync` ordering.
+- **Storage (`diskio/`, `blocks/mdb/`)**: `ShardedExtentStore` + `morze-mdb` (sans-IO CoW B+tree + async delta WAL, zero `redb` in `diskio`), 4 KiB-aligned `O_DIRECT` extents, `opcode::ReadFixed` (`32 MiB` / `512 x 64 KiB` registered buffer pool in attached `snode` via `SNODE_FIXED_READ_MIB`, clamped `1..=64`; `128 x 64 KiB` is the `laneio::DEFAULT_FIXED_READ_SLOTS` standalone fallback) with `Bytes::from_owner` lease recycling, and strict `data_fsync -> meta_sync` ordering.
 - **Transport (`shinkansen/`)**: `BatchIoUring` UDP (default), `AF_XDP` (`etherparse 0.21`, `SKB_MODE` fallback on veth, `fence(SeqCst)` wakeup, 1:1 `queue i <-> lane i` steering via `dst_port = P + i` with `ethtool -N` / `tc skbedit`), byte-quantum (`UDP_PAYLOAD_MAX`) GSO fair pump, trailing-shorter-segment `send_gathers`, in-place `OutboxSlab`, `has_tx_backlog()` wait guard, and duplicate pending idempotent request suppression (0% wasted `dev_reads`).
 
 ## Multi-lane `ExtentFs` baselines
 
-Configuration: `/dev/nvme0n1p4`, `K = 4` pinned lane cores, MTU `9000`.
+Configuration: `/dev/nvme0n1p4`, `K = 4` pinned lane cores, MTU `9000` on
+Ryzen 9800X3D + Samsung 9100 PRO.
 
-Latest `/dev/nvme0n1p4` measurements:
+Two measurement snapshots are recorded on this device:
 
-| Mode / Shape | Result |
-| --- | ---: |
-| 4L UDP durable 4K `rw` | `r=215.9k` / `w=215.9k` ops/s |
-| 4L UDP durable 64K `rw` | 4.70 GB/s |
-| 4L UDP 64K read | 9.98 GB/s |
-| Storage-only 4K read | 2.30M IOPS |
-| Storage-only 64K read | 13.63 GB/s |
+| Mode / Shape | 2026-12-21 (`c3449ba`) | 2026-12-23 (`013e8ff`, [hardware.md](hardware.md)) |
+| --- | ---: | ---: |
+| 4L UDP durable 4K `rw` | `r=215.9k` / `w=215.9k` ops/s | - |
+| 4L UDP durable 64K `rw` | 4.70 GB/s | - |
+| 4L UDP 4K cold read | - | 878k-926k IOPS |
+| 4L UDP 64K read | 9.98 GB/s | 10.47 GB/s (cold read, CRC32 on) |
+| Storage-only 4K read | 2.30M IOPS | 2.75M IOPS (`diskio`) |
+| Storage-only 64K read | 13.63 GB/s | 13.17 GB/s (`diskio`) |
+
+Why these two snapshots differ: they come from two separate benchmark runs
+two days apart on the same hardware (`c3449ba` vs `013e8ff`), not different
+drives. The 2026-12-23 run in [hardware.md](hardware.md) explicitly reports
+cold-read UDP profiles with read-path CRC32 enabled (`10.47 GB/s`, `878k-926k`
+4K IOPS) and a separate `diskio` micro-run (`2.75M` 4K IOPS, `13.17 GB/s`
+64K), while the 2026-12-21 table captures the initial multi-lane `ExtentFs`
+bring-up (`9.98 GB/s`, `2.30M` 4K IOPS, `13.63 GB/s` 64K). Treat ~10-10.5 GB/s
+over UDP and ~2.3-2.8M 4K IOPS / ~13.2-13.6 GB/s storage-only as the current
+4-lane reference envelope for this drive.
 
 Earlier baselines:
 
@@ -82,12 +94,15 @@ Earlier baselines:
 
 ## AF_XDP over veth
 
-Configuration: MTU `9000`, `XDP_USE_SG` (`Copy + SKB_MODE`, `just afxdp-bench`).
+Historical snapshot measured at MTU `9000` with `XDP_USE_SG` (`Copy + SKB_MODE`).
+Note that the current `just afxdp-bench` target (`scripts/lane-ceiling.sh afxdp`)
+runs at MTU `1500` with `tx-udp-segmentation` disabled on `morze1` because
+generic XDP on veth drops `UDP_SEGMENT` GSO frames.
 
 | Shape | AF_XDP | UDP (`BatchIoUring`) | Notes |
 | --- | ---: | ---: | --- |
-| `mem-4k rw` | 192.3K ops/s | - | MTU `9000` `XDP_USE_SG` |
-| `ext-4k get` | 246.7K ops/s | - | MTU `9000` `XDP_USE_SG` |
+| `mem-4k rw` | 192.3K ops/s | - | historical MTU `9000` `XDP_USE_SG` |
+| `ext-4k get` | 246.7K ops/s | - | historical MTU `9000` `XDP_USE_SG` |
 | `mem-64k get` | 4.16 GB/s | 5.15 GB/s | no GSO/zero-copy on veth |
 | `ext-64k get` | 3.80 GB/s | 5.07 GB/s | no GSO/zero-copy on veth |
 
@@ -128,4 +143,4 @@ Each `read-cold` run appends a JSON line to `docs/perf/baselines/read-cold.jsonl
 
 - Load sensitivity: compare configurations with interleaved A/B runs on a quiet box. Judge by delta direction rather than single absolutes.
 - `AF_XDP` over veth uses `Copy + SKB_MODE` without GSO or zero-copy. MTU `9000` multi-buffer `XDP_USE_SG` is now implemented on 4 KiB-page kernels.
-- Payload verification is off by default (`--verify` re-enables it). Perf runs exclude verification CPU.
+- Client-side byte verification in `snode-bench` (`--verify`) is off by default; perf runs exclude client verification CPU. Server-side read-path payload CRC checking (`--verify-on-read` / `SNODE_VERIFY_READ_CRC`) is ON by default (skip with `--no-verify-read-crc`).
