@@ -1,92 +1,172 @@
 # Low-Level Filesystem Metadata Server (`lfsnode`)
 
 `lfsnode` is the thread-per-core, non-blocking distributed filesystem metadata
-shard server. Each shard owns a subtree of the filesystem namespace backed by a
+shard server. Each shard owns a subtree of the namespace backed by a
 replicated write-ahead log (WAL) and an LSM metadata store stored in `snode`
 chunks, coordinated by `cnode` leases and shard-table transactions.
 
-## Lane Reactor Architecture
+For client-side usage and wire operations, see
+[../guides/lfs-client.md](../guides/lfs-client.md).
 
-Each lane thread (`lfsnode-lane-<i>`) runs a shared-nothing event loop over a
-single `Arc<laneio::Ring>` with zero locks on the hot path:
+## 1. Role & Guarantees
 
-- **Inbound RPCs:** `shinkansen::Session<BatchIoUring>` bound via
-  `BatchIoUring::bind_on_ring` on the lane's ring. The anchor auth token is
-  forwarded into session handshake authentication.
-- **Outbound coordination:** `AsyncCnodeClient::on_ring` sharing the same ring.
-- **Outbound storage:** `AsyncSnodeClient::from_map_on_ring` sharing the same
-  ring for both WAL group-commit appends and cold LSM/checkpoint/admin I/O.
-- **Wakeup doorbell:** An `eventfd` read SQE armed on the ring paired with a
-  Dekker `sleeping` flag so sibling lanes and the control thread wake parked
-  lanes immediately without polling delays or `thread::sleep`.
-- **Cross-lane forwarding:** Shards are deterministically owned by
-  `shard_id % num_lanes`. Requests arriving on another lane forward over an
-  `N x N` lock-free `rtrb` SPSC mesh.
+- **Shared-nothing lane reactors:** `lfsnode` spawns `N` lane threads
+  (`lfsnode-lane-<i>`), each running a non-blocking event loop over a single
+  `Arc<laneio::Ring>` with zero locks on the hot path.
+- **Deterministic shard ownership:** each active shard belongs to exactly one
+  lane on its lease-holding node: `lane = shard_id % num_lanes`.
+- **Durable metadata mutations:** mutating operations append to the shard's
+  WAL via `AsyncSnodeClient` group commit before acknowledging callers; LSM
+  checkpoints compact cold state into SSTables in `snode`.
+- **At-most-once mutation retries:** each lane keeps a bounded FIFO
+  idempotency cache keyed by `(shard_id, client_id, request_id)` (falling back
+  to `peer_key` when `client_id == 0`). Transient replies (`CODE_NOT_OWNER`,
+  `CODE_OVERLOADED`, `CODE_FS_ERR`) are never cached.
+- **Fenced failover:** `cnode` leases with monotonic `lease_epoch` values
+  prevent split-brain ownership during network partitions or crashes.
 
-## Module Layout
+## 2. Design Rationale (Why This, Not X)
 
-- `lfsnode/src/server/mod.rs` - `LfsConfig`, `LfsHandle`, `LfsServer::spawn`,
-  shared ring creation, auth token propagation, forwarding mesh, and control
-  thread startup.
-- `lfsnode/src/server/lane.rs` - `LaneState` reactor loop, inbound/outbound
-  polling, direct WAL group-commit completion handling, cross-lane forwarding,
-  and per-shard fiber scheduling.
-- `lfsnode/src/server/fibers.rs` - `LfsFiberOp`, `LfsFiberOutcome`,
-  `FiberCoordClient`, `FiberShardStore`, and `GenericFiber` tasks for shard
-  open/promote, cold LSM reads, WAL rollover, LSM flush/checkpoint, and admin
-  operations (`Checkpoint`, `SplitSubtree`, `PrepareMerge`, `CompleteMerge`,
-  `AbortMerge`).
-- `lfsnode/src/server/control.rs` - Background control thread handling node
-  registration, prioritized lease renewal, optional `follow_shards` standby
-  polling, and background LSM compaction, plus `WakeDoorbell`.
-- `lfsnode/src/server/dedupe.rs` - Bounded per-lane FIFO idempotency cache
-  keyed by `(shard_id, client_id, request_id)` (falling back to `peer_key` when
-  `client_id == 0`). Transient replies (`CODE_NOT_OWNER`, `CODE_OVERLOADED`,
-  `CODE_FS_ERR`) are never cached.
-- `lfsnode/src/metrics.rs` - Lane-owned non-atomic `LaneMetricsWriter` counters
-  flushed periodically with store-only `Ordering::Relaxed` writes, exposed via
-  `MetricsServer` on `OffLaneRuntime` with bearer auth for `/debug/*` when an
-  anchor token is configured.
+| Decision | Why chosen | Why not the obvious alternative |
+| --- | --- | --- |
+| Append-only extents + single-shard atomic rename | Keeps the hot path lock-free, avoids read/append races, and makes crash recovery and re-encoding simple. | Full distributed POSIX byte-range locking and cross-directory semantics add high coordination latency for cloud/analytics workloads. |
+| Single-owner shard subtrees without cross-shard 2PC | Normal metadata ops hit one lane on one node with one WAL group commit; hot subtrees scale by splitting. | Cross-shard 2PC introduces blocking locks, coordinator failure windows, and tail-latency spikes across normal creates/renames. |
+| Per-shard async fibers on the lane's `io_uring` ring | Slow cold opens, SST reads, checkpoints, and split/merge admin ops yield without stalling sibling shards on the same lane. | Blocking the lane thread freezes every other shard mapped to that core; spawning a thread pool reintroduces mutexes around shard state. |
 
-## Per-Shard Fibers
+## 3. How It Works
 
-Slow or multi-step operations never block the lane reactor thread. When a shard
-requires cold open/promotion, a cold LSM SST read, WAL segment rollover,
-memtable flush/checkpoint, or an admin RPC, ownership of `Box<LsmShard>` moves
-into a `GenericFiber` driven by `AsyncCnodeClient` and `AsyncSnodeClient` on
-the lane's ring. Additional requests for that shard queue in a bounded
-per-shard queue while all other shards on the same lane continue running.
+```text
+                      +------------------------------+
+  Client RPCs ------->| shinkansen Session           |
+                      | (BatchIoUring on lane ring)  |
+                      +--------------+---------------+
+                                     |
+              wrong lane             | owner lane (shard_id % N)
+          +--------------------------v---------------------------+
+          |   N x N lock-free rtrb SPSC forwarding mesh          |
+          +--------------------------+---------------------------+
+                                     v
+          +------------------------------------------------------+
+          |  Lane i Reactor (lfsnode-lane-i, 1 Arc<laneio::Ring>) |
+          |   - Fast path: RAM/LSM hit + async WAL group commit  |
+          |   - Slow path: per-shard fiber (cold open, SST read, |
+          |                WAL rollover, flush, split/merge)     |
+          |   - Shared ring: AsyncCnodeClient + AsyncSnodeClient |
+          |   - WakeDoorbell (eventfd + Dekker sleeping flag)    |
+          +--------------------------+---------------------------+
+                                     ^
+                                     | ControlEvent (LeaseRenewed / LeaseLost)
+          +--------------------------+---------------------------+
+          |  Background Control Thread                           |
+          |   - Node registration & prioritized lease renewal    |
+          |   - Optional follow_shards warm standby polling      |
+          |   - Background LSM compaction                        |
+          +------------------------------------------------------+
+```
 
-## Durability and Lease Correctness
+### Shared-Nothing Ring & Wakeup Doorbell
 
-- **Epoch-change reload:** On `LeaseRenewed` with a newer `lease_epoch`, the
-  lane evicts stale in-memory shard state and clears `frozen` so the shard
-  reloads from its durable manifest and WAL.
-- **Checkpoint failure accounting:** Non-`StaleLease` checkpoint errors
-  increment `checkpoint_errors`, emit a structured warning through
-  `LaneLogger`, and never truncate the WAL.
-- **Resilient lease renewal:** The control thread prioritizes lease renewals
-  ahead of standby polling, retrying transient errors across election windows.
-  `LeaseLost` is emitted only when `cnode` confirms another owner or monotonic
-  time reaches `lease_expires_at - safety_margin`.
-- **Merge abort:** `OP_LFS_ABORT_MERGE` rolls a `Merging` shard back to
-  `Active` and clears `frozen`.
+Each lane binds inbound RPCs (`BatchIoUring::bind_on_ring`), `cnode`
+coordination (`AsyncCnodeClient::on_ring`), and `snode` storage
+(`AsyncSnodeClient::from_map_on_ring`) onto the same `Arc<laneio::Ring>`.
+Anchor auth tokens propagate into the `shinkansen` session handshake.
 
-## Observability and CLI
+When a sibling lane pushes a forwarded request over the `rtrb` mesh or the
+control thread delivers a `ControlEvent`, it rings the target lane's
+`WakeDoorbell` (`eventfd` paired with a Dekker `sleeping` flag). Parked lanes
+wake immediately with no `thread::sleep` or multi-millisecond poll stall.
 
-`lfsnode` uses `LoggerSystem` and lock-free `LaneLogger` instances with zero
-`eprintln!` calls inside lane reactor loops. It accepts consistent
-`--cnode-anchor <path>` and `--cnode-peers <[id=]addr,...>` flags, reads
-`MORZE_AUTH_TOKEN` when peers are passed directly, and exits with code `2` on
-usage errors. Signal handling in `lfsnode/src/main.rs` uses `signal-hook`.
+### Per-Shard Fibers
 
-## Formal Model and Verification
+Slow or multi-step operations never block the lane reactor loop. When a shard
+needs a cold open/promotion, a cold LSM SST read, a WAL segment rollover, a
+memtable flush/checkpoint, or an admin command (`Checkpoint`, `SplitSubtree`,
+`PrepareMerge`, `CompleteMerge`, `AbortMerge`), ownership of `Box<LsmShard>`
+moves temporarily into a fiber driven by `AsyncCnodeClient` and
+`AsyncSnodeClient` on the lane's ring.
 
-- `models/lfs_multilane/lfs_multilane.qnt` - Quint model of multi-lane shard
+While a shard's fiber is active, additional requests for that shard wait in a
+bounded per-shard queue (returning `CODE_OVERLOADED` if full). All other
+shards assigned to the same lane continue running at full speed.
+
+### WAL + LSM Durability
+
+With `use_lsm` enabled (the default), hot updates land in the shard's memtable
+and append asynchronously to the shard's WAL in `snode`. Once the WAL offset
+passes `wal_checkpoint_bytes`, the lane schedules a checkpoint fiber to flush
+cold SSTables and advance the durable manifest before truncating old WAL
+segments.
+
+## 4. Data/Control Flow & Failure Modes
+
+### Shard Split & Merge Lifecycle
+
+Coordinator records store `ShardState` (`proto/lfsnode/src/model.rs`):
+
+```text
+  Active --(SplitSubtree)--> Splitting --> Active (parent + new child shard)
+    |
+    +--(PrepareMerge)--> Merging (frozen=true) --(CompleteMerge)--> Dissolved
+                            |
+                            +--(AbortMerge / expired deadline)--> Active
+```
+
+- While a shard is in `Merging`, its in-memory `frozen` flag rejects new
+  mutations with `CODE_NOT_OWNER`.
+- `OP_LFS_ABORT_MERGE` rolls a `Merging` shard back to `Active` and clears
+  `frozen`. Reopening a shard whose merge deadline has expired auto-aborts
+  only after a fenced coordinator CAS succeeds.
+
+### Lease Renewal, Epoch Reload & Checkpoint Errors
+
+- **Prioritized lease renewal:** the control thread renews owned leases ahead
+  of optional `follow_shards` standby polling and retries transient errors
+  across `cnode` leader elections. It emits `LeaseLost` only when `cnode`
+  confirms another owner or monotonic time reaches
+  `lease_expires_at - safety_margin`.
+- **Epoch-change reload:** when `LeaseRenewed` arrives with a newer
+  `lease_epoch`, the lane evicts stale in-memory state and clears `frozen` so
+  the shard reloads cleanly from its durable manifest and WAL.
+- **Fail-safe checkpoint errors:** non-`StaleLease` checkpoint errors
+  increment `checkpoint_errors`, emit a structured warning via `LaneLogger`,
+  and never truncate the WAL.
+
+## 5. Operator & Verification Notes
+
+`lfsnode` emits lock-free per-lane counters via `MetricsServer` on
+`OffLaneRuntime` (with bearer auth on `/debug/*` when an anchor token is
+configured) and logs via `LoggerSystem` / `LaneLogger` with zero `eprintln!`
+calls on lane threads. It uses `signal-hook` for clean `SIGINT`/`SIGTERM`
+shutdown and exits with code `2` on CLI usage errors.
+
+Example commands:
+
+```bash
+# Start a 4-lane lfsnode following warm standbys and auto-splitting hot dirs
+lfsnode --id 1 --bind 127.0.0.1:8101 \
+  --cnode-anchor ./anchor.json --lanes 4 --lease-ttl-ms 10000 \
+  --follow --auto-split --metrics-bind 127.0.0.1:9201
+
+# Initialize and inspect the filesystem namespace
+morze-ctl --cnode-anchor ./anchor.json fs init --meta-pool 1
+morze-ctl --cnode-anchor ./anchor.json fs nodes
+morze-ctl --cnode-anchor ./anchor.json fs shards
+morze-ctl --cnode-anchor ./anchor.json fs ls /
+
+# Resume interrupted GC or run cluster fsck
+morze-ctl --cnode-anchor ./anchor.json fs gc
+morze-ctl --cnode-anchor ./anchor.json fs fsck
+
+# Verify zero blocking syscalls on lfsnode-lane-* threads under strace
+scripts/check-hotpath-syscalls.sh --lfsnode
+```
+
+Verification artifacts:
+
+- `models/lfs_multilane/lfs_multilane.qnt` -- Quint model of multi-lane shard
   ownership, lease renewal/fencing, forwarding, and split/merge transitions.
-- `lfsnode/tests/multilane_chaos.rs` - End-to-end multi-lane forwarding,
-  failover, hot-cache, and heat-tracker tests.
-- `scripts/check-hotpath-syscalls.sh --lfsnode` - Verifies under `strace` that
-  zero synchronous `pread64`, `pwrite64`, `fsync`, `fdatasync`, `poll`,
-  `ppoll`, or `recvfrom` syscalls occur on `lfsnode-lane-*` threads during
-  steady-state metadata traffic.
+- `models/lfsnode/subtree_split_merge.qnt` and
+  `models/lfsnode/reflink_pending_gc.qnt` -- subtree split/merge and reflink
+  pending-GC safety models.
+- `lfsnode/tests/multilane_chaos.rs` -- end-to-end multi-lane forwarding,
+  failover, hot-cache, and heat-tracker chaos tests.

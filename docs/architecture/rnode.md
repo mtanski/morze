@@ -1,143 +1,174 @@
-# Repair Node (`rnode`) Design
+# Repair Node (`rnode`)
 
-Status: implemented (Section 5 rate limiting planned)
-Scope: stateless background repair daemon using `cnode` generic KV
+`rnode` is the stateless background repair daemon for `morze`. It detects
+degraded placement groups (PGs) and individual chunks, ranks work by failure
+proximity, and coordinates reconstruction across any number of workers using
+`cnode`'s generic KV store and leases.
 
-## 1. Role and Stateless Autoscaling
+See [placement-replication-codes.md](placement-replication-codes.md) for the
+`Replicate -> RS -> ULRC` ladder and [../blocks/ec.md](../blocks/ec.md) for
+`MZEC` framing and GF(2^8) codecs.
 
-`rnode` is the background repair daemon for morze. It detects degraded
-placement groups (PGs) and individual chunks, prioritizes reconstruction
-work by failure proximity and blast radius, and coordinates repair execution
-across a horizontally scalable fleet of stateless workers.
+## 1. Role & Guarantees
 
-`rnode` requires zero changes to `cnode`. All durable coordination state
-lives in `cnode`'s generic KV namespace under four key prefixes:
+- **Zero `cnode` schema changes:** all durable repair state lives under five
+  `cnode` KV prefixes:
 
-| Key prefix | Value | Purpose |
+  | Key prefix | Value | Purpose |
+  | --- | --- | --- |
+  | `rnode/jobs/{job_id}` | `RepairJob` (Cap'n Proto) | Target, protection spec, surviving count, priority inputs, state |
+  | `rnode/prio/{inv_prio:05}/{job_id}` | empty | Ascending lexicographic priority index for `Pending` jobs |
+  | `rnode/leases/job/{job_id}` | `LeaseRecord` | Owner worker ID, monotonic `lease_epoch`, expiry |
+  | `rnode/leases/worker/{worker_id}` | `LeaseRecord` | Worker liveness lease acquired on heartbeat (`rnode/src/main.rs`) |
+  | `rnode/nodes/{worker_id}` | JSON heartbeat | Liveness, pool ID, last heartbeat timestamp (attached to worker lease) |
+
+- **Horizontally scalable & disposable:** workers hold no authoritative local
+  state. Adding workers adds repair throughput; killing a worker lets its
+  leases expire so surviving workers reclaim its jobs.
+- **Fail-closed safety:** `rnode` halts auto-enqueue when too many devices are
+  out/down, skips ticks if `ClusterMap` refresh fails, refuses to overwrite
+  divergent equal-version replicas, and quarantines unrecoverable jobs instead
+  of looping forever.
+
+## 2. Design Rationale (Why This, Not X)
+
+| Decision | Why chosen | Why not the obvious alternative |
 | --- | --- | --- |
-| `rnode/jobs/{job_id}` | `RepairJob` (packed Cap'n Proto) | Target, protection spec, surviving count, priority inputs, state |
-| `rnode/prio/{inv_prio:05}/{job_id}` | empty | Ascending lexicographic priority index for `Pending` jobs |
-| `rnode/leases/job/{job_id}` | `LeaseRecord` | Current owner worker ID, monotonic `lease_epoch`, expiry |
-| `rnode/nodes/{worker_id}` | JSON heartbeat | Liveness, pool assignment, last heartbeat timestamp |
+| Stateless workers coordinated via `cnode` KV | Reuses existing Raft KV/CAS/lease primitives, scales linearly across workers, and survives worker crashes cleanly via lease expiry. | A stateful central repair coordinator becomes a single point of failure and complicates `cnode` with heavy background scanning logic. |
+| Decoupled from `lfsnode` | Repairs any pool (metadata or user data) uniformly, keeps `lfsnode` lane reactors completely free of rebuild I/O, and survives namespace outages. | Coupling repair into `lfsnode` mixes cold bulk data movement with low-latency metadata lanes and leaves non-FS pools uncovered. |
+| Priority index + `OP_POOL_LIST_PG` encoding filter | Lets workers claim the most urgent bucket in bounded pages and skip unrelated encodings inside mixed-encoding pools. | FIFO repair queues let bulk backfills starve `slack == 0` stripes; unfiltered scans waste I/O probing every chunk header in a PG. |
 
-Because `rnode` workers hold no authoritative local state, operators can
-scale the worker pool up or down at any time. Adding workers increases
-aggregate reconstruction throughput; killing a worker causes its leases to
-expire so surviving workers reclaim the jobs.
+## 3. How It Works
 
-## 2. Repair Targets and Encoding Filtering
-
-The repair queue tracks two granularities of degradation:
-
-- `RepairTarget::Pg`: A whole placement group is degraded (for example,
-  after a drive failure or node evacuation). Reconstructing a PG queries
-  `snode` via `OP_POOL_LIST_PG` filtered by `(pg_id, Some(encoding_id))`,
-  so mixed-encoding pools never probe unrelated shard headers or mix
-  replicated, RS, and ULRC chunks in the same PG.
-- `RepairTarget::Chunk`: A single `(pool_id, chunk_id)` is missing one or
-  more shards (for example, detected by a background scrub checksum mismatch
-  or a degraded read).
-
-Both target kinds share the same `RepairJob` lifecycle and priority index so
-that a critical single-chunk repair can preempt a normal PG backfill.
-
-## 3. EC-Aware Failure-Proximity Prioritization
-
-Jobs are ordered by `RepairPriority`, which captures how close a target is
-to permanent data loss and how exposed it is to another failure:
-
-1. `slack = surviving - min_recoverable` (ascending):
-   - `slack == 0`: `CRITICAL` (any single additional failure loses data).
-   - `slack == 1`: `HIGH` (two additional failures lose data).
-   - `slack >= 2`: `NORMAL`.
-   - `surviving < min_recoverable`: `Unrecoverable` (terminal; removed from
-     `rnode/prio/` and never claimed by workers).
-2. `hazard_drives = min_recoverable` (descending):
-   Among jobs with the same `slack`, wider stripes are exposed to more
-   independent drive failures. For example, `Ec(8, 2)` at `slack == 0`
-   (`hazard_drives = 8`) preempts `Replicate(3, 2)` at `slack == 0`
-   (`hazard_drives = 1`) because it carries 8x the drive failure exposure.
-3. `domain_risk_bps` (descending):
-   Basis-point score reflecting correlated failure-domain risk.
-4. `is_meta_pool` (descending boolean boost):
-   Metadata pools holding `lfsnode` WAL segments and checkpoints break ties
-   ahead of user-data pools so namespace availability recovers first.
-5. `age_inv` (older `created_at_ms` first):
-   Deterministic FIFO tie-breaker within the same priority tier.
-
-Each `Pending` job also maintains a monotonic inverted 16-bit bucket key
-`rnode/prio/{inv_prio:05}/{job_id}` updated atomically alongside
-`rnode/jobs/{job_id}`. When claiming, workers paginate `rnode/prio/` in
-ascending key order via `kv_list_page` and stop as soon as they pass the
-highest-urgency bucket containing a claimable job.
-
-## 4. Scanner, Circuit Breaker, and Batched Transactions
-
-On every daemon tick, `rnode` refreshes its `ClusterMap` from `cnode` and
-fails closed (skips scanning and repairing) if the refresh fails so it never
-acts on a stale map.
-
-The PG scanner (`scan_cluster_map_for_degraded_pgs_with_limit`):
-
-- Enforces the `max_out_fraction` circuit breaker (default `0.15`,
-  configurable via `--max-out-fraction`): if
-  `out_or_down_devices / total_devices > max_out_fraction`, auto-enqueue
-  halts for that tick and increments `circuit_breaker_trips_total`.
-- Validates every pool's `pg_count` is a non-zero power of two within
-  `MAX_POOL_PG_COUNT`.
-- Builds a reusable `PlacementIndex` and `PlacementScratch` per pool and
-  scans every registered `(encoding_id, ProtectionSpec)` from
-  `Pool::all_encoding_specs()`.
-- Batches enqueue and GC `KvTxn` proposals at up to `32` jobs per
-  `OP_PROPOSE` so payloads stay safely below the 65,507 B UDP frame limit.
-
-## 5. Worker Loop and Recovery Semantics
-
-A `RepairJob` moves through four states:
+### Job Lifecycle
 
 ```text
-Pending -> InProgress -> Completed
-    \           \
-     \           -> Pending (lease expired, requeued on retryable error)
-      ------------> Unrecoverable (below min recoverable or divergent bytes)
+  Scanner / report-corrupt
+             |
+             v
+         +---------+  claim CAS (LeaseEpochEq + VersionEq)   +------------+
+         | Pending |---------------------------------------->| InProgress |
+         +---------+<----------------------------------------+------------+
+             |         lease expired / retryable error         |        |
+             |                                                 |        |
+             | surviving < min_recoverable                     |        |
+             +----------------------+--------------------------+        |
+                                    |                                   |
+                                    v                                   v
+                            +---------------+                    +-----------+
+                            | Unrecoverable |                    | Completed |
+                            +---------------+                    +-----------+
 ```
 
-1. **Discover and claim**: Check expired `InProgress` leases under
-   `rnode/leases/job/`, then scan `rnode/prio/` in bounded pages. Acquire
-   the job lease and execute a `KvTxn` fenced by `LeaseEpochEq` and
-   `VersionEq` that transitions the job to `InProgress` and deletes its
-   `rnode/prio/` entry. If the claim CAS fails or observes another owner,
-   the worker always issues `ReleaseLease` immediately.
-2. **Renew**: Call `LeaseRenewer::maybe_renew` in single-chunk repairs and
-   inside every chunk, strip, and target loop iteration.
-3. **Reconstruct and verify**:
-   - **Replicated** (`worker/replicate.rs`): Reads candidate devices via
-     `OP_POOL_GET_VER`, selects the max `(ver_epoch, ver_seq, len)` winner,
-     and fails closed (`Unrecoverable`) if equal-version replicas disagree
-     on bytes. Writes missing and stale replicas via `OP_POOL_PUT_VER` and
-     verifies both version and bytes.
-   - **Reed-Solomon** (`worker/ec.rs`): Reconstructs missing framed shards
-     using `RsCodec` and verifies each restored shard.
-   - **Uniform Cauchy LRC** (`worker/ulrc.rs`): Performs strip-streamed
-     pure-XOR local repair reading only local-group siblings, falling back
-     to global Cauchy RS only when two or more shards are missing in the
-     same local group.
-4. **Complete or quarantine**: Issue a fenced `KvTxn` to mark the job
-   `Completed` or terminal `Unrecoverable` (deleting any `rnode/prio/` entry)
-   and release the lease via `CnodeCommand::ReleaseLease`. Retryable
-   failures transition the job back to `Pending`, re-insert its
-   `rnode/prio/` entry, and release the lease.
+### Targets & Failure-Proximity Prioritization
 
-## 6. Per-Device Rate Limiting (planned)
+- **`RepairTarget::Pg`:** a whole degraded PG. Workers list only chunks of
+  the matching `(pg_id, Some(encoding_id))` via `OP_POOL_LIST_PG`.
+- **`RepairTarget::Chunk`:** a single `(pool_id, chunk_id)` reported by a
+  scrub mismatch or degraded read.
 
-Not yet implemented in `rnode`. In the planned design, workers will track
-per-device token buckets capped by each device's configured repair bandwidth
-share and advertise active load via `rnode/nodes/{worker_id}`.
+Jobs sort by `RepairPriority` (`rnode/src/priority.rs`):
 
-## 7. Zombie Fencing via `LeaseEpochEq`
+1. `slack = surviving - min_recoverable` (ascending):
+   - `slack == 0`: `Critical` (one more failure loses data).
+   - `slack == 1`: `High` (two more failures lose data).
+   - `slack >= 2`: `Normal`.
+   - `surviving < min_recoverable`: `Unrecoverable` (removed from
+     `rnode/prio/` and never claimed).
+2. `hazard_drives = min_recoverable` (descending): `Ec(8, 2)` at `slack == 0`
+   (`hazard_drives = 8`) preempts `Replicate(3, 2)` at `slack == 0`
+   (`hazard_drives = 1`) because it has 8x the drive failure exposure.
+3. `domain_risk_bps` (descending): correlated failure-domain risk score.
+4. `is_meta_pool` (descending): metadata pools recover before user-data pools.
+5. `age_inv` (older `created_at_ms` first): FIFO tie-breaker within a tier.
 
-If a worker pauses past its lease TTL, a second worker reclaims the job and
-increments `lease_epoch` in `rnode/leases/job/{job_id}`. When the stalled
-worker later attempts to complete, requeue, or quarantine the job, its
-`KvTxn` fails deterministically on `LeaseEpochEq(old_epoch)` without
-overwriting the new owner's state.
+Each `Pending` job stores an inverted 16-bit bucket key
+`rnode/prio/{inv_prio:05}/{job_id}` (MSB to LSB: 4-bit slack, 6-bit inverted
+hazard, 5-bit inverted risk, 1-bit inverted `is_meta_pool`). Claiming scans
+`rnode/prio/` in ascending order in bounded pages (`CLAIM_SCAN_PAGE_LIMIT = 64`,
+up to `MAX_CLAIM_SCAN_CANDIDATES = 256`).
+
+### Reconstruction Paths
+
+1. **Replicated (`rnode/src/worker/replicate.rs`):** reads candidates via
+   `OP_POOL_GET_VER`, selects the max `(ver_epoch, ver_seq, len)` winner, and
+   fails closed (`Unrecoverable`) if equal-version replicas disagree on bytes.
+   Writes missing and stale replicas via `OP_POOL_PUT_VER` and verifies both
+   version and bytes.
+2. **Reed-Solomon (`rnode/src/worker/ec.rs`):** reads surviving framed `MZEC`
+   shards, reconstructs missing shards using `RsCodec`, writes them to ranked
+   live replacement drives, and verifies each restored shard.
+3. **Uniform Cauchy LRC (`rnode/src/worker/ulrc.rs`):** runs in three steps:
+   - *Header-only discovery:* fetches only `MZEC_HEADER_LEN` bytes per device
+     to locate available shards and validate consistent `orig_len`.
+   - *Pass 1 (pure-XOR local repair):* for each missing shard whose local
+     group siblings are all present (`codec.local_helpers_for`), streams
+     `256 KiB` strips (`ULRC_REPAIR_STRIP_BYTES`) through
+     `reconstruct_ulrc_local_strip` reading only those local siblings.
+   - *Pass 2 (global Cauchy RS fallback):* runs only when two or more shards
+     in the same local group are missing or a local helper read fails. Uses
+     `codec.plan_repair` (re-planning if a helper read fails) and
+     `reconstruct_missing_shards`, then writes and verifies each target.
+
+## 4. Data/Control Flow & Failure Modes
+
+### Scanner, Circuit Breaker & Batched Transactions
+
+On every tick, `rnode` refreshes `ClusterMap` from `cnode` and skips both
+scanning and repairing if the refresh fails so it never acts on a stale map.
+
+- **Circuit breaker:** `scan_cluster_map_for_degraded_pgs_with_limit` checks
+  `out_or_down_devices / total_devices > max_out_fraction` (default `0.15`,
+  configurable via `--max-out-fraction`). When tripped, auto-enqueue halts
+  for that tick and increments `circuit_breaker_trips_total`.
+- **Pool validation & scanning:** validates each pool's `pg_count`, builds a
+  reusable `PlacementIndex` and `PlacementScratch`, and scans every registered
+  `(encoding_id, ProtectionSpec)` from `Pool::all_encoding_specs()`.
+- **Bounded UDP batches:** enqueue and GC `KvTxn` proposals batch up to
+  `MAX_JOBS_PER_TXN = 32` jobs (soft cap `48 KiB`) to stay safely under the
+  65,507 B UDP frame limit.
+
+### Zombie Fencing & Lease Renewal
+
+- **Claim & release safety:** after acquiring a job lease, the worker executes
+  a `KvTxn` fenced by `LeaseEpochEq` and `VersionEq` to move the job to
+  `InProgress` and delete its `rnode/prio/` key. If the claim CAS fails or
+  sees another owner, it releases the lease immediately.
+- **Continuous renewal:** `LeaseRenewer::maybe_renew` runs across every chunk,
+  strip, and target iteration.
+- **Zombie fencing:** if a stalled worker loses its lease and a second worker
+  reclaims the job with a higher `lease_epoch`, any late complete, requeue, or
+  quarantine `KvTxn` from the old worker fails deterministically on
+  `LeaseEpochEq`.
+
+### Per-Device Rate Limiting (planned)
+
+Not yet implemented in `rnode`. The planned design adds per-device token
+buckets capped by each device's repair bandwidth share and advertised via
+`rnode/nodes/{worker_id}`.
+
+## 5. Operator & Verification Notes
+
+`rnode` exports Prometheus counters (`ticks_total`, `jobs_completed_total`,
+`tick_errors_total`, `circuit_breaker_trips_total`) and gauges (`ready`,
+`uptime_s`) when `--metrics-bind` is set.
+
+```bash
+# Run a continuous repair worker for pool 1
+rnode --id 101 --cnode-anchor ./anchor.json --pool 1 \
+  --poll-ms 1000 --lease-ttl-ms 30000 --max-out-fraction 0.15 \
+  --metrics-bind 127.0.0.1:9301
+
+# Run a single repair tick and exit (useful for smoke tests / cron probes)
+rnode --id 101 --cnode-anchor ./anchor.json --pool 1 --once
+
+# Trigger a cluster-map scan and inspect the prioritized repair queue
+morze-ctl --cnode-anchor ./anchor.json repair scan
+morze-ctl --cnode-anchor ./anchor.json repair queue
+
+# Report a corrupt or missing chunk detected by scrubbing
+morze-ctl --cnode-anchor ./anchor.json repair report-corrupt \
+  --pool 1 --chunk 42 --device 7
+```
+
+Formal model: [../../models/rnode/README.md](../../models/rnode/README.md).
