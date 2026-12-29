@@ -30,6 +30,7 @@ encoding rule is checked automatically by `just docs`.
 | [guides/clients.md](guides/clients.md) | Overview of Rust, C FFI, C++, Go, and Python clients, session modes, and GPUDirect RDMA |
 | [guides/lfs-client.md](guides/lfs-client.md) | `lfsnode` client contract: non-POSIX semantics, read/append handles, sharding, failover, and recipes |
 | [db/README.md](db/README.md) | `morzedb` overview, quickstart, and map to SQL/storage/operations docs |
+| [db/sql.md](db/sql.md) | `morzedb` SQL extensions, differences/restrictions vs. SQLite, and hard limits |
 | [db/client-and-cli.md](db/client-and-cli.md) | `morzedb` Rust client modes, `morzedb-cli`, and `morzedb-bench` |
 | [network/client.md](network/client.md) | `shinkansen` client library and failure policies |
 

@@ -9,10 +9,11 @@ manifests and copy-on-write reflinks), `snode` (durable chunk storage), and
 
 | Doc | What you get |
 | --- | --- |
-| [architecture.md](architecture.md) | Layer stack, lane reactor, `LaneLfsBridge`, multi-lane DDL, zero-copy splits, failover |
-| [storage-format.md](storage-format.md) | `MZST` v2 SSTs, `MDBC` v2 WAL, LFS directory layout, manifests, `ShardZero`, deferred GC |
-| [client-and-cli.md](client-and-cli.md) | `MorzeDbClient`, `FiberDbReactor`, `TokioDbClient`, `morzedb-cli`, `morzedb-bench` |
-| [operations.md](operations.md) | CLI flags, fail-closed auth, failover tuning, compaction/WAL trim, metrics, syscall gate |
+| [architecture.md](architecture.md) | Layer stack, design rationale, lane reactor, `LaneLfsBridge`, multi-lane DDL, zero-copy splits, failover |
+| [sql.md](sql.md) | Morze SQL extensions, differences/restrictions vs. SQLite, and hard protocol/query/storage limits |
+| [storage-format.md](storage-format.md) | Design rationale, `MZST` v2 SSTs, `MDBC` v2 WAL, LFS layout, manifests, `ShardZero`, deferred GC |
+| [client-and-cli.md](client-and-cli.md) | Rust client examples (`MorzeDbClient`, `FiberDbReactor`, `TokioDbClient`), `morzedb-cli`, `morzedb-bench` |
+| [operations.md](operations.md) | `dbnode` CLI reference, fail-closed auth, failover tuning, compaction/WAL trim, metrics, syscall gate |
 | `dbnode.example.toml` | Validated example TOML config for `dbnode` |
 
 ## 30-Second Quickstart
@@ -39,7 +40,8 @@ manifests and copy-on-write reflinks), `snode` (durable chunk storage), and
 3. Run a local single-node scratch database (offline, SST + `MDBC` v2 WAL):
 
    ```bash
-   morzedb-cli --local /tmp/morzedb-scratch --exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'hi'); SELECT * FROM t;"
+   morzedb-cli --local /tmp/morzedb-scratch \
+     --exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'hi'); SELECT * FROM t;"
    ```
 
 4. Check DB-level metadata consistency (and LFS chunk integrity separately):
@@ -52,8 +54,10 @@ manifests and copy-on-write reflinks), `snode` (durable chunk storage), and
 5. Benchmark end-to-end OLTP throughput on an ephemeral in-process LFS stack:
 
    ```bash
-   morzedb-bench --embedded-lfs --embedded-lanes 2 --workload mixed --rows 200 --ops 2000 --threads 4 --json
+   morzedb-bench --embedded-lfs --embedded-lanes 2 \
+     --workload mixed --rows 200 --ops 2000 --threads 4 --json
    ```
 
-For the lower-level filesystem contract that `dbnode` runs on, see
+For the lower-level filesystem and client hierarchy that `dbnode` builds on, see
+[../guides/clients.md](../guides/clients.md) and
 [../guides/lfs-client.md](../guides/lfs-client.md).

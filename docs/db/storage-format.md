@@ -5,7 +5,22 @@ leases) and `lfs` (immutable SSTs, WAL segments, manifests, and `ShardZero`
 snapshots). All binary formats use explicit magic bytes, versions, length
 bounds checks, and IEEE CRC32 trailers (`crc32fast`).
 
-## 1. SSTables (`blocks/lsm`, `MZST` v2)
+## 1. Design Rationale (Why This and Not X)
+
+- **Why `turso-lsm` immutable SSTs + `MDBC` v2 WAL on LFS instead of in-place
+  page overwrites?**
+  LFS intentionally omits random middle-of-file overwrites so extents remain
+  immutable and safe to share via `reflink` and erasure code cleanly. An LSM
+  layout maps naturally onto append-only WAL segments and immutable SST files,
+  enabling zero-copy shard splits, per-level compression (`None`/`Lz4`/`Zstd`),
+  and tiered `pool_id` placement without write-in-place locking.
+- **Why tiny 32-byte fenced pointers (`MDR2`, `MDFP`) in `cnode` instead of
+  storing full manifests in Raft?**
+  Keeping bulk SST lists and catalog JSON in LFS avoids bloating the `cnode`
+  Raft log and snapshots while preserving atomic linearizable compare-and-swap
+  commits on a fixed 32-byte CRC-protected pointer.
+
+## 2. SSTables (`blocks/lsm`, `MZST` v2)
 
 Each immutable SSTable file uses the `MZST` v2 layout documented in
 [../blocks/lsm.md](../blocks/lsm.md):
@@ -17,13 +32,13 @@ Each immutable SSTable file uses the `MZST` v2 layout documented in
 - Fixed 64-byte `MZST` footer (`version = 2`, offsets, lengths, entry/block
   counts, CRC32 over bytes `[0..60]`).
 
-Each SST file is identified by a packed 128-bit `SstFileId`:
+Packed 128-bit `SstFileId`:
 
 - bits `96..128`: `pool_id` (`u32`)
 - bits `48..96`: `origin_shard_id` (`u48`, max `2^48 - 1`)
 - bits `0..48`: `sst_seq` (`u48`, max `2^48 - 1`)
 
-## 2. Commit WAL (`MDBC` v2)
+## 3. Commit WAL (`MDBC` v2)
 
 Every commit batch written by `db/crates/turso-lsm/src/wal.rs` is framed as
 `[frame_len: u32 LE][MDBC v2 frame]`.
@@ -34,12 +49,20 @@ Every commit batch written by `db/crates/turso-lsm/src/wal.rs` is framed as
 | ---: | ---: | --- |
 | 0 | 4 | `magic` = `b"MDBC"` |
 | 4 | 2 | `version` = `2` |
-| 6 | 2 | `wire_flags` (low byte: user `FLAG_*`; high byte: `response_kind` `0..=3`) |
+| 6 | 2 | `wire_flags` (low byte: `FLAG_*`; high byte: `response_kind` `0..=3`) |
 | 8 | 8 | `client_instance_id` (`u64`) |
 | 16 | 8 | `request_id` (`u64`) |
 | 24 | 8 | `tx_seq` (`u64`) |
 | 32 | 8 | `rows_affected` (`u64`) |
-| 40 | 4 | `op_count` (`u32`, capped at `MAX_OP_COUNT`) |
+| 40 | 4 | `op_count` (`u32`, capped at `MAX_OP_COUNT = 1_000_000`) |
+
+Flag bits (`wire_flags` low byte):
+
+- `FLAG_HAS_OUTBOX_ROWS` (`1 << 0`): commit batch contains replicated outbox rows.
+- `FLAG_DDL_BARRIER` (`1 << 1`): commit batch acts as a DDL ordering barrier.
+
+`response_kind` (`wire_flags` high byte): `0` (`RESP_EXEC`), `1`
+(`RESP_EXEC_BATCH`), `2` (`RESP_TX_COMMIT`), `3` (`RESP_DDL`).
 
 Followed by `op_count` operations (`Put`, `Delete`, `DropCf`, `ClearPrefix`)
 and a 4-byte trailing CRC32 over all preceding bytes.
@@ -54,7 +77,7 @@ Replay semantics:
   the highest WAL segment; fails closed on mid-log corruption or corruption
   in any earlier segment.
 
-## 3. LFS Directory Layout and `cnode` Keys
+## 4. LFS Directory Layout and `cnode` Keys
 
 Under tenant root `/morzedb/<tenant>/`:
 
@@ -71,7 +94,7 @@ Under tenant root `/morzedb/<tenant>/`:
 | `morzedb/<tenant>/lease/dbnode/<node_id>` | `cnode` lease | Live `dbnode` host lease |
 | `morzedb/<tenant>/lease/shard0` | `cnode` lease | `ShardZero` leader lease |
 
-## 4. Shard Manifest and `ShardZero` Snapshot Formats
+## 5. Shard Manifest and `ShardZero` Snapshot Formats
 
 - **`ShardManifestPtr` (`MDFP`, 32 bytes in `cnode` KV)**:
   `magic(4) + manifest_gen(8) + flushed_wal_seg(8) + flushed_tx_seq(8) + crc32(4)`.
@@ -86,7 +109,7 @@ Under tenant root `/morzedb/<tenant>/`:
   `next_group_id`, `next_shard_id`, `next_ddl_seq`, `latest_route_epoch`),
   bounded `table_groups`, `shards`, `ddl_history`, and trailing CRC32.
 
-## 5. `DeferredUnlinkQueue`
+## 6. `DeferredUnlinkQueue`
 
 Superseded manifests and compacted-away SSTs are never unlinked immediately
 on CAS commit. They are pushed onto `DeferredUnlinkQueue` with

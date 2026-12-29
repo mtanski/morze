@@ -1,9 +1,9 @@
-# Clients, CLI, and Benchmark
+# morzedb Clients, CLI, and Benchmark
 
 ## 1. Client Library (`morzedb-client`)
 
-All three client execution models share `DbClientConfig`, `RouteTable`,
-bounded exponential-backoff `RetryPolicy`, `DbClientError`, and collision-free
+All three execution models share `DbClientConfig`, `RouteTable`, bounded
+exponential-backoff `RetryPolicy`, `DbClientError`, and collision-free
 `client_instance_id` minting for idempotent writes:
 
 | Client | Execution model | Best for |
@@ -12,7 +12,7 @@ bounded exponential-backoff `RetryPolicy`, `DbClientError`, and collision-free
 | `FiberDbReactor` / `FiberDbClient` | Single-threaded stackful fibers sharing a caller-owned `Arc<laneio::Ring>` | Co-located fiber services, zero-lock hot paths |
 | `TokioDbClient` (`feature = "tokio"`) | Async `Clone + Send + Sync` handle backed by a dedicated driver thread | Tokio services |
 
-Key behaviors:
+Shared guarantees:
 
 - **Idempotency**: Every `exec`, `exec_batch`, `tx_commit`, `ddl`, `split_shard`,
   and `temp_pin` carries `(client_instance_id, request_id)`.
@@ -22,18 +22,157 @@ Key behaviors:
 - **Cursor safety**: `query_all` rejects `has_more = true` responses whose
   `next_cursor` is empty or fails to advance.
 
+### Blocking Example (`MorzeDbClient` + `TxHandle`)
+
+```rust
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use morzedb_client::{DbClientConfig, MorzeDbClient, SqlValue};
+
+let addr: SocketAddr = "127.0.0.1:9400".parse()?;
+let cfg = DbClientConfig::new(vec![addr])
+    .with_tenant_id("default")
+    .with_auth_token(b"replace-with-cluster-secret".to_vec())
+    .with_request_timeout(Duration::from_secs(10));
+
+let mut client = MorzeDbClient::connect(cfg)?;
+client.refresh_routes()?;
+
+let _ver = client.ddl("default", "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT);")?;
+let _res = client.exec(
+    1,
+    "INSERT INTO kv (k, v) VALUES (?1, ?2);",
+    vec![SqlValue::Int(1), SqlValue::Text("hello".to_string())],
+)?;
+
+let mut tx = client.begin_tx(1)?;
+tx.step(
+    "INSERT INTO kv (k, v) VALUES (?1, ?2);",
+    vec![SqlValue::Int(2), SqlValue::Text("world".to_string())],
+)?;
+let _tx_seq = tx.commit()?;
+
+let rows = client.query_all(1, "SELECT k, v FROM kv ORDER BY k;", vec![], 256)?;
+assert_eq!(rows.rows.len(), 2);
+```
+
+### Fiber Example (`FiberDbReactor` + `FiberDbClient`)
+
+```rust
+use std::net::SocketAddr;
+
+use morze_client_core::now_ms;
+use morzedb_client::{DbClientConfig, FiberDbReactor, SqlValue};
+
+let addr: SocketAddr = "127.0.0.1:9400".parse()?;
+let cfg = DbClientConfig::new(vec![addr])
+    .with_tenant_id("default")
+    .with_auth_token(b"replace-with-cluster-secret".to_vec());
+
+let mut reactor: FiberDbReactor<usize> = FiberDbReactor::standalone(cfg)?;
+reactor.spawn(|db| {
+    db.refresh_routes().expect("routes");
+    let _ = db.ddl("default", "CREATE TABLE items (id INTEGER PRIMARY KEY);");
+    db.exec(1, "INSERT INTO items VALUES (?1);", vec![SqlValue::Int(1)])
+        .expect("exec");
+    let page = db
+        .query(1, "SELECT id FROM items;", vec![], 64, &[])
+        .expect("query");
+    page.rows.len()
+}, now_ms());
+
+while reactor.pending_count() > 0 {
+    reactor.drive_once(now_ms());
+}
+let counts = reactor.take_finished();
+assert_eq!(counts, vec![1]);
+```
+
+To share a lane reactor's `Arc<laneio::Ring>`, construct with
+`FiberDbReactor::new(cfg, ring)`.
+
+### Tokio Example (`TokioDbClient`, `feature = "tokio"`)
+
+```rust
+use std::net::SocketAddr;
+
+use morzedb_client::{DbClientConfig, SqlValue, TokioDbClient};
+
+let addr: SocketAddr = "127.0.0.1:9400".parse()?;
+let cfg = DbClientConfig::new(vec![addr])
+    .with_tenant_id("default")
+    .with_auth_token(b"replace-with-cluster-secret".to_vec());
+
+let client = TokioDbClient::connect(cfg)?;
+client.refresh_routes().await?;
+client
+    .ddl("default", "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT);")
+    .await?;
+client
+    .exec(
+        1,
+        "INSERT INTO kv VALUES (?1, ?2);",
+        vec![SqlValue::Int(1), SqlValue::Text("async".to_string())],
+    )
+    .await?;
+let res = client
+    .query_all(1, "SELECT k, v FROM kv ORDER BY k;", vec![], 256)
+    .await?;
+assert_eq!(res.rows.len(), 1);
+```
+
 ## 2. `morzedb-cli`
 
-`morzedb-cli` provides cluster SQL, offline local embedded SQL, and DB-level
-metadata `fsck` with zero `rustyline` dependency (uses `BufRead` + `Write`).
+Interactive SQL shell, single-node offline engine, and DB-level metadata `fsck`
+(no `rustyline` dependency; uses `BufRead` + `Write`). Usage errors exit with
+code `2`.
 
-### Connection Modes
+### SYNOPSIS
 
-- Cluster mode: `--dbnode <addr>` (and/or `--cnode-anchor <path>` /
-  `--cnode-peers <[id=]addr,...>`), `--tenant <id>`, `--auth-token <tok>` (or
-  `MORZEDB_AUTH_TOKEN`), `--shard-id <id>`, `--group <name>`.
-- Local offline mode: `--local <dir>` (uses `turso_core`, `morze-lsm`,
-  CRC32-framed `MDBC` v2 WAL, and atomic `MDMF` manifest checkpoints).
+```text
+morzedb-cli [OPTIONS] [COMMAND]
+morzedb-cli fsck [OPTIONS]
+```
+
+### OPTIONS
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--dbnode <ADDR>` | none | Target `dbnode` UDP address (cluster mode; conflicts with `--local`) |
+| `--cnode-anchor <PATH>` | none | Path to `cnode` anchor JSON file (conflicts with `--cnode-peers`) |
+| `--cnode-peers <PEERS>` | none | Comma-separated `cnode` peers (e.g. `1=127.0.0.1:7001,2=127.0.0.1:7002`) |
+| `--tenant <ID>` | `default` | Tenant identifier |
+| `--auth-token <TOKEN>` | `$MORZEDB_AUTH_TOKEN` | Authentication token |
+| `--local <DIR>` | none | Embedded local database directory (single-node offline mode) |
+| `--exec <SQL>` | none | Execute a single SQL string and exit |
+| `--file <PATH>` | none | Execute SQL statements from a file and exit |
+| `--format <FMT>` | `table` | Output format: `table`, `json`, or `csv` |
+| `--shard-id <ID>` | `1` | Active shard ID for cluster SQL operations |
+| `--group <NAME>` | `default` | Default table group name for DDL operations |
+
+`fsck` subcommand options: `--cnode-anchor <PATH>`, `--cnode-peers <PEERS>`,
+`--tenant <ID>`, `--auth-token <TOKEN>`, `--json`.
+
+### EXAMPLES
+
+```bash
+# Cluster SQL query returning JSON
+export MORZEDB_AUTH_TOKEN="replace-with-cluster-secret"
+morzedb-cli --dbnode 127.0.0.1:9400 --tenant default --format json \
+  --exec "SELECT k, v FROM kv ORDER BY k;"
+
+# Execute a schema/seed script file against shard 1 in group "app"
+morzedb-cli --dbnode 127.0.0.1:9400 --group app --shard-id 1 --file schema.sql
+
+# Offline single-node local scratch database
+morzedb-cli --local /tmp/morzedb-scratch \
+  --exec "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); SELECT * FROM t;"
+
+# DB-level metadata consistency check (plus separate LFS chunk check)
+morzedb-cli fsck --cnode-anchor /etc/morze/anchor.json --tenant default --json
+morze-ctl fs fsck --cnode-anchor /etc/morze/anchor.json
+```
 
 ### Statement Splitting and Classification
 
@@ -47,25 +186,23 @@ metadata `fsck` with zero `rustyline` dependency (uses `BufRead` + `Write`).
     the `Query` RPC.
   - `WITH ... INSERT/UPDATE/DELETE/REPLACE` and any `... RETURNING`
     statement route to `Exec` (never `Query`).
-- Output formats: `--format table|json|csv`.
-- Usage errors exit with code `2`.
 
 ### REPL Dot Commands
 
-- `.tables` -- list tables
-- `.routes` -- refresh and display shard routes (cluster mode)
-- `.checkpoint` -- flush SSTs and truncate WAL (local) or compact shard (cluster)
-- `.shard <id>` / `.group <name>` -- switch active target (cluster mode)
-- `.format <table|json|csv>` -- switch output format
-- `.help` / `.quit`
+| Command | Mode | Action |
+| --- | --- | --- |
+| `.tables` | cluster, local | List tables |
+| `.routes` | cluster | Refresh and display shard routes |
+| `.checkpoint` | cluster, local | Compact active shard (cluster) or flush SSTs and truncate WAL (local) |
+| `.shard <id>` | cluster | Switch active shard ID |
+| `.group <name>` | cluster | Switch default table group |
+| `.format <table\|json\|csv>` | cluster, local | Switch output format |
+| `.help` | cluster, local | Print dot-command summary |
+| `.quit` / `.exit` | cluster, local | Exit REPL |
 
-### DB-Level `fsck`
+### DB-Level `fsck` Checks
 
-```bash
-morzedb-cli fsck --cnode-anchor /etc/morze/anchor.json --tenant default [--json]
-```
-
-Checks performed (fails closed on unreadable `cnode`/`lfs` state):
+`morzedb-cli fsck` fails closed on unreadable `cnode`/`lfs` state and checks:
 
 1. `ShardZero` root pointer (`MDR2`) and snapshot (`MDS0`) CRC32, monotonic
    IDs (`next_group_id`, `next_shard_id`, `next_ddl_seq`), and non-overlapping
@@ -81,18 +218,50 @@ separately to verify underlying LFS chunk and extent integrity.
 
 ## 3. `morzedb-bench`
 
-`morzedb-bench` measures honest end-to-end OLTP latency and throughput in two
-modes:
+End-to-end OLTP benchmark supporting external clusters (`--dbnode`) and
+self-contained `--embedded-lfs` mode (spawns an in-process `cnode` + `ExtentFs`
+`snode` + `lfsnode` + multi-lane `dbnode` on tmpfs).
 
-- **External cluster mode**: `--dbnode <addr>` (with `--tenant` and
-  `--auth-token` / `MORZEDB_AUTH_TOKEN`).
-- **Embedded LFS mode**: `--embedded-lfs [--embedded-lanes N]`, spawning an
-  in-process `cnode` + 3 `ExtentFs` `snode`s + `lfsnode` + multi-lane
-  `DbnodeServer` on tmpfs.
+### SYNOPSIS
+
+```text
+morzedb-bench [OPTIONS]
+```
+
+### OPTIONS
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--dbnode <ADDR>` | none | Target `dbnode` UDP address (conflicts with `--embedded-lfs`) |
+| `--embedded-lfs` | `false` | Spawn in-process `cnode` + `ExtentFs` `snode` + `lfsnode` + `dbnode` |
+| `--embedded-lanes <N>` | `2` | Number of `dbnode` lanes in `--embedded-lfs` mode |
+| `--tenant <ID>` | `default` | Tenant identifier |
+| `--auth-token <TOKEN>` | `$MORZEDB_AUTH_TOKEN` | Authentication token |
+| `--shard-id <ID>` | `1` | Target shard ID |
+| `--group <NAME>` | `bench` | Table group name used when creating `bench_kv` |
+| `--workload <MODE>` | `mixed` | `point-read`, `point-write`, `mixed`, or `scan` |
+| `--rows <N>` | `100` | Number of rows to seed |
+| `--ops <N>` | `500` | Total workload operations to execute |
+| `--threads <N>` | `1` | Concurrent client threads |
+| `--read-ratio <F>` | `0.8` | Fraction of reads in `mixed` workload `[0.0, 1.0]` |
+| `--value-bytes <N>` | `64` | Value payload size in bytes |
+| `--timeout-ms <MS>` | `10000` | Per-RPC timeout in milliseconds |
+| `--skip-seed` | `false` | Skip table creation and initial seeding |
+| `--json` | `false` | Emit JSON report instead of human-readable output |
+
+### EXAMPLES
+
+```bash
+# Self-contained embedded LFS benchmark
+morzedb-bench --embedded-lfs --embedded-lanes 2 \
+  --workload mixed --rows 200 --ops 2000 --threads 4 --json
+
+# External cluster point-read benchmark
+MORZEDB_AUTH_TOKEN="replace-with-cluster-secret" \
+morzedb-bench --dbnode 127.0.0.1:9400 --tenant default \
+  --workload point-read --rows 1000 --ops 10000 --threads 8 --skip-seed
+```
 
 Both seeding and workload worker clients propagate the configured `tenant_id`
-and `auth_token`.
-
-Workloads: `point-read`, `point-write`, `mixed` (`--read-ratio`), and `scan`.
-Reports `ops`, `ops_per_sec`, `p50_us`, `p95_us`, `p99_us`, `errors`, and
-`retries` in human-readable text or `--json`.
+and `auth_token`. Output reports `ops`, `ops_per_sec`, `p50_us`, `p95_us`,
+`p99_us`, `errors`, and `retries`.

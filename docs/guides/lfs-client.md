@@ -4,6 +4,8 @@ Practical guide for application engineers and service builders using Morze's
 low-level filesystem (`lfsnode`, `client/fs`) and durable log (`blocks/log` /
 `morze-log`).
 
+For the full client hierarchy across `cnode`, `snode`, `gpu-rdma`, and language
+bindings, see [clients.md](clients.md).
 For internal server architecture see [../architecture/lfs.md](../architecture/lfs.md).
 For durable log wire framing and fencing see [../blocks/log.md](../blocks/log.md).
 
@@ -69,7 +71,156 @@ Choose the client handle that matches your runtime:
 | `FiberFsClient` / `FiberFsReactor` | `morze_fs_client::fiber` | Single-threaded stackful fibers | Drives `cnode`, `snode` (Replicate, EC, Uniform LRC), and `lfsnode` cooperatively with zero cross-thread locks and zero sleeps; supports sharing a caller-owned `laneio::Ring` via `on_ring`. |
 | `TokioFsClient` | `morze_fs_client::tokio_client` | Async `Clone + Send + Sync` (`--features tokio`) | Built on `TokioCnodeClient`, `TokioSnodeClient`, and a lightweight `lfsnode` UDP driver task over `QueueBearer`. |
 
-## 2. Single-Shard `rename` Limitation
+### Design Rationale: Why Three Execution Models (and Not Tokio-Only)?
+
+- **Shared sans-IO core, zero protocol drift.** `FsClient`, `FiberFsClient`,
+  and `TokioFsClient` reuse the same routing, `CODE_NOT_OWNER` failover,
+  cursor monotonicity guards, and protection dispatch rather than maintaining
+  separate client stacks.
+- **Lock-free thread-per-core embedding.** Services like `dbnode` run inside
+  `io_uring` lane loops that prohibit cross-thread mutexes and blocking
+  sleeps. `FiberFsReactor::on_ring` shares the lane's `Arc<laneio::Ring>`
+  directly with zero extra threads.
+- **Lightweight sync callers.** `morze-ctl`, C/Go/Python bindings, and CLI
+  tools call `FsClient` directly without embedding a Tokio runtime.
+- **First-class Tokio integration.** Applications already on Tokio opt into
+  `features = ["tokio"]` for a `Clone + Send + Sync` `TokioFsClient`.
+
+## 2. Verified Rust Examples
+
+All examples below load `anchor: Anchor` from JSON:
+
+```rust
+use cnode::wire::Anchor;
+
+let raw = std::fs::read_to_string("/etc/morze/anchor.json")?;
+let anchor: Anchor = serde_json::from_str(&raw)?;
+```
+
+### Blocking `FsClient`, `AppendHandle`, and `ReadHandle`
+
+```rust
+use cnode::map::ProtectionSpec;
+use morze_fs_client::{AppendOpts, FsClient};
+use morze_lfs_proto::model::AppendCommitMode;
+
+let mut fs = FsClient::from_anchor(&anchor)?.with_timeout_ms(5_000);
+fs.mkdir("/app", None)?;
+fs.create("/app/events.log", None)?;
+
+// Fast tail append directly to snode.
+let opts = AppendOpts {
+    protection: Some(ProtectionSpec::Replicate { n: 3, w: 2 }),
+    commit_mode: Some(AppendCommitMode::OnSealOrRollover),
+    max_chunk_bytes: Some(64 * 1024 * 1024),
+};
+let mut ah = fs.open_append("/app/events.log", opts)?;
+let off1 = ah.append(&mut fs, b"event-1\n")?;
+let off2 = ah.append(&mut fs, b"event-2\n")?;
+// Optionally publish size before closing:
+let _ = ah.flush_meta(&mut fs)?;
+let final_size = ah.close(&mut fs)?;
+assert_eq!(final_size, off2);
+assert!(off1 < off2);
+
+// Cached-manifest range reads with zero lfsnode RPCs per read_at call.
+let rh = fs.open_read("/app/events.log")?;
+assert_eq!(rh.size(), final_size);
+let first = rh.read_at(&mut fs, 0, 8)?;
+let second = rh.read_at(&mut fs, 8, 8)?;
+assert_eq!(first, b"event-1\n");
+assert_eq!(second, b"event-2\n");
+
+// Advisory lease lock and fenced unlock.
+let epoch = fs.lock_file("/app/events.log", 1, 30_000)?;
+fs.unlock_file("/app/events.log", 1, epoch)?;
+
+// Re-encode a sealed file in place (requires a mixed-encoding pool).
+fs.reencode_file(
+    "/app/events.log",
+    ProtectionSpec::Ec { k: 4, m: 2, stripe_unit: 4096 },
+)?;
+```
+
+### Fiber `FiberFsReactor` + `FiberFsClient`
+
+```rust
+use morze_cnode_client::unix_now_ms;
+use morze_fs_client::FiberFsReactor;
+
+let mut reactor: FiberFsReactor<Vec<u8>> = FiberFsReactor::from_anchor(&anchor)?;
+reactor.spawn(|fs| {
+    fs.mkdir("/fiber", None).expect("mkdir");
+    fs.create("/fiber/item.bin", None).expect("create");
+    fs.write_file("/fiber/item.bin", b"hello-fiber").expect("write");
+    fs.read_range("/fiber/item.bin", 0, 5).expect("read_range")
+}, unix_now_ms());
+
+while reactor.pending_count() > 0 {
+    reactor.drive_once(unix_now_ms());
+}
+let out = reactor.take_finished();
+assert_eq!(out[0], b"hello");
+```
+
+Inside a lane reactor, use `FiberFsReactor::on_ring(anchor, map, ring)` to
+attach `cnode`, `snode`, and `lfsnode` sessions to your existing
+`Arc<laneio::Ring>`.
+
+### Async `TokioFsClient` (`features = ["tokio"]`)
+
+```rust
+use morze_fs_client::TokioFsClient;
+
+let fs = TokioFsClient::from_anchor(&anchor).await?;
+fs.mkdir("/async", None).await?;
+fs.create("/async/hello.txt", None).await?;
+fs.write_file("/async/hello.txt", b"hello-tokio").await?;
+let full = fs.read_file("/async/hello.txt").await?;
+let slice = fs.read_range("/async/hello.txt", 6, 5).await?;
+fs.seal_file("/async/hello.txt").await?;
+assert_eq!(full, b"hello-tokio");
+assert_eq!(slice, b"tokio");
+```
+
+## 3. `morze-ctl fs` CLI Reference
+
+All `morze-ctl fs` subcommands accept `--cnode-anchor <ANCHOR>` (alias
+`--anchor`), `--cnode-peers <PEERS>` (alias `--peers`), `--auth-token <TOKEN>`
+(or `MORZE_AUTH_TOKEN`), and `--json`.
+
+```bash
+# Initialize root shard backed by metadata pool 1
+morze-ctl fs init --cnode-anchor /etc/morze/anchor.json --meta-pool 1
+
+# Directory and file operations
+morze-ctl fs mkdir --cnode-anchor /etc/morze/anchor.json /data
+morze-ctl fs settings --cnode-anchor /etc/morze/anchor.json /data \
+  --pool 1 --rep ec:4:2:4096 --write-mode rolling --compression zstd
+morze-ctl fs put --cnode-anchor /etc/morze/anchor.json /data/hello.txt --data "hello morze"
+morze-ctl fs ls --cnode-anchor /etc/morze/anchor.json /data
+morze-ctl fs stat --cnode-anchor /etc/morze/anchor.json /data/hello.txt
+morze-ctl fs cat --cnode-anchor /etc/morze/anchor.json /data/hello.txt
+
+# In-place re-encoding of a sealed file
+morze-ctl fs reencode --cnode-anchor /etc/morze/anchor.json /data/hello.txt \
+  --protection rep:3:2
+
+# Inspect cluster shards/nodes, drain pending GC tombstones, and run fsck
+morze-ctl fs shards --cnode-anchor /etc/morze/anchor.json
+morze-ctl fs nodes --cnode-anchor /etc/morze/anchor.json
+morze-ctl fs gc --cnode-anchor /etc/morze/anchor.json
+morze-ctl fs fsck --cnode-anchor /etc/morze/anchor.json --dry-run
+morze-ctl fs fsck --cnode-anchor /etc/morze/anchor.json --gc --gc-grace-ms 5000
+
+# Cleanup
+morze-ctl fs rm --cnode-anchor /etc/morze/anchor.json /data/hello.txt
+morze-ctl fs rmdir --cnode-anchor /etc/morze/anchor.json /data
+```
+
+`morze-ctl fs put` also accepts `--file <PATH>` to upload a local file.
+
+## 4. Single-Shard `rename` Limitation
 
 `rename(src, dst)` is atomic **only within a single shard**.
 
@@ -87,7 +238,7 @@ Choose the client handle that matches your runtime:
   This is the pattern used by `LfsManifestStore` in `client/fs` to commit
   manifest updates atomically.
 
-## 3. Append-Only / Immutable-Extent File Model
+## 5. Append-Only / Immutable-Extent File Model
 
 Committed extents in LFS are immutable. Files grow by appending:
 
@@ -125,7 +276,7 @@ committed `size` recorded in the `lfsnode` inode.
 `client/snode`. Multiple range reads against an open `ReadHandle` reuse the
 cached manifest without round-tripping to `lfsnode`.
 
-## 4. Multi-`lfsnode` Sharding, Leases, and Failover
+## 6. Multi-`lfsnode` Sharding, Leases, and Failover
 
 Each shard is a directory subtree owned by at most one `lfsnode` holding a
 time-bounded, epoch-fenced lease in `cnode`.
@@ -147,7 +298,7 @@ time-bounded, epoch-fenced lease in `cnode`.
   unreachable, a standby `lfsnode` can take over after the shard lease TTL
   expires and replays the shard WAL from `snode`.
 
-## 5. Protection Policies, Re-Encoding, and Durable GC
+## 7. Protection Policies, Re-Encoding, and Durable GC
 
 Policies are configured per directory via `DirSettings` and inherited by
 descendants unless overridden:
@@ -181,7 +332,7 @@ descendants unless overridden:
 - Any other deletion error leaves the tombstone intact so a subsequent
   `resume_pending_gc` call can retry.
 
-## 6. Advisory Locks and Client Thread-Safety
+## 8. Advisory Locks and Client Thread-Safety
 
 - **Advisory locks**: `lock_file(path, owner_id, ttl_ms)` acquires or renews a
   lease under `fs/locks/<path>` and returns its monotonic `lease_epoch`.
@@ -198,7 +349,7 @@ descendants unless overridden:
   without hitting `lfsnode`. Cache entries are invalidated on `put_file`,
   `unlink`, `rename`, and `reencode_file`.
 
-## 7. Builder Recipes
+## 9. Builder Recipes
 
 Choose the lowest layer that matches your durability and metadata needs:
 
