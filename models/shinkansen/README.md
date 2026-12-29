@@ -3,13 +3,15 @@
 Declarative Quint models for the `shinkansen` transport engine and its
 validation suite.
 
-## Why Model the Transport
+## Why Quint + Reachability + Counterexamples (and Not Only Unit/Chaos Tests)
 
-Slot leaks, window-base bugs, and `io_uring` SQ/CQ overflows only
-appear under rare packet-loss or ring-pressure interleavings. Unit
-tests rarely hit those exact schedules. These models state the safety
-and liveness invariants directly so Quint and TLC can search for
-counterexamples.
+- Slot leaks, window-base bugs, and `io_uring` SQ/CQ overflows only appear
+  under rare packet-loss or ring-pressure interleavings that unit tests rarely
+  hit.
+- Stating safety and liveness invariants directly lets Quint and TLC search
+  for counterexamples across schedules before relying on integration tests.
+- Undersized/shrunk configs (such as the undersized `CQ` case in
+  `lanering.qnt`) prove invariants are non-vacuous and catch sizing mistakes.
 
 ## Specs
 
@@ -45,18 +47,21 @@ cd models/shinkansen
 npm install --no-save @informalsystems/quint
 ```
 
-Run the full validation suite:
+Run the unified repository Quint gate:
+
+```sh
+bash scripts/quint.sh --quick
+# or full gate:
+just quint
+```
+
+Or run the `shinkansen`-focused validation script (parallel `quint
+typecheck` + `quint run` for `models/shinkansen/*.qnt` and
+`models/snode/extent_store.qnt`, followed by `cargo test` in `shinkansen/`):
 
 ```sh
 bash models/shinkansen/validate.sh
 ```
-
-`validate.sh` runs in two steps:
-
-1. `quint typecheck` and `quint run` in parallel for the specs in
-   `models/shinkansen/`.
-2. `cargo test` in `shinkansen/` using the shared `CARGO_TARGET_DIR`
-   (override via the environment).
 
 Exhaustive model checking (`quint verify`) is run manually against
 shrunk variants (for example `smalls_shrunk.qnt`). See

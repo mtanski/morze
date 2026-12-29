@@ -20,8 +20,8 @@
 //!   cell of section ids and ranges. The cited file must carry a
 //!   heading with that number.
 //!
-//! Documents checked: everything under `docs/`, the models README,
-//! the crate README, the changelog and the findings file. Sources
+//! Documents checked: everything under `docs/`, the model READMEs, and
+//! the crate README. Sources
 //! scanned for citations: those documents and every `.rs` file of the
 //! crate's sources, tests and examples.
 
@@ -86,12 +86,17 @@ fn documents(root: &Path) -> BTreeMap<PathBuf, Doc> {
     for extra in [
         "README.md",
         "TODO.md",
+        "models/README.md",
         "models/blocks/README.md",
         "models/cnode/README.md",
+        "models/lfs_multilane/README.md",
         "models/lfsnode/README.md",
+        "models/rdma_rendezvous/README.md",
+        "models/reactor/README.md",
         "models/rnode/README.md",
         "models/shinkansen/README.md",
         "models/snode/README.md",
+        "db/models/README.md",
         "shinkansen/README.md",
     ] {
         paths.push(root.join(extra));

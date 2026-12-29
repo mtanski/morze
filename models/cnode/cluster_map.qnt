@@ -17,6 +17,7 @@ module cluster_map {
   pure val MAX_TERM: int = 8
   pure val MAX_VAL: int = 4
   pure val MAX_LEASES: int = 2
+  pure val DOWN_OUT_GRACE_MS: int = 2
   pure val VALID_STATES: Set[str] = Set("Up", "Draining", "Down")
 
   type CasReq = {
@@ -31,7 +32,9 @@ module cluster_map {
   var installed_epoch: int
   var lane_epoch: int -> int
   var node_state: int -> str
+  var down_since_ms: int -> int           // 0 = None, >0 = timestamp when marked Down
   var device_in: int -> bool
+  var logical_clock: int
   var last_write_ok: bool
   var last_write_incoming: int
   var last_write_lane: int
@@ -78,7 +81,9 @@ module cluster_map {
     installed_epoch' = 0,
     lane_epoch' = LANES.mapBy(_ => 0),
     node_state' = Map(),
+    down_since_ms' = Map(),
     device_in' = Map(),
+    logical_clock' = 1,
     last_write_ok' = false,
     last_write_incoming' = 0,
     last_write_lane' = 0,
@@ -114,7 +119,9 @@ module cluster_map {
     not(n.in(node_state.keys())),
     map_epoch < MAX_EPOCH,
     node_state' = node_state.put(n, "Up"),
+    down_since_ms' = down_since_ms.put(n, 0),
     device_in' = device_in.put(n, true),
+    logical_clock' = logical_clock,
     map_epoch' = map_epoch + 1,
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
@@ -147,13 +154,16 @@ module cluster_map {
     duplicate_apply_detected' = duplicate_apply_detected,
   }
 
-  // Expire a node lease: transition Up -> Down and bump map_epoch.
+  // Expire a node lease: transition Up -> Down and record down_since_ms.
+  // Devices stay In until DOWN_OUT_GRACE_MS elapses (flap damping).
   action expire_lease(n: int): bool = all {
     n.in(node_state.keys()),
     node_state.get(n) == "Up",
     map_epoch < MAX_EPOCH,
     node_state' = node_state.put(n, "Down"),
-    device_in' = device_in.put(n, false),
+    down_since_ms' = down_since_ms.put(n, logical_clock),
+    device_in' = device_in,
+    logical_clock' = logical_clock + 1,
     map_epoch' = map_epoch + 1,
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
@@ -186,13 +196,60 @@ module cluster_map {
     duplicate_apply_detected' = duplicate_apply_detected,
   }
 
-  // Heartbeat: renew node lease and flip Down -> Up.
+  // Mark a Down node's devices Out after DOWN_OUT_GRACE_MS has elapsed.
+  action mark_down_out(n: int): bool = all {
+    n.in(node_state.keys()),
+    node_state.get(n) == "Down",
+    down_since_ms.get(n) > 0,
+    logical_clock - down_since_ms.get(n) >= DOWN_OUT_GRACE_MS,
+    device_in.get(n),
+    map_epoch < MAX_EPOCH,
+    node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    device_in' = device_in.put(n, false),
+    logical_clock' = logical_clock,
+    map_epoch' = map_epoch + 1,
+    installed_epoch' = installed_epoch,
+    lane_epoch' = lane_epoch,
+    last_write_ok' = last_write_ok,
+    last_write_incoming' = last_write_incoming,
+    last_write_lane' = last_write_lane,
+    last_write_lane_epoch' = last_write_lane_epoch,
+    kv_store' = kv_store,
+    kv_version' = kv_version,
+    key_max_version' = key_max_version,
+    next_kv_version' = next_kv_version,
+    prev_global_kv_version' = next_kv_version,
+    kv_lease_owner' = kv_lease_owner,
+    kv_lease_epoch' = kv_lease_epoch,
+    key_max_epoch' = key_max_epoch,
+    next_lease_epoch' = next_lease_epoch,
+    prev_global_lease_epoch' = next_lease_epoch,
+    last_cas_ok' = last_cas_ok,
+    last_cas_key' = last_cas_key,
+    last_cas_epoch' = last_cas_epoch,
+    in_flight_cas' = in_flight_cas,
+    zombie_cas_accepted' = zombie_cas_accepted,
+    zombie_cas_fenced_count' = zombie_cas_fenced_count,
+    leader_id' = leader_id,
+    raft_term' = raft_term,
+    applied_proposals' = applied_proposals,
+    applied_proposal_term' = applied_proposal_term,
+    next_proposal_id' = next_proposal_id,
+    dedup_hits_after_failover' = dedup_hits_after_failover,
+    duplicate_apply_detected' = duplicate_apply_detected,
+  }
+
+  // Heartbeat: renew node lease, flip Down -> Up, clear down_since_ms.
+  // In stays In; Out stays Out.
   action heartbeat(n: int): bool = all {
     n.in(node_state.keys()),
     node_state.get(n) == "Down",
     map_epoch < MAX_EPOCH,
     node_state' = node_state.put(n, "Up"),
-    device_in' = device_in.put(n, true),
+    down_since_ms' = down_since_ms.put(n, 0),
+    device_in' = device_in,
+    logical_clock' = logical_clock,
     map_epoch' = map_epoch + 1,
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
@@ -231,7 +288,9 @@ module cluster_map {
     node_state.get(n) == "Up",
     map_epoch < MAX_EPOCH,
     node_state' = node_state.put(n, "Draining"),
+    down_since_ms' = down_since_ms,
     device_in' = device_in,
+    logical_clock' = logical_clock,
     map_epoch' = map_epoch + 1,
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
@@ -271,6 +330,8 @@ module cluster_map {
     lane_epoch' = lane_epoch,
     map_epoch' = map_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -308,6 +369,8 @@ module cluster_map {
     lane_epoch' = LANES.mapBy(_ => map_epoch),
     map_epoch' = map_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -346,6 +409,8 @@ module cluster_map {
     installed_epoch' = if (map_epoch > installed_epoch) map_epoch else installed_epoch,
     map_epoch' = map_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -389,6 +454,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     kv_store' = kv_store,
     kv_version' = kv_version,
@@ -431,6 +498,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -471,6 +540,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -510,6 +581,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -553,6 +626,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -591,6 +666,8 @@ module cluster_map {
     installed_epoch' = installed_epoch,
     lane_epoch' = lane_epoch,
     node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
     device_in' = device_in,
     last_write_ok' = last_write_ok,
     last_write_incoming' = last_write_incoming,
@@ -655,6 +732,8 @@ module cluster_map {
       installed_epoch' = installed_epoch,
       lane_epoch' = lane_epoch,
       node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
       device_in' = device_in,
       last_write_ok' = last_write_ok,
       last_write_incoming' = last_write_incoming,
@@ -703,6 +782,8 @@ module cluster_map {
       installed_epoch' = installed_epoch,
       lane_epoch' = lane_epoch,
       node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
       device_in' = device_in,
       last_write_ok' = last_write_ok,
       last_write_incoming' = last_write_incoming,
@@ -752,6 +833,8 @@ module cluster_map {
       installed_epoch' = installed_epoch,
       lane_epoch' = lane_epoch,
       node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
       device_in' = device_in,
       last_write_ok' = last_write_ok,
       last_write_incoming' = last_write_incoming,
@@ -777,6 +860,8 @@ module cluster_map {
       installed_epoch' = installed_epoch,
       lane_epoch' = lane_epoch,
       node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
       device_in' = device_in,
       last_write_ok' = last_write_ok,
       last_write_incoming' = last_write_incoming,
@@ -836,6 +921,8 @@ module cluster_map {
       installed_epoch' = installed_epoch,
       lane_epoch' = lane_epoch,
       node_state' = node_state,
+    down_since_ms' = down_since_ms,
+    logical_clock' = logical_clock,
       device_in' = device_in,
       last_write_ok' = last_write_ok,
       last_write_incoming' = last_write_incoming,
@@ -865,6 +952,7 @@ module cluster_map {
     any {
       register_node(n),
       expire_lease(n),
+      mark_down_out(n),
       heartbeat(n),
       drain_node(n),
     },
@@ -917,6 +1005,11 @@ module cluster_map {
   val DownNodeNotUp: bool =
     node_state.keys().forall(n => node_state.get(n).in(VALID_STATES))
 
+  val DownSinceMatchesState: bool =
+    node_state.keys().forall(n =>
+      if (node_state.get(n) == "Down") down_since_ms.get(n) > 0
+      else down_since_ms.get(n) == 0)
+
   val MonotonicLeaseEpoch: bool =
     prev_global_lease_epoch <= next_lease_epoch and
     KEYS.forall(k => next_lease_epoch > key_max_epoch.get(k)) and
@@ -955,6 +1048,7 @@ module cluster_map {
     NoStaleWriteAccepted,
     AllLanesBoundedByMapEpoch,
     DownNodeNotUp,
+    DownSinceMatchesState,
     MonotonicLeaseEpoch,
     MonotonicKvVersion,
     ActiveLeasesBounded,
