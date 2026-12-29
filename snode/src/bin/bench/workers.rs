@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use shinkansen::bearer::{BatchIoUring, Bearer};
 use shinkansen::client::session::SubmitError;
@@ -21,12 +21,7 @@ const FIBER_MAX_REFUSAL_RETRIES: u32 = 32;
 
 pub static RANGE_CHUNKS: AtomicU32 = AtomicU32::new(0);
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+pub use reactor::unix_now_ms as now_ms;
 
 pub fn id_for(i: u32) -> [u8; 16] {
     let target_shard = (i as usize) % 8;

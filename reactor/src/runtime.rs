@@ -117,68 +117,6 @@ pub fn pin_next_thread() -> bool {
 /// core.
 const IDLE_SLEEP_US: u64 = 50;
 
-/// Pure transport-agnostic adaptive busy-poll controller.
-///
-/// Defaults to `idle_poll_time_us = 0` so idle CPU usage is 0% unless
-/// callers explicitly opt into a short busy-poll window before parking.
-#[derive(Debug, Clone)]
-pub struct AdaptiveSpinner {
-    idle_poll_time_us: u64,
-    idle_since: Option<std::time::Instant>,
-}
-
-impl Default for AdaptiveSpinner {
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
-
-impl AdaptiveSpinner {
-    /// Create a spinner that busy-polls for up to `idle_poll_time_us`
-    /// microseconds after the last round that performed work.
-    #[inline]
-    pub const fn new(idle_poll_time_us: u64) -> Self {
-        Self {
-            idle_poll_time_us,
-            idle_since: None,
-        }
-    }
-
-    /// Configured busy-poll window in microseconds.
-    #[inline]
-    pub const fn idle_poll_time_us(&self) -> u64 {
-        self.idle_poll_time_us
-    }
-
-    /// Clear any active idle timestamp so the next idle round starts a
-    /// fresh spin window.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.idle_since = None;
-    }
-
-    /// Decide whether the loop should spin instead of parking.
-    ///
-    /// - When `idle_poll_time_us == 0`, always returns `false`.
-    /// - When `did_work` is `true`, resets the idle window and returns `true`.
-    /// - When `did_work` is `false`, returns `true` while elapsed idle time
-    ///   is strictly less than `idle_poll_time_us`, then `false`.
-    #[inline]
-    pub fn should_spin(&mut self, did_work: bool) -> bool {
-        if self.idle_poll_time_us == 0 {
-            self.idle_since = None;
-            return false;
-        }
-        if did_work {
-            self.idle_since = None;
-            return true;
-        }
-        let now = std::time::Instant::now();
-        let start = *self.idle_since.get_or_insert(now);
-        now.duration_since(start).as_micros() < self.idle_poll_time_us as u128
-    }
-}
-
 fn epoch() -> std::time::Instant {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     *EPOCH.get_or_init(std::time::Instant::now)
@@ -193,6 +131,15 @@ fn now_ms() -> u64 {
 /// deadlines and microsecond stamps stay comparable within a session.
 pub fn now_us() -> u64 {
     epoch().elapsed().as_micros() as u64
+}
+
+/// Current Unix wall-clock timestamp in milliseconds.
+#[inline]
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Maximum sleep interval (microseconds) even when the nearest timer
@@ -416,33 +363,6 @@ mod tests {
         assert_eq!(sleep_for(&quiet, Some(now), false, now), 0);
         // Everything idle: the brief nap, not the old 1 ms floor.
         assert_eq!(sleep_for(&quiet, None, false, now), IDLE_SLEEP_US);
-    }
-
-    #[test]
-    fn adaptive_spinner_default_never_spins() {
-        let mut sp = AdaptiveSpinner::default();
-        assert_eq!(sp.idle_poll_time_us(), 0);
-        assert!(!sp.should_spin(true));
-        assert!(!sp.should_spin(false));
-    }
-
-    #[test]
-    fn adaptive_spinner_spins_until_window_expires_and_resets_on_work() {
-        let mut sp = AdaptiveSpinner::new(2_000);
-        assert!(sp.should_spin(true));
-        assert!(sp.should_spin(false));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(!sp.should_spin(false));
-
-        // Work resets the idle window.
-        assert!(sp.should_spin(true));
-        assert!(sp.should_spin(false));
-
-        // Explicit reset restarts the idle window.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(!sp.should_spin(false));
-        sp.reset();
-        assert!(sp.should_spin(false));
     }
 
     #[test]

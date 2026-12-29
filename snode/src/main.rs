@@ -438,12 +438,7 @@ fn resolve_cli(cli: Cli) -> Result<ResolvedConfig, String> {
     })
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use reactor::unix_now_ms as now_ms;
 
 fn install_signal_handlers(stop: &Arc<AtomicBool>, dump: &Arc<AtomicBool>) {
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {

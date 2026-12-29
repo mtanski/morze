@@ -12,6 +12,7 @@ pub use fiber_client::{
     cnode_get_map, cnode_kv_get, cnode_lease_get, cnode_propose, cnode_status, AsyncCnodeClient,
     CnodeFiberReactor,
 };
+pub use morze_client_core::unix_now_ms;
 pub use sansio::{CnodeClientCore, CnodeCompletion, CnodeOp, CnodeOpId, CnodeOutcome};
 #[cfg(feature = "tokio")]
 pub use tokio_client::TokioCnodeClient;
@@ -282,10 +283,10 @@ impl CnodeClient {
             for (k, v) in page.entries {
                 out.insert(k, v);
             }
-            if !page.has_more || page.next_cursor.is_empty() || page.next_cursor <= cursor {
+            let Some(next) = next_page_cursor(page.has_more, page.next_cursor, &cursor)? else {
                 break;
-            }
-            cursor = page.next_cursor;
+            };
+            cursor = next;
         }
         Ok(out)
     }
@@ -338,10 +339,10 @@ impl CnodeClient {
             for rec in page.records {
                 out.insert(rec.key.clone(), rec);
             }
-            if !page.has_more || page.next_cursor.is_empty() || page.next_cursor <= cursor {
+            let Some(next) = next_page_cursor(page.has_more, page.next_cursor, &cursor)? else {
                 break;
-            }
-            cursor = page.next_cursor;
+            };
+            cursor = next;
         }
         Ok(out)
     }
@@ -478,6 +479,22 @@ pub(crate) fn parse_leader_hint(msg: &str) -> Option<SocketAddr> {
     None
 }
 
+fn next_page_cursor(
+    has_more: bool,
+    next_cursor: String,
+    current_cursor: &str,
+) -> Result<Option<String>, CnodeClientError> {
+    if !has_more {
+        return Ok(None);
+    }
+    if next_cursor.is_empty() || next_cursor.as_str() <= current_cursor {
+        return Err(CnodeClientError::Proto(
+            "non-advancing pagination cursor".to_string(),
+        ));
+    }
+    Ok(Some(next_cursor))
+}
+
 /// Verify that a peer's reported `protocol_version` matches [`MORZE_PROTOCOL_VERSION`].
 pub fn check_protocol_version(peer_version: u32) -> Result<(), CnodeClientError> {
     if peer_version == MORZE_PROTOCOL_VERSION {
@@ -489,5 +506,31 @@ pub fn check_protocol_version(peer_version: u32) -> Result<(), CnodeClientError>
                 "protocol version mismatch: local={MORZE_PROTOCOL_VERSION}, peer={peer_version}"
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_cursor_distinguishes_end_from_non_advancing_cursor() {
+        assert_eq!(next_page_cursor(false, String::new(), "k/1").unwrap(), None);
+        assert_eq!(
+            next_page_cursor(false, "k/0".to_string(), "k/1").unwrap(),
+            None
+        );
+        assert_eq!(
+            next_page_cursor(true, "k/2".to_string(), "k/1").unwrap(),
+            Some("k/2".to_string())
+        );
+
+        for bad in ["", "k/1", "k/0"] {
+            let err = next_page_cursor(true, bad.to_string(), "k/1").unwrap_err();
+            assert!(
+                matches!(err, CnodeClientError::Proto(ref msg) if msg == "non-advancing pagination cursor"),
+                "expected non-advancing cursor error for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use cnode::map::PoolPolicy;
@@ -306,12 +306,7 @@ struct ClientStats {
     timeouts: u64,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use reactor::unix_now_ms as now_ms;
 
 fn free_udp_port() -> u16 {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP port");
@@ -410,7 +405,7 @@ fn start_embedded(
             addr: cnode_addr_str.clone(),
             raft_secret: None,
         }],
-        auth_token: None,
+        auth_token: Some("lfsnode-bench-local-token".to_string()),
         raft_token: None,
     };
     let anchor_path = tmp_dir.join("anchor.json");

@@ -14,14 +14,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
-use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cnode::map::ClusterMap;
 use cnode::{CnodeCommand, KvOp, PoolId};
+pub use laneio::{ArmedDoorbell, WakeDoorbell};
 use morze_logging::{LaneLogger, TAG_LEASE, TAG_LIFECYCLE};
 use morze_lsm::LsmManifest;
 use rtrb::{Consumer, Producer};
@@ -36,88 +36,6 @@ use crate::wire::LfsNodeInfo;
 
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
 const CTRL_POLL_SLEEP: Duration = Duration::from_millis(10);
-
-/// `eventfd` wakeup doorbell paired with a Dekker `sleeping` flag.
-///
-/// Senders push into an `rtrb` ring, issue `fence(Ordering::SeqCst)`, and call
-/// [`WakeDoorbell::wake_if_sleeping`] to trigger an `eventfd` write only when
-/// the target lane is parked inside `io_uring_enter`.
-pub struct WakeDoorbell {
-    fd: RawFd,
-    sleeping: AtomicBool,
-}
-
-impl WakeDoorbell {
-    pub fn new() -> io::Result<Self> {
-        // SAFETY: `eventfd` with valid flags has no memory-safety preconditions.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            fd,
-            sleeping: AtomicBool::new(false),
-        })
-    }
-
-    #[inline]
-    pub fn fd(&self) -> RawFd {
-        self.fd
-    }
-
-    #[inline]
-    pub fn set_sleeping(&self, sleeping: bool) {
-        self.sleeping.store(sleeping, Ordering::SeqCst);
-        if sleeping {
-            fence(Ordering::SeqCst);
-        }
-    }
-
-    /// Wake the lane if it has published `sleeping == true`.
-    #[inline]
-    pub fn wake_if_sleeping(&self) {
-        fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::Acquire) {
-            self.write_one();
-        }
-    }
-
-    /// Drain any pending wakeup counter from the non-blocking `eventfd`.
-    #[inline]
-    pub fn drain(&self) {
-        let mut val: u64 = 0;
-        // SAFETY: `self.fd` is an open non-blocking eventfd owned by `self`.
-        unsafe {
-            let _ = libc::read(
-                self.fd,
-                (&mut val as *mut u64).cast::<libc::c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
-    }
-
-    #[inline]
-    fn write_one(&self) {
-        let val: u64 = 1;
-        // SAFETY: `self.fd` is an open valid eventfd owned by `self`.
-        unsafe {
-            let _ = libc::write(
-                self.fd,
-                (&val as *const u64).cast::<libc::c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
-    }
-}
-
-impl Drop for WakeDoorbell {
-    fn drop(&mut self) {
-        // SAFETY: `self.fd` is uniquely owned by `self` and closed once on drop.
-        unsafe {
-            let _ = libc::close(self.fd);
-        }
-    }
-}
 
 /// Commands pushed from lane threads to the background control thread.
 pub enum ControlCmd {
@@ -196,13 +114,7 @@ struct TrackedLease {
     expires_at: Instant,
 }
 
-#[inline]
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use reactor::unix_now_ms as now_ms;
 
 fn push_event_buffered(
     tx: &mut Producer<ControlEvent>,
@@ -284,7 +196,50 @@ pub fn try_register(coord: &CnodeCoordClient, id: u64, lane_addrs: &[SocketAddr]
         .is_ok()
 }
 
-type StandbyVersion = (Option<u128>, u64, u64, Option<(u64, Option<u64>, u64, bool)>);
+pub(crate) type StandbyVersion = (Option<u128>, u64, u64, Option<(u64, Option<u64>, u64, bool)>);
+
+pub(crate) struct StandbyEntry {
+    pub(crate) ver: StandbyVersion,
+    pub(crate) engine: ShardEngine,
+}
+
+/// Update a cached warm standby engine incrementally via delta-replay when
+/// `checkpoint_chunk` is unchanged and `applied_lsn >= manifest.trimmed_lsn`.
+/// Falls back to a full checkpoint+WAL reload otherwise.
+/// Returns `Ok(Some((engine, used_delta)))` if updated, `Ok(None)` if unchanged.
+pub(crate) fn refresh_standby_engine(
+    cached: Option<&StandbyEntry>,
+    rec: &shard_table::FsShardRecord,
+    manifest: Option<&morze_log::LogManifest>,
+    ver: StandbyVersion,
+    store: &dyn crate::traits::ShardStore,
+) -> Result<Option<(ShardEngine, bool)>, crate::model::FsError> {
+    if let Some(entry) = cached {
+        if entry.ver == ver {
+            return Ok(None);
+        }
+        let can_delta = entry.ver.0 == rec.checkpoint_chunk
+            && manifest
+                .is_none_or(|m| entry.engine.applied_lsn >= m.trimmed_lsn && m.epoch >= entry.ver.2);
+        if can_delta {
+            let mut candidate = entry.engine.clone_readonly();
+            if matches!(candidate.delta_replay_standby(manifest, store), Ok(true)) {
+                return Ok(Some((candidate, true)));
+            }
+        }
+    }
+    let engine = ShardEngine::replay_readonly_manifest(
+        rec.shard_id,
+        rec.root_inode,
+        rec.meta_pool_id,
+        rec.checkpoint_chunk,
+        manifest,
+        rec.next_inode_lo,
+        rec.next_inode_hi,
+        store,
+    )?;
+    Ok(Some((engine, false)))
+}
 
 pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>> {
     let ControlSpawnArgs {
@@ -315,7 +270,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
             let mut tracked: Vec<TrackedLease> = Vec::new();
             let mut pending_evts: Vec<VecDeque<ControlEvent>> =
                 (0..num_lanes).map(|_| VecDeque::new()).collect();
-            let mut last_standby_ver: HashMap<FsShardId, StandbyVersion> = HashMap::new();
+            let mut standby_cache: HashMap<FsShardId, StandbyEntry> = HashMap::new();
             let mut lane_loads = vec![0u64; num_lanes];
             let mut last_load_broadcast = Instant::now();
             let mut last_renew = Instant::now();
@@ -582,7 +537,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                 if follow_shards && last_follow.elapsed() >= FOLLOW_INTERVAL {
                     if let Some(store) = ctrl_store.as_ref() {
                         let table = shard_table::load_shard_table(&ctrl_coord);
-                        let stale_ids: Vec<FsShardId> = last_standby_ver
+                        let stale_ids: Vec<FsShardId> = standby_cache
                             .keys()
                             .copied()
                             .filter(|sid| {
@@ -592,7 +547,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                             })
                             .collect();
                         for sid in stale_ids {
-                            last_standby_ver.remove(&sid);
+                            standby_cache.remove(&sid);
                             let owner_lane = (sid as usize) % num_lanes;
                             push_event_buffered(
                                 &mut ctrl_evt_txs[owner_lane],
@@ -606,7 +561,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                 continue;
                             }
                             if tracked.iter().any(|e| e.shard_id == sid) {
-                                last_standby_ver.remove(&sid);
+                                standby_cache.remove(&sid);
                                 continue;
                             }
                             let manifest =
@@ -625,23 +580,24 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                 manifest_epoch,
                                 tail_seg,
                             );
-                            if last_standby_ver.get(&sid) == Some(&ver) {
-                                continue;
-                            }
-                            if let Ok(engine) =
-                                ShardEngine::open_standby_readonly(sid, &ctrl_coord, store)
-                            {
+                            if let Ok(Some((engine, _used_delta))) = refresh_standby_engine(
+                                standby_cache.get(&sid),
+                                rec,
+                                manifest.as_ref(),
+                                ver,
+                                store,
+                            ) {
                                 let owner_lane = (sid as usize) % num_lanes;
                                 if pending_evts[owner_lane].is_empty()
                                     && ctrl_evt_txs[owner_lane]
                                         .push(ControlEvent::StandbyUpdate {
                                             shard_id: sid,
-                                            engine: Box::new(engine),
+                                            engine: Box::new(engine.clone_readonly()),
                                         })
                                         .is_ok()
                                 {
                                     lane_doorbells[owner_lane].wake_if_sleeping();
-                                    last_standby_ver.insert(sid, ver);
+                                    standby_cache.insert(sid, StandbyEntry { ver, engine });
                                 }
                             }
                         }
@@ -666,65 +622,204 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use io_uring::{opcode, types};
-    use laneio::Ring;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use super::{refresh_standby_engine, StandbyEntry};
+    use crate::log_bridge::load_manifest_from_coord;
+    use crate::shard::tests::{MemStore, RealCoord};
+    use crate::shard::ShardEngine;
+    use crate::shard_table;
+    use crate::traits::{ShardStore, StoreError};
+    use cnode::{ChunkId, PoolId};
+
+    const META_POOL: PoolId = 1;
+
+    #[derive(Default)]
+    struct CountingMemStore {
+        inner: MemStore,
+        get_chunk_counts: RefCell<BTreeMap<ChunkId, usize>>,
+    }
+
+    impl CountingMemStore {
+        fn reads_for(&self, chunk_id: ChunkId) -> usize {
+            *self.get_chunk_counts.borrow().get(&chunk_id).unwrap_or(&0)
+        }
+    }
+
+    impl ShardStore for CountingMemStore {
+        fn put_chunk(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            data: &[u8],
+        ) -> Result<(), StoreError> {
+            self.inner.put_chunk(pool_id, chunk_id, data)
+        }
+
+        fn append_chunk(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<u64, StoreError> {
+            self.inner.append_chunk(pool_id, chunk_id, offset, data)
+        }
+
+        fn get_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<Vec<u8>, StoreError> {
+            *self
+                .get_chunk_counts
+                .borrow_mut()
+                .entry(chunk_id)
+                .or_insert(0) += 1;
+            self.inner.get_chunk(pool_id, chunk_id)
+        }
+
+        fn get_range(
+            &self,
+            pool_id: PoolId,
+            chunk_id: ChunkId,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, StoreError> {
+            self.inner.get_range(pool_id, chunk_id, offset, len)
+        }
+
+        fn delete_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<(), StoreError> {
+            self.inner.delete_chunk(pool_id, chunk_id)
+        }
+
+        fn seal_chunk(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            self.inner.seal_chunk(pool_id, chunk_id)
+        }
+
+        fn chunk_len(&self, pool_id: PoolId, chunk_id: ChunkId) -> Result<u64, StoreError> {
+            self.inner.chunk_len(pool_id, chunk_id)
+        }
+
+        fn list_chunks(&self, pool_id: PoolId) -> Result<Vec<ChunkId>, StoreError> {
+            self.inner.list_chunks(pool_id)
+        }
+    }
 
     #[test]
-    fn wake_doorbell_poll_add_drain_and_cancel() {
-        const WAKE_UD: u64 = 0xFFFF_0000_0000_0001;
-        const CANCEL_UD: u64 = 0xFFFF_0000_0000_0011;
+    fn standby_refresh_uses_delta_replay_until_checkpoint_or_trim_changes() {
+        let coord = RealCoord::new();
+        shard_table::init_fs_root(&coord, META_POOL, 1).unwrap();
+        let store = CountingMemStore::default();
+        let mut leader =
+            ShardEngine::open_from_store(0, 1, 60_000, 1_000, &coord, &store).unwrap();
 
-        let db = WakeDoorbell::new().expect("eventfd");
-        let ring = Ring::new(16, 32).expect("ring");
-
-        // Arm PollAdd, wake via Dekker flag, observe completion, and drain.
-        let poll = opcode::PollAdd::new(types::Fd(db.fd()), libc::POLLIN as u32)
-            .build()
-            .user_data(WAKE_UD);
-        assert!(ring.push(poll));
-        assert!(ring.submit_at(laneio::enters::SHUTDOWN_SUBMIT).is_ok());
-
-        db.set_sleeping(true);
-        db.wake_if_sleeping();
-        let _ = ring.wait(1, 50_000);
-        ring.reap_and_park();
-        let mut out = Vec::new();
-        ring.take_unrouted(&mut out);
-        assert!(out.iter().any(|&(ud, res)| ud == WAKE_UD && res >= 0));
-        db.drain();
-        db.set_sleeping(false);
-
-        // Arm again and cancel while no wakeup is pending.
-        let poll2 = opcode::PollAdd::new(types::Fd(db.fd()), libc::POLLIN as u32)
-            .build()
-            .user_data(WAKE_UD);
-        assert!(ring.push(poll2));
-        assert!(ring.submit_at(laneio::enters::SHUTDOWN_SUBMIT).is_ok());
-        let cancel = opcode::AsyncCancel2::new(types::CancelBuilder::user_data(WAKE_UD))
-            .build()
-            .user_data(CANCEL_UD);
-        assert!(ring.push(cancel));
-        assert!(ring.submit_at(laneio::enters::SHUTDOWN_SUBMIT).is_ok());
-
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let mut wake_done = false;
-        let mut cancel_done = false;
-        while !(wake_done && cancel_done) && Instant::now() < deadline {
-            ring.reap_and_park();
-            out.clear();
-            ring.take_unrouted(&mut out);
-            for &(ud, _res) in &out {
-                if ud == WAKE_UD {
-                    wake_done = true;
-                } else if ud == CANCEL_UD {
-                    cancel_done = true;
-                }
-            }
-            if !(wake_done && cancel_done) {
-                let _ = ring.wait(1, 5_000);
-            }
+        for i in 0..3 {
+            leader
+                .create(1, &format!("early_{i}"), 0, 0, 0o644, None, 10 + i, &store)
+                .unwrap();
         }
-        assert!(wake_done && cancel_done);
+        leader.checkpoint_and_gc(9001, &coord, &store).unwrap();
+
+        // Initial standby load reads checkpoint 9001 once.
+        let rec = shard_table::load_shard_table(&coord)[&0].clone();
+        let manifest = load_manifest_from_coord(&coord, 0).unwrap();
+        let tail = manifest.as_ref().and_then(|m| {
+            m.segments
+                .last()
+                .map(|s| (s.seg_id, s.end_lsn, s.byte_len, s.sealed))
+        });
+        let ver1 = (
+            rec.checkpoint_chunk,
+            rec.applied_lsn,
+            manifest.as_ref().map(|m| m.epoch).unwrap_or(0),
+            tail,
+        );
+        let (engine1, used_delta1) =
+            refresh_standby_engine(None, &rec, manifest.as_ref(), ver1, &store)
+                .unwrap()
+                .unwrap();
+        assert!(!used_delta1);
+        assert_eq!(store.reads_for(9001), 1);
+        let cached = StandbyEntry {
+            ver: ver1,
+            engine: engine1,
+        };
+
+        // Append more WAL records without a new checkpoint; refresh MUST delta-replay
+        // without re-reading checkpoint chunk 9001.
+        for i in 0..3 {
+            leader
+                .create(1, &format!("late_{i}"), 0, 0, 0o644, None, 20 + i, &store)
+                .unwrap();
+        }
+        let rec2 = shard_table::load_shard_table(&coord)[&0].clone();
+        let manifest2 = leader.log_writer.as_ref().map(|w| w.manifest().clone());
+        let tail2 = manifest2.as_ref().and_then(|m| {
+            m.segments
+                .last()
+                .map(|s| (s.seg_id, s.end_lsn, s.byte_len, s.sealed))
+        });
+        let ver2 = (
+            rec2.checkpoint_chunk,
+            rec2.applied_lsn,
+            manifest2.as_ref().map(|m| m.epoch).unwrap_or(0),
+            tail2,
+        );
+        let (engine2, used_delta2) =
+            refresh_standby_engine(Some(&cached), &rec2, manifest2.as_ref(), ver2, &store)
+                .unwrap()
+                .unwrap();
+        assert!(used_delta2, "expected incremental delta-replay");
+        assert_eq!(store.reads_for(9001), 1, "checkpoint must not be re-read");
+        for i in 0..3 {
+            assert!(engine2.lookup(1, &format!("early_{i}")).is_ok());
+            assert!(engine2.lookup(1, &format!("late_{i}")).is_ok());
+        }
+        let cached2 = StandbyEntry {
+            ver: ver2,
+            engine: engine2,
+        };
+
+        // Unchanged version returns None (no-op).
+        assert!(
+            refresh_standby_engine(Some(&cached2), &rec2, manifest2.as_ref(), ver2, &store)
+                .unwrap()
+                .is_none()
+        );
+
+        // Truncated manifest (trimmed_lsn > cached applied_lsn) forces full reload.
+        let mut trimmed_manifest = manifest2.clone().unwrap();
+        trimmed_manifest.trimmed_lsn = cached2.engine.applied_lsn + 1;
+        let ver3 = (
+            rec2.checkpoint_chunk,
+            rec2.applied_lsn,
+            trimmed_manifest.epoch,
+            Some((99, None, 0, false)),
+        );
+        let (_engine3, used_delta3) =
+            refresh_standby_engine(Some(&cached2), &rec2, Some(&trimmed_manifest), ver3, &store)
+                .unwrap()
+                .unwrap();
+        assert!(!used_delta3, "trimmed log must force full reload");
+        assert_eq!(store.reads_for(9001), 2);
+
+        // New checkpoint chunk forces full reload.
+        leader.checkpoint_and_gc(9002, &coord, &store).unwrap();
+        let rec4 = shard_table::load_shard_table(&coord)[&0].clone();
+        let manifest4 = load_manifest_from_coord(&coord, 0).unwrap();
+        let ver4 = (
+            rec4.checkpoint_chunk,
+            rec4.applied_lsn,
+            manifest4.as_ref().map(|m| m.epoch).unwrap_or(0),
+            manifest4.as_ref().and_then(|m| {
+                m.segments
+                    .last()
+                    .map(|s| (s.seg_id, s.end_lsn, s.byte_len, s.sealed))
+            }),
+        );
+        let (_engine4, used_delta4) =
+            refresh_standby_engine(Some(&cached2), &rec4, manifest4.as_ref(), ver4, &store)
+                .unwrap()
+                .unwrap();
+        assert!(!used_delta4, "new checkpoint must force full reload");
+        assert_eq!(store.reads_for(9002), 1);
     }
 }

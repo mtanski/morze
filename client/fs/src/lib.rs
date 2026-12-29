@@ -326,9 +326,7 @@ pub(crate) fn split_path(path: &str) -> Result<Vec<&str>, FsClientError> {
         .collect::<Vec<_>>())
 }
 
-pub(crate) fn now_ms() -> u64 {
-    morze_client_core::unix_now_ms()
-}
+pub(crate) use morze_client_core::unix_now_ms as now_ms;
 
 #[cfg(test)]
 mod tests {

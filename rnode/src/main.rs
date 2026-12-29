@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use cnode::wire::{Anchor, AnchorPeer};
@@ -170,12 +170,7 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use morze_cnode_client::unix_now_ms as now_ms;
 
 fn load_anchor(cli: &Cli) -> Result<Anchor, RunError> {
     let mut anchor = if let Some(ref path) = cli.cnode_anchor {
@@ -260,6 +255,8 @@ fn run(cli: Cli) -> Result<(), RunError> {
         );
     }
 
+    let anchor = load_anchor(&cli)?;
+
     let registry = Arc::new(MetricsRegistry::new(
         "rnode",
         COUNTER_DEFS,
@@ -271,6 +268,7 @@ fn run(cli: Cli) -> Result<(), RunError> {
         let log_for_dump = Arc::clone(&logger);
         let mut mcfg = MetricsServerConfig::new(mbind);
         mcfg.default_per_lane = cli.metrics_per_lane;
+        mcfg.debug_auth_token = anchor.auth_token.clone().filter(|t| !t.is_empty());
         mcfg.log_control = Some(logger.control());
         mcfg.debug_logs_fn = Some(Arc::new(move |limit: usize, format: LogFormat| {
             log_for_dump.dump_flight_recorder(limit, format)
@@ -282,7 +280,6 @@ fn run(cli: Cli) -> Result<(), RunError> {
         None
     };
 
-    let anchor = load_anchor(&cli)?;
     let cnode_client = CnodeClient::from_anchor(&anchor)
         .map_err(|e| RunError::Runtime(format!("failed to connect to cnode: {e}")))?;
     let mut coord = CnodeRepairCoord::new(cnode_client)

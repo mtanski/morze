@@ -11,13 +11,12 @@
 //! - Lock-free `LaneLogger` (zero `eprintln!` inside the reactor loop).
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cnode::map::{ChunkId, ClusterMap};
-use io_uring::{opcode, types};
-use laneio::Ring;
+use laneio::{ArmedDoorbell, Ring, WakeDoorbell};
 use morze_cnode_client::fiber_client::AsyncCnodeClient;
 use morze_cnode_client::sansio::{CnodeCompletion, CnodeOpId};
 use morze_logging::{LaneLogger, TAG_FAILOVER, TAG_SPLIT};
@@ -28,16 +27,16 @@ use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
 
-use crate::lsm_shard::{LsmShard, ReplyTarget};
+use crate::lsm_shard::{BatchFlushOutcome, LsmShard, ReplyTarget};
 use crate::metrics::LaneMetrics;
-use crate::server::control::{ControlCmd, ControlEvent, WakeDoorbell};
+use crate::server::control::{ControlCmd, ControlEvent};
 use crate::server::dedupe::{is_transient_reply, DedupeCache, DedupeKey};
 use crate::server::fibers::{
     err_to_reply, shard_reply_to_rpc, FiberResult, LfsFiberOp, LfsFiberOutcome,
 };
 use crate::shard::ShardEngine;
 use crate::shard_table::FsShardId;
-use crate::wire::{FsRequest, CODE_FS_ERR, CODE_NOT_OWNER, OP_LFS_STATUS};
+use crate::wire::{FsRequest, CODE_FS_ERR, CODE_INVALID_ARG, CODE_NOT_OWNER, OP_LFS_STATUS};
 
 const MAX_PENDING_FWD_OUT: usize = 4096;
 pub(super) const MAX_NEXT_BATCH: usize = 1024;
@@ -46,16 +45,10 @@ pub(super) const MAX_SHARD_QUEUE: usize = 256;
 pub(super) const LOAD_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 pub(super) const IDLE_WAIT_TIMEOUT_US: u64 = 5_000;
-const WAKE_USER_DATA: u64 = 0xFFFF_0000_0000_0001;
-const WAKE_CANCEL_USER_DATA: u64 = 0xFFFF_0000_0000_0011;
+pub(super) const WAKE_USER_DATA: u64 = 0xFFFF_0000_0000_0001;
+pub(super) const WAKE_CANCEL_USER_DATA: u64 = 0xFFFF_0000_0000_0011;
 
-#[inline]
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+pub use reactor::unix_now_ms as now_ms;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LeaseRenewalAction {
@@ -199,8 +192,6 @@ pub struct LaneState {
     pub merge_timeout_ms: u64,
     pub local_addr: std::net::SocketAddr,
     pub ring: Arc<Ring>,
-    pub wake_armed: bool,
-    pub wake_cqes: Vec<(u64, i32)>,
     pub session: Session<BatchIoUring>,
     pub incoming: Arc<LocalQueue>,
     pub drain_buf: Vec<IncomingReq>,
@@ -215,6 +206,9 @@ pub struct LaneState {
     pub cnode_op_to_shard: HashMap<CnodeOpId, FsShardId>,
     pub snode_fiber_op_to_shard: HashMap<AsyncSnodeOpId, FsShardId>,
     pub shard_queues: HashMap<FsShardId, VecDeque<(FsRequest, ReplyTarget)>>,
+    pub dirty_shards: VecDeque<FsShardId>,
+    pub dirty_shard_set: HashSet<FsShardId>,
+    pub dirty_auto_splits: VecDeque<(FsShardId, crate::shard_table::InodeId)>,
     pub wal_inflight_ops: HashMap<AsyncSnodeOpId, FsShardId>,
     pub inflight_dedupe: HashMap<(Option<usize>, u64, u64), DedupeKey>,
     pub dedupe: DedupeCache,
@@ -234,48 +228,8 @@ pub struct LaneState {
     pub seed_ms: u64,
     pub events: Vec<Event>,
     // Declared last so `ring` and attached clients drop before the eventfd closes.
-    pub doorbell: Arc<WakeDoorbell>,
+    pub wake: ArmedDoorbell,
     pub lane_doorbells: Vec<Arc<WakeDoorbell>>,
-}
-
-impl Drop for LaneState {
-    fn drop(&mut self) {
-        if !self.wake_armed {
-            return;
-        }
-        let _ = self.ring.submit_at(laneio::enters::SHUTDOWN_SUBMIT);
-        let cancel = opcode::AsyncCancel2::new(types::CancelBuilder::user_data(WAKE_USER_DATA))
-            .build()
-            .user_data(WAKE_CANCEL_USER_DATA);
-        let cancel_pushed = self.ring.push(cancel);
-        if cancel_pushed {
-            let _ = self.ring.submit_at(laneio::enters::SHUTDOWN_SUBMIT);
-        }
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let mut wake_done = false;
-        let mut cancel_done = !cancel_pushed;
-        while !(wake_done && cancel_done) {
-            self.ring.reap_and_park();
-            self.wake_cqes.clear();
-            self.ring.take_unrouted(&mut self.wake_cqes);
-            for &(ud, _res) in &self.wake_cqes {
-                if ud == WAKE_USER_DATA {
-                    wake_done = true;
-                    self.wake_armed = false;
-                } else if ud == WAKE_CANCEL_USER_DATA {
-                    cancel_done = true;
-                }
-            }
-            if wake_done && cancel_done {
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            let _ = self.ring.wait(1, 5_000);
-        }
-        self.doorbell.drain();
-    }
 }
 
 impl LaneState {
@@ -293,35 +247,70 @@ impl LaneState {
             | (seq as ChunkId)
     }
 
-    pub(super) fn arm_wake_if_needed(&mut self) {
-        if self.wake_armed {
-            return;
-        }
-        let sqe = opcode::PollAdd::new(types::Fd(self.doorbell.fd()), libc::POLLIN as u32)
-            .build()
-            .user_data(WAKE_USER_DATA);
-        if self.ring.push(sqe) {
-            self.wake_armed = true;
+    #[inline]
+    pub(super) fn schedule_dirty_shard(&mut self, shard_id: FsShardId) {
+        if self.dirty_shard_set.insert(shard_id) {
+            self.dirty_shards.push_back(shard_id);
         }
     }
 
-    pub(super) fn drain_wake_cqes(&mut self) {
-        self.wake_cqes.clear();
-        self.ring.take_unrouted(&mut self.wake_cqes);
-        let mut woke = false;
-        for &(ud, _res) in &self.wake_cqes {
-            if ud == WAKE_USER_DATA {
-                self.wake_armed = false;
-                woke = true;
+    pub(super) fn drain_dirty_shards(&mut self, now: u64) -> bool {
+        let count = self.dirty_shards.len();
+        let mut did_work = false;
+        for _ in 0..count {
+            let Some(shard_id) = self.dirty_shards.pop_front() else {
+                break;
+            };
+            self.dirty_shard_set.remove(&shard_id);
+            if !self.shards.contains_key(&shard_id) || self.fibers.contains_key(&shard_id) {
+                continue;
+            }
+            let can_submit = self.snode_async.in_flight() < MAX_SNODE_INFLIGHT;
+            let has_queue = self.shard_queues.contains_key(&shard_id);
+            if can_submit {
+                self.try_flush_shard(shard_id, now);
+                did_work = true;
+            }
+            if !self.fibers.contains_key(&shard_id) && has_queue {
+                self.drain_shard_queue(shard_id, now);
+                did_work = true;
+            }
+            if !self.fibers.contains_key(&shard_id)
+                && self
+                    .shards
+                    .get(&shard_id)
+                    .is_some_and(|s| s.has_pending_work() && s.pending_batch.is_none())
+            {
+                self.schedule_dirty_shard(shard_id);
             }
         }
-        if woke {
-            self.doorbell.drain();
+        let split_count = self.dirty_auto_splits.len();
+        for _ in 0..split_count {
+            let Some((shard_id, dir)) = self.dirty_auto_splits.pop_front() else {
+                break;
+            };
+            if self.shards.contains_key(&shard_id) && !self.fibers.contains_key(&shard_id) {
+                self.maybe_auto_split(shard_id, dir, now);
+                did_work = true;
+            }
         }
+        did_work
     }
 
     pub(super) fn has_pending_rings(&self) -> bool {
         if !self.ctrl_rx.is_empty() {
+            return true;
+        }
+        if !self.dirty_auto_splits.is_empty() {
+            return true;
+        }
+        if !self.dirty_shards.is_empty()
+            && (self.snode_async.in_flight() < MAX_SNODE_INFLIGHT
+                || self
+                    .dirty_shards
+                    .iter()
+                    .any(|sid| self.shard_queues.contains_key(sid)))
+        {
             return true;
         }
         for rx in self.fwd_rx.iter().flatten() {
@@ -456,6 +445,7 @@ impl LaneState {
 
     pub(super) fn evict_shard(&mut self, shard_id: FsShardId, reason: &str, now: u64) {
         self.fibers.remove(&shard_id);
+        self.dirty_shard_set.remove(&shard_id);
         self.cnode_op_to_shard.retain(|_, &mut sid| sid != shard_id);
         self.snode_fiber_op_to_shard
             .retain(|_, &mut sid| sid != shard_id);
@@ -543,7 +533,7 @@ impl LaneState {
                         },
                         true,
                     );
-                    self.drain_shard_queue(shard_id, now);
+                    self.schedule_dirty_shard(shard_id);
                 }
                 Err((err, refreshed_standby)) => {
                     if let Some(sb) = refreshed_standby {
@@ -571,7 +561,7 @@ impl LaneState {
                 }
                 self.shards.insert(shard_id, shard);
                 self.send_reply(target, reply, now);
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
             FiberResult::MutationWithStore {
                 shard_id,
@@ -584,16 +574,15 @@ impl LaneState {
                 match result {
                     Ok(()) => {
                         self.metrics.inc_writes();
-                        self.try_flush_shard(shard_id, now);
                         if let Some(dir) = auto_split_dir {
-                            self.maybe_auto_split(shard_id, dir, now);
+                            self.dirty_auto_splits.push_back((shard_id, dir));
                         }
                     }
                     Err(e) => {
                         self.send_reply(target, err_to_reply(e), now);
                     }
                 }
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
             FiberResult::RolledWal {
                 shard_id,
@@ -602,14 +591,32 @@ impl LaneState {
                 retry_pending,
             } => {
                 if result.is_ok() && retry_pending {
-                    if let Ok(Some(new_op_id)) =
-                        shard.retry_pending_on_new_segment(&mut self.snode_async, now)
-                    {
-                        self.metrics.inc_snode_retries();
-                        self.wal_inflight_ops.insert(new_op_id, shard_id);
-                        self.shards.insert(shard_id, shard);
-                        self.drain_shard_queue(shard_id, now);
-                        return;
+                    match shard.retry_pending_on_new_segment(&mut self.snode_async, now) {
+                        Ok(BatchFlushOutcome::Submitted(new_op_id)) => {
+                            self.metrics.inc_snode_retries();
+                            self.wal_inflight_ops.insert(new_op_id, shard_id);
+                            self.shards.insert(shard_id, shard);
+                            self.schedule_dirty_shard(shard_id);
+                            return;
+                        }
+                        Ok(BatchFlushOutcome::RecordTooLarge) => {
+                            let msg = format!(
+                                "WAL record exceeds max RPC payload size ({} bytes)",
+                                morze_log::DEFAULT_MAX_RPC_BYTES
+                            );
+                            for (target, sr) in
+                                shard.fail_oversized_head_mutation(CODE_INVALID_ARG, &msg)
+                            {
+                                self.send_reply(target, shard_reply_to_rpc(sr), now);
+                            }
+                        }
+                        Ok(BatchFlushOutcome::SegmentFull) | Ok(BatchFlushOutcome::Idle) => {}
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for (target, sr) in shard.fail_all_pending(CODE_FS_ERR, &msg) {
+                                self.send_reply(target, shard_reply_to_rpc(sr), now);
+                            }
+                        }
                     }
                 }
                 if let Err(err) = result {
@@ -619,8 +626,7 @@ impl LaneState {
                     }
                 }
                 self.shards.insert(shard_id, shard);
-                self.try_flush_shard(shard_id, now);
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
             FiberResult::FlushedAndCheckpointed {
                 shard_id,
@@ -666,8 +672,7 @@ impl LaneState {
                 if let Some(cmd) = compact_cmd {
                     self.push_ctrl_cmd(cmd, true);
                 }
-                self.try_flush_shard(shard_id, now);
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
             FiberResult::AdminDone {
                 shard_id,
@@ -716,8 +721,7 @@ impl LaneState {
                     self.evict_shard(shard_id, "stale lease during admin op", now);
                     return;
                 }
-                self.try_flush_shard(shard_id, now);
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
             FiberResult::MergeAutoAborted {
                 shard_id,
@@ -745,7 +749,7 @@ impl LaneState {
                     }
                     return;
                 }
-                self.drain_shard_queue(shard_id, now);
+                self.schedule_dirty_shard(shard_id);
             }
         }
     }

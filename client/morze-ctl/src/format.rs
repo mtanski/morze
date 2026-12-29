@@ -1,17 +1,11 @@
 //! Shared formatting and parsing helpers for `morze-ctl`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cnode::{DeviceState, NodeState, ProtectionSpec};
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub(crate) use morze_cnode_client::unix_now_ms as now_ms;
 
 /// Format a [`ProtectionSpec`] consistently across CLI tables, viz, and TUI.
 pub(crate) fn format_protection(spec: &ProtectionSpec) -> String {
@@ -153,12 +147,29 @@ pub(crate) fn format_endpoint(addr: &str, port: u16) -> String {
 }
 
 /// Parse a peer argument of the form `[id=]host:port`.
-pub(crate) fn parse_peer_arg(raw: &str) -> Result<SocketAddr, String> {
-    let addr_str = match raw.split_once('=') {
-        Some((_id, rest)) => rest,
-        None => raw,
+pub(crate) fn parse_peer_arg(raw: &str) -> Result<(Option<u64>, SocketAddr), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid peer '': empty peer entry".to_string());
+    }
+    let (id, addr_str) = match trimmed.split_once('=') {
+        Some((id_str, rest)) => {
+            if rest.contains('=') {
+                return Err(format!("invalid peer '{raw}': expected at most one '='"));
+            }
+            let id: u64 = id_str
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid peer id in '{raw}': {e}"))?;
+            if id == 0 {
+                return Err(format!("invalid peer '{raw}': peer id must be non-zero"));
+            }
+            (Some(id), rest.trim())
+        }
+        None => (None, trimmed),
     };
-    addr_str
+    let addr = addr_str
         .parse()
-        .map_err(|e| format!("invalid peer '{raw}': {e}"))
+        .map_err(|e| format!("invalid peer '{raw}': {e}"))?;
+    Ok((id, addr))
 }

@@ -1,16 +1,9 @@
 //! Abstract LFS + `cnode` KV/lease storage backend traits and error types.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use thiserror::Error;
 
 /// Current Unix wall-clock timestamp in milliseconds.
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use reactor::unix_now_ms as now_ms;
 
 /// Typed storage errors returned by [`DbFsBackend`] and higher-level modules.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
