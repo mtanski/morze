@@ -1,11 +1,26 @@
 # Morze
 
-Morze is a shared-nothing storage platform built in Rust for AI and
-neocloud workloads. Every core owns its own `io_uring` reactor, network
-queue, buffers, and device shards with no mutexes or cross-thread locks
-on the hot path.
+Morze is a fun, ground-up project to build a self-hosted data ecosystem
+for an AI/ML neocloud in Rust. The goal is to maximize every piece of
+hardware available in the environment through kernel and hardware
+offloads, pushing every layer as fast as possible with shared-nothing
+per-core reactors and zero mutexes or cross-thread locks on the hot
+path.
 
-## Architecture Hierarchy
+## Hardware Offloads and Transport
+
+- **Supported today:** `io_uring`, `AF_XDP`, `RDMA` (InfiniBand,
+  RoCEv2, and SoftRoCE), and `GPUDirect RDMA`.
+- **Coming next:** `SPDK`, `DPDK`, and client-side `DPU`/`XPU`
+  offloads.
+- **Transport (`shinkansen`):** a custom Homa-style UDP RPC protocol
+  designed to maximize throughput and minimize tail latency and
+  head-of-line (HoL) blocking.
+
+Morze scales across media classes from CMR HDD through ZNS and PCIe 5.0
+NVMe. See [docs/guides/hardware.md](docs/guides/hardware.md).
+
+## Platform Components
 
 Each layer builds strictly on the layers beneath it:
 
@@ -17,23 +32,38 @@ cnode                             # Raft control plane, ClusterMap, KV/leases
         <- dbnode                 # Multi-lane SQL/LSM database engine on LFS
 ```
 
-## Workloads
+**Built today:**
+- **Cluster coordination and state management (`cnode`):** Raft control
+  plane, `ClusterMap`, placement policies, KV store, and leases.
+- **Device storage nodes (`snode` + `rnode`):** thread-per-core extent
+  and chunk storage daemons paired with autonomous PG/chunk repair.
+- **Low-level distributed filesystem (`lfsnode`):** sharded namespace
+  with append-only extents, hardlinks, reflinks, subtree split/merge,
+  and chunk GC.
+- **Distributed database (`dbnode`):** tablet-sharded SQL/LSM engine
+  built on `lfsnode` and `cnode` as a foundation for higher-level
+  services and primitives.
 
-- **Weight and KV-cache feeding:** high-bandwidth, low-latency reads to
-  keep GPU clusters fed from local and remote NVMe.
-- **RL environments and pretraining corpora:** sustained small-block
-  random I/O alongside large sequential reads and writes.
-- **Distributed filesystem (`lfsnode`):** sharded POSIX-like metadata with
-  hardlinks, reflinks, subtree split/merge, and chunk GC.
-- **Distributed SQL/LSM database (`dbnode`):** tablet-sharded SQL built
-  directly on `lfsnode` and `cnode` with `morzedb-turso-lsm` storage.
+**Coming next:**
+- **Block device support:** NVMe-oF targets and DPU/XPU device
+  emulation.
+- **Object storage:** S3-compatible object service.
+- **POSIX / NFS filesystem:** POSIX and NFS frontends layered over
+  `lfsnode`.
 
-## Hardware Scaling
+## Use Cases
 
-Morze is designed to scale across device classes from CMR HDD through
-ZNS NVMe. On PCIe 5.0 NVMe hardware, `snode` drives multi-lane
-`io_uring` reactors with `SO_REUSEPORT` steering and optional `AF_XDP`
-kernel-bypass networking. See [docs/guides/hardware.md](docs/guides/hardware.md).
+- **Model weights and experts:** high-bandwidth, low-latency streaming
+  to GPUs over RDMA and GPUDirect RDMA.
+- **Pretraining corpora and RL environments:** long-lived cold-ish
+  datasets alongside small-block random I/O workloads such as source
+  repositories.
+- **Sandbox storage:** fast-provisioning block devices and copy-on-write
+  snapshots.
+- **VM storage:** durable, low-latency remote volumes for virtual
+  machines.
+- **Data pipelines, querying, and OLAP:** analytical and pipeline
+  workloads built on top of `dbnode` and `lfsnode`.
 
 ## Workspace Layout
 
@@ -93,14 +123,14 @@ just bazel-test    # Bazel unit test suite across the workspace
 just e2e           # Full Bazel integration, E2E, RDMA, and language-binding suite
 ```
 
-Direct Cargo and Bazel commands (run project code through `scripts/capped.sh`):
+Direct Cargo and Bazel commands:
 
 ```sh
 cargo build --release --workspace
-./scripts/capped.sh -m 6G -- cargo test --release --workspace -j 2
-./scripts/capped.sh -m 6G -- bazel test --jobs=4 //...
-./scripts/capped.sh -m 6G -- bazel test --jobs=4 --config=e2e //:e2e
-./scripts/capped.sh -m 6G -- bazel test --jobs=4 --config=integration //shinkansen:docs
+cargo test --release --workspace -j 2
+bazel test --jobs=4 //...
+bazel test --jobs=4 --config=e2e //:e2e
+bazel test --jobs=4 --config=integration //shinkansen:docs
 ```
 
 ## Why Morze Is Layered This Way
