@@ -12,6 +12,16 @@ bazel_dep(name = "rules_python", version = "1.7.0")
 bazel_dep(name = "gazelle", version = "0.51.3")
 bazel_dep(name = "gazelle_rust", version = "0.1.0")
 bazel_dep(name = "capnp-cpp", version = "1.5.0")
+bazel_dep(name = "nasm", version = "2.16.03.bcr.4")
+bazel_dep(name = "toolchains_protoc", version = "0.6.1")
+
+protoc = use_extension("@toolchains_protoc//protoc:extensions.bzl", "protoc")
+protoc.toolchain(
+    google_protobuf = "com_google_protobuf",
+    version = "v33.0",
+)
+use_repo(protoc, "com_google_protobuf", "toolchains_protoc_hub", "toolchains_protoc_hub.linux_x86_64")
+register_toolchains("@toolchains_protoc_hub//:all")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
@@ -40,7 +50,20 @@ crate.annotation(
     patches = ["//bazel:patches/raft-proto-include.patch"],
     patch_args = ["-p1"],
     build_script_data = ["@crates__protobuf-build-0.14.1//:include/rustproto.proto"],
-    build_script_env = {"RUSTPROTO_FILE": "$(execpath @crates__protobuf-build-0.14.1//:include/rustproto.proto)"},
+    build_script_tools = ["@@//bazel:protoc"],
+    build_script_env = {
+        "RUSTPROTO_FILE": "$(execpath @crates__protobuf-build-0.14.1//:include/rustproto.proto)",
+        "PROTOC": "$(execpath @@//bazel:protoc)",
+    },
+)
+crate.annotation(
+    crate = "erasure-isa-l-sys",
+    patches = ["//bazel:patches/erasure-isa-l-nasm.patch"],
+    patch_args = ["-p1"],
+    build_script_tools = ["@@//bazel:nasm"],
+    build_script_env = {
+        "MORZE_NASM": "$(execpath @@//bazel:nasm)",
+    },
 )
 crate.from_cargo(
     name = "crates",

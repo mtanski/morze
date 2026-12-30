@@ -63,6 +63,7 @@ turso_core = { version = "0.8.4", default-features = false, features = [
     "series",
     "autovacuum",
     "percentile",
+    "pure-rust-crypto",
 ] }
 turso_parser = "0.8.4"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

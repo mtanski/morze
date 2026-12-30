@@ -4,7 +4,20 @@ load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["patches/raft-proto-include.patch"])
+exports_files([
+    "patches/erasure-isa-l-nasm.patch",
+    "patches/raft-proto-include.patch",
+])
+
+alias(
+    name = "nasm",
+    actual = "@nasm//:nasm",
+)
+
+alias(
+    name = "protoc",
+    actual = "@toolchains_protoc_hub.linux_x86_64//:bin/protoc",
+)
 
 rust_binary(
     name = "capnpc_rust",

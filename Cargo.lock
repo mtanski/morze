@@ -1859,7 +1859,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.27",
  "turso_core",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_parser 0.8.4",
 ]
 
 [[package]]
@@ -1912,7 +1912,7 @@ dependencies = [
  "thiserror 2.0.27",
  "toml",
  "turso_core",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_parser 0.8.4",
 ]
 
 [[package]]
@@ -1933,7 +1933,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "turso_core",
- "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_parser 0.8.4",
  "xxhash-rust",
 ]
 
@@ -3361,8 +3361,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ext",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
- "turso_parser 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
+ "turso_parser 0.8.4",
  "twox-hash",
  "uncased",
  "uuid",
@@ -3376,7 +3376,7 @@ source = "git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]
@@ -3412,7 +3412,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.27",
- "turso_macros 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]
@@ -3426,7 +3426,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror 2.0.27",
- "turso_macros 0.8.4 (git+https://github.com/mtanski/turso.git?rev=8383e6cccb46511e04ef9150a855617a969a033a)",
+ "turso_macros 0.8.4",
 ]
 
 [[package]]

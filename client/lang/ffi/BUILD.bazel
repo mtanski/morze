@@ -70,10 +70,9 @@ cc_library(
     hdrs = ["include/morze.h"],
     includes = ["include"],
     linkopts = [
-        "-lisal",
         "-lpthread",
         "-ldl",
         "-lm",
     ],
-    deps = [":morze_ffi_static"],
+    deps = [":morze_ffi_shared"],
 )

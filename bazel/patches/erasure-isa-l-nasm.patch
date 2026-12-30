@@ -1,0 +1,27 @@
+--- a/build.rs
++++ b/build.rs
+@@ -156,10 +156,22 @@
+     // Build using auto-tools
+     println!(
+         "sh: [./configure --prefix={}] in {}",
+         build_dir.display(),
+         src_dir.display()
+     );
+-    let _install_root_dir = autotools::Config::new(src_dir)
+-        .enable_shared()
++    let mut cfg = autotools::Config::new(src_dir);
++    if let Ok(nasm_val) = std::env::var("MORZE_NASM") {
++        let nasm_path = PathBuf::from(&nasm_val);
++        if nasm_path.exists() {
++            let abs = std::fs::canonicalize(&nasm_path).unwrap_or(nasm_path);
++            if let Some(dir) = abs.parent() {
++                let cur_path = std::env::var("PATH").unwrap_or_default();
++                cfg.env("PATH", format!("{}:{cur_path}", dir.display()));
++            }
++        }
++    }
++    let _install_root_dir = cfg
++        .disable_shared()
++        .make_args(vec!["-j1".to_string()])
+         .enable_static()
+         .cflag("-O2")
