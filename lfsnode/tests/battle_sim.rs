@@ -35,7 +35,9 @@ impl ShardStore for SimShardStore {
         data: &[u8],
     ) -> Result<u64, StoreError> {
         if self.sealed.borrow().contains(&(pool_id, chunk_id)) {
-            return Err(StoreError::Io("CODE_SEALED".into()));
+            return Err(StoreError::Sealed(format!(
+                "chunk ({pool_id}, {chunk_id}) is sealed"
+            )));
         }
         let mut map = self.chunks.borrow_mut();
         let buf = map.entry((pool_id, chunk_id)).or_default();

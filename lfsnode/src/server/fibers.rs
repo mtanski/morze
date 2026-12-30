@@ -146,7 +146,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
         match self.call(CnodeOp::GetMap { since_epoch: 0 })? {
             CnodeOutcome::Map(m) => Ok(m),
-            CnodeOutcome::Error(e) => Err(CoordError::Unavailable(e.to_string())),
+            CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
             _ => Err(CoordError::Unavailable("expected Map".into())),
         }
     }
@@ -154,7 +154,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {
         match self.call(CnodeOp::Propose(cmd))? {
             CnodeOutcome::Proposed(ep) => Ok(ep),
-            CnodeOutcome::Error(e) => Err(CoordError::Unavailable(e.to_string())),
+            CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
             _ => Err(CoordError::Unavailable("expected Proposed".into())),
         }
     }
@@ -164,7 +164,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
             key: key.to_string(),
         })? {
             CnodeOutcome::KvGet(v) => Ok(v.map(|(_, entry)| entry)),
-            CnodeOutcome::Error(e) => Err(CoordError::Unavailable(e.to_string())),
+            CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
             _ => Err(CoordError::Unavailable("expected KvGet".into())),
         }
     }
@@ -191,7 +191,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
                     }
                     cursor = next_cursor;
                 }
-                CnodeOutcome::Error(e) => return Err(CoordError::Unavailable(e.to_string())),
+                CnodeOutcome::Error(e) => return Err(crate::cnode_coord::map_cnode_err(e)),
                 _ => return Err(CoordError::Unavailable("expected KvList".into())),
             }
         }
@@ -203,7 +203,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
             key: key.to_string(),
         })? {
             CnodeOutcome::LeaseGet(v) => Ok(v),
-            CnodeOutcome::Error(e) => Err(CoordError::Unavailable(e.to_string())),
+            CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
             _ => Err(CoordError::Unavailable("expected LeaseGet".into())),
         }
     }
@@ -230,7 +230,7 @@ impl CoordClient for FiberCoordClient<'_, '_, '_> {
                     }
                     cursor = next_cursor;
                 }
-                CnodeOutcome::Error(e) => return Err(CoordError::Unavailable(e.to_string())),
+                CnodeOutcome::Error(e) => return Err(crate::cnode_coord::map_cnode_err(e)),
                 _ => return Err(CoordError::Unavailable("expected LeaseList".into())),
             }
         }
@@ -328,7 +328,7 @@ impl<'a, 'b, 'c> FiberShardStore<'a, 'b, 'c> {
             SnodeClientError::Rpc {
                 code: CODE_SEALED,
                 message,
-            } => StoreError::Io(format!("CODE_SEALED: {message}")),
+            } => StoreError::Sealed(message),
             other => StoreError::Io(other.to_string()),
         }
     }

@@ -12,6 +12,8 @@ pub enum StoreError {
     NotFound { pool_id: PoolId, chunk_id: ChunkId },
     #[error("append offset mismatch: expected {expected}, got {got}")]
     OffsetMismatch { expected: u64, got: u64 },
+    #[error("chunk is sealed: {0}")]
+    Sealed(String),
     #[error("injected store failure: {0}")]
     Io(String),
 }
@@ -20,6 +22,10 @@ pub enum StoreError {
 pub enum CoordError {
     #[error("map error: {0}")]
     Map(#[from] MapError),
+    #[error("kv transaction failed: {0}")]
+    TxnFailed(String),
+    #[error("lease held or stale epoch: {0}")]
+    LeaseHeld(String),
     #[error("injected coord failure: {0}")]
     Unavailable(String),
 }

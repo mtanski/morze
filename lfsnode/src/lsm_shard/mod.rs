@@ -433,13 +433,7 @@ impl LsmShard {
             }
         }
         if self.inode_clock.len() > self.engine.inodes.len() {
-            self.inode_refs
-                .retain(|id, _| self.engine.inodes.contains_key(id));
-            self.inode_clock
-                .retain(|id| self.engine.inodes.contains_key(id));
-            if self.inode_clock_hand >= self.inode_clock.len() {
-                self.inode_clock_hand = 0;
-            }
+            self.compact_inode_clock();
         }
         let dirent_cap = cap.saturating_mul(2);
         if self.engine.dir_entries.len() > dirent_cap {
@@ -475,6 +469,19 @@ impl LsmShard {
         } else {
             self.inode_refs.insert(id, true);
             self.inode_clock.push(id);
+            if self.inode_clock.len() > self.engine.inodes.len().saturating_mul(2) {
+                self.compact_inode_clock();
+            }
+        }
+    }
+
+    pub(crate) fn compact_inode_clock(&mut self) {
+        self.inode_refs
+            .retain(|id, _| self.engine.inodes.contains_key(id));
+        self.inode_clock
+            .retain(|id| self.engine.inodes.contains_key(id));
+        if self.inode_clock_hand >= self.inode_clock.len() {
+            self.inode_clock_hand = 0;
         }
     }
 

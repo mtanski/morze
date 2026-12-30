@@ -22,7 +22,6 @@ morze-lsm = { path = "../blocks/lsm" }
 morze-metrics = { path = "../blocks/metrics" }
 morze-snode-client = { path = "../client/snode" }
 reactor = { path = "../reactor" }
-rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shinkansen = { path = "../shinkansen" }

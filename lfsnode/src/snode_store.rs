@@ -49,7 +49,7 @@ impl SnodeShardStore {
             SnodeClientError::Rpc {
                 code: CODE_SEALED,
                 message,
-            } => StoreError::Io(format!("CODE_SEALED: {message}")),
+            } => StoreError::Sealed(message),
             other => StoreError::Io(other.to_string()),
         }
     }

@@ -10,7 +10,7 @@ use morze_lfs_proto::model as proto_model;
 use morze_log::{AppendOutcome, LogChunkStore, LogError, LogManifest, LogManifestStore, SegmentMeta};
 
 use crate::shard_table::{self, FsShardId};
-use crate::traits::{CoordClient, ShardStore, StoreError};
+use crate::traits::{CoordClient, CoordError, ShardStore, StoreError};
 
 /// Logical `morze-log` name for a shard's WAL.
 pub fn shard_log_name(shard_id: FsShardId) -> String {
@@ -103,7 +103,7 @@ impl LogChunkStore for ShardLogChunkStore<'_> {
                 expected,
                 actual: got,
             }),
-            Err(StoreError::Io(ref msg)) if is_sealed_msg(msg) => Err(LogError::Sealed),
+            Err(StoreError::Sealed(_)) => Err(LogError::Sealed),
             Err(e) => Err(LogError::Io(e.to_string())),
         }
     }
@@ -205,37 +205,164 @@ impl LogManifestStore for ShardLogManifestStore<'_> {
         };
         match self.coord.propose(cmd) {
             Ok(_) => Ok(()),
-            Err(e) => {
-                let msg = e.to_string();
-                if is_stale_epoch_msg(&msg) {
-                    let actual = self
-                        .coord
-                        .lease_get(&lkey)
-                        .ok()
-                        .flatten()
-                        .map(|l| l.lease_epoch)
-                        .unwrap_or(0);
-                    Err(LogError::StaleEpoch {
-                        expected: expected_epoch,
-                        actual,
-                    })
-                } else {
-                    Err(LogError::Io(msg))
-                }
+            Err(
+                CoordError::TxnFailed(_)
+                | CoordError::LeaseHeld(_)
+                | CoordError::Map(cnode::MapError::TxnFailed(_) | cnode::MapError::LeaseHeld { .. }),
+            ) => {
+                let actual = self
+                    .coord
+                    .lease_get(&lkey)
+                    .ok()
+                    .flatten()
+                    .map(|l| l.lease_epoch)
+                    .unwrap_or(0);
+                Err(LogError::StaleEpoch {
+                    expected: expected_epoch,
+                    actual,
+                })
             }
+            Err(e) => Err(LogError::Io(e.to_string())),
         }
     }
 }
 
-fn is_sealed_msg(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("code_sealed") || lower.contains("is sealed") || lower.contains("sealed")
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-fn is_stale_epoch_msg(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("kv transaction failed")
-        || lower.contains("txnfailed")
-        || lower.contains("epoch mismatch")
-        || lower.contains("lease")
+    use super::*;
+    use cnode::{ClusterMap, KvEntry, LeaseRecord, MapEpoch, MapError, ProtectionSpec};
+
+    struct ErrStore(fn() -> StoreError);
+    impl ShardStore for ErrStore {
+        fn put_chunk(&self, _: PoolId, _: ChunkId, _: &[u8]) -> Result<(), StoreError> {
+            Err((self.0)())
+        }
+        fn append_chunk(
+            &self,
+            _: PoolId,
+            _: ChunkId,
+            _: u64,
+            _: &[u8],
+        ) -> Result<u64, StoreError> {
+            Err((self.0)())
+        }
+        fn get_chunk(&self, _: PoolId, _: ChunkId) -> Result<Vec<u8>, StoreError> {
+            Err((self.0)())
+        }
+        fn get_range(&self, _: PoolId, _: ChunkId, _: u64, _: usize) -> Result<Vec<u8>, StoreError> {
+            Err((self.0)())
+        }
+        fn delete_chunk(&self, _: PoolId, _: ChunkId) -> Result<(), StoreError> {
+            Err((self.0)())
+        }
+        fn seal_chunk(&self, _: PoolId, _: ChunkId) -> Result<u64, StoreError> {
+            Err((self.0)())
+        }
+        fn chunk_len(&self, _: PoolId, _: ChunkId) -> Result<u64, StoreError> {
+            Err((self.0)())
+        }
+        fn list_chunks(&self, _: PoolId) -> Result<Vec<ChunkId>, StoreError> {
+            Err((self.0)())
+        }
+        fn put_chunk_protected(
+            &self,
+            _: PoolId,
+            _: ChunkId,
+            _: &[u8],
+            _: &ProtectionSpec,
+        ) -> Result<(), StoreError> {
+            Err((self.0)())
+        }
+    }
+
+    struct ErrCoord {
+        make_err: fn() -> CoordError,
+        lease_epoch: u64,
+    }
+    impl CoordClient for ErrCoord {
+        fn get_map(&self) -> Result<ClusterMap, CoordError> {
+            Err((self.make_err)())
+        }
+        fn propose(&self, _: CnodeCommand) -> Result<MapEpoch, CoordError> {
+            Err((self.make_err)())
+        }
+        fn kv_get(&self, _: &str) -> Result<Option<KvEntry>, CoordError> {
+            Ok(None)
+        }
+        fn kv_list(&self, _: &str) -> Result<BTreeMap<String, KvEntry>, CoordError> {
+            Ok(BTreeMap::new())
+        }
+        fn lease_get(&self, key: &str) -> Result<Option<LeaseRecord>, CoordError> {
+            Ok(Some(LeaseRecord {
+                key: key.to_string(),
+                owner: Some(1),
+                lease_epoch: self.lease_epoch,
+                lease_until_ms: 1000,
+            }))
+        }
+        fn lease_list(&self, _: &str) -> Result<BTreeMap<String, LeaseRecord>, CoordError> {
+            Ok(BTreeMap::new())
+        }
+    }
+
+    fn dummy_manifest() -> LogManifest {
+        LogManifest {
+            log_name: "lfs-shard-1".to_string(),
+            epoch: 3,
+            next_seg_id: 1,
+            trimmed_lsn: 0,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn append_classifies_typed_sealed_only() {
+        let store = ErrStore(|| StoreError::Sealed("sealed".into()));
+        let mut adapter = ShardLogChunkStore(&store);
+        assert!(matches!(
+            adapter.append_chunk(1, 2, 0, b"x"),
+            Err(LogError::Sealed)
+        ));
+
+        let io_store = ErrStore(|| StoreError::Io("message mentioning sealed".into()));
+        let mut io_adapter = ShardLogChunkStore(&io_store);
+        assert!(matches!(
+            io_adapter.append_chunk(1, 2, 0, b"x"),
+            Err(LogError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn cas_manifest_classifies_typed_stale_epoch_only() {
+        for make_err in [
+            (|| CoordError::TxnFailed("mismatch".into())) as fn() -> CoordError,
+            || CoordError::LeaseHeld("held".into()),
+            || CoordError::Map(MapError::TxnFailed("failed".into())),
+        ] {
+            let coord = ErrCoord {
+                make_err,
+                lease_epoch: 9,
+            };
+            let mut store = ShardLogManifestStore::new(&coord, 1, 3);
+            assert!(matches!(
+                store.cas_manifest(3, &dummy_manifest()),
+                Err(LogError::StaleEpoch {
+                    expected: 3,
+                    actual: 9
+                })
+            ));
+        }
+
+        let unavail = ErrCoord {
+            make_err: || CoordError::Unavailable("network timeout referencing lease".into()),
+            lease_epoch: 9,
+        };
+        let mut store = ShardLogManifestStore::new(&unavail, 1, 3);
+        assert!(matches!(
+            store.cas_manifest(3, &dummy_manifest()),
+            Err(LogError::Io(_))
+        ));
+    }
 }

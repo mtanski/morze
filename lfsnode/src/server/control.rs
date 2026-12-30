@@ -11,7 +11,7 @@
 //! - Signal lanes via `WakeDoorbell` (`eventfd` + Dekker `sleeping` flag) on
 //!   every event push.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use cnode::map::ClusterMap;
 use cnode::{CnodeCommand, KvOp, PoolId};
-pub use laneio::{ArmedDoorbell, WakeDoorbell};
+pub use laneio::ArmedDoorbell;
 use morze_logging::{LaneLogger, TAG_LEASE, TAG_LIFECYCLE};
 use morze_lsm::LsmManifest;
-use rtrb::{Consumer, Producer};
+pub use reactor::WakeDoorbell;
+use reactor::{WakeReceiver, WakeSender};
 
 use crate::cnode_coord::CnodeCoordClient;
 use crate::lsm_store::{LsmMetadataStore, LsmStoreConfig};
@@ -116,47 +117,6 @@ struct TrackedLease {
 
 use reactor::unix_now_ms as now_ms;
 
-fn push_event_buffered(
-    tx: &mut Producer<ControlEvent>,
-    pending: &mut VecDeque<ControlEvent>,
-    doorbell: &WakeDoorbell,
-    evt: ControlEvent,
-) {
-    if pending.is_empty() {
-        match tx.push(evt) {
-            Ok(()) => {
-                doorbell.wake_if_sleeping();
-                return;
-            }
-            Err(rtrb::PushError::Full(returned)) => {
-                pending.push_back(returned);
-                return;
-            }
-        }
-    }
-    pending.push_back(evt);
-}
-
-fn flush_pending_events(
-    tx: &mut Producer<ControlEvent>,
-    pending: &mut VecDeque<ControlEvent>,
-    doorbell: &WakeDoorbell,
-) {
-    let mut pushed = false;
-    while let Some(evt) = pending.pop_front() {
-        match tx.push(evt) {
-            Ok(()) => pushed = true,
-            Err(rtrb::PushError::Full(returned)) => {
-                pending.push_front(returned);
-                break;
-            }
-        }
-    }
-    if pushed {
-        doorbell.wake_if_sleeping();
-    }
-}
-
 pub struct ControlSpawnArgs {
     pub node_id: u64,
     pub num_lanes: usize,
@@ -167,9 +127,8 @@ pub struct ControlSpawnArgs {
     pub last_epoch_init: u64,
     pub ctrl_coord: CnodeCoordClient,
     pub ctrl_store: Option<SnodeShardStore>,
-    pub ctrl_cmd_rxs: Vec<Consumer<ControlCmd>>,
-    pub ctrl_evt_txs: Vec<Producer<ControlEvent>>,
-    pub lane_doorbells: Vec<Arc<WakeDoorbell>>,
+    pub ctrl_cmd_rxs: Vec<WakeReceiver<ControlCmd>>,
+    pub ctrl_evt_txs: Vec<WakeSender<ControlEvent>>,
     pub logger: LaneLogger,
     pub stop: Arc<AtomicBool>,
 }
@@ -254,7 +213,6 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
         ctrl_store,
         mut ctrl_cmd_rxs,
         mut ctrl_evt_txs,
-        lane_doorbells,
         mut logger,
         stop,
     } = args;
@@ -268,8 +226,6 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
         .name(format!("lfsnode-{node_id}-ctrl"))
         .spawn(move || {
             let mut tracked: Vec<TrackedLease> = Vec::new();
-            let mut pending_evts: Vec<VecDeque<ControlEvent>> =
-                (0..num_lanes).map(|_| VecDeque::new()).collect();
             let mut standby_cache: HashMap<FsShardId, StandbyEntry> = HashMap::new();
             let mut lane_loads = vec![0u64; num_lanes];
             let mut last_load_broadcast = Instant::now();
@@ -281,17 +237,13 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
 
             while !stop.load(Ordering::Relaxed) || lanes_shutting_down < num_lanes {
                 // 1. Flush any buffered events to lanes.
-                for lane_idx in 0..num_lanes {
-                    flush_pending_events(
-                        &mut ctrl_evt_txs[lane_idx],
-                        &mut pending_evts[lane_idx],
-                        &lane_doorbells[lane_idx],
-                    );
+                for tx in &mut ctrl_evt_txs {
+                    tx.flush();
                 }
 
                 // 2. Drain commands from all lanes.
                 for (lane_idx, rx) in ctrl_cmd_rxs.iter_mut().enumerate() {
-                    while let Ok(cmd) = rx.pop() {
+                    while let Some(cmd) = rx.try_recv() {
                         match cmd {
                             ControlCmd::TrackShard {
                                 lane_id,
@@ -353,12 +305,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                     let manifest_version = lsm.manifest_version();
                                     Some((lsm.manifest().clone(), manifest_version))
                                 });
-                                push_event_buffered(
-                                    &mut ctrl_evt_txs[lane_id],
-                                    &mut pending_evts[lane_id],
-                                    &lane_doorbells[lane_id],
-                                    ControlEvent::LsmCompacted { shard_id, manifest },
-                                );
+                                let _ = ctrl_evt_txs[lane_id]
+                                    .send(ControlEvent::LsmCompacted { shard_id, manifest });
                             }
                             ControlCmd::Shutdown => {
                                 if lane_idx < shutdown_lanes.len() && !shutdown_lanes[lane_idx] {
@@ -382,13 +330,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
 
                 // 4. Broadcast periodic lane loads for auto-split placement.
                 if num_lanes > 1 && last_load_broadcast.elapsed() >= Duration::from_millis(500) {
-                    for lane_idx in 0..num_lanes {
-                        push_event_buffered(
-                            &mut ctrl_evt_txs[lane_idx],
-                            &mut pending_evts[lane_idx],
-                            &lane_doorbells[lane_idx],
-                            ControlEvent::LaneLoads(lane_loads.clone()),
-                        );
+                    for tx in &mut ctrl_evt_txs {
+                        let _ = tx.send(ControlEvent::LaneLoads(lane_loads.clone()));
                     }
                     last_load_broadcast = Instant::now();
                 }
@@ -406,13 +349,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                     if let Ok(map) = ctrl_coord.get_map() {
                         if map.map_epoch != last_epoch {
                             last_epoch = map.map_epoch;
-                            for lane_idx in 0..num_lanes {
-                                push_event_buffered(
-                                    &mut ctrl_evt_txs[lane_idx],
-                                    &mut pending_evts[lane_idx],
-                                    &lane_doorbells[lane_idx],
-                                    ControlEvent::ClusterMap(map.clone()),
-                                );
+                            for tx in &mut ctrl_evt_txs {
+                                let _ = tx.send(ControlEvent::ClusterMap(map.clone()));
                             }
                         }
                     }
@@ -451,10 +389,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                                 | shard_table::MergeAbortOutcome::AlreadyActive
                                         )
                                     ) {
-                                        push_event_buffered(
-                                            &mut ctrl_evt_txs[lane_id],
-                                            &mut pending_evts[lane_id],
-                                            &lane_doorbells[lane_id],
+                                        let _ = ctrl_evt_txs[lane_id].send(
                                             ControlEvent::MergeAutoAborted {
                                                 shard_id: sid,
                                                 aborted_deadline_ms: rec.merge_deadline_ms,
@@ -462,15 +397,10 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                         );
                                     }
                                 }
-                                push_event_buffered(
-                                    &mut ctrl_evt_txs[lane_id],
-                                    &mut pending_evts[lane_id],
-                                    &lane_doorbells[lane_id],
-                                    ControlEvent::LeaseRenewed {
-                                        shard_id: sid,
-                                        lease_epoch: rec.lease_epoch,
-                                    },
-                                );
+                                let _ = ctrl_evt_txs[lane_id].send(ControlEvent::LeaseRenewed {
+                                    shard_id: sid,
+                                    lease_epoch: rec.lease_epoch,
+                                });
                                 i += 1;
                             }
                             Err(err) => {
@@ -484,12 +414,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                         0,
                                         "lease lost: shard dissolved",
                                     );
-                                    push_event_buffered(
-                                        &mut ctrl_evt_txs[lane_id],
-                                        &mut pending_evts[lane_id],
-                                        &lane_doorbells[lane_id],
-                                        ControlEvent::LeaseLost(sid),
-                                    );
+                                    let _ = ctrl_evt_txs[lane_id]
+                                        .send(ControlEvent::LeaseLost(sid));
                                     tracked.swap_remove(i);
                                     continue;
                                 }
@@ -515,12 +441,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                             "lease lost: TTL safety margin reached"
                                         },
                                     );
-                                    push_event_buffered(
-                                        &mut ctrl_evt_txs[lane_id],
-                                        &mut pending_evts[lane_id],
-                                        &lane_doorbells[lane_id],
-                                        ControlEvent::LeaseLost(sid),
-                                    );
+                                    let _ = ctrl_evt_txs[lane_id]
+                                        .send(ControlEvent::LeaseLost(sid));
                                     tracked.swap_remove(i);
                                 } else {
                                     // Transient error during election window; keep
@@ -549,12 +471,8 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                         for sid in stale_ids {
                             standby_cache.remove(&sid);
                             let owner_lane = (sid as usize) % num_lanes;
-                            push_event_buffered(
-                                &mut ctrl_evt_txs[owner_lane],
-                                &mut pending_evts[owner_lane],
-                                &lane_doorbells[owner_lane],
-                                ControlEvent::StandbyRemove(sid),
-                            );
+                            let _ = ctrl_evt_txs[owner_lane]
+                                .send(ControlEvent::StandbyRemove(sid));
                         }
                         for (&sid, rec) in &table {
                             if rec.state == shard_table::ShardState::Dissolved {
@@ -588,15 +506,14 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                                 store,
                             ) {
                                 let owner_lane = (sid as usize) % num_lanes;
-                                if pending_evts[owner_lane].is_empty()
+                                if ctrl_evt_txs[owner_lane].pending_overflow() == 0
                                     && ctrl_evt_txs[owner_lane]
-                                        .push(ControlEvent::StandbyUpdate {
+                                        .try_send(ControlEvent::StandbyUpdate {
                                             shard_id: sid,
                                             engine: Box::new(engine.clone_readonly()),
                                         })
                                         .is_ok()
                                 {
-                                    lane_doorbells[owner_lane].wake_if_sleeping();
                                     standby_cache.insert(sid, StandbyEntry { ver, engine });
                                 }
                             }
@@ -605,6 +522,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                     last_follow = Instant::now();
                 }
 
+                logger.flush_dropped();
                 thread::sleep(CTRL_POLL_SLEEP);
             }
 
@@ -617,6 +535,7 @@ pub fn spawn_control_thread(args: ControlSpawnArgs) -> io::Result<JoinHandle<()>
                 0,
                 "control thread exiting",
             );
+            logger.flush_dropped();
         })
 }
 

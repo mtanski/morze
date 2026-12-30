@@ -650,3 +650,21 @@ fn evict_cold_entries_bounds_inodes_dirents_and_clock() {
     assert!(shard.inode_refs.len() <= cap);
     assert!(shard.lookup_with_store(1, "f_0", 999, &store).unwrap().is_some());
 }
+
+#[test]
+fn touch_inode_clock_compacts_stale_entries_without_eviction() {
+    let coord = RealCoord::new();
+    let store = MemStore::default();
+    let mut shard = open_test_lsm_shard(&coord, &store, Some(100));
+    // Simulate stale clock entries for inodes that are no longer in `engine.inodes`.
+    for stale_id in 1000..1010 {
+        shard.inode_clock.push(stale_id);
+        shard.inode_refs.insert(stale_id, true);
+    }
+    shard.inode_clock_hand = shard.inode_clock.len();
+    assert_eq!(shard.engine.inodes.len(), 1);
+    shard.touch_inode_clock(1);
+    assert_eq!(shard.inode_clock, vec![1]);
+    assert_eq!(shard.inode_refs.len(), 1);
+    assert_eq!(shard.inode_clock_hand, 0);
+}

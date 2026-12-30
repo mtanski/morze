@@ -817,7 +817,7 @@ impl LaneState {
 
             self.events.clear();
             self.session.poll_into(now, &mut self.events);
-            self.incoming.swap_into(&mut self.drain_buf);
+            self.incoming.drain_into(&mut self.drain_buf);
             if !self.drain_buf.is_empty() {
                 did_work = true;
                 let mut reqs = std::mem::take(&mut self.drain_buf);
@@ -827,9 +827,11 @@ impl LaneState {
                 self.drain_buf = reqs;
             }
 
-            for src_lane in 0..self.fwd_rx.len() {
-                while let Some(Ok(msg)) = self.fwd_rx[src_lane].as_mut().map(|rx| rx.pop()) {
-                    did_work = true;
+            let mut fwd_buf = std::mem::take(&mut self.fwd_drain_buf);
+            self.mesh.drain_with(|_src_lane, msg| fwd_buf.push(msg));
+            if !fwd_buf.is_empty() {
+                did_work = true;
+                for msg in fwd_buf.drain(..) {
                     match msg {
                         ForwardedMsg::Request {
                             from_lane,
@@ -866,8 +868,9 @@ impl LaneState {
                     }
                 }
             }
+            self.fwd_drain_buf = fwd_buf;
 
-            while let Ok(evt) = self.ctrl_rx.pop() {
+            while let Some(evt) = self.ctrl_rx.try_recv() {
                 did_work = true;
                 self.handle_ctrl_event(evt, now);
             }
@@ -936,6 +939,7 @@ impl LaneState {
             }
             if self.last_metrics_flush.elapsed() >= METRICS_FLUSH_INTERVAL {
                 self.metrics.flush();
+                self.logger.flush_dropped();
                 self.last_metrics_flush = Instant::now();
             }
 
@@ -958,6 +962,7 @@ impl LaneState {
         }
 
         self.metrics.flush();
+        self.logger.flush_dropped();
         self.push_ctrl_cmd(ControlCmd::ReleaseAll(self.lane_id), true);
         self.push_ctrl_cmd(ControlCmd::Shutdown, true);
         let _ = self.flush_ctrl_cmds();

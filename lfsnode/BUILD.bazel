@@ -35,7 +35,6 @@ _LFSNODE_DEPS = [
     "@crates//:crc32fast",
     "@crates//:io-uring",
     "@crates//:libc",
-    "@crates//:rtrb",
     "@crates//:serde",
     "@crates//:serde_json",
     "@crates//:signal-hook",

@@ -3,10 +3,10 @@
 //! Each lane thread (`lfsnode-lane-{0..N-1}`) owns a single `Arc<laneio::Ring>`
 //! shared by its inbound `shinkansen::Session<BatchIoUring>`, outbound
 //! `AsyncCnodeClient`, outbound `AsyncSnodeClient`, and `eventfd` wakeup
-//! doorbell. Cross-lane requests forward over an `N x N` lock-free `rtrb` SPSC
-//! mesh, and one background `lfsnode-{id}-ctrl` thread handles `cnode`
-//! registration, resilient TTL-aware shard lease renewal, optional standby
-//! following, and background LSM compaction.
+//! doorbell. Cross-lane requests forward over an `N x N` lock-free SPSC mesh
+//! (`reactor::lane_mesh`), and one background `lfsnode-{id}-ctrl` thread handles
+//! `cnode` registration, resilient TTL-aware shard lease renewal, optional
+//! standby following, and background LSM compaction.
 
 pub mod control;
 pub mod dedupe;
@@ -30,7 +30,7 @@ use morze_logging::{
     LaneLogger, LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE,
 };
 use morze_snode_client::AsyncSnodeClient;
-use rtrb::{Consumer, Producer, RingBuffer};
+use reactor::{lane_mesh, wake_channel, WakeDoorbell};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::transport::Budget;
@@ -41,7 +41,7 @@ use crate::snode_store::SnodeShardStore;
 use crate::traits::CoordClient;
 use crate::wire::{ALL_LFS_FS_OPS, OP_LFS_STATUS};
 
-use control::{spawn_control_thread, try_register, ControlCmd, ControlEvent, ControlSpawnArgs, WakeDoorbell};
+use control::{spawn_control_thread, try_register, ControlCmd, ControlEvent, ControlSpawnArgs};
 use dedupe::DedupeCache;
 use lane::{now_ms, ForwardedMsg, LaneState, LocalQueue, QueueHandler};
 
@@ -49,7 +49,10 @@ const SERVER_FRAME_SIZE: usize = 65_507;
 const DEFAULT_MAX_INFLIGHT: usize = 64;
 const DEFAULT_MTU: usize = 4096;
 const FWD_RING_CAP: usize = 1024;
+const MAX_PENDING_FWD_OUT: usize = 4096;
 const CTRL_RING_CAP: usize = 256;
+const CTRL_CMD_OVERFLOW_CAP: usize = 4096;
+const CTRL_EVT_OVERFLOW_CAP: usize = 4096;
 const DEDUPE_CACHE_CAP: usize = 65_536;
 const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
 const LANE_RING_SQ: u32 = 1024;
@@ -250,8 +253,8 @@ impl LfsServer {
     }
 
     /// Spawn `config.lanes` non-blocking lane threads (`lfsnode-lane-{0..N-1}`),
-    /// an `N x N` lock-free `rtrb` SPSC forwarding mesh, and one background
-    /// control thread (`lfsnode-{id}-ctrl`).
+    /// an `N x N` lock-free SPSC forwarding mesh (`reactor::lane_mesh`), and one
+    /// background control thread (`lfsnode-{id}-ctrl`).
     pub fn spawn(config: LfsConfig) -> io::Result<LfsHandle> {
         let num_lanes = config.lanes.max(1);
         let auth_token_str = config.anchor.auth_token.clone().filter(|t| !t.is_empty());
@@ -310,31 +313,24 @@ impl LfsServer {
             queues.push(incoming);
         }
 
-        // Build N x N lock-free rtrb SPSC forwarding mesh.
-        let mut all_fwd_tx: Vec<Vec<Option<Producer<ForwardedMsg>>>> = (0..num_lanes)
-            .map(|_| (0..num_lanes).map(|_| None).collect())
-            .collect();
-        let mut all_fwd_rx: Vec<Vec<Option<Consumer<ForwardedMsg>>>> = (0..num_lanes)
-            .map(|_| (0..num_lanes).map(|_| None).collect())
-            .collect();
-        for src in 0..num_lanes {
-            for dst in 0..num_lanes {
-                if src != dst {
-                    let (tx, rx) = RingBuffer::<ForwardedMsg>::new(FWD_RING_CAP);
-                    all_fwd_tx[src][dst] = Some(tx);
-                    all_fwd_rx[dst][src] = Some(rx);
-                }
-            }
-        }
+        // Build N x N lock-free SPSC forwarding mesh.
+        let mesh_handles =
+            lane_mesh::<ForwardedMsg>(num_lanes, FWD_RING_CAP, MAX_PENDING_FWD_OUT, &doorbells);
 
-        // Per-lane SPSC rings to the background control thread.
+        // Per-lane doorbell-paired SPSC channels to the background control thread.
+        let ctrl_doorbell = Arc::new(WakeDoorbell::new()?);
         let mut ctrl_cmd_txs = Vec::with_capacity(num_lanes);
         let mut ctrl_cmd_rxs = Vec::with_capacity(num_lanes);
         let mut ctrl_evt_txs = Vec::with_capacity(num_lanes);
         let mut ctrl_evt_rxs = Vec::with_capacity(num_lanes);
-        for _ in 0..num_lanes {
-            let (cmd_tx, cmd_rx) = RingBuffer::<ControlCmd>::new(CTRL_RING_CAP);
-            let (evt_tx, evt_rx) = RingBuffer::<ControlEvent>::new(CTRL_RING_CAP);
+        for db in &doorbells {
+            let (cmd_tx, cmd_rx) = wake_channel::<ControlCmd>(
+                CTRL_RING_CAP,
+                CTRL_CMD_OVERFLOW_CAP,
+                Arc::clone(&ctrl_doorbell),
+            );
+            let (evt_tx, evt_rx) =
+                wake_channel::<ControlEvent>(CTRL_RING_CAP, CTRL_EVT_OVERFLOW_CAP, Arc::clone(db));
             ctrl_cmd_txs.push(cmd_tx);
             ctrl_cmd_rxs.push(cmd_rx);
             ctrl_evt_txs.push(evt_tx);
@@ -384,7 +380,6 @@ impl LfsServer {
             ctrl_store,
             ctrl_cmd_rxs,
             ctrl_evt_txs,
-            lane_doorbells: doorbells.clone(),
             logger: ctrl_log,
             stop: Arc::clone(&stop),
         })?;
@@ -413,8 +408,7 @@ impl LfsServer {
         let mut joins = Vec::with_capacity(num_lanes);
         let seed_ms = now_ms();
 
-        let mut fwd_tx_iter = all_fwd_tx.into_iter();
-        let mut fwd_rx_iter = all_fwd_rx.into_iter();
+        let mut mesh_iter = mesh_handles.into_iter();
         let mut cmd_tx_iter = ctrl_cmd_txs.into_iter();
         let mut evt_rx_iter = ctrl_evt_rxs.into_iter();
         let mut sess_iter = sessions.into_iter();
@@ -428,8 +422,7 @@ impl LfsServer {
             let doorbell = Arc::clone(&doorbells[lane_id]);
             let session = sess_iter.next().expect("session present");
             let incoming = queue_iter.next().expect("queue present");
-            let fwd_tx = fwd_tx_iter.next().expect("fwd_tx present");
-            let fwd_rx = fwd_rx_iter.next().expect("fwd_rx present");
+            let mesh = mesh_iter.next().expect("mesh handle present");
             let ctrl_tx = cmd_tx_iter.next().expect("ctrl_tx present");
             let ctrl_rx = evt_rx_iter.next().expect("ctrl_rx present");
             let lane_log = lane_log_iter.next().expect("lane logger present");
@@ -453,7 +446,6 @@ impl LfsServer {
             let auto_split = config.auto_split;
             let wal_checkpoint_bytes = config.wal_checkpoint_bytes;
             let merge_timeout_ms = config.merge_timeout_ms;
-            let lane_doorbells = doorbells.clone();
             let cached_map = initial_map.clone().map(Arc::new);
             let lane_metrics = metrics.lane_writer(lane_id);
 
@@ -480,7 +472,6 @@ impl LfsServer {
                         local_addr,
                         ring,
                         wake,
-                        lane_doorbells,
                         session,
                         incoming,
                         drain_buf: Vec::new(),
@@ -501,10 +492,8 @@ impl LfsServer {
                         wal_inflight_ops: HashMap::new(),
                         inflight_dedupe: HashMap::new(),
                         dedupe: DedupeCache::new(DEDUPE_CACHE_CAP),
-                        fwd_tx,
-                        fwd_rx,
-                        pending_fwd_out: (0..num_lanes).map(|_| VecDeque::new()).collect(),
-                        pending_ctrl_cmds: VecDeque::new(),
+                        mesh,
+                        fwd_drain_buf: Vec::new(),
                         ctrl_tx,
                         ctrl_rx,
                         lane_loads: vec![0u64; num_lanes],

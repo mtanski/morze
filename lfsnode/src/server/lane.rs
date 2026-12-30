@@ -10,19 +10,18 @@
 //! - Lane-local non-atomic `LaneMetrics` writer (zero RMW atomics on hot path).
 //! - Lock-free `LaneLogger` (zero `eprintln!` inside the reactor loop).
 
-use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cnode::map::{ChunkId, ClusterMap};
-use laneio::{ArmedDoorbell, Ring, WakeDoorbell};
+use laneio::{ArmedDoorbell, Ring};
 use morze_cnode_client::fiber_client::AsyncCnodeClient;
 use morze_cnode_client::sansio::{CnodeCompletion, CnodeOpId};
 use morze_logging::{LaneLogger, TAG_FAILOVER, TAG_SPLIT};
 use morze_snode_client::{AsyncSnodeClient, AsyncSnodeCompletion, AsyncSnodeOpId, AsyncSnodeOutcome};
 use reactor::fiber::{GenericFiber, GenericFiberStatus};
-use rtrb::{Consumer, Producer};
+use reactor::{LaneMeshHandle, LaneQueue, WakeReceiver, WakeSender};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply, Request, RpcHandler};
@@ -38,7 +37,6 @@ use crate::shard::ShardEngine;
 use crate::shard_table::FsShardId;
 use crate::wire::{FsRequest, CODE_FS_ERR, CODE_INVALID_ARG, CODE_NOT_OWNER, OP_LFS_STATUS};
 
-const MAX_PENDING_FWD_OUT: usize = 4096;
 pub(super) const MAX_NEXT_BATCH: usize = 1024;
 pub(super) const MAX_SNODE_INFLIGHT: usize = 512;
 pub(super) const MAX_SHARD_QUEUE: usize = 256;
@@ -95,41 +93,7 @@ pub enum IncomingReq {
 }
 
 /// Single-threaded request queue shared between `QueueHandler`s and a lane loop.
-pub struct LocalQueue(UnsafeCell<Vec<IncomingReq>>);
-
-// SAFETY: A lane exclusively owns both its `Session` (all `QueueHandler`s) and
-// its drain loop; once spawned, both are only ever accessed from that lane thread.
-unsafe impl Send for LocalQueue {}
-unsafe impl Sync for LocalQueue {}
-
-impl LocalQueue {
-    pub fn new() -> Self {
-        Self(UnsafeCell::new(Vec::new()))
-    }
-
-    #[inline]
-    pub fn push(&self, req: IncomingReq) {
-        // SAFETY: single-threaded access only.
-        unsafe { (*self.0.get()).push(req) };
-    }
-
-    #[inline]
-    pub fn swap_into(&self, dst: &mut Vec<IncomingReq>) {
-        // SAFETY: single-threaded access only.
-        unsafe {
-            let q = &mut *self.0.get();
-            if !q.is_empty() {
-                std::mem::swap(q, dst);
-            }
-        }
-    }
-}
-
-impl Default for LocalQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub type LocalQueue = LaneQueue<IncomingReq>;
 
 pub struct QueueHandler {
     pub op: u8,
@@ -212,12 +176,10 @@ pub struct LaneState {
     pub wal_inflight_ops: HashMap<AsyncSnodeOpId, FsShardId>,
     pub inflight_dedupe: HashMap<(Option<usize>, u64, u64), DedupeKey>,
     pub dedupe: DedupeCache,
-    pub fwd_tx: Vec<Option<Producer<ForwardedMsg>>>,
-    pub fwd_rx: Vec<Option<Consumer<ForwardedMsg>>>,
-    pub pending_fwd_out: Vec<VecDeque<ForwardedMsg>>,
-    pub pending_ctrl_cmds: VecDeque<ControlCmd>,
-    pub ctrl_tx: Producer<ControlCmd>,
-    pub ctrl_rx: Consumer<ControlEvent>,
+    pub mesh: LaneMeshHandle<ForwardedMsg>,
+    pub fwd_drain_buf: Vec<ForwardedMsg>,
+    pub ctrl_tx: WakeSender<ControlCmd>,
+    pub ctrl_rx: WakeReceiver<ControlEvent>,
     pub lane_loads: Vec<u64>,
     pub metrics: LaneMetrics,
     pub logger: LaneLogger,
@@ -229,7 +191,6 @@ pub struct LaneState {
     pub events: Vec<Event>,
     // Declared last so `ring` and attached clients drop before the eventfd closes.
     pub wake: ArmedDoorbell,
-    pub lane_doorbells: Vec<Arc<WakeDoorbell>>,
 }
 
 impl LaneState {
@@ -313,103 +274,39 @@ impl LaneState {
         {
             return true;
         }
-        for rx in self.fwd_rx.iter().flatten() {
-            if !rx.is_empty() {
-                return true;
-            }
-        }
-        false
+        self.mesh.has_pending_rx()
     }
 
     pub(super) fn enqueue_fwd(&mut self, dst_lane: usize, msg: ForwardedMsg) -> bool {
-        let Some(q) = self.pending_fwd_out.get_mut(dst_lane) else {
-            return false;
-        };
-        if q.is_empty() {
-            if let Some(Some(tx)) = self.fwd_tx.get_mut(dst_lane) {
-                match tx.push(msg) {
-                    Ok(()) => {
-                        if let Some(db) = self.lane_doorbells.get(dst_lane) {
-                            db.wake_if_sleeping();
-                        }
-                        return true;
-                    }
-                    Err(rtrb::PushError::Full(returned)) => {
-                        if q.len() >= MAX_PENDING_FWD_OUT {
-                            return false;
-                        }
-                        q.push_back(returned);
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        if q.len() >= MAX_PENDING_FWD_OUT {
-            return false;
-        }
-        q.push_back(msg);
-        true
+        self.mesh.send(dst_lane, msg).is_ok()
     }
 
     pub(super) fn flush_fwd_out(&mut self) -> bool {
-        let mut pushed_any = false;
-        for dst_lane in 0..self.fwd_tx.len() {
-            let Some(tx) = self.fwd_tx[dst_lane].as_mut() else {
-                continue;
-            };
-            let q = &mut self.pending_fwd_out[dst_lane];
-            let mut lane_pushed = false;
-            while let Some(msg) = q.pop_front() {
-                match tx.push(msg) {
-                    Ok(()) => {
-                        pushed_any = true;
-                        lane_pushed = true;
-                    }
-                    Err(rtrb::PushError::Full(returned)) => {
-                        q.push_front(returned);
-                        break;
-                    }
-                }
-            }
-            if lane_pushed {
-                if let Some(db) = self.lane_doorbells.get(dst_lane) {
-                    db.wake_if_sleeping();
-                }
-            }
-        }
-        pushed_any
+        self.mesh.flush_pending() > 0
     }
 
     pub(super) fn push_ctrl_cmd(&mut self, cmd: ControlCmd, critical: bool) {
         if !critical {
-            if self.pending_ctrl_cmds.is_empty() && self.ctrl_tx.push(cmd).is_err() {
+            if self.ctrl_tx.pending_overflow() > 0 || self.ctrl_tx.try_send(cmd).is_err() {
                 self.metrics.inc_overloaded();
             }
             return;
         }
-        if self.pending_ctrl_cmds.is_empty() {
-            if let Err(rtrb::PushError::Full(returned)) = self.ctrl_tx.push(cmd) {
-                self.metrics.inc_overloaded();
-                self.pending_ctrl_cmds.push_back(returned);
+        let prev_overflow = self.ctrl_tx.pending_overflow();
+        match self.ctrl_tx.send(cmd) {
+            Ok(()) => {
+                if self.ctrl_tx.pending_overflow() > prev_overflow {
+                    self.metrics.inc_overloaded();
+                }
             }
-        } else {
-            self.pending_ctrl_cmds.push_back(cmd);
+            Err(_dropped) => {
+                self.metrics.inc_overloaded();
+            }
         }
     }
 
     pub(super) fn flush_ctrl_cmds(&mut self) -> bool {
-        let mut pushed_any = false;
-        while let Some(cmd) = self.pending_ctrl_cmds.pop_front() {
-            match self.ctrl_tx.push(cmd) {
-                Ok(()) => pushed_any = true,
-                Err(rtrb::PushError::Full(returned)) => {
-                    self.pending_ctrl_cmds.push_front(returned);
-                    break;
-                }
-            }
-        }
-        pushed_any
+        self.ctrl_tx.flush() > 0
     }
 
     pub(super) fn send_reply(&mut self, target: ReplyTarget, reply: Reply, now: u64) {
