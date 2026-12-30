@@ -21,16 +21,10 @@
 /// zero TX copy.
 pub const HEADROOM: usize = 128;
 
-/// One bulk slot holds one bulk fragment: HEADROOM + FRAME_BYTES_BLK
-/// + the reply header, rounded up to 64 KiB.
-///
-/// TODO(R1 follow-up): the slot is sized for the 63 KiB LOOPBACK
-/// frame, not for a session's negotiated frame size (a smaller-MTU
-/// session sends smaller frames and underuses the slot; a future
-/// frame cap above 63 KiB would not fit at all). Resizing slots to
-/// the negotiated frame size is the follow-up step -- until then
-/// every session shares this slot geometry and `Session::frame_bytes`
-/// is bounded by FRAME_BYTES_MAX so a full frame always fits a slot.
+/// Maximum bulk slot size (loopback): HEADROOM + FRAME_BYTES_BLK
+/// + the reply header, rounded up to 64 KiB. Smaller-MTU bearers
+/// size their pool's bulk slots down via
+/// `FramePool::with_bulk_slot_bytes`.
 pub const SLOT_BYTES_BLK: usize = 64 * 1024;
 
 /// One small slot holds one small (latency) frame: HEADROOM (128) +
@@ -90,6 +84,7 @@ struct Slot {
 /// buffer; release returns the slot for reuse.
 pub struct FramePool {
     pool_bytes: usize,
+    bulk_slot_bytes: usize,
     free_bulk: Vec<u32>,
     free_small: Vec<u32>,
     free_header: Vec<u32>,
@@ -100,11 +95,25 @@ pub struct FramePool {
 }
 
 impl FramePool {
-    /// An empty pool with a byte budget. No slot exists (and no
-    /// bytes are reserved) until it is first acquired.
+    /// An empty pool with a byte budget and the maximum (64 KiB) bulk
+    /// slot size. No slot exists (and no bytes are reserved) until it
+    /// is first acquired.
     pub fn new(pool_bytes: usize) -> Self {
+        Self::with_bulk_slot_bytes(pool_bytes, SLOT_BYTES_BLK)
+    }
+
+    /// An empty pool with a byte budget and a custom bulk slot size.
+    /// `bulk_slot_bytes` is clamped to `[SLOT_BYTES_LAT, SLOT_BYTES_BLK]`
+    /// and rounded up to 64-byte alignment so smaller-MTU links do not
+    /// waste 64 KiB per bulk slot.
+    pub fn with_bulk_slot_bytes(pool_bytes: usize, bulk_slot_bytes: usize) -> Self {
+        let bulk_slot_bytes = bulk_slot_bytes
+            .clamp(SLOT_BYTES_LAT, SLOT_BYTES_BLK)
+            .next_multiple_of(64)
+            .clamp(SLOT_BYTES_LAT, SLOT_BYTES_BLK);
         Self {
             pool_bytes,
+            bulk_slot_bytes,
             free_bulk: Vec::new(),
             free_small: Vec::new(),
             free_header: Vec::new(),
@@ -115,11 +124,25 @@ impl FramePool {
         }
     }
 
+    /// The bulk slot size used by this pool.
+    pub fn bulk_slot_bytes(&self) -> usize {
+        self.bulk_slot_bytes
+    }
+
+    #[inline]
+    fn slot_bytes(&self, class: SlotClass) -> usize {
+        match class {
+            SlotClass::Bulk => self.bulk_slot_bytes,
+            SlotClass::Small => SLOT_BYTES_LAT,
+            SlotClass::Header => SLOT_BYTES_HDR,
+        }
+    }
+
     /// Take one slot of `class`, within the pool's byte budget:
     /// `None` when the budget cannot fund another slot. The first
     /// use of a slot allocates its storage.
     pub fn acquire(&mut self, class: SlotClass) -> Option<FrameHandle> {
-        let bytes = class.slot_bytes();
+        let bytes = self.slot_bytes(class);
         if self.in_use_bytes + bytes > self.pool_bytes {
             return None;
         }
@@ -162,7 +185,12 @@ impl FramePool {
         }
         slot.in_use = false;
         slot.generation += 1;
-        self.in_use_bytes -= slot.class.slot_bytes();
+        let bytes = match slot.class {
+            SlotClass::Bulk => self.bulk_slot_bytes,
+            SlotClass::Small => SLOT_BYTES_LAT,
+            SlotClass::Header => SLOT_BYTES_HDR,
+        };
+        self.in_use_bytes -= bytes;
         match slot.class {
             SlotClass::Bulk => self.free_bulk.push(h.slot),
             SlotClass::Small => self.free_small.push(h.slot),
@@ -195,7 +223,7 @@ impl FramePool {
     /// The payload bytes a slot of a class offers: the slot size
     /// minus the header headroom.
     pub fn payload_capacity(&self, class: SlotClass) -> usize {
-        class.slot_bytes() - HEADROOM
+        self.slot_bytes(class) - HEADROOM
     }
 
     /// Bytes of slots currently in use.
@@ -336,5 +364,71 @@ mod tests {
             "a small slot's bytes do not fund a bulk slot"
         );
         let _ = b;
+    }
+
+    #[test]
+    fn custom_bulk_slot_sizes_round_and_clamp() {
+        // 1500 B Ethernet link: HEADROOM + 1500 clamps up to SLOT_BYTES_LAT.
+        let p_1500 = FramePool::with_bulk_slot_bytes(1 << 20, HEADROOM + 1500);
+        assert_eq!(p_1500.bulk_slot_bytes(), SLOT_BYTES_LAT);
+        assert_eq!(
+            p_1500.payload_capacity(SlotClass::Bulk),
+            SLOT_BYTES_LAT - HEADROOM
+        );
+
+        // 9000 B jumbo frame link: HEADROOM + 9000 rounds up to 64-byte alignment.
+        let expected_9000 = (HEADROOM + 9000).next_multiple_of(64);
+        assert_eq!(expected_9000, 9152);
+        let p_9000 = FramePool::with_bulk_slot_bytes(1 << 20, HEADROOM + 9000);
+        assert_eq!(p_9000.bulk_slot_bytes(), expected_9000);
+        assert_eq!(
+            p_9000.payload_capacity(SlotClass::Bulk),
+            expected_9000 - HEADROOM
+        );
+
+        // 64 KiB loopback (and larger values) clamp to SLOT_BYTES_BLK.
+        let p_64k = FramePool::with_bulk_slot_bytes(1 << 20, SLOT_BYTES_BLK);
+        assert_eq!(p_64k.bulk_slot_bytes(), SLOT_BYTES_BLK);
+        let p_over = FramePool::with_bulk_slot_bytes(1 << 20, usize::MAX);
+        assert_eq!(p_over.bulk_slot_bytes(), SLOT_BYTES_BLK);
+        let p_under = FramePool::with_bulk_slot_bytes(1 << 20, 0);
+        assert_eq!(p_under.bulk_slot_bytes(), SLOT_BYTES_LAT);
+    }
+
+    #[test]
+    fn custom_bulk_slot_size_enforces_budget_and_storage() {
+        // Verify 9000 B bulk slot accounting (exact storage, budget, release).
+        let slot_9000 = (HEADROOM + 9000).next_multiple_of(64);
+        let mut pool = FramePool::with_bulk_slot_bytes(2 * slot_9000, HEADROOM + 9000);
+        assert_eq!(pool.bulk_slot_bytes(), slot_9000);
+
+        let a = pool.acquire(SlotClass::Bulk).expect("first 9000B bulk slot");
+        assert_eq!(pool.get(a).unwrap().len(), slot_9000);
+        assert_eq!(pool.in_use_bytes(), slot_9000);
+        assert_eq!(pool.reserved_bytes(), slot_9000);
+
+        let b = pool.acquire(SlotClass::Bulk).expect("second 9000B bulk slot");
+        assert_eq!(pool.in_use_bytes(), 2 * slot_9000);
+        assert_eq!(pool.reserved_bytes(), 2 * slot_9000);
+        assert!(pool.acquire(SlotClass::Bulk).is_none(), "budget exhausted");
+
+        pool.release(a);
+        assert_eq!(pool.in_use_bytes(), slot_9000);
+        assert_eq!(pool.high_water(), 2 * slot_9000);
+        let c = pool.acquire(SlotClass::Bulk).expect("recycled 9000B slot");
+        assert_eq!(pool.in_use_bytes(), 2 * slot_9000);
+        assert_eq!(pool.reserved_bytes(), 2 * slot_9000);
+        let _ = (b, c);
+
+        // Verify 1500 B bulk slot clamps to SLOT_BYTES_LAT and enforces budget.
+        let mut pool_1500 = FramePool::with_bulk_slot_bytes(2 * SLOT_BYTES_LAT, HEADROOM + 1500);
+        let x = pool_1500.acquire(SlotClass::Bulk).expect("first 1500B slot");
+        assert_eq!(pool_1500.get(x).unwrap().len(), SLOT_BYTES_LAT);
+        let y = pool_1500.acquire(SlotClass::Bulk).expect("second 1500B slot");
+        assert_eq!(pool_1500.in_use_bytes(), 2 * SLOT_BYTES_LAT);
+        assert!(pool_1500.acquire(SlotClass::Bulk).is_none(), "budget exhausted");
+        pool_1500.release(x);
+        pool_1500.release(y);
+        assert_eq!(pool_1500.in_use_bytes(), 0);
     }
 }

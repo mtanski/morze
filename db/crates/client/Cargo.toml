@@ -39,3 +39,7 @@ tokio = ["dep:tokio"]
 [dev-dependencies]
 morzedb-dbnode = { path = "../dbnode" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "client_live_e2e"
+required-features = ["fiber", "tokio"]

@@ -9,8 +9,7 @@ use std::io;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use shinkansen::bearer::iouring_batch::UDP_PAYLOAD_MAX;
-use shinkansen::bearer::{BatchIoUring, Bearer};
+use shinkansen::bearer::{BatchIoUring, Bearer, UDP_PAYLOAD_MAX};
 
 fn bind(addr: &str, max_packet: usize) -> BatchIoUring {
     BatchIoUring::bind(addr.parse().unwrap(), max_packet).unwrap()
