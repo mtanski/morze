@@ -153,8 +153,12 @@ test_suite(
     name = "e2e",
     tags = ["manual"],
     tests = [
+        "//blocks/http:http_tests",
+        "//blocks/http:tls_tests",
         "//blocks/log:e2e_log",
         "//blocks/log:sim_log",
+        "//blocks/lsm:torture",
+        "//blocks/mdb:torture",
         "//blocks/rdma:rdma_tests",
         "//client/fs:battle_e2e",
         "//client/fs:e2e_ec_reencode",
@@ -164,6 +168,7 @@ test_suite(
         "//client/gpu-rdma:gpu_rdma_tests",
         "//client/lang/cpp:e2e_cpp",
         "//client/lang/go:morze_test",
+        "//client/lang/python:test_cluster_e2e",
         "//client/lang/python:test_morze",
         "//client/snode:async_client",
         "//client/snode:e2e_async_ec",
@@ -175,8 +180,13 @@ test_suite(
         "//client/snode:tokio_client",
         "//cnode:cluster_raft_test",
         "//db/crates/bench:bench_tests",
+        "//db/crates/cli:fsck_gc_e2e",
         "//db/crates/dbnode:e2e_dbnode_on_lfs",
         "//db/crates/dbnode:e2e_lfs_storage",
+        "//db/crates/dbnode:multiprocess_cluster_e2e",
+        "//diskio:async_pipeline",
+        "//diskio:extent_torture",
+        "//diskio:uneven_fill_enospc",
         "//lfsnode:battle_sim_test",
         "//lfsnode:extent_snode_e2e_test",
         "//lfsnode:lsm_store_tests",
@@ -184,8 +194,50 @@ test_suite(
         "//lfsnode:sim_harness_test",
         "//rnode:e2e_repair_test",
         "//rnode:sim_repair_test",
+        "//shinkansen:alloc",
         "//shinkansen:docs",
+        "//shinkansen:fiber_client",
+        "//shinkansen:grants",
+        "//shinkansen:hot_alloc",
+        "//shinkansen:io_exchange",
+        "//shinkansen:iouring_batch",
+        "//shinkansen:isolation",
+        "//shinkansen:lane_trace",
+        "//shinkansen:limits",
+        "//shinkansen:loss_recovery",
+        "//shinkansen:lossy_bearer",
+        "//shinkansen:mtu1500_4k_stall",
+        "//shinkansen:multi_frame",
+        "//shinkansen:negotiation",
+        "//shinkansen:path_mtu",
+        "//shinkansen:probes",
+        "//shinkansen:r16_1mib_stall",
+        "//shinkansen:r16_deep_queue",
+        "//shinkansen:r2_guards",
+        "//shinkansen:r2_loss_wedge",
+        "//shinkansen:reactor_session",
+        "//shinkansen:recovery_exchange",
+        "//shinkansen:regression",
+        "//shinkansen:reuseport_steering",
+        "//shinkansen:ring_invariant",
+        "//shinkansen:session_exchange",
+        "//shinkansen:shared_ring",
+        "//shinkansen:sim_net",
+        "//shinkansen:stall_repro",
+        "//shinkansen:stream_exchange",
+        "//shinkansen:tx_batch",
+        "//shinkansen:unified_submit",
+        "//shinkansen:units",
+        "//shinkansen:window",
+        "//shinkansen:wrapper_parity",
+        "//snode:durable_acks_test",
+        "//snode:metrics_and_trace_test",
+        "//snode:multi_core_test",
+        "//snode:path_mtu_test",
         "//snode:rdma_lane_tests",
+        "//snode:shutdown_test",
+        "//snode:toy_snode_test",
+        "//snode:trace_test",
     ],
 )
 
@@ -243,5 +295,109 @@ sh_test(
         "manual",
         "no-sandbox",
         "rdma",
+    ],
+)
+
+sh_test(
+    name = "hygiene",
+    srcs = ["scripts/check-hygiene.sh"],
+    tags = [
+        "local",
+        "manual",
+        "no-sandbox",
+    ],
+)
+
+sh_test(
+    name = "quint",
+    timeout = "long",
+    srcs = ["scripts/quint.sh"],
+    tags = [
+        "local",
+        "manual",
+        "no-sandbox",
+    ],
+)
+
+sh_test(
+    name = "syscalls_snode",
+    srcs = ["scripts/check-hotpath-syscalls.sh"],
+    data = [
+        "scripts/capped.sh",
+        "//snode:snode",
+        "//snode:snode-bench",
+        "//snode:snode-fsck",
+    ],
+    env = {
+        "CAPPED_ALLOW_UNCAPPED": "1",
+        "MORZE_SNODE_BENCH_BIN": "$(rootpath //snode:snode-bench)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+        "MORZE_SNODE_FSCK_BIN": "$(rootpath //snode:snode-fsck)",
+    },
+    tags = [
+        "local",
+        "manual",
+        "no-sandbox",
+    ],
+)
+
+sh_test(
+    name = "syscalls_lfs",
+    srcs = ["scripts/check-hotpath-syscalls.sh"],
+    args = ["--lfsnode"],
+    data = [
+        "scripts/capped.sh",
+        "//cnode:cnode",
+        "//lfsnode:lfsnode",
+        "//lfsnode:lfsnode-bench",
+        "//snode:snode",
+    ],
+    env = {
+        "CAPPED_ALLOW_UNCAPPED": "1",
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_LFSNODE_BENCH_BIN": "$(rootpath //lfsnode:lfsnode-bench)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = [
+        "local",
+        "manual",
+        "no-sandbox",
+    ],
+)
+
+sh_test(
+    name = "syscalls_db",
+    srcs = ["scripts/check-dbnode-syscalls.sh"],
+    data = [
+        "scripts/capped.sh",
+        "//cnode:cnode",
+        "//db/crates/dbnode:dbnode_bin",
+        "//db/crates/dbnode:server_p0_and_failover",
+        "//lfsnode:lfsnode",
+        "//snode:snode",
+    ],
+    env = {
+        "CAPPED_ALLOW_UNCAPPED": "1",
+        "MORZEDB_PROBE_BIN": "$(rootpath //db/crates/dbnode:server_p0_and_failover)",
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_DBNODE_BIN": "$(rootpath //db/crates/dbnode:dbnode_bin)",
+        "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
+    tags = [
+        "local",
+        "manual",
+        "no-sandbox",
+    ],
+)
+
+test_suite(
+    name = "syscalls",
+    tags = ["manual"],
+    tests = [
+        ":syscalls_db",
+        ":syscalls_lfs",
+        ":syscalls_snode",
     ],
 )

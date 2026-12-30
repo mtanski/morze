@@ -7,13 +7,13 @@
 # shrunk verification variant smalls_shrunk.qnt.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 cd "$REPO_ROOT"
 
 QUINT="models/shinkansen/node_modules/.bin/quint"
 if [[ ! -x "$QUINT" ]]; then
   echo "ERROR: Quint CLI not found at $QUINT" >&2
-  echo "Run: just setup" >&2
+  echo "Run: (cd models/shinkansen && npm ci --no-audit --no-fund)" >&2
   exit 1
 fi
 
@@ -67,8 +67,12 @@ expect_invariant_failure() {
   local file="$1"
   local main_mod="$2"
   local inv="$3"
+  local w_samples="$SAMPLES"
+  local w_steps="$STEPS"
+  if [[ "$w_samples" -lt 2000 ]]; then w_samples=2000; fi
+  if [[ "$w_steps" -lt 40 ]]; then w_steps=40; fi
   echo "=== $file (expect failure: $main_mod::$inv) ==="
-  if "$QUINT" run --verbosity=1 --main="$main_mod" --max-samples="$SAMPLES" --max-steps="$STEPS" --invariant="$inv" "$file"; then
+  if "$QUINT" run --verbosity=1 --main="$main_mod" --max-samples="$w_samples" --max-steps="$w_steps" --invariant="$inv" "$file"; then
     echo "ERROR: expected $main_mod::$inv to be violated, but it passed!" >&2
     exit 1
   fi
@@ -130,9 +134,14 @@ check_observation db/models/shard_zero_election.qnt ObsBootstrapContention
 check_observation db/models/shard_zero_election.qnt ObsStaleLeaderFenced
 
 expect_invariant_failure models/reactor/wakeup_doorbell.qnt wakeupDoorbellUnfenced NoLostWakeup
+expect_invariant_failure db/models/outbox_gc_barrier.qnt outbox_gc_barrier WitnessNoGcDelete
+expect_invariant_failure db/models/split_and_failover.qnt split_and_failover WitnessNoSplitCommit
+expect_invariant_failure db/models/split_and_failover.qnt split_and_failover WitnessNoSplitAbort
+expect_invariant_failure db/models/split_and_failover.qnt split_and_failover WitnessNoSealAndFailover
 
-echo "=== models/shinkansen/smalls_shrunk.qnt (parse + typecheck) ==="
+echo "=== models/shinkansen/smalls_shrunk.qnt (parse + typecheck + run) ==="
 "$QUINT" parse models/shinkansen/smalls_shrunk.qnt
 "$QUINT" typecheck models/shinkansen/smalls_shrunk.qnt
+"$QUINT" run --verbosity=1 --max-samples="$SAMPLES" --max-steps="$STEPS" models/shinkansen/smalls_shrunk.qnt
 
-echo "OK: all 22 Quint specs (+ smalls_shrunk.qnt), 21 observations, and unfenced counterexample passed."
+echo "OK: all 22 Quint specs (+ smalls_shrunk.qnt), 21 observations, 4 db witnesses, and unfenced counterexample passed."

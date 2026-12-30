@@ -11,7 +11,7 @@
 # during the steady-state window.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 CAPPED="$ROOT/scripts/capped.sh"
 
@@ -22,10 +22,10 @@ for tool in strace python3; do
     fi
 done
 
-CNODE="$TARGET/release/cnode"
-SNODE="$TARGET/release/snode"
-LFSNODE="$TARGET/release/lfsnode"
-DBNODE="$TARGET/release/dbnode"
+CNODE="${MORZE_CNODE_BIN:-$TARGET/release/cnode}"
+SNODE="${MORZE_SNODE_BIN:-$TARGET/release/snode}"
+LFSNODE="${MORZE_LFSNODE_BIN:-$TARGET/release/lfsnode}"
+DBNODE="${MORZE_DBNODE_BIN:-$TARGET/release/dbnode}"
 for bin in "$CNODE" "$SNODE" "$LFSNODE" "$DBNODE"; do
     if [[ ! -x "$bin" ]]; then
         echo "ERROR: missing executable $bin (build release binaries first)" >&2
@@ -33,10 +33,13 @@ for bin in "$CNODE" "$SNODE" "$LFSNODE" "$DBNODE"; do
     fi
 done
 
-# Pre-build the server_p0_and_failover test binary BEFORE starting strace.
-PROBE_JSON="$(timeout 180 "$CAPPED" -m 6G -- cargo test --release -j 2 -p morzedb-dbnode \
-    --test server_p0_and_failover --no-run --message-format=json)"
-PROBE_BIN="$(python3 -c '
+if [[ -n "${MORZEDB_PROBE_BIN:-}" ]]; then
+    PROBE_BIN="$MORZEDB_PROBE_BIN"
+else
+    # Pre-build the server_p0_and_failover test binary BEFORE starting strace.
+    PROBE_JSON="$(timeout 180 "$CAPPED" -m 6G -- cargo test --release -j 2 -p morzedb-dbnode \
+        --test server_p0_and_failover --no-run --message-format=json)"
+    PROBE_BIN="$(python3 -c '
 import json, sys
 exe = None
 for line in sys.stdin:
@@ -55,6 +58,7 @@ if not exe:
     sys.exit("ERROR: failed to locate pre-built server_p0_and_failover binary")
 print(exe)
 ' <<<"$PROBE_JSON")"
+fi
 
 if [[ ! -x "$PROBE_BIN" ]]; then
     echo "ERROR: probe binary not executable: $PROBE_BIN" >&2
@@ -180,7 +184,7 @@ MORZEDB_PROBE_TENANT="$TENANT" \
     timeout 60 "$CAPPED" -m 4G -- "$PROBE_BIN" live_syscall_seed --ignored --exact
 
 "$CAPPED" -m 4G -- strace -f -ttt \
-    -e trace=pread64,pwrite64,preadv,pwritev,preadv2,pwritev2,fsync,fdatasync,sync_file_range,openat,openat2,unlinkat,renameat,renameat2,getdents64,statx,fstat,poll,ppoll,epoll_wait,select,pselect6,recvfrom,sendto,nanosleep,clock_nanosleep,futex,prctl \
+    -e trace=pread64,pwrite64,preadv,pwritev,preadv2,pwritev2,fsync,fdatasync,sync_file_range,openat,openat2,unlinkat,renameat,renameat2,getdents64,statx,fstat,poll,ppoll,epoll_wait,select,pselect6,recvfrom,sendto,recvmmsg,sendmmsg,nanosleep,clock_nanosleep,futex,prctl \
     -o "$TRACE" \
     "$DBNODE" \
     --node-id 1 \
@@ -295,10 +299,10 @@ banned = (
     "pread64|pwrite64|preadv|pwritev|preadv2|pwritev2|"
     "fsync|fdatasync|sync_file_range|"
     "openat|openat2|unlinkat|renameat|renameat2|getdents64|statx|fstat|"
-    "poll|ppoll|epoll_wait|select|pselect6|recvfrom|sendto|nanosleep|clock_nanosleep"
+    "poll|ppoll|epoll_wait|select|pselect6|recvfrom|sendto|recvmmsg|sendmmsg|"
+    "nanosleep|clock_nanosleep|futex"
 )
 syscall_re = re.compile(rf'^(\d+)\s+(\d+\.\d+)\s+({banned})\b')
-futex_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+futex\(')
 
 lane_tids = {}
 for line in lines:
@@ -324,17 +328,7 @@ known_upstream_re = re.compile(
 
 violations = []
 upstream_memory_statx = 0
-futex_calls = 0
-futex_samples = []
 for line in lines:
-    fm = futex_re.match(line)
-    if fm:
-        tid, ts_str = fm.group(1), fm.group(2)
-        ts = float(ts_str)
-        if tid in lane_tids and t_ready <= ts <= t_done:
-            futex_calls += 1
-            if len(futex_samples) < 10:
-                futex_samples.append(f"{lane_tids[tid]} (tid={tid}) @ {ts_str}: {line.strip()}")
     m = syscall_re.match(line)
     if not m:
         continue
@@ -346,14 +340,6 @@ for line in lines:
             upstream_memory_statx += 1
             continue
         violations.append((lane_tids[tid], tid, ts_str, sc, raw))
-
-if futex_calls:
-    print(
-        f"NOTE: observed {futex_calls} futex() call(s) on dbnode-lane-* threads "
-        f"during steady-state window [{t_ready:.6f}, {t_done:.6f}]:"
-    )
-    for sample in futex_samples:
-        print(f"  {sample}")
 
 if violations:
     print(

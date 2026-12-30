@@ -59,11 +59,10 @@
 #   SNODE_BIN / BENCH_BIN / FSCK_BIN  binary overrides (default
 #                    $CARGO_TARGET_DIR/release/<name>, built when
 #                    missing)
-#   CARGO_TARGET_DIR shared build dir (default `<repo>/target`, the
-#                    justfile's; on disk, never a tmpfs). A failed
-#                    build is reported with its log tail; this script
-#                    never deletes anything under it (the dir is
-#                    shared with other builds and with `just`).
+#   CARGO_TARGET_DIR shared build dir (default `<repo>/target`; on disk,
+#                    never a tmpfs). A failed build is reported with its
+#                    log tail; this script never deletes anything under
+#                    it (the dir is shared with other builds).
 #   PORT_BASE        first lane UDP port (default 21248 = 0x5300;
 #                    lane i uses PORT_BASE+i, each checked free via
 #                    ss -lun before start)
@@ -1145,7 +1144,7 @@ read_store_check() {
     for i in $(seq 0 $((LANES - 1))); do
         if [ ! -f "$READ_STORE_DIR/lane-$i.img" ]; then
             echo "setup: read store image $READ_STORE_DIR/lane-$i.img missing" >&2
-            echo "setup: run \`just integration run read-populate\` once" >&2
+            echo "setup: run \`./scripts/integration.sh run read-populate\` once" >&2
             return 1
         fi
     done

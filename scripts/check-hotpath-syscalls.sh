@@ -22,7 +22,7 @@ if [[ "${1:-}" == "--lfsnode" ]]; then
     shift
 fi
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 CAPPED="$ROOT/scripts/capped.sh"
 
@@ -62,10 +62,10 @@ terminate_pids() {
 }
 
 if [[ "$MODE" == "lfsnode" ]]; then
-    CNODE="$TARGET/release/cnode"
-    SNODE="$TARGET/release/snode"
-    LFSNODE="$TARGET/release/lfsnode"
-    LFSBENCH="$TARGET/release/lfsnode-bench"
+    CNODE="${MORZE_CNODE_BIN:-$TARGET/release/cnode}"
+    SNODE="${MORZE_SNODE_BIN:-$TARGET/release/snode}"
+    LFSNODE="${MORZE_LFSNODE_BIN:-$TARGET/release/lfsnode}"
+    LFSBENCH="${MORZE_LFSNODE_BENCH_BIN:-$TARGET/release/lfsnode-bench}"
     for bin in "$CNODE" "$SNODE" "$LFSNODE" "$LFSBENCH"; do
         if [[ ! -x "$bin" ]]; then
             echo "ERROR: missing executable $bin (build release binaries first)" >&2
@@ -134,8 +134,8 @@ PY
 
     sleep 1.0
 
-    "$CAPPED" -m 4G -- strace -f -tt \
-        -e trace=pread64,pwrite64,fsync,fdatasync,poll,ppoll,recvfrom,prctl \
+    "$CAPPED" -m 4G -- strace -f -ttt \
+        -e trace=pread64,pwrite64,preadv,pwritev,preadv2,pwritev2,fsync,fdatasync,sync_file_range,openat,openat2,poll,ppoll,epoll_wait,select,pselect6,recvfrom,sendto,recvmmsg,sendmmsg,nanosleep,clock_nanosleep,futex,prctl \
         -o "$TRACE" \
         "$LFSNODE" \
         --id 1 \
@@ -164,18 +164,18 @@ PY
         exit 1
     fi
 
-    t_ready="$(date +%H:%M:%S.%6N)"
+    t_ready="$(date +%s.%6N)"
 
     "$CAPPED" -m 4G -- "$LFSBENCH" \
         --cnode-anchor "$ANCHOR" \
         --init-root \
-        --workload stat \
+        --workload mixed \
         --clients 4 \
         --ops 2000 \
         --lanes 2 \
         --shards 2
 
-    t_bench_done="$(date +%H:%M:%S.%6N)"
+    t_bench_done="$(date +%s.%6N)"
 
     terminate_pids "$LFS_PID"
     wait "$LFS_PID" 2>/dev/null || true
@@ -184,7 +184,9 @@ PY
 import re
 import sys
 
-trace_path, t_ready, t_bench_done = sys.argv[1], sys.argv[2], sys.argv[3]
+trace_path = sys.argv[1]
+t_ready = float(sys.argv[2])
+t_bench_done = float(sys.argv[3])
 
 try:
     with open(trace_path, "r", encoding="utf-8", errors="replace") as f:
@@ -197,8 +199,43 @@ if not lines:
     print("ERROR: strace output is empty", file=sys.stderr)
     sys.exit(1)
 
-prctl_re = re.compile(r'^(\d+)\s+\d{2}:\d{2}:\d{2}\.\d+\s+prctl\(PR_SET_NAME,\s*"(lfsnode-lane-[^"]*)"')
-syscall_re = re.compile(r'^(\d+)\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+(pread64|pwrite64|fsync|fdatasync|poll|ppoll|recvfrom)\b')
+# Reassemble per-TID `<unfinished ...>` / `<... <syscall> resumed>` lines.
+unfinished_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+(.*?)\s*<unfinished \.\.\.>\s*$')
+resumed_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+<\.\.\.\s+\S+\s+resumed>(.*)$')
+pending = {}
+assembled = []
+for line in lines:
+    um = unfinished_re.match(line)
+    if um:
+        tid, ts_str, prefix = um.group(1), um.group(2), um.group(3)
+        if tid in pending:
+            prev_ts, prev_prefix = pending.pop(tid)
+            assembled.append(f"{tid} {prev_ts} {prev_prefix} <unfinished ...>\n")
+        pending[tid] = (ts_str, prefix)
+        continue
+    rm = resumed_re.match(line)
+    if rm:
+        tid, rest = rm.group(1), rm.group(3)
+        if tid in pending:
+            orig_ts, prefix = pending.pop(tid)
+            assembled.append(f"{tid} {orig_ts} {prefix}{rest}\n")
+        else:
+            assembled.append(line)
+        continue
+    assembled.append(line)
+for tid, (orig_ts, prefix) in pending.items():
+    assembled.append(f"{tid} {orig_ts} {prefix} <unfinished ...>\n")
+lines = assembled
+
+prctl_re = re.compile(r'^(\d+)\s+\d+\.\d+\s+prctl\(PR_SET_NAME,\s*"(lfsnode-lane-[^"]*)"')
+banned = (
+    "pread64|pwrite64|preadv|pwritev|preadv2|pwritev2|"
+    "fsync|fdatasync|sync_file_range|openat|openat2|"
+    "poll|ppoll|epoll_wait|select|pselect6|"
+    "recvfrom|sendto|recvmmsg|sendmmsg|"
+    "nanosleep|clock_nanosleep|futex"
+)
+syscall_re = re.compile(rf'^(\d+)\s+(\d+\.\d+)\s+({banned})\b')
 
 lane_tids = {}
 for line in lines:
@@ -218,32 +255,33 @@ for line in lines:
     m = syscall_re.match(line)
     if not m:
         continue
-    tid, ts, sc = m.group(1), m.group(2), m.group(3)
+    tid, ts_str, sc = m.group(1), m.group(2), m.group(3)
+    ts = float(ts_str)
     if tid in lane_tids and t_ready <= ts <= t_bench_done:
-        violations.append((lane_tids[tid], tid, ts, sc, line.strip()))
+        violations.append((lane_tids[tid], tid, ts_str, sc, line.strip()))
 
 if violations:
     print(
         f"FAIL: {len(violations)} forbidden synchronous syscall(s) on lfsnode-lane-* threads "
-        f"in [{t_ready}, {t_bench_done}]:",
+        f"in [{t_ready:.6f}, {t_bench_done:.6f}]:",
         file=sys.stderr,
     )
-    for name, tid, ts, sc, raw in violations[:20]:
-        print(f"  {name} (tid={tid}) @ {ts}: {sc} :: {raw}", file=sys.stderr)
+    for name, tid, ts_str, sc, raw in violations[:20]:
+        print(f"  {name} (tid={tid}) @ {ts_str}: {sc} :: {raw}", file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"PASS: 0 synchronous pread64/pwrite64/fsync/fdatasync/poll/ppoll/recvfrom syscalls on "
+    f"PASS: 0 forbidden synchronous syscalls on "
     f"{len(lane_tids)} lfsnode-lane-* threads during steady-state window "
-    f"[{t_ready}, {t_bench_done}]"
+    f"[{t_ready:.6f}, {t_bench_done:.6f}]"
 )
 PY
     exit 0
 fi
 
-SNODE="$TARGET/release/snode"
-BENCH="$TARGET/release/snode-bench"
-FSCK="$TARGET/release/snode-fsck"
+SNODE="${MORZE_SNODE_BIN:-$TARGET/release/snode}"
+BENCH="${MORZE_SNODE_BENCH_BIN:-$TARGET/release/snode-bench}"
+FSCK="${MORZE_SNODE_FSCK_BIN:-$TARGET/release/snode-fsck}"
 
 for bin in "$SNODE" "$BENCH" "$FSCK"; do
     if [[ ! -x "$bin" ]]; then
@@ -273,8 +311,8 @@ trap cleanup EXIT INT TERM
 "$CAPPED" -m 4G -- "$FSCK" format-extent "$IMG" \
     --class nvme --shards 4 --unit-mib 4 --units 32 --meta-mib 16
 
-"$CAPPED" -m 4G -- strace -f -tt \
-    -e trace=pread64,pwrite64,fsync,fdatasync,prctl \
+"$CAPPED" -m 4G -- strace -f -ttt \
+    -e trace=pread64,pwrite64,preadv,pwritev,preadv2,pwritev2,fsync,fdatasync,sync_file_range,openat,openat2,poll,ppoll,epoll_wait,select,pselect6,recvfrom,sendto,recvmmsg,sendmmsg,nanosleep,clock_nanosleep,futex,prctl \
     -o "$TRACE" \
     "$SNODE" \
     --device "$IMG" \
@@ -308,7 +346,7 @@ if [[ "$ready" -ne 1 ]]; then
     exit 1
 fi
 
-t_ready="$(date +%H:%M:%S.%6N)"
+t_ready="$(date +%s.%6N)"
 
 "$CAPPED" -m 4G -- "$BENCH" \
     --server "127.0.0.1:$PORT" \
@@ -322,7 +360,7 @@ t_ready="$(date +%H:%M:%S.%6N)"
     --chunks 2000 \
     --chunk-timeout-ms 5000
 
-t_bench_done="$(date +%H:%M:%S.%6N)"
+t_bench_done="$(date +%s.%6N)"
 
 terminate_pids "$SNODE_PID"
 wait "$SNODE_PID" 2>/dev/null || true
@@ -332,7 +370,9 @@ python3 - "$TRACE" "$t_ready" "$t_bench_done" <<'PY'
 import re
 import sys
 
-trace_path, t_ready, t_bench_done = sys.argv[1], sys.argv[2], sys.argv[3]
+trace_path = sys.argv[1]
+t_ready = float(sys.argv[2])
+t_bench_done = float(sys.argv[3])
 
 try:
     with open(trace_path, "r", encoding="utf-8", errors="replace") as f:
@@ -357,8 +397,43 @@ for line in lines:
             print(f"ERROR: strace error detected: {line.strip()}", file=sys.stderr)
             sys.exit(1)
 
-prctl_re = re.compile(r'^(\d+)\s+\d{2}:\d{2}:\d{2}\.\d+\s+prctl\(PR_SET_NAME,\s*"(snode-lane-[^"]*)"')
-syscall_re = re.compile(r'^(\d+)\s+(\d{2}:\d{2}:\d{2}\.\d+)\s+(pread64|pwrite64|fsync|fdatasync)\b')
+# Reassemble per-TID `<unfinished ...>` / `<... <syscall> resumed>` lines.
+unfinished_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+(.*?)\s*<unfinished \.\.\.>\s*$')
+resumed_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+<\.\.\.\s+\S+\s+resumed>(.*)$')
+pending = {}
+assembled = []
+for line in lines:
+    um = unfinished_re.match(line)
+    if um:
+        tid, ts_str, prefix = um.group(1), um.group(2), um.group(3)
+        if tid in pending:
+            prev_ts, prev_prefix = pending.pop(tid)
+            assembled.append(f"{tid} {prev_ts} {prev_prefix} <unfinished ...>\n")
+        pending[tid] = (ts_str, prefix)
+        continue
+    rm = resumed_re.match(line)
+    if rm:
+        tid, rest = rm.group(1), rm.group(3)
+        if tid in pending:
+            orig_ts, prefix = pending.pop(tid)
+            assembled.append(f"{tid} {orig_ts} {prefix}{rest}\n")
+        else:
+            assembled.append(line)
+        continue
+    assembled.append(line)
+for tid, (orig_ts, prefix) in pending.items():
+    assembled.append(f"{tid} {orig_ts} {prefix} <unfinished ...>\n")
+lines = assembled
+
+prctl_re = re.compile(r'^(\d+)\s+\d+\.\d+\s+prctl\(PR_SET_NAME,\s*"(snode-lane-[^"]*)"')
+banned = (
+    "pread64|pwrite64|preadv|pwritev|preadv2|pwritev2|"
+    "fsync|fdatasync|sync_file_range|openat|openat2|"
+    "poll|ppoll|epoll_wait|select|pselect6|"
+    "recvfrom|sendto|recvmmsg|sendmmsg|"
+    "nanosleep|clock_nanosleep|futex"
+)
+syscall_re = re.compile(rf'^(\d+)\s+(\d+\.\d+)\s+({banned})\b')
 
 lane_tids = {}
 for line in lines:
@@ -378,23 +453,24 @@ for line in lines:
     m = syscall_re.match(line)
     if not m:
         continue
-    tid, ts, sc = m.group(1), m.group(2), m.group(3)
+    tid, ts_str, sc = m.group(1), m.group(2), m.group(3)
+    ts = float(ts_str)
     if tid in lane_tids and t_ready <= ts <= t_bench_done:
-        violations.append((lane_tids[tid], tid, ts, sc, line.strip()))
+        violations.append((lane_tids[tid], tid, ts_str, sc, line.strip()))
 
 if violations:
     print(
         f"FAIL: {len(violations)} forbidden synchronous syscall(s) on snode-lane-* threads "
-        f"in [{t_ready}, {t_bench_done}]:",
+        f"in [{t_ready:.6f}, {t_bench_done:.6f}]:",
         file=sys.stderr,
     )
-    for name, tid, ts, sc, raw in violations[:20]:
-        print(f"  {name} (tid={tid}) @ {ts}: {sc} :: {raw}", file=sys.stderr)
+    for name, tid, ts_str, sc, raw in violations[:20]:
+        print(f"  {name} (tid={tid}) @ {ts_str}: {sc} :: {raw}", file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"PASS: 0 synchronous pread64/pwrite64/fsync/fdatasync syscalls on "
+    f"PASS: 0 forbidden synchronous syscalls on "
     f"{len(lane_tids)} snode-lane-* threads during steady-state window "
-    f"[{t_ready}, {t_bench_done}]"
+    f"[{t_ready:.6f}, {t_bench_done:.6f}]"
 )
 PY
