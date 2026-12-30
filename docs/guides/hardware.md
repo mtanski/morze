@@ -1,45 +1,53 @@
 # Hardware Sizing and Configuration Guide
 
-This guide covers sizing `snode` lanes, shards, unit sizes, flush policies,
-CPU affinity, `RLIMIT_MEMLOCK`, and NIC RX queues across storage media and
-CPU generations.
+This manual specifies sizing parameters for `snode` lanes, shards, unit
+sizes, flush policies, CPU affinity, `RLIMIT_MEMLOCK`, and NIC RX queues
+across storage media and CPU generations.
 
-## 1. Closed-Form Lane Sizing Rule
+## Description
 
-Size serving lanes per drive from the tighter of the IOPS and bandwidth
-budgets:
+### Closed-Form Lane Sizing Rule
+
+The number of serving lanes per drive is determined by the tighter of the
+IOPS and bandwidth budgets:
 
 ```text
 lanes_per_drive = max(ceil(target_iops / per_core_lane_iops),
                       ceil(target_bw   / per_core_lane_bw))
 ```
 
-Because `snode` steers UDP lanes with a 3-instruction `SO_REUSEPORT` cBPF
-mask (`udp_payload[16] & (K - 1)`), `--lanes` must be a power of two in
-`{1, 2, 4, 8, 16}` and must divide the formatted `--shards` count. Round
-any non-power-of-two result from the formula up to the next valid lane
-count (`3 -> 4`, `6 -> 8`).
+`snode` steers UDP lanes with a 3-instruction `SO_REUSEPORT` cBPF mask
+(`udp_payload[16] & (K - 1)`). Consequently, `--lanes` must be a power of
+two in `{1, 2, 4, 8, 16}` and must divide the formatted `--shards` count.
+Round values that are not powers of two up to the next power of two (`3` to
+`4`, `6` to `8`).
 
-Why lane count depends on both the drive and the CPU:
+The on-disk layout uses a fixed shard count `M` formatted once at
+provisioning time and mapped to lanes by `lane = shard % K`. Because the
+shard count is decoupled from the active lane count, an operator can change
+`K` across restarts without copying or reformatting stored data. Power-of-two
+values of `K` keep cBPF steering on a single UDP port `P` without modulo
+arithmetic or one port per lane.
 
-- **2 lanes** is the default sweet spot per NVMe SSD on modern high-clock
-  CPUs (3.5-5.2 GHz, ~400k-520k ops/s and ~4.5-5 GB/s per lane with CRC32
-  enabled). Two lanes reach ~800k-1M ops/s or ~9-10 GB/s without burning
-  extra cores on a dense multi-drive host.
-- **3-4 lanes (up to 6-8)** are needed either on lower-clocked dense
-  storage CPUs (2.0-2.8 GHz Xeon/EPYC/ARM at ~200k-300k ops/s per lane) or
-  when targeting peak PCIe 5.0 4K random-read IOPS or full line-rate
-  sequential bandwidth.
-- **1 lane** is always used for mechanical media (`cmrhdd`, `hmsmr`), where
-  seek/head contention or sequential zone-append limits saturate well
-  below one core.
+General lane counts by CPU and media class are as follows:
 
-## 2. Device-Type x CPU-Speed Configuration Matrix
+- High-clock CPUs (3.5-5.2 GHz, approximately 400k-520k ops/s and
+  4.5-5 GB/s per lane with CRC32 enabled) typically run 2 lanes per NVMe
+  SSD.
+- Lower-clocked dense CPUs (2.0-2.8 GHz Xeon, EPYC, or ARM cores at
+  approximately 200k-300k ops/s per lane) or PCIe 5.0 drives targeting peak
+  4 KiB random-read IOPS and sequential bandwidth run 3-4 lanes (up to 6-8
+  lanes).
+- Mechanical media (`cmrhdd` and `hmsmr`) run 1 lane, because seek
+  contention or zone-append limits saturate below the capacity of one CPU
+  core.
 
-Format NVMe stores with `--shards 16` (or `8`) once at provisioning time
-so `--lanes` can be changed across `1, 2, 4, 8, 16` (or `1, 2, 4, 8`) on
-restart with zero data copy (`lane = shard % K`). Code defaults for
-`snode-fsck format-extent` are `nvme=8`, `zns=4`, `cmrhdd=1`, `hmsmr=1`.
+### Device-Type and CPU-Speed Configuration Matrix
+
+Format NVMe stores with `--shards 16` (or `8`) once at provisioning time so
+that `--lanes` can be changed among `1, 2, 4, 8, 16` (or `1, 2, 4, 8`) on
+restart. Code defaults for `snode-fsck format-extent` are `nvme=8`, `zns=4`,
+`cmrhdd=1`, and `hmsmr=1`.
 
 | Device type | `--class` | Lanes (High-clock >= 4.0 GHz) | Lanes (Mid-clock 2.8-3.9 GHz) | Lanes (Dense <= 2.7 GHz) | `--shards` | `--unit-mib` | `--device-flush` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -49,93 +57,82 @@ restart with zero data copy (`lane = shard % K`). Code defaults for
 | PCIe 4.0 Enterprise PLP NVMe | `nvme` | 2 | 2-4 | 4 | 8 or 16 | 16-64 | `durable` |
 | PCIe 5.0 NVMe | `nvme` | 2-4 (4 for peak 4K/BW) | 4 | 4-8 | 16 | 16-64 | `durable` (PLP) or `durable --durable-commit-ms 2` |
 | Dense QLC NVMe (60-122 TB) | `nvme` | 2 | 2-4 | 4 | 8 or 16 | 64 | `durable` (PLP) |
-| ZNS NVMe | `zns` | 2 | 2-4 | 4 | 4 or 8 | match `zone_cap` (e.g. 64-1024) | `durable` |
+| ZNS NVMe | `zns` | 2 | 2-4 | 4 | 4 or 8 | match `zone_cap` (for example, 64-1024) | `durable` |
 
-Notes:
+On hosts with 12-24 drives, total serving lanes equal
+`drives * lanes_per_drive`. Cap `--lanes` so that serving threads remain on
+dedicated physical cores with headroom for the operating system, NIC IRQs,
+and background workers.
 
-- **PCIe 5.0 NVMe reference (measured 2026-12-23):** 4 pinned lanes on a
-  Ryzen 9800X3D with a Samsung 9100 PRO (`/dev/nvme0n1p4`) reached
-  `10.47 GB/s` 64 KiB cold read with CRC32 enabled, `878k-926k` 4 KiB cold
-  read IOPS over UDP, and `2.75M` 4 KiB IOPS / `13.17 GB/s` in storage-only
-  `diskio` measurements. See [perf.md](perf.md) for the side-by-side
-  comparison with the earlier 2026-12-21 `perf.md` snapshot (`9.98 GB/s`,
-  `2.30M` 4 KiB IOPS, `13.63 GB/s`).
-- **Dense 12-24 drive hosts:** total serving lanes equal
-  `drives * lanes_per_drive`. Cap `--lanes` so serving threads stay on
-  dedicated physical cores with headroom for OS, NIC IRQs, and background
-  workers.
-- **`--unit-mib`:** pick a unit size large enough to keep unit tables small
-  on 60-122 TB drives (e.g. `64` MiB) and aligned to the device's physical
-  zone/RU size on ZNS and HM-SMR drives.
+Choose `--unit-mib` large enough to bound unit-table memory on 60-122 TB
+drives (for example, `64` MiB). On ZNS and HM-SMR drives, align `--unit-mib`
+to the physical zone or reclaim-unit size of the device.
 
-### Why Fixed Shards + Power-of-Two Runtime Lanes
+### Durability and Power-Loss Protection (PLP)
 
-| Choice | Why this | Why not the obvious alternative |
-| --- | --- | --- |
-| Format `M` shards once, choose `K` lanes at startup (`shard % K`) | You can tune CPU core allocation across `1, 2, 4, 8, 16` lanes on restart with zero data copy or reformat. | Coupling on-disk layout to lane count forces a full drain-and-reformat whenever you move a drive between CPU generations or change lane density. |
-| Power-of-two `K` (`1, 2, 4, 8, 16`) | `SO_REUSEPORT` cBPF steers UDP packets to the owning lane in 3 instructions (`udp_payload[16] & (K - 1)`) on a single port `P`. | Arbitrary lane counts require division/modulo in BPF or one UDP port per lane, complicating firewall rules and client endpoint discovery. |
-
-## 3. Durability and Power-Loss Protection (PLP)
-
-Match `--device-flush` to the drive's capacitor protection and rack power
-topology:
+Select `--device-flush` according to the capacitor protection of the drive
+and the power topology of the rack:
 
 | Drive / rack class | Recommended flags | Behavior and trade-off |
 | --- | --- | --- |
-| Enterprise PLP NVMe | `--device-flush durable` | Hardware capacitor backs DRAM write cache (~10-30 us sync latency). Safe crash durability with high write IOPS via pipelined `data -> fdatasync -> wal -> fdatasync` group commit. |
+| Enterprise PLP NVMe | `--device-flush durable` | Hardware capacitor backs the DRAM write cache (approximately 10-30 us sync latency). Uses pipelined `data -> fdatasync -> wal -> fdatasync` group commit. |
 | Consumer non-PLP NVMe (single-node / strict durability) | `--device-flush durable --durable-commit-ms 2` | Batches concurrent writes over a 2 ms group-commit window to amortize slow non-PLP cache flushes while preserving strict `durable` ACK semantics. |
-| Consumer non-PLP NVMe (UPS-backed rack, `W >= 2`) | `--device-flush delayed` (default `--delayed-sync-ms 50`) | Acknowledges writes without waiting on per-batch flush barriers and syncs periodically (up to 50 ms window). Relies on replication (`W >= 2`) and UPS power to avoid losing recent acknowledged writes on crash. |
+| Consumer non-PLP NVMe (UPS-backed rack, `W >= 2`) | `--device-flush delayed` (default `--delayed-sync-ms 50`) | Acknowledges writes without waiting on per-batch flush barriers and syncs periodically (up to a 50 ms window). Relies on replication (`W >= 2`) and UPS power. |
 
-Avoid `--device-flush none` outside ephemeral benchmarks; it disables
-crash-durability barriers completely.
+Do not specify `--device-flush none` outside ephemeral benchmarks, because
+it disables crash-durability barriers.
 
-## 4. CPU Pinning, `RLIMIT_MEMLOCK`, and NIC Queue Budgets
+### CPU Pinning, `RLIMIT_MEMLOCK`, and NIC Queue Budgets
 
-### Physical core isolation (SMT)
+#### Physical Core Isolation (SMT)
 
-Pin each lane to a distinct physical core and avoid scheduling two lanes
-or a lane plus a busy NIC IRQ thread on SMT siblings (on a host with `N`
-physical cores, logical CPUs `k` and `k + N` share one core's execution
-units and L1/L2 cache). Leave cores reserved for host networking,
-management services, and background GC/unit-management threads.
+Pin each lane to a distinct physical core. Do not schedule two lanes, or a
+lane and a busy NIC IRQ thread, on SMT siblings. On a host with `N` physical
+cores, logical CPUs `k` and `k + N` share execution units and L1/L2 cache.
+Reserve separate cores for host networking, management services, and
+background garbage-collection or unit-management threads.
 
-### `RLIMIT_MEMLOCK` per lane
+#### `RLIMIT_MEMLOCK` per Lane
 
-Each attached lane locks DMA-registered memory for `io_uring` and (when
-enabled) `AF_XDP`:
+Each attached lane locks DMA-registered memory for `io_uring` and, when
+enabled, `AF_XDP`:
 
 | Bearer | Approximate locked memory per lane | Composition |
 | --- | ---: | --- |
 | `--bearer udp` | `~32 MiB` | Default `FixedReadPool` (`SNODE_FIXED_READ_MIB`, clamped `1..=64`, default `32` MiB) |
 | `--bearer afxdp` | `~48 MiB` | `~32 MiB` `FixedReadPool` + `16 MiB` `AF_XDP` UMEM (`4096 x 4096 B`) |
 
-Multiply by total lanes per process (for example, 16 lanes on `AF_XDP`
-need at least `~768 MiB` plus ring/metadata headroom). Prefer
-`LimitMEMLOCK=infinity` in systemd units or `ulimit -l unlimited` so
-`laneio` and `AF_XDP` never have to step down buffer pool sizes.
+Multiply the per-lane total by the number of lanes in the process. Sixteen
+lanes using `AF_XDP` require at least `~768 MiB` plus ring and metadata
+headroom. Set `LimitMEMLOCK=infinity` in systemd unit files or run
+`ulimit -l unlimited` so that `laneio` and `AF_XDP` do not step down buffer
+pool sizes.
 
-### `AF_XDP` NIC RX queue budgets
+#### `AF_XDP` NIC RX Queue Budgets
 
-`--bearer afxdp` uses strict 1:1 `queue i <-> lane i` steering on UDP
-ports `P .. P + K - 1` (requiring explicit `--port P`). Every lane needs
-its own hardware RX/TX queue:
+The `--bearer afxdp` mode uses 1:1 `queue i <-> lane i` steering on UDP
+ports `P .. P + K - 1` and requires an explicit `--port P`. Every lane
+requires its own hardware RX/TX queue, so `total_lanes_per_NIC` must not
+exceed `NIC_RX_queues`.
 
-- `total_lanes_per_NIC <= NIC_RX_queues`.
-- On a 12-24 drive server (for example, 16 SSDs x 2-4 lanes = 32-64
-  lanes), verify available combined queues with `ethtool -l <nic>`.
-- ConnectX-6/7 and Intel E810 typically provide up to 64 queues per port;
-  steer ports with:
-  `ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>`.
-- When `drives * lanes > NIC_RX_queues`, either lower `--lanes` per drive
-  or fall back to `--bearer udp`, which uses a single port `P` with
-  `SO_REUSEPORT` cBPF and has no NIC queue ceiling.
+On a 12-24 drive server (for example, 16 SSDs with 2-4 lanes each, totaling
+32-64 lanes), inspect combined queues with `ethtool -l <nic>`. ConnectX-6/7
+and Intel E810 adapters typically provide up to 64 queues per port. Steer
+destination ports to queues with:
 
-## 5. Example Format and Launch Commands
+```sh
+ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>
+```
 
-Format a PCIe 4.0 / 5.0 NVMe block device with 16 shards and 64 MiB units
-so `--lanes` can be tuned across `1, 2, 4, 8, 16` later without reformatting
-(`--units` sets the allocation unit count; size it to fit the target
-device capacity):
+When `drives * lanes` exceeds `NIC_RX_queues`, reduce `--lanes` per drive
+or use `--bearer udp`. The UDP bearer operates on a single port `P` with
+`SO_REUSEPORT` cBPF steering and imposes no NIC queue ceiling.
+
+## Examples
+
+Format a PCIe 4.0 or 5.0 NVMe block device with 16 shards and 64 MiB units
+(`--units` sets the allocation unit count; size it to fit the target device
+capacity):
 
 ```sh
 snode-fsck format-extent /dev/nvme0n1p4 \
@@ -157,7 +154,8 @@ snode \
   --device-flush durable
 ```
 
-Launch on a consumer non-PLP NVMe drive with 2 ms group commit:
+Launch `snode` on a consumer non-PLP NVMe drive with a 2 ms group-commit
+window:
 
 ```sh
 snode \
@@ -170,7 +168,7 @@ snode \
   --durable-commit-ms 2
 ```
 
-Launch with `AF_XDP` (requires explicit `--port`, sufficient
+Launch `snode` with `AF_XDP` (requires an explicit `--port`, sufficient
 `RLIMIT_MEMLOCK`, and `lanes <= NIC_RX_queues`):
 
 ```sh
@@ -189,6 +187,18 @@ Verify a store offline before attaching or after an unclean shutdown:
 snode-fsck fsck /dev/nvme0n1p4
 ```
 
-See [perf.md](perf.md) for benchmark harnesses and recorded baselines, and
+## Notes
+
+On the PCIe 5.0 NVMe reference system (Ryzen 9800X3D with a Samsung 9100 PRO
+at `/dev/nvme0n1p4`, measured 2026-12-23), 4 pinned lanes reached
+`10.47 GB/s` on 64 KiB cold reads with CRC32 enabled, `878k-926k` 4 KiB cold
+read IOPS over UDP, and `2.75M` 4 KiB IOPS / `13.17 GB/s` in storage-only
+`diskio` measurements. [perf.md](perf.md) compares this snapshot with the
+earlier 2026-12-21 baseline (`9.98 GB/s`, `2.30M` 4 KiB IOPS, and
+`13.63 GB/s`).
+
+## See Also
+
+[perf.md](perf.md),
+[limits.md](limits.md),
 [../architecture/multi-lane-storage.md](../architecture/multi-lane-storage.md)
-for the underlying sharded extent and steering architecture.

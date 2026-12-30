@@ -4,31 +4,23 @@
 threads, sockets, or file handles; callers execute the returned byte-range
 descriptors asynchronously over `io_uring` (`diskio::BlockDevice`).
 
-## 1. When to use
+## Description
 
-- Storing per-shard chunk/extent metadata inside a fixed contiguous region on
-  disk (such as each shard in `diskio`'s `LaneExtentStore`).
-- Embedding a crash-safe B+Tree on a reactor lane without `redb`, RocksDB, or
-  blocking `pread`/`pwrite`/`fsync` syscalls.
+`morze-mdb` stores per-shard chunk and extent metadata inside a fixed
+contiguous region on disk, such as each shard in `diskio`'s `LaneExtentStore`.
+It returns `GetResult::NeedPage`, `WalFlush`, and `CowFlush` descriptors so
+that reactor lanes can batch writes and overlap I/O across fibers without
+blocking `pread`, `pwrite`, or `fsync` system calls or internal mutexes.
 
-## 2. Why This (and Not X)
+Appending 4 KiB-aligned `MDBW` delta frames limits per-commit write
+amplification, while periodic copy-on-write (CoW) checkpoints bound WAL replay
+time. `PageCache` wraps `morze_cache::S3FifoCache` so that metadata scans do
+not evict frequently accessed internal B+Tree nodes, while dirty pages remain
+pinned until flushed.
 
-- **Sans-IO CoW B+Tree + delta WAL vs `redb` / RocksDB on hot paths:** General
-  embedded databases hide blocking disk I/O and locks behind synchronous APIs,
-  breaking Morze's shared-nothing `io_uring` lane model. Returning
-  `GetResult::NeedPage`, `WalFlush`, and `CowFlush` lets lanes batch writes and
-  overlap I/O across fibers with zero hidden syscalls.
-- **Delta WAL + periodic CoW checkpoint vs full-tree CoW per write:** Writing
-  4 KiB-aligned `MDBW` delta frames keeps per-commit write amplification small,
-  while periodic CoW checkpoints bound recovery replay time.
-- **S3-FIFO `PageCache` vs LRU:** Uses `morze_cache::S3FifoCache` so metadata
-  scans do not evict hot internal B+Tree nodes, while dirty pages stay pinned.
+### Shard Region Layout `[0 .. region_len)`
 
-## 3. Two-phase WAL and CoW durability ordering
-
-### Shard region layout `[0 .. region_len)`
-
-All offsets are 4 KiB-aligned (`PAGE_SIZE = 4096`):
+All offsets are aligned to 4 KiB (`PAGE_SIZE = 4096`):
 
 | Range | Region | Magic |
 | --- | --- | --- |
@@ -37,38 +29,39 @@ All offsets are 4 KiB-aligned (`PAGE_SIZE = 4096`):
 | `wal_offset .. wal_offset + wal_len` | Delta WAL ring | `MDBW`, CRC32 |
 | `pages_offset .. region_len` | CoW B+Tree pages | `MZPG`, CRC32 |
 
-### Delta WAL flush
+### Delta WAL Flush
 
-1. `prepare_wal_flush_checked()` returns `WalFlushPrep::Ready(WalFlush)` (or
-   `Empty` / `Full` when a CoW checkpoint is required).
-2. After the caller durably writes the 4 KiB-aligned `MDBW` frame, call
-   `commit_wal_flush(seq)`. On write failure, call `abort_wal_flush(seq)` so
-   pending ops are restored for retry.
+1. `prepare_wal_flush_checked()` returns `WalFlushPrep::Ready(WalFlush)`, or
+   returns `Empty` or `Full` when a CoW checkpoint is required.
+2. After the caller durably writes the 4 KiB-aligned `MDBW` frame, it calls
+   `commit_wal_flush(seq)`. On write failure, it calls `abort_wal_flush(seq)` so
+   that pending operations are restored for retry.
 
-### CoW checkpoint flush and abort
+### CoW Checkpoint Flush and Abort
 
-1. `prepare_cow_flush()` allocates fresh free pages without touching any page
+1. `prepare_cow_flush()` allocates free pages without modifying any page
    referenced by the active manifest, snapshots dirty `mut_seq` values, and
    returns `CowFlush { page_writes, manifest_write, new_checkpoint_seq }`.
-2. **Strict ordering:** write and sync **every** entry in `page_writes` before
+2. The caller must write and synchronize every entry in `page_writes` before
    writing `manifest_write` to the inactive A/B manifest slot.
-3. Once both phases are durable, call `complete_cow_flush(new_checkpoint_seq)`
-   to flip `active_slot`, advance `manifest_gen` and `wal_checkpoint_seq`, mark
-   unmodified written pages clean, and reclaim `superseded_pages`. Pages
-   mutated after `prepare_cow_flush` remain dirty for the next checkpoint.
-4. On I/O failure before `manifest_write` lands, call `abort_cow_flush()` to
-   restore captured WAL ops and reclaim uncommitted allocations while leaving
-   the active on-disk manifest untouched.
+3. Once both phases are durable, the caller invokes
+   `complete_cow_flush(new_checkpoint_seq)` to flip `active_slot`, advance
+   `manifest_gen` and `wal_checkpoint_seq`, mark unmodified written pages
+   clean, and reclaim `superseded_pages`. Pages mutated after
+   `prepare_cow_flush` remain dirty for the next checkpoint.
+4. On an I/O failure before `manifest_write` lands, the caller invokes
+   `abort_cow_flush()` to restore captured WAL operations and reclaim
+   uncommitted allocations while leaving the active on-disk manifest untouched.
 
-### Crash recovery and formal model
+### Crash Recovery and Formal Model
 
-`Mdb::recover` checks both `MZMD` slots (magic, `FORMAT_VERSION`, CRC32), picks
-the newest valid slot by `manifest_gen`, and replays valid `MDBW` frames newer
-than `wal_checkpoint_seq`. `models/mdb.qnt` models `clientPut`, `flushWal`,
-`prepareCowFlush`, `completeCowFlush`, `abortCowFlush`, `crashMidCow`, and
-`recover` under `AllInvariants`.
+`Mdb::recover` checks both `MZMD` slots (magic, `FORMAT_VERSION`, and CRC32),
+selects the newest valid slot by `manifest_gen`, and replays valid `MDBW` frames
+newer than `wal_checkpoint_seq`. `models/mdb.qnt` models `clientPut`,
+`flushWal`, `prepareCowFlush`, `completeCowFlush`, `abortCowFlush`,
+`crashMidCow`, and `recover` under `AllInvariants`.
 
-## 4. Minimal Rust example
+## Examples
 
 ```rust
 use morze_mdb::{GetResult, Mdb, ShardLayout, WalFlushPrep};
@@ -87,24 +80,29 @@ if let WalFlushPrep::Ready(wal) = db.prepare_wal_flush_checked() {
 
 // Step 2: checkpoint dirty pages, then flip the inactive manifest slot.
 if let Some(cow) = db.prepare_cow_flush()? {
-    // Caller writes & syncs all `cow.page_writes`, THEN writes & syncs `cow.manifest_write`.
+    // Caller writes and syncs all `cow.page_writes`, then writes and syncs `cow.manifest_write`.
     db.complete_cow_flush(cow.new_checkpoint_seq);
 }
 # Ok::<(), std::io::Error>(())
 ```
 
-## 5. Key invariants & limits
+## Notes
 
 - **Fixed geometry:** `PAGE_SIZE = 4096`, `FORMAT_VERSION = 1`,
-  `EMPTY_PAGE = u32::MAX`, `PAGE_HEADER_LEN = 24`, `WAL_HEADER_LEN = 24`.
-- **Key and entry limits:** `MAX_KEY_LEN = 512` bytes,
+  `EMPTY_PAGE = u32::MAX`, `PAGE_HEADER_LEN = 24`, and `WAL_HEADER_LEN = 24`.
+- **Key and entry limits:** `MAX_KEY_LEN = 512` bytes and
   `MAX_LEAF_ENTRY_BYTES = (PAGE_SIZE - PAGE_HEADER_LEN) / 2`.
-- **Safe rollback on split errors:** `PageCache::restore_entry` restores exact
-  prior `CacheEntry` state (including `mut_seq` and dirty flag) when a
-  multi-page split fails (e.g., `StorageFull`).
+- **Rollback on split errors:** `PageCache::restore_entry` restores the exact
+  prior `CacheEntry` state (including `mut_seq` and the dirty flag) when a
+  multi-page split fails (for example, `StorageFull`).
 - **Page reuse exclusion:** The 64-bit word-parallel `BitSet` allocator skips
   `committed_pages`, `pending_pages`, `uncommitted_pages`, and cached pages
   until after a durable manifest flip.
 - **WAL ring full:** When `prepare_wal_flush_checked()` returns
   `WalFlushPrep::Full`, callers must complete a CoW checkpoint before emitting
-  more WAL frames.
+  additional WAL frames.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [cache.md](cache.md),
+[diskio.md](diskio.md), [log.md](log.md)

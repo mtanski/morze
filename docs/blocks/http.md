@@ -1,59 +1,53 @@
 # HTTP, TLS, and Off-Lane Runtime (`morze-http`)
 
-`blocks/http` provides three building blocks that keep HTTP/1.1 parsing,
-`rustls` TLS/mTLS, and background async servers completely isolated from
-data-plane `io_uring` reactor lanes.
+`blocks/http` provides HTTP/1.1 parsing and serialization, `rustls` TLS and
+mutual TLS (backed by `ring` in both Cargo and Bazel), and a dedicated async
+runtime isolated from data-plane `io_uring` reactor lanes.
 
-## 1. When to use
+## Description
 
-- Parsing or serializing HTTP/1.1 heads and streaming bodies without tying to a
-  socket or async runtime (`blocks/http/src/lib.rs`).
-- Terminating TLS or mTLS via `rustls` + `ring` inside `HttpServer` or
-  `MetricsServer` (`blocks/http/src/tls.rs`).
-- Hosting observability endpoints (`/metrics`, `/readyz`, `/debug/*`) or
-  future cold-path async tasks on a dedicated `OffLaneRuntime` thread
-  (`blocks/http/src/runtime.rs`, `blocks/http/src/server.rs`).
+`morze-http` separates protocol parsing from socket I/O and execution. The
+sans-IO codec parses and serializes HTTP/1.1 heads and streaming bodies without
+depending on sockets or `tokio`, allowing direct unit and fuzz testing.
+Observability endpoints (`/metrics`, `/readyz`, and `/debug/*`), PEM loading,
+and TLS handshakes execute on a dedicated `OffLaneRuntime` thread so that their
+CPU and allocation jitter does not run on single-threaded `io_uring` reactor
+lanes.
 
-## 2. Why This (and Not X)
+### Sans-IO HTTP/1.1 Codec
 
-- **Off-lane `tokio` + `rustls` vs running HTTP/TLS on reactor lanes:** HTTP
-  scrapes, PEM loading, TLS handshakes, and connection spikes have unbounded
-  CPU/allocation jitter. Keeping them on a dedicated `OffLaneRuntime` thread
-  keeps reactor lanes purely single-threaded and deterministic on `io_uring`.
-- **`rustls` + `ring` vs hand-rolling TLS:** Protocol cryptography, record
-  framing, and certificate validation are security-critical and already battle
-  tested in `rustls`. We use `ring` unconditionally in both Cargo and Bazel.
-- **Sans-IO HTTP/TLS codecs vs coupling to a framework:** Separating parsing
-  and framing from sockets allows deterministic unit/fuzz testing and reuse
-  outside `tokio`.
+`blocks/http/src/lib.rs` builds on `httparse` with incremental scanning
+(`parse_request_head_from` and `parse_response_head_from`) to avoid O(n^2)
+re-scans on partial reads. It rejects conflicting `Content-Length` headers,
+simultaneous `Content-Length` and `Transfer-Encoding` headers, unsupported
+transfer encodings, and invalid control bytes with `HttpError`.
 
-## 3. Core concepts
+Streaming body decoders are provided by `ContentLengthDecoder` and
+`ChunkedDecoder`. Utility and serialization helpers include
+`ByteRange::resolve(total_len)`, `query_param`, `write_request_head`,
+`write_response_head`, `write_response`, `write_206_response`, `write_chunk`,
+`write_chunk_end`, and `write_100_continue`.
 
-- **Sans-IO HTTP/1.1 codec (`blocks/http/src/lib.rs`)**:
-  - Built on `httparse` with incremental scanning (`parse_request_head_from`,
-    `parse_response_head_from`) to avoid O(n^2) re-scans on partial reads.
-  - Rejects conflicting `Content-Length`, `Content-Length` + `Transfer-Encoding`,
-    unsupported transfer encodings, and invalid control bytes with `HttpError`.
-  - Streaming decoders: `ContentLengthDecoder` and `ChunkedDecoder`.
-  - Helpers: `ByteRange::resolve(total_len)`, `query_param`, and validated
-    writers (`write_request_head`, `write_response_head`, `write_response`,
-    `write_206_response`, `write_chunk`, `write_chunk_end`,
-    `write_100_continue`).
-- **TLS / mTLS (`blocks/http/src/tls.rs`)**:
-  - Config builders: `build_server_config_pem`, `build_server_config_pem_files`,
-    `build_client_config_pem`, plus DER equivalents.
-  - Passing client CA certs enables mutual TLS (`WebPkiClientVerifier`).
-- **Off-lane runtime and server (`runtime.rs`, `server.rs`)**:
-  - `OffLaneRuntime` spawns a background `tokio` thread
-    (`morze-offlane-tokio` by default) and exposes `handle()` / `spawn()` so
-    daemons can share one runtime across multiple services.
-  - `HttpServer` binds `tokio::net::TcpListener`, accepts optional
-    `HttpServerConfig::tls_config` (`tokio_rustls::TlsAcceptor`) and shared
-    `runtime: Option<Handle>`, bounds concurrency with a semaphore (`max_conns`,
-    returning `503` on overload), shuts down immediately via a `watch` channel,
-    tracks `accept_errors: Arc<AtomicU64>`, and enforces read/write deadlines.
+### TLS and Mutual TLS
 
-## 4. Minimal Rust example
+`blocks/http/src/tls.rs` exposes `build_server_config_pem`,
+`build_server_config_pem_files`, `build_client_config_pem`, and their DER
+equivalents. Supplying client CA certificates enables mutual TLS via
+`WebPkiClientVerifier`.
+
+### Off-Lane Runtime and Server
+
+`OffLaneRuntime` (`blocks/http/src/runtime.rs`) spawns a background `tokio`
+thread (named `morze-offlane-tokio` by default) and exposes `handle()` and
+`spawn()` so that daemons can share a single runtime across multiple services.
+
+`HttpServer` (`blocks/http/src/server.rs`) binds a `tokio::net::TcpListener`,
+accepts optional `HttpServerConfig::tls_config` (`tokio_rustls::TlsAcceptor`)
+and a shared `runtime: Option<Handle>`, bounds concurrency with a semaphore
+(`max_conns`), shuts down via a `watch` channel, records
+`accept_errors: Arc<AtomicU64>`, and enforces read and write deadlines.
+
+## Examples
 
 ```rust
 use std::net::SocketAddr;
@@ -83,17 +77,22 @@ rt.shutdown();
 # Ok::<(), std::io::Error>(())
 ```
 
-## 5. Key invariants & limits
+## Notes
 
-- **Lane isolation:** `OffLaneRuntime::start`/`shutdown`,
-  `HttpServer::start`/`shutdown`, and `build_server_config_pem_files` call
-  `reactor::assert_not_in_reactor_lane`.
-- **HTTP bounds:** `MAX_HEADER_BYTES = 16 KiB`, `MAX_HEADERS = 64`,
+- **Lane isolation:** `OffLaneRuntime::start`, `OffLaneRuntime::shutdown`,
+  `HttpServer::start`, `HttpServer::shutdown`, and
+  `build_server_config_pem_files` call `reactor::assert_not_in_reactor_lane`.
+- **HTTP bounds:** `MAX_HEADER_BYTES = 16 KiB`, `MAX_HEADERS = 64`, and
   `MAX_CHUNK_LINE_BYTES = 128`. `HttpServer` validates `Content-Length` against
-  `max_request_bytes` before allocating or sending `100 Continue`.
-- **TLS bounds:** `MAX_PEM_BYTES = 256 KiB`, `MAX_PEM_CERTS = 64`.
+  `max_request_bytes` before allocating body buffers or sending `100 Continue`.
+- **TLS bounds:** `MAX_PEM_BYTES = 256 KiB` and `MAX_PEM_CERTS = 64`.
 - **No-body status codes:** `1xx`, `204`, and `304` responses omit
-  `Content-Length` and `Transfer-Encoding` per RFC 9110.
-- **Overload shedding:** when `max_conns` is saturated, a small bounded
-  overload semaphore sends `503 Service Unavailable` and closes the socket
-  without starving active requests.
+  `Content-Length` and `Transfer-Encoding` in accordance with RFC 9110.
+- **Overload shedding:** When `max_conns` is saturated, a bounded overload
+  semaphore returns `503 Service Unavailable` and closes the socket without
+  starving active requests.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [auth.md](auth.md),
+[logging.md](logging.md)

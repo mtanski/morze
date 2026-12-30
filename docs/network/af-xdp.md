@@ -1,23 +1,21 @@
-# AF_XDP Bearer Design
+# AF_XDP Bearer
 
-Kernel UDP sockets still cross the network stack on every packet.
-`AF_XDP` bypasses the kernel socket path using lockless UMEM rings so
-`shinkansen` can achieve lower CPU cost per packet behind its existing
-`Bearer` and `laneio::Source` traits.
+Kernel UDP sockets traverse the network stack on every packet. `AF_XDP`
+bypasses the kernel socket path using lockless UMEM rings, reducing per-packet
+CPU cost behind `shinkansen`'s existing `Bearer` and `laneio::Source` traits.
 
 ## 1. Implementing `Bearer` and `laneio::Source`
 
 ### `shinkansen::bearer::Bearer`
 
-`AfXdpBearer` implements `Bearer` with `type Peer = SocketAddr`.
-On TX, it resolves the peer IP to a next-hop Ethernet MAC address
-using `NeighborResolver`: cold `/proc/net/arp` seeding happens once at
-bind time via `NeighborResolver::seed_from_proc_arp` (guarded by
-`reactor_core::assert_not_in_reactor_lane`), while
-`NeighborResolver::resolve` on lane threads is pure in-memory and
-performs zero I/O.
+`AfXdpBearer` implements `Bearer` with `type Peer = SocketAddr`. On TX, it
+resolves the peer IP address to a next-hop Ethernet MAC address using
+`NeighborResolver`. Cold `/proc/net/arp` seeding runs once at bind time via
+`NeighborResolver::seed_from_proc_arp` (guarded by
+`reactor_core::assert_not_in_reactor_lane`); `NeighborResolver::resolve` on
+lane threads runs purely in memory and performs no I/O.
 
-- **`capabilities(&self) -> Capabilities`**:
+- **`capabilities(&self) -> Capabilities`:**
 
 ```rust
 Capabilities {
@@ -28,54 +26,49 @@ Capabilities {
 }
 ```
 
-- **TX methods**:
-  - `send`: writes L2/L3/L4 headers into UMEM headroom, copies `bytes`,
-    pushes a TX descriptor, and kicks `sendto` if `XDP_RING_NEED_WAKEUP`
-    is set.
-  - `send_batch`: populates up to N TX descriptors and issues one kick
-    (or defers when `self.defer_submit` is true).
-  - `send_gather`: builds one contiguous frame per packet. See
-    Section 2 for headroom layout.
-  - `send_gathers`: submits contiguous frames with a single tail bump
-    and kick.
-  - `submit_tx`: publishes the TX producer index and conditionally
-    wakes the kernel.
-  - `deferred_submit`: toggles `self.defer_submit`.
+- **TX methods:**
+  - `send` writes L2/L3/L4 headers into UMEM headroom, copies `bytes`, pushes a
+    TX descriptor, and kicks `sendto` if `XDP_RING_NEED_WAKEUP` is set.
+  - `send_batch` populates up to N TX descriptors and issues one kick (or
+    defers when `self.defer_submit` is true).
+  - `send_gather` builds one contiguous frame per packet. See Section 2 for
+    the headroom layout.
+  - `send_gathers` submits contiguous frames with a single tail bump and kick.
+  - `submit_tx` publishes the TX producer index and conditionally wakes the
+    kernel.
+  - `deferred_submit` toggles `self.defer_submit`.
 
-- **RX methods**:
-  - `arm_receive_on_owner`: populates the Fill Ring (`fq`) with free
-    UMEM frame addresses on the owning lane thread.
-  - `poll_recv`: fallback copy out of a UMEM frame.
-  - `poll_recv_owned`: dequeues from the RX ring (`rq`), parses
-    L2/L3/L4, checks the UDP destination port (and checksum when
-    enabled), and wraps the slice in `OwnedRecv::new_at(buf,
-    payload_start)` without copying.
-  - `recycle_owned`: returns the UMEM frame address to the local free
-    list or Fill Ring.
-  - `frame_recycle_queue`: returns `Some(Arc::clone(&self.drop_queue))`,
-    a lock-free indexed `RecycleQueue` for cross-thread
-    `Bytes::from_owner` drops, with no mutex on `OwnedRecv::drop` or
-    lane drains.
+- **RX methods:**
+  - `arm_receive_on_owner` populates the Fill Ring (`fq`) with free UMEM frame
+    addresses on the owning lane thread.
+  - `poll_recv` performs a fallback copy out of a UMEM frame.
+  - `poll_recv_owned` dequeues from the RX ring (`rq`), parses L2/L3/L4,
+    checks the UDP destination port (and checksum when enabled), and wraps the
+    slice in `OwnedRecv::new_at(buf, payload_start)` without copying.
+  - `recycle_owned` returns the UMEM frame address to the local free list or
+    Fill Ring.
+  - `frame_recycle_queue` returns `Some(Arc::clone(&self.drop_queue))`, a
+    lock-free indexed `RecycleQueue` for cross-thread `Bytes::from_owner`
+    drops, with no mutex on `OwnedRecv::drop` or lane drains.
 
-- **Ring integration and idle wake**:
-  - `shared_ring`: returns `Some(Arc::clone(&self.ring))` so
+- **Ring integration and idle wakeup:**
+  - `shared_ring` returns `Some(Arc::clone(&self.ring))` so
     `diskio::BlockDevice` shares the lane ring.
-  - `wait_for_completion`: waits on the lane's `io_uring` ring with a
-    `POLL_ADD` SQE on the AF_XDP socket fd alongside `diskio` SQEs.
-    One `io_uring_enter` wakes on either network or NVMe completions.
-  - `reap_foreign`: reaps the lane's `io_uring` CQ to park
-    `DOMAIN_DEVICE` completions during quiesce and shutdown.
+  - `wait_for_completion` waits on the lane's `io_uring` ring with a
+    `POLL_ADD` SQE on the AF_XDP socket file descriptor alongside `diskio`
+    SQEs. One `io_uring_enter` call wakes on either network or NVMe
+    completions.
+  - `reap_foreign` reaps the lane's `io_uring` CQ to park `DOMAIN_DEVICE`
+    completions during quiesce and shutdown.
 
-- **Accounting and diagnostics**: implements `sent_packets`,
+- **Accounting and diagnostics:** implements `sent_packets`,
   `received_packets`, `tx_failed`, `ring_buffers`, `rx_errors`,
-  `slot_rejections`, `recv_queue_bytes`, `recv_fill_permille`, and
-  `metrics`. `gso_stats` defaults to zeros and `rearm_failures` to
-  `(0, 0)`.
+  `slot_rejections`, `recv_queue_bytes`, `recv_fill_permille`, and `metrics`.
+  `gso_stats` defaults to zeros and `rearm_failures` returns `(0, 0)`.
 
 ### `laneio::Source`
 
-`AfXdpBearer` registers poll SQEs under `laneio::DOMAIN_NETWORK`
-(`0x4E53`):
+`AfXdpBearer` registers poll SQEs under `laneio::DOMAIN_NETWORK` (`0x4E53`):
 
 | Method | Behavior |
 | --- | --- |
@@ -87,7 +80,7 @@ Capabilities {
 | `has_queued` | `self.ring.queued_of(DOMAIN_NETWORK) > 0 \|\| self.has_work()` |
 
 Network `laneio::Budget` shrinks to `sq = 1` and `cq = 2`. XSK RX/TX
-descriptors live in the lockless UMEM rings rather than the `io_uring`
+descriptors reside in the lockless UMEM rings rather than the `io_uring`
 SQ/CQ.
 
 ## 2. UMEM Frame Layout, Headroom, and Alignment
@@ -107,8 +100,8 @@ SQ/CQ.
 
 Total bytes before payload:
 
-- **Reply frame**: 106 B (IPv4) / 126 B (IPv6).
-- **Request frame**: 159 B (IPv4) / 179 B (IPv6).
+- **Reply frame:** 106 B (IPv4) or 126 B (IPv6).
+- **Request frame:** 159 B (IPv4) or 179 B (IPv6).
 
 ### UMEM and 4-ring layout
 
@@ -131,7 +124,7 @@ Total bytes before payload:
   |              XDP redirect -> BPF_MAP_TYPE_XSKMAP                |
   +-----------------------------------------------------------------+
 
-U = userspace (AfXdpBearer)     K = kernel / NIC driver
+U = user space (AfXdpBearer)     K = kernel / NIC driver
 Note: io_uring SQ/CQ carries only POLL_ADD on the AF_XDP fd
       (Budget: sq = 1, cq = 2) alongside diskio SQEs.
 
@@ -145,38 +138,39 @@ Single UMEM chunk (TX/RX headroom layout):
 
 ### UMEM chunk and headroom
 
-- **MTU 1500**: 4096 B chunk (`256 B` `XDP_PACKET_HEADROOM` + `1514 B`
-  max frame).
-- **MTU 9000**: 16384 B chunk with `XDP_UMEM_UNALIGNED_CHUNK_FLAG` (or
+- **MTU 1500:** 4096 B chunk (`256 B` `XDP_PACKET_HEADROOM` + `1514 B` max
+  frame).
+- **MTU 9000:** 16384 B chunk with `XDP_UMEM_UNALIGNED_CHUNK_FLAG` (or
   multi-buffer XDP where supported).
-- Reserve `XSK_TX_HEADROOM = 128 B` (covers IPv6 `62 B` + Shinkansen
+- Reserve `XSK_TX_HEADROOM = 128 B` (covers IPv6 `62 B` plus Shinkansen
   headers `64 B`) or `256 B` (matching `XDP_PACKET_HEADROOM`).
-- Pool `HEADROOM` in `shinkansen/src/transport/pool.rs` must be at
-  least `128 B` so `AfXdpBearer` can stamp L2/L3/L4 headers directly
-  ahead of Shinkansen headers with zero TX copies.
-- Non-UMEM `bytes::Bytes` passed to `send_gather` fall back to a
-  single copy into a free UMEM TX chunk.
+- Pool `HEADROOM` in `shinkansen/src/transport/pool.rs` must be at least
+  `128 B` so `AfXdpBearer` can write L2/L3/L4 headers directly ahead of
+  Shinkansen headers without TX copies.
+- Non-UMEM `bytes::Bytes` values passed to `send_gather` fall back to a single
+  copy into a free UMEM TX chunk.
 
 ### Storage interaction
 
-On-disk data segments in `diskio/` are 4096 B-aligned `O_DIRECT`
-extents. Because network payloads arrive at 106 B or 159 B offsets
-inside MTU-sized frames, multi-frame RX payloads still reassemble into
-4096 B-aligned buffers before hitting disk.
+On-disk data segments in `diskio/` are 4096 B-aligned `O_DIRECT` extents.
+Because network payloads arrive at 106 B or 159 B offsets inside MTU-sized
+frames, multi-frame RX payloads still reassemble into 4096 B-aligned buffers
+before hitting disk.
 
 ## 3. Capability Probe, Memlock, Kernel/veth, and Checksums
 
 ### Bind-time capability probe (`AfXdpBearer::bind_for_path`)
 
-Return a typed error so the caller can log and fall back to `BatchIoUring`:
+`AfXdpBearer::bind_for_path` returns a typed error so the caller can log the
+failure and fall back to `BatchIoUring`:
 
 1. Call `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` to check
-   `CONFIG_XDP_SOCKETS` and `CAP_NET_RAW` / `CAP_NET_ADMIN` / `CAP_BPF`.
-2. Bind `sockaddr_xdp { sxdp_family: AF_XDP, sxdp_ifindex,
-   sxdp_queue_id, sxdp_flags }`. Try `XDP_ZEROCOPY` first, then fall
-   back to `XDP_COPY`. Probe `XDP_USE_NEED_WAKEUP`.
-3. Attach a minimal XDP redirect program (UDP destination port ->
-   `BPF_MAP_TYPE_XSKMAP`). Detach on `Drop`.
+   `CONFIG_XDP_SOCKETS` and `CAP_NET_RAW`, `CAP_NET_ADMIN`, or `CAP_BPF`.
+2. Bind `sockaddr_xdp { sxdp_family: AF_XDP, sxdp_ifindex, sxdp_queue_id,
+   sxdp_flags }`. Attempt `XDP_ZEROCOPY` first, then fall back to `XDP_COPY`.
+   Probe `XDP_USE_NEED_WAKEUP`.
+3. Attach a minimal XDP redirect program mapping the UDP destination port to
+   `BPF_MAP_TYPE_XSKMAP`. Detach the program on `Drop`.
 
 ### `RLIMIT_MEMLOCK`
 
@@ -185,37 +179,33 @@ Return a typed error so the caller can log and fall back to `BatchIoUring`:
 - 4096 x 4 KiB chunks: 16 MiB.
 - 4096 x 16 KiB chunks: 64 MiB.
 
-Raise `RLIMIT_MEMLOCK` to `RLIM_INFINITY` (or at least
-`umem_bytes + 16 MiB`) at startup, or return an error naming
-`RLIMIT_MEMLOCK`.
+Raise `RLIMIT_MEMLOCK` to `RLIM_INFINITY` (or at least `umem_bytes + 16 MiB`)
+at startup, or return an error naming `RLIMIT_MEMLOCK`.
 
 ### Kernel and veth considerations
 
-- **veth pairs**: support AF_XDP in `XDP_COPY` mode for CI and
-  integration tests. Some kernels require a dummy `XDP_PASS` program
-  on the peer end.
-- **Jumbo MTU (9000)**: requires `XDP_UMEM_UNALIGNED_CHUNK_FLAG`.
-- **Multi-lane RSS**: bind each lane to a distinct `sxdp_queue_id`.
+- **veth pairs:** support AF_XDP in `XDP_COPY` mode for CI and integration
+  tests. Some kernels require a dummy `XDP_PASS` program on the peer end.
+- **Jumbo MTU (9000):** requires `XDP_UMEM_UNALIGNED_CHUNK_FLAG`.
+- **Multi-lane RSS:** bind each lane to a distinct `sxdp_queue_id`.
 
 ### Multi-lane 1:1 queue steering
 
-Linux `xsk_rcv_check()` requires `xsk->queue_id == ctx->rx_queue_index`,
-so XDP cannot redirect a packet across RX queues. To keep independent
-UMEMs, zero shared rings, zero cross-lane handoff, and full
-`XDP_ZEROCOPY`, use 1:1 `queue i <-> lane i` with port-per-lane
-(`dst_port = P + i`):
+Linux `xsk_rcv_check()` requires `xsk->queue_id == ctx->rx_queue_index`, so
+XDP cannot redirect a packet across RX queues. To keep independent UMEMs, no
+shared rings, no cross-lane handoff, and full `XDP_ZEROCOPY`, use 1:1
+`queue i <-> lane i` with one port per lane (`dst_port = P + i`):
 
-- **XDP eBPF**: match `P <= dst_port < P + K` and redirect via
+- **XDP eBPF:** match `P <= dst_port < P + K` and redirect via
   `XSKMAP[ctx->rx_queue_index]`.
-- **Real NICs**: program hardware flow-director rules:
+- **Real NICs:** program hardware flow-director rules with
   `ethtool -N <nic> flow-type udp4 dst-port <P+i> action <i>`.
-- **veth testbench**: configure `K` queues with `ethtool -L` and steer
-  on the peer veth with `tc` egress via `scripts/setup-veth-afxdp.sh`:
+- **veth testbench:** configure `K` queues with `ethtool -L` and steer on the
+  peer veth with `tc` egress via `scripts/setup-veth-afxdp.sh`:
   `tc filter add dev <peer> egress protocol ip flower ip_proto udp dst_port <P+i> action skbedit queue_mapping <i>`.
-- **Multi-drive host limits**: Linux allows one XDP program per NIC
-  (use one multi-drive process per host or a pinned shared
-  `XSKMAP` / SR-IOV VF per drive) and caps `total_lanes_per_NIC <=
-  NIC_RX_queues`.
+- **Multi-drive host limits:** Linux allows one XDP program per NIC (use one
+  multi-drive process per host or a pinned shared `XSKMAP` / SR-IOV VF per
+  drive) and caps `total_lanes_per_NIC <= NIC_RX_queues`.
 
 ### Software checksums
 
@@ -223,34 +213,38 @@ AF_XDP bypasses kernel checksum offload unless the driver supports
 `XDP_TX_METADATA`:
 
 - Implement the 20 B IPv4 header checksum and software UDP checksum.
-- Keep IPv4 UDP checksum configurable (RFC 768 allows zero when
-  Shinkansen end-to-end CRC32C covers the frame).
-- Keep IPv6 UDP checksum always enabled (required by RFC 8200).
+- Keep the IPv4 UDP checksum configurable (RFC 768 allows zero when Shinkansen
+  end-to-end CRC32C covers the frame).
+- Keep the IPv6 UDP checksum always enabled (required by RFC 8200).
 
 ## 4. Implementation and Verification Plan
 
-1. **Headroom and bearer selection**: raise pool `HEADROOM` to 128 B
-   and wire bearer selection (`--bearer udp|afxdp`) in the host binary.
-2. **Packet headers (`shinkansen/src/bearer/xdp_pkt.rs`)**: pure-Rust
-   L2, IPv4/IPv6, and UDP encode/decode with checksums and unit tests.
-3. **UMEM and rings (`shinkansen/src/bearer/af_xdp.rs`)**: page-aligned
-   `mmap` UMEM, Fill/Completion/RX/TX rings with `Acquire`/`Release`
-   ordering, `XDP_UMEM_REG`, `XDP_RING_NEED_WAKEUP`, bind probe, and
-   XSKMAP attach/detach.
-4. **Trait wiring**: implement `Bearer` and `laneio::Source` for
-   `AfXdpBearer`, wire `OwnedRecv::new_at`, `drop_queue`,
-   `shared_ring()`, `POLL_ADD` wake, and memlock setup.
+1. **Headroom and bearer selection:** raise pool `HEADROOM` to 128 B and wire
+   bearer selection (`--bearer udp|afxdp`) in the host binary.
+2. **Packet headers (`shinkansen/src/bearer/xdp_pkt.rs`):** pure-Rust L2,
+   IPv4/IPv6, and UDP encode and decode routines with checksums and unit tests.
+3. **UMEM and rings (`shinkansen/src/bearer/af_xdp.rs`):** page-aligned `mmap`
+   UMEM, Fill/Completion/RX/TX rings with `Acquire`/`Release` ordering,
+   `XDP_UMEM_REG`, `XDP_RING_NEED_WAKEUP`, bind probe, and XSKMAP
+   attach/detach.
+4. **Trait wiring:** implement `Bearer` and `laneio::Source` for
+   `AfXdpBearer`, wire `OwnedRecv::new_at`, `drop_queue`, `shared_ring()`,
+   `POLL_ADD` wakeup, and memlock setup.
 
 ### Verification
 
-- **Unit tests**: `xdp_pkt` round-trip,
-  checksum, and malformed-packet tests; UMEM ring wraparound and
-  `slot_rejections() == (0, 0, 0)`; clean probe error when
-  unprivileged or unsupported.
-- **Integration tests (veth, `XDP_COPY`)**: small RPCs, 1 MiB
-  streamed PUT/GET, loss recovery, and `diskio` co-tenancy on the
-  shared `laneio::Ring`.
-- **Benchmarks vs `BatchIoUring`**: memory backend first, then cold
-  read store. Compare 1x1 latency, 16x16 / 64x16 throughput,
-  `srv_cpu_us_per_op`, `io_uring_enter` rate, MTU 1500 and 9000, and
-  IPv4 checksum on vs off.
+- **Unit tests:** `xdp_pkt` round-trip, checksum, and malformed-packet tests;
+  UMEM ring wraparound and `slot_rejections() == (0, 0, 0)`; typed probe error
+  when unprivileged or unsupported.
+- **Integration tests (veth, `XDP_COPY`):** small RPCs, 1 MiB streamed PUT and
+  GET, loss recovery, and `diskio` co-tenancy on the shared `laneio::Ring`.
+- **Benchmarks against `BatchIoUring`:** memory backend first, then cold read
+  store. Compare 1x1 latency, 16x16 and 64x16 throughput, `srv_cpu_us_per_op`,
+  `io_uring_enter` rate, MTU 1500 and 9000, and IPv4 checksum enabled versus
+  disabled.
+
+## See Also
+
+- [design.md](design.md)
+- [protocol.md](protocol.md)
+- [rdma.md](rdma.md)

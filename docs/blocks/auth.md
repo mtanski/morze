@@ -1,66 +1,65 @@
 # Authentication and Authorization (`morze-auth`)
 
-`blocks/auth` provides zero-dependency, lane-safe authentication and
-authorization primitives. Its hot-path contract is simple: verify credentials
-once at session setup, cache a `Copy` capability bitmask, and enforce per-op
-checks with integer comparisons only.
+`blocks/auth` provides lane-safe authentication and authorization primitives
+with no external crate dependencies. Credentials are verified once during
+session establishment, and the resulting `Copy` capability bitmask reduces
+per-operation checks to integer comparisons.
 
-## 1. When to use
+## Description
 
-- Authenticating client connections during handshake (`shinkansen`
-  `Frame::Hello`) or connection admission.
-- Enforcing tenant isolation and role/ACL checks without heap allocations or
-  locks on reactor lanes.
-- Running credential-free local dev and benchmarks via `AllowAllAuth`.
+`morze-auth` separates cold-path credential verification from hot-path
+capability checks. Callers authenticate client connections during the handshake
+(`shinkansen` `Frame::Hello`) or connection admission, enforce tenant isolation
+and role or ACL rules without heap allocations or locks on reactor lanes, and
+can select `AllowAllAuth` for credential-free local development and benchmarks.
 
-Do **not** call `Authenticator::authenticate` or `Authorizer::authorize` on
-every RPC on a data-plane lane hot path.
+Callers must not invoke `Authenticator::authenticate` or
+`Authorizer::authorize` on every RPC in a data-plane lane hot path. Performing
+authentication once per session avoids allocating `Principal` or `Resource`
+strings and avoids running cryptographic verification on each operation.
 
-## 2. Why This (and Not X)
+### Traits
 
-- **Session-level `Frame::Hello` + `Copy` bitmask vs per-RPC signed envelopes /
-  per-op JWT checks:** Per-op signatures, base64 parsing, or string matching
-  burn CPU and allocate `Principal`/`Resource` strings on every microsecond-scale
-  storage RPC. Authenticating once at handshake and caching an
-  `AuthenticatedSession` reduces per-op enforcement to a bitmask test, an expiry
-  check, and a 128-bit tenant-hash compare.
-- **Zero dependencies vs heavyweight auth crates:** `blocks/auth/Cargo.toml` has
-  no external dependencies, keeping compile times low and auditing trivial.
-- **Constant-iteration fixed-window comparison vs early-exit byte compare:**
-  `StaticTokenAuth` pads tokens to `MAX_STATIC_TOKEN_LEN` (256 bytes) and scans
-  every entry using branchless selection so token length and mismatch position
-  do not leak through early exits.
+`blocks/auth/src/lib.rs` defines two core traits:
 
-## 3. Core concepts
+- `Authenticator` maps `(credential: &[u8], now_ms: u64)` to a `Principal`.
+- `Authorizer` checks `(principal, action, resource, now_ms)`. Implementations
+  should override `authorize_tenant_wide` whenever namespace-scoped or
+  name-scoped rules must not be promoted into a session-wide capability
+  bitmask.
 
-- **Traits (`blocks/auth/src/lib.rs`)**:
-  - `Authenticator`: maps `(credential: &[u8], now_ms: u64)` to a `Principal`.
-  - `Authorizer`: checks `(principal, action, resource, now_ms)`. Override
-    `authorize_tenant_wide` when namespace- or name-scoped rules must not be
-    promoted into a session-wide bitmask.
-- **Built-in implementations**:
-  - `StaticTokenAuth`: in-memory bearer token table with fixed 256-byte
-    constant-iteration comparison (`ct_eq_fixed_256`). Rejects empty tokens,
-    tokens longer than `MAX_STATIC_TOKEN_LEN`, and duplicates.
-  - `PolicyAclAuthorizer`: enforces expiry, strict tenant matching (rejects
-    empty and `"*"` wildcard tenants), built-in roles (`admin`, `ddl`,
-    `writer`/`rw`, `reader`/`ro`), and optional `AclRule`s.
-  - `AllowAllAuth`: permissive implementation for dev and benchmarks; the only
-    built-in authorizer returning `true` from `allows_all_tenants()`.
-- **Session capability token**:
-  - `ConnectionAuthMiddleware::authenticate_session` runs auth once and returns
-    `AuthenticatedSession { action_mask, tenant_hash, allow_any_tenant,
-    expires_at_ms }`.
-  - `AuthenticatedSession` is `Copy`; `allows(action, expected_tenant_hash,
-    now_ms)` checks expiry, tenant hash (via per-process keyed SipHash from
-    `hash_tenant_id`), and `action_mask` in O(1).
-- **Wire integration (`shinkansen/src/client/session/handshake.rs`)**:
-  When a session has an `auth_token` configured, `handle_hello` checks the
-  token carried in `Frame::Hello` with `ct_eq` once per handshake and increments
-  `hello_auth_rejected` on mismatch. Subsequent `FRAME_TYPE_DATA` traffic pays
-  zero per-op token parsing.
+### Built-in Implementations
 
-## 4. Minimal Rust example
+- `StaticTokenAuth` stores an in-memory bearer token table. It pads tokens to
+  `MAX_STATIC_TOKEN_LEN` (256 bytes) and scans every entry using branchless
+  selection (`ct_eq_fixed_256`) so that neither token length nor mismatch
+  position leaks through early exits. It rejects empty tokens, tokens longer
+  than `MAX_STATIC_TOKEN_LEN`, and duplicate tokens.
+- `PolicyAclAuthorizer` enforces expiration, strict tenant matching (rejecting
+  empty and `"*"` wildcard tenants), the built-in roles (`admin`, `ddl`,
+  `writer`/`rw`, `reader`/`ro`), and optional `AclRule` entries.
+- `AllowAllAuth` is a permissive implementation intended for development and
+  benchmarks. It is the only built-in authorizer that returns `true` from
+  `allows_all_tenants()`.
+
+### Session Capability Token
+
+`ConnectionAuthMiddleware::authenticate_session` runs authentication once and
+returns an `AuthenticatedSession` containing `action_mask`, `tenant_hash`,
+`allow_any_tenant`, and `expires_at_ms`. `AuthenticatedSession` implements
+`Copy`. Calling `allows(action, expected_tenant_hash, now_ms)` checks
+expiration, compares the tenant hash (computed by `hash_tenant_id` using
+per-process keyed SipHash), and tests `action_mask` in O(1) time.
+
+### Wire Integration
+
+In `shinkansen/src/client/session/handshake.rs`, when a session has an
+`auth_token` configured, `handle_hello` checks the token carried in
+`Frame::Hello` with `ct_eq` once per handshake and increments
+`hello_auth_rejected` on mismatch. Subsequent `FRAME_TYPE_DATA` frames do not
+parse tokens.
+
+## Examples
 
 ```rust
 use std::sync::Arc;
@@ -83,29 +82,34 @@ let mw = ConnectionAuthMiddleware::new(
     Arc::new(PolicyAclAuthorizer::new()),
 );
 
-// Cold path: once at connection/session establishment.
+// Cold path: once at connection or session establishment.
 let session = mw.authenticate_session(b"svc-token-secret", "acme", 1_000)?;
 let acme_hash = hash_tenant_id("acme");
 
-// Hot path: O(1) Copy bitmask check, zero allocations.
+// Hot path: O(1) Copy bitmask check with no heap allocations.
 assert!(session.allows(Action::Read, acme_hash, 1_500).is_ok());
 assert!(session.allows(Action::Write, acme_hash, 1_500).is_ok());
 assert!(session.allows(Action::Admin, acme_hash, 1_500).is_err());
 # Ok::<(), morze_auth::AuthError>(())
 ```
 
-## 5. Key invariants & limits
+## Notes
 
-- `MAX_STATIC_TOKEN_LEN = 256` bytes; empty or oversized tokens are rejected
-  before matching.
-- `hash_tenant_id` uses two per-process `RandomState` (SipHash) instances:
-  stable within one process lifetime, not suitable for persisting across
-  restarts or sending on the wire.
+- `MAX_STATIC_TOKEN_LEN` is 256 bytes. Empty or oversized tokens are rejected
+  before comparison.
+- `hash_tenant_id` uses two per-process `RandomState` (SipHash) instances. The
+  resulting hash is stable within a single process lifetime only; callers must
+  not persist it across restarts or transmit it on the wire.
 - `PolicyAclAuthorizer` rejects empty (`""`) and wildcard (`"*"`) tenant IDs
   on both the principal and the target resource.
-- Namespace- and name-scoped `AclRule`s are excluded from
-  `authorize_tenant_wide` so scoped grants never escalate to tenant-wide
-  session capabilities; enforce them with `Authorizer::authorize` on the
-  concrete `Resource`.
-- Expiry uses `now_ms >= expires_at_ms` (inclusive cutoff), so skewed clocks at
-  `u64::MAX` expire any principal with `Some(expires_at_ms)`.
+- Namespace-scoped and name-scoped `AclRule` entries are excluded from
+  `authorize_tenant_wide` so that scoped grants do not escalate to tenant-wide
+  session capabilities. Callers must enforce scoped rules with
+  `Authorizer::authorize` against the concrete `Resource`.
+- Expiration uses `now_ms >= expires_at_ms` (inclusive cutoff), so `u64::MAX`
+  expires any principal with `Some(expires_at_ms)`.
+- `blocks/auth/Cargo.toml` lists no external dependencies.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [http.md](http.md)

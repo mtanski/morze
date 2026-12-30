@@ -1,74 +1,82 @@
 # Direct Block Device and Sharded Extent Store (`diskio`)
 
-`diskio` provides Morze's per-lane `io_uring` `O_DIRECT` block-device layer
-(`BlockDevice`) and persistent sharded extent store (`LaneExtentStore`). Each
-lane thread owns its own file descriptor, metadata shards, zone allocator, and
-lock-free unit cache.
+`diskio` provides the per-lane `io_uring` `O_DIRECT` block-device layer
+(`BlockDevice`) and the persistent sharded extent store (`LaneExtentStore`).
+Each lane thread owns its own file descriptor, metadata shards, zone allocator,
+and lock-free unit cache.
 
-## 1. When to use
+## Description
 
-- Formatting, opening, checking, or serving chunks on a raw NVMe/ZNS device or
-  regular file without page-cache copies (`LaneExtentStore`).
-- Issuing aligned `O_DIRECT` reads/writes from either cold/standalone tools
-  (`write_all_sync`, `write_batch`, `read_exact_at`) or attached reactor lanes
-  (`submit_*`, `poll_completions_into`).
+`LaneExtentStore` formats, opens, checks, and serves chunks on a raw NVMe or
+ZNS device or on a regular file without page-cache copies. Standalone tools
+issue aligned `O_DIRECT` operations through `write_all_sync`, `write_batch`, and
+`read_exact_at`, while attached reactor lanes submit operations asynchronously
+through `submit_*` and drain completions with `poll_completions_into`.
 
-## 2. Why This (and Not X)
+Pairing per-shard `morze-mdb` instances with `BlockDevice` keeps blocking
+`pread`, `pwrite`, and `fsync` system calls and internal mutexes off lane
+threads. Metadata and data I/O can therefore pipeline on a single `io_uring`
+ring.
 
-- **Sans-IO `morze-mdb` shards over `io_uring` `O_DIRECT` vs `redb` / RocksDB
-  on lane threads:** Embedded DBs issue blocking `pread`/`pwrite`/`fsync` calls
-  and hold internal mutexes, stalling every fiber on the lane. Pairing
-  per-shard `morze-mdb` with `BlockDevice` lets lanes pipeline metadata and
-  data I/O asynchronously on one `io_uring` ring.
-- **Per-lane unit standby cache + background `UnitManagerHandle` vs a global
-  allocator mutex:** Lanes allocate from local `LaneUnitCache` queues without
-  locking, while retired units travel over lock-free `rtrb` rings for async
-  discard or ZNS zone reset.
-- **`UnitDoorbell` eventfd vs long `io_uring::wait` timeouts:** A parked lane
-  wakes immediately when `UnitManagerHandle` grants fresh units instead of
-  waiting out a multi-millisecond poll timeout.
+### `BlockDevice`
 
-## 3. Core concepts
+`diskio/src/device/` opens files and block devices in `IoMode::Direct` mode
+(`io_uring` with `O_DIRECT`), aligned to 4096 bytes. After
+`attach_lane(source)` is called, lanes issue nonblocking `submit_*` and
+`poll_completions_into` calls. Reads prefer registered `ReadFixed` buffers and
+fall back to pooled `AlignedBufPool` buffers when fixed buffers are
+unavailable.
 
-- **`BlockDevice` (`diskio/src/device/`)**: opens files and block devices via
-  `IoMode::Direct` (`io_uring` + `O_DIRECT`), aligned to 4096 bytes. After
-  `attach_lane(source)`, lanes use non-blocking `submit_*` /
-  `poll_completions_into` calls; reads prefer registered `ReadFixed` buffers
-  and fall back to pooled `AlignedBufPool` buffers.
-- **`UnitManagerHandle` (`diskio/src/unit_manager.rs`)**: owns global free
-  units and async discard/zone-reset (`OsDiscarder`, `DeviceClass::{Nvme, Zns,
-  CmrHdd, HmSmr}`). Transient discard errors back off and retry; permanent
-  `EOPNOTSUPP`/`EINVAL` disable discards and recycle the unit.
-- **`LaneZoneAllocator` (`diskio/src/extent_alloc.rs`)**: splits units into
-  4 KiB blocks across `ZoneKind::Packed` (append-only, reclaimed via
-  `gc_candidate`, wrapped by `LaneExtentStore::gc_packed_candidate`) and
-  free-extent bitmap zones (handles mixed-size holes).
-- **On-disk layout (`diskio/src/sharded_extent/mod.rs`)**:
+### `UnitManagerHandle`
 
-  | Range | Region | Purpose |
-  | --- | --- | --- |
-  | `0 .. 4096` (`EXTENT_SB_A_OFFSET`) | Superblock A | `MZEX` header, CRC32 |
-  | `4096 .. 8192` (`EXTENT_SB_B_OFFSET`) | Superblock B | `MZEX` backup, CRC32 |
-  | `EXTENT_META_OFFSET .. data_offset` | `M` shards | Independent `morze-mdb` CoW B+Trees + WALs |
-  | `data_offset .. total_bytes` | Data pool | `unit_count` x `alloc_unit_bytes` units |
+`diskio/src/unit_manager.rs` owns the global free-unit pool and coordinates
+asynchronous discard and zone-reset operations via `OsDiscarder` and
+`DeviceClass::{Nvme, Zns, CmrHdd, HmSmr}`. Lanes allocate from thread-local
+`LaneUnitCache` queues without locking. Retired units are sent over
+`reactor::WakeChannel` rings for asynchronous discard or ZNS zone reset.
+Transient discard errors back off and retry; permanent `EOPNOTSUPP` or `EINVAL`
+errors disable discards and recycle the unit.
 
-  `open_lanes(path, K)` assigns shards `{ s in 0..M | s % K == L }` exclusively
-  to lane `L`. Keys encode `(pool_id, chunk_id)` big-endian so
-  `list_pool_chunks` paginates numerically across `u128` boundaries.
-- **`KeyPipeline` and `FlushPolicy`**: per-key FIFO ordering ensures
-  pipelined `Create`/`Put`/`Append`/`Seal`/`Delete` ops cannot overtake each
-  other. `FlushPolicy` offers `Fsync`, `Durable { commit_ms }`,
-  `Delayed { max_ms }` (gating retired extents via `has_retired_awaiting_sync()`),
-  and `None`.
-- **Integrity and recovery**: `ChunkExtentMeta` stores a payload CRC32;
-  `set_verify_read_crc(true)` checks full-chunk reads and bumps
-  `crc_mismatch_errors()`. `fsck_extent_store(path)` validates A/B superblocks,
-  every shard's `morze-mdb` manifest/WAL, duplicate `UnitId` ownership, and
-  chunk CRCs.
+### `LaneZoneAllocator`
 
-## 4. Minimal Rust example
+`diskio/src/extent_alloc.rs` partitions units into 4 KiB blocks across
+`ZoneKind::Packed` zones (append-only, reclaimed via `gc_candidate` and
+wrapped by `LaneExtentStore::gc_packed_candidate`) and free-extent bitmap zones
+for mixed-size holes.
 
-Standalone cold-path usage (outside an attached reactor lane):
+### On-Disk Layout
+
+`diskio/src/sharded_extent/mod.rs` lays out a store as follows:
+
+| Range | Region | Purpose |
+| --- | --- | --- |
+| `0 .. 4096` (`EXTENT_SB_A_OFFSET`) | Superblock A | `MZEX` header, CRC32 |
+| `4096 .. 8192` (`EXTENT_SB_B_OFFSET`) | Superblock B | `MZEX` backup, CRC32 |
+| `EXTENT_META_OFFSET .. data_offset` | `M` shards | Independent `morze-mdb` CoW B+Trees and WALs |
+| `data_offset .. total_bytes` | Data pool | `unit_count` x `alloc_unit_bytes` units |
+
+`open_lanes(path, K)` assigns shards `{ s in 0..M | s % K == L }` exclusively
+to lane `L`. Keys encode `(pool_id, chunk_id)` in big-endian order so that
+`list_pool_chunks` paginates numerically across `u128` boundaries.
+
+### `KeyPipeline` and `FlushPolicy`
+
+Per-key FIFO ordering ensures that pipelined `Create`, `Put`, `Append`, `Seal`,
+and `Delete` operations on the same key cannot overtake one another.
+`FlushPolicy` provides four modes: `Fsync`, `Durable { commit_ms }`,
+`Delayed { max_ms }` (which gates retired extents via
+`has_retired_awaiting_sync()`), and `None`.
+
+### Integrity and Recovery
+
+`ChunkExtentMeta` stores a payload CRC32. Calling `set_verify_read_crc(true)`
+verifies full-chunk reads and increments `crc_mismatch_errors()` on mismatch.
+`fsck_extent_store(path)` validates both A and B superblocks, every shard's
+`morze-mdb` manifest and WAL, duplicate `UnitId` ownership, and chunk CRCs.
+
+## Examples
+
+The following cold-path example executes outside an attached reactor lane:
 
 ```rust
 use std::path::Path;
@@ -96,20 +104,27 @@ let _report = fsck_extent_store(path)?;
 # Ok::<(), std::io::Error>(())
 ```
 
-## 5. Key invariants & limits
+## Notes
 
 - **Lane isolation:** `format_extent_store`, `open_lanes`, `fsck_extent_store`,
-  `BlockDevice::open`, and synchronous `read_range_in_pool` / `write_all_sync` /
-  `write_batch` / `sync` call `reactor::assert_not_in_reactor_lane`.
-- **4 KiB alignment:** Device I/O is positional and 4096-byte aligned at the
-  submission boundary; unaligned caller buffers are padded/copied internally.
+  `BlockDevice::open`, and synchronous `read_range_in_pool`, `write_all_sync`,
+  `write_batch`, and `sync` call `reactor::assert_not_in_reactor_lane`.
+- **4 KiB alignment:** Device I/O is positional and aligned to 4096 bytes at
+  the submission boundary. Unaligned caller buffers are padded or copied
+  internally.
 - **Park protocol:** Before calling `laneio::Ring::wait`, a lane calls
-  `LaneExtentStore::prepare_park()` (arming the `UnitDoorbell` eventfd read and
-  checking for racing grants) and `LaneExtentStore::finish_park()` on wakeup.
-- **Retired-extent gating:** Under `FlushPolicy::Delayed`, freed extents stay
-  held until the covering WAL write and data sync finish, preventing premature
-  reuse before deletion is durable.
-- **Single-node durability:** `FlushPolicy::None` is unsafe for crash
-  durability; `FlushPolicy::Delayed` relies on replication for recent writes.
+  `LaneExtentStore::prepare_park()` (which arms the `reactor::WakeDoorbell`
+  `eventfd` read and checks for racing grants) and calls
+  `LaneExtentStore::finish_park()` on wakeup. A parked lane wakes immediately
+  when `UnitManagerHandle` grants units rather than waiting for a poll timeout.
+- **Retired-extent gating:** Under `FlushPolicy::Delayed`, freed extents remain
+  held until both the covering WAL write and data synchronization complete,
+  preventing extent reuse before deletion is durable.
+- **Single-node durability:** `FlushPolicy::None` does not provide crash
+  durability. `FlushPolicy::Delayed` relies on replication for recent writes.
   Use `Fsync` or `Durable { commit_ms }` when a single node must survive power
   loss.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [mdb.md](mdb.md), [ec.md](ec.md)

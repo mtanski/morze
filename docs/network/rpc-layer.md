@@ -1,13 +1,12 @@
 # The RPC Layer
 
-Subordinate to [protocol.md](protocol.md) and [design.md](design.md).
-
 `shinkansen/src/rpc/` defines the transport-level framing, dispatch table,
-and deduplication state machine that sit beneath every `morze` service
-(`cnode`, `snode`, `rnode`, `lfsnode`, and `dbnode`). It carries opaque byte
-payloads so the transport crate stays dependency-free and schema-agnostic;
-services own their own payload schemas (Cap'n Proto for structured RPCs and
-manifests, compact fixed-layout headers for hot-path storage ops).
+and deduplication state machine beneath every `morze` service (`cnode`,
+`snode`, `rnode`, `lfsnode`, and `dbnode`). Payloads are opaque byte slices so
+the transport crate stays dependency-free and schema-agnostic; hot storage
+operations use fixed-layout binary headers while structured services use Cap'n
+Proto. This document is subordinate to [protocol.md](protocol.md) and
+[design.md](design.md).
 
 ## 1. Module layout
 
@@ -38,12 +37,13 @@ Inside the first `DATA` payload, every RPC begins with the 64-byte
 - `flags` (`u8`): includes `FLAG_IDEMPOTENT` (`0x04`, allows re-execution when
   a reply is unretained or duplicated) and `FLAG_IMPLICIT_GRANT` (`0x08`, lets
   a small-framed request receive a lazily granted streamed reply).
-- `tenant` and `epoch` (`u64`): routing and fencing metadata passed straight
+- `tenant` and `epoch` (`u64`): routing and fencing metadata passed directly
   to handlers.
-- `request_id` (16 bytes on the wire; low 8 bytes carry `(session: u32,
+- `request_id` (16 bytes on the wire): low 8 bytes carry `(session: u32,
   seq: u32)` for sequential-id ordering in
-  [sequential-ids.md](sequential-ids.md)).
-- `deadline_ms` (`u64`): absolute deadline in ms (`0` = no deadline).
+  [sequential-ids.md](sequential-ids.md).
+- `deadline_ms` (`u64`): absolute deadline in milliseconds (`0` indicates no
+  deadline).
 - `digest` (`[u8; 16]`): carries the streaming replay resume point (`u64` LE
   in bytes `0..8`) for retransmitted streaming requests (`protocol.md`,
   section 6).
@@ -68,14 +68,14 @@ macros in `shinkansen/src/rpc/dispatch.rs`:
   `wants_segments() -> true` to inspect `Request::segments` (`&[Bytes]`)
   without coalescing into a contiguous buffer.
 
-Authentication happens once during the `Frame::Hello` handshake (token
+Authentication executes once during the `Frame::Hello` handshake (token
 length bounded by `MAX_HELLO_AUTH_TOKEN_BYTES`), avoiding per-RPC credential
 parsing or allocations on the hot path.
 
 ## 4. Status codes and errors
 
 `StatusCode` maps wire `u16` reply codes into explicit failure categories so
-callers never parse error strings:
+callers do not parse error strings:
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
@@ -100,32 +100,38 @@ prior `Reply::Chunk` events stand.
 `DedupTable` enforces sequential-id ordering and at-most-once execution for
 mutating operations (`protocol.md`, section 6):
 
-- Each `(peer, session)` pair gets a `SessionWindow` with a contiguous
-  `base`, an admit-bit ring, and a seq-addressed `VecDeque` so steady-state
-  inserts and front evictions avoid per-request allocations.
+- Each `(peer, session)` pair gets a `SessionWindow` with a contiguous `base`,
+  an admit-bit ring, and a seq-addressed `VecDeque` so steady-state inserts
+  and front evictions avoid per-request allocations.
 - Retention is governed by `deadline_ms + OUTBOX_DEADLINE_GRACE_MS` and two
   per-peer budgets (`DEDUP_MAX_ENTRIES_PER_PEER` and `DEDUP_BYTES_PER_PEER`).
   Streaming replies store only the `StoredReply::Streamed` marker, never the
   streamed payload bytes (`design.md`, N8).
 - Defensive caps bound memory against crafted input:
-  - `DEDUP_MAX_GAP_PAD = 16_384` bounds tombstone padding on sparse seqs.
+  - `DEDUP_MAX_GAP_PAD = 16_384` bounds tombstone padding on sparse sequence
+    numbers.
   - `DEDUP_MAX_SESSIONS_PER_PEER = 128` caps concurrent session windows per
     peer.
   - `EMPTY_WINDOW_IDLE_MS = 30_000` reclaims idle empty windows without
     resetting `base` during immediate retries.
 - `WindowGate::Unretained` separates evicted-but-live requests from expired
-  ones: idempotent ops may re-run, while mutating ops return
+  ones: idempotent operations may re-run, while mutating operations return
   `CODE_REPAIR_UNAVAILABLE` rather than risking silent double execution.
 
 ## 6. Service-layer payloads (Cap'n Proto)
 
-`shinkansen` intentionally omits a `service!` macro, serde adapters, or a
-`capnp` dependency. Above the transport, structured services generate Rust
-bindings at build time (Cargo `build.rs` and Bazel `capnp_rust_library`;
-never checked into git) from schema files:
+`shinkansen` omits a `service!` macro, serde adapters, and a `capnp`
+dependency. Cap'n Proto uses fixed little-endian word layouts that support
+direct slice reads (`read_message_from_flat_slice`) with traversal and nesting
+limits enforced before copying untrusted input. Keeping `Session` explicit
+about `Mutability`, `HandlerOutcome`, and `Bytes` segments avoids hidden
+allocations on deferred or fiber-dispatched handlers.
 
-- `proto/cnode/schema/cnode.capnp` (unpacked on the wire, packed for Raft
-  logs and snapshots)
+Structured services generate Rust bindings at build time (Cargo `build.rs` and
+Bazel `capnp_rust_library`; never checked into git) from schema files:
+
+- `proto/cnode/schema/cnode.capnp` (unpacked on the wire, packed for Raft logs
+  and snapshots)
 - `proto/lfsnode/schema/lfs_rpc.capnp` and `proto/lfsnode/schema/lfs_disk.capnp`
 - `db/proto/morzedb_rpc.capnp`
 - `blocks/log/schema/log_manifest.capnp`
@@ -134,34 +140,21 @@ never checked into git) from schema files:
 ## 7. Fiber drivers above `Session`
 
 Synchronous callers can drive `Session::submit_small`,
-`Session::submit_stream`, and `Session::poll_into` directly in a loop.
-Note that a single outstanding small RPC cannot trigger packet-threshold
-fast retransmit because no later ACK arrives; lost single requests wait for
-timeout.
+`Session::submit_stream`, and `Session::poll_into` directly in a loop. A
+single outstanding small RPC cannot trigger packet-threshold fast retransmit
+because no later ACK arrives; lost single requests wait for timeout.
 
 For pipelined, multi-outstanding client workflows and handlers that perform
 upstream I/O without blocking a lane thread,
 `shinkansen/src/reactor/session_bridge.rs` provides `SessionBridge`,
 `FiberSpawnHandle`, and `FiberTask` over stackful fibers
-([../reactor/coroutines.md](../reactor/coroutines.md)). Each fiber suspends
-on a per-fiber result slot while the bridge batches submits, retries
-credits, demuxes completions, and drives spin-then-block wakeup.
+([../reactor/coroutines.md](../reactor/coroutines.md)). Each fiber suspends on
+a per-fiber result slot while the bridge batches submits, retries credits,
+demuxes completions, and drives spin-then-block wakeup.
 
-## 8. Why This (and Not X): Bounded Cap'n Proto Framing
+## See Also
 
-- **Why not JSON?** Text parsing burns CPU and allocates heavily for every
-  field, blurs integer widths (`u64` / `u128` IDs), and has no compile-time
-  schema contract. Binary framing keeps RPC dispatch predictable and compact.
-- **Why not Protobuf (`prost`)?** Protobuf relies on varint decoding and
-  generates allocating `Vec`/`String` structs on every message. Cap'n Proto
-  uses fixed little-endian word layouts that allow direct slice reads
-  (`read_message_from_flat_slice`), natural `Data`/`UInt64` fields, and
-  traversal/nesting limits enforced before copying untrusted network input.
-- **Why keep `shinkansen/src/rpc/` schema-agnostic?** Hot storage ops can
-  carry minimal fixed-layout binary headers without paying for an envelope
-  serializer, while control-plane, filesystem, repair, and database services
-  share the exact same transport, flow control, and dedup engine.
-- **Why no generated `service!` macro inside `shinkansen`?** Keeping `Session`
-  explicit about `Mutability`, `HandlerOutcome`, and `Bytes` segments prevents
-  hidden allocations and makes deferred/fiber dispatch explicit at every call
-  site.
+- [protocol.md](protocol.md)
+- [design.md](design.md)
+- [sequential-ids.md](sequential-ids.md)
+- [../reactor/coroutines.md](../reactor/coroutines.md)

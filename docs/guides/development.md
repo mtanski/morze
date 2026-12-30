@@ -1,15 +1,16 @@
 # Development Guide
 
-Contributor reference for navigating, building, testing, and verifying the
-`morze` repository. For the system overview and persona index, see
-[../README.md](../README.md).
+This manual describes the `morze` repository layout, build commands, test
+and verification targets, formal model checks, and hot-path coding rules.
 
-## Repository Layout
+## Description
+
+### Repository Layout
 
 | Path | Description |
 | --- | --- |
-| `reactor/` | Shared-nothing per-core `io_uring` reactor and fiber runtime |
-| `laneio/` | Non-blocking per-lane disk and network `io_uring` ring abstractions |
+| `reactor/` | Shared-nothing per-core `io_uring` reactor and fiber run-time library |
+| `laneio/` | Nonblocking per-lane disk and network `io_uring` ring abstractions |
 | `shinkansen/` | Loss-tolerant UDP / `AF_XDP` RPC transport, `SO_REUSEPORT` steering, session `HELLO` auth |
 | `diskio/` | Direct `io_uring` block device, unit manager, zone allocator, and sharded extent store |
 | `blocks/auth/` | Zero-dependency session-level auth and capability bitmask middleware |
@@ -38,42 +39,38 @@ Contributor reference for navigating, building, testing, and verifying the
 | `models/`, `db/models/` | 22 Quint specs covering storage, transport, consensus, LFS, reactor, and DB |
 | `scripts/` | `check-hygiene.sh`, `quint.sh`, syscall gates, and veth/AF_XDP scripts |
 
-## `just` Targets
+### Bazel Test and Gate Targets
 
-| Target | Command / Purpose |
+| Target | Purpose |
 | --- | --- |
-| `just build` | `cargo build --release --workspace` |
-| `just test` | Cargo workspace release tests (`-j 2`) |
-| `just bazel-test` | `bazel test --jobs=4 //...` |
-| `just e2e` | `bazel test --jobs=4 --config=e2e //:e2e` |
-| `just docs` | Check doc citations, ASCII encoding, and LF endings (`//shinkansen:docs`) |
-| `just hygiene` | Hot-path rules, ASCII/LF, file sizes, no tracked `*_capnp.rs` |
-| `just quint` | Run all 22 Quint specs, 21 observations, unfenced doorbell counterexample, and `smalls_shrunk.qnt` (`--quick` for CI-fast run) |
-| `just syscalls` | Run `syscalls-snode`, `syscalls-lfs`, and `syscalls-db` gates |
-| `just prepush` | `hygiene`, `quint --quick`, `docs`, `bazel-test`, `e2e` |
-| `just integration` | veth-pair integration/benchmark harness (`scripts/integration.sh`) |
-| `just lane-ceiling` | Single-lane saturation sweep across RAM and NVMe backends |
-| `just afxdp-bench` | Single-lane `AF_XDP` vs UDP comparison over veth |
-| `just lang-build` | Build release `morze-ffi` and C++ binaries |
-| `just lang-test` | Run `morze-ffi` and Go cgo tests |
-| `just setup` | Build workspace and install local Quint CLI (`npm ci`) |
-| `just doctor` | Verify installed toolchain versions |
+| `bazel test //...` | Unit tests across the workspace |
+| `bazel test --config=e2e //:e2e` | Integration, E2E, RDMA, and language-binding suite |
+| `bazel test --config=integration //shinkansen:docs` | Doc citations, ASCII encoding, and LF endings |
+| `bazel test //:hygiene` | Hot-path rules, ASCII/LF, file sizes, no tracked `*_capnp.rs` |
+| `bazel test //:syscalls` | `snode`, `lfsnode`, and `dbnode` hot-path syscall gates |
+| `bazel test //:quint` | All 22 Quint specs, reachability checks, and unfenced doorbell counterexample (`--test_arg=--quick` for fast run) |
+| `bazel test //:e2e_local_rdma_gpu` | Local SoftRoCE + CUDA GPU + PyTorch EC/ULRC suite |
 
-## Bazel and Cargo Builds
+Standalone hardware and network-namespace scripts include
+`./scripts/integration.sh`, `./scripts/lane-ceiling.sh`, and
+`./scripts/lane-ceiling.sh afxdp`.
 
-### Bazel (polyglot build)
+### Bazel and Cargo Builds
+
+#### Bazel (Polyglot Build)
 
 ```sh
 bazel build //...
-bazel test --jobs=4 //...
-bazel test --jobs=4 //db/...
-bazel test --jobs=4 --config=e2e //:e2e
-bazel test --jobs=4 --config=integration //shinkansen:docs
+bazel test //...
+bazel test //db/...
+bazel test --config=e2e //:e2e
+bazel test --config=integration //shinkansen:docs
 ```
 
-### Cargo
+#### Cargo
 
-Keep `CARGO_TARGET_DIR` on local disk (`<repo>/target` by default, never tmpfs):
+Keep `CARGO_TARGET_DIR` on local disk (`<repo>/target` by default, never on
+tmpfs):
 
 ```sh
 cargo build --release --workspace
@@ -83,28 +80,27 @@ cargo test -p snode --lib
 cargo test -p lfsnode --lib
 ```
 
-### Opt-in RDMA and GPUDirect RDMA
+#### Opt-in RDMA and GPUDirect RDMA
 
-Default features are empty so non-RDMA builds stay minimal. `libibverbs.so.1`
-and `libcuda.so.1` load dynamically at runtime (`libloading`):
+Default features are empty so builds without RDMA omit RDMA dependencies.
+`libibverbs.so.1` and `libcuda.so.1` are loaded dynamically at run time via
+`libloading`:
 
 ```sh
 bazel build --config=rdma //snode //client/lang/ffi:all //client/lang/python:all
 bazel build --config=gpu-rdma //client/lang/ffi:all //client/lang/python:all
 cargo build --release -p snode --features rdma
-bazel test --jobs=4 --config=rdma-tests //snode:rdma_lane_tests
+bazel test --config=rdma-tests //snode:rdma_lane_tests
 ```
 
-### FFI, C++, Go, and Python Bindings
+#### FFI, C++, Go, and Python Bindings
 
 ```sh
-# C FFI + C++ (Makefile)
-just lang-build
+# C FFI, C++, and Go (Bazel)
+bazel build //client/lang/ffi:all //client/lang/cpp:all //client/lang/go:all
+bazel test --config=integration //client/lang/cpp:e2e_cpp //client/lang/go:morze_test
 
-# C FFI + Go (cgo)
-just lang-test
-
-# C FFI (morze-gpu-rdma is linked unconditionally; libcuda loads at runtime)
+# C FFI (morze-gpu-rdma is linked unconditionally; libcuda loads at run time)
 cargo build --release --manifest-path client/lang/ffi/Cargo.toml
 
 # Python PyO3 bindings (built with maturin via pip)
@@ -112,22 +108,36 @@ pip install -e client/lang/python
 cd client/lang/python && python3 -m unittest discover -s tests -v
 ```
 
-## Formal Models (Quint)
+### Formal Models (Quint)
 
-Run the unified gate (22 specs + 21 reachability observations + unfenced
-Dekker doorbell counterexample + `smalls_shrunk.qnt` parse/typecheck):
+The unified Quint gate executes 22 specifications, 21 reachability
+observations, the unfenced Dekker doorbell counterexample, and a parse and
+typecheck of `smalls_shrunk.qnt`:
 
 ```sh
-just quint           # full (2000 samples x 40 steps)
-just quint --quick   # fast (200 samples x 25 steps)
+bazel test //:quint                        # full (2000 samples x 40 steps)
+bazel test //:quint --test_arg=--quick     # fast (200 samples x 25 steps)
 ```
 
-See [../README.md](../README.md) for the index of model READMEs.
+### Hot-Path Discipline
 
-## Hot-Path Discipline
+- **Shared-nothing lanes:** Lane code does not acquire `Mutex`, `RwLock`, or
+  cross-thread atomics on per-lane hot paths. Lane-owned state uses
+  `UnsafeCell` with `unsafe impl Sync`. Background handoff uses lock-free
+  `rtrb` SPSC rings paired with an `eventfd` doorbell.
+- **No synchronous syscalls on lanes:** Attached reactor threads must not
+  execute `redb` commits, `pread64`, `pwrite64`, `fsync`, or `fdatasync`.
+  This invariant is checked by `bazel test //:syscalls`.
+- **Scratch buffer reuse:** Polling paths use `*_into` APIs rather than
+  allocating a new `Vec` per operation or round.
+- **Session-level authentication:** Connections authenticate once at session
+  establishment and enforce O(1) capability bitmask checks per operation.
+- **Documentation and hygiene gates:** Run `bazel test //:hygiene` and
+  `bazel test --config=integration //shinkansen:docs` before pushing. Cap'n
+  Proto Rust bindings are generated at build time; never commit
+  `*_capnp.rs`.
 
-- **Shared-nothing lanes:** no `Mutex`, `RwLock`, or cross-thread atomics on per-lane hot paths. Lane-owned state uses `UnsafeCell` + `unsafe impl Sync`; background handoff uses lock-free `rtrb` SPSC rings paired with an `eventfd` doorbell.
-- **No sync syscalls on lanes:** verify zero `redb` commits, `pread64`, `pwrite64`, `fsync`, or `fdatasync` on attached reactor threads via `just syscalls`.
-- **Reuse scratch buffers:** use `*_into` polling APIs instead of allocating a fresh `Vec` per op or round.
-- **Session-level auth:** authenticate once at session establishment and enforce O(1) capability bitmask checks per op.
-- **ASCII/LF and doc citations:** run `just hygiene` and `just docs` before pushing. Cap'n Proto Rust bindings are generated at build time -- never commit `*_capnp.rs`.
+## See Also
+
+[../README.md](../README.md),
+[dev-environment.md](dev-environment.md)

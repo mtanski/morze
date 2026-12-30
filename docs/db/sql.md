@@ -1,27 +1,30 @@
 # morzedb SQL Dialect, Differences, and Limits
 
-`morzedb` executes SQL using `turso_core` and `turso_parser` (SQLite dialect)
-over `LaneRowEngine` and `morze-lsm` instead of SQLite's local B-tree pager.
-This document covers Morze SQL extensions, differences and restrictions versus
-standard SQLite, and hard protocol/query/storage limits.
+`morzedb` executes SQL using `turso_core` and `turso_parser` (the SQLite
+dialect) over `LaneRowEngine` and `morze-lsm` rather than SQLite's local
+B-tree pager. This manual specifies the Morze SQL extensions, differences and
+restrictions relative to SQLite, and protocol, query, and storage limits.
 
-## 1. Base Dialect & Value Types
+## 1. Base Dialect and Value Types
 
-- SQL syntax and execution semantics follow SQLite via `turso_parser` and
-  `turso_core`.
-- On the wire (`morzedb-proto`), values use five variants:
-  - `Null`
-  - `Int(i64)`
-  - `Real(f64)` (IEEE-754 passthrough on the wire; `NaN` binds as `Null` on
-    execution via `sql_value_to_turso`)
-  - `Text(String)` (valid UTF-8)
-  - `Blob(Vec<u8>)`
-- Identifiers are quoted with double quotes (`quote_ident`), escaping embedded
-  `"` as `""`. Block comments (`/* ... */`) do not nest, matching SQLite.
+SQL syntax and execution semantics follow SQLite via `turso_parser` and
+`turso_core`. On the wire (`morzedb-proto`), values use five variants:
+
+- `Null`
+- `Int(i64)`
+- `Real(f64)` (IEEE-754 passthrough on the wire; `NaN` binds as `Null` on
+  execution via `sql_value_to_turso`)
+- `Text(String)` (valid UTF-8)
+- `Blob(Vec<u8>)`
+
+Identifiers are quoted with double quotes (`quote_ident`), escaping each
+embedded `"` as `""`. Block comments (`/* ... */`) do not nest, matching
+SQLite.
 
 ## 2. Morze SQL Extensions
 
-Parsed by `db/crates/sql/src/ddl.rs` and `db/crates/sql/src/ddl_parse.rs`:
+The parser in `db/crates/sql/src/ddl.rs` and `db/crates/sql/src/ddl_parse.rs`
+accepts the following extensions:
 
 ```sql
 -- Group related tables under one sharding strategy (HASH default, RANGE, or NONE)
@@ -55,53 +58,52 @@ COMPACT SHARD 1;
 COMPACT SHARD 1 REWRITE CLAMPED;
 ```
 
-Notes on extensions:
+Extension semantics:
 
 - `SHARD BY` on `CREATE TABLE ... IN TABLE GROUP <g>` must match the group's
-  declared strategy; mismatched strategies are rejected.
+  declared strategy. Mismatched strategies are rejected.
 - `CREATE TABLE ... WITHOUT ROWID` and `STRICT` (comma-separated) are
   accepted and preserved in the normalized SQLite DDL.
 - `INTERLEAVE IN PARENT <parent>` assigns the child a CF-scoped `table_id`
-  (`0x0400..=0xFBFF`) inside the parent's column family and latches `inlined`
-  on the parent CF. Rows currently share the same column family under per-table
-  ID prefixes rather than physically interleaving parent and child rows at the
-  same key prefix.
-- `TRUNCATE TABLE` emits `DropCf` when a table owns its CF exclusively and
-  `ClearPrefix` when the CF is shared with interleaved tables or secondary
-  indexes.
-- Pure-Rust helpers live in `db/crates/sql/src/udf.rs`:
-  `morze_next_prefix`, `morze_u128_cmp`, `morze_u128_cmp_be`,
-  `morze_u128_cmp_le`, and `morze_xxh3`.
+  (`0x0400..=0xFBFF`) inside the parent's column family and sets `inlined` on
+  the parent CF. Rows share the column family under per-table ID prefixes
+  rather than interleaving parent and child rows under a common key prefix.
+- `TRUNCATE TABLE` emits `DropCf` when the table owns its column family
+  exclusively, and `ClearPrefix` when the column family is shared with
+  interleaved tables or secondary indexes.
+- `db/crates/sql/src/udf.rs` provides the pure-Rust helper
+  `morze_next_prefix`.
 
-## 3. Differences & Restrictions vs. Standard SQLite
+## 3. Differences and Restrictions
 
 ### Single Statement per RPC
 
 `db/crates/dbnode/src/lane/sql_helpers.rs` (`classify_sql`) rejects
 multi-statement strings (`SqlKind::MultiStmt`) on `Query`, `Exec`, `ExecBatch`
-entries, and `TxStep`. The only exception is `BEGIN ... END` blocks inside a
-`CREATE [TEMP|TEMPORARY] TRIGGER` body. Use `ExecBatch` or interactive
-transactions (`TxBegin` / `TxStep` / `TxCommit`) to run multiple statements.
+entries, and `TxStep`. The sole exception is a `BEGIN ... END` block inside a
+`CREATE [TEMP|TEMPORARY] TRIGGER` body. Multiple statements must be sent using
+`ExecBatch` or an interactive transaction (`TxBegin`, `TxStep`, `TxCommit`).
 
-### Strict Fail-Closed RPC Routing
+### Fail-Closed RPC Routing
 
 Every statement is tokenized with `turso_parser`'s lexer and classified before
-execution. Lexer errors, unknown statement starts, and mismatches between
-statement kind and RPC method fail closed:
+execution. Lexer errors, unknown leading tokens, and mismatches between
+statement kind and RPC method are rejected:
 
-| RPC Method | Accepted SQL | Rejected |
+| RPC method | Accepted SQL | Rejected |
 | --- | --- | --- |
-| `Query` | `SELECT`, `VALUES`, read-only `WITH` CTEs, `EXPLAIN [QUERY PLAN] <read-only>`, allowlisted read-only `PRAGMA`s | Mutations, mutating CTEs, `RETURNING`, DDL, `PRAGMA` writes, tx control, multi-statement |
-| `Exec` / `ExecBatch` | `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `RETURNING` | DDL (`CREATE`/`DROP`/`ALTER`/`TRUNCATE`/`REINDEX`/`VACUUM`/`ANALYZE`), tx control, forbidden statements, multi-statement |
-| `TxStep` | DML only (same gate as `Exec`) plus typed `SavepointOp` | DDL, inline tx control, forbidden statements, multi-statement |
-| `Ddl` | DDL statements (including Morze extensions above) | Refuses partial local DDL when active shards exist on remote nodes (`ErrorCode::NotOwner`) |
+| `Query` | `SELECT`, `VALUES`, read-only `WITH` CTEs, `EXPLAIN [QUERY PLAN] <read-only>`, allowlisted read-only `PRAGMA`s | Mutations, mutating CTEs, `RETURNING`, DDL, `PRAGMA` writes, transaction control, multi-statement strings |
+| `Exec` / `ExecBatch` | `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `RETURNING` | DDL (`CREATE`/`DROP`/`ALTER`/`TRUNCATE`/`REINDEX`/`VACUUM`/`ANALYZE`), transaction control, forbidden statements, multi-statement strings |
+| `TxStep` | DML only (same gate as `Exec`) plus typed `SavepointOp` | DDL, inline transaction control, forbidden statements, multi-statement strings |
+| `Ddl` | DDL statements (including the Morze extensions in Section 2) | Rejects partial local DDL when active shards exist on remote nodes (`ErrorCode::NotOwner`) |
 
 ### No Inline Transaction Control SQL
 
-`BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT`, and `RELEASE` are classified
-as `SqlKind::TxControl` and rejected in SQL text. Use typed RPCs instead:
-`TxBegin`, `TxStep` (with `SavepointOp`), `TxCommit`, and `TxRollback`.
-Savepoint names must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 128 bytes.
+`BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT`, and `RELEASE` are
+classified as `SqlKind::TxControl` and rejected in SQL text. Callers must use
+the typed RPCs `TxBegin`, `TxStep` (with `SavepointOp`), `TxCommit`, and
+`TxRollback`. Savepoint names must match `[A-Za-z_][A-Za-z0-9_]*` and be at
+most 128 bytes.
 
 ### Restricted `PRAGMA` Allowlist
 
@@ -117,33 +119,35 @@ All `PRAGMA` writes and all other pragmas are rejected as `SqlKind::Forbidden`.
 
 ### Forbidden Statements
 
-`ATTACH`, `DETACH`, and `LOAD_EXTENSION` are always rejected
-(`SqlKind::Forbidden`).
+`ATTACH`, `DETACH`, and `LOAD_EXTENSION` are always rejected as
+`SqlKind::Forbidden`.
 
-### Single-Shard Transactions & Exclusive Shard Lock
+### Single-Shard Transactions and Exclusive Shard Lock
 
-- Interactive transactions (`TxBegin` .. `TxCommit` / `TxRollback`) execute
-  against a single shard and hold an exclusive per-shard lock.
-- While locked, concurrent queries, writes, outbox applies, and splits targeting
-  that shard fail with `ErrorCode::Overloaded`.
-- Transactions expire after `DEFAULT_TX_TTL_MS` (30 s, capped at
-  `MAX_TX_TTL_MS` = 300 s), returning `ErrorCode::TxExpired`.
-- There is no global distributed 2PC across shards; cross-shard propagation uses
-  `OutboxDrainer` with idempotent watermarks.
+Interactive transactions (`TxBegin` through `TxCommit` or `TxRollback`)
+execute against a single shard and hold an exclusive per-shard lock. While a
+shard is locked, concurrent queries, writes, outbox applies, and splits
+targeting that shard fail with `ErrorCode::Overloaded`.
 
-### Storage & Multi-Lane DDL
+Transactions expire after `DEFAULT_TX_TTL_MS` (30 s, capped at
+`MAX_TX_TTL_MS` = 300 s) and return `ErrorCode::TxExpired`. Cross-shard
+two-phase commit is not implemented; cross-shard propagation uses
+`OutboxDrainer` with idempotent watermarks.
 
-- There is no local SQLite `.db` file or SQLite journal; schema metadata lives
-  in the shard manifest (`MDMF`) and rows/indexes live in `morze-lsm`
-  (`MZST` v2 SSTs + `MDBC` v2 WAL).
-- `Ddl` acquires a bounded-TTL prepared DDL lock
-  (`DEFAULT_DDL_LOCK_TTL_MS = 5000`) across all local lanes owning active
-  shards of the target table group. New table groups are registered and
-  persisted on `dbnode-bg` only after commit succeeds.
+### Storage and Multi-Lane DDL
 
-## 4. Hard Protocol, Query, and Storage Limits
+`morzedb` does not store a local SQLite `.db` file or SQLite journal. Schema
+metadata resides in the shard manifest (`MDMF`), and rows and indexes reside
+in `morze-lsm` (`MZST` v2 SSTables and the `MDBC` v2 WAL).
 
-| Limit / Constant | Value | Defining File |
+`Ddl` acquires a bounded-TTL prepared DDL lock (`DEFAULT_DDL_LOCK_TTL_MS = 5000`)
+across all local lanes owning active shards of the target table group.
+`dbnode-bg` registers and persists new table groups only after commit
+succeeds.
+
+## 4. Protocol, Query, and Storage Limits
+
+| Limit or constant | Value | Defining file |
 | --- | ---: | --- |
 | `MAX_FRAME_BYTES` | `4 MiB` | `db/crates/proto/src/lib.rs` |
 | `MAX_SQL_BYTES` | `256 KiB` | `db/crates/proto/src/lib.rs` |
@@ -169,5 +173,7 @@ All `PRAGMA` writes and all other pragmas are rejected as `SqlKind::Forbidden`.
 | `MAX_TENANT_ID_LEN` | `128` bytes | `db/crates/dbnode/src/config.rs` |
 | Per-CF `table_id` / index ID range | `0x0400..=0xFBFF` | `db/crates/sql/src/catalog.rs` |
 
-See also [architecture.md](architecture.md), [storage-format.md](storage-format.md),
-and [client-and-cli.md](client-and-cli.md).
+## See Also
+
+[architecture.md](architecture.md), [storage-format.md](storage-format.md),
+[client-and-cli.md](client-and-cli.md).

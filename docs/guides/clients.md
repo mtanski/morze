@@ -1,17 +1,14 @@
-# Morze Application Developer & Client Guide
+# Morze Client Guide
 
-Practical guide to choosing and using Morze client libraries across Rust, C/C++,
-Go, and Python.
-
-For low-level LFS semantics (`AppendCommitMode`, `DirSettings`, sharding, and
-`morze-ctl fs` commands), see [lfs-client.md](lfs-client.md).
-For `morzedb` SQL clients (`MorzeDbClient`, `FiberDbReactor`, `TokioDbClient`),
-see [../db/client-and-cli.md](../db/client-and-cli.md).
+This manual documents the Morze client libraries across Rust, C, C++, Go, and
+Python. For LFS metadata semantics and `morze-ctl fs`, see
+[lfs-client.md](lfs-client.md). For `morzedb` SQL clients, see
+[../db/client-and-cli.md](../db/client-and-cli.md).
 
 ## 1. Client Hierarchy
 
 ```text
-  Your Application (Rust / C / C++ / Go / Python)
+  Application (Rust / C / C++ / Go / Python)
     |
     +-- morzedb-client  (SQL over shinkansen UDP)
     |     `-> dbnode -> lfsnode + cnode -> snode
@@ -29,9 +26,9 @@ see [../db/client-and-cli.md](../db/client-and-cli.md).
           `-> cnode
 ```
 
-## 2. Which Client Should I Pick?
+## 2. Client Selection
 
-| Need | Recommended client | Concurrency / Runtime |
+| Need | Client | Concurrency / Runtime |
 | --- | --- | --- |
 | Distributed SQL tables, transactions, DDL | `morzedb-client` (`MorzeDbClient`, `FiberDbReactor`, `TokioDbClient`) | Blocking, Fiber, or Tokio |
 | Hierarchical files/dirs, append logs, locks, reflinks | `morze-fs-client` (`FsClient`, `FsClientPool`, `FiberFsClient`, `TokioFsClient`) | Blocking, Pooled, Fiber, or Tokio |
@@ -39,36 +36,42 @@ see [../db/client-and-cli.md](../db/client-and-cli.md).
 | Cluster topology, KV, leases, admin proposals | `morze-cnode-client` (`CnodeClient`, `CnodeFiberReactor`, `TokioCnodeClient`) | Blocking, Fiber, or Tokio |
 | Direct GPU VRAM <-> `snode` / LFS transfers | `morze-gpu-rdma` (`GpuSnodeClient`, `GpuFsClient`) | Blocking (`unsafe` raw dev ptrs) |
 | C / C++20 services (`-fno-exceptions`) | `client/lang/ffi` (`morze.h`) / `client/lang/cpp` (`morze.hpp`) | Blocking per handle; `FsPool` thread-safe |
-| Go services (CGo over `libmorze_ffi.a`) | `client/lang/go` (`morze`) | Mutex-serialized handles; `FsPool` RWMutex |
+| Go services (CGo over `libmorze_ffi.so` in Bazel, `libmorze_ffi.a` in Cargo) | `client/lang/go` (`morze`) | Mutex-serialized handles; `FsPool` RWMutex |
 | Python >= 3.12 / PyTorch GPU checkpointing | `client/lang/python` (`morze`, PyO3 `morze._native`) | Non-thread-safe handles; GIL-friendly |
 
-## 3. Design Rationale: Why Three Execution Models (and Not Tokio-Only)?
+## 3. Execution Models and Portable Builds
 
-Every Rust client crate (`client/cnode`, `client/snode`, `client/fs`, and
-`db/crates/client`) exposes three execution models over a shared sans-IO /
-`shinkansen` core (`CnodeClientCore`, `AsyncSnodeClient`, and
-`QueueBearer` / `BatchIoUring`):
+Each Rust client crate (`client/cnode`, `client/snode`, `client/fs`, and
+`db/crates/client`) provides three execution models built over a single sans-IO
+`shinkansen` core. Wire framing, authentication handshakes, retries, and
+`CODE_NOT_LEADER`, `CODE_NOT_OWNER`, and `CODE_STALE_EPOCH` refresh logic are
+shared across all three models:
 
-- **One protocol implementation, zero drift.** Wire framing, retries, auth
-  handshakes, `CODE_NOT_LEADER` / `CODE_NOT_OWNER` / `CODE_STALE_EPOCH`
-  refresh, and cursor checks live once in the core rather than being forked
-  across sync and async crates.
-- **Zero-lock reactor integration.** Thread-per-core services (`lfsnode`,
-  `dbnode`, custom `io_uring` engines) cannot park a lane thread on a Tokio
-  executor or take cross-thread mutexes. `Fiber*Reactor::on_ring` attaches
-  directly to the caller's shared `Arc<laneio::Ring>` with stackful
-  `reactor::GenericFiber`s.
-- **No forced async runtime for tools and FFI.** CLIs (`morze-ctl`), C/Go/Python
-  bindings, and synchronous worker threads use the blocking API directly with
-  no hidden multi-threaded Tokio runtime spawned inside `libmorze_ffi.a`.
-- **Ergonomic Tokio when you already run Tokio.** Enabling
-  `features = ["tokio"]` wraps the exact same sans-IO state machine in a
-  `Clone + Send + Sync` handle backed by a lightweight `QueueBearer` UDP task
-  over bounded `mpsc` channels.
+- **Blocking:** synchronous handles for command-line tools, C, Go, and Python
+  bindings, and worker threads. No hidden Tokio runtime is spawned.
+- **Fiber (`features = ["fiber"]`):** `Fiber*Reactor::on_ring` attaches
+  directly to a caller-supplied `Arc<laneio::Ring>` for lock-free single-thread
+  use inside `lfsnode`, `dbnode`, or custom `io_uring` engines.
+- **Tokio (`features = ["tokio"]`):** `Clone + Send + Sync` handles backed by a
+  single UDP driver task and bounded `mpsc` channels.
+
+On hosts without `io_uring` or on non-Linux targets, disable default features
+to select the portable `StdUdpBearer` backend:
+
+```sh
+cargo check -p morze-cnode-client --no-default-features --features tokio
+cargo check -p morze-snode-client --no-default-features --features tokio
+cargo check -p morze-fs-client --no-default-features --features tokio
+cargo check -p morzedb-client --no-default-features --features tokio
+```
+
+Builds with `--no-default-features` exclude `laneio`, `io-uring`, and `reactor`
+dependencies.
 
 ## 4. Loading the Cluster Anchor
 
-Rust clients accept a parsed `cnode::wire::Anchor` (never a raw file path):
+Rust clients accept a parsed `cnode::wire::Anchor` rather than a filesystem
+path:
 
 ```rust
 use cnode::wire::Anchor;
@@ -104,7 +107,7 @@ let _epoch = cnode.propose(&CnodeCommand::AcquireLease {
 ### Fiber (`CnodeFiberReactor`)
 
 Use `CnodeFiberReactor::on_ring(ring, peers)` to share an existing
-`Arc<laneio::Ring>` or `from_anchor(&anchor)` for a standalone ring:
+`Arc<laneio::Ring>`, or `from_anchor(&anchor)` to allocate a standalone ring:
 
 ```rust
 use morze_cnode_client::{cnode_get_map, cnode_status, CnodeFiberReactor};
@@ -135,9 +138,10 @@ println!("leader={} epoch={} nodes={} next={next_cursor:?}",
 
 ## 6. Rust `client/snode` (`morze-snode-client`)
 
-`SnodeClient` routes chunks via deterministic HRW placement (`cnode::place_chunk`)
-and supports replication, Reed-Solomon erasure coding (`Ec`), Uniform LRC
-(`UniformLrc`), and optional RDMA offload (`RdmaClientConfig`).
+`SnodeClient` routes chunks through deterministic HRW placement
+(`cnode::place_chunk`) and supports replication, Reed-Solomon erasure coding
+(`Ec`), Uniform LRC (`UniformLrc`), and optional RDMA offload
+(`RdmaClientConfig`).
 
 ### Blocking: Replicate, EC, Uniform LRC, and RDMA
 
@@ -209,8 +213,8 @@ while reactor.pending_count() > 0 {
 let results: Vec<Vec<u8>> = reactor.take_finished();
 ```
 
-To attach to a lane reactor's ring instead of allocating a new one, call
-`SnodeFiberReactor::on_ring(map, ring)`.
+To attach to an existing lane reactor ring instead of allocating a new one,
+call `SnodeFiberReactor::on_ring(map, ring)`.
 
 ### Tokio (`TokioSnodeClient`, `features = ["tokio"]`)
 
@@ -227,33 +231,32 @@ snode.delete_protected(1, 0x6001, prot).await?;
 assert_eq!(bytes, b"tokio");
 ```
 
-For replication-specific shortcuts, `TokioSnodeClient` also provides `put`,
-`get`, `get_range`, `append`, `seal`, and `delete`.
+For replication-specific calls, `TokioSnodeClient` also provides `put`, `get`,
+`get_range`, `append`, `seal`, and `delete`.
 
 ## 7. Rust `client/gpu-rdma` (`morze-gpu-rdma`)
 
-`morze-gpu-rdma` wraps `SnodeClient` and `FsClient` with runtime-loaded CUDA
-support (`libcuda.so.1` via `dlopen`, no compile-time CUDA Toolkit required).
+`morze-gpu-rdma` wraps `SnodeClient` and `FsClient` with run-time loading of
+`libcuda.so.1` via `dlopen`. No compile-time CUDA Toolkit is required.
 
-Key types (re-exported from `morze_gpu_rdma`):
+The following types and functions are re-exported from `morze_gpu_rdma`:
 
 - `GpuRdmaMode`:
-  - `GpuRdmaMode::Strict` -- requires direct GPU memory registration
-    (`dmabuf` or `nvidia-peermem`); fails with
-    `GpuRdmaError::UnsupportedDirectRdma` otherwise.
-  - `GpuRdmaMode::AllowHostStaging` -- permits fallback through a pinned host
+  - `GpuRdmaMode::Strict`: requires direct GPU memory registration (`dmabuf` or
+    `nvidia-peermem`); returns `GpuRdmaError::UnsupportedDirectRdma` otherwise.
+  - `GpuRdmaMode::AllowHostStaging`: permits fallback through a pinned host
     staging buffer (`PinnedHostBuffer`).
-- `GpuRdmaConfig { mode, rdma_device, gid_index, allow_peermem }` -- `Default`
-  uses `Strict` with `allow_peermem: false` (`dmabuf`-only direct
-  registration) and auto-selects the closest RDMA device by PCI BDF when
-  `rdma_device` is `None`.
-- `GpuSnodeClient` -- wraps `SnodeClient` (`new`, `evict_ptr`, `evict_key`,
+- `GpuRdmaConfig { mode, rdma_device, gid_index, allow_peermem }`: the
+  `Default` implementation selects `Strict` with `allow_peermem: false`
+  (`dmabuf`-only direct registration) and chooses the nearest RDMA device by
+  PCI BDF when `rdma_device` is `None`.
+- `GpuSnodeClient`: wraps `SnodeClient` with `new`, `evict_ptr`, `evict_key`,
   `unsafe get_into_gpu`, `unsafe get_range_into_gpu`, `unsafe put_from_gpu`,
-  `unsafe append_from_gpu`, `unsafe copy_recovered_spans_to_gpu`).
-- `GpuFsClient` -- wraps `FsClient` (`new`, `evict_ptr`, `evict_key`,
+  `unsafe append_from_gpu`, and `unsafe copy_recovered_spans_to_gpu`.
+- `GpuFsClient`: wraps `FsClient` with `new`, `evict_ptr`, `evict_key`,
   `unsafe read_file_into_gpu`, `unsafe read_at_into_gpu`,
-  `unsafe write_from_gpu`, `unsafe append_from_gpu`).
-- `gpu_rdma_available()` -- returns `true` when `libcuda.so.1` can be loaded.
+  `unsafe write_from_gpu`, and `unsafe append_from_gpu`.
+- `gpu_rdma_available()`: returns `true` when `libcuda.so.1` can be loaded.
 
 ```rust
 use morze_fs_client::FsClient;
@@ -278,17 +281,18 @@ let (_read, _kind) = unsafe { gfs.read_at_into_gpu("/gpu/buf.bin", 0, dev_ptr, l
 gfs.evict_ptr(dev_ptr)?;
 ```
 
-Always call `evict_ptr(dev_ptr)` (or `evict_key(dev_ptr, len, generation)`)
-before freeing raw CUDA allocations so cached RDMA memory regions are
-deregistered before the driver reuses that virtual address.
+The caller must invoke `evict_ptr(dev_ptr)` (or
+`evict_key(dev_ptr, len, generation)`) before freeing raw CUDA allocations so
+cached RDMA memory regions are deregistered before the driver reuses the
+virtual address.
 
-Note that `GpuFsClient::write_from_gpu` appends to the target path (matching
-`append_from_gpu`); create the file first with `FsClient::create` and do not
-assume truncation.
+`GpuFsClient::write_from_gpu` appends to the target path (matching
+`append_from_gpu`). The caller must create the file with `FsClient::create`
+first and must not expect truncation.
 
 ## 8. Language Bindings
 
-All non-Rust bindings wrap the same core client stack:
+The non-Rust language bindings wrap the same core client stack:
 
 | Binding | Path | Docs | Transport |
 | --- | --- | --- | --- |
@@ -297,14 +301,15 @@ All non-Rust bindings wrap the same core client stack:
 | Go (CGo) | `client/lang/go` | [client/lang/go/](../../client/lang/go/) (`README.md`) | links `libmorze_ffi.a` |
 | Python >= 3.12 (PyO3 `abi3-py312`) | `client/lang/python` | [client/lang/python/](../../client/lang/python/) (`README.md`) | native `morze._native` |
 
-C ABI highlights (`client/lang/ffi/include/morze.h`):
+C ABI requirements and limits (`client/lang/ffi/include/morze.h`):
 
-- Maximum buffer length per call: `MORZE_MAX_FFI_BUF_BYTES` (64 MiB). Larger
-  lengths fail with `MORZE_ERR_INVALID_ARG` before allocation.
+- The maximum buffer length per call is `MORZE_MAX_FFI_BUF_BYTES` (64 MiB).
+  Larger lengths fail with `MORZE_ERR_INVALID_ARG` before allocation.
 - Individual handles (`MorzeFsClient`, `MorzeAppendHandle`, `MorzeReadHandle`,
-  `MorzeSnodeClient`, `MorzeGpuFsClient`, `MorzeGpuSnodeClient`) are **not**
-  thread-safe; share `MorzeFsPool` across threads instead.
-- `morze_last_error()` returns a thread-local string invalidated by the next
-  FFI call on that thread.
-- `morze_bytes_free()` frees every `MorzeBytes` output buffer;
-  `morze_append_close()` always consumes and frees its handle even on error.
+  `MorzeSnodeClient`, `MorzeGpuFsClient`, and `MorzeGpuSnodeClient`) are not
+  thread-safe; callers sharing across threads must use `MorzeFsPool`.
+- `morze_last_error()` returns a thread-local string that is invalidated by the
+  next FFI call on the same thread.
+- `morze_bytes_free()` frees every `MorzeBytes` output buffer.
+  `morze_append_close()` always consumes and frees its handle, even when it
+  returns an error.

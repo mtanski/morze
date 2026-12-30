@@ -1,45 +1,31 @@
 # Placement, Failure Domains, and Protection Codes
 
 `morze` computes shard locations locally using capacity-weighted Highest
-Random Weight (HRW) rendezvous hashing and supports hot replication, Cauchy
-Reed-Solomon (RS), and Uniform Cauchy Locally Recoverable Codes (ULRC) inside
-the same storage pool.
+Random Weight (HRW) rendezvous hashing. Storage pools support replication,
+systematic Cauchy Reed-Solomon (RS), and Uniform Cauchy Locally Recoverable
+Codes (ULRC) within the same pool.
 
-See [cnode.md](cnode.md) for how `cnode` publishes `ClusterMap` and pools,
-[rnode.md](rnode.md) for automated repair execution, and
-[../blocks/ec.md](../blocks/ec.md) for GF(2^8) codec and `MZEC` framing
-internals. The placement engine itself lives in `blocks/placement/src/lib.rs`
-and `blocks/placement/src/hierarchy.rs`.
+## 1. Guarantees
 
-## 1. Role & Guarantees
+Any client, `snode`, or `rnode` holding the current cluster map computes
+identical ranked drive lists for any `(pool_id, pg_id)` without contacting a
+placement coordinator. Cluster metadata stays `O(nodes)` with deterministic
+prefix ordering instead of maintaining static PG-to-device assignment tables.
 
-- **Zero-coordinator placement:** any client, `snode`, or `rnode` with the
-  current `ClusterMap` computes identical ranked drive lists locally for any
-  `(pool_id, pg_id)`.
-- **Minimal movement on change:** adding or removing a drive moves roughly
-  `1 / N` of PGs, matching ideal consistent hashing.
-- **Hard failure-domain separation:** simultaneous constraints (such as
-  `rack:1`, `power:2`, `net:2`) keep shards spread across independent fault
-  domains whenever cluster topology permits.
-- **Per-encoding repair precision:** every chunk carries an implicit 1-byte
-  `encoding_id` so mixed-encoding pools never probe unrelated chunk headers
-  during repair.
+Adding or removing a drive moves roughly `1 / N` of placement groups (PGs).
+Simultaneous failure-domain constraints (for example, `rack:1`, `power:2`, and
+`net:2`) spread shards across independent fault domains whenever the cluster
+topology permits.
 
-## 2. Design Rationale (Why This, Not X)
+Each chunk carries an implicit 1-byte `encoding_id`. Hot replicated writes and
+cold erasure-coded stripes can therefore share one pool for in-place tiering
+and filtered repair scans without cross-pool data copies or probing unrelated
+chunk headers.
 
-| Decision | Why chosen | Why not the obvious alternative |
-| --- | --- | --- |
-| Capacity-weighted HRW (`splitmix64`) | Stateless math with tiny metadata (`O(nodes)`), ideal `1/N` movement, and deterministic prefix ordering across protection schemes. | Static PG-to-device tables (CRUSH-like giant maps or central assignment DBs) require heavy rebalancing state and complex migration bookkeeping. |
-| Single pool with implicit `encoding_id` chunk tags | Hot `rep:3:2` writes and cold `ec`/`ulrc` stripes share one pool, allowing in-place re-encoding/tiering and instant `OP_POOL_LIST_PG` filtering during repair. | Separate per-encoding pools force cross-pool data copies to tier cold files; untagged mixed pools force `rnode` to read and parse headers on millions of unrelated chunks. |
-| `UniformLrc` at wide scale | Pure-XOR local repair reads only local-group siblings (~9x less traffic than wide RS) while preserving strong global fault tolerance. | Wide plain RS (`rs:16:4`, `rs:32:4`) must read all `k` surviving shards over the network to rebuild a single lost drive. |
+## 2. Capacity-Weighted HRW Scoring
 
-## 3. How It Works
-
-### Capacity-Weighted HRW Scoring
-
-For each candidate `c` with identifier `id = c.id` and sanitized capacity
-weight `w` (`c.weight` when finite and `>= 1.0`, otherwise `1.0` in
-`rank_candidates`), `morze-placement` computes:
+For each candidate `c` with identifier `id` and capacity weight `w`,
+`blocks/placement` computes:
 
 ```text
 h     = splitmix64(seed_a ^ splitmix64(seed_b ^ splitmix64(id)))
@@ -47,38 +33,45 @@ u     = ((h >> 11) + 0.5) / 2^53          // open interval (0.0, 1.0)
 score = w / (-ln(u))
 ```
 
-Candidates sort by descending `score` with ascending `id` as a deterministic
-tie-breaker. Because the ranked list for a PG does not depend on which
-`ProtectionSpec` you ask for, any smaller scheme is an exact prefix of a
-wider one for the same `(pool_id, chunk_id)`.
+Candidates sort by descending `score`, breaking ties by ascending `id`.
+Because the ranked drive list for a PG does not depend on the protection
+scheme, any smaller scheme is an exact prefix of a wider scheme for the same
+`(pool_id, chunk_id)`.
 
-### Failure-Domain Constraints & 200k-Drive Hierarchy
+Weight sanitization differs between the two lookup paths: the general
+constraint fallback clamps non-finite or `< 1.0` weights to `1.0`, whereas the
+hierarchical fast path skips leaves with non-finite or `<= 0.0` weights and
+preserves positive fractional weights in `(0.0, 1.0)`.
 
-Each `DomainConstraint` has the form `"dimension:max_per_domain"` (for
-example, `rack:1`, `power:2`, or `net:2`). Untagged candidates use
-`fallback_domain` so missing labels never accidentally collapse into one
-shared bucket.
+## 3. Failure-Domain Constraints
 
-- **Hierarchical fast path (`TopologyTree`):** for pools with a single
-  `max_per_domain = 1` constraint (or empty `domain_constraints` using
-  `failure_domain_level`), `PlacementIndex` builds a flat, contiguous
-  `TopologyTree` (`blocks/placement/src/hierarchy.rs`). Lookups run top-down
-  in `O(domains + fanout)` time with zero per-lookup heap allocations.
-- **General constraint fallback (`rank_candidates`):** pools with overlapping
-  constraints or `max_per_domain > 1` scan the sorted candidates once and stop
-  at `limit` targets. Optional `GroupAntiAffinity` ensures slots assigned to
-  the same local group (`idx % group_count`) never share a domain value.
-- **Auditing (`audit_placement`):** reports `max_observed`, total
-  `violations`, and `feasible` across every constraint dimension.
+Each constraint has the form `dimension:max_per_domain` (for example,
+`rack:1`, `power:2`, or `net:2`). Untagged candidates map to a fallback domain
+so missing labels do not collapse into a single shared bucket.
 
-Note on weight sanitization: `rank_candidates` clamps non-finite or `< 1.0`
-weights to `1.0`, whereas `TopologyTree` skips leaves with non-finite or
-`<= 0.0` weights and preserves positive fractional weights in `(0.0, 1.0)`.
+Pools with a single `max_per_domain = 1` constraint (or no explicit
+constraints, using the default failure-domain level) take a hierarchical fast
+path. It builds a flat, integer-indexed topology tree once per
+`(map_epoch, pool_id)` and runs lookups top-down in `O(domains + fanout)` time
+without allocating on the heap per lookup.
 
-### The `Replicate -> RS -> ULRC` Protection Ladder
+Pools with multiple simultaneous constraints or `max_per_domain > 1` use the
+general fallback path, which ranks and filters candidates linearly and stops
+once enough targets are selected. Optional group anti-affinity prevents slots in
+the same local group (`idx % group_count`) from sharing a domain value.
 
-`morze` uses one `ProtectionSpec` enum across placement, storage, re-encoding,
-and repair:
+Placement auditing reports observed maximums, constraint violations, and
+feasibility across every dimension.
+
+## 4. Protection Ladder
+
+All storage, placement, re-encoding, and repair paths share one protection
+specification covering three schemes:
+
+- `rep:n:w` -- `n` replicas with write quorum `w`.
+- `ec:k:m:stripe_unit` -- systematic Cauchy Reed-Solomon (`k + m <= 255`).
+- `ulrc:k:l:g:stripe_unit` -- Uniform Cauchy LRC with `g` global parities
+  and `l >= 2` pure-XOR local groups (`k + g >= l`, `k + l + g <= 255`).
 
 ```text
   Small / Hot Tier            Medium Cluster              Wide / Cold Tier
@@ -91,40 +84,40 @@ and repair:
   +----------------+         +----------------+          +-------------------+
 ```
 
-When to choose each scheme (matching `recommended_scheme_for_slots` in
-`proto/cnode/src/placement.rs`):
+Plain Reed-Solomon must read all `k` surviving shards to rebuild one lost
+drive. ULRC repairs a single failure inside a local group using pure XOR over
+only the surviving local siblings, reducing rebuild traffic by roughly 9x while
+retaining global parity tolerance for multi-shard losses.
+
+Recommended schemes by placeable failure-domain count are listed below:
 
 | Placeable failure domains | Recommended scheme | Overhead | Notes |
 | --- | --- | ---: | --- |
 | `3-6` domains (or hot WAL/small files) | `rep:3:2` | `3.00x` | Lowest write latency; `4+` domains needed for rebuild headroom after 1 loss. |
 | `7-11` domains | `ec:4:2:4096` | `1.50x` | Full 2-domain rebuild headroom at `8+` domains. |
-| `12-17` domains | `ec:8:3:4096` or `ec:6:3:4096` | `1.38-1.50x` | Good balance before widening to `10+4` or ULRC. |
+| `12-17` domains | `ec:8:3:4096` or `ec:6:3:4096` | `1.38-1.50x` | Balance between overhead and domain count before widening. |
 | `18-24` domains | `ec:10:4:4096` or `ec:12:4:4096` | `1.33-1.40x` | Full parity rebuild headroom with spike tolerance. |
-| `25-43` domains | `ulrc:16:2:3:4096` or `ulrc:24:3:3:4096` | `1.25-1.31x` | Fast pure-XOR local repair; global fallback on multi-loss. |
-| `44+` domains (and `2,000+` drives) | `ulrc:32:4:4:4096`, `ulrc:48:6:5:4096`, cold `ulrc:80:5:6` / `ulrc:120:8:8` | `~1.13-1.25x` | Lowest storage cost at scale with bounded single-drive repair fan-in. |
+| `25-43` domains | `ulrc:16:2:3:4096` or `ulrc:24:3:3:4096` | `1.25-1.31x` | Pure-XOR local repair; global RS fallback on multi-loss. |
+| `44+` domains (and `2,000+` drives) | `ulrc:32:4:4:4096`, `ulrc:48:6:5:4096`, cold `ulrc:80:5:6` / `ulrc:120:8:8` | `~1.13-1.25x` | Lowest overhead at scale with bounded single-drive repair fan-in. |
 
-### Mixed-Encoding Pools via Implicit `encoding_id`
+## 5. Mixed-Encoding Pools and `encoding_id`
 
-Each `Pool` assigns a compact 1-byte `encoding_id` to every distinct scheme it
-allows (`proto/cnode/src/map.rs`):
+Each pool assigns a stable 1-byte `encoding_id` to every protection scheme it
+permits:
 
-- `0` (`ENCODING_ID_DEFAULT`): the pool's `default_protection`.
-- `1..=254`: distinct entries in `allowed_protections` (in declaration order).
-- `0xFF` (`ENCODING_ID_ANY`): wildcard reserved for unfiltered PG listings.
+- `0`: pool default protection.
+- `1..=254`: distinct allowed protections, numbered in declaration order.
+- `0xFF`: wildcard reserved for unfiltered PG listings.
 
-`snode` stores that 1-byte tag alongside chunk metadata so:
+`snode` stores `encoding_id` alongside chunk metadata. `OP_POOL_LIST_PG`
+filters strictly by `(pg_id, encoding_id)`. `OP_POOL_RETAG` updates a chunk's
+`encoding_id` in place without copying data.
 
-- `OP_POOL_LIST_PG` returns only chunks matching `(pg_id, Some(encoding_id))`.
-- `OP_POOL_RETAG` updates a chunk's `encoding_id` in place with zero data copy.
-- `rnode` repairs replicated, RS, and ULRC chunks inside the same PG cleanly
-  without probing headers of unrelated encodings.
+## 6. Invariants and Failure Modes
 
-## 4. Data/Control Flow & Failure Modes
+### Replication Quorum
 
-### Replication Quorum Invariant
-
-For `Replicate { n, w }` (`n` total replicas, write quorum `w`), the read
-quorum is:
+For `rep:n:w`, the read quorum is:
 
 ```text
 R = n - w + 1
@@ -133,19 +126,18 @@ R = n - w + 1
 Because `R + w > n`, every read quorum intersects every committed write quorum
 in at least one replica.
 
-### Feasibility & In-Place Re-Encoding
+### Feasibility and In-Place Re-Encoding
 
-- **Cluster feasibility:** `proto/cnode/src/placement.rs` computes
-  `PoolFeasibility` with severity `Ok`, `Warning`, or `Error`, checking
-  whether enough distinct failure domains exist both to place a stripe and to
-  rebuild it after a domain loss.
-- **Write-before-commit re-encoding:** `blocks/ec/src/reencode.rs` provides
-  `transcode_extent` (rewrite a sealed extent as a packed `MZEC` stripe) and
-  `add_parity_in_place` (add `m` parity chunks to `k` replicated data chunks).
-  Both strictly write new shards first, atomically commit metadata second, and
-  drop old/extra replicas only after commit so retries after a crash are safe.
+Cluster feasibility checks classify each pool as `Ok`, `Warning`, or `Error`
+based on whether enough distinct failure domains exist both to place a stripe
+and to rebuild it after a domain loss.
 
-## 5. Operator & Verification Notes
+In-place re-encoding (rewriting a sealed extent as an `MZEC` stripe or adding
+`m` parity chunks to `k` replicated data chunks) writes new shards first,
+commits metadata atomically second, and drops old replicas only after commit.
+Retrying after a crash is safe.
+
+## 7. Operator Commands
 
 ```bash
 # Evaluate one scheme with the offline Markov durability calculator
@@ -169,3 +161,10 @@ morze-ctl --cnode-anchor ./anchor.json place --pool 1 --chunk 42 --rep rep:3:2
 morze-ctl --cnode-anchor ./anchor.json fs reencode \
   --protection ulrc:24:3:3:4096 /path/to/file
 ```
+
+## See Also
+
+- [cnode.md](cnode.md) -- topology and pool publication
+- [rnode.md](rnode.md) -- automated repair execution
+- [../blocks/ec.md](../blocks/ec.md) -- GF(2^8) codec and `MZEC` framing
+  details

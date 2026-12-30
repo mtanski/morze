@@ -1,33 +1,35 @@
 # The Shinkansen wire protocol
 
 This document is the normative specification for the Shinkansen wire
-format: datagram headers, frame layouts, RPC headers, sessions, dedup
-and replay, small and streaming RPC exchanges, flow control, and
-failure behavior.
+format: datagram headers, frame layouts, RPC headers, sessions,
+deduplication and replay, small and streaming RPC exchanges, flow
+control, and failure behavior.
 
-The Rust implementation is the authority for every byte layout, length,
-and bound. If this document and the code disagree, the code wins.
+The Rust implementation is authoritative for every byte layout, length,
+and bound. If this document and the source code disagree, the source
+code governs.
 
-Related documents:
-- [design.md](design.md), N3 through N24, for architectural rationale.
+Related manuals:
+- [design.md](design.md), N3 through N24, for architecture and sizing.
 - [config.md](config.md) for knob defaults, ranges, and constants.
 - [client.md](client.md) for the layered client design.
-- [sequential-ids.md](sequential-ids.md) for request id allocation and
-  the per-session dedup window.
+- [sequential-ids.md](sequential-ids.md) for request identifier
+  allocation and the per-session deduplication window.
 - [models.md](models.md) for the Quint models checking these rules.
-- [simulator.md](simulator.md) for deterministic loss/stall testing.
-- [af-xdp.md](af-xdp.md) for the AF_XDP zero-copy bearer.
+- [simulator.md](simulator.md) for deterministic loss and stall
+  testing.
+- [af-xdp.md](af-xdp.md) for the AF_XDP bearer.
 - [../reactor/reactor.md](../reactor/reactor.md) and
   [../reactor/coroutines.md](../reactor/coroutines.md) for the reactor
   and two-tier task model.
 
-Key properties enforced across the protocol:
+The protocol enforces the following properties:
 - Ordered delivery within each stream.
 - No cross-stream head-of-line blocking.
 - Credit conservation in frames and bytes.
 - Single-owner slots (the slot rule).
-- At-most-once execution per request ID.
-- Exactly-once delivery of every delivered message.
+- At-most-once execution per request identifier.
+- Exactly-once delivery of every message.
 - Session isolation across peer restarts.
 
 ## 1. Scope and vocabulary
@@ -42,10 +44,11 @@ All integers on the wire are **little-endian**.
 | **unit** | One reply message, up to 1 MiB (`UNIT_BYTES`). "Unit" is the streaming layer's term; "message" is the delivery layer's term. |
 | **stream** | One RPC. Every stream uses wire stream ID `1`; concurrent streams from a client are distinguished by `request_id`. |
 
-**Traffic classes.** The header's `class` byte separates latency-sensitive
-traffic from bulk data so that a large streaming reply never queues
-ahead of a small RPC or control frame. When built over a dual bearer,
-each class uses its own socket and the latency socket is drained first.
+**Traffic classes.** The header `class` byte separates
+latency-sensitive traffic from bulk data so that a large streaming
+reply never queues ahead of a small RPC or control frame. Over a dual
+bearer, each class uses its own socket and the latency socket is
+drained first.
 
 | Class | Value | Purpose | Frame size limit |
 | --- | --- | --- | --- |
@@ -54,18 +57,20 @@ each class uses its own socket and the latency socket is drained first.
 
 **Bulk-flow control frames:**
 - **GRANT** (client to server): authorizes a range of streaming units,
-  reports the released frontier (highest unit delivered to the
+  reports the released frontier (highest unit passed to the
   application), and optionally piggybacks step bitmaps. A `GRANT` with
   `n_units == 0` is a pure release carrying only the frontier.
 - **REPORT** (client to server): carries per-unit 64-bit step bitmaps
-  (section 8.5). This is bulk's only acknowledgement and repair request.
+  (section 8.5). `REPORT` and piggybacked `GRANT` bitmaps are the only
+  acknowledgements and repair requests for the bulk class.
 
 ## 2. Datagram shape
 
-**Why a fixed 36-byte header:** Receivers validate magic, version,
-length, and header CRC in O(1) before parsing any frame body. Fixed
-offsets keep the hot path branch-light: `packet_number` sits at bytes
-`24..32`, and `header_crc32c` sits at bytes `32..36`.
+Every datagram starts with a fixed 36-byte header. Receivers validate
+magic, version, length, and header CRC in O(1) time before parsing any
+frame body. Fixed offsets avoid branching on the receive path:
+`packet_number` occupies bytes `24..32`, and `header_crc32c` occupies
+bytes `32..36`.
 
 ```mermaid
 packet-beta
@@ -96,27 +101,28 @@ packet-beta
 | `packet_number` | 8 | Strictly monotonic per flow, never reused within a session. Compared serially (RFC 1982 style): `a < b` when wrapping distance `b - a` is in `(0, 2^63)`. |
 | `header_crc32c` | 4 | CRC-32C over the 36-byte header with this field zeroed. Always computed and always checked. |
 
-**Why frame size is negotiated per session:** A bulk frame must never
-exceed the path MTU, because IP fragmentation multiplies loss and
-breaks single-frame accounting.
+**Frame-size negotiation.** Bulk frame size is negotiated per session
+so that datagrams do not exceed the path MTU or trigger IP
+fragmentation, which multiplies loss and breaks single-frame accounting:
+
 - During the handshake, `HELLO` advertises the client's preferred
   payload size: `min(63 KiB, mtu - 92)`, bounded to `1024..=64512`.
-- `HELLO_ACK` responds with the smaller of the two offers, in the same
-  bounds.
-- Both sides cut every bulk frame at that negotiated size.
+- `HELLO_ACK` responds with the smaller of the two offers within the
+  same bounds.
+- Both endpoints fragment every bulk frame at the negotiated size.
 - The 92-byte headroom accounts for IP, UDP, and Shinkansen headers.
-- Typical values: `64512` on loopback (MTU 65536), `8908` at MTU 9000,
-  `1408` at MTU 1500.
+- Typical values are `64512` on loopback (MTU 65536), `8908` at MTU
+  9000, and `1408` at MTU 1500.
 - `63 KiB` (`FRAME_BYTES_MAX`) is the wire cap. The live value comes
   from `Session::set_path_mtu` or bearer path-MTU discovery.
 - The latency class always uses `FRAME_BYTES_LAT` (4 KiB).
 
 **Units stay constant at 1 MiB (`UNIT_BYTES`).** A full unit spans as
 many fragments as the negotiated frame size implies: 17 on loopback,
-118 at MTU 9000, 745 at MTU 1500.
+118 at MTU 9000, and 745 at MTU 1500.
 
-**Malformed datagrams are dropped before frame parsing.** Drop
-triggers:
+**Malformed datagrams are dropped before frame parsing.** Drop triggers
+are:
 - Length != 36-byte header + valid declared length.
 - Wrong `magic`.
 - Wrong `ver` (not `2`).
@@ -147,7 +153,7 @@ Each datagram carries exactly one frame, identified by the header
 | 14 | LIMIT | 8 | Server to client: advertised latency outstanding cap |
 | 15 | ASM_REPORT | 16 | Server to client: fragmented request assembly bitmap |
 
-Every arriving frame is validated before changing any state. A
+Every arriving frame is validated before modifying any state. A
 malformed frame is counted and dropped.
 
 ### DATA (type 2)
@@ -171,10 +177,10 @@ Followed by `size` payload bytes.
 | `size` | Payload bytes in this frame, including the RPC or reply header. |
 | `flags` | Bit `1` = `FIRST`, bit `2` = `LAST`, bit `4` = `UNIT_END`. |
 
-**Why every reply fragment carries the 11-byte reply header:** The
-header contains `request_id`, which lets the receiver route any
-fragment directly to its stream without maintaining per-packet state.
-`status` and `code` are read from the `FIRST` fragment only.
+Every reply fragment carries the 11-byte reply header containing
+`request_id`. This allows the receiver to route any fragment directly
+to its stream without per-packet state. The `status` and `code` fields
+are read from the `FIRST` fragment only.
 
 Flag combinations:
 - Requests (small or streaming): `FIRST | LAST`.
@@ -195,16 +201,17 @@ Malformed cases (counted and dropped before any state change):
   (gap, run) x count            gap >= 0, run >= 1, each a single byte
 ```
 
-ACK encodes packet numbers as `(gap, run)` byte pairs walking downward
-from `largest`. The first pair has `gap = 0`. Each pair acknowledges
-`run` consecutive packets below a hole of `gap` unacked packets.
-`credits` equals the total acknowledged run length.
+`ACK` encodes packet numbers as `(gap, run)` byte pairs walking
+downward from `largest`. The first pair has `gap = 0`. Each pair
+acknowledges `run` consecutive packets below a hole of `gap`
+unacknowledged packets. `credits` equals the total acknowledged run
+length.
 
-**Default path:** No session sends `ACK` frames. For small RPCs, the
+On the default path, no session sends `ACK` frames. For small RPCs, the
 reply itself acknowledges the request packet. For bulk streams,
 `REPORT` and `GRANT` step bitmaps are the only acknowledgements. On a
 server, an arriving `ACK` is validated; if valid, it is counted as
-ignored and releases nothing.
+ignored and releases no state.
 
 Malformed cases:
 - Body length != `21 + 2 x count`.
@@ -212,10 +219,10 @@ Malformed cases:
 
 ### GRANT (type 4)
 
-**Why combine window, frontier, and bitmaps in one frame:** Sending
-one control frame per re-grant cuts reverse-path traffic and lets a
-single message authorize new units, release delivered units, and
-acknowledge received steps.
+`GRANT` combines the unit window, the released frontier, and optional
+step bitmaps in one frame. This reduces reverse-path traffic by
+allowing a single message to authorize new units, release delivered
+units, and acknowledge received steps.
 
 ```mermaid
 packet-beta
@@ -261,22 +268,25 @@ packet-beta
 Followed by `count` entries (`1..=32`), each `(unit_seq: u32, bitmap: u64)`
 (12 bytes per entry).
 
-**Why step bitmaps are both ack and repair:**
-- A **SET** bit frees the server's pooled frames lying fully inside
-  that 16 KiB step because the client holds all its bytes.
+Each step bitmap serves as both an acknowledgement and a repair request:
+
+- A **SET** bit frees the server's pooled frames lying wholly inside
+  that 16 KiB step because the client holds all bytes of the step.
 - A **CLEAR** bit requests retransmission of the already-sent pieces
   for that step.
 
-Clients send `REPORT` on the latency class when the repair timer fires:
+Clients transmit `REPORT` on the latency class when the repair timer
+fires:
 - Head unit incomplete after `UNIT_REPAIR_AFTER_MS` (50 ms) since its
   first fragment arrived.
 - Head unit silent for `UNIT_REPAIR_AFTER_MS` (sent with an empty
   bitmap).
-- Plus up to 32 entries covering units heard since the last report.
+- Up to 32 additional entries covering units heard since the previous
+  report.
 
 If a client reports a clear bit for a unit at or below the server's
-`released_to` frontier, the server refuses repair and ends the stream
-with `CODE_REPAIR_UNAVAILABLE` (`0x0FF5`) as that unit's single
+`released_to` frontier, the server refuses repair and terminates the
+stream with `CODE_REPAIR_UNAVAILABLE` (`0x0FF5`) as that unit's single
 fragment.
 
 Malformed cases:
@@ -307,13 +317,13 @@ packet-beta
 | Field | Meaning |
 | --- | --- |
 | `nonce` | Fresh 64-bit random value identifying this handshake attempt. |
-| `versions` | Supported wire version bitmask. Must be non-zero and contain bit for version `2`; otherwise rejected with no fallback. |
+| `versions` | Supported wire version bitmask. Must be nonzero and contain the bit for version `2`; otherwise rejected with no fallback. |
 | `features` | Feature bitmask offered by the client. |
 | `max_message` | Sender's maximum message size in bytes. |
 | `frame_size` | Client's preferred bulk payload size, `min(63 KiB, mtu - 92)`, in `1024..=64512`. |
 | `time` | Sender's clock timestamp. |
 
-Exact body length is 34 bytes. Any other length or out-of-range
+The exact body length is 34 bytes. Any other length or out-of-range
 `frame_size` is malformed.
 
 ### HELLO_ACK (type 1)
@@ -339,8 +349,8 @@ packet-beta
 | `reset_token` | 128-bit token reserved for stateless resets. |
 | `frame_size` | Negotiated bulk frame size: `min(client_offer, server_offer)`. |
 
-Exact body length is 53 bytes. Any other length or `version != 2` is
-malformed.
+The exact body length is 53 bytes. Any other length or `version != 2`
+is malformed.
 
 ### RESEND (type 13)
 
@@ -353,10 +363,10 @@ packet-beta
 ```
 
 Client-to-server resend request for the latency class (32 bytes fixed).
-Replays stored single replies only; streamed replies use `REPORT` and
-resume (section 8.5). `have_packet` is the largest reply packet already
-seen (`0` = none). `[first_packet, last_packet]` is the inclusive
-re-send window.
+It replays stored single replies only; streamed replies use `REPORT`
+and resume (section 8.5). `have_packet` is the largest reply packet
+already seen (`0` = none). `[first_packet, last_packet]` is the
+inclusive resend window.
 
 ### ASM_REPORT (type 15)
 
@@ -389,24 +399,24 @@ caller. They decode to nothing and encode an empty body.
 
 ### DEADLINE and CANCEL
 
-The caller drives a single clock: `deadline_ms` is written as
-`now + relative_deadline`, and expiry checks compare against the
+The caller supplies a single monotonic clock: `deadline_ms` is written
+as `now + relative_deadline`, and expiry checks compare against the
 `now_ms` passed into each poll. The session never reads a wall clock.
 
 When a deadline expires:
-- The engine emits `TimedOut` locally without sending anything.
+- The engine emits `TimedOut` locally without sending any packet.
 - The in-flight entry and its packet credit are released.
 - Any late reply is dropped silently.
 
-Explicit caller cancellation does the same. Because the server
-deduplicates by `(peer, request_id)`, re-issuing a cancelled request
-with the same ID replays the original reply instead of re-running the
-handler.
+Explicit caller cancellation follows the same path. Because the server
+deduplicates by `(peer, request_id)`, reissuing a cancelled request
+with the same identifier replays the original reply instead of
+re-executing the handler.
 
 ## 4. The RPC surface
 
-Each RPC is one stream. Messages are delivered once, in order, and only
-when complete.
+Each RPC is one stream. Messages are passed to the application once, in
+order, and only when complete.
 
 **Request header (64 bytes):**
 
@@ -449,12 +459,12 @@ packet-beta
 | `request_id` | Echoed from the request. Reply body starts at byte 11. |
 
 **RPC operations:**
-- **Small**: one request, one reply.
-- **Streaming**: one request, a credited stream of reply units. A
+- **Small:** one request, one reply.
+- **Streaming:** one request, a credited stream of reply units. A
   request larger than one datagram is fragmented client-side on `blk`
   and reassembled server-side before dispatch.
-- **Staged**: reserved op tag for independent idempotent messages on
-  separate streams (not built).
+- **Staged:** reserved operation tag for independent idempotent
+  messages on separate streams (not built).
 
 **Status and error codes:**
 
@@ -474,10 +484,10 @@ packet-beta
 
 ## 5. Sessions
 
-**Why a nonce-keyed handshake:** Clients open with a random nonce so
-that a retransmitted `HELLO` is answered idempotently with the same
-`session_id`, while a restarted peer generates a fresh nonce and gets a
-brand new session whose dedup window is isolated from the old one.
+Clients initiate a session with a random nonce so that a retransmitted
+`HELLO` is answered idempotently with the same `session_id`. A
+restarted peer generates a fresh nonce and receives a distinct session
+whose deduplication window is isolated from the previous session.
 
 ```mermaid
 sequenceDiagram
@@ -499,13 +509,13 @@ Handshake behavior:
 - On its first poll, an unassigned client sends `HELLO` and retries
   with the same nonce every 100 ms until `HELLO_ACK` arrives.
 - Submits attempted before assignment fail locally with
-  `SubmitError::Handshake` without minting a request ID.
-- The server allocates session IDs starting at `1` (`0` is unassigned),
-  keyed by `(peer, nonce)`.
+  `SubmitError::Handshake` without minting a request identifier.
+- The server allocates session identifiers starting at `1` (`0` is
+  unassigned), keyed by `(peer, nonce)`.
 - A `HELLO` whose version mask lacks version `2` is dropped as
   malformed with no fallback.
 - A header with `ver != 2` fails header validation on the client and
-  ends the handshake with a single
+  terminates the handshake with a single
   `Event::HandshakeFailed { VersionMismatch }`.
 - The header `session_id` is routing metadata, not admission control.
   A single server session serves all peers' sub-sessions, keyed by
@@ -514,31 +524,32 @@ Handshake behavior:
   to unassigned. The next submit triggers a new `HELLO` while in-flight
   requests on the old session finish normally.
 
-**Bounded peer table.** Per-peer state (windows, blackholes, limits)
-lives in a table bounded by `max_tracked_peers` (default 4096). When
-full, the server evicts the least-recently-active peer holding no
-resources. If all tracked peers hold state, datagrams from new peers
-are dropped and counted.
+**Bounded peer table.** Per-peer state (windows, blackholes, and
+limits) resides in a table bounded by `max_tracked_peers` (default
+4096). When full, the server evicts the least-recently-active peer
+holding no resources. If all tracked peers hold state, datagrams from
+new peers are dropped and counted.
 
-**Per-peer limits** (defaults below; see config.md for full tables):
+**Per-peer limits** (defaults below; full tables appear in
+[config.md](config.md)):
 - `peer_max_streams` (64): concurrent streaming RPCs per peer. Excess
   requests are refused with `RESOURCE_EXHAUSTED` (`0x0FF3`).
 - `peer_max_pending` (64): deferred requests per peer. Excess requests
   are refused with `RESOURCE_EXHAUSTED`.
-- **Dynamic-threshold admission** (design.md, N24): the server
-  advertises `occupied + shared free` per peer via `LIMIT` frames.
-  Clients past their advertised cap park locally (`NoCredit`) without
-  putting traffic on the wire.
+- **Dynamic-threshold admission** ([design.md](design.md), N24): the
+  server advertises `occupied + shared free` per peer via `LIMIT`
+  frames. Clients past their advertised cap park locally (`NoCredit`)
+  without placing traffic on the wire.
 - `peer_ceiling_num` / `peer_ceiling_den` (1/4): contested ceiling in
   bytes of held frames as a fraction of `pool_bytes`. An uncontested
-  peer may use the whole pool. Retransmits bypass this gate.
+  peer may use the whole pool. Retransmissions bypass this gate.
 - `pool_bytes` (1 GiB): total frame pool budget.
-- `dedup_max_entries` (4096): dedup table entry cap; oldest evicted
-  first.
+- `dedup_max_entries` (4096): deduplication table entry cap; oldest
+  entries are evicted first.
 - `grant_bytes_max` (16 MiB): maximum outstanding units per stream, in
   bytes (always at least one unit).
-- `window_bytes_blk` (16 MiB): bulk class window across all streams
-  for sent-but-unreleased fragments.
+- `window_bytes_blk` (16 MiB): bulk class window across all streams for
+  sent-but-unreleased fragments.
 - `peer_floor_bytes` (2 MiB): reserved per-peer share respected at the
   pause watermark.
 - `max_tracked_peers` (4096): maximum tracked peers.
@@ -546,38 +557,41 @@ are dropped and counted.
 **Garbage-threshold blackhole (constant).** A peer sending `>= 1000`
 malformed datagrams in one second, or `> 1%` malformed after sending
 `>= 10000` datagrams in that second, is blackholed for 1000 ms. Each
-repeat doubles the penalty up to 60 s. One clean second resets it to
-the base penalty.
+repeat doubles the penalty up to 60 s. One second without malformed
+datagrams resets the penalty to the base value.
 
 ## 6. Dedup and replay
 
-**Why peer-scoped sequential dedup:** Keying by `(peer, session)`
-prevents two clients from colliding on the same request ID. Using
-sequential IDs (session in high 32 bits, seq in low 32 bits) lets the
-window base advance over the contiguous admitted prefix and bounds
-state by deadline plus memory budgets (sequential-ids.md).
+Keying the deduplication table by `(peer, session)` prevents two
+clients from colliding on the same request identifier. Sequential
+identifiers (session in the high 32 bits, sequence number in the low
+32 bits) allow the window base to advance over the contiguous admitted
+prefix and bound state by deadline and memory budgets
+([sequential-ids.md](sequential-ids.md)).
 
 **Decision order at the server gate:**
-1. **Deadline check (first):** If past `deadline_ms` + skew grace,
+1. **Deadline check (first):** if past `deadline_ms` + skew grace,
    refuse with `CODE_ID_EXPIRED` (`0x0FF6`) regardless of table state.
-2. **Held entry:** Replay the stored reply for both idempotent and
+2. **Held entry:** replay the stored reply for both idempotent and
    non-idempotent requests without re-running the handler. A
-   payload-less streamed marker re-runs only if the op is idempotent.
+   payload-less streamed marker re-runs only if the operation is
+   idempotent.
 3. **Below window base, no entry held, inside deadline:**
-   - Idempotent op: re-run.
-   - Non-idempotent op: refuse with `CODE_REPAIR_UNAVAILABLE` (`0x0FF5`).
-     Never runs twice.
-4. **At or past `base + WINDOW`:** Refuse immediately with `ID_AHEAD`
+   - Idempotent operation: re-run.
+   - Non-idempotent operation: refuse with `CODE_REPAIR_UNAVAILABLE`
+     (`0x0FF5`). Never execute twice.
+4. **At or past `base + WINDOW`:** refuse immediately with `ID_AHEAD`
    (`0x0FF7`).
-5. **Ahead of head inside window:** Park behind the gap. Never re-run
+5. **Ahead of head inside window:** park behind the gap. Never re-run
    silently.
 
-**What the table stores:**
-- Small RPCs: the full reply payload.
-- Streaming RPCs: only the executed ID (no payload). Live stream frames
-  live in the outbox, never duplicated in the dedup table.
+**Table contents:**
+- Small RPCs store the full reply payload.
+- Streaming RPCs store only the executed identifier (no payload). Live
+  stream frames remain in the outbox and are not duplicated in the
+  deduplication table.
 
-**Retention bounds:** An entry is removed at `deadline_ms` +
+**Retention bounds.** An entry is removed at `deadline_ms` +
 `OUTBOX_DEADLINE_GRACE_MS`, or earlier when per-peer budgets fill
 (oldest first):
 - `DEDUP_MAX_ENTRIES_PER_PEER`: 65,536 entries for payload-less
@@ -585,21 +599,21 @@ state by deadline plus memory budgets (sequential-ids.md).
 - `DEDUP_BYTES_PER_PEER`: 64 MiB for payload-bearing small replies.
 
 **Admission runs between lookup and handler.** A new request must pass
-per-peer limits. Refusals are recorded in the dedup table so the window
-base can advance past the refused sequence number instead of parking
-every successor forever. Re-sending a refused ID replays the refusal;
-the caller must retry under a fresh ID. Requests that hit an existing
-dedup entry skip admission entirely.
+per-peer limits. Refusals are recorded in the deduplication table so
+the window base can advance past the refused sequence number instead of
+parking every successor indefinitely. Resending a refused identifier
+replays the refusal; the caller must retry under a fresh identifier.
+Requests that hit an existing deduplication entry bypass admission.
 
 **Resuming an in-progress stream.** A retransmitted streaming request
-carries the client's delivered unit count in the header's `digest`
-field. The server frees frames for units at or below that resume point
-and re-sends retained units above it from the outbox. Duplicates making
-no progress are dropped. Replaying a finished stream returns
+carries the client's delivered unit count in the header `digest` field.
+The server frees frames for units at or below that resume point and
+re-sends retained units above it from the outbox. Duplicates making no
+progress are dropped. Replaying a finished stream returns
 `CODE_REPAIR_UNAVAILABLE` (`0x0FF5`).
 
-Outboxes and pending-completion tables are keyed by `(peer, request_id)`
-the same way, isolating peers from each other.
+Outboxes and pending-completion tables are keyed by `(peer,
+request_id)` in the same way, isolating peers from each other.
 
 ## 7. The small RPC (lat)
 
@@ -620,33 +634,34 @@ sequenceDiagram
 ```
 
 **Request path:**
-1. The client charges the flow window **before** minting `request_id`.
-   If the window is full, the submit fails locally without burning a
-   sequence number or leaving a gap in the server's dedup window.
+1. The client charges the flow window before minting `request_id`. If
+   the window is full, the submit fails locally without consuming a
+   sequence number or leaving a gap in the server's deduplication
+   window.
 2. It packs the 64-byte RPC header and body into a `DATA` frame, sends
    it with the next packet number, and stores the entry in its
    in-flight table.
 3. For streaming requests exceeding one datagram, the client fragments
    the payload on `blk` at the negotiated frame size. The server
-   reassembles it before running the gate. On retransmit, the client
-   probes with the initial unit; the server responds to duplicate
-   fragments with `ASM_REPORT` (type 15), and the client re-sends only
-   uncovered 16 KiB steps.
-4. The server validates the header, runs the dedup gate, executes the
-   handler once, records the reply, and sends it back on the same
-   stream ID and message sequence.
+   reassembles it before running the gate. On retransmission, the
+   client probes with the initial unit; the server responds to
+   duplicate fragments with `ASM_REPORT` (type 15), and the client
+   re-sends only uncovered 16 KiB steps.
+4. The server validates the header, runs the deduplication gate,
+   executes the handler once, records the reply, and sends it back on
+   the same stream ID and message sequence.
 
-**Completion path:** The client matches replies by `request_id`. A
+**Completion path.** The client matches replies by `request_id`. A
 match completes the RPC and frees the request's packet credit (the
-reply itself is the ack). Deadline expiry emits `TimedOut` and frees
-the credit identically.
+reply acknowledges the request). Deadline expiry emits `TimedOut` and
+frees the credit identically.
 
 **Pipelining.** Clients pipeline multiple in-flight requests keyed by
-`request_id`. Concurrency is capped by the flow's `Budget`, not by the
-in-flight table. `on_ack_packet` frees packets individually by name.
+`request_id`. Concurrency is capped by the flow `Budget`, not by the
+in-flight table. `on_ack_packet` frees packets individually by number.
 
 **Byte-bounded flow window.** The latency flow enforces both:
-- `max_unacked_frames` unacked frames in flight.
+- `max_unacked_frames` unacknowledged frames in flight.
 - `max_bytes` total datagram bytes in flight (default:
   `max_unacked_frames x frame_size`; configurable via
   `Budget::with_max_bytes`).
@@ -654,27 +669,28 @@ in-flight table. `on_ack_packet` frees packets individually by name.
 A full window fails submit locally with `NoCredit`. A datagram larger
 than `max_bytes` fails with `OverBudget`.
 
-**Packet-threshold retransmit.** When an ACK names packet `n + 3` or
-later (packet threshold = 3), every unacked packet below
-`max_acked - 3` is declared lost. The client re-sends from its stored
-payload under a fresh packet number with a recomputed header CRC.
-Retransmits do not reset the deadline. There is no exponential backoff.
+**Packet-threshold retransmit.** When an acknowledgement names packet
+`n + 3` or later (packet threshold = 3), every unacknowledged packet
+below `max_acked - 3` is declared lost. The client re-sends from its
+stored payload under a fresh packet number with a recomputed header
+CRC. Retransmissions do not reset the deadline. There is no exponential
+backoff.
 
 **Time-based resend (PTO).** The packet threshold cannot detect a
-stalled ACK frontier (such as a burst drop filling a receive buffer).
-An RFC 9002 PTO timer backs it up using a microsecond RTT estimator:
-`srtt + 4 * rttvar + 1 ms ack delay`. The timer doubles on consecutive
-fires and uses a 50 ms floor before the first sample (seeded by the
-`HELLO` handshake). Sessions without a microsecond clock derive
-samples from millisecond poll times scaled by 1000. Duplicates are safe
-because of server dedup.
+stalled acknowledgement frontier (for example, a burst drop filling a
+receive buffer). An RFC 9002 PTO timer backs it up using a microsecond
+RTT estimator: `srtt + 4 * rttvar + 1 ms ack delay`. The timer doubles
+on consecutive fires and uses a 50 ms floor before the first sample
+(seeded by the `HELLO` handshake). Sessions without a microsecond clock
+derive samples from millisecond poll times scaled by 1000. Duplicates
+are safe because of server deduplication.
 
 ## 8. The streaming RPC (blk)
 
-A streaming RPC delivers each reply message to the application as soon
-as it is complete, in stream order. It buffers out-of-order messages
-until predecessors arrive, never exposing a gap. The RPC remains open
-until the message carrying `LAST` is delivered.
+A streaming RPC passes each reply message to the application as soon as
+it is complete, in stream order. It buffers out-of-order messages until
+predecessors arrive, never exposing a gap. The RPC remains open until
+the message carrying `LAST` is delivered.
 
 ### 8.1 The exchange
 
@@ -709,8 +725,8 @@ sequenceDiagram
 - A unit is at most 1 MiB (`UNIT_BYTES`) at every MTU.
 - Fragments are cut to the session's negotiated frame size (section 2),
   up to `FRAME_BYTES_MAX` (63 KiB).
-- Full unit fragment counts: 17 on loopback, 118 at MTU 9000, 745 at
-  MTU 1500.
+- Full unit fragment counts: 17 on loopback, 118 at MTU 9000, and 745
+  at MTU 1500.
 - Fragment identity is `(stream, unit, fragment_index)`, where
   `fragment_index = offset / frame_size`.
 - Repair bitmaps are always 64 bits over fixed 16 KiB steps
@@ -728,8 +744,8 @@ Malformed cases (counted and dropped before any state change):
 
 ### 8.3 Grants and the released frontier
 
-**Why receiver-driven grants:** Grants bound client receive memory by
-construction instead of trusting sender congestion windows.
+Receiver-driven grants bound client receive memory by construction
+rather than relying on sender congestion windows:
 
 - On submit, the client sends an initial `GRANT` for whole units sized
   from `grant_bytes_max` (default: 16 units of 1 MiB = 16 MiB).
@@ -738,7 +754,7 @@ construction instead of trusting sender congestion windows.
   table (1024 entries).
 - The client drops and counts as malformed any fragment for an
   ungranted unit.
-- **Grant-ahead:** Once at least half of the outstanding grant has been
+- **Grant-ahead:** once at least half of the outstanding grant has been
   delivered, the client re-grants to refill the window. Each re-grant
   carries `released_to`, allowing the server to free every unit at or
   below that frontier.
@@ -774,39 +790,41 @@ each completed unit is acknowledged once.
 
 **Repair timer.** Every poll checks two triggers using
 `UNIT_REPAIR_AFTER_MS` (50 ms):
-- **Incomplete head unit:** Reports the head unit's bitmap even without
-  `UNIT_END`, preventing a lost tail fragment from wedging the stream.
+- **Incomplete head unit:** reports the head unit's bitmap even without
+  `UNIT_END`, preventing a lost tail fragment from stalling the stream.
   Also includes up to 32 known-incomplete later units.
-- **Head-unit silence:** If nothing has been heard for the head unit
+- **Head-unit silence:** if nothing has been heard for the head unit
   for 50 ms, reports it with an empty bitmap. Reports repeat no faster
   than the repair interval.
 
 ### 8.5 Reports and repair
 
-**Why fixed 16 KiB steps:** Both reply (`REPORT` / `GRANT` piggyback)
-and request (`ASM_REPORT`) bitmaps cover the 1 MiB unit in 64 fixed
-16 KiB steps (`REPAIR_STEP_BYTES`), independent of MTU. Nothing on the
-wire is denominated in fragment counts.
-- A **SET** bit means every byte of that 16 KiB step has arrived. The
-  server frees pooled frames lying wholly inside it.
+Both reply (`REPORT` and `GRANT` piggyback) and request (`ASM_REPORT`)
+bitmaps cover the 1 MiB unit in 64 fixed 16 KiB steps
+(`REPAIR_STEP_BYTES`), independent of MTU. Nothing on the wire is
+denominated in fragment counts:
+
+- A **SET** bit indicates that every byte of that 16 KiB step has
+  arrived. The server frees pooled frames lying wholly inside the
+  step.
 - A **CLEAR** bit requests retransmission of already-sent pieces
   overlapping that step.
-- Tradeoff: at MTU 1500, one lost 1.4 KiB frame re-sends its entire
+- Trade-off: at MTU 1500, one lost 1.4 KiB frame retransmits its entire
   16 KiB step (12-13 frames).
 
 Repair mechanics:
 - A piece is re-sent only when every piece of its unit overlapping that
   clear step has already been sent. In-flight window-limited units are
   not duplicated.
-- Retransmits re-stamp the cached pooled frame in place with a fresh
-  packet number and recomputed header CRC. No re-encoding or copying
-  occurs, and repair consumes no packet credit.
+- Retransmissions re-stamp the cached pooled frame in place with a
+  fresh packet number and recomputed header CRC. No re-encoding or
+  copying occurs, and repair consumes no packet credit.
 - `GRANT` frames piggyback the same step bitmaps, so re-grants double
   as acknowledgements.
 - Reporting a clear bit for a unit at or below `released_to` ends the
   stream with `CODE_REPAIR_UNAVAILABLE` (`0x0FF5`).
 
-**No per-frame ACK exists in `blk`.** Any `ACK` arriving for a bulk
+No per-frame `ACK` exists in `blk`. Any `ACK` arriving for a bulk
 stream is validated, counted, and ignored.
 
 ### 8.6 The server send half
@@ -818,11 +836,11 @@ all streams), the frame pool, and the client's grant.
 **Fair pump.** Each pass gives every outbox one turn to send at most
 one fragment. Passes repeat until nothing can send, and the starting
 outbox rotates each poll. Sending one fragment per turn prevents a full
-1 MiB burst from overrunning socket buffers and wedging the tail.
+1 MiB burst from overrunning socket buffers and stalling the tail.
 
 **Retention.** Sent fragments remain in pooled frame slots until freed
-by a step bitmap, the `GRANT` frontier, or expiry. The dedup table
-holds no payload for streaming RPCs.
+by a step bitmap, the `GRANT` frontier, or expiry. The deduplication
+table holds no payload for streaming RPCs.
 
 **Expiry.** An outbox is freed when either:
 - **Done:** every sent fragment is released and every unit is covered
@@ -835,7 +853,7 @@ holds no payload for streaming RPCs.
 **Contested per-peer ceiling.** When multiple peers hold frames, each
 peer is capped in bytes of held frames at
 `peer_ceiling_num * pool_bytes / peer_ceiling_den` (checked per
-fragment). An uncontested peer can use the entire pool. Retransmits
+fragment). An uncontested peer can use the entire pool. Retransmissions
 bypass this cap.
 
 ### 8.7 Incremental server push
@@ -854,13 +872,13 @@ outbox:
 
 ### 8.8 Defences on the streaming path
 
-- **Stream cap:** New streams are refused with `RESOURCE_EXHAUSTED`
+- **Stream cap:** new streams are refused with `RESOURCE_EXHAUSTED`
   (`0x0FF3`) once a peer holds `peer_max_streams` (default 64) live
   outboxes.
-- **TOO_LARGE:** Reply bodies over 1 MiB (`UNIT_BYTES`) are refused
+- **TOO_LARGE:** reply bodies over 1 MiB (`UNIT_BYTES`) are refused
   whole with `TOO_LARGE` (`0x0FF4`).
 - **Pool watermarks** (percent of `pool_bytes` in use, checked every
-  poll and on stream admission; constants in config.md):
+  poll and on stream admission; constants in [config.md](config.md)):
 
 | Watermark | Threshold | Action |
 | --- | --- | --- |
@@ -921,18 +939,18 @@ outbox:
 - **Unused frames:** `FIN`, `RESET_STREAM`, `GOODBYE`,
   `STATELESS_RESET`, `PING`, and `PONG` are not sent on the default
   path. Cancellation uses caller-level semantics.
-- **No per-frame `ACK`:** Replies acknowledge small requests; step
+- **No per-frame `ACK`:** replies acknowledge small requests; step
   bitmaps acknowledge bulk streams.
-- **Staged RPCs:** Reserved op tag only; not built.
+- **Staged RPCs:** reserved op tag only; not built.
 - **RDMA explicit slots:** `GRANT` kind `1` is reserved; the RDMA
   bearer is currently a stub.
-- **Latency RTT time threshold:** Loss detection uses packet threshold
+- **Latency RTT time threshold:** loss detection uses packet threshold
   `3` plus a fixed/PTO-backed timer; the bulk repair timer is a fixed
   50 ms (`UNIT_REPAIR_AFTER_MS`).
-- **`stream_push!` macro:** Producers construct `sync_channel` directly.
-- **Dynamic congestion control:** Fixed byte windows and
+- **`stream_push!` macro:** producers construct `sync_channel` directly.
+- **Dynamic congestion control:** fixed byte windows and
   dynamic-threshold `LIMIT` caps bound load.
-- **Migration and path validation:** Single-path trusted fabric. Path
+- **Migration and path validation:** single-path trusted fabric. Path
   MTU is discovered at bearer bind (`BatchIoUring::bind_for_path`) with
   `EMSGSIZE` fallback, never IP-fragmented.
 

@@ -1,32 +1,32 @@
-# Configuration reference
+# Configuration Reference
 
-Every enforceable limit lives in `shinkansen::config::Limits` (applied
-with `Session::set_limits`) or `shinkansen::transport::Budget` (passed
-at session construction). Policy and wire values that do not vary by
-machine class are named `pub const` values in `shinkansen::config`.
+Every enforceable limit lives in `shinkansen::config::Limits` (applied with
+`Session::set_limits`) or `shinkansen::transport::Budget` (passed at session
+construction). Policy and wire values that do not vary by machine class are
+named `pub const` values in `shinkansen::config`.
 
-The unit test `config_reference_lists_every_knob` in `src/config.rs`
-reads this file and fails if any field or constant name is missing, so
-this reference cannot drift from the code.
+The unit test `config_reference_lists_every_knob` in `src/config.rs` reads
+this file and fails if any field or constant name is missing, preventing the
+reference from drifting from the implementation.
 
 ## Knob or constant
 
-Why separate them: exposing wire-coupled or universal policy numbers
-as runtime knobs lets operators misconfigure nodes into incompatible
-wire shapes or unsafe behavior.
+Wire-coupled and universal policy values are kept as constants rather than
+run-time knobs so operators cannot misconfigure nodes into incompatible wire
+shapes or unsafe behavior:
 
-- **Knob**: varies with machine class and does not change wire layout
-  (pool size, windows, grants, per-peer caps, ring depths).
-- **Constant**: identical on every machine class or fixed by the wire
-  (unit size, repair step, watermark percentages, blackhole limits).
+- **Knob:** varies with machine class and does not change wire layout (pool
+  size, windows, grants, per-peer caps, ring depths).
+- **Constant:** identical on every machine class or fixed by the wire (unit
+  size, repair step, watermark percentages, blackhole limits).
 
 Rules:
 
-- `Limits::validate()` runs inside `set_limits` and panics on
-  inconsistent values so misconfigurations fail closed at startup.
-- Loading from disk is the host application's job.
-  Loaders must reject unknown keys.
-- Precedence: built-in default, machine-class profile, config file,
+- `Limits::validate()` runs inside `set_limits` and panics on inconsistent
+  values so misconfigurations fail closed at startup.
+- Loading from disk is the host application's responsibility. Loaders must
+  reject unknown keys.
+- Precedence is built-in default, machine-class profile, config file, then
   per-node overrides.
 - Effective values and counters are exposed via `Session::limits`,
   `flow_outstanding`, `flow_bytes_outstanding`, `refused`, `dropped`,
@@ -36,26 +36,27 @@ Rules:
 
 `validate()` rejects:
 
-- `pool_bytes == 0` or `pool_bytes < SLOT_BYTES_BLK + SLOT_BYTES_LAT`
-  (must hold at least one bulk slot and one small slot).
+- `pool_bytes == 0` or `pool_bytes < SLOT_BYTES_BLK + SLOT_BYTES_LAT` (must
+  hold at least one bulk slot and one small slot).
 - `pool_bytes < 8 * peer_floor_bytes` (must fund eight peer floors).
-- `peer_floor_bytes > peer_ceiling_num * pool_bytes / peer_ceiling_den`
-  (a reserved floor cannot exceed the contested ceiling).
-- `grant_bytes_max < UNIT_BYTES * GRANT_MIN_UNITS` (a grant must cover
-  at least one whole unit).
-- `window_bytes_blk < FRAME_BYTES_MAX + 72` (must carry at least one
-  bulk fragment at the wire cap).
+- `peer_floor_bytes > peer_ceiling_num * pool_bytes / peer_ceiling_den` (a
+  reserved floor cannot exceed the contested ceiling).
+- `grant_bytes_max < UNIT_BYTES * GRANT_MIN_UNITS` (a grant must cover at
+  least one whole unit).
+- `window_bytes_blk < FRAME_BYTES_MAX + 72` (must carry at least one bulk
+  fragment at the wire cap).
 - `rx_buffers` outside `16..=4096` or `tx_slots` outside `1..=1024`.
 
-No rule ties `grant_bytes_max` to `window_bytes_blk`: the window is
-the server's pacing budget across all streams, while the grant is a
-per-stream client setting.
+No rule ties `grant_bytes_max` to `window_bytes_blk`: the window is the
+server's pacing budget across all streams, while the grant is a per-stream
+client setting.
 
 ## The flow window: `Budget`
 
-Why bytes as well as frames: one frame can be as large as the bearer's
-`max_packet`, not just the nominal `frame_size`. Counting frames alone
-under-counts the window by up to `max_packet / frame_size`.
+The flow window bounds both frame count and byte count because a single frame
+can be as large as the bearer's `max_packet` rather than the nominal
+`frame_size`. Counting frames alone undercounts the window by up to
+`max_packet / frame_size`.
 
 | Field | Unit | `Budget::new(frames, size)` | What it bounds |
 | --- | --- | --- | --- |
@@ -63,10 +64,10 @@ under-counts the window by up to `max_packet / frame_size`.
 | `frame_size` | bytes | second argument | Nominal frame size (accounting unit). |
 | `max_bytes` | bytes | `max_unacked_frames * frame_size` | Sum of in-flight datagram lengths, headers included. Override with `Budget::with_max_bytes`. |
 
-Every credit-charged send charges its real datagram length and returns
-it when released. Small replies and ACKs are numbering-only. A
-datagram exceeding `max_bytes` returns `SubmitError::OverBudget`; a
-full window returns `SubmitError::NoCredit`.
+Every credit-charged send charges its real datagram length and returns it when
+released. Small replies and ACKs are numbering-only. A datagram exceeding
+`max_bytes` returns `SubmitError::OverBudget`; a full window returns
+`SubmitError::NoCredit`.
 
 ## Session limits: `Limits`
 
@@ -90,33 +91,33 @@ full window returns `SubmitError::NoCredit`.
 | `dedup_max_entries_per_peer` | count | 65,536 | `>= 0` (0 = unlimited) | Max live dedup entries per peer (stored replies plus payload-less markers), evicted oldest first. |
 | `dedup_bytes_per_peer` | bytes | 64 MiB | `>= 0` (0 = unlimited) | Max reply-body bytes held in a peer's dedup table, evicted oldest first. |
 
-Key admission rules:
+Admission rules:
 
-- **Contested ceiling**: an uncontested peer may use the whole pool.
-  The ceiling applies only when a second peer also holds frames.
-  Retransmits bypass it so repair never stalls.
-- **Dynamic-threshold admission**: the server advertises occupancy
-  plus shared free window per peer (design.md, N24). There is no
-  static rate bucket. Replays spend nothing.
-- **Refusals are recorded**: a refusal must advance the dedup base so
-  later seqs do not park forever (sequential-ids.md). Re-sends replay
-  the refusal; callers retry under a fresh id.
-- **Stream cap timing**: `peer_max_streams` is checked when dispatch
-  sees a streaming outcome, bounding outbox memory and preventing
-  data transmission.
-- **Unknown stream ACKs**: ignored and counted in
-  `unknown_stream_acks`, never as errors.
+- **Contested ceiling:** an uncontested peer may use the whole pool. The
+  ceiling applies only when a second peer also holds frames. Retransmits
+  bypass it so repair does not stall.
+- **Dynamic-threshold admission:** the server advertises occupancy plus shared
+  free window per peer (design.md, N24). There is no static rate bucket.
+  Replays spend nothing.
+- **Refusals are recorded:** a refusal must advance the dedup base so later
+  sequence numbers do not park indefinitely (sequential-ids.md). Re-sends
+  replay the refusal; callers retry under a fresh id.
+- **Stream cap timing:** `peer_max_streams` is checked when dispatch observes
+  a streaming outcome, bounding outbox memory and preventing data
+  transmission.
+- **Unknown stream ACKs:** ignored and counted in `unknown_stream_acks`, never
+  as errors.
 
 ### Dedup and expiry
 
-An entry lives until its request deadline plus
-`OUTBOX_DEADLINE_GRACE_MS`, bounded earlier by
-`dedup_max_entries_per_peer` and `dedup_bytes_per_peer`. Gate order:
+An entry lives until its request deadline plus `OUTBOX_DEADLINE_GRACE_MS`,
+bounded earlier by `dedup_max_entries_per_peer` and `dedup_bytes_per_peer`.
+Gate order:
 
 1. Past the request deadline: return `CODE_ID_EXPIRED`.
 2. Inside the deadline with a held entry: replay the stored reply.
-3. Below the base with nothing held: re-run idempotent ops once;
-   refuse non-idempotent ops with `CODE_REPAIR_UNAVAILABLE`.
+3. Below the base with nothing held: re-run idempotent operations once;
+   refuse non-idempotent operations with `CODE_REPAIR_UNAVAILABLE`.
 
 ### Sizing guidance (too small vs too large)
 
@@ -130,10 +131,10 @@ An entry lives until its request deadline plus
 
 ## Constants
 
-Named `pub const` values in `shinkansen::config`. Profiles never
-override these.
+Named `pub const` values in `shinkansen::config`. Profiles never override
+these.
 
-| Constant | Value | Purpose | Why constant |
+| Constant | Value | Purpose | Basis |
 | --- | --- | --- | --- |
 | `OUTBOX_GRACE_MS` | 60 000 | Lifetime for deadline-less queues, parked requests, and deferred entries. | A dead client's bytes should not outlive a minute. |
 | `OUTBOX_DEADLINE_GRACE_MS` | 1 000 | Grace past a streamed reply's expired deadline before retiring its outbox. | Streamed replies are never replayed; 1 s covers NTP clock skew while freeing the slot promptly. |
@@ -164,15 +165,15 @@ override these.
 ## Server flags: the read-side CRC gate
 
 Writes always checksum every record. One flag controls whether reads
-re-verify that payload checksum off disk
-(`verify_on_read`), printed on the ready line as `verify_read_crc`.
+re-verify that payload checksum off disk (`verify_on_read`), printed on the
+ready line as `verify_read_crc`.
 
 | Flag | Default | Effect | Cost |
 | --- | --- | --- | --- |
 | `--no-verify-read-crc` / `--verify-read-crc` (env: `SNODE_VERIFY_READ_CRC`) | on | Disables payload CRC verification on read only; write checksums and header checks stay on. | ~1.66 us per 64 KiB read (~8% of one lane thread). |
 
-Without read-side verification, corruption after write is only caught
-by offline `snode-fsck`.
+Without read-side verification, corruption after write is only detected by
+offline `snode-fsck`.
 
 ## Error codes and submit errors
 
@@ -206,24 +207,23 @@ by offline `snode-fsck`.
 
 ## Semantics kept by the model
 
-The Quint specs (`models/shinkansen`) verify two properties these
+The Quint specifications (`models/shinkansen`) verify two properties these
 knobs depend on:
 
-- **Byte budget**: `bytes_within_budget` and `bytes_match_frames`.
-- **Admission**: `refuse_request` guards against overload and existing
+- **Byte budget:** `bytes_within_budget` and `bytes_match_frames`.
+- **Admission:** `refuse_request` guards against overload and existing
   replies; `refused_not_answered`, `answers_match_replies`, and
   `answered_requests_known` hold with refusals enabled.
 
-Where the implementation is stricter: small replies are numbering-only
-(no credit charged), and retransmits replace frame numbers in place
-without allocating a second copy.
+Where the implementation is stricter: small replies are numbering-only (no
+credit charged), and retransmits replace frame numbers in place without
+allocating a second copy.
 
 ## Machine classes
 
 Profiles set only hardware-scaled knobs, never constants.
 `Limits::default()` equals `Limits::for_profile(Profile::Storage100G)`.
-`Profile::Custom` starts from defaults and is still checked by
-`validate()`.
+`Profile::Custom` starts from defaults and is still checked by `validate()`.
 
 | Profile | For | `pool_bytes` | `window_bytes_blk` | `grant_bytes_max` | `peer_floor_bytes` | Contested ceiling | `peer_max_streams` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -237,12 +237,11 @@ Profiles set only hardware-scaled knobs, never constants.
 
 1. `window_bytes_blk`: next power of two >= `2 * flow_share_rate * rtt`.
 2. `pool_bytes`: `64 * window_bytes_blk`, capped at 10% of RAM.
-3. Latency window (`Budget`): comfortably above one RTT of expected
-   small-RPC concurrency.
-4. `peer_floor_bytes`: ~`2 *` small-RPC window. Contested ceiling:
+3. Latency window (`Budget`): comfortably above one RTT of expected small-RPC
+   concurrency.
+4. `peer_floor_bytes`: approximately `2 *` small-RPC window. Contested ceiling:
    `1 / expected_busy_peers`.
-5. `peer_max_streams`: sized to what node cores can serve, not NIC
-   line rate.
+5. `peer_max_streams`: sized to what node cores can serve, not NIC line rate.
 
 ## Worked example
 
@@ -269,9 +268,14 @@ session.set_limits(Limits {
 - Client `acks_sent()` delta is 0 (bulk sends no per-frame ACK).
 - For `64x1MiB` with `window_bytes_blk >= 8 MiB`, `control/data < 0.02`.
 
-`tests/alloc.rs` pins 68 allocations for the measured 4-message stream
-(run with `-- --test-threads=1` because the counter is per process).
-Zero-allocation streaming is deferred until pooled-receive transports
+`tests/alloc.rs` pins 68 allocations for the measured 4-message stream (run
+with `-- --test-threads=1` because the counter is per process).
+Allocation-free streaming is deferred until pooled-receive transports
 (`io_uring`, `AF_XDP`) justify the rework.
 
-design.md, N20
+## See Also
+
+- [design.md](design.md) (section N20)
+- [protocol.md](protocol.md)
+- [sequential-ids.md](sequential-ids.md)
+- [models.md](models.md)

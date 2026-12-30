@@ -1,12 +1,12 @@
-# System Design Limits & Sizing Guide
+# System Design Limits and Sizing Guide
 
-Hard and configurable limits across Morze, topology and `UniformLrc` scaling
-guidance, closed-form RAM/rebuild formulas, and media-class selection.
-Measured throughput baselines live in [perf.md](perf.md); lane sizing lives in
-[hardware.md](hardware.md); erasure-coding math lives in
-[../architecture/placement-replication-codes.md](../architecture/placement-replication-codes.md).
+This manual lists hard and configurable limits across Morze, topology and
+`UniformLrc` scaling rules, closed-form RAM and rebuild formulas, and media
+class characteristics.
 
-## 1. System Design Limits
+## Description
+
+### System Design Limits
 
 | Subsystem | Metric / Knob | Limit / Default | Source |
 | --- | --- | --- | --- |
@@ -25,30 +25,50 @@ Measured throughput baselines live in [perf.md](perf.md); lane sizing lives in
 | `cnode` | Snapshot interval / max lease | `SNAPSHOT_INTERVAL = 2,048`, `MAX_LEASE_MS = 60 s` | `cnode/src/node/mod.rs` |
 | `placement` | Hierarchical HRW fast path | `O(domains + fanout)` via `TopologyTree` / `PlacementIndex` (verified to 200,000 drives) | `proto/cnode/src/placement_index.rs` |
 | `snode` | Max lanes per daemon | `16` (`SO_REUSEPORT` cBPF & `AF_XDP`) | `snode/src/main.rs` |
-| `snode` | Per-drive `shard_count` | Non-zero power of two in `MZEX` superblock (`chunk_hash(id) % shard_count`; no `ClusterMap` sync) | `snode/src/cluster_caps.rs` |
+| `snode` | Per-drive `shard_count` | Nonzero power of two in `MZEX` superblock (`chunk_hash(id) % shard_count`; no `ClusterMap` sync) | `snode/src/cluster_caps.rs` |
 | `snode` | `FixedReadPool` / memlock | `32 MiB`/lane UDP (`SNODE_FIXED_READ_MIB`, `1..=64`); `~48 MiB`/lane `AF_XDP` | `diskio/src/device/mod.rs` |
 | `shinkansen` | `UNIT_BYTES` / max tracked peers | `1 MiB` (`1 << 20`); `16,384` peers/lane (CLOCK eviction) | `shinkansen/src/config.rs` |
 | `RDMA` | QPs per lane | `max_qps` default `512` (idle QP CLOCK eviction) | `snode/src/rdma_lane/mod.rs` |
 | `lfsnode` | `InodeId` / `FsShardId` | 32-bit inodes/shard; 24-bit guarded shards (`16.78M`) | `lfsnode/src/lsm_store/mod.rs` |
 | `lfsnode` | `Readdir` pagination | Cursor + `limit` (default `4,096`) | `lfsnode/src/server/mod.rs` |
-| `lfsnode` | `max_cached_inodes` / `DedupeCache` | `DEFAULT_MAX_CACHED_INODES = 1,000,000` (defined in `lfsnode/src/server/mod.rs`, unused by the binary which currently sets `max_cached_inodes: None` / unbounded in `lfsnode/src/main.rs`); `65,536`/lane dedupe | `lfsnode/src/server/mod.rs`, `lfsnode/src/main.rs` |
+| `lfsnode` | `max_cached_inodes` / `DedupeCache` | `DEFAULT_MAX_CACHED_INODES = 1,000,000` (configurable via `--max-cached-inodes`, `0` for unbounded); `65,536`/lane dedupe | `lfsnode/src/server/mod.rs`, `lfsnode/src/main.rs` |
 | `rnode` | Cap'n Proto traversal limit | `64K` words | `rnode/src/codec.rs` |
 | Clients | `MAX_CLIENT_SESSIONS` / `MUX_QUEUE_CAP` / `GpuMrPool` | `4,096` sessions (`client/snode/src/lib.rs`), `256` datagrams/slot (`shinkansen/src/bearer/mux.rs`), `256` GPU MR pool cap | `client/snode/src/lib.rs`, `shinkansen/src/bearer/mux.rs` |
 | `morzedb` | `dbnode` backing store | Layered directly on `lfsnode` (manifests, reflinks, `MZST` v2 SSTs, `MDBC` v2 WAL) | `docs/db/architecture.md` |
 
-## 2. Cluster Topology, `UniformLrc`, and 200k-Drive Placement
+### Cluster Topology, `UniformLrc`, and 200k-Drive Placement
 
-- **Minimum failure domains:** Redundant pools require `placeable_slots >= total_shards` to write, `total_shards + 1` to recover after one domain loss, and `total_shards + parity` for full rebuild headroom.
-- **Heterogeneous capacities:** Continuous capacity-weighted HRW weights eligible `Up`/`In` drives by `capacity_bytes`, balancing utilization across mixed drive sizes (for example 15.36 TB TLC and 122.88 TB QLC).
-- **Uniform Cauchy LRC (`UniformLrc`):** Encodes `k` data, `l` local parity, and `g` global parity shards (`ulrc:k:l:g`) over GF(2^8), reducing single-drive repair read amplification relative to wide Reed-Solomon while keeping local group overhead uniform even when `k` is not divisible by `l`. See `morze-ctl ec compare` and `morze-ctl ec search` to evaluate shapes against durability targets.
-- **Hierarchical placement at 200k+ drives:** When a pool policy uses a single disjoint failure-domain dimension, `PlacementIndex` builds a `TopologyTree` (`blocks/placement/src/hierarchy.rs`) for `O(domains + fanout)` HRW ranking instead of scanning all drives per PG. Multi-layer overlapping constraints (`rack`, `power`, `cooling`, `network`, `fw`) fall back to exact constraint ranking.
-- **`dbnode` on LFS:** `morzedb` stores SSTables and WALs as immutable extents and copy-on-write manifests inside `lfsnode`. Size `lfsnode` shard counts, `max_cached_inodes`, and metadata-pool NVMe capacity alongside `dbnode` lane count.
+Redundant pools require `placeable_slots >= total_shards` to accept writes,
+`total_shards + 1` to recover after a single domain loss, and
+`total_shards + parity` for full rebuild headroom. Continuous
+capacity-weighted HRW weights eligible `Up`/`In` drives by `capacity_bytes`,
+balancing utilization across mixed drive sizes (for example, 15.36 TB TLC and
+122.88 TB QLC).
 
-### Why `PlacementSet`s Instead of One Flat 200k-Drive Pool
+`UniformLrc` encodes `k` data shards, `l` local parity shards, and `g` global
+parity shards (`ulrc:k:l:g`) over GF(2^8). It reduces single-drive repair
+read amplification relative to wide Reed-Solomon while keeping local group
+overhead uniform even when `k` is not divisible by `l`. The
+`morze-ctl ec compare` and `morze-ctl ec search` commands evaluate code
+shapes against durability targets.
 
-| Choice | Why this | Why not a flat 200k-drive pool |
-| --- | --- | --- |
-| Bounded `PlacementSet`s (~1,000-4,000 drives) with `>= 10%` spare capacity | Contains correlated multi-drive failure blast radius and keeps rebuild fan-out and placement-map churn local to one set. | A flat pool spanning 200k drives raises the probability of hitting `parity + 1` simultaneous failures in some PG, inflates `ClusterMap` update cost, and turns every rack event into a cluster-wide rebalance. |
+When a pool policy uses a single disjoint failure-domain dimension,
+`PlacementIndex` builds a `TopologyTree` (`blocks/placement/src/hierarchy.rs`)
+for `O(domains + fanout)` HRW ranking instead of scanning every drive per PG.
+Policies with multiple overlapping constraints (`rack`, `power`, `cooling`,
+`network`, `fw`) fall back to exact constraint ranking.
+
+Large clusters partition drives into bounded `PlacementSet`s of approximately
+1,000-4,000 drives with at least 10% spare capacity. This limits correlated
+multi-drive failure blast radius and keeps rebuild fan-out and placement-map
+churn local to one set. By contrast, a flat 200k-drive pool increases the
+probability of `parity + 1` simultaneous failures in some PG, enlarges
+`ClusterMap` updates, and propagates rack events into cluster-wide
+rebalances.
+
+`morzedb` stores SSTables and WALs as immutable extents and copy-on-write
+manifests inside `lfsnode`. Size `lfsnode` shard counts, `max_cached_inodes`,
+and metadata-pool NVMe capacity alongside the `dbnode` lane count.
 
 ### Reference Deployment Tiers
 
@@ -60,17 +80,20 @@ Measured throughput baselines live in [perf.md](perf.md); lane sizing lives in
 | 1 EB | 1 EB | 1.25 EB (1.09 EB ULRC) | 848 nodes x 24 x 61.44 TB (~20k drives) | 5 `cnode`, 4-8 `rnode`, 16-128 `lfsnode` |
 | 10 EB | 10 EB | 12.5 EB (10.9 EB ULRC) | 8,480 nodes x 24 x 61.44 TB (~204k drives) | 5 `cnode`, 16-32 `rnode`, 64-512 `lfsnode` |
 
-## 3. Resource Sizing Formulas
+### Resource Sizing Formulas
 
-### Per-Drive `snode` RAM
+#### Per-Drive `snode` RAM
 
 ```text
 RAM_drive = (C_chunks * B_index) + (P_cached_pages * 4096) + RAM_zones + RAM_UM + (RAM_fixed_per_lane * K_lanes)
 ```
 
-- `C_chunks = drive_bytes / avg_chunk_bytes`
-- `B_index = 166 B` live index entry (total ~294 B/chunk with unbounded page cache).
-- `RAM_fixed_per_lane`: `FixedReadPool` (`32 MiB` UDP) + `TAIL_CACHE_CAP` (`~16 MiB`) + transport/UMEM buffers (`~32-48 MiB` memlock).
+- `C_chunks = drive_bytes / avg_chunk_bytes`.
+- `B_index = 166 B` per live index entry (approximately 294 B per chunk with
+  an unbounded page cache).
+- `RAM_fixed_per_lane` comprises `FixedReadPool` (`32 MiB` UDP),
+  `TAIL_CACHE_CAP` (`~16 MiB`), and transport or UMEM buffers
+  (`~32-48 MiB` locked memory).
 
 | Drive Size | 4 KiB chunks | 64 KiB chunks | 1 MiB chunks | 4 MiB chunks | 64 MiB chunks |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -78,7 +101,7 @@ RAM_drive = (C_chunks * B_index) + (P_cached_pages * 4096) + RAM_zones + RAM_UM 
 | 60 TB | 4.01 TiB | 258 GiB | 16.1 GiB | 4.03 GiB | 258 MiB |
 | 122 TB | 8.15 TiB | 525 GiB | 32.8 GiB | 8.20 GiB | 525 MiB |
 
-### `cnode`, `lfsnode`, and `rnode` Sizing
+#### `cnode`, `lfsnode`, and `rnode` Sizing
 
 ```text
 RAM_cnode   = (N_drives * B_dev) + (N_nodes * B_node) + (N_kv * B_kv) + RAM_map_cache + RAM_delta_ring
@@ -87,10 +110,10 @@ MTTR_sec    = drive_bytes / R_rebuild
 rnodes      = ceil((E[concurrent_rebuilds] * 2.0 * R_rebuild) / NIC_rebuild_budget_per_rnode)
 ```
 
-Keep `RAM_map_cache` under the `32 MiB` packed Raft snapshot limit for
+Keep `RAM_map_cache` below the `32 MiB` packed Raft snapshot limit for
 single-group `cnode` deployments.
 
-## 4. Media Classes & Endurance
+### Media Classes and Endurance
 
 | Media Class | Typical Size | Endurance | `--class` | Role |
 | --- | --- | --- | --- | --- |
@@ -100,9 +123,17 @@ single-group `cnode` deployments.
 | CMR HDD | 20-30 TB | Mechanical | `cmrhdd` | Cold bulk capacity (1 lane/shard) |
 | HM-SMR HDD | 28-36+ TB | Mechanical | `hmsmr` | Lowest $/TB cold archive (256 MiB append-only zones) |
 
-## 5. Pre-Flight Validation
+### Pre-Flight Validation
 
-- `morze-ctl ec compare rep:3:2 rs:8:2 ulrc:32:4:4` -- compare overhead, read/write amp, and durability.
-- `morze-ctl viz --racks 6 --nodes-per-rack 2 --rep rep:3:2` -- inspect synthetic or live failure-domain placement.
-- `morze-ctl place --pool 1 --chunk 42` -- verify deterministic HRW placement for a chunk.
-- See [hardware.md](hardware.md) for `--device-flush` policy selection (`durable`, `delayed`, `fsync`, `none`).
+- `morze-ctl ec compare rep:3:2 rs:8:2 ulrc:32:4:4` compares overhead,
+  read/write amplification, and durability.
+- `morze-ctl viz --racks 6 --nodes-per-rack 2 --rep rep:3:2` inspects
+  synthetic or live failure-domain placement.
+- `morze-ctl place --pool 1 --chunk 42` verifies deterministic HRW placement
+  for a chunk.
+
+## See Also
+
+[perf.md](perf.md),
+[hardware.md](hardware.md),
+[../architecture/placement-replication-codes.md](../architecture/placement-replication-codes.md)

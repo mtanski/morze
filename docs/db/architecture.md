@@ -1,20 +1,20 @@
 # morzedb Architecture
 
-`morzedb` uses a strict layered storage stack with zero direct raw-block or
-`snode` client shortcuts inside `dbnode`, `morzedb-cli`, or `morzedb-bench`:
+`morzedb` executes SQL over a layered storage stack. Neither `dbnode`,
+`morzedb-cli`, nor `morzedb-bench` accesses raw block devices or `snode`
+clients directly.
 
 ```text
 +-------------------------------------------------------------------+
 |  Applications / morzedb-cli / morzedb-bench                       |
-|  (MorzeDbClient | FiberDbReactor | TokioDbClient)                 |
 +-------------------------------------------------------------------+
                                |
                                | shinkansen UDP (OP_MORZEDB_RPC = 0x40)
                                v
 +-------------------------------------------------------------------+
 |  dbnode  (multi-lane shared-nothing SQL server)                   |
-|    - dbnode-lane-0..N: io_uring + shinkansen + GenericFibers      |
-|    - LaneLfsBridge: non-blocking SST reads + WAL appends          |
+|    - dbnode-lane-0..N: io_uring + shinkansen + fibers             |
+|    - nonblocking LFS bridge: SST reads + WAL appends              |
 |    - dbnode-bg: off-lane flush, compaction, GC, outbox, failover  |
 +-------------------------------------------------------------------+
           |                              |
@@ -23,20 +23,27 @@
 +-------------------------+    +------------------------------------+
 |  lfsnode  (LFS)         |    |  cnode  (Raft + KV + leases)       |
 |  inodes, extents,       |    |  ClusterMap, manifest_ptr CAS,     |
-|  zero-copy reflink      |    |  ShardZero root ptr, host leases   |
+|  reflink extent sharing |    |  shard-zero root ptr, host leases  |
 +-------------------------+    +------------------------------------+
           |
           v
 +-------------------------------------------------------------------+
-|  snode  (ExtentFs / replicated / EC / ULRC chunks)                |
+|  snode  (extent store / replicated / EC / ULRC chunks)            |
 +-------------------------------------------------------------------+
 ```
 
-## Inside `dbnode`
+Through `lfsnode` and `cnode`, `dbnode` uses HRW placement, mixed
+replication, erasure coding, and ULRC pools, automated repair, durable
+pending-GC tombstones, and `reflink` shard splits that share immutable SST
+extents. Co-locating a table group inside one shard commits each transaction
+with a single WAL append and no cross-node two-phase commit on the OLTP path.
+Cross-shard propagation runs through an outbox with idempotency watermarks.
 
-Every server component inside `dbnode` is single-owner and lock-free (zero
-`Mutex`, `RwLock`, or `Condvar` in production code, enforced by
-`db/crates/dbnode/clippy.toml` and `scripts/check-hygiene.sh`):
+## 1. Inside `dbnode`
+
+Server components inside `dbnode` use single-owner state with no `Mutex`,
+`RwLock`, or `Condvar` in production code. `db/crates/dbnode/clippy.toml` and
+`scripts/check-hygiene.sh` enforce this rule.
 
 ```text
     UDP (SO_REUSEPORT + cBPF steering, OP_MORZEDB_RPC = 0x40)
@@ -45,165 +52,197 @@ Every server component inside `dbnode` is single-owner and lock-free (zero
               v                               v
   +-----------------------+       +-----------------------+
   | dbnode-lane-0         |       | dbnode-lane-N-1       |
-  |  shinkansen Session   |       |  shinkansen Session   |
-  |  IncomingQueue        |       |  IncomingQueue        |
-  |  (reactor::LaneQueue) |       |  (reactor::LaneQueue) |
-  |                       |       |                       |
-  |  Arc<laneio::Ring>    |       |  Arc<laneio::Ring>    |
-  |  ArmedDoorbell        |       |  ArmedDoorbell        |
-  |  BroadcastReceiver    |       |  BroadcastReceiver    |
-  |   <Arc<RouteSnapshot>>|       |   <Arc<RouteSnapshot>>|
-  |                       |       |                       |
-  |  OpenShardCache       |       |  OpenShardCache       |
-  |   Turso Database      |       |   Turso Database      |
-  |   LaneRowEngine       |       |   LaneRowEngine       |
-  |   LsmEngine, Catalog  |       |   LsmEngine, Catalog  |
-  |   TxTable, LaneWalSink|       |   TxTable, LaneWalSink|
-  |                       |       |                       |
-  |  LaneLfsBridge        |       |  LaneLfsBridge        |
-  |   FiberFsReactor      |       |   FiberFsReactor      |
-  |   AsyncOnlySstStore   |       |   AsyncOnlySstStore   |
-  |                       |       |                       |
-  |  LaneMetricsWriter    |       |  LaneMetricsWriter    |
-  |  LaneLogger           |       |  LaneLogger           |
+  |  shinkansen session   |       |  shinkansen session   |
+  |  1 laneio ring        |       |  1 laneio ring        |
+  |  route snapshot (RO)  |       |  route snapshot (RO)  |
+  |  shard cache + WAL    |       |  shard cache + WAL    |
+  |  nonblocking LFS      |       |  nonblocking LFS      |
+  |  metrics + log writer |       |  metrics + log writer |
   +-----------+-----------+       +-----------+-----------+
               ^                               ^
-              |  N x N reactor::LaneMeshHandle<LaneMsg>
-              +------->  + WakeDoorbell  <----+
-              |  (RPC steer, DDL coord, cluster Drain)
+              |  N x N reactor::LaneMesh      |
+              +----> + reactor::WakeDoorbell <+
+              |  (RPC steer, DDL coord, drain)|
               |                               |
-     WakeSender<BgJob>               WakeSender<ServerBgResp>
-     WakeSender<BgOffloadReq>        WakeSender<LaneControl>
-              |                      BroadcastSender<Arc<RouteSnapshot>>
+     reactor::WakeChannel            reactor::WakeChannel
+              |                      + route snapshot broadcast
               v                               ^
   +-------------------------------------------------------+
-  | dbnode-bg  (single owner, zero locks)                 |
-  |  - ShardZero (&mut)   - LfsShardStorage (&mut)        |
-  |  - LfsFsBackend (LaneCell<FsClient + CnodeClient>)    |
+  | dbnode-bg  (single owner, no locks)                   |
+  |  - shard-zero metadata + LFS shard storage            |
   |  - cold open + WAL replay, L0 flush + MDMF/MDFP CAS   |
   |  - compaction + WAL trim, reflink splits              |
-  |  - DeferredUnlinkQueue GC, OutboxDrainer              |
+  |  - deferred unlink GC, exact-once outbox drainer      |
   |  - dead-lease failover watchdog                       |
   +------+--------------------+---------------------------+
          ^                    |
-         | SyncSender         | LFS / cnode RPC
-         | <BgExternalCmd>    v
+         | bounded channel    | LFS / cnode RPC
+         |                    v
   +------+--------+    +----------------------------------+
-  | DbnodeServer  |    | Lease threads (private           |
-  | control plane |    | CnodeLeaseBackend each)          |
-  | + unpark()    |    |  - HostLeaseManager ->LeaseStatus|
-  +---------------+    |  - Shard0LeaseManager (if leader)|
-                       +----------------------------------+
+  | control plane |    | Lease threads (private cnode     |
+  |               |    | connections; atomic status)      |
+  +---------------+    +----------------------------------+
 
   Off-lane observability:
-   morze-log-writer (sole FlightRecorder owner, lock-free DumpQueue)
-   MetricsServer    (/healthz, /readyz, /metrics, /debug/*)
+   morze-log-writer (lock-free dump queue)
+   HTTP metrics server (/healthz, /readyz, /metrics, /debug/*)
 ```
 
-## 1. Design Rationale (Why This and Not X)
-
-- **Why build on `lfsnode` + `cnode` instead of directly on `snode`?**
-  Layering on LFS lets `dbnode` inherit HRW placement, mixed replication /
-  EC / ULRC pools, background repair, durable pending-GC tombstones, and
-  zero-copy `reflink` shard splits instead of re-implementing chunk lifecycle
-  and repair logic inside the SQL engine.
-- **Why single-shard ACID first instead of global 2PC on every write?**
-  Co-locating a table group's related rows inside a shard gives low-latency,
-  single-WAL-commit transactions (`Exec`, `ExecBatch`, `TxHandle`) without
-  paying cross-node prepare/commit round-trips on the OLTP hot path.
-  Cross-shard propagation uses an outbox (`OutboxDrainer`) with exact-once
-  idempotency, keeping single-shard writes fast while preserving clean room
-  for future distributed transactions.
-- **Why shared-nothing lane reactors + single-owner `dbnode-bg` instead of locks?**
-  Each `dbnode-lane-{i}` thread owns its `io_uring` ring, `OpenShardCache`,
-  and `shinkansen` sessions, while `dbnode-bg` exclusively owns `ShardZero`,
-  `LfsShardStorage`, and `LfsFsBackend`. Lanes read immutable
-  `Arc<RouteSnapshot>` broadcasts with zero locks or atomics on the hot path,
-  and `scripts/check-dbnode-syscalls.sh` verifies zero blocking syscalls on
-  attached lane threads.
-
-## 2. Key Components
+## 2. Components and Invariants
 
 ### Shared-Nothing Lane Reactor
 
-Implemented in `db/crates/dbnode/src/server/lane_loop.rs`. Each
-`dbnode-lane-{i}` thread owns:
-
-- Its `io_uring` ring (`laneio::Ring`) and `shinkansen` UDP session.
-- `IncomingQueue` and `LaneWalSink` backed by `reactor::LaneQueue`.
-- `OpenShardCache` (with `LaneRowEngine`, `LsmEngine`, `Catalog`, `TxTable`).
-- A `BroadcastReceiver<Arc<RouteSnapshot>>` refreshed lock-free via
-  `reactor::lane_broadcast`.
-- An `ArmedDoorbell` wrapping `reactor::WakeDoorbell` (`eventfd` + Dekker
-  sleeping flag).
-- Zero mutexes, `RwLock`s, or synchronous backend handles on real LFS lanes
-  (`AsyncOnlySstStore` fails closed if synchronous SST I/O is attempted).
+Defined in `db/crates/dbnode/src/server/lane_loop.rs`. Each
+`dbnode-lane-<i>` thread exclusively owns one `laneio` ring, its
+`shinkansen` UDP session, its open-shard cache, and a read-only route
+snapshot updated via `reactor::lane_broadcast` without acquiring locks. Lanes
+wake on `reactor::WakeDoorbell` (an `eventfd` paired with a Dekker flag) and
+fail closed if synchronous SST I/O is attempted on a real LFS lane.
+`scripts/check-dbnode-syscalls.sh` verifies that no blocking syscalls run on
+attached lane threads.
 
 ### Cross-Lane Steering Mesh
 
-Lanes communicate via `reactor::LaneMeshHandle<LaneMsg>` (`N x N` lock-free
-SPSC rings paired with `WakeDoorbell`s) so any lane can steer an incoming RPC
-or DDL/drain coordination message to the shard's owning lane without locks or
-multi-millisecond `io_uring::wait` timeouts.
+Lanes steer incoming RPCs, DDL coordination messages, and drain requests to
+owning lanes over `reactor::LaneMesh` paired with `reactor::WakeDoorbell`.
+This avoids locks and multi-millisecond `io_uring::wait` timeouts.
 
-### `LaneLfsBridge`
+### Nonblocking LFS Bridge
 
-Implemented in `db/crates/dbnode/src/lane_fs.rs`. `LaneLfsBridge` is a
-single-threaded cooperative bridge over `morze_fs_client::FiberFsReactor`:
+Defined in `db/crates/dbnode/src/lane_fs.rs`. Hot-path SST range reads and
+`MDBC` v2 WAL appends execute as stackful fibers sharing the lane's `laneio`
+ring. No synchronous disk or database calls execute on lane threads.
 
-- Hot-path SST range reads and `MDBC` v2 WAL appends execute as stackful
-  fibers sharing the lane's `laneio::Ring`.
-- No synchronous disk or database calls run on any lane reactor thread.
+### Single-Owner Background Worker (`dbnode-bg`)
 
-### Background Worker (`dbnode-bg`)
+Defined in `db/crates/dbnode/src/server/bg_worker.rs`. `dbnode-bg`
+exclusively owns shard-zero state and LFS storage handles. It communicates
+with lanes through `reactor::WakeChannel` and `reactor::lane_broadcast`, and
+with control-plane callers through a bounded channel. `dbnode-bg` handles:
 
-Implemented in `db/crates/dbnode/src/server/bg_worker.rs`. `dbnode-bg` is the
-sole owner of `ShardZero`, `LfsShardStorage`, and `LfsFsBackend`
-(`reactor::LaneCell<FsClient + CnodeClient>`), connected to lanes via
-`reactor::wake_channel` and `reactor::lane_broadcast`, and to `DbnodeServer`
-control-plane callers via a bounded `mpsc::sync_channel` + `thread::unpark()`.
-It runs:
-
-- Cold shard open and `MDBC` v2 WAL replay.
-- Memtable L0 SST flush, immutable `MDMF` manifest write, and fenced `cnode`
-  CAS (`MDFP`).
-- Compaction and WAL segment trimming (`seg_seq < flushed_wal_seg`).
-- `DeferredUnlinkQueue` grace-windowed cleanup with exponential backoff.
-- `OutboxDrainer` exact-once cross-shard delivery.
-- Autonomous dead-lease failover watchdog (default `failover_poll_ms = 1000`).
-- Publishing a fresh `Arc<RouteSnapshot>` to all lanes after every `ShardZero`
-  mutation or reload.
+- Cold-start bootstrap (see Section 3).
+- Cold shard opens, `ddl_history` replay, and `MDBC` v2 WAL replay.
+- Memtable flushes to L0 SSTables, `MDMF` writes, and fenced `MDFP` CAS.
+- Automatic compaction and WAL trimming (`seg_seq < flushed_wal_seg`).
+- Deferred manifest and SST deletion, honoring
+  `/morzedb/<tenant>/shard0/temp_pins.bin`. Persistence failures increment
+  `temp_pin_persist_errors`.
+- Cross-shard outbox forwarding with idempotency watermarks.
+- Dead-lease failover watching (see Lease Threads and Failover Watchdog).
+- Route snapshot broadcasts and `AdvanceDdlSeq` notifications to all lanes.
 
 ### Multi-Lane DDL
 
-`Ddl` statements coordinate across all lanes owning active shards of the target
-table group using a bounded-TTL prepared DDL lock
-(`DEFAULT_DDL_LOCK_TTL_MS = 5000`), WAL barrier frames (`FLAG_DDL_BARRIER`),
-and prepare/commit/abort coordination. New table groups are registered and
-persisted on `dbnode-bg` only after commit succeeds (no speculative
-`ShardZero` mutation or rollback on lanes).
+DDL coordinates across all lanes owning active shards of the target table
+group. The coordinator acquires a bounded-TTL lock (default `5000 ms`),
+appends WAL barrier frames, and drives prepare, commit, and abort steps.
 
-### Zero-Copy `lfs.reflink` Shard Splits
+After commit, `dbnode-bg` writes a `DdlHistoryRecord` to `ShardZero` via
+fenced `MDR2` compare-and-swap. It registers any new table group in the same
+snapshot and broadcasts `AdvanceDdlSeq` so all lanes update
+`catalog.last_applied_ddl_seq`. On cold open or failover, unseen entries
+(`seq > catalog.last_applied_ddl_seq`) replay idempotently before WAL replay.
+Unflushed DDL therefore survives `SIGKILL`.
 
-Splitting a shard allocates child IDs on `dbnode-bg`, clones immutable SST
-files and manifest metadata into left and right children via LFS `reflink`
-with key-range clamping (`clamp_low`, `clamp_high`), persists both children in
-`ShardZero` under a bumped `route_epoch`, broadcasts the updated
-`Arc<RouteSnapshot>`, and avoids copying bulk SST data.
+### Reflink-Based Shard Splits
 
-### Independent Lease Threads & Failover Watchdog
+To split a shard, `dbnode-bg` allocates child shard IDs and clones immutable
+SST files and manifests into left and right children using LFS `reflink` with
+key-range clamping. Bulk SST data is not copied. Both children commit to
+shard-zero metadata with an incremented `route_epoch`, followed by a route
+snapshot broadcast.
 
-`HostLeaseManager` and `Shard0LeaseManager` each own a private
-`CnodeLeaseBackend` on their dedicated renewal thread (publishing lock-free
-atomic `LeaseStatus` checked O(1) by lanes and `dbnode-bg`). When enabled
-(`failover_poll_ms > 0`), `dbnode-bg` polls `cnode` host leases, holds the
-`ShardZero` leader lease, reassigns shards belonging to expired hosts to live
-owners with bumped `route_epoch`, persists a new `ShardZero` snapshot (`MDS0`)
-via fenced CAS (`MDR2`), and broadcasts the new `Arc<RouteSnapshot>`.
+Child shards inherit the parent's `owner_node_id` and `owner_lane`. Splits
+support single-table `INTEGER PRIMARY KEY` range shards only. Secondary
+indexes, implicit auto-indexes (`INT PRIMARY KEY` or `UNIQUE`), interleaved
+tables, and hash-sharded table groups fail closed.
 
-## 3. Session-Level Auth
+### Lease Threads and Failover Watchdog
 
-Authentication runs once at `shinkansen` `Frame::Hello` / session setup and
-caches a `Copy` capability bitmask per peer session. Every data-plane RPC
-checks authorization in `O(1)` time with zero per-op credential parsing or
-heap allocations.
+Host-lease and shard-zero-lease renewal each run on a dedicated thread with a
+private `cnode` connection. Each thread publishes atomic lease status read in
+`O(1)` time by lanes and `dbnode-bg`.
+
+When `failover_poll_ms > 0` (default `1000`), `dbnode-bg` polls `cnode` host
+leases and acquires the shard-zero leader lease. For each shard owned by an
+expired host, it seals every WAL segment via `OP_LFS_SEAL_FILE`. A shard whose
+WAL listing or seal fails is skipped while other dead shards proceed. After
+sealing, `dbnode-bg` re-checks its own host lease, reassigns the sealed
+shards with an incremented `route_epoch`, persists a new `MDS0` snapshot via
+fenced `MDR2` CAS, and broadcasts the route snapshot.
+
+Nodes reload shard-zero metadata and evict shards they no longer own. If a
+node's own host lease expires permanently, `Health` reports `"lease_lost"`
+and `dbnode` exits cleanly.
+
+## 3. Distributed Multi-Node Cluster
+
+```text
+                Clients / morzedb-cli / morzedb-bench
+                  (SyncRoutes cache + redirect retry)
+                     |                         |
+                     v                         v
+          +------------------+      +------------------+
+          | dbnode-1         |      | dbnode-2         |
+          |  lanes 0..N-1    |      |  lanes 0..N-1    |
+          |  shard A (owner) |      |  shard B (owner) |
+          +---------+--------+      +---------+--------+
+                    |                         |
+        +-----------+-------------------------+-----------+
+        |                         |                       |
+        v                         v                       v
+  +-----------+             +-----------+           +-----------+
+  | cnode     |             | lfsnode   |           | snode     |
+  | Raft KV + |             | inodes,   |           | replicated|
+  | leases +  |             | reflinks, |           | / EC /    |
+  | MDR2/MDFP |             | SEAL_FILE |           | ULRC      |
+  +-----------+             +-----------+           +-----------+
+```
+
+### Ownership and Routing
+
+`morzedb` uses active-passive shared-storage ownership per shard. Each active
+shard has one owning `dbnode` and one owning lane at a time. Multiple
+`dbnode` processes serve disjoint shards concurrently against shared LFS
+storage. Clients cache `ShardZero` route snapshots via `SyncRoutes` and follow
+`NotOwner` and `StaleEpoch` redirects on ownership changes.
+
+### Cold-Start Bootstrap
+
+When `bootstrap_default_shard = true` (default) and `ShardZero` is empty, the
+`ShardZero` leader registers table group `"default"` and creates shard `1`.
+Followers reload the persisted snapshot instead of allocating duplicate IDs.
+
+### Nonblocking Fiber Execution
+
+Read RPCs (`Query`, `ScanRange`, `SkipScanPrefixes`) and mutating DML RPCs
+(`Exec`, `ExecBatch`, `TxStep`) run as cooperative stackful fibers on
+`LaneLfsBridge`. Cold SSTable reads suspend on `StepResult::IO` without
+blocking lane reactor threads.
+
+### Current Distributed Boundaries
+
+- Single active owner per shard. There are no per-shard Raft follower
+  replicas or follower reads.
+- No `MoveShard`, `MergeShard`, or background rebalancer yet. Adding a node
+  does not migrate existing shards onto it.
+- Splits stay pinned to the parent node and lane (see Reflink-Based Shard
+  Splits).
+- Failover assigns dead shards to the `ShardZero` leader rather than
+  spreading them across multiple survivors.
+- DDL on a table group with active shards on two or more nodes fails closed
+  with `NotOwner`.
+- Clients require seed `dbnode` addresses until `cnode` `lease_list`
+  discovery is wired.
+
+## 4. Session-Level Authentication
+
+Authentication runs once during `shinkansen` `Frame::Hello` session setup and
+caches a `Copy` capability bitmask for the peer session. Data-plane RPCs check
+authorization in `O(1)` time using integer bitmask checks, with no
+per-operation credential parsing or heap allocation.
+
+## See Also
+
+[README.md](README.md), [storage-format.md](storage-format.md),
+[sql.md](sql.md), [operations.md](operations.md).

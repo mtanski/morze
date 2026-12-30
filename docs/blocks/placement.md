@@ -1,63 +1,62 @@
 # Failure-Domain Placement (`morze-placement`)
 
 `blocks/placement` is a sans-IO library for deterministic, capacity-weighted
-HRW (rendezvous) placement across both overlapping multi-dimensional domains
-and large hierarchical cluster trees (`TopologyTree`, built for 200k+ drives).
+highest-random-weight (HRW, rendezvous) placement across both overlapping
+multi-dimensional failure domains and large hierarchical cluster trees
+(`TopologyTree`, sized for 200,000 or more drives).
 
-## 1. When to use
+## Description
 
-- Use `TopologyTree` + `rank_hierarchical` (or `rank_hierarchical_into`) when
-  placing PGs/shards over a strict tree (for example `zone -> rack -> host ->
-  drive`) at large cluster scale where sorting all candidates per PG is too
-  slow.
-- Use `rank_candidates` + `DomainConstraint` when placement must respect
-  overlapping, non-tree failure domains simultaneously (such as `power`, `net`,
-  and `upgrade` cohorts) or ULRC `GroupAntiAffinity`.
-- Use `audit_placement` to verify whether a selected placement satisfies all
-  active constraints before rolling out a pool policy or after topology changes.
+`morze-placement` supports two placement models and a feasibility auditor:
 
-## 2. Why This (and Not X)
+- `TopologyTree` and `rank_hierarchical` (or `rank_hierarchical_into`) place
+  placement groups or shards over a strict tree (for example,
+  `zone -> rack -> host -> drive`) without sorting every candidate per
+  placement group.
+- `rank_candidates` and `DomainConstraint` enforce overlapping, non-tree
+  failure domains simultaneously (such as `power`, `net`, and `upgrade`
+  cohorts) as well as ULRC `GroupAntiAffinity`.
+- `audit_placement` verifies whether a selected placement satisfies all active
+  constraints before rolling out a pool policy or after topology changes.
 
-- **Overlapping multi-dimension HRW vs single-hierarchy CRUSH:** Real clusters
-  share PDUs, ToR switches, and upgrade cohorts across rack boundaries. CRUSH
-  encodes one strict tree and struggles with cross-cutting domains; modeling
-  constraints as named dimensions handles arbitrary simultaneous rules cleanly.
-- **Flat integer-indexed `TopologyTree` vs per-PG full-cluster sort:** At 200k
-  drives, sorting every candidate per PG is prohibitive. `TopologyTree` stores
-  contiguous `Vec` nodes with precomputed subtree weights and runs top-down
-  HRW selection with zero per-lookup heap allocations via
-  `rank_hierarchical_into`.
-- **Deterministic `splitmix64` HRW vs central placement tables:** Identical
-  inputs always produce the same ranking with no coordination state, and
-  draining or adding a device only moves PGs that rank that device ahead of an
-  existing choice.
+Named domain dimensions represent cross-cutting failure domains (such as PDUs,
+ToR switches, and upgrade cohorts) that span rack boundaries. Deterministic
+`splitmix64` HRW requires no central placement table, and draining or adding a
+device moves only placement groups that rank that device ahead of an existing
+selection.
 
-## 3. Core concepts
+### Overlapping Constraints
 
-- **Overlapping constraints (`blocks/placement/src/lib.rs`)**:
-  - `DomainConstraint { dimension, max_per_domain }` caps how many selected
-    candidates may share any value in `dimension` (parseable from
-    `"dimension:max"`, e.g. `"power:2"`, or `DomainConstraint::max_one("rack")`).
-  - `PlacementCandidate { id, weight, domains, fallback_domain }` carries
-    multi-value `(dimension, value)` tags. Missing tags fall back to
-    `fallback_domain` so untagged devices cannot bypass anti-affinity.
-  - `GroupAntiAffinity { group_count, dimensions }` prevents shards assigned to
-    the same local parity group (`selected_idx % group_count`) from sharing a
-    domain value across `dimensions` (useful for ULRC local groups).
-  - `audit_placement` returns `PlacementAudit { selected_count, dimensions,
-    feasible }` with per-dimension `max_observed` and `violations`.
-- **Hierarchical fast path (`blocks/placement/src/hierarchy.rs`)**:
-  - `TopologyBuilder` appends `(candidate_index, id, weight, path)` leaves into
-    flat buffers (zero per-leaf `Vec` allocations) and sorts canonically so the
-    tree layout is independent of input order.
-  - `build(disjoint_depth)` precomputes subtree weights bottom-up and records
-    bucket indices at `disjoint_depth` (0-indexed into `path`).
-  - `rank_hierarchical_into` maintains a sorted top-`k` buffer for `k <= 64`
-    (avoiding a full bucket sort) and uses `select_nth_unstable_by` for larger
-    `k`, then descends top-down inside each chosen bucket using
-    depth-decorrelated seeds.
+`blocks/placement/src/lib.rs` defines the constraint types:
 
-## 4. Minimal Rust example
+- `DomainConstraint { dimension, max_per_domain }` limits how many selected
+  candidates may share any value in `dimension`. It can be parsed from
+  `"dimension:max"` (e.g., `"power:2"`) or constructed with
+  `DomainConstraint::max_one("rack")`.
+- `PlacementCandidate { id, weight, domains, fallback_domain }` carries
+  multi-value `(dimension, value)` tags. Missing tags fall back to
+  `fallback_domain` so that untagged devices cannot bypass anti-affinity.
+- `GroupAntiAffinity { group_count, dimensions }` prevents shards assigned to
+  the same local parity group (`selected_idx % group_count`) from sharing a
+  domain value across `dimensions` (used for ULRC local groups).
+- `audit_placement` returns `PlacementAudit { selected_count, dimensions,
+  feasible }` with per-dimension `max_observed` and `violations`.
+
+### Hierarchical Fast Path
+
+`blocks/placement/src/hierarchy.rs` implements the tree-structured fast path:
+
+- `TopologyBuilder` appends `(candidate_index, id, weight, path)` leaves into
+  flat buffers without per-leaf `Vec` allocations and sorts canonically so that
+  the tree layout is independent of input order.
+- `build(disjoint_depth)` precomputes subtree weights bottom-up and records
+  bucket indices at `disjoint_depth` (0-indexed into `path`).
+- `rank_hierarchical_into` maintains a sorted top-`k` buffer for `k <= 64`
+  (avoiding a full bucket sort) and calls `select_nth_unstable_by` for larger
+  `k`. It then descends top-down inside each chosen bucket using
+  depth-decorrelated seeds with no per-lookup heap allocations.
+
+## Examples
 
 ```rust
 use morze_placement::{
@@ -78,7 +77,7 @@ let mut selected = Vec::new();
 rank_hierarchical_into(7, 42, &tree, 3, &mut scratch, &mut selected);
 assert_eq!(selected.len(), 3); // one drive from each of racks 10, 20, 30
 
-// 2. Overlapping multi-dimension placement + feasibility audit.
+// 2. Overlapping multi-dimension placement and feasibility audit.
 let candidates = vec![
     PlacementCandidate {
         id: 1,
@@ -110,23 +109,26 @@ assert_eq!(picks.len(), 2); // pdu-a allows only one of candidates 1 and 2
 # Ok::<(), morze_placement::PlacementError>(())
 ```
 
-## 5. Key invariants & limits
+## Notes
 
-- **Weight handling differs intentionally:** `rank_candidates` clamps
-  non-finite or `< 1.0` weights to `1.0`; `TopologyTree` skips leaves with
-  `!weight.is_finite() || weight <= 0.0` and keeps positive fractional weights
-  in `(0.0, 1.0)`.
+- **Weight handling:** `rank_candidates` clamps non-finite or `< 1.0` weights
+  to `1.0`. `TopologyTree` skips leaves with `!weight.is_finite() || weight <=
+  0.0` and retains positive fractional weights in `(0.0, 1.0)`.
 - **Open-interval scoring:** `hash_unit_open_01` clamps the top 53-bit mantissa
-  below `1.0` so `-u.ln()` stays strictly positive and `weight / (-u.ln())`
-  never produces `-inf`.
+  below `1.0` so that `-u.ln()` remains strictly positive and
+  `weight / (-u.ln())` never produces `-inf`.
 - **Prefix consistency:** For `k < m`, `rank_hierarchical(..., k)` is an exact
   prefix of `rank_hierarchical(..., m)`. Without `GroupAntiAffinity`, the same
-  holds for `rank_candidates`.
-- **Short results instead of panicking:** If fewer than `limit` candidates can
-  satisfy all constraints (or `limit > tree.bucket_count()`), both ranking
-  functions return the feasible subset rather than relaxing constraints.
+  property holds for `rank_candidates`.
+- **Short results:** If fewer than `limit` candidates can satisfy all
+  constraints (or `limit > tree.bucket_count()`), both ranking functions
+  return the feasible subset rather than relaxing constraints or panicking.
 - **Sibling decorrelation:** `TopologyTree::pick_best_leaf` mixes `node.id` and
-  `depth` into the seed at every level so sibling buckets with identical local
-  child IDs do not make correlated picks.
+  `depth` into the seed at every level so that sibling buckets with identical
+  local child IDs do not make correlated selections.
 - `DomainConstraint::validate` rejects empty dimensions and
   `max_per_domain == 0`.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [ec.md](ec.md)

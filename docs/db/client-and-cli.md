@@ -2,27 +2,28 @@
 
 ## 1. Client Library (`morzedb-client`)
 
-All three execution models share `DbClientConfig`, `RouteTable`, bounded
-exponential-backoff `RetryPolicy`, `DbClientError`, and collision-free
-`client_instance_id` minting for idempotent writes:
+The `morzedb-client` crate provides three execution models. All three share
+`DbClientConfig`, `RouteTable`, bounded exponential-backoff `RetryPolicy`,
+`DbClientError`, and collision-free `client_instance_id` generation for
+idempotent writes:
 
-| Client | Execution model | Best for |
+| Client | Execution model | Use case |
 | --- | --- | --- |
-| `MorzeDbClient` | Blocking synchronous (`&mut self`) with `TxHandle` | CLIs, tools, worker threads |
-| `FiberDbReactor` / `FiberDbClient` | Single-threaded stackful fibers sharing a caller-owned `Arc<laneio::Ring>` | Co-located fiber services, zero-lock hot paths |
-| `TokioDbClient` (`feature = "tokio"`) | Async `Clone + Send + Sync` handle backed by a dedicated driver thread | Tokio services |
+| `MorzeDbClient` | Blocking synchronous (`&mut self`) with `TxHandle` | CLIs, tools, and worker threads |
+| `FiberDbReactor` / `FiberDbClient` | Single-threaded stackful fibers sharing a caller-owned `Arc<laneio::Ring>` | Co-located fiber services and shared-nothing lane reactors |
+| `TokioDbClient` (`feature = "tokio"`) | Async `Clone + Send + Sync` handle backed by a dedicated driver thread | Tokio applications |
 
-Shared guarantees:
+Shared behavior across all three clients:
 
-- **Idempotency**: Every `exec`, `exec_batch`, `tx_commit`, `ddl`, `split_shard`,
-  and `temp_pin` carries `(client_instance_id, request_id)`.
-- **Route refresh**: `refresh_routes` paginates `SyncRoutes` strictly in
-  ascending `(route_epoch, shard_id)` order and fails visibly on errors
-  (never silently keeps stale routes).
-- **Cursor safety**: `query_all` rejects `has_more = true` responses whose
-  `next_cursor` is empty or fails to advance.
+- Every `exec`, `exec_batch`, `tx_commit`, `ddl`, `split_shard`, and
+  `temp_pin` carries `(client_instance_id, request_id)` for idempotent
+  retries.
+- `refresh_routes` paginates `SyncRoutes` in ascending `(route_epoch, shard_id)`
+  order and returns an error on failure instead of retaining stale routes.
+- `query_all` rejects `has_more = true` responses whose `next_cursor` is empty
+  or does not advance.
 
-### Blocking Example (`MorzeDbClient` + `TxHandle`)
+### Blocking Example (`MorzeDbClient` and `TxHandle`)
 
 ```rust
 use std::net::SocketAddr;
@@ -57,7 +58,7 @@ let rows = client.query_all(1, "SELECT k, v FROM kv ORDER BY k;", vec![], 256)?;
 assert_eq!(rows.rows.len(), 2);
 ```
 
-### Fiber Example (`FiberDbReactor` + `FiberDbClient`)
+### Fiber Example (`FiberDbReactor` and `FiberDbClient`)
 
 ```rust
 use std::net::SocketAddr;
@@ -89,7 +90,7 @@ let counts = reactor.take_finished();
 assert_eq!(counts, vec![1]);
 ```
 
-To share a lane reactor's `Arc<laneio::Ring>`, construct with
+To share a lane reactor's `Arc<laneio::Ring>`, construct the reactor with
 `FiberDbReactor::new(cfg, ring)`.
 
 ### Tokio Example (`TokioDbClient`, `feature = "tokio"`)
@@ -124,9 +125,10 @@ assert_eq!(res.rows.len(), 1);
 
 ## 2. `morzedb-cli`
 
-Interactive SQL shell, single-node offline engine, and DB-level metadata `fsck`
-(no `rustyline` dependency; uses `BufRead` + `Write`). Usage errors exit with
-code `2`.
+`morzedb-cli` provides an interactive SQL shell, a single-node offline engine,
+and database-level metadata verification (`fsck`). Line input uses `BufRead`
+and `Write` without `rustyline`. Command-line usage errors exit with code
+`2`.
 
 ### SYNOPSIS
 
@@ -137,11 +139,11 @@ morzedb-cli fsck [OPTIONS]
 
 ### OPTIONS
 
-| Flag | Default | Purpose |
+| Flag | Default | Description |
 | --- | --- | --- |
 | `--dbnode <ADDR>` | none | Target `dbnode` UDP address (cluster mode; conflicts with `--local`) |
-| `--cnode-anchor <PATH>` | none | Path to `cnode` anchor JSON file (conflicts with `--cnode-peers`) |
-| `--cnode-peers <PEERS>` | none | Comma-separated `cnode` peers (e.g. `1=127.0.0.1:7001,2=127.0.0.1:7002`) |
+| `--cnode-anchor <PATH>` | none | Path to the `cnode` anchor JSON file (conflicts with `--cnode-peers`) |
+| `--cnode-peers <PEERS>` | none | Comma-separated `cnode` peers (for example, `1=127.0.0.1:7001,2=127.0.0.1:7002`) |
 | `--tenant <ID>` | `default` | Tenant identifier |
 | `--auth-token <TOKEN>` | `$MORZEDB_AUTH_TOKEN` | Authentication token |
 | `--local <DIR>` | none | Embedded local database directory (single-node offline mode) |
@@ -151,8 +153,19 @@ morzedb-cli fsck [OPTIONS]
 | `--shard-id <ID>` | `1` | Active shard ID for cluster SQL operations |
 | `--group <NAME>` | `default` | Default table group name for DDL operations |
 
-`fsck` subcommand options: `--cnode-anchor <PATH>`, `--cnode-peers <PEERS>`,
-`--tenant <ID>`, `--auth-token <TOKEN>`, `--json`.
+#### `fsck` Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--cnode-anchor <PATH>` | none | Path to `cnode` anchor JSON file (conflicts with `--cnode-peers`) |
+| `--cnode-peers <PEERS>` | none | Comma-separated `cnode` peers |
+| `--tenant <ID>` | `default` | Tenant identifier |
+| `--auth-token <TOKEN>` | `$MORZEDB_AUTH_TOKEN` | Cluster authentication token |
+| `--json` | `false` | Emit one JSON object (embedding `orphan_gc` when `--gc-orphans` is set) |
+| `--gc-orphans` | `false` | Scan for unreferenced snapshots, manifests, and SSTables (dry-run by default) |
+| `--apply` | `false` | Delete eligible unpinned orphans found by `--gc-orphans` |
+| `--seen-state <PATH>` | none | JSON state file tracking first-seen timestamps for two-pass GC |
+| `--gc-grace-ms <MS>` | `30000` | Minimum elapsed time between observations before `--apply` deletes an orphan |
 
 ### EXAMPLES
 
@@ -172,20 +185,23 @@ morzedb-cli --local /tmp/morzedb-scratch \
 # DB-level metadata consistency check (plus separate LFS chunk check)
 morzedb-cli fsck --cnode-anchor /etc/morze/anchor.json --tenant default --json
 morze-ctl fs fsck --cnode-anchor /etc/morze/anchor.json
+
+# Two-pass orphan GC (dry-run without --apply; respects persisted temp_pins.bin)
+morzedb-cli fsck --cnode-anchor /etc/morze/anchor.json --tenant default \
+  --gc-orphans --apply --seen-state /var/lib/morze/fsck-seen.json --json
 ```
 
 ### Statement Splitting and Classification
 
-- Statements split via `morzedb_sql::split_statements`, preserving
-  `CREATE [TEMP] TRIGGER ... BEGIN ... END` bodies (including nested
-  `CASE ... END`).
-- Statements classify strictly via `morzedb_sql::strip_leading_comments` and
-  `turso_parser::lexer::Lexer`:
-  - Only strictly read-only queries (`SELECT`, `VALUES`, read-only
-    `WITH ... SELECT/VALUES`, and `EXPLAIN` over a read-only query) route to
-    the `Query` RPC.
-  - `WITH ... INSERT/UPDATE/DELETE/REPLACE` and any `... RETURNING`
-    statement route to `Exec` (never `Query`).
+`morzedb_sql::split_statements` splits input scripts while preserving
+`CREATE [TEMP] TRIGGER ... BEGIN ... END` bodies, including nested
+`CASE ... END` expressions.
+
+Statement classification uses `morzedb_sql::strip_leading_comments` and
+`turso_parser::lexer::Lexer`. Only read-only queries (`SELECT`, `VALUES`,
+read-only `WITH ... SELECT/VALUES`, and `EXPLAIN` over a read-only query)
+route to the `Query` RPC. `WITH ... INSERT/UPDATE/DELETE/REPLACE` and any
+statement containing `RETURNING` route to `Exec`.
 
 ### REPL Dot Commands
 
@@ -193,34 +209,45 @@ morze-ctl fs fsck --cnode-anchor /etc/morze/anchor.json
 | --- | --- | --- |
 | `.tables` | cluster, local | List tables |
 | `.routes` | cluster | Refresh and display shard routes |
-| `.checkpoint` | cluster, local | Compact active shard (cluster) or flush SSTs and truncate WAL (local) |
-| `.shard <id>` | cluster | Switch active shard ID |
-| `.group <name>` | cluster | Switch default table group |
-| `.format <table\|json\|csv>` | cluster, local | Switch output format |
-| `.help` | cluster, local | Print dot-command summary |
-| `.quit` / `.exit` | cluster, local | Exit REPL |
+| `.checkpoint` | cluster, local | Compact the active shard (cluster) or flush SSTables and truncate the WAL (local) |
+| `.shard <id>` | cluster | Switch the active shard ID |
+| `.group <name>` | cluster | Switch the default table group |
+| `.format <table\|json\|csv>` | cluster, local | Switch the output format |
+| `.help` | cluster, local | Print the dot-command summary |
+| `.quit` / `.exit` | cluster, local | Exit the REPL |
 
-### DB-Level `fsck` Checks
+### Database-Level `fsck` Checks
 
-`morzedb-cli fsck` fails closed on unreadable `cnode`/`lfs` state and checks:
+`morzedb-cli fsck` fails closed on unreadable `cnode` or `lfs` state and
+performs the following checks:
 
-1. `ShardZero` root pointer (`MDR2`) and snapshot (`MDS0`) CRC32, monotonic
-   IDs (`next_group_id`, `next_shard_id`, `next_ddl_seq`), and non-overlapping
-   active shard key ranges per table group.
-2. Every active shard's `cnode` `manifest_ptr` (`MDFP`) points to a readable,
-   CRC32-valid LFS manifest (`MDMF`) whose `MZMF` v2 SST references all exist
-   and pass footer checks on LFS.
-3. `SYS_META_CF_ID` outbox watermark format and pending-outbox consistency
-   when system-meta SSTs are present.
+1. Verifies the `ShardZero` root pointer (`MDR2`) and snapshot (`MDS0`) CRC32
+   values, monotonic IDs (`next_group_id`, `next_shard_id`, `next_ddl_seq`),
+   and non-overlapping active shard key ranges per table group.
+2. Verifies that every active shard's `cnode` `manifest_ptr` (`MDFP`) points
+   to a readable, CRC32-valid LFS manifest (`MDMF`) whose `MZMF` v2 SSTable
+   references exist on LFS and pass footer validation.
+3. Verifies `SYS_META_CF_ID` outbox watermark format and pending-outbox
+   consistency when system-meta SSTables are present.
+4. When `--gc-orphans` is passed and metadata checks succeed, scans
+   `shard0/snapshots/`, shard `manifests/`, and shard `sst/` (including
+   `p<pool_id>/` subdirectories) for files unreferenced by `ShardZero` and live
+   shard manifests. Paths or filenames pinned in
+   `/morzedb/<tenant>/shard0/temp_pins.bin` are skipped.
+5. With `--json`, emits a single JSON object containing `orphan_gc`.
+6. With `--apply`, deletes an unpinned orphan only after it is observed across
+   two passes separated by `--gc-grace-ms`. Passing `--apply` with
+   `--gc-grace-ms > 0` requires `--seen-state <PATH>`.
 
-`morzedb-cli fsck` checks database metadata only. Run **`morze-ctl fs fsck`**
+`morzedb-cli fsck` inspects database metadata only. Run `morze-ctl fs fsck`
 separately to verify underlying LFS chunk and extent integrity.
 
 ## 3. `morzedb-bench`
 
-End-to-end OLTP benchmark supporting external clusters (`--dbnode`) and
-self-contained `--embedded-lfs` mode (spawns an in-process `cnode` + `ExtentFs`
-`snode` + `lfsnode` + multi-lane `dbnode` on tmpfs).
+`morzedb-bench` executes end-to-end OLTP workloads against an external cluster
+(`--dbnode`) or in self-contained `--embedded-lfs` mode, which starts an
+in-process `cnode`, `ExtentFs` `snode`, `lfsnode`, and multi-lane `dbnode` on
+`tmpfs`.
 
 ### SYNOPSIS
 
@@ -230,10 +257,10 @@ morzedb-bench [OPTIONS]
 
 ### OPTIONS
 
-| Flag | Default | Purpose |
+| Flag | Default | Description |
 | --- | --- | --- |
 | `--dbnode <ADDR>` | none | Target `dbnode` UDP address (conflicts with `--embedded-lfs`) |
-| `--embedded-lfs` | `false` | Spawn in-process `cnode` + `ExtentFs` `snode` + `lfsnode` + `dbnode` |
+| `--embedded-lfs` | `false` | Spawn an in-process `cnode`, `ExtentFs` `snode`, `lfsnode`, and `dbnode` |
 | `--embedded-lanes <N>` | `2` | Number of `dbnode` lanes in `--embedded-lfs` mode |
 | `--tenant <ID>` | `default` | Tenant identifier |
 | `--auth-token <TOKEN>` | `$MORZEDB_AUTH_TOKEN` | Authentication token |
@@ -243,11 +270,11 @@ morzedb-bench [OPTIONS]
 | `--rows <N>` | `100` | Number of rows to seed |
 | `--ops <N>` | `500` | Total workload operations to execute |
 | `--threads <N>` | `1` | Concurrent client threads |
-| `--read-ratio <F>` | `0.8` | Fraction of reads in `mixed` workload `[0.0, 1.0]` |
+| `--read-ratio <F>` | `0.8` | Fraction of reads in the `mixed` workload (`[0.0, 1.0]`) |
 | `--value-bytes <N>` | `64` | Value payload size in bytes |
 | `--timeout-ms <MS>` | `10000` | Per-RPC timeout in milliseconds |
 | `--skip-seed` | `false` | Skip table creation and initial seeding |
-| `--json` | `false` | Emit JSON report instead of human-readable output |
+| `--json` | `false` | Emit JSON output instead of human-readable text |
 
 ### EXAMPLES
 
@@ -265,3 +292,7 @@ morzedb-bench --dbnode 127.0.0.1:9400 --tenant default \
 Both seeding and workload worker clients propagate the configured `tenant_id`
 and `auth_token`. Output reports `ops`, `ops_per_sec`, `p50_us`, `p95_us`,
 `p99_us`, `errors`, and `retries`.
+
+## See Also
+
+[README.md](README.md), [sql.md](sql.md), [operations.md](operations.md).

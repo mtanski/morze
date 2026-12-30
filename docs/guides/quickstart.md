@@ -1,19 +1,22 @@
 # Operator Quickstart
 
-Bring up a local single-host Morze stack end to end using release binaries:
+This manual describes the sequence for bringing up a local single-host Morze
+cluster using the release binaries:
 
 ```text
 cnode -> snode -> morze-ctl pool create -> rnode -> lfsnode -> dbnode -> morzedb-cli
 ```
 
-Every binary flag below was verified against `--help` on the release build.
-For complete flag tables, see [cli-reference.md](cli-reference.md).
-For raw NVMe sizing, see [hardware.md](hardware.md).
+For the complete option tables for each program, see
+[cli-reference.md](cli-reference.md). For raw NVMe sizing and `AF_XDP` host
+configuration, see [hardware.md](hardware.md).
 
 ## Prerequisites
 
-- Build release binaries (`cargo build --release --workspace`).
-- Create a scratch directory and export shared auth tokens (`cnode`/`snode`/`rnode`/`morze-ctl` read `MORZE_AUTH_TOKEN`; `dbnode`/`morzedb-cli` read `MORZEDB_AUTH_TOKEN`):
+Build the release binaries with `cargo build --release --workspace`. Create a
+scratch directory and export the shared authentication tokens. The `cnode`,
+`snode`, `rnode`, and `morze-ctl` binaries read `MORZE_AUTH_TOKEN`, while
+`dbnode` and `morzedb-cli` read `MORZEDB_AUTH_TOKEN`:
 
 ```sh
 mkdir -p /tmp/morze-qs
@@ -23,8 +26,9 @@ export MORZEDB_AUTH_TOKEN="$MORZE_AUTH_TOKEN"
 
 ## 1. Initialize and Start `cnode`
 
-Generate a bootstrap anchor file containing the Raft peer list and auth token
-(use 3 peers in production; 1 peer is fine for a local smoke test):
+Generate a bootstrap anchor file containing the Raft peer list and the cluster
+authentication token. Production deployments require three Raft peers; a single
+peer suffices for a local smoke test:
 
 ```sh
 ./target/release/cnode init \
@@ -33,7 +37,7 @@ Generate a bootstrap anchor file containing the Raft peer list and auth token
   --generate-auth-token
 ```
 
-Note: `cnode init` generates a random 32-byte hex token by default. To reuse
+By default, `cnode init` generates a random 32-byte hexadecimal token. To reuse
 the `MORZE_AUTH_TOKEN` exported above, write it to a file and pass
 `--auth-token-file /tmp/morze-qs/token` instead, or export the generated
 `auth_token` field from `anchor.json`.
@@ -59,8 +63,9 @@ In a second terminal, verify Raft leader election and map state:
 
 ## 2. Format and Start `snode`
 
-Format a sharded `MZEX` extent store image (for raw NVMe, pass
-`/dev/nvmeXnYpZ` after verifying `findmnt` is empty):
+Format a sharded `MZEX` extent store image. For raw NVMe storage, pass
+`/dev/nvmeXnYpZ` only after confirming that `findmnt` reports no mount on that
+device:
 
 ```sh
 ./target/release/snode-fsck format-extent \
@@ -87,7 +92,7 @@ Start `snode` attached to the control plane:
   --metrics-bind 127.0.0.1:9100
 ```
 
-Confirm the node appears in the cluster map:
+Confirm that the node appears in the cluster map:
 
 ```sh
 ./target/release/morze-ctl \
@@ -97,11 +102,12 @@ Confirm the node appears in the cluster map:
 
 ## 3. Create Pools with `morze-ctl`
 
-Create a data pool and a metadata pool (on a single-node test cluster, use
-`--rep rep:1:1 --domain host`; in production, use e.g. `--rep rep:3:2 --domain rack`
-or `3/2`). Note that `pool create --rep` currently supports replication specs
-only (`ec:`, `+`, and `ulrc:` specs are rejected); evaluate EC/ULRC overhead
-offline with `morze-ctl ec compare`:
+Create a data pool and a metadata pool. On a single-node test cluster, pass
+`--rep rep:1:1 --domain host`. On a multi-rack deployment, pass a replicated
+policy such as `--rep rep:3:2 --domain rack` or `3/2`. The `pool create --rep`
+option currently accepts replication specifications only; `ec:`, `+`, and
+`ulrc:` specifications are rejected. Offline erasure-coding and Uniform LRC
+overhead comparisons are available through `morze-ctl ec compare`:
 
 ```sh
 ./target/release/morze-ctl \
@@ -129,7 +135,7 @@ Start a repair worker watching pool `1`:
   --metrics-bind 127.0.0.1:9201
 ```
 
-Inspect the repair queue at any time:
+Inspect the repair queue:
 
 ```sh
 ./target/release/morze-ctl \
@@ -156,7 +162,7 @@ then start `lfsnode`:
   --metrics-bind 127.0.0.1:9301
 ```
 
-Verify the root directory and registered nodes:
+Verify the root directory and the registered filesystem nodes:
 
 ```sh
 ./target/release/morze-ctl \
@@ -170,8 +176,10 @@ Verify the root directory and registered nodes:
 
 ## 6. Start `dbnode` and Query with `morzedb-cli`
 
-Start `dbnode` backed by `cnode` and `lfsnode` (`MORZEDB_AUTH_TOKEN` is
-required unless `--allow-unauthenticated` is explicitly passed):
+Start `dbnode` backed by `cnode` and `lfsnode`. Unless
+`--allow-unauthenticated` is explicitly passed, `dbnode` requires
+`MORZEDB_AUTH_TOKEN` (or `--auth-token`) and exits with status `2` when no
+token is supplied:
 
 ```sh
 ./target/release/dbnode \
@@ -183,7 +191,7 @@ required unless `--allow-unauthenticated` is explicitly passed):
   --metrics-bind 127.0.0.1:9401
 ```
 
-Run a SQL smoke test against the live cluster:
+Execute a SQL smoke test against the running cluster:
 
 ```sh
 ./target/release/morzedb-cli \
@@ -193,13 +201,14 @@ Run a SQL smoke test against the live cluster:
   --exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'hello'); SELECT * FROM t;"
 ```
 
-For quick offline testing without running daemons, pass `--local <dir>` to
+For offline testing without running daemons, pass `--local <dir>` to
 `morzedb-cli`. See [../db/README.md](../db/README.md) for SQL details.
 
 ## 7. Health, Readiness, and Metrics Endpoints
 
-All five daemons (`cnode`, `snode`, `rnode`, `lfsnode`, `dbnode`) expose the
-shared `morze_metrics::MetricsServer` HTTP surface when `--metrics-bind` is set:
+When `--metrics-bind` is specified, all five daemons (`cnode`, `snode`,
+`rnode`, `lfsnode`, and `dbnode`) expose the shared
+`morze_metrics::MetricsServer` HTTP surface:
 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
@@ -209,7 +218,7 @@ shared `morze_metrics::MetricsServer` HTTP surface when `--metrics-bind` is set:
 | `GET /metrics/lanes` | None | Per-lane Prometheus series |
 | `GET /debug/trace` | Required token | Recent in-memory trace ring entries (`?limit=N`) |
 | `GET /debug/logs` | Required token | Recent structured log ring entries |
-| `POST /debug/log-level` | Required token | Adjust runtime log verbosity |
+| `POST /debug/log-level` | Required token | Adjust run-time log verbosity |
 
 ```sh
 curl -fsS http://127.0.0.1:7101/healthz
@@ -219,18 +228,18 @@ curl -fsS -H "Authorization: Bearer $MORZE_AUTH_TOKEN" http://127.0.0.1:9100/deb
 ```
 
 Pass `--http-tls-cert`, `--http-tls-key`, and optionally
-`--http-tls-client-ca` on `cnode` and `snode` to serve HTTPS/mTLS on
+`--http-tls-client-ca` on `cnode` and `snode` to serve HTTPS or mTLS on
 `--metrics-bind`.
 
 ## 8. Offline and Cluster Consistency Checks (`fsck`)
 
-Verify storage, filesystem, and database layers independently:
+Verify the storage, filesystem, and database layers independently:
 
 ```sh
 # 1. Offline MZEX extent-store check (stop snode first)
 ./target/release/snode-fsck fsck /tmp/morze-qs/snode-1.img
 
-# 2. Cluster-wide LFS check (add --dry-run or --gc to inspect/reclaim leaked chunks)
+# 2. Cluster-wide LFS check (add --dry-run or --gc to inspect or reclaim leaked chunks)
 ./target/release/morze-ctl \
   --cnode-anchor /tmp/morze-qs/anchor.json \
   fs fsck --dry-run
@@ -241,9 +250,9 @@ Verify storage, filesystem, and database layers independently:
   --tenant default
 ```
 
-## Next Steps
+## See Also
 
-- [cli-reference.md](cli-reference.md) -- complete option reference for every binary
-- [hardware.md](hardware.md) -- raw NVMe sizing, `AF_XDP`, and `RLIMIT_MEMLOCK`
-- [clients.md](clients.md) -- connecting from Rust, C, C++, Go, and Python
-- [lfs-client.md](lfs-client.md) -- `lfsnode` client API and failover semantics
+- [cli-reference.md](cli-reference.md) - complete option reference for every binary
+- [hardware.md](hardware.md) - raw NVMe sizing, `AF_XDP`, and `RLIMIT_MEMLOCK`
+- [clients.md](clients.md) - connecting from Rust, C, C++, Go, and Python
+- [lfs-client.md](lfs-client.md) - `lfsnode` client API and failover semantics

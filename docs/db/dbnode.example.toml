@@ -12,6 +12,8 @@ lanes = 4
 # Lease and autonomous dead-lease failover watchdog (production default: 1000 ms).
 lease_ttl_ms = 3000
 failover_poll_ms = 1000
+# Automatically register group "default" and create shard 1 when ShardZero is empty.
+bootstrap_default_shard = true
 
 # Memory and concurrency limits.
 ingress_channel_cap = 1024
@@ -24,7 +26,6 @@ max_vm_steps = 1000000
 slow_query_ms = 250
 
 # Compaction, WAL rollover, and deferred GC grace window.
-split_threshold_bytes = 67108864
 tombstone_compaction_ratio = 0.25
 clamped_waste_threshold = 0.50
 manifest_gc_grace_ms = 5000
@@ -41,7 +42,7 @@ log_level = "info"
 # [[auth_tenants]]
 # tenant_id = "default"
 # token = "replace-with-secret-token"
-# capabilities = 0
+# capabilities = 0x0f
 
 [lsm]
 num_levels = 5

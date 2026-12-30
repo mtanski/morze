@@ -4,59 +4,57 @@
 with localized single-lane `UnsafeCell` inside `LaneBlockCache`) layered over
 immutable object chunks and manifest CAS commits.
 
-## 1. When to use
+## Description
 
-- Building a disaggregated key-value or database engine (`dbnode`) whose SSTables
-  live in immutable `snode` chunks and whose manifests commit via `cnode` CAS.
-- Driving lookups, range scans, flushes, and compactions from stackful fibers
-  without blocking threads on disk or network I/O.
+`morze-lsm` serves disaggregated key-value and database engines (such as
+`dbnode`) whose SSTables are stored in immutable `snode` chunks and whose
+manifests commit via `cnode` CAS. Because the engine owns no POSIX file
+handles or background threads, it returns `NeedMeta` and `NeedBlock`
+descriptors instead of blocking. Callers drive lookups, range scans, flushes,
+and compactions from stackful fibers or asynchronous runtimes over `io_uring`
+or RDMA, place `L0` and `L1` onto NVMe pools and `L2+` onto EC or ULRC pools,
+and split manifests via CAS.
 
-## 2. Why This (and Not X)
+Compactions construct output SSTables before manifest cutover so that failed
+runs do not corrupt live state.
 
-- **Sans-IO LSM over LFS/object chunks vs local-disk LSM (RocksDB):** Local-disk
-  engines own POSIX file handles, background compaction threads, and mutexes,
-  tying compute to one node's SSD. Returning `NeedMeta` / `NeedBlock` fetch
-  descriptors lets Morze run reads asynchronously over `io_uring`/RDMA, tier
-  `L0-L1` onto NVMe pools and `L2+` onto cold EC/ULRC pools, and split/move
-  manifests cleanly via CAS.
-- **Two-phase compaction (build -> CAS -> commit) vs in-place manifest edits:**
-  Output SSTables are written and verified before manifest cutover, so failed
-  compactions never corrupt live data.
-- **S3-FIFO block cache with dual `(max_blocks, max_bytes)` limits:** Keeps
-  scans from evicting hot index/data blocks while bounding memory tightly.
+### Modules (`blocks/lsm/src/`)
 
-## 3. Core concepts
+- `lib.rs`: `LsmConfig`, `LsmEngine`, MemTable and frozen queue, L0 flush, and
+  the `get` and `get_cf` state machine (`LsmGet::{Hit, NeedMeta, NeedBlock}`).
+- `compaction.rs`: `pick_compaction*`, streaming `build_compaction*` (using
+  borrowed slices via `add_borrowed`), and `apply_compaction` /
+  `commit_compaction*`.
+- `cursor.rs` and `scan.rs`: bidirectional `LsmCursor` (scanning L0 newest
+  first and binary-searching disjoint `L1+` levels) and `scan_prefix`.
+- `sstable.rs` and `sstable_builder.rs`: `MZST` v2 SSTable data blocks,
+  shortest-separator index, and 64-byte footer.
+- `bloom.rs`: double-hashing `BloomFilter` using `xxhash_rust::xxh3::xxh3_128`.
+- `cache.rs`: `GenericBlockCache<K>` (`BlockCache`, `SharedBlockCache`, and
+  `LaneBlockCache`) backed by `morze_cache::S3FifoCache` with dual
+  `(max_blocks, max_bytes)` limits, plus `ByteMetaCache<V>`.
+- `manifest.rs`: compact binary `MZMF` v2 manifest with range-clamped splitting.
 
-- **Modules (`blocks/lsm/src/`)**:
-  - `lib.rs`: `LsmConfig`, `LsmEngine`, MemTable/frozen queue, L0 flush,
-    `get` / `get_cf` state machine (`LsmGet::{Hit, NeedMeta, NeedBlock}`).
-  - `compaction.rs`: `pick_compaction*`, streaming zero-copy
-    `build_compaction*` (`add_borrowed`), and `apply_compaction` /
-    `commit_compaction*`.
-  - `cursor.rs` and `scan.rs`: bidirectional `LsmCursor` (L0 newest-first +
-    binary search on disjoint `L1+` levels) and `scan_prefix`.
-  - `sstable.rs` and `sstable_builder.rs`: `MZST` v2 SSTable data blocks,
-    shortest-separator index, and 64-byte footer.
-  - `bloom.rs`: double-hashing `BloomFilter` using `xxhash_rust::xxh3::xxh3_128`.
-  - `cache.rs`: `GenericBlockCache<K>` (`BlockCache`, `SharedBlockCache`,
-    `LaneBlockCache`) over `morze_cache::S3FifoCache`, plus `ByteMetaCache<V>`.
-  - `manifest.rs`: compact binary `MZMF` v2 manifest with range-clamped splitting.
-- **`MZST` v2 SSTable layout**:
+### `MZST` v2 SSTable Layout
 
-  ```text
-  [Data Block 0 (prefix-delta + codec + CRC32)] ... [Index Block + CRC32][Bloom][Footer 64B]
-  ```
+```text
+[Data Block 0 (prefix-delta + codec + CRC32)] ... [Index Block + CRC32][Bloom + CRC32][Footer 64B]
+```
 
-  - Data blocks use prefix-delta keys, LEB128 varints, restart points every 16
-    entries, optional `Lz4` (`1`) or `Zstd` (`2`, selectable for `L2+` via
-    `LsmConfig::l2_compression`), and a 4-byte `crc32fast` trailer. Non-shrinking
-    blocks fall back to `CompressionCodec::None` (`0`).
-  - Footer (`64B`) carries magic `b"MZST"`, `version = 2`, index/bloom offsets
-    and lengths, `num_entries`, `num_blocks`, and CRC32 over `[0..60]`.
-- **Formal model**: `models/lsm.qnt` verifies `LiveSstsExist`, `WalTrimSafe`,
-  `CheckpointBoundedByWal`, `GcDisjointFromLive`, and `CommittedLsnMonotonic`.
+Data blocks use prefix-delta keys, LEB128 varints, restart points every 16
+entries, optional `Lz4` (`1`) or `Zstd` (`2`, selectable for `L2+` via
+`LsmConfig::l2_compression`), and a 4-byte `crc32fast` trailer. Blocks that do
+not shrink under compression fall back to `CompressionCodec::None` (`0`).
 
-## 4. Minimal Rust example
+The 64-byte footer contains magic `b"MZST"`, `version = 2`, index and bloom
+offsets and lengths, `num_entries`, `num_blocks`, and a CRC32 over `[0..60]`.
+
+### Formal Model
+
+`models/lsm.qnt` verifies `LiveSstsExist`, `WalTrimSafe`,
+`CheckpointBoundedByWal`, `GcDisjointFromLive`, and `CommittedLsnMonotonic`.
+
+## Examples
 
 ```rust
 use morze_lsm::{LsmConfig, LsmEngine, LsmGet};
@@ -69,12 +67,12 @@ assert_eq!(lsm.get(b"user:1"), LsmGet::Hit(Some(b"alice".to_vec())));
 
 // Freeze and build an immutable L0 SSTable byte image.
 lsm.freeze_memtable();
-let (meta, sst_bytes) = lsm.build_l0_sst(100).expect("frozen memtable non-empty");
+let (meta, sst_bytes) = lsm.build_l0_sst(100).expect("frozen memtable nonempty");
 // Caller writes `sst_bytes` to chunk 100 and commits the manifest via CAS first:
 let _new_manifest = lsm.commit_flush(meta, 1);
 
-// Cold reads return NeedMeta / NeedBlock; caller fetches and calls
-// `on_meta_loaded` / `on_block_loaded`, then retries `get`.
+// Cold reads return NeedMeta or NeedBlock; caller fetches and calls
+// `on_meta_loaded` or `on_block_loaded`, then retries `get`.
 match lsm.get(b"user:1") {
     LsmGet::Hit(val) => assert_eq!(val.as_deref(), Some(&b"alice"[..])),
     LsmGet::NeedMeta { .. } | LsmGet::NeedBlock { .. } => {
@@ -83,16 +81,23 @@ match lsm.get(b"user:1") {
 }
 ```
 
-## 5. Key invariants & limits
+## Notes
 
-- **Manifest bounds (`blocks/lsm/src/manifest.rs`):** `MANIFEST_MAGIC = b"MZMF"`,
-  `MANIFEST_VERSION = 2`, `MAX_KEY_BYTES = 64 KiB`, `MAX_CFS = 1024`,
-  `MAX_LEVELS = 64`, `MAX_SSTS_PER_LEVEL = 65_536`.
+- **Manifest bounds (`blocks/lsm/src/manifest.rs`):**
+  `MANIFEST_MAGIC = b"MZMF"`, `MANIFEST_VERSION = 2`,
+  `MAX_KEY_BYTES = 64 KiB`, `MAX_CFS = 1024`, `MAX_LEVELS = 64`, and
+  `MAX_SSTS_PER_LEVEL = 65_536`.
 - **Chunk ID uniqueness:** `build_compaction_cf_with_alloc` and
-  `apply_compaction` enforce release-mode `assert!` that all output `chunk_id`s
-  are pairwise distinct and do not collide with any live SST in the manifest.
-- **Oversized single block progress:** When `max_blocks > 0` and a single block
-  exceeds `max_bytes`, `GenericBlockCache` evicts prior entries and keeps that
-  one block so cursors waiting on `NeedBlock` always make forward progress.
-- **GC safety:** Obsolete SST chunks are returned only after commit and must be
-  deleted only after the new manifest CAS succeeds.
+  `apply_compaction` enforce release-mode `assert!` checks ensuring that all
+  output `chunk_id` values are pairwise distinct and do not collide with any
+  live SST in the manifest.
+- **Oversized single-block progress:** When `max_blocks > 0` and a single block
+  exceeds `max_bytes`, `GenericBlockCache` evicts prior entries and retains
+  that one block so that cursors waiting on `NeedBlock` make forward progress.
+- **Garbage collection safety:** Obsolete SST chunks are returned only after
+  commit and must be deleted only after the new manifest CAS succeeds.
+
+## See Also
+
+[shared-blocks.md](shared-blocks.md), [cache.md](cache.md), [log.md](log.md),
+[mdb.md](mdb.md)
