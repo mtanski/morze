@@ -15,6 +15,9 @@
 #![deny(unused_must_use)]
 
 pub mod buf;
+pub mod cell;
+pub mod channel;
+pub mod doorbell;
 pub mod engine;
 pub mod executor;
 pub mod fiber;
@@ -22,6 +25,12 @@ pub mod runtime;
 pub mod trace;
 
 pub use buf::{Buf, BufArena};
+pub use cell::{LaneCell, LaneQueue};
+pub use channel::{
+    lane_broadcast, lane_mesh, wake_channel, BroadcastReceiver, BroadcastSender, LaneMeshHandle,
+    WakeReceiver, WakeSender,
+};
+pub use doorbell::WakeDoorbell;
 pub use engine::Engine;
 pub use executor::{Executor, ExecutorPoll, PollTask, TaskStatus};
 pub use fiber::{

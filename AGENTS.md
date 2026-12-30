@@ -73,6 +73,9 @@ hang indefinitely, and pass `--jobs=4` to `bazel test //...`.
   `rtrb` pushes from sibling lanes or background workers. Pair lock-free
   queues with an `eventfd` wakeup doorbell + Dekker `sleeping` flag (or a
   short adaptive busy-poll window before parking).
+- Use `reactor::{WakeDoorbell, WakeChannel, LaneMesh, LaneBroadcast, LaneCell, LaneQueue}`
+  as the standard cross-thread/lane-local primitives; never hand-roll `rtrb`+`eventfd`
+  or `UnsafeCell` queues, and never add `Mutex`/`RwLock`/`Condvar` in server crates.
 - **Session-level auth (zero per-op hot-path auth):** Authenticate once at
   session/connection establishment (`shinkansen` `Frame::Hello` handshake or
   `morze_auth::ConnectionAuthMiddleware::authenticate_session`) and cache a

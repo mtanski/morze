@@ -16,3 +16,5 @@ libc = "0.2"
 # lane reactor resumes with results. Default features (default stack,
 # unwind-on-drop).
 corosensei = "0.3.4"
+# Lock-free single-producer single-consumer rings for cross-lane handoff.
+rtrb = "0.3"
