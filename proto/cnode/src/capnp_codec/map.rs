@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 
 use capnp::message::Builder;
-use diskio::{DeviceClass, FlushPolicy};
-use morze_placement::DomainConstraint;
+use morze_placement::{DeviceClass, DomainConstraint, FlushPolicy};
 
 use crate::cnode_capnp as cp;
 use crate::map::{
@@ -330,6 +329,7 @@ fn write_node_record(n: &NodeRecord, mut nb: cp::node_record::Builder<'_>) {
     );
     nb.set_state(node_state_to_cp(n.state));
     nb.set_lease_until_ms(n.lease_until_ms);
+    nb.set_down_since_ms(n.down_since_ms.unwrap_or(0));
     let mut devs = nb.init_devices(n.devices.len() as u32);
     for (j, d) in n.devices.values().enumerate() {
         write_device(d, devs.reborrow().get(j as u32));
@@ -349,12 +349,18 @@ fn read_node_record(nr: cp::node_record::Reader<'_>) -> Result<NodeRecord, MapEr
         let dev = read_device(dr)?;
         devices.insert(dev.device_id, dev);
     }
+    let down_since_raw = nr.get_down_since_ms();
     Ok(NodeRecord {
         node_id: nr.get_node_id(),
         addr: read_text(nr.get_addr())?,
         failure_domain: fd,
         state,
         lease_until_ms: nr.get_lease_until_ms(),
+        down_since_ms: if down_since_raw == 0 {
+            None
+        } else {
+            Some(down_since_raw)
+        },
         devices,
     })
 }

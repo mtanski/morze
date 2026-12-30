@@ -27,7 +27,6 @@ rust_library(
     deps = [
         ":cnode_capnp",
         "//blocks/placement",
-        "//diskio",
         "@crates//:capnp",
         "@crates//:serde",
         "@crates//:serde_json",

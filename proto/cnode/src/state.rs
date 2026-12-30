@@ -145,6 +145,7 @@ impl CnodeState {
                     }
                     if existing.state == NodeState::Down {
                         existing.state = NodeState::Up;
+                        existing.down_since_ms = None;
                         node_changed = true;
                     }
                     existing.lease_until_ms = lease_until_ms;
@@ -183,6 +184,7 @@ impl CnodeState {
                         failure_domain,
                         state: NodeState::Up,
                         lease_until_ms,
+                        down_since_ms: None,
                         devices: device_map,
                     };
                     delta.upsert_nodes.push(record.clone());
@@ -203,6 +205,7 @@ impl CnodeState {
                 let mut node_changed = false;
                 if node.state == NodeState::Down {
                     node.state = NodeState::Up;
+                    node.down_since_ms = None;
                     node_changed = true;
                 }
                 node.lease_until_ms = lease_until_ms;
@@ -217,10 +220,31 @@ impl CnodeState {
                 }
                 // Routine heartbeats do NOT bump map_epoch unless state flipped Down -> Up.
             }
-            CnodeCommand::ExpireLeases { now_ms } => {
+            CnodeCommand::ExpireLeases {
+                now_ms,
+                down_out_grace_ms,
+            } => {
                 for node in self.map.nodes.values_mut() {
+                    let mut node_changed = false;
                     if node.state == NodeState::Up && node.lease_until_ms <= now_ms {
                         node.state = NodeState::Down;
+                        node.down_since_ms = Some(now_ms.max(1));
+                        node_changed = true;
+                    }
+                    if down_out_grace_ms > 0
+                        && node.state == NodeState::Down
+                        && node
+                            .down_since_ms
+                            .is_some_and(|ds| now_ms.saturating_sub(ds) >= down_out_grace_ms)
+                    {
+                        for dev in node.devices.values_mut() {
+                            if dev.state == DeviceState::In {
+                                dev.state = DeviceState::Out;
+                                node_changed = true;
+                            }
+                        }
+                    }
+                    if node_changed {
                         topology_changed = true;
                         delta.upsert_nodes.push(node.clone());
                     }
@@ -237,6 +261,15 @@ impl CnodeState {
                     .ok_or(MapError::NodeNotFound(node_id))?;
                 if node.state != state {
                     node.state = state;
+                    match state {
+                        NodeState::Up => node.down_since_ms = None,
+                        NodeState::Down => {
+                            if node.down_since_ms.is_none() {
+                                node.down_since_ms = Some(1);
+                            }
+                        }
+                        NodeState::Draining => {}
+                    }
                     topology_changed = true;
                     delta.upsert_nodes.push(node.clone());
                 }
@@ -377,7 +410,7 @@ mod tests {
     use super::*;
     use crate::kv::{KvCompare, KvOp};
     use crate::map::{PoolPolicy, ProtectionSpec};
-    use diskio::FlushPolicy;
+    use morze_placement::FlushPolicy;
 
     fn test_policy() -> PoolPolicy {
         PoolPolicy {
@@ -518,5 +551,143 @@ mod tests {
             .unwrap();
         assert_eq!(state2.lookup_applied_proposal(42, 6), None);
         assert_eq!(state2.applied_order.front(), Some(&(42, 7)));
+    }
+
+    fn test_device(device_id: u64) -> crate::map::DeviceRecord {
+        crate::map::DeviceRecord {
+            device_id,
+            udp_port: 9000 + device_id as u16,
+            caps: crate::map::DriveCaps {
+                device_class: morze_placement::DeviceClass::Nvme,
+                alloc_unit_bytes: 4096,
+                lanes: 1,
+            },
+            shard_count: 1,
+            capacity_bytes: 1_000_000,
+            used_bytes: 0,
+            state: DeviceState::In,
+            rdma: None,
+        }
+    }
+
+    #[test]
+    fn flap_damping_recovery_before_grace_keeps_devices_in() {
+        let mut state = CnodeState::new(101);
+        state
+            .apply(CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "127.0.0.1:9001".to_string(),
+                failure_domain: crate::map::FailureDomain::default(),
+                devices: vec![test_device(10), test_device(11)],
+                lease_until_ms: 1_000,
+            })
+            .unwrap();
+
+        // Lease expires at 1_000: node goes Down with down_since_ms=1_000, devices remain In.
+        let e1 = state
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 1_000,
+                down_out_grace_ms: 300_000,
+            })
+            .unwrap();
+        assert_eq!(e1, 2);
+        let n = &state.map.nodes[&1];
+        assert_eq!(n.state, NodeState::Down);
+        assert_eq!(n.down_since_ms, Some(1_000));
+        assert_eq!(n.devices[&10].state, DeviceState::In);
+        assert_eq!(n.devices[&11].state, DeviceState::In);
+
+        // Before grace expiry (1_000 + 299_999), devices still remain In and epoch does not bump.
+        let e2 = state
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 300_999,
+                down_out_grace_ms: 300_000,
+            })
+            .unwrap();
+        assert_eq!(e2, 2);
+        assert_eq!(state.map.nodes[&1].devices[&10].state, DeviceState::In);
+
+        // Node flaps back via heartbeat before grace expires: clears down_since_ms, devices stay In.
+        let e3 = state
+            .apply(CnodeCommand::Heartbeat {
+                node_id: 1,
+                lease_until_ms: 310_000,
+                device_used: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(e3, 3);
+        let n = &state.map.nodes[&1];
+        assert_eq!(n.state, NodeState::Up);
+        assert_eq!(n.down_since_ms, None);
+        assert_eq!(n.devices[&10].state, DeviceState::In);
+        assert_eq!(n.devices[&11].state, DeviceState::In);
+
+        // Round-trip Cap'n Proto preserves down_since_ms=None.
+        let decoded = ClusterMap::from_capnp(&state.map.to_capnp()).unwrap();
+        assert_eq!(decoded.nodes[&1].down_since_ms, None);
+    }
+
+    #[test]
+    fn flap_damping_marks_devices_out_after_grace_and_keeps_out_on_reregister() {
+        let mut state = CnodeState::new(102);
+        state
+            .apply(CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "127.0.0.1:9001".to_string(),
+                failure_domain: crate::map::FailureDomain::default(),
+                devices: vec![test_device(10)],
+                lease_until_ms: 5_000,
+            })
+            .unwrap();
+
+        // Node expires -> Down with down_since_ms=5_000, device still In.
+        let e1 = state
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 5_000,
+                down_out_grace_ms: 60_000,
+            })
+            .unwrap();
+        assert_eq!(e1, 2);
+        assert_eq!(state.map.nodes[&1].down_since_ms, Some(5_000));
+        assert_eq!(state.map.nodes[&1].devices[&10].state, DeviceState::In);
+
+        // Cap'n Proto round-trip preserves down_since_ms=Some(5_000).
+        let decoded = ClusterMap::from_capnp(&state.map.to_capnp()).unwrap();
+        assert_eq!(decoded.nodes[&1].down_since_ms, Some(5_000));
+
+        // After grace window (5_000 + 60_000), device transitions In -> Out.
+        let e2 = state
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 65_000,
+                down_out_grace_ms: 60_000,
+            })
+            .unwrap();
+        assert_eq!(e2, 3);
+        assert_eq!(state.map.nodes[&1].state, NodeState::Down);
+        assert_eq!(state.map.nodes[&1].devices[&10].state, DeviceState::Out);
+
+        // Repeating ExpireLeases does not bump epoch again.
+        let e3 = state
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 70_000,
+                down_out_grace_ms: 60_000,
+            })
+            .unwrap();
+        assert_eq!(e3, 3);
+
+        // Late re-register clears down_since_ms and brings node Up, but Out stays Out.
+        let e4 = state
+            .apply(CnodeCommand::RegisterNode {
+                node_id: 1,
+                addr: "127.0.0.1:9001".to_string(),
+                failure_domain: crate::map::FailureDomain::default(),
+                devices: vec![test_device(10)],
+                lease_until_ms: 100_000,
+            })
+            .unwrap();
+        assert_eq!(e4, 4);
+        assert_eq!(state.map.nodes[&1].state, NodeState::Up);
+        assert_eq!(state.map.nodes[&1].down_since_ms, None);
+        assert_eq!(state.map.nodes[&1].devices[&10].state, DeviceState::Out);
     }
 }

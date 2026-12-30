@@ -12,6 +12,7 @@ io-uring = "0.7"
 laneio = { path = "../laneio" }
 libc = "0.2"
 morze-mdb = { path = "../blocks/mdb" }
+morze-placement = { path = "../blocks/placement" }
 reactor = { path = "../reactor" }
 rustc-hash = "2"
 smallvec = "1"

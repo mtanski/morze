@@ -747,7 +747,7 @@ mod tests {
         DeviceRecord, DriveCaps, FailureDomain, NodeRecord, Pool, ProtectionSpec,
     };
     use crate::placement::{place_chunk, rank_drives};
-    use diskio::{DeviceClass, FlushPolicy};
+    use morze_placement::{DeviceClass, FlushPolicy};
     use std::collections::HashSet;
     use std::time::Instant;
 
@@ -804,6 +804,7 @@ mod tests {
                         ]),
                         state: NodeState::Up,
                         lease_until_ms: 60_000,
+                        down_since_ms: None,
                         devices,
                     },
                 );

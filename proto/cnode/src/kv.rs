@@ -358,7 +358,10 @@ mod tests {
 
         // Expire lease: record is removed (no tombstone), next_lease_epoch stays 2, map_epoch stays 0.
         let e_exp = map
-            .apply(CnodeCommand::ExpireLeases { now_ms: 1500 })
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 1500,
+                down_out_grace_ms: 0,
+            })
             .unwrap();
         assert_eq!(e_exp, 0);
         assert!(!map.leases.contains_key("shard/0"));
@@ -366,7 +369,10 @@ mod tests {
 
         // Expiring again is a no-op.
         let e_exp2 = map
-            .apply(CnodeCommand::ExpireLeases { now_ms: 2000 })
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 2000,
+                down_out_grace_ms: 0,
+            })
             .unwrap();
         assert_eq!(e_exp2, 0);
 
@@ -417,8 +423,11 @@ mod tests {
             now_ms: 0,
         })
         .unwrap();
-        map.apply(CnodeCommand::ExpireLeases { now_ms: 1000 })
-            .unwrap();
+        map.apply(CnodeCommand::ExpireLeases {
+            now_ms: 1000,
+            down_out_grace_ms: 0,
+        })
+        .unwrap();
         map.apply(CnodeCommand::AcquireLease {
             key: "lock/a".to_string(),
             owner: 2,

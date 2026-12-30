@@ -27,7 +27,6 @@ pub use chunk_alloc::{
     chunk_instance_id, chunk_kind, chunk_placement_set_hint, chunk_seq, encode_chunk_id,
     AtomicChunkIdAllocator, ChunkIdAllocator, ChunkIdRange, ChunkKind,
 };
-pub use diskio::{DeviceClass, FlushPolicy};
 pub use kv::{KvCompare, KvEntry, KvOp, LeaseRecord};
 
 pub use map::{
@@ -35,7 +34,7 @@ pub use map::{
     DriveCaps, FailureDomain, MapDelta, MapEpoch, MapError, NodeId, NodeRecord, NodeState, PgId,
     Pool, PoolId, PoolPolicy, ProtectionSpec, RdmaCaps, RdmaTransport, MAX_POOL_PG_COUNT,
 };
-pub use morze_placement::DomainConstraint;
+pub use morze_placement::{DeviceClass, DomainConstraint, FlushPolicy};
 pub use placement::{
     assess_pool_feasibility, chunk_pg, chunk_shard, place_chunk, rank_drives, FeasibilitySeverity,
     PlacementError, PlacementTarget, PoolFeasibility, ProtectionFeasibility,

@@ -29,14 +29,7 @@ use reactor::{wake_channel, WakeDoorbell, WakeReceiver, WakeSender};
 /// Fixed-size storage unit identifier.
 pub type UnitId = u32;
 
-/// Physical device class, controlling unit sizing and discard semantics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceClass {
-    Nvme,
-    Zns,
-    CmrHdd,
-    HmSmr,
-}
+pub use morze_placement::DeviceClass;
 
 /// Messages sent from a lane reactor to `UnitManager` over `rtrb` SPSC.
 #[derive(Debug, Clone, PartialEq, Eq)]

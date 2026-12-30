@@ -118,7 +118,14 @@ fn write_cnode_command(cmd: &CnodeCommand, mut root: cp::cnode_command::Builder<
                 ub.set_used_bytes(*used);
             }
         }
-        CnodeCommand::ExpireLeases { now_ms } => root.set_expire_leases(*now_ms),
+        CnodeCommand::ExpireLeases {
+            now_ms,
+            down_out_grace_ms,
+        } => {
+            let mut b = root.init_expire_leases();
+            b.set_now_ms(*now_ms);
+            b.set_down_out_grace_ms(*down_out_grace_ms);
+        }
         CnodeCommand::SetNodeState { node_id, state } => {
             let mut b = root.init_set_node_state();
             b.set_node_id(*node_id);
@@ -267,7 +274,10 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
                 device_used,
             }
         }
-        cp::cnode_command::ExpireLeases(now_ms) => CnodeCommand::ExpireLeases { now_ms },
+        cp::cnode_command::ExpireLeases(c) => CnodeCommand::ExpireLeases {
+            now_ms: c.get_now_ms(),
+            down_out_grace_ms: c.get_down_out_grace_ms(),
+        },
         cp::cnode_command::SetNodeState(c) => CnodeCommand::SetNodeState {
             node_id: c.get_node_id(),
             state: node_state_from_cp(c.get_state().map_err(|e| capnp_err(e.to_string()))?),

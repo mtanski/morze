@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use diskio::{DeviceClass, FlushPolicy};
-use morze_placement::DomainConstraint;
+use morze_placement::{DeviceClass, DomainConstraint, FlushPolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -29,47 +28,6 @@ pub fn validate_pg_count(pg_count: u64) -> Result<(), MapError> {
         return Err(MapError::InvalidPgCount(pg_count));
     }
     Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "DeviceClass")]
-enum DeviceClassDef {
-    Nvme,
-    Zns,
-    CmrHdd,
-    HmSmr,
-}
-
-mod opt_device_class_serde {
-    use super::{DeviceClass, DeviceClassDef};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S>(value: &Option<DeviceClass>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        #[derive(Serialize)]
-        struct Wrapper<'a>(#[serde(with = "DeviceClassDef")] &'a DeviceClass);
-        value.as_ref().map(Wrapper).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<DeviceClass>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wrapper(#[serde(with = "DeviceClassDef")] DeviceClass);
-        Ok(Option::<Wrapper>::deserialize(deserializer)?.map(|w| w.0))
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "FlushPolicy")]
-enum FlushPolicyDef {
-    Fsync,
-    Delayed { max_ms: u64 },
-    None,
-    Durable { commit_ms: u64 },
 }
 
 /// Ordered hierarchy of failure domain labels (e.g. `[("region", "us-east"), ("rack", "r1")]`).
@@ -102,7 +60,6 @@ pub enum DeviceState {
 /// Per-drive capability descriptor published in `ClusterMap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveCaps {
-    #[serde(with = "DeviceClassDef")]
     pub device_class: DeviceClass,
     pub alloc_unit_bytes: u64,
     pub lanes: u8,
@@ -146,6 +103,8 @@ pub struct NodeRecord {
     pub failure_domain: FailureDomain,
     pub state: NodeState,
     pub lease_until_ms: u64,
+    #[serde(default)]
+    pub down_since_ms: Option<u64>,
     pub devices: BTreeMap<DeviceId, DeviceRecord>,
 }
 
@@ -254,10 +213,8 @@ impl ProtectionSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolPolicy {
-    #[serde(with = "opt_device_class_serde")]
     pub device_class: Option<DeviceClass>,
     pub failure_domain_level: String,
-    #[serde(with = "FlushPolicyDef")]
     pub flush_policy: FlushPolicy,
     pub default_protection: ProtectionSpec,
     pub allowed_protections: Vec<ProtectionSpec>,
@@ -462,6 +419,7 @@ pub enum CnodeCommand {
     },
     ExpireLeases {
         now_ms: u64,
+        down_out_grace_ms: u64,
     },
     SetNodeState {
         node_id: NodeId,
@@ -700,20 +658,29 @@ mod tests {
         assert_eq!(map.nodes[&1].devices[&10].used_bytes, 4096);
 
         let e3 = map
-            .apply(CnodeCommand::ExpireLeases { now_ms: 1500 })
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 1500,
+                down_out_grace_ms: 0,
+            })
             .unwrap();
         assert_eq!(e3, 1);
         assert_eq!(map.nodes[&1].state, NodeState::Up);
 
         let e4 = map
-            .apply(CnodeCommand::ExpireLeases { now_ms: 2000 })
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 2000,
+                down_out_grace_ms: 0,
+            })
             .unwrap();
         assert_eq!(e4, 2);
         assert_eq!(map.nodes[&1].state, NodeState::Down);
 
         // Expiring again does not bump epoch.
         let e5 = map
-            .apply(CnodeCommand::ExpireLeases { now_ms: 3000 })
+            .apply(CnodeCommand::ExpireLeases {
+                now_ms: 3000,
+                down_out_grace_ms: 0,
+            })
             .unwrap();
         assert_eq!(e5, 2);
     }
@@ -986,5 +953,55 @@ mod tests {
             pool_too_many.validate(),
             Err(MapError::InvalidProtection(_))
         ));
+    }
+
+    #[test]
+    fn device_class_and_flush_policy_json_format() {
+        for (val, expected) in [
+            (DeviceClass::Nvme, r#""Nvme""#),
+            (DeviceClass::Zns, r#""Zns""#),
+            (DeviceClass::CmrHdd, r#""CmrHdd""#),
+            (DeviceClass::HmSmr, r#""HmSmr""#),
+        ] {
+            let s = serde_json::to_string(&val).unwrap();
+            assert_eq!(s, expected);
+            assert_eq!(serde_json::from_str::<DeviceClass>(&s).unwrap(), val);
+            let caps = DriveCaps {
+                device_class: val,
+                alloc_unit_bytes: 4096,
+                lanes: 1,
+            };
+            let caps_json = serde_json::to_string(&caps).unwrap();
+            assert_eq!(
+                caps_json,
+                format!(r#"{{"device_class":{expected},"alloc_unit_bytes":4096,"lanes":1}}"#)
+            );
+            assert_eq!(serde_json::from_str::<DriveCaps>(&caps_json).unwrap(), caps);
+        }
+
+        for (val, expected) in [
+            (FlushPolicy::Fsync, r#""Fsync""#),
+            (
+                FlushPolicy::Delayed { max_ms: 50 },
+                r#"{"Delayed":{"max_ms":50}}"#,
+            ),
+            (FlushPolicy::None, r#""None""#),
+            (
+                FlushPolicy::Durable { commit_ms: 10 },
+                r#"{"Durable":{"commit_ms":10}}"#,
+            ),
+        ] {
+            let s = serde_json::to_string(&val).unwrap();
+            assert_eq!(s, expected);
+            assert_eq!(serde_json::from_str::<FlushPolicy>(&s).unwrap(), val);
+        }
+
+        let mut policy = sample_policy();
+        policy.device_class = None;
+        policy.flush_policy = FlushPolicy::Durable { commit_ms: 10 };
+        let pj = serde_json::to_string(&policy).unwrap();
+        assert!(pj.contains(r#""device_class":null"#));
+        assert!(pj.contains(r#""flush_policy":{"Durable":{"commit_ms":10}}"#));
+        assert_eq!(serde_json::from_str::<PoolPolicy>(&pj).unwrap(), policy);
     }
 }

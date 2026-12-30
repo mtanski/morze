@@ -463,7 +463,7 @@ pub fn assess_pool_feasibility(
 mod tests {
     use super::*;
     use crate::map::{DeviceRecord, DriveCaps, FailureDomain, NodeRecord, Pool, PoolPolicy};
-    use diskio::{DeviceClass, FlushPolicy};
+    use morze_placement::{DeviceClass, FlushPolicy};
     use std::collections::{BTreeMap, HashMap, HashSet};
 
     const REP3: ProtectionSpec = ProtectionSpec::Replicate { n: 3, w: 2 };
@@ -512,6 +512,7 @@ mod tests {
                         ]),
                         state: NodeState::Up,
                         lease_until_ms: 60_000,
+                        down_since_ms: None,
                         devices,
                     },
                 );
@@ -648,6 +649,7 @@ mod tests {
                 failure_domain: FailureDomain(vec![("rack".to_string(), "rack-10".to_string())]),
                 state: NodeState::Up,
                 lease_until_ms: 60_000,
+                down_since_ms: None,
                 devices,
             },
         );
@@ -697,6 +699,7 @@ mod tests {
                     ]),
                     state: NodeState::Up,
                     lease_until_ms: 60_000,
+                    down_since_ms: None,
                     devices,
                 },
             );

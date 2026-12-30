@@ -70,6 +70,7 @@ struct NodeRecord {
   state @3 :NodeState;
   leaseUntilMs @4 :UInt64;
   devices @5 :List(DeviceRecord);
+  downSinceMs @6 :UInt64;
 }
 
 struct FlushPolicy {
@@ -218,7 +219,10 @@ struct CnodeCommand {
       leaseUntilMs @6 :UInt64;
       deviceUsed @7 :List(DeviceUsed);
     }
-    expireLeases @8 :UInt64;
+    expireLeases :group {
+      nowMs @8 :UInt64;
+      downOutGraceMs @33 :UInt64;
+    }
     setNodeState :group {
       nodeId @9 :UInt64;
       state @10 :NodeState;

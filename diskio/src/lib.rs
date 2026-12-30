@@ -33,7 +33,8 @@ pub mod extent_alloc;
 pub mod sharded_extent;
 pub mod unit_manager;
 
-pub use device::{BatchWrite, BlockDevice, DeviceConfig, FlushPolicy, IoMode};
+pub use device::{BatchWrite, BlockDevice, DeviceConfig, IoMode};
+pub use morze_placement::{DeviceClass, FlushPolicy};
 pub use sharded_extent::{
     chunk_pg, default_shard_count, format_extent_store, fsck_extent_store, open_lanes,
     ChunkExtentMeta, ChunkId, ExtentCompletion, ExtentFormatConfig, ExtentFsckReport, ExtentSubmit,
@@ -41,6 +42,6 @@ pub use sharded_extent::{
     EXTENT_SB_B_OFFSET, EXTENT_SB_MAGIC, EXTENT_SB_VERSION,
 };
 pub use unit_manager::{
-    DeviceClass, Discarder, LaneToMgr, LaneUnitCache, MgrToLane, OsDiscarder, UnitId,
-    UnitManagerConfig, UnitManagerHandle,
+    Discarder, LaneToMgr, LaneUnitCache, MgrToLane, OsDiscarder, UnitId, UnitManagerConfig,
+    UnitManagerHandle,
 };

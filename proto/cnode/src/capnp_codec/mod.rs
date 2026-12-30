@@ -103,8 +103,7 @@ mod tests {
     };
     use crate::state::{CnodeState, ProposeEnvelope, MAX_APPLIED_PROPOSALS};
     use crate::wire::{CnodeStatus, ConfChangeReq, MORZE_PROTOCOL_VERSION};
-    use diskio::{DeviceClass, FlushPolicy};
-    use morze_placement::DomainConstraint;
+    use morze_placement::{DeviceClass, DomainConstraint, FlushPolicy};
 
     fn sample_policy() -> PoolPolicy {
         PoolPolicy {
@@ -321,7 +320,10 @@ mod tests {
                 lease_until_ms: 23456,
                 device_used: vec![(42, 16384)],
             },
-            CnodeCommand::ExpireLeases { now_ms: 1234 },
+            CnodeCommand::ExpireLeases {
+                now_ms: 1234,
+                down_out_grace_ms: 300_000,
+            },
             CnodeCommand::SetNodeState {
                 node_id: 7,
                 state: NodeState::Draining,

@@ -6,8 +6,10 @@
 //! [`rank_candidates`]) and O(domains + fanout) integer-indexed hierarchical
 //! trees (via [`TopologyTree`] and [`rank_hierarchical`]).
 
+pub mod device_types;
 pub mod hierarchy;
 
+pub use device_types::{DeviceClass, FlushPolicy};
 pub use hierarchy::{
     rank_hierarchical, rank_hierarchical_into, TopologyBuilder, TopologyTree,
 };
