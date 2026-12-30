@@ -1637,9 +1637,10 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
     struct AppendMock {
         tag: u8,
         calls: Arc<AtomicUsize>,
-        overload_once: bool,
+        overload_calls: usize,
         offset_mismatch_on_repeat: bool,
-        delay_first_reply_ms: u64,
+        mark_acked: Option<Arc<AtomicBool>>,
+        wait_for_acked: Option<Arc<AtomicBool>>,
     }
     impl RpcHandler for AppendMock {
         fn name(&self) -> &'static str {
@@ -1650,11 +1651,8 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
         }
         fn handle(&mut self, req: &Request<'_>) -> HandlerOutcome {
             let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 && self.delay_first_reply_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(self.delay_first_reply_ms));
-            }
             let body_len = (req.payload.len().saturating_sub(28)) as u64;
-            if self.overload_once && n == 1 {
+            if n <= self.overload_calls {
                 return Reply::err(
                     shinkansen::rpc::dispatch::CODE_OVERLOADED,
                     "pool_append refused: overloaded",
@@ -1663,6 +1661,15 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
             }
             if self.offset_mismatch_on_repeat && n > 1 {
                 return Reply::err(crate::CODE_OFFSET_MISMATCH, "offset mismatch").into();
+            }
+            if let Some(ref flag) = self.wait_for_acked {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
+            if let Some(ref flag) = self.mark_acked {
+                flag.store(true, Ordering::Release);
             }
             Reply::ok(body_len.to_le_bytes().to_vec()).into()
         }
@@ -1673,6 +1680,7 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
     let mut servers = Vec::new();
     let mut calls = Vec::new();
     let stop = Arc::new(AtomicBool::new(false));
+    let replica1_acked = Arc::new(AtomicBool::new(false));
 
     for nid in 1u64..=3 {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1681,6 +1689,8 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
         let c = Arc::new(AtomicUsize::new(0));
         calls.push(Arc::clone(&c));
         let stop_t = Arc::clone(&stop);
+        let mark_acked = (nid == 1).then(|| Arc::clone(&replica1_acked));
+        let wait_for_acked = (nid == 2).then(|| Arc::clone(&replica1_acked));
         let (tx, rx) = std::sync::mpsc::channel();
         let h = std::thread::spawn(move || {
             let bearer = BatchIoUring::bind(addr, 65_507).expect("bind bearer");
@@ -1688,9 +1698,14 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
             srv.add_handler(Box::new(AppendMock {
                 tag: crate::OP_POOL_APPEND,
                 calls: c,
-                overload_once: nid != 1,
+                overload_calls: match nid {
+                    1 => 0,
+                    2 => 1,
+                    _ => usize::MAX,
+                },
                 offset_mismatch_on_repeat: nid == 1,
-                delay_first_reply_ms: if nid == 1 { 15 } else { 0 },
+                mark_acked,
+                wait_for_acked,
             }));
             let _ = tx.send(());
             while !stop_t.load(Ordering::Relaxed) {
@@ -1771,9 +1786,10 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
         1,
         "replica 1 must be called only once"
     );
-    assert!(
-        calls[1].load(Ordering::Relaxed) >= 2 || calls[2].load(Ordering::Relaxed) >= 2,
-        "at least one overloaded replica must be retried"
+    assert_eq!(
+        calls[1].load(Ordering::Relaxed),
+        2,
+        "overloaded replica 2 must be retried once"
     );
 
     stop.store(true, Ordering::Relaxed);
