@@ -489,6 +489,7 @@ fn list_pool_chunks_merges_multiple_lanes_in_u128_order_across_256_carry() {
         devices: std::collections::BTreeMap::new(),
         state: NodeState::Up,
         lease_until_ms: u64::MAX,
+        down_since_ms: None,
     };
     node.devices.insert(
         1,
@@ -629,6 +630,7 @@ fn list_pg_chunks_from_device_clamps_limit_above_1024_without_gap() {
         devices: std::collections::BTreeMap::new(),
         state: NodeState::Up,
         lease_until_ms: u64::MAX,
+        down_since_ms: None,
     };
     node.devices.insert(
         1,
@@ -781,6 +783,7 @@ fn single_node_sansio_map(port: u16, prot: ProtectionSpec) -> ClusterMap {
         devices: std::collections::BTreeMap::new(),
         state: NodeState::Up,
         lease_until_ms: u64::MAX,
+        down_since_ms: None,
     };
     node.devices.insert(
         1,
@@ -1080,6 +1083,7 @@ fn multi_node_sansio_map(ports: &[u16], prot: ProtectionSpec) -> ClusterMap {
             devices: std::collections::BTreeMap::new(),
             state: NodeState::Up,
             lease_until_ms: u64::MAX,
+            down_since_ms: None,
         };
         node.devices.insert(
             id,
@@ -1742,6 +1746,7 @@ fn append_replicated_does_not_resend_to_already_acked_replica_on_overload_retry(
                 failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{nid}"))]),
                 state: NodeState::Up,
                 lease_until_ms: 100_000,
+                down_since_ms: None,
                 devices,
             },
         );
@@ -1906,6 +1911,7 @@ fn get_replicated_isolates_malformed_replica_reply() {
                 failure_domain: FailureDomain(vec![("rack".to_string(), format!("r{nid}"))]),
                 state: NodeState::Up,
                 lease_until_ms: 100_000,
+                down_since_ms: None,
                 devices,
             },
         );

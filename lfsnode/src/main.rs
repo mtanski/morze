@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     auto_split: bool,
 
+    /// Maximum number of clean inodes kept in RAM per shard when LSM is enabled (0 = unbounded).
+    #[arg(long, default_value_t = lfsnode::server::DEFAULT_MAX_CACHED_INODES)]
+    max_cached_inodes: usize,
+
     /// Optional HTTP bind address for Prometheus `/metrics`.
     #[arg(long)]
     metrics_bind: Option<SocketAddr>,
@@ -68,6 +72,14 @@ struct Cli {
     /// Optional log file path (defaults to stderr).
     #[arg(long)]
     log_file: Option<PathBuf>,
+}
+
+fn resolve_max_cached_inodes(val: usize) -> Option<usize> {
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
 }
 
 fn load_anchor(cli: &Cli) -> Result<Anchor, String> {
@@ -130,7 +142,7 @@ fn main() {
         lanes: cli.lanes.max(1),
         follow_shards: cli.follow,
         use_lsm: true,
-        max_cached_inodes: None,
+        max_cached_inodes: resolve_max_cached_inodes(cli.max_cached_inodes),
         auto_split: cli.auto_split,
         wal_checkpoint_bytes: lfsnode::server::DEFAULT_WAL_CHECKPOINT_BYTES,
         merge_timeout_ms: lfsnode::DEFAULT_MERGE_TIMEOUT_MS,
@@ -173,4 +185,59 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     handle.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_cached_inodes_flag_mapping() {
+        let default_cli = Cli::try_parse_from([
+            "lfsnode",
+            "--id",
+            "1",
+            "--bind",
+            "127.0.0.1:9000",
+            "--cnode-peers",
+            "1=127.0.0.1:7001",
+        ])
+        .expect("default cli parses");
+        assert_eq!(default_cli.max_cached_inodes, 1_000_000);
+        assert_eq!(
+            resolve_max_cached_inodes(default_cli.max_cached_inodes),
+            Some(1_000_000)
+        );
+
+        let unbounded_cli = Cli::try_parse_from([
+            "lfsnode",
+            "--id",
+            "1",
+            "--bind",
+            "127.0.0.1:9000",
+            "--cnode-peers",
+            "1=127.0.0.1:7001",
+            "--max-cached-inodes",
+            "0",
+        ])
+        .expect("unbounded cli parses");
+        assert_eq!(resolve_max_cached_inodes(unbounded_cli.max_cached_inodes), None);
+
+        let custom_cli = Cli::try_parse_from([
+            "lfsnode",
+            "--id",
+            "1",
+            "--bind",
+            "127.0.0.1:9000",
+            "--cnode-peers",
+            "1=127.0.0.1:7001",
+            "--max-cached-inodes",
+            "4096",
+        ])
+        .expect("custom cli parses");
+        assert_eq!(
+            resolve_max_cached_inodes(custom_cli.max_cached_inodes),
+            Some(4096)
+        );
+    }
 }

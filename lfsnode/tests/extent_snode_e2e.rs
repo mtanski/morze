@@ -413,11 +413,33 @@ impl ExtentCluster {
         loop {
             if let Ok(map) = cnode_client.get_map(0) {
                 if map.nodes.values().filter(|n| n.state == cnode::NodeState::Up).count() == 3 {
-                    return;
+                    break;
                 }
             }
             assert!(Instant::now() < deadline, "restarted snodes did not rejoin Up");
             thread::sleep(Duration::from_millis(100));
+        }
+        let mut snode_client = SnodeClient::from_anchor(&self.anchor)
+            .expect("snode client")
+            .with_timeout_ms(1_000);
+        for &(_, port, _, _) in &self.snodes {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            loop {
+                match snode_client.delete_from_device(addr, DATA_POOL_ID, u128::MAX) {
+                    Ok(())
+                    | Err(morze_snode_client::SnodeClientError::Rpc {
+                        code: morze_snode_client::CODE_NOT_FOUND,
+                        ..
+                    }) => break,
+                    Err(_) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "restarted snode {addr} epoch fence not ready"
+                        );
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
         }
     }
 

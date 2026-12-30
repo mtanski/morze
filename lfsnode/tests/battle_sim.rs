@@ -240,7 +240,10 @@ fn atomic_file_overwrite_rename_and_cold_replay() {
     assert_eq!(gc_orphan_chunks(&store, &report).unwrap(), 1);
 
     coord
-        .propose(CnodeCommand::ExpireLeases { now_ms: 20_000 })
+        .propose(CnodeCommand::ExpireLeases {
+            now_ms: 20_000,
+            down_out_grace_ms: 0,
+        })
         .unwrap();
     let replayed = ShardEngine::open_from_store(0, 2, 40_000, 20_000, &coord, &store).unwrap();
     assert!(matches!(

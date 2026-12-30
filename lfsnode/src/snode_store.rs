@@ -311,7 +311,9 @@ impl ShardStore for SnodeShardStore {
                 if batch.is_empty() {
                     break;
                 }
-                let last = *batch.last().expect("non-empty batch");
+                let Some(&last) = batch.last() else {
+                    break;
+                };
                 let count = batch.len();
                 unique.extend(batch);
                 match next_list_cursor(count, last, LIST_LIMIT as usize) {
@@ -342,6 +344,7 @@ mod tests {
                 devices: Default::default(),
                 failure_domain: Default::default(),
                 lease_until_ms: 0,
+                down_since_ms: None,
             },
         );
         assert_eq!(collect_list_addrs(&map).unwrap().len(), 1);
@@ -355,6 +358,7 @@ mod tests {
                 devices: Default::default(),
                 failure_domain: Default::default(),
                 lease_until_ms: 0,
+                down_since_ms: None,
             },
         );
         let err = collect_list_addrs(&map).expect_err("must fail closed when a node is Down");

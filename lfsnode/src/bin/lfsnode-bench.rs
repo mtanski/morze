@@ -204,14 +204,14 @@ impl BenchClient {
     ) -> std::io::Result<Self> {
         let bind_addr: SocketAddr = if addr.ip().is_loopback() {
             if addr.is_ipv6() {
-                "[::1]:0".parse().expect("valid ipv6 loopback")
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
             } else {
-                "127.0.0.1:0".parse().expect("valid ipv4 loopback")
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))
             }
         } else if addr.is_ipv6() {
-            "[::]:0".parse().expect("valid ipv6 unspecified")
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
         } else {
-            "0.0.0.0:0".parse().expect("valid ipv4 unspecified")
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
         };
         let bearer = BatchIoUring::bind(bind_addr, FRAME_SIZE)?;
         let mut session = Session::client(
@@ -308,9 +308,12 @@ struct ClientStats {
 
 use reactor::unix_now_ms as now_ms;
 
-fn free_udp_port() -> u16 {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP port");
-    sock.local_addr().expect("local_addr").port()
+fn free_udp_port() -> Result<u16, String> {
+    let sock = UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| format!("bind ephemeral UDP port: {e}"))?;
+    sock.local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("ephemeral socket local_addr: {e}"))
 }
 
 fn locate_binary(name: &str) -> Result<PathBuf, String> {
@@ -396,7 +399,7 @@ fn start_embedded(
         cleanup_dir: Some(tmp_dir.clone()),
     };
 
-    let cnode_port = free_udp_port();
+    let cnode_port = free_udp_port()?;
     let cnode_addr_str = format!("127.0.0.1:{cnode_port}");
     let anchor = Anchor {
         cluster_uuid: 0xB3EC_0001_0002_0003,
@@ -451,7 +454,7 @@ fn start_embedded(
 
     let extent_shards = snode_shards.max(lanes);
     for i in 1..=3u64 {
-        let port = free_udp_port();
+        let port = free_udp_port()?;
         let mut cmd = Command::new(&snode_bin);
         cmd.args([
             "--bind-ip",
@@ -474,7 +477,9 @@ fn start_embedded(
             SnodeBackend::Extent => {
                 let img = tmp_dir.join(format!("snode-{i}.mzex"));
                 let img_str = img.to_str().ok_or("non-utf8 mzex path")?;
-                let fsck_bin = snode_fsck_bin.as_ref().expect("snode-fsck located");
+                let fsck_bin = snode_fsck_bin
+                    .as_ref()
+                    .ok_or("snode-fsck binary not located")?;
                 let status = Command::new(fsck_bin)
                     .args([
                         "format-extent",
@@ -517,9 +522,10 @@ fn start_embedded(
     }
 
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut cached_map = None;
     loop {
-        if let Ok(map) = cnode_client.get_map(0) {
-            if map.nodes.len() == 3 {
+        if cnode_client.sync_map(&mut cached_map).is_ok() {
+            if cached_map.as_ref().is_some_and(|m| m.nodes.len() == 3) {
                 break;
             }
         }
@@ -545,9 +551,7 @@ fn start_embedded(
 
     let mut lfs_handles = Vec::with_capacity(lfs_nodes);
     for idx in 0..lfs_nodes {
-        let lfs_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port())
-            .parse()
-            .expect("valid socket addr");
+        let lfs_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, free_udp_port()?));
         let node_id = (idx + 1) as u64;
         let lfs =
             LfsServer::spawn(LfsConfig::new(node_id, anchor.clone(), lfs_addr).with_lanes(lanes))
@@ -764,25 +768,28 @@ fn run() -> Result<(), String> {
         let mut cnode_client =
             CnodeClient::from_anchor(&anchor).map_err(|e| format!("cnode client: {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut cached_map = None;
         loop {
-            if let Ok(map) = cnode_client.get_map(0) {
-                if map.nodes.len() >= 3 {
-                    if !map.pools.contains_key(&cli.pool_id) {
-                        let policy: PoolPolicy = serde_json::from_value(serde_json::json!({
-                            "device_class": null,
-                            "failure_domain_level": "rack",
-                            "flush_policy": "Fsync",
-                            "default_protection": { "Replicate": { "n": 3, "w": 2 } },
-                            "allowed_protections": [{ "Replicate": { "n": 3, "w": 2 } }],
-                            "max_bytes": null,
-                            "domain_constraints": []
-                        }))
-                        .map_err(|e| format!("build PoolPolicy: {e}"))?;
-                        cnode_client
-                            .create_pool(cli.pool_id, "bench-pool".to_string(), policy, 64)
-                            .map_err(|e| format!("create_pool {}: {e}", cli.pool_id))?;
+            if cnode_client.sync_map(&mut cached_map).is_ok() {
+                if let Some(map) = cached_map.as_ref() {
+                    if map.nodes.len() >= 3 {
+                        if !map.pools.contains_key(&cli.pool_id) {
+                            let policy: PoolPolicy = serde_json::from_value(serde_json::json!({
+                                "device_class": null,
+                                "failure_domain_level": "rack",
+                                "flush_policy": "Fsync",
+                                "default_protection": { "Replicate": { "n": 3, "w": 2 } },
+                                "allowed_protections": [{ "Replicate": { "n": 3, "w": 2 } }],
+                                "max_bytes": null,
+                                "domain_constraints": []
+                            }))
+                            .map_err(|e| format!("build PoolPolicy: {e}"))?;
+                            cnode_client
+                                .create_pool(cli.pool_id, "bench-pool".to_string(), policy, 64)
+                                .map_err(|e| format!("create_pool {}: {e}", cli.pool_id))?;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
             if Instant::now() >= deadline {

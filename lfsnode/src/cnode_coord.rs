@@ -12,6 +12,7 @@ use crate::traits::{CoordClient, CoordError};
 /// Single-threaded [`CoordClient`] wrapping a `CnodeClient` in a `RefCell`.
 pub struct CnodeCoordClient {
     inner: RefCell<CnodeClient>,
+    cached_map: RefCell<Option<ClusterMap>>,
 }
 
 impl CnodeCoordClient {
@@ -19,12 +20,14 @@ impl CnodeCoordClient {
         let client = CnodeClient::from_anchor(anchor)?;
         Ok(Self {
             inner: RefCell::new(client),
+            cached_map: RefCell::new(None),
         })
     }
 
     pub fn new(client: CnodeClient) -> Self {
         Self {
             inner: RefCell::new(client),
+            cached_map: RefCell::new(None),
         }
     }
 }
@@ -45,10 +48,14 @@ pub(crate) fn map_cnode_err(err: CnodeClientError) -> CoordError {
 
 impl CoordClient for CnodeCoordClient {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
+        let mut cached = self.cached_map.borrow_mut();
         self.inner
             .borrow_mut()
-            .get_map(0)
-            .map_err(map_cnode_err)
+            .sync_map(&mut cached)
+            .map_err(map_cnode_err)?;
+        cached
+            .clone()
+            .ok_or_else(|| CoordError::Unavailable("cnode sync_map returned empty map".into()))
     }
 
     fn propose(&self, cmd: CnodeCommand) -> Result<MapEpoch, CoordError> {

@@ -29,6 +29,7 @@ fn test_map(replicas: usize) -> ClusterMap {
             devices: BTreeMap::new(),
             state: NodeState::Up,
             lease_until_ms: u64::MAX,
+            down_since_ms: None,
         };
         node.devices.insert(
             i as u64,
@@ -528,6 +529,7 @@ fn test_ec_map(k: u8, m: u8) -> ClusterMap {
             devices: BTreeMap::new(),
             state: NodeState::Up,
             lease_until_ms: u64::MAX,
+            down_since_ms: None,
         };
         node.devices.insert(
             i as u64,

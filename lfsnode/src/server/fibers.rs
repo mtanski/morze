@@ -122,13 +122,27 @@ pub fn err_to_reply(err: FsError) -> Reply {
 /// Safe single-threaded `CoordClient` backed by fiber yields to `AsyncCnodeClient`.
 pub struct FiberCoordClient<'a, 'b, 'c> {
     api: &'a RefCell<&'b mut GenericFiberApi<'c, LfsFiberOp, LfsFiberOutcome>>,
+    cached_map: RefCell<Option<ClusterMap>>,
 }
 
 impl<'a, 'b, 'c> FiberCoordClient<'a, 'b, 'c> {
     pub fn new(
         api: &'a RefCell<&'b mut GenericFiberApi<'c, LfsFiberOp, LfsFiberOutcome>>,
     ) -> Self {
-        Self { api }
+        Self {
+            api,
+            cached_map: RefCell::new(None),
+        }
+    }
+
+    pub fn with_cached_map(
+        api: &'a RefCell<&'b mut GenericFiberApi<'c, LfsFiberOp, LfsFiberOutcome>>,
+        cached_map: Option<ClusterMap>,
+    ) -> Self {
+        Self {
+            api,
+            cached_map: RefCell::new(cached_map),
+        }
     }
 
     fn call(&self, op: CnodeOp) -> Result<CnodeOutcome, CoordError> {
@@ -144,10 +158,50 @@ impl<'a, 'b, 'c> FiberCoordClient<'a, 'b, 'c> {
 
 impl CoordClient for FiberCoordClient<'_, '_, '_> {
     fn get_map(&self) -> Result<ClusterMap, CoordError> {
-        match self.call(CnodeOp::GetMap { since_epoch: 0 })? {
-            CnodeOutcome::Map(m) => Ok(m),
+        let mut cached = self.cached_map.borrow_mut();
+        let Some(cur) = cached.as_mut() else {
+            return match self.call(CnodeOp::GetMap { since_epoch: 0 })? {
+                CnodeOutcome::Map(m) => {
+                    *cached = Some(m.clone());
+                    Ok(m)
+                }
+                CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
+                _ => Err(CoordError::Unavailable("expected Map".into())),
+            };
+        };
+        match self.call(CnodeOp::SyncMap {
+            since_epoch: cur.map_epoch,
+        })? {
+            CnodeOutcome::MapOpt(None) => Ok(cur.clone()),
+            CnodeOutcome::MapOpt(Some(full)) => {
+                *cur = full.clone();
+                Ok(full)
+            }
+            CnodeOutcome::MapDeltas { map_epoch, deltas } => {
+                let mut patched = cur.clone();
+                let mut ok = true;
+                for d in &deltas {
+                    if patched.apply_delta(d).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && patched.map_epoch == map_epoch {
+                    *cur = patched.clone();
+                    Ok(patched)
+                } else {
+                    match self.call(CnodeOp::GetMap { since_epoch: 0 })? {
+                        CnodeOutcome::Map(m) => {
+                            *cur = m.clone();
+                            Ok(m)
+                        }
+                        CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
+                        _ => Err(CoordError::Unavailable("expected Map".into())),
+                    }
+                }
+            }
             CnodeOutcome::Error(e) => Err(crate::cnode_coord::map_cnode_err(e)),
-            _ => Err(CoordError::Unavailable("expected Map".into())),
+            _ => Err(CoordError::Unavailable("expected SyncMap".into())),
         }
     }
 
@@ -273,10 +327,9 @@ impl<'a, 'b, 'c> FiberShardStore<'a, 'b, 'c> {
                     if Self::is_overloaded(err)
             );
             if is_overloaded && attempt + 1 < MAX_OVERLOADED_RETRIES {
-                let mut api = self.api.borrow_mut();
-                if let LfsFiberOutcome::Cnode(CnodeOutcome::Map(m)) =
-                    api.yield_op(LfsFiberOp::Cnode(CnodeOp::GetMap { since_epoch: 0 }))
-                {
+                let cached = self.map.borrow().as_deref().cloned();
+                let coord = FiberCoordClient::with_cached_map(self.api, cached);
+                if let Ok(m) = coord.get_map() {
                     *self.map.borrow_mut() = Some(Arc::new(m));
                 }
                 continue;
@@ -310,7 +363,8 @@ impl<'a, 'b, 'c> FiberShardStore<'a, 'b, 'c> {
             }
         }
         // Fallback: refresh map once over the fiber if pool isn't cached.
-        let coord = FiberCoordClient::new(self.api);
+        let cached = self.map.borrow().as_deref().cloned();
+        let coord = FiberCoordClient::with_cached_map(self.api, cached);
         if let Ok(m) = coord.get_map() {
             let prot = m
                 .pools
@@ -762,7 +816,7 @@ pub fn spawn_roll_wal_fiber(
 ) -> GenericFiber<LfsFiberOp, LfsFiberOutcome, FiberResult> {
     GenericFiber::spawn(move |api| {
         let api_cell = RefCell::new(api);
-        let coord = FiberCoordClient::new(&api_cell);
+        let coord = FiberCoordClient::with_cached_map(&api_cell, map.as_deref().cloned());
         let store = FiberShardStore::new(&api_cell, map);
         let result = shard.engine.seal_and_roll_wal(&coord, &store);
         FiberResult::RolledWal {
@@ -784,7 +838,7 @@ pub fn spawn_flush_and_checkpoint_fiber(
 ) -> GenericFiber<LfsFiberOp, LfsFiberOutcome, FiberResult> {
     GenericFiber::spawn(move |api| {
         let api_cell = RefCell::new(api);
-        let coord = FiberCoordClient::new(&api_cell);
+        let coord = FiberCoordClient::with_cached_map(&api_cell, map.as_deref().cloned());
         let store = FiberShardStore::new(&api_cell, map);
         let mut stale_lease = false;
         let mut checkpoint_error = false;
@@ -839,8 +893,7 @@ pub fn spawn_auto_abort_merge_fiber(
 ) -> GenericFiber<LfsFiberOp, LfsFiberOutcome, FiberResult> {
     GenericFiber::spawn(move |api| {
         let api_cell = RefCell::new(api);
-        let coord = FiberCoordClient::new(&api_cell);
-        let _ = map;
+        let coord = FiberCoordClient::with_cached_map(&api_cell, map.as_deref().cloned());
         let (stale_lease, error) = match shard_table::abort_expired_merge(
             &coord,
             shard_id,
@@ -887,7 +940,7 @@ pub fn spawn_admin_fiber(
 ) -> GenericFiber<LfsFiberOp, LfsFiberOutcome, FiberResult> {
     GenericFiber::spawn(move |api| {
         let api_cell = RefCell::new(api);
-        let coord = FiberCoordClient::new(&api_cell);
+        let coord = FiberCoordClient::with_cached_map(&api_cell, map.as_deref().cloned());
         let store = FiberShardStore::new(&api_cell, map);
         let mut stale_lease = false;
         let mut checkpoint_error = false;

@@ -229,6 +229,7 @@ impl SansioCluster {
                     devices,
                     state: NodeState::Up,
                     lease_until_ms: u64::MAX,
+                    down_since_ms: None,
                 },
             );
 

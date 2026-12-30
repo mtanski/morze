@@ -364,8 +364,12 @@ impl LfsServer {
             ..LoggerConfig::default()
         })?;
         let logger = Arc::new(logger_sys);
-        let mut lifecycle_log = all_loggers.pop().expect("lifecycle logger present");
-        let ctrl_log = all_loggers.pop().expect("control logger present");
+        let mut lifecycle_log = all_loggers
+            .pop()
+            .ok_or_else(|| io::Error::other("missing lifecycle logger"))?;
+        let ctrl_log = all_loggers
+            .pop()
+            .ok_or_else(|| io::Error::other("missing control logger"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let ctrl_join = spawn_control_thread(ControlSpawnArgs {
@@ -418,14 +422,28 @@ impl LfsServer {
 
         for lane_id in 0..num_lanes {
             let local_addr = lane_addrs[lane_id];
-            let ring = ring_iter.next().expect("ring present");
+            let ring = ring_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane ring"))?;
             let doorbell = Arc::clone(&doorbells[lane_id]);
-            let session = sess_iter.next().expect("session present");
-            let incoming = queue_iter.next().expect("queue present");
-            let mesh = mesh_iter.next().expect("mesh handle present");
-            let ctrl_tx = cmd_tx_iter.next().expect("ctrl_tx present");
-            let ctrl_rx = evt_rx_iter.next().expect("ctrl_rx present");
-            let lane_log = lane_log_iter.next().expect("lane logger present");
+            let session = sess_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane session"))?;
+            let incoming = queue_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane incoming queue"))?;
+            let mesh = mesh_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane mesh handle"))?;
+            let ctrl_tx = cmd_tx_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane ctrl_tx"))?;
+            let ctrl_rx = evt_rx_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane ctrl_rx"))?;
+            let lane_log = lane_log_iter
+                .next()
+                .ok_or_else(|| io::Error::other("missing lane logger"))?;
 
             let cnode_async = AsyncCnodeClient::on_ring(Arc::clone(&ring), cnode_peers.clone())
                 .map_err(|e| io::Error::other(e.to_string()))?
@@ -490,6 +508,7 @@ impl LfsServer {
                         dirty_shard_set: HashSet::new(),
                         dirty_auto_splits: VecDeque::new(),
                         wal_inflight_ops: HashMap::new(),
+                        deferred_wal_completions: HashMap::new(),
                         inflight_dedupe: HashMap::new(),
                         dedupe: DedupeCache::new(DEDUPE_CACHE_CAP),
                         mesh,

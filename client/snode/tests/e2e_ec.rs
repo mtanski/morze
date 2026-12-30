@@ -236,16 +236,19 @@ impl TestCluster {
         client: &mut SnodeClient,
         addr: SocketAddr,
         pool_id: u32,
-        chunk_id: u128,
+        _chunk_id: u128,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            match client.get_from_device(addr, pool_id, chunk_id) {
-                Ok(_)
+            match client.delete_from_device(addr, pool_id, u128::MAX) {
+                Ok(())
                 | Err(SnodeClientError::Rpc {
                     code: CODE_NOT_FOUND,
                     ..
-                }) => return,
+                }) => {
+                    let _ = client.refresh_map();
+                    return;
+                }
                 Err(_) => {
                     assert!(Instant::now() < deadline, "restarted snode {addr} not ready");
                     thread::sleep(Duration::from_millis(50));

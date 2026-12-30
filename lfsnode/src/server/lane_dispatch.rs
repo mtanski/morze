@@ -215,6 +215,24 @@ impl LaneState {
         let Some(shard_id) = self.wal_inflight_ops.remove(&comp.op_id) else {
             return;
         };
+        self.apply_wal_completion(shard_id, comp, now);
+    }
+
+    pub(super) fn apply_wal_completion(
+        &mut self,
+        shard_id: FsShardId,
+        comp: AsyncSnodeCompletion,
+        now: u64,
+    ) {
+        if !self.shards.contains_key(&shard_id) {
+            if self.fibers.contains_key(&shard_id) {
+                self.deferred_wal_completions
+                    .entry(shard_id)
+                    .or_default()
+                    .push(comp);
+            }
+            return;
+        }
         if let AsyncSnodeOutcome::Error(err) = &comp.outcome {
             let recoverable = !matches!(
                 err,
@@ -633,7 +651,10 @@ impl LaneState {
         match req {
             FsRequest::Lookup { parent, name, .. } => {
                 self.metrics.inc_reads();
-                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let Some(shard) = self.shards.get_mut(&shard_id) else {
+                    self.send_reply(target, Reply::err(CODE_NOT_OWNER, "shard unavailable"), now);
+                    return;
+                };
                 if self.use_lsm && !shard.lsm_degraded && self.max_cached_inodes.is_some() {
                     if let Some(hit_entry) = shard.lookup_cached(parent, &name, now) {
                         self.metrics.inc_hot_cache_hits();
@@ -666,7 +687,10 @@ impl LaneState {
             }
             FsRequest::Stat { inode, .. } => {
                 self.metrics.inc_reads();
-                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let Some(shard) = self.shards.get_mut(&shard_id) else {
+                    self.send_reply(target, Reply::err(CODE_NOT_OWNER, "shard unavailable"), now);
+                    return;
+                };
                 if self.use_lsm && !shard.lsm_degraded && self.max_cached_inodes.is_some() {
                     if let Ok(ino) = shard.stat_cached(inode, now) {
                         self.metrics.inc_hot_cache_hits();
@@ -696,7 +720,10 @@ impl LaneState {
                 dir, cursor, limit, ..
             } => {
                 self.metrics.inc_reads();
-                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let Some(shard) = self.shards.get_mut(&shard_id) else {
+                    self.send_reply(target, Reply::err(CODE_NOT_OWNER, "shard unavailable"), now);
+                    return;
+                };
                 if self.use_lsm && !shard.lsm_degraded && self.max_cached_inodes.is_some() {
                     if let Some(shard_box) = self.shards.remove(&shard_id) {
                         let map = self.cached_map.clone();
@@ -728,7 +755,10 @@ impl LaneState {
             }
             FsRequest::GetDirSettings { dir, .. } => {
                 self.metrics.inc_reads();
-                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let Some(shard) = self.shards.get_mut(&shard_id) else {
+                    self.send_reply(target, Reply::err(CODE_NOT_OWNER, "shard unavailable"), now);
+                    return;
+                };
                 if self.use_lsm
                     && !shard.lsm_degraded
                     && self.max_cached_inodes.is_some()
@@ -750,7 +780,10 @@ impl LaneState {
                 self.send_reply(target, reply, now);
             }
             other => {
-                let shard = self.shards.get_mut(&shard_id).expect("shard present");
+                let Some(shard) = self.shards.get_mut(&shard_id) else {
+                    self.send_reply(target, Reply::err(CODE_NOT_OWNER, "shard unavailable"), now);
+                    return;
+                };
                 if shard.next_batch.len() >= MAX_NEXT_BATCH {
                     self.metrics.inc_overloaded();
                     self.send_reply(

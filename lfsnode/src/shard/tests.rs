@@ -767,6 +767,14 @@ fn run_test_fiber(
                             message: e.to_string(),
                         }),
                     },
+                    CnodeOp::SyncMap { since_epoch } => match coord.get_map() {
+                        Ok(m) if m.map_epoch == since_epoch => CnodeOutcome::MapOpt(None),
+                        Ok(m) => CnodeOutcome::MapOpt(Some(m)),
+                        Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {
+                            code: 1,
+                            message: e.to_string(),
+                        }),
+                    },
                     CnodeOp::KvGet { key } => match coord.kv_get(&key) {
                         Ok(v) => CnodeOutcome::KvGet(v.map(|e| (key, e))),
                         Err(e) => CnodeOutcome::Error(CnodeClientError::Rpc {

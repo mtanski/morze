@@ -303,7 +303,10 @@ fn sim_random_ops_and_cold_replay() {
     }
 
     coord
-        .propose(CnodeCommand::ExpireLeases { now_ms: 20_000 })
+        .propose(CnodeCommand::ExpireLeases {
+            now_ms: 20_000,
+            down_out_grace_ms: 0,
+        })
         .unwrap();
     let replayed = ShardEngine::open_from_store(0, 2, 40_000, 20_000, &coord, &store).unwrap();
 
@@ -393,7 +396,10 @@ fn sim_zombie_leader_fencing() {
         .unwrap();
 
     coord
-        .propose(CnodeCommand::ExpireLeases { now_ms: 2_000 })
+        .propose(CnodeCommand::ExpireLeases {
+            now_ms: 2_000,
+            down_out_grace_ms: 0,
+        })
         .unwrap();
     let mut leader2 = ShardEngine::open_from_store(0, 2, 5_000, 2_000, &coord, &store).unwrap();
     assert_eq!(leader2.lease_epoch, 2);
@@ -487,7 +493,10 @@ fn sim_torn_wal_tail_and_bad_crc() {
     store.corrupt_tail(META_POOL, 10, b"LFWL\x10\x00\x00\x00\xDE\xAD\xBE\xEFpartial");
 
     coord
-        .propose(CnodeCommand::ExpireLeases { now_ms: 2_000 })
+        .propose(CnodeCommand::ExpireLeases {
+            now_ms: 2_000,
+            down_out_grace_ms: 0,
+        })
         .unwrap();
     let recovered = ShardEngine::open_from_store(0, 2, 5_000, 2_000, &coord, &store).unwrap();
     assert!(recovered.lookup(1, "good_file").is_ok());

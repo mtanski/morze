@@ -174,6 +174,7 @@ pub struct LaneState {
     pub dirty_shard_set: HashSet<FsShardId>,
     pub dirty_auto_splits: VecDeque<(FsShardId, crate::shard_table::InodeId)>,
     pub wal_inflight_ops: HashMap<AsyncSnodeOpId, FsShardId>,
+    pub deferred_wal_completions: HashMap<FsShardId, Vec<AsyncSnodeCompletion>>,
     pub inflight_dedupe: HashMap<(Option<usize>, u64, u64), DedupeKey>,
     pub dedupe: DedupeCache,
     pub mesh: LaneMeshHandle<ForwardedMsg>,
@@ -343,6 +344,7 @@ impl LaneState {
     pub(super) fn evict_shard(&mut self, shard_id: FsShardId, reason: &str, now: u64) {
         self.fibers.remove(&shard_id);
         self.dirty_shard_set.remove(&shard_id);
+        self.deferred_wal_completions.remove(&shard_id);
         self.cnode_op_to_shard.retain(|_, &mut sid| sid != shard_id);
         self.snode_fiber_op_to_shard
             .retain(|_, &mut sid| sid != shard_id);
@@ -415,6 +417,25 @@ impl LaneState {
         }
     }
 
+    pub(super) fn drain_deferred_wal_completions(&mut self, shard_id: FsShardId, now: u64) {
+        let Some(comps) = self.deferred_wal_completions.remove(&shard_id) else {
+            return;
+        };
+        let mut iter = comps.into_iter();
+        while let Some(comp) = iter.next() {
+            if !self.shards.contains_key(&shard_id) {
+                if self.fibers.contains_key(&shard_id) {
+                    let mut rest = Vec::with_capacity(iter.len() + 1);
+                    rest.push(comp);
+                    rest.extend(iter);
+                    self.deferred_wal_completions.insert(shard_id, rest);
+                }
+                return;
+            }
+            self.apply_wal_completion(shard_id, comp, now);
+        }
+    }
+
     fn handle_fiber_done(&mut self, result: FiberResult, now: u64) {
         match result {
             FiberResult::Opened { shard_id, result } => match *result {
@@ -430,6 +451,7 @@ impl LaneState {
                         },
                         true,
                     );
+                    self.drain_deferred_wal_completions(shard_id, now);
                     self.schedule_dirty_shard(shard_id);
                 }
                 Err((err, refreshed_standby)) => {
@@ -457,6 +479,7 @@ impl LaneState {
                     self.metrics.inc_hot_cache_misses();
                 }
                 self.shards.insert(shard_id, shard);
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.send_reply(target, reply, now);
                 self.schedule_dirty_shard(shard_id);
             }
@@ -479,6 +502,7 @@ impl LaneState {
                         self.send_reply(target, err_to_reply(e), now);
                     }
                 }
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.schedule_dirty_shard(shard_id);
             }
             FiberResult::RolledWal {
@@ -493,6 +517,7 @@ impl LaneState {
                             self.metrics.inc_snode_retries();
                             self.wal_inflight_ops.insert(new_op_id, shard_id);
                             self.shards.insert(shard_id, shard);
+                            self.drain_deferred_wal_completions(shard_id, now);
                             self.schedule_dirty_shard(shard_id);
                             return;
                         }
@@ -523,6 +548,7 @@ impl LaneState {
                     }
                 }
                 self.shards.insert(shard_id, shard);
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.schedule_dirty_shard(shard_id);
             }
             FiberResult::FlushedAndCheckpointed {
@@ -569,6 +595,7 @@ impl LaneState {
                 if let Some(cmd) = compact_cmd {
                     self.push_ctrl_cmd(cmd, true);
                 }
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.schedule_dirty_shard(shard_id);
             }
             FiberResult::AdminDone {
@@ -618,6 +645,7 @@ impl LaneState {
                     self.evict_shard(shard_id, "stale lease during admin op", now);
                     return;
                 }
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.schedule_dirty_shard(shard_id);
             }
             FiberResult::MergeAutoAborted {
@@ -644,8 +672,10 @@ impl LaneState {
                             );
                         }
                     }
+                    self.drain_deferred_wal_completions(shard_id, now);
                     return;
                 }
+                self.drain_deferred_wal_completions(shard_id, now);
                 self.schedule_dirty_shard(shard_id);
             }
         }
