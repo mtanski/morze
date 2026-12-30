@@ -846,7 +846,7 @@ impl LaneExtentStore {
             };
             let prep = sh.mdb.prepare_wal_flush_checked();
             match prep {
-                morze_mdb::WalFlushPrep::Empty => sh.wal_dirty = false,
+                morze_mdb::WalFlushPrep::Empty => sh.wal_dirty = sh.mdb.has_pending_wal(),
                 morze_mdb::WalFlushPrep::Full => sh.wal_dirty = true,
                 morze_mdb::WalFlushPrep::Ready(_) => {}
             }
@@ -863,7 +863,7 @@ impl LaneExtentStore {
                 match sh.mdb.prepare_wal_flush_checked() {
                     morze_mdb::WalFlushPrep::Ready(wf) => wf,
                     morze_mdb::WalFlushPrep::Empty => {
-                        sh.wal_dirty = false;
+                        sh.wal_dirty = sh.mdb.has_pending_wal();
                         return Ok(());
                     }
                     morze_mdb::WalFlushPrep::Full => {
@@ -896,7 +896,7 @@ impl LaneExtentStore {
                     return Err(e);
                 }
             }
-            sh.wal_dirty = false;
+            sh.wal_dirty = sh.mdb.has_pending_wal();
             sh.wal_bytes_since_cow += len;
             sh.needs_cow_flush()
         };
@@ -951,7 +951,11 @@ impl LaneExtentStore {
     }
 
     pub(super) fn has_dirty_wal_shards(&self) -> bool {
-        self.shards.iter().flatten().any(|sh| sh.wal_dirty) || !self.pending_wal_writes.is_empty()
+        self.shards
+            .iter()
+            .flatten()
+            .any(|sh| sh.wal_dirty || sh.mdb.has_pending_wal())
+            || !self.pending_wal_writes.is_empty()
     }
 
     pub(super) fn release_retired(&mut self, retired: RetiredExtents) {
@@ -1086,7 +1090,7 @@ impl LaneExtentStore {
                     if !self.pending_wal_writes.iter().any(|pw| pw.shard == sid)
                         && !out.iter().any(|pw| pw.shard == sid)
                     {
-                        sh.wal_dirty = false;
+                        sh.wal_dirty = sh.mdb.has_pending_wal();
                     }
                 }
             }
@@ -1125,7 +1129,7 @@ impl LaneExtentStore {
                     {
                         sh.wal_bytes_since_cow += pw.len as u64;
                         if !more_for_shard {
-                            sh.wal_dirty = false;
+                            sh.wal_dirty = sh.mdb.has_pending_wal();
                         }
                     }
                     submitted.push((shard, seq));

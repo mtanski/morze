@@ -750,7 +750,7 @@ impl LaneExtentStore {
                 .shards
                 .get(sid as usize)
                 .and_then(|s| s.as_ref())
-                .is_some_and(|sh| sh.wal_bytes_since_cow > 0)
+                .is_some_and(|sh| sh.wal_bytes_since_cow > 0 || sh.mdb.has_pending_wal())
             {
                 self.flush_shard_cow_sync(sid)?;
             }

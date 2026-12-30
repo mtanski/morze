@@ -1962,3 +1962,92 @@ fn superblock_rejects_non_power_of_two_shard_count() {
     }
     assert!(ExtentSuperblock::new(DeviceClass::Nvme, 8, 64 * 1024, 16, 1024 * 1024).is_ok());
 }
+
+#[test]
+fn pending_wal_survives_concurrent_cow_and_delayed_sync() {
+    let path = temp_path("pending_wal_concurrent_cow_delayed");
+    let cfg = ExtentFormatConfig {
+        device_class: DeviceClass::Nvme,
+        shard_count: Some(1),
+        alloc_unit_bytes: 256 * 1024,
+        unit_count: 8,
+        shard_meta_len: 128 * 1024,
+    };
+    format_extent_store(&path, &cfg).expect("format");
+
+    let p1 = vec![0x11u8; 4096];
+    let p2 = vec![0x22u8; 4096];
+
+    {
+        let (mgr, mut lanes) = open_lanes(&path, 1).expect("open");
+        let store = &mut lanes[0];
+        store.set_flush_policy(FlushPolicy::Delayed { max_ms: 0 });
+        store.drain_standby();
+
+        // Seed chunk 1 and trigger an in-flight CoW flush with pending WAL.
+        let _ = store.submit_put_whole_in_pool(0, 0, 1, &p1).expect("put 1");
+        store.flush_staging().expect("flush staging 1");
+        let _ = store.quiesce().expect("quiesce 1");
+
+        // Start a second write and kick an async CoW flush so `inflight_cow.has_pending_wal` is true.
+        let _ = store.submit_put_whole_in_pool(0, 0, 2, &p2).expect("put 2");
+        store.flush_staging().expect("flush staging 2");
+        let _ = store.quiesce().expect("quiesce 2");
+
+        // Now write chunk 3, then simulate `prepare_wal_writes_into` while `wal_dirty` would
+        // otherwise be cleared on `WalFlushPrep::Empty`.
+        let p3 = vec![0x33u8; 4096];
+        let _ = store.submit_put_whole_in_pool(0, 0, 3, &p3).expect("put 3");
+        store.flush_staging().expect("flush staging 3");
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            store.poll_op_completions_into(&mut out);
+            if store
+                .shards
+                .iter()
+                .flatten()
+                .any(|sh| sh.mdb.has_pending_wal())
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            store.has_dirty_wal_shards(),
+            "shard with pending MDB WAL ops must remain dirty"
+        );
+        // Simulate another code path clearing wal_dirty while MDB still has pending ops.
+        if let Some(sh) = store.shards.get_mut(0).and_then(|s| s.as_mut()) {
+            sh.wal_dirty = false;
+        }
+        assert!(
+            store.has_dirty_wal_shards(),
+            "has_dirty_wal_shards must check mdb.has_pending_wal()"
+        );
+
+        let mut staged = std::collections::VecDeque::new();
+        let _ = store.prepare_wal_writes_into(&mut staged);
+        assert!(
+            store.has_dirty_wal_shards(),
+            "prepare_wal_writes_into must not lose dirty state"
+        );
+        store.pending_wal_writes.append(&mut staged);
+
+        let _ = store.quiesce().expect("quiesce 3");
+        store.sync().expect("sync");
+        drop(lanes);
+        mgr.shutdown();
+    }
+
+    let (mgr, lanes) = open_lanes(&path, 1).expect("reopen");
+    assert_eq!(lanes[0].read_range_in_pool(0, 0, 1, 0, p1.len()).unwrap(), p1);
+    assert_eq!(lanes[0].read_range_in_pool(0, 0, 2, 0, p2.len()).unwrap(), p2);
+    assert_eq!(
+        lanes[0].read_range_in_pool(0, 0, 3, 0, 4096).unwrap(),
+        vec![0x33u8; 4096]
+    );
+    drop(lanes);
+    mgr.shutdown();
+    let _ = std::fs::remove_file(path);
+}
