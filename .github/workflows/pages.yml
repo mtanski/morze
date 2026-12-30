@@ -1,0 +1,153 @@
+name: Deploy Docs (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "TODO.md"
+      - "docs/**"
+      - "models/**/README.md"
+      - "db/models/README.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install MkDocs Material
+        run: pip install --no-cache-dir mkdocs-material
+      - name: Stage docs and generate MkDocs config
+        run: |
+          rm -rf /tmp/site-src /tmp/site-out
+          mkdir -p /tmp/site-src/docs /tmp/site-src/overrides
+
+          cp README.md /tmp/site-src/docs/index.md
+          cp TODO.md /tmp/site-src/docs/TODO.md
+          cp -r docs /tmp/site-src/docs/docs
+          rm -f /tmp/site-src/docs/docs/AGENTS.md
+
+          find models -name README.md -type f | while read -r f; do
+            mkdir -p "/tmp/site-src/docs/$(dirname "$f")"
+            cp "$f" "/tmp/site-src/docs/$f"
+          done
+          if [ -f db/models/README.md ]; then
+            mkdir -p /tmp/site-src/docs/db/models
+            cp db/models/README.md /tmp/site-src/docs/db/models/README.md
+          fi
+
+          cat > /tmp/site-src/overrides/main.html <<'HTML'
+          {% extends "base.html" %}
+          {% block extrahead %}
+            {{ super() }}
+            <meta name="robots" content="index, follow, noai, noimageai">
+            <meta name="Google-Extended" content="noindex">
+            <meta name="GPTBot" content="noindex">
+            <meta name="OAI-SearchBot" content="noindex">
+            <meta name="ClaudeBot" content="noindex">
+            <meta name="anthropic-ai" content="noindex">
+            <meta name="CCBot" content="noindex">
+            <meta name="Bytespider" content="noindex">
+            <meta name="Applebot-Extended" content="noindex">
+            <meta name="Amazonbot" content="noindex">
+            <meta name="meta-externalagent" content="noindex">
+            <meta name="PerplexityBot" content="noindex">
+          {% endblock %}
+          HTML
+
+          cat > /tmp/site-src/mkdocs.yml <<'YAML'
+          site_name: Morze
+          site_url: https://mtanski.github.io/morze/
+          site_description: Shared-nothing io_uring, AF_XDP, and RDMA distributed storage stack in Rust
+          repo_url: https://github.com/mtanski/morze
+          repo_name: mtanski/morze
+          docs_dir: docs
+          theme:
+            name: material
+            custom_dir: overrides
+            features:
+              - navigation.indexes
+              - navigation.top
+              - search.suggest
+          markdown_extensions:
+            - tables
+            - fenced_code
+            - toc:
+                permalink: true
+            - pymdownx.superfences:
+                custom_fences:
+                  - name: mermaid
+                    class: mermaid
+                    format: !!python/name:pymdownx.superfences.fence_code_format
+          YAML
+      - name: Build static site
+        run: |
+          mkdocs build -f /tmp/site-src/mkdocs.yml -d /tmp/site-out
+          cat > /tmp/site-out/robots.txt <<'ROBOTS'
+          User-agent: Googlebot
+          Allow: /
+
+          User-agent: Google-Extended
+          Disallow: /
+
+          User-agent: GPTBot
+          Disallow: /
+
+          User-agent: OAI-SearchBot
+          Disallow: /
+
+          User-agent: ClaudeBot
+          Disallow: /
+
+          User-agent: anthropic-ai
+          Disallow: /
+
+          User-agent: CCBot
+          Disallow: /
+
+          User-agent: Bytespider
+          Disallow: /
+
+          User-agent: Applebot-Extended
+          Disallow: /
+
+          User-agent: Amazonbot
+          Disallow: /
+
+          User-agent: meta-externalagent
+          Disallow: /
+
+          User-agent: PerplexityBot
+          Disallow: /
+
+          Sitemap: https://mtanski.github.io/morze/sitemap.xml
+          ROBOTS
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/site-out
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
