@@ -6,21 +6,36 @@ license = "MIT"
 
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../proto/cnode" }
-laneio.workspace = true
-morze-client-core = { path = "../core" }
-morze-cnode-client = { path = "../cnode" }
+laneio = { workspace = true, optional = true }
+morze-client-core = { path = "../core", default-features = false }
+morze-cnode-client = { path = "../cnode", default-features = false }
 morze-lfs-proto = { path = "../../proto/lfsnode" }
-morze-log = { path = "../../blocks/log" }
-morze-snode-client = { path = "../snode" }
-reactor.workspace = true
+morze-log = { path = "../../blocks/log", default-features = false }
+morze-snode-client = { path = "../snode", default-features = false }
+reactor = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-shinkansen = { path = "../../shinkansen" }
+shinkansen = { path = "../../shinkansen", default-features = false }
 thiserror = "2"
 tokio = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["iouring", "fiber"]
+iouring = [
+    "morze-client-core/iouring",
+    "morze-cnode-client/iouring",
+    "morze-snode-client/iouring",
+    "shinkansen/iouring",
+    "dep:laneio",
+]
+fiber = [
+    "iouring",
+    "morze-client-core/fiber",
+    "morze-cnode-client/fiber",
+    "morze-snode-client/fiber",
+    "shinkansen/fiber",
+    "dep:reactor",
+]
 tokio = ["dep:tokio", "morze-cnode-client/tokio", "morze-snode-client/tokio"]
 
 [dev-dependencies]

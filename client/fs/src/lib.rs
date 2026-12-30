@@ -3,8 +3,13 @@
 mod async_helpers;
 mod data_io;
 mod dir_ops;
+#[cfg(feature = "fiber")]
 pub mod fiber;
+#[cfg(feature = "fiber")]
 mod fiber_client;
+mod fs_machine;
+mod fs_machine_io;
+mod lfs_core;
 mod locks_gc;
 pub mod log_adapter;
 pub mod pool;
@@ -16,6 +21,7 @@ pub mod tokio_client;
 mod tokio_driver;
 
 pub use data_io::{AppendHandle, AppendOpts, ReadHandle};
+#[cfg(feature = "fiber")]
 pub use fiber::{FiberFsClient, FiberFsReactor, FsFiberOp, FsFiberOutcome};
 pub use locks_gc::{PendingGcEntry, PENDING_GC_PREFIX};
 pub use log_adapter::LfsManifestStore;
@@ -24,21 +30,25 @@ pub use pool::{CachedFile, FsClientPool, PooledFsClient};
 #[cfg(feature = "tokio")]
 pub use tokio_client::TokioFsClient;
 
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cnode::map::ProtectionSpec;
 use cnode::wire::Anchor;
-use cnode::{ChunkId, ChunkIdAllocator, ChunkIdRange, ChunkKind};
-use morze_lfs_proto::model::{FsProtectionSpec, FsShardId, InodeId};
+use cnode::{ChunkId, ChunkIdRange, ChunkKind};
 use morze_cnode_client::{CnodeClient, CnodeClientError};
+use morze_lfs_proto::model::{FsProtectionSpec, FsShardId, InodeId};
 use morze_snode_client::{SnodeClient, SnodeClientError};
-use shinkansen::bearer::BatchIoUring;
-use shinkansen::client::Session;
 use thiserror::Error;
+
+pub(crate) use morze_client_core::{mint_client_id, DefaultBlockingBearer};
+
+#[cfg(feature = "iouring")]
+pub(crate) type RingHandle = std::sync::Arc<laneio::Ring>;
+#[cfg(not(feature = "iouring"))]
+pub(crate) type RingHandle = ();
+
+use crate::async_helpers::{anchor_auth_bytes, FsSharedRouting};
+use crate::lfs_core::LfsRpcCore;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const DEFAULT_MAX_INFLIGHT: usize = 64;
@@ -48,8 +58,6 @@ pub(crate) const FS_NODES_PREFIX: &str = "fs/nodes/";
 pub(crate) const DEFAULT_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const ROOT_SHARD_ID: FsShardId = 0;
 pub(crate) const ROOT_INODE_ID: InodeId = 1;
-
-static FALLBACK_CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by [`FsClient`] operations.
 #[derive(Debug, Error)]
@@ -96,38 +104,8 @@ pub struct FsClient {
     pub(crate) anchor: Anchor,
     pub(crate) cnode: CnodeClient,
     pub(crate) snode: SnodeClient,
-    pub(crate) nodes: BTreeMap<u64, SocketAddr>,
-    pub(crate) node_lanes: BTreeMap<u64, Vec<SocketAddr>>,
-    pub(crate) shard_owners: BTreeMap<FsShardId, SocketAddr>,
-    pub(crate) sessions: BTreeMap<SocketAddr, Session<BatchIoUring>>,
-    pub(crate) timeout_ms: u64,
-    pub(crate) chunk_alloc: ChunkIdAllocator,
-    pub(crate) client_id: u128,
-    pub(crate) next_req_id: u64,
-}
-
-fn mint_client_id() -> u128 {
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            let id = u128::from_le_bytes(buf);
-            if id != 0 {
-                return id;
-            }
-        }
-    }
-    let pid = u128::from(std::process::id());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = u128::from(FALLBACK_CLIENT_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let mixed = nanos ^ pid.rotate_left(32) ^ seq.rotate_left(64);
-    if mixed == 0 {
-        1
-    } else {
-        mixed
-    }
+    pub(crate) routing: FsSharedRouting,
+    pub(crate) lfs: LfsRpcCore<DefaultBlockingBearer>,
 }
 
 fn seed_next_req_id() -> u64 {
@@ -153,14 +131,8 @@ impl FsClient {
             anchor: anchor.clone(),
             cnode,
             snode,
-            nodes: BTreeMap::new(),
-            node_lanes: BTreeMap::new(),
-            shard_owners: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            chunk_alloc: ChunkIdAllocator::new(ChunkKind::DataExtent),
-            client_id: mint_client_id(),
-            next_req_id: seed_next_req_id(),
+            routing: FsSharedRouting::new(),
+            lfs: LfsRpcCore::new_default(anchor_auth_bytes(anchor), DEFAULT_TIMEOUT_MS),
         };
         let _ = client.discover_nodes();
         Ok(client)
@@ -168,7 +140,7 @@ impl FsClient {
 
     /// Override the per-RPC timeout in milliseconds.
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+        self.lfs.set_timeout_ms(timeout_ms);
         self
     }
 
@@ -205,7 +177,7 @@ impl FsClient {
 
     /// Return this client's non-zero idempotency identifier.
     pub fn client_id(&self) -> u128 {
-        self.client_id
+        self.routing.client_id
     }
 
     /// Mutable access to the underlying `SnodeClient`.
@@ -215,30 +187,21 @@ impl FsClient {
 
     /// Reserve a contiguous bulk batch of [`ChunkId`]s in O(1) time with zero RPCs.
     pub fn alloc_chunk_range(&mut self, count: u64) -> ChunkIdRange {
-        self.chunk_alloc.alloc_range(count)
+        self.routing.chunk_alloc.alloc_range(count)
     }
 
     pub(crate) fn next_chunk_id(&mut self) -> ChunkId {
-        self.chunk_alloc.alloc()
+        self.routing.chunk_alloc.alloc()
     }
 
     pub(crate) fn next_cold_pack_chunk_id(&mut self) -> ChunkId {
-        let id = self.chunk_alloc.alloc();
+        let id = self.routing.chunk_alloc.alloc();
         cnode::encode_chunk_id(
             ChunkKind::ColdPack,
             cnode::chunk_placement_set_hint(id),
             cnode::chunk_instance_id(id),
             cnode::chunk_seq(id),
         )
-    }
-
-    pub(crate) fn next_req_id(&mut self) -> u64 {
-        let id = self.next_req_id;
-        self.next_req_id = self.next_req_id.wrapping_add(1);
-        if self.next_req_id == 0 {
-            self.next_req_id = 1;
-        }
-        id
     }
 }
 
@@ -396,8 +359,8 @@ mod tests {
             "expected Timeout, got {err:?}"
         );
         assert!(
-            !fs.sessions.contains_key(&dead_addr),
-            "timed-out session must be evicted from FsClient::sessions"
+            !fs.lfs.contains(dead_addr),
+            "timed-out session must be evicted from FsClient::lfs"
         );
 
         cnode.stop();
@@ -514,14 +477,8 @@ mod tests {
             anchor,
             cnode,
             snode,
-            nodes: BTreeMap::new(),
-            node_lanes: BTreeMap::new(),
-            shard_owners: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            chunk_alloc: ChunkIdAllocator::new(ChunkKind::DataExtent),
-            client_id: 1,
-            next_req_id: 1,
+            routing: FsSharedRouting::new(),
+            lfs: LfsRpcCore::new_default(None, DEFAULT_TIMEOUT_MS),
         };
         assert!(fs.rdma_config().is_none());
         assert!(!fs.rdma_active());

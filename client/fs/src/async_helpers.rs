@@ -8,7 +8,7 @@ use cnode::kv::KvEntry;
 use cnode::map::ProtectionSpec;
 use cnode::wire::Anchor;
 use cnode::{ChunkId, ChunkIdAllocator, ChunkKind};
-use morze_lfs_proto::model::{FileExtent, FsShardId, Inode};
+use morze_lfs_proto::model::{FileExtent, FsProtectionSpec, FsShardId, Inode};
 use morze_lfs_proto::wire::LfsNodeInfo;
 use morze_snode_client::{SnodeClientError, CODE_STALE_EPOCH};
 use shinkansen::bearer::Bearer;
@@ -20,21 +20,6 @@ use crate::{mint_client_id, seed_next_req_id, FsClientError};
 pub(crate) const STREAM_THRESHOLD: usize = 8192;
 pub(crate) const KV_LIST_LIMIT: u32 = 4096;
 pub(crate) const MAX_FILE_READ_BYTES: u64 = 256 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub(crate) enum EvictReason {
-    Timeout(u64),
-    Handshake(String),
-}
-
-impl EvictReason {
-    pub(crate) fn to_error(&self) -> FsClientError {
-        match self {
-            Self::Timeout(ms) => FsClientError::Timeout(*ms),
-            Self::Handshake(msg) => FsClientError::Handshake(msg.clone()),
-        }
-    }
-}
 
 /// Returns `true` only when `lfsnode` definitively rejected a mutation with a
 /// typed RPC error status (safe to roll back a newly written chunk).
@@ -139,6 +124,7 @@ pub(crate) fn anchor_auth_bytes(anchor: &Anchor) -> Option<Vec<u8>> {
         .map(|t| t.as_bytes().to_vec())
 }
 
+#[cfg(feature = "fiber")]
 pub(crate) fn parse_anchor_addrs(anchor: &Anchor) -> Result<Vec<SocketAddr>, FsClientError> {
     if anchor.peers.is_empty() {
         return Err(FsClientError::Cnode(
@@ -231,11 +217,21 @@ pub(crate) fn copy_extent_into(
     Ok(())
 }
 
-pub(crate) fn plan_range_reads<'a>(
-    ino: &'a Inode,
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedRangeRead {
+    pub(crate) pool_id: u32,
+    pub(crate) chunk_id: ChunkId,
+    pub(crate) protection: FsProtectionSpec,
+    pub(crate) chunk_off: u64,
+    pub(crate) req_len_u32: u32,
+    pub(crate) dst_start: usize,
+}
+
+pub(crate) fn plan_range_reads_owned(
+    ino: &Inode,
     offset: u64,
     len: usize,
-) -> Result<(Vec<u8>, Vec<(&'a FileExtent, u64, u32, usize)>), FsClientError> {
+) -> Result<(Vec<u8>, Vec<OwnedRangeRead>), FsClientError> {
     if offset >= ino.meta.size || len == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -265,7 +261,14 @@ pub(crate) fn plan_range_reads<'a>(
         let req_len_u32 = u32::try_from(req_len).map_err(|_| {
             FsClientError::Fs(format!("range read length {req_len} exceeds u32::MAX"))
         })?;
-        plan.push((ext, chunk_off, req_len_u32, (req_start - offset) as usize));
+        plan.push(OwnedRangeRead {
+            pool_id: ext.pool_id,
+            chunk_id: ext.chunk_id,
+            protection: ext.protection.clone(),
+            chunk_off,
+            req_len_u32,
+            dst_start: (req_start - offset) as usize,
+        });
     }
     Ok((out, plan))
 }

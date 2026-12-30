@@ -19,7 +19,11 @@ rust_library(
     aliases = {
         "//proto/cnode": "cnode",
     },
-    crate_features = ["tokio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
     crate_name = "morze_fs_client",
     edition = "2021",
     deps = [
@@ -105,7 +109,11 @@ morze_integration_test(
         "tests/e2e_fiber_fs.rs",
     ],
     aliases = _FS_TEST_ALIASES,
-    crate_features = ["tokio"],
+    crate_features = [
+        "iouring",
+        "fiber",
+        "tokio",
+    ],
     crate_root = "tests/e2e_fiber_fs.rs",
     data = ["//snode:snode"],
     edition = "2021",

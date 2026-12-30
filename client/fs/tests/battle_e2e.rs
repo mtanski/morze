@@ -48,6 +48,7 @@ fn e2e_lfsnode_failover_and_wal_replay() {
     std::thread::sleep(Duration::from_millis(lease_ttl_ms + 300));
     let _ = c.cnode_client.propose(&CnodeCommand::ExpireLeases {
         now_ms: now_ms() + lease_ttl_ms,
+        down_out_grace_ms: 0,
     });
 
     let expected_before = [part1.as_slice(), part2.as_slice()].concat();
@@ -340,6 +341,7 @@ fn e2e_multi_lfsnode_active_active_shards() {
     std::thread::sleep(Duration::from_millis(lease_ttl_ms + 300));
     let _ = c.cnode_client.propose(&CnodeCommand::ExpireLeases {
         now_ms: now_ms() + lease_ttl_ms,
+        down_out_grace_ms: 0,
     });
 
     assert_eq!(c.fs.read_file("/hot/seed.txt").unwrap(), b"hot-seed");

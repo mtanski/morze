@@ -1,18 +1,18 @@
-//! `lfsnode` discovery, session pooling, typed shard failover, and RPC dispatch.
+//! `lfsnode` discovery, typed shard failover, and blocking [`FsMachine`] adapter.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use morze_cnode_client::{CnodeOp, CnodeOutcome};
 use morze_lfs_proto::model::FsShardId;
 use morze_lfs_proto::wire::{
     FsRequest, FsResponse, LfsNodeInfo, LfsStatus, CODE_NOT_OWNER, OP_LFS_STATUS,
 };
-use morze_client_core::{open_udp_session, poll_call, RpcCallError};
 
-use crate::shard_ops::{lease_key, shard_key};
-use crate::{
-    FsClient, FsClientError, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, FS_NODES_PREFIX,
+use crate::fs_machine::{
+    CallShardMachine, DiscoverNodesMachine, FsMachine, FsNeed, FsResume, FsSnodeOp, FsSnodeResult,
+    FsStep,
 };
+use crate::{FsClient, FsClientError};
 
 /// Returns `true` only for typed shard-ownership/frozen RPC status codes.
 ///
@@ -23,41 +23,131 @@ pub(crate) fn is_failover_rpc_code(code: u16) -> bool {
 }
 
 impl FsClient {
-    /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
-    pub fn discover_nodes(&mut self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
-        let entries = self.cnode.kv_list(FS_NODES_PREFIX)?;
-        let mut found = Vec::new();
-        let mut nodes = BTreeMap::new();
-        let mut node_lanes = BTreeMap::new();
-        for (_key, entry) in entries {
-            if let Ok(info) = morze_lfs_proto::disk_codec::decode_node_info_packed(&entry.value) {
-                let Ok(addr) = info.addr.parse::<SocketAddr>() else {
-                    continue;
-                };
-                let parsed_lanes: Vec<SocketAddr> = info
-                    .lane_addrs
-                    .iter()
-                    .filter_map(|s| s.parse::<SocketAddr>().ok())
-                    .collect();
-                if !parsed_lanes.is_empty() {
-                    node_lanes.insert(info.node_id, parsed_lanes);
+    /// Drive any runtime-agnostic [`FsMachine`] synchronously on this client.
+    pub(crate) fn run_machine<T, M: FsMachine<T>>(
+        &mut self,
+        mut machine: M,
+    ) -> Result<T, FsClientError> {
+        let mut step = machine.start(&mut self.routing);
+        loop {
+            match step {
+                FsStep::Done(res) => return res,
+                FsStep::Need(need) => {
+                    let resume = match need {
+                        FsNeed::Cnode(op) => FsResume::Cnode(self.exec_cnode_op(op)),
+                        FsNeed::Snode(op) => FsResume::Snode(self.exec_snode_op(op)),
+                        FsNeed::Lfs { addr, op, payload } => {
+                            FsResume::Lfs(self.lfs.call_blocking(addr, op, payload))
+                        }
+                        FsNeed::RefreshSnodeMap => {
+                            let _ = self.snode.refresh_map();
+                            FsResume::MapRefreshed
+                        }
+                        FsNeed::EnsurePoolEncoding { pool_id, prot } => {
+                            let has = self
+                                .snode
+                                .map()
+                                .pools
+                                .get(&pool_id)
+                                .and_then(|p| p.encoding_id_for(&prot))
+                                .is_some();
+                            if !has {
+                                let _ = self.snode.refresh_map();
+                            }
+                            FsResume::PoolEncodingChecked
+                        }
+                    };
+                    step = machine.resume(resume, &mut self.routing);
                 }
-                nodes.insert(info.node_id, addr);
-                found.push(info);
             }
         }
-        self.nodes = nodes;
-        self.node_lanes = node_lanes;
-        Ok(found)
     }
 
-    pub(crate) fn owner_addr(&self, node_id: u64, shard_id: FsShardId) -> Option<SocketAddr> {
-        if let Some(lanes) = self.node_lanes.get(&node_id) {
-            if !lanes.is_empty() {
-                return Some(lanes[(shard_id as usize) % lanes.len()]);
-            }
+    fn exec_cnode_op(&mut self, op: CnodeOp) -> CnodeOutcome {
+        match op {
+            CnodeOp::KvGet { key } => match self.cnode.kv_get(&key) {
+                Ok(entry) => CnodeOutcome::KvGet(entry.map(|e| (key, e))),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::KvList {
+                prefix,
+                cursor,
+                limit,
+            } => match self.cnode.kv_list_page(&prefix, &cursor, limit) {
+                Ok(resp) => CnodeOutcome::KvList {
+                    entries: resp.entries,
+                    next_cursor: if resp.has_more {
+                        resp.next_cursor
+                    } else {
+                        String::new()
+                    },
+                },
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::LeaseGet { key } => match self.cnode.lease_get(&key) {
+                Ok(lease) => CnodeOutcome::LeaseGet(lease),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::Propose(cmd) => match self.cnode.propose(&cmd) {
+                Ok(epoch) => CnodeOutcome::Proposed(epoch),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::GetMap { since_epoch } => match self.cnode.get_map(since_epoch) {
+                Ok(map) => CnodeOutcome::Map(map),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            other => CnodeOutcome::Error(morze_cnode_client::CnodeClientError::Proto(format!(
+                "unsupported cnode op in FsClient: {other:?}"
+            ))),
         }
-        self.nodes.get(&node_id).copied()
+    }
+
+    fn exec_snode_op(&mut self, op: FsSnodeOp) -> FsSnodeResult {
+        match op {
+            FsSnodeOp::GetProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => match self.snode.get_protected(pool_id, chunk_id, &prot) {
+                Ok(bytes) => FsSnodeResult::Bytes(bytes),
+                Err(e) => FsSnodeResult::Error(e),
+            },
+            FsSnodeOp::GetRangeProtected {
+                pool_id,
+                chunk_id,
+                offset,
+                len,
+                prot,
+            } => match self
+                .snode
+                .get_range_protected(pool_id, chunk_id, offset, len, &prot)
+            {
+                Ok(bytes) => FsSnodeResult::Bytes(bytes),
+                Err(e) => FsSnodeResult::Error(e),
+            },
+            FsSnodeOp::PutProtected {
+                pool_id,
+                chunk_id,
+                data,
+                prot,
+            } => match self.snode.put_protected(pool_id, chunk_id, &data, &prot) {
+                Ok(_) => FsSnodeResult::PutOk,
+                Err(e) => FsSnodeResult::Error(e),
+            },
+            FsSnodeOp::DeleteProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => match self.snode.delete_protected(pool_id, chunk_id, &prot) {
+                Ok(_) => FsSnodeResult::DeleteOk,
+                Err(e) => FsSnodeResult::Error(e),
+            },
+        }
+    }
+
+    /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
+    pub fn discover_nodes(&mut self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
+        self.run_machine(DiscoverNodesMachine::new())
     }
 
     /// Query `OP_LFS_STATUS` from a specific `lfsnode` address.
@@ -66,115 +156,12 @@ impl FsClient {
         LfsStatus::from_capnp(&body).map_err(FsClientError::Fs)
     }
 
-    fn lookup_shard_owner_id(&mut self, shard_id: FsShardId) -> Option<u64> {
-        let lkey = lease_key(shard_id);
-        let lease_owner = self
-            .cnode
-            .lease_get(&lkey)
-            .ok()
-            .flatten()
-            .and_then(|l| l.owner);
-        lease_owner.or_else(|| {
-            let skey = shard_key(shard_id);
-            self.cnode
-                .kv_get(&skey)
-                .ok()
-                .flatten()
-                .and_then(|e| morze_lfs_proto::disk_codec::decode_shard_record_packed(&e.value).ok())
-                .and_then(|rec| rec.leader_lfsnode)
-        })
-    }
-
     pub(crate) fn call_shard(
         &mut self,
         shard_id: FsShardId,
-        mut req: FsRequest,
+        req: FsRequest,
     ) -> Result<FsResponse, FsClientError> {
-        if self.nodes.is_empty() {
-            self.discover_nodes()?;
-        }
-        if self.nodes.is_empty() {
-            return Err(FsClientError::NoNodes);
-        }
-
-        // Stamp a non-zero (client_id, request_id) pair once before any retries/failover.
-        if req.request_id() == 0 {
-            let cid = self.client_id;
-            let rid = self.next_req_id();
-            req.set_idempotency_key(cid, rid);
-        }
-
-        let op = req.op();
-        let payload = req.to_capnp();
-
-        // Try cached owner first.
-        if let Some(&owner_addr) = self.shard_owners.get(&shard_id) {
-            match self.call_addr(owner_addr, op, &payload) {
-                Ok(body) => return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs),
-                Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {
-                    self.shard_owners.remove(&shard_id);
-                }
-                Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                    self.shard_owners.remove(&shard_id);
-                    let _ = self.discover_nodes();
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // Prefer the live cnode lease owner over potentially stale shard metadata.
-        if let Some(owner_id) = self.lookup_shard_owner_id(shard_id) {
-            if let Some(addr) = self.owner_addr(owner_id, shard_id) {
-                match self.call_addr(addr, op, &payload) {
-                    Ok(body) => {
-                        self.shard_owners.insert(shard_id, addr);
-                        return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                    }
-                    Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {}
-                    Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                        self.shard_owners.remove(&shard_id);
-                        let _ = self.discover_nodes();
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        // Fallback: try each known node, refreshing ownership strictly on typed failover codes.
-        let addrs: Vec<SocketAddr> = self.nodes.values().copied().collect();
-        let mut last_err = FsClientError::NoNodes;
-        for addr in addrs {
-            match self.call_addr(addr, op, &payload) {
-                Ok(body) => {
-                    self.shard_owners.insert(shard_id, addr);
-                    return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                }
-                Err(FsClientError::Rpc { code, message }) if is_failover_rpc_code(code) => {
-                    let _ = self.discover_nodes();
-                    if let Some(owner_id) = self.lookup_shard_owner_id(shard_id) {
-                        if let Some(owner_addr) = self.owner_addr(owner_id, shard_id) {
-                            if owner_addr != addr {
-                                match self.call_addr(owner_addr, op, &payload) {
-                                    Ok(body) => {
-                                        self.shard_owners.insert(shard_id, owner_addr);
-                                        return FsResponse::from_capnp(op, &body)
-                                            .map_err(FsClientError::Fs);
-                                    }
-                                    Err(FsClientError::Rpc { code: rc, .. })
-                                        if is_failover_rpc_code(rc) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-                    }
-                    if matches!(last_err, FsClientError::NoNodes) {
-                        last_err = FsClientError::Rpc { code, message };
-                    }
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        self.run_machine(CallShardMachine::new(shard_id, req))
     }
 
     pub(crate) fn call_addr(
@@ -183,28 +170,7 @@ impl FsClient {
         op: u8,
         payload: &[u8],
     ) -> Result<Vec<u8>, FsClientError> {
-        if let std::collections::btree_map::Entry::Vacant(e) = self.sessions.entry(addr) {
-            let mut session =
-                open_udp_session(addr, DEFAULT_MAX_INFLIGHT, DEFAULT_MTU, FRAME_SIZE, None)?;
-            session.set_auth_token(crate::async_helpers::anchor_auth_bytes(&self.anchor));
-            e.insert(session);
-        }
-        let session = self.sessions.get_mut(&addr).expect("session inserted");
-
-        match poll_call(session, op, 0, 0, payload, self.timeout_ms, false) {
-            Ok(body) => Ok(body),
-            Err(RpcCallError::Timeout(ms)) => {
-                self.sessions.remove(&addr);
-                Err(FsClientError::Timeout(ms))
-            }
-            Err(RpcCallError::Handshake(msg)) => {
-                self.sessions.remove(&addr);
-                Err(FsClientError::Handshake(msg))
-            }
-            Err(RpcCallError::Submit(msg)) => Err(FsClientError::Submit(msg)),
-            Err(RpcCallError::Rpc { code, message }) => Err(FsClientError::Rpc { code, message }),
-            Err(RpcCallError::UnexpectedReply(kind)) => Err(FsClientError::UnexpectedReply(kind)),
-        }
+        self.lfs.call_blocking(addr, op, payload.to_vec())
     }
 }
 

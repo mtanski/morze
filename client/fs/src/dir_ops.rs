@@ -4,9 +4,10 @@ use cnode::ChunkId;
 use morze_lfs_proto::model::{
     DirEntry, DirSettings, FileExtent, FsShardId, Inode, InodeId, InodeMeta, ResolvedDirSettings,
 };
-use morze_lfs_proto::wire::{FsRequest, FsResponse, READDIR_DEFAULT_LIMIT};
+use morze_lfs_proto::wire::{FsRequest, FsResponse};
 
-use crate::{now_ms, split_path, FsClient, FsClientError, ROOT_INODE_ID, ROOT_SHARD_ID};
+use crate::fs_machine::{ReaddirMachine, ResolveParentMachine, ResolvePathMachine};
+use crate::{now_ms, split_path, FsClient, FsClientError, ROOT_INODE_ID};
 
 /// Validate strict monotonicity of a paginated `Readdir` reply.
 ///
@@ -35,55 +36,12 @@ impl FsClient {
         &mut self,
         path: &str,
     ) -> Result<(FsShardId, InodeId, String), FsClientError> {
-        let parts = split_path(path)?;
-        if parts.is_empty() {
-            return Err(FsClientError::InvalidPath(
-                "root path has no parent".to_string(),
-            ));
-        }
-        let mut cur_shard = ROOT_SHARD_ID;
-        let mut cur_inode = ROOT_INODE_ID;
-        for part in &parts[..parts.len() - 1] {
-            let entry = self.lookup_entry(cur_shard, cur_inode, part)?;
-            match entry {
-                Some(DirEntry::Inode(id)) => {
-                    cur_inode = id;
-                }
-                Some(DirEntry::Delegation {
-                    child_shard,
-                    child_root_inode,
-                }) => {
-                    cur_shard = child_shard;
-                    cur_inode = child_root_inode;
-                }
-                None => return Err(FsClientError::NotFound(path.to_string())),
-            }
-        }
-        Ok((cur_shard, cur_inode, parts[parts.len() - 1].to_string()))
+        self.run_machine(ResolveParentMachine::new(path))
     }
 
     /// Resolve a path to `(shard_id, inode_id)`, following `Delegation` hops.
     pub fn resolve_path(&mut self, path: &str) -> Result<(FsShardId, InodeId), FsClientError> {
-        let parts = split_path(path)?;
-        let mut cur_shard = ROOT_SHARD_ID;
-        let mut cur_inode = ROOT_INODE_ID;
-        for part in &parts {
-            let entry = self.lookup_entry(cur_shard, cur_inode, part)?;
-            match entry {
-                Some(DirEntry::Inode(id)) => {
-                    cur_inode = id;
-                }
-                Some(DirEntry::Delegation {
-                    child_shard,
-                    child_root_inode,
-                }) => {
-                    cur_shard = child_shard;
-                    cur_inode = child_root_inode;
-                }
-                None => return Err(FsClientError::NotFound(path.to_string())),
-            }
-        }
-        Ok((cur_shard, cur_inode))
+        self.run_machine(ResolvePathMachine::new(path))
     }
 
     /// Look up a single child entry under `(shard_id, parent)`.
@@ -194,35 +152,7 @@ impl FsClient {
 
     /// List all entries in directory `path`, enforcing strictly monotonic pagination cursors.
     pub fn readdir(&mut self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
-        let (shard_id, dir) = self.resolve_path(path)?;
-        let mut all = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            match self.call_shard(
-                shard_id,
-                FsRequest::Readdir {
-                    shard_id,
-                    dir,
-                    cursor: cursor.clone(),
-                    limit: READDIR_DEFAULT_LIMIT,
-                },
-            )? {
-                FsResponse::Readdir {
-                    entries,
-                    has_more,
-                    next_cursor,
-                } => {
-                    let keep_going = check_readdir_progress(&cursor, has_more, &next_cursor)?;
-                    all.extend(entries);
-                    if !keep_going {
-                        break;
-                    }
-                    cursor = next_cursor;
-                }
-                _ => return Err(FsClientError::UnexpectedReply("expected Readdir")),
-            }
-        }
-        Ok(all)
+        self.run_machine(ReaddirMachine::new(path))
     }
 
     /// Unlink a directory entry and return any orphaned chunk IDs ready for GC.

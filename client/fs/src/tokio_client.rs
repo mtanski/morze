@@ -2,37 +2,32 @@
 //!
 //! Enabled via `features = ["tokio"]`. Provides a `Clone + Send + Sync`
 //! [`TokioFsClient`] built on [`TokioCnodeClient`], [`TokioSnodeClient`], and a
-//! lightweight `lfsnode` Shinkansen UDP driver task backed by `QueueBearer`.
+//! lightweight `lfsnode` Shinkansen UDP driver task backed by
+//! [`crate::lfs_core::LfsRpcCore<QueueBearer>`], driving the shared sans-IO
+//! [`crate::fs_machine`] state machines.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use cnode::map::{ClusterMap, CnodeCommand, PoolId, ProtectionSpec};
+use cnode::map::{ClusterMap, PoolId, ProtectionSpec};
 use cnode::wire::Anchor;
-use cnode::{ChunkId, KvOp};
+use cnode::ChunkId;
 use morze_client_core::now_ms;
-use morze_cnode_client::TokioCnodeClient;
-use morze_lfs_proto::model::{
-    DirEntry, DirSettings, FileExtent, FsShardId, Inode, InodeId, InodeMeta,
-};
-use morze_lfs_proto::wire::{FsRequest, FsResponse, LfsNodeInfo, READDIR_DEFAULT_LIMIT};
+use morze_cnode_client::{CnodeOp, CnodeOutcome, TokioCnodeClient};
+use morze_lfs_proto::model::{DirEntry, DirSettings, FsShardId, Inode, InodeId, InodeMeta};
+use morze_lfs_proto::wire::{FsRequest, FsResponse, LfsNodeInfo};
 use morze_snode_client::TokioSnodeClient;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
 
-use crate::async_helpers::{
-    anchor_auth_bytes, checked_file_alloc_len, copy_extent_into, is_definitive_reject,
-    plan_range_reads, FsSharedRouting, KV_LIST_LIMIT,
+use crate::async_helpers::{anchor_auth_bytes, FsSharedRouting};
+use crate::fs_machine::{
+    CallShardMachine, DiscoverNodesMachine, FsMachine, FsNeed, FsResume, FsSnodeOp, FsSnodeResult,
+    FsStep, ReadFileMachine, ReadRangeMachine, ReaddirMachine, ResolveParentMachine,
+    ResolvePathMachine, WriteFileMachine,
 };
-use crate::dir_ops::check_readdir_progress;
-use crate::locks_gc::PendingGcRecord;
-use crate::rpc::is_failover_rpc_code;
-use crate::shard_ops::{lease_key, shard_key};
 use crate::tokio_driver::{run_lfs_driver, LfsCmd};
-use crate::{
-    fs_prot_to_snode, is_not_found_snode_err, snode_prot_to_fs, split_path, FsClientError,
-    FS_NODES_PREFIX, ROOT_INODE_ID, ROOT_SHARD_ID,
-};
+use crate::{split_path, FsClientError, ROOT_INODE_ID};
 
 const CMD_CHANNEL_CAP: usize = 1024;
 
@@ -72,6 +67,117 @@ impl TokioFsClient {
         Ok(client)
     }
 
+    async fn run_machine<T, M: FsMachine<T>>(&self, mut machine: M) -> Result<T, FsClientError> {
+        let mut step = {
+            let mut r = self.routing.write().await;
+            machine.start(&mut r)
+        };
+        loop {
+            match step {
+                FsStep::Done(res) => return res,
+                FsStep::Need(need) => {
+                    let resume = match need {
+                        FsNeed::Cnode(op) => FsResume::Cnode(self.exec_cnode_op(op).await),
+                        FsNeed::Snode(op) => FsResume::Snode(self.exec_snode_op(op).await),
+                        FsNeed::Lfs { addr, op, payload } => {
+                            FsResume::Lfs(self.lfs_call_addr(addr, op, payload).await)
+                        }
+                        FsNeed::RefreshSnodeMap => {
+                            let _ = self.refresh_map().await;
+                            FsResume::MapRefreshed
+                        }
+                        FsNeed::EnsurePoolEncoding { pool_id, prot } => {
+                            self.ensure_pool_encoding(pool_id, &prot).await;
+                            FsResume::PoolEncodingChecked
+                        }
+                    };
+                    let mut r = self.routing.write().await;
+                    step = machine.resume(resume, &mut r);
+                }
+            }
+        }
+    }
+
+    async fn exec_cnode_op(&self, op: CnodeOp) -> CnodeOutcome {
+        match op {
+            CnodeOp::KvGet { key } => match self.cnode.kv_get(key).await {
+                Ok(entry) => CnodeOutcome::KvGet(entry),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::KvList {
+                prefix,
+                cursor,
+                limit,
+            } => match self.cnode.kv_list_page(prefix, cursor, limit).await {
+                Ok((entries, next_cursor)) => CnodeOutcome::KvList {
+                    entries,
+                    next_cursor,
+                },
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::LeaseGet { key } => match self.cnode.lease_get(key).await {
+                Ok(lease) => CnodeOutcome::LeaseGet(lease),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::Propose(cmd) => match self.cnode.propose(cmd).await {
+                Ok(epoch) => CnodeOutcome::Proposed(epoch),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            CnodeOp::GetMap { since_epoch } => match self.cnode.get_map(since_epoch).await {
+                Ok(map) => CnodeOutcome::Map(map),
+                Err(e) => CnodeOutcome::Error(e),
+            },
+            other => CnodeOutcome::Error(morze_cnode_client::CnodeClientError::Proto(format!(
+                "unsupported cnode op in TokioFsClient: {other:?}"
+            ))),
+        }
+    }
+
+    async fn exec_snode_op(&self, op: FsSnodeOp) -> FsSnodeResult {
+        let res = match op {
+            FsSnodeOp::GetProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => self
+                .snode
+                .get_protected(pool_id, chunk_id, prot)
+                .await
+                .map(FsSnodeResult::Bytes),
+            FsSnodeOp::GetRangeProtected {
+                pool_id,
+                chunk_id,
+                offset,
+                len,
+                prot,
+            } => self
+                .snode
+                .get_range_protected(pool_id, chunk_id, offset, len, prot)
+                .await
+                .map(FsSnodeResult::Bytes),
+            FsSnodeOp::PutProtected {
+                pool_id,
+                chunk_id,
+                data,
+                prot,
+            } => self
+                .snode
+                .put_protected(pool_id, chunk_id, data, prot)
+                .await
+                .map(|_| FsSnodeResult::PutOk),
+            FsSnodeOp::DeleteProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => self
+                .snode
+                .delete_protected(pool_id, chunk_id, prot)
+                .await
+                .map(|_| FsSnodeResult::DeleteOk),
+        };
+        res.unwrap_or_else(FsSnodeResult::Error)
+    }
+
     /// Refresh the cached `snode` [`ClusterMap`] from `cnode`.
     pub async fn refresh_map(&self) -> Result<u64, FsClientError> {
         let epoch = self.snode.refresh_map().await?;
@@ -97,91 +203,7 @@ impl TokioFsClient {
 
     /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
     pub async fn discover_nodes(&self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
-        let mut entries = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let (page, next) = self
-                .cnode
-                .kv_list_page(FS_NODES_PREFIX.to_string(), cursor.clone(), KV_LIST_LIMIT)
-                .await?;
-            entries.extend(page);
-            if next.is_empty() {
-                break;
-            }
-            if next <= cursor {
-                return Err(FsClientError::Protocol(format!(
-                    "non-monotonic kv_list cursor: prev={cursor:?}, next={next:?}"
-                )));
-            }
-            cursor = next;
-        }
-        Ok(self.routing.write().await.apply_discovered(entries))
-    }
-
-    async fn cnode_put_kv(&self, key: &str, value: &[u8]) -> Result<(), FsClientError> {
-        self.cnode
-            .propose(CnodeCommand::KvTxn {
-                compares: Vec::new(),
-                ops: vec![KvOp::Put {
-                    key: key.to_owned(),
-                    value: value.to_vec(),
-                    lease_key: None,
-                }],
-            })
-            .await?;
-        Ok(())
-    }
-
-    async fn cnode_delete_kv(&self, key: &str) -> Result<(), FsClientError> {
-        self.cnode
-            .propose(CnodeCommand::KvTxn {
-                compares: Vec::new(),
-                ops: vec![KvOp::Delete {
-                    key: key.to_owned(),
-                }],
-            })
-            .await?;
-        Ok(())
-    }
-
-    async fn gc_replaced_extents(&self, extents: &[FileExtent]) -> Result<(), FsClientError> {
-        let mut pending = Vec::new();
-        for ext in extents {
-            if ext.len > 0 {
-                let record = PendingGcRecord::new(ext.pool_id, ext.chunk_id, ext.protection.clone());
-                let key = record.kv_key();
-                let bytes = record.to_json_bytes()?;
-                self.cnode_put_kv(&key, &bytes).await?;
-                pending.push((key, record));
-            }
-        }
-        let mut first_err: Option<FsClientError> = None;
-        for (key, record) in pending {
-            let prot = fs_prot_to_snode(&record.protection);
-            match self
-                .snode
-                .delete_protected(record.entry.pool_id, record.entry.chunk_id, prot)
-                .await
-            {
-                Ok(_) => {}
-                Err(ref err) if is_not_found_snode_err(err) => {}
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err.into());
-                    }
-                    continue;
-                }
-            }
-            if let Err(err) = self.cnode_delete_kv(&key).await {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.run_machine(DiscoverNodesMachine::new()).await
     }
 
     async fn lfs_call_addr(
@@ -204,132 +226,12 @@ impl TokioFsClient {
             .map_err(|_| FsClientError::Submit("tokio lfs driver dropped reply".to_string()))?
     }
 
-    async fn lookup_shard_owner_id(&self, shard_id: FsShardId) -> Option<u64> {
-        let lease_owner = self
-            .cnode
-            .lease_get(lease_key(shard_id))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|l| l.owner);
-        if lease_owner.is_some() {
-            return lease_owner;
-        }
-        self.cnode
-            .kv_get(shard_key(shard_id))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|(_, e)| {
-                morze_lfs_proto::disk_codec::decode_shard_record_packed(&e.value).ok()
-            })
-            .and_then(|rec| rec.leader_lfsnode)
-    }
-
     async fn call_shard(
         &self,
         shard_id: FsShardId,
-        mut req: FsRequest,
+        req: FsRequest,
     ) -> Result<FsResponse, FsClientError> {
-        if self.routing.read().await.nodes.is_empty() {
-            self.discover_nodes().await?;
-        }
-        if self.routing.read().await.nodes.is_empty() {
-            return Err(FsClientError::NoNodes);
-        }
-        if req.request_id() == 0 {
-            let (cid, rid) = {
-                let mut r = self.routing.write().await;
-                (r.client_id, r.next_req_id())
-            };
-            req.set_idempotency_key(cid, rid);
-        }
-        let op = req.op();
-        let payload = req.to_capnp();
-
-        let cached = self.routing.read().await.shard_owners.get(&shard_id).copied();
-        if let Some(addr) = cached {
-            match self.lfs_call_addr(addr, op, payload.clone()).await {
-                Ok(body) => return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs),
-                Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {
-                    self.routing.write().await.shard_owners.remove(&shard_id);
-                }
-                Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                    self.routing.write().await.shard_owners.remove(&shard_id);
-                    let _ = self.discover_nodes().await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        if let Some(owner_id) = self.lookup_shard_owner_id(shard_id).await {
-            let owner_addr = self.routing.read().await.owner_addr(owner_id, shard_id);
-            if let Some(addr) = owner_addr {
-                match self.lfs_call_addr(addr, op, payload.clone()).await {
-                    Ok(body) => {
-                        self.routing.write().await.shard_owners.insert(shard_id, addr);
-                        return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                    }
-                    Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {}
-                    Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                        self.routing.write().await.shard_owners.remove(&shard_id);
-                        let _ = self.discover_nodes().await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        let addrs: Vec<SocketAddr> = self.routing.read().await.nodes.values().copied().collect();
-        let mut last_err = FsClientError::NoNodes;
-        for addr in addrs {
-            match self.lfs_call_addr(addr, op, payload.clone()).await {
-                Ok(body) => {
-                    self.routing.write().await.shard_owners.insert(shard_id, addr);
-                    return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                }
-                Err(FsClientError::Rpc { code, message }) if is_failover_rpc_code(code) => {
-                    let _ = self.discover_nodes().await;
-                    if let Some(owner_id) = self.lookup_shard_owner_id(shard_id).await {
-                        let owner_addr = self.routing.read().await.owner_addr(owner_id, shard_id);
-                        if let Some(o_addr) = owner_addr {
-                            if o_addr != addr {
-                                match self.lfs_call_addr(o_addr, op, payload.clone()).await {
-                                    Ok(body) => {
-                                        self.routing
-                                            .write()
-                                            .await
-                                            .shard_owners
-                                            .insert(shard_id, o_addr);
-                                        return FsResponse::from_capnp(op, &body)
-                                            .map_err(FsClientError::Fs);
-                                    }
-                                    Err(FsClientError::Rpc { code: rc, .. })
-                                        if is_failover_rpc_code(rc) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-                    }
-                    if matches!(last_err, FsClientError::NoNodes) {
-                        last_err = FsClientError::Rpc { code, message };
-                    }
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
-    }
-
-    async fn root_meta_pool_id(&self) -> Result<PoolId, FsClientError> {
-        let (_, entry) = self
-            .cnode
-            .kv_get(shard_key(ROOT_SHARD_ID))
-            .await?
-            .ok_or_else(|| FsClientError::Fs("root shard not initialized".to_string()))?;
-        let rec = morze_lfs_proto::disk_codec::decode_shard_record_packed(&entry.value)
-            .map_err(FsClientError::Fs)?;
-        Ok(rec.meta_pool_id)
+        self.run_machine(CallShardMachine::new(shard_id, req)).await
     }
 
     async fn lookup_entry(
@@ -353,48 +255,11 @@ impl TokioFsClient {
         &self,
         path: &str,
     ) -> Result<(FsShardId, InodeId, String), FsClientError> {
-        let parts = split_path(path)?;
-        if parts.is_empty() {
-            return Err(FsClientError::InvalidPath(
-                "root path has no parent".to_string(),
-            ));
-        }
-        let mut cur_shard = ROOT_SHARD_ID;
-        let mut cur_inode = ROOT_INODE_ID;
-        for part in &parts[..parts.len() - 1] {
-            match self.lookup_entry(cur_shard, cur_inode, part).await? {
-                Some(DirEntry::Inode(id)) => cur_inode = id,
-                Some(DirEntry::Delegation {
-                    child_shard,
-                    child_root_inode,
-                }) => {
-                    cur_shard = child_shard;
-                    cur_inode = child_root_inode;
-                }
-                None => return Err(FsClientError::NotFound(path.to_string())),
-            }
-        }
-        Ok((cur_shard, cur_inode, parts[parts.len() - 1].to_string()))
+        self.run_machine(ResolveParentMachine::new(path)).await
     }
 
     async fn resolve_path(&self, path: &str) -> Result<(FsShardId, InodeId), FsClientError> {
-        let parts = split_path(path)?;
-        let mut cur_shard = ROOT_SHARD_ID;
-        let mut cur_inode = ROOT_INODE_ID;
-        for part in &parts {
-            match self.lookup_entry(cur_shard, cur_inode, part).await? {
-                Some(DirEntry::Inode(id)) => cur_inode = id,
-                Some(DirEntry::Delegation {
-                    child_shard,
-                    child_root_inode,
-                }) => {
-                    cur_shard = child_shard;
-                    cur_inode = child_root_inode;
-                }
-                None => return Err(FsClientError::NotFound(path.to_string())),
-            }
-        }
-        Ok((cur_shard, cur_inode))
+        self.run_machine(ResolvePathMachine::new(path)).await
     }
 
     /// Look up `path` and return its [`DirEntry`] if present.
@@ -479,51 +344,12 @@ impl TokioFsClient {
 
     /// List all entries in `path`, enforcing strictly monotonic pagination cursors.
     pub async fn readdir(&self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
-        let (shard_id, dir) = self.resolve_path(path).await?;
-        let mut all = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let req = FsRequest::Readdir {
-                shard_id,
-                dir,
-                cursor: cursor.clone(),
-                limit: READDIR_DEFAULT_LIMIT,
-            };
-            match self.call_shard(shard_id, req).await? {
-                FsResponse::Readdir {
-                    entries,
-                    has_more,
-                    next_cursor,
-                } => {
-                    let keep_going = check_readdir_progress(&cursor, has_more, &next_cursor)?;
-                    all.extend(entries);
-                    if !keep_going {
-                        break;
-                    }
-                    cursor = next_cursor;
-                }
-                _ => return Err(FsClientError::UnexpectedReply("expected Readdir")),
-            }
-        }
-        Ok(all)
+        self.run_machine(ReaddirMachine::new(path)).await
     }
 
     /// Read all extents of `path` directly from `snode` (`Replicate`, `Ec`, or `UniformLrc`).
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>, FsClientError> {
-        let ino = self.stat(path).await?;
-        let mut out = vec![0u8; checked_file_alloc_len(ino.meta.size)?];
-        for ext in &ino.extents {
-            if ext.len == 0 {
-                continue;
-            }
-            let prot = fs_prot_to_snode(&ext.protection);
-            let chunk = self
-                .snode
-                .get_protected(ext.pool_id, ext.chunk_id, prot)
-                .await?;
-            copy_extent_into(&mut out, ext, &chunk, path)?;
-        }
-        Ok(out)
+        self.run_machine(ReadFileMachine::new(path)).await
     }
 
     /// Read byte range `[offset, offset + len)` from `path` directly from `snode`.
@@ -533,126 +359,15 @@ impl TokioFsClient {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, FsClientError> {
-        let ino = self.stat(path).await?;
-        let (mut out, plan) = plan_range_reads(&ino, offset, len)?;
-        for (ext, chunk_off, req_len_u32, dst_start) in plan {
-            let prot = fs_prot_to_snode(&ext.protection);
-            let slice = self
-                .snode
-                .get_range_protected(ext.pool_id, ext.chunk_id, chunk_off, req_len_u32, prot)
-                .await?;
-            let req_len = req_len_u32 as usize;
-            if slice.len() < req_len {
-                return Err(FsClientError::Fs(format!(
-                    "chunk {} too short at offset {chunk_off}: need {req_len}, got {}",
-                    ext.chunk_id,
-                    slice.len()
-                )));
-            }
-            out[dst_start..dst_start + req_len].copy_from_slice(&slice[..req_len]);
-        }
-        Ok(out)
+        self.run_machine(ReadRangeMachine::new(path, offset, len))
+            .await
     }
 
     /// Write `data` to `path` as a sealed chunk under the directory's resolved
     /// protection (`Replicate`, `Ec`, or `UniformLrc`).
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
-        let (shard_id, inode) = self.resolve_path(path).await?;
-        let cur = match self
-            .call_shard(shard_id, FsRequest::Stat { shard_id, inode })
-            .await?
-        {
-            FsResponse::Stat(ino) => ino,
-            _ => return Err(FsClientError::UnexpectedReply("expected Stat")),
-        };
-        let resolved = match self
-            .call_shard(
-                shard_id,
-                FsRequest::GetDirSettings {
-                    shard_id,
-                    dir: inode,
-                },
-            )
-            .await?
-        {
-            FsResponse::GetDirSettings(s) => s,
-            _ => return Err(FsClientError::UnexpectedReply("expected GetDirSettings")),
-        };
-        let pool_id = match resolved.pool_id {
-            Some(p) => p,
-            None => self.root_meta_pool_id().await?,
-        };
-        let prot = fs_prot_to_snode(&resolved.default_protection);
-        let chunk_id = self.routing.write().await.next_chunk_id(&prot);
-        let new_extents = if !data.is_empty() {
-            self.ensure_pool_encoding(pool_id, &prot).await;
-            self.snode
-                .put_protected(pool_id, chunk_id, data.to_vec(), prot)
-                .await?;
-            vec![FileExtent {
-                file_offset: 0,
-                len: data.len() as u64,
-                pool_id,
-                chunk_id,
-                chunk_offset: 0,
-                protection: snode_prot_to_fs(&prot),
-                sealed: true,
-                shared: false,
-            }]
-        } else {
-            Vec::new()
-        };
-        if cur.extents.is_empty() {
-            if let Some(ext) = new_extents.into_iter().next() {
-                let req = FsRequest::CommitRollingAppend {
-                    shard_id,
-                    inode,
-                    extent: ext,
-                    mtime_ms: now_ms(),
-                    client_id: 0,
-                    request_id: 0,
-                };
-                match self.call_shard(shard_id, req).await {
-                    Ok(FsResponse::CommitRollingAppend) => {}
-                    Ok(_) => {
-                        let _ = self.snode.delete_protected(pool_id, chunk_id, prot).await;
-                        return Err(FsClientError::UnexpectedReply("expected CommitRollingAppend"));
-                    }
-                    Err(e) => {
-                        if is_definitive_reject(&e) {
-                            let _ = self.snode.delete_protected(pool_id, chunk_id, prot).await;
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-        } else {
-            let req = FsRequest::ReplaceExtents {
-                shard_id,
-                inode,
-                expected_extents_len: cur.extents.len(),
-                new_extents,
-                now_ms: now_ms(),
-                client_id: 0,
-                request_id: 0,
-            };
-            match self.call_shard(shard_id, req).await {
-                Ok(FsResponse::ReplaceExtents(old)) => self.gc_replaced_extents(&old).await?,
-                Ok(_) => {
-                    if !data.is_empty() {
-                        let _ = self.snode.delete_protected(pool_id, chunk_id, prot).await;
-                    }
-                    return Err(FsClientError::UnexpectedReply("expected ReplaceExtents"));
-                }
-                Err(e) => {
-                    if !data.is_empty() && is_definitive_reject(&e) {
-                        let _ = self.snode.delete_protected(pool_id, chunk_id, prot).await;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(data.len() as u64)
+        self.run_machine(WriteFileMachine::new(path, data.to_vec()))
+            .await
     }
 
     /// Unlink a directory entry and return orphaned chunk IDs ready for GC.

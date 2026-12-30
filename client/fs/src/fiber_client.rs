@@ -1,33 +1,31 @@
 //! Straight-line filesystem client handle executed inside a
-//! [`crate::fiber::FiberFsReactor`] fiber.
+//! [`crate::fiber::FiberFsReactor`] fiber, driving the shared sans-IO
+//! [`crate::fs_machine`] state machines.
 
 use std::cell::RefCell;
-use std::net::SocketAddr;
 use std::rc::Rc;
 
-use cnode::kv::{KvEntry, LeaseRecord};
-use cnode::map::{CnodeCommand, PoolId, ProtectionSpec};
-use cnode::{ChunkId, KvOp};
+use cnode::map::{PoolId, ProtectionSpec};
+use cnode::ChunkId;
 use morze_cnode_client::{CnodeOp, CnodeOutcome};
 use morze_lfs_proto::model::{
     DirEntry, DirSettings, FileExtent, FsShardId, Inode, InodeId, InodeMeta, ResolvedDirSettings,
 };
-use morze_lfs_proto::wire::{FsRequest, FsResponse, LfsNodeInfo, READDIR_DEFAULT_LIMIT};
+use morze_lfs_proto::wire::{FsRequest, FsResponse, LfsNodeInfo};
 use morze_snode_client::{AsyncSnodeOutcome, FiberSnodeHandle, SnodeClientError};
 use reactor::fiber::GenericFiberApi;
 
-use crate::async_helpers::{
-    checked_file_alloc_len, copy_extent_into, is_definitive_reject, is_stale_epoch_snode,
-    plan_range_reads, FsSharedRouting, KV_LIST_LIMIT,
-};
-use crate::dir_ops::check_readdir_progress;
+use crate::async_helpers::{is_stale_epoch_snode, FsSharedRouting};
 use crate::fiber::{FsFiberOp, FsFiberOutcome};
-use crate::locks_gc::PendingGcRecord;
-use crate::rpc::is_failover_rpc_code;
-use crate::shard_ops::{lease_key, shard_key};
+use crate::fs_machine::{
+    CallShardMachine, DiscoverNodesMachine, FsMachine, FsNeed, FsResume, FsSnodeOp, FsSnodeResult,
+    FsStep, GcReplacedExtentsMachine, ReadFileMachine, ReadRangeMachine, ReaddirMachine,
+    ResolveParentMachine, ResolvePathMachine, WriteFileMachine,
+};
+use crate::shard_ops::shard_key;
 use crate::{
-    fs_prot_to_snode, is_not_found_snode_err, now_ms, snode_prot_to_fs, split_path, FsClientError,
-    FS_NODES_PREFIX, ROOT_INODE_ID, ROOT_SHARD_ID,
+    fs_prot_to_snode, now_ms, snode_prot_to_fs, split_path, FsClientError, ROOT_INODE_ID,
+    ROOT_SHARD_ID,
 };
 
 fn unwrap_snode_outcome(r: FsFiberOutcome) -> Option<AsyncSnodeOutcome> {
@@ -52,6 +50,79 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
         Self { api, routing }
     }
 
+    fn run_machine<T, M: FsMachine<T>>(&mut self, mut machine: M) -> Result<T, FsClientError> {
+        let mut step = {
+            let mut r = self.routing.borrow_mut();
+            machine.start(&mut r)
+        };
+        loop {
+            match step {
+                FsStep::Done(res) => return res,
+                FsStep::Need(need) => {
+                    let resume = match need {
+                        FsNeed::Cnode(op) => match self.api.yield_op(FsFiberOp::Cnode(op)) {
+                            FsFiberOutcome::Cnode(o) => FsResume::Cnode(o),
+                            _ => return Err(FsClientError::UnexpectedReply("expected Cnode outcome")),
+                        },
+                        FsNeed::Snode(op) => FsResume::Snode(self.exec_snode_op(op)),
+                        FsNeed::Lfs { addr, op, payload } => {
+                            match self.api.yield_op(FsFiberOp::Lfs { addr, op, payload }) {
+                                FsFiberOutcome::Lfs(res) => FsResume::Lfs(res),
+                                _ => return Err(FsClientError::UnexpectedReply("expected Lfs outcome")),
+                            }
+                        }
+                        FsNeed::RefreshSnodeMap => {
+                            let _ = self.refresh_snode_map();
+                            FsResume::MapRefreshed
+                        }
+                        FsNeed::EnsurePoolEncoding { pool_id, prot } => {
+                            self.ensure_pool_encoding(pool_id, prot);
+                            FsResume::PoolEncodingChecked
+                        }
+                    };
+                    let mut r = self.routing.borrow_mut();
+                    step = machine.resume(resume, &mut r);
+                }
+            }
+        }
+    }
+
+    fn exec_snode_op(&mut self, op: FsSnodeOp) -> FsSnodeResult {
+        let mut h = self.snode_handle();
+        let res = match op {
+            FsSnodeOp::GetProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => h.get_protected(pool_id, chunk_id, prot).map(FsSnodeResult::Bytes),
+            FsSnodeOp::GetRangeProtected {
+                pool_id,
+                chunk_id,
+                offset,
+                len,
+                prot,
+            } => h
+                .get_range_protected(pool_id, chunk_id, offset, len, prot)
+                .map(FsSnodeResult::Bytes),
+            FsSnodeOp::PutProtected {
+                pool_id,
+                chunk_id,
+                data,
+                prot,
+            } => h
+                .put_protected(pool_id, chunk_id, data, prot)
+                .map(|_| FsSnodeResult::PutOk),
+            FsSnodeOp::DeleteProtected {
+                pool_id,
+                chunk_id,
+                prot,
+            } => h
+                .delete_protected(pool_id, chunk_id, prot)
+                .map(|_| FsSnodeResult::DeleteOk),
+        };
+        res.unwrap_or_else(FsSnodeResult::Error)
+    }
+
     fn cnode_call(&mut self, op: CnodeOp) -> Result<CnodeOutcome, FsClientError> {
         match self.api.yield_op(FsFiberOp::Cnode(op)) {
             FsFiberOutcome::Cnode(CnodeOutcome::Error(e)) => Err(e.into()),
@@ -60,90 +131,8 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
         }
     }
 
-    fn lfs_call_addr(
-        &mut self,
-        addr: SocketAddr,
-        op: u8,
-        payload: Vec<u8>,
-    ) -> Result<Vec<u8>, FsClientError> {
-        match self.api.yield_op(FsFiberOp::Lfs { addr, op, payload }) {
-            FsFiberOutcome::Lfs(res) => res,
-            _ => Err(FsClientError::UnexpectedReply("expected Lfs outcome")),
-        }
-    }
-
     fn snode_handle(&mut self) -> FiberSnodeHandle<'_, 'b, FsFiberOp, FsFiberOutcome> {
         FiberSnodeHandle::new(self.api, FsFiberOp::Snode, unwrap_snode_outcome)
-    }
-
-    fn cnode_kv_get(&mut self, key: String) -> Result<Option<(String, KvEntry)>, FsClientError> {
-        match self.cnode_call(CnodeOp::KvGet { key })? {
-            CnodeOutcome::KvGet(v) => Ok(v),
-            _ => Err(FsClientError::UnexpectedReply("expected KvGet")),
-        }
-    }
-
-    fn cnode_kv_list_all(&mut self, prefix: &str) -> Result<Vec<(String, KvEntry)>, FsClientError> {
-        let mut all = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            match self.cnode_call(CnodeOp::KvList {
-                prefix: prefix.to_string(),
-                cursor: cursor.clone(),
-                limit: KV_LIST_LIMIT,
-            })? {
-                CnodeOutcome::KvList {
-                    entries,
-                    next_cursor,
-                } => {
-                    all.extend(entries);
-                    if next_cursor.is_empty() {
-                        break;
-                    }
-                    if next_cursor <= cursor {
-                        return Err(FsClientError::Protocol(format!(
-                            "non-monotonic kv_list cursor: prev={cursor:?}, next={next_cursor:?}"
-                        )));
-                    }
-                    cursor = next_cursor;
-                }
-                _ => return Err(FsClientError::UnexpectedReply("expected KvList")),
-            }
-        }
-        Ok(all)
-    }
-
-    fn cnode_lease_get(&mut self, key: String) -> Result<Option<LeaseRecord>, FsClientError> {
-        match self.cnode_call(CnodeOp::LeaseGet { key })? {
-            CnodeOutcome::LeaseGet(v) => Ok(v),
-            _ => Err(FsClientError::UnexpectedReply("expected LeaseGet")),
-        }
-    }
-
-    fn cnode_put_kv(&mut self, key: &str, value: &[u8]) -> Result<(), FsClientError> {
-        match self.cnode_call(CnodeOp::Propose(CnodeCommand::KvTxn {
-            compares: Vec::new(),
-            ops: vec![KvOp::Put {
-                key: key.to_owned(),
-                value: value.to_vec(),
-                lease_key: None,
-            }],
-        }))? {
-            CnodeOutcome::Proposed(_) => Ok(()),
-            _ => Err(FsClientError::UnexpectedReply("expected Proposed")),
-        }
-    }
-
-    fn cnode_delete_kv(&mut self, key: &str) -> Result<(), FsClientError> {
-        match self.cnode_call(CnodeOp::Propose(CnodeCommand::KvTxn {
-            compares: Vec::new(),
-            ops: vec![KvOp::Delete {
-                key: key.to_owned(),
-            }],
-        }))? {
-            CnodeOutcome::Proposed(_) => Ok(()),
-            _ => Err(FsClientError::UnexpectedReply("expected Proposed")),
-        }
     }
 
     /// Refresh the shared `snode` [`cnode::map::ClusterMap`] from `cnode`.
@@ -159,159 +148,42 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
 
     /// Discover registered `lfsnode` servers from `cnode` KV prefix `fs/nodes/`.
     pub fn discover_nodes(&mut self) -> Result<Vec<LfsNodeInfo>, FsClientError> {
-        let entries = self.cnode_kv_list_all(FS_NODES_PREFIX)?;
-        Ok(self.routing.borrow_mut().apply_discovered(entries))
-    }
-
-    fn lookup_shard_owner_id(&mut self, shard_id: FsShardId) -> Option<u64> {
-        let lease_owner = self
-            .cnode_lease_get(lease_key(shard_id))
-            .ok()
-            .flatten()
-            .and_then(|l| l.owner);
-        lease_owner.or_else(|| {
-            self.cnode_kv_get(shard_key(shard_id))
-                .ok()
-                .flatten()
-                .and_then(|(_, e)| {
-                    morze_lfs_proto::disk_codec::decode_shard_record_packed(&e.value).ok()
-                })
-                .and_then(|rec| rec.leader_lfsnode)
-        })
+        self.run_machine(DiscoverNodesMachine::new())
     }
 
     fn call_shard(
         &mut self,
         shard_id: FsShardId,
-        mut req: FsRequest,
+        req: FsRequest,
     ) -> Result<FsResponse, FsClientError> {
-        if self.routing.borrow().nodes.is_empty() {
-            self.discover_nodes()?;
-        }
-        if self.routing.borrow().nodes.is_empty() {
-            return Err(FsClientError::NoNodes);
-        }
-        if req.request_id() == 0 {
-            let (cid, rid) = {
-                let mut r = self.routing.borrow_mut();
-                (r.client_id, r.next_req_id())
-            };
-            req.set_idempotency_key(cid, rid);
-        }
-        let op = req.op();
-        let payload = req.to_capnp();
-
-        let cached_owner = self.routing.borrow().shard_owners.get(&shard_id).copied();
-        if let Some(owner_addr) = cached_owner {
-            match self.lfs_call_addr(owner_addr, op, payload.clone()) {
-                Ok(body) => return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs),
-                Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {
-                    self.routing.borrow_mut().shard_owners.remove(&shard_id);
-                }
-                Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                    self.routing.borrow_mut().shard_owners.remove(&shard_id);
-                    let _ = self.discover_nodes();
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        if let Some(owner_id) = self.lookup_shard_owner_id(shard_id) {
-            let owner_addr = self.routing.borrow().owner_addr(owner_id, shard_id);
-            if let Some(addr) = owner_addr {
-                match self.lfs_call_addr(addr, op, payload.clone()) {
-                    Ok(body) => {
-                        self.routing.borrow_mut().shard_owners.insert(shard_id, addr);
-                        return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                    }
-                    Err(FsClientError::Rpc { code, .. }) if is_failover_rpc_code(code) => {}
-                    Err(FsClientError::Timeout(_)) | Err(FsClientError::Handshake(_)) => {
-                        self.routing.borrow_mut().shard_owners.remove(&shard_id);
-                        let _ = self.discover_nodes();
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        let addrs: Vec<SocketAddr> = self.routing.borrow().nodes.values().copied().collect();
-        let mut last_err = FsClientError::NoNodes;
-        for addr in addrs {
-            match self.lfs_call_addr(addr, op, payload.clone()) {
-                Ok(body) => {
-                    self.routing.borrow_mut().shard_owners.insert(shard_id, addr);
-                    return FsResponse::from_capnp(op, &body).map_err(FsClientError::Fs);
-                }
-                Err(FsClientError::Rpc { code, message }) if is_failover_rpc_code(code) => {
-                    let _ = self.discover_nodes();
-                    if let Some(owner_id) = self.lookup_shard_owner_id(shard_id) {
-                        let owner_addr = self.routing.borrow().owner_addr(owner_id, shard_id);
-                        if let Some(o_addr) = owner_addr {
-                            if o_addr != addr {
-                                match self.lfs_call_addr(o_addr, op, payload.clone()) {
-                                    Ok(body) => {
-                                        self.routing
-                                            .borrow_mut()
-                                            .shard_owners
-                                            .insert(shard_id, o_addr);
-                                        return FsResponse::from_capnp(op, &body)
-                                            .map_err(FsClientError::Fs);
-                                    }
-                                    Err(FsClientError::Rpc { code: rc, .. })
-                                        if is_failover_rpc_code(rc) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        }
-                    }
-                    if matches!(last_err, FsClientError::NoNodes) {
-                        last_err = FsClientError::Rpc { code, message };
-                    }
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        self.run_machine(CallShardMachine::new(shard_id, req))
     }
 
     fn root_meta_pool_id(&mut self) -> Result<PoolId, FsClientError> {
-        let (_, entry) = self
-            .cnode_kv_get(shard_key(ROOT_SHARD_ID))?
-            .ok_or_else(|| FsClientError::Fs("root shard not initialized".to_string()))?;
+        let entry = match self.cnode_call(CnodeOp::KvGet {
+            key: shard_key(ROOT_SHARD_ID),
+        })? {
+            CnodeOutcome::KvGet(v) => v,
+            _ => return Err(FsClientError::UnexpectedReply("expected KvGet")),
+        };
+        let (_, entry) =
+            entry.ok_or_else(|| FsClientError::Fs("root shard not initialized".to_string()))?;
         let rec = morze_lfs_proto::disk_codec::decode_shard_record_packed(&entry.value)
             .map_err(FsClientError::Fs)?;
         Ok(rec.meta_pool_id)
     }
 
-    fn walk_parts(&mut self, parts: &[&str], path: &str) -> Result<(FsShardId, InodeId), FsClientError> {
-        let (mut cur_shard, mut cur_inode) = (ROOT_SHARD_ID, ROOT_INODE_ID);
-        for part in parts {
-            match self.lookup_entry(cur_shard, cur_inode, part)? {
-                Some(DirEntry::Inode(id)) => cur_inode = id,
-                Some(DirEntry::Delegation { child_shard, child_root_inode }) => {
-                    cur_shard = child_shard;
-                    cur_inode = child_root_inode;
-                }
-                None => return Err(FsClientError::NotFound(path.to_string())),
-            }
-        }
-        Ok((cur_shard, cur_inode))
-    }
-
     /// Resolve `path` to `(parent_shard, parent_inode, leaf_name)`.
-    pub fn resolve_parent(&mut self, path: &str) -> Result<(FsShardId, InodeId, String), FsClientError> {
-        let parts = split_path(path)?;
-        if parts.is_empty() {
-            return Err(FsClientError::InvalidPath("root path has no parent".to_string()));
-        }
-        let (shard, inode) = self.walk_parts(&parts[..parts.len() - 1], path)?;
-        Ok((shard, inode, parts[parts.len() - 1].to_string()))
+    pub fn resolve_parent(
+        &mut self,
+        path: &str,
+    ) -> Result<(FsShardId, InodeId, String), FsClientError> {
+        self.run_machine(ResolveParentMachine::new(path))
     }
 
     /// Resolve `path` to `(shard_id, inode_id)`.
     pub fn resolve_path(&mut self, path: &str) -> Result<(FsShardId, InodeId), FsClientError> {
-        let parts = split_path(path)?;
-        self.walk_parts(&parts, path)
+        self.run_machine(ResolvePathMachine::new(path))
     }
 
     /// Look up a single child entry under `(shard_id, parent)`.
@@ -334,8 +206,7 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
 
     /// Look up `path` and return its [`DirEntry`] if present.
     pub fn lookup(&mut self, path: &str) -> Result<Option<DirEntry>, FsClientError> {
-        let parts = split_path(path)?;
-        if parts.is_empty() {
+        if split_path(path)?.is_empty() {
             return Ok(Some(DirEntry::Inode(ROOT_INODE_ID)));
         }
         let (shard_id, parent, name) = self.resolve_parent(path)?;
@@ -412,33 +283,7 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
 
     /// List all entries in `path`, enforcing strictly monotonic pagination cursors.
     pub fn readdir(&mut self, path: &str) -> Result<Vec<(String, DirEntry)>, FsClientError> {
-        let (shard_id, dir) = self.resolve_path(path)?;
-        let mut all = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let req = FsRequest::Readdir {
-                shard_id,
-                dir,
-                cursor: cursor.clone(),
-                limit: READDIR_DEFAULT_LIMIT,
-            };
-            match self.call_shard(shard_id, req)? {
-                FsResponse::Readdir {
-                    entries,
-                    has_more,
-                    next_cursor,
-                } => {
-                    let keep_going = check_readdir_progress(&cursor, has_more, &next_cursor)?;
-                    all.extend(entries);
-                    if !keep_going {
-                        break;
-                    }
-                    cursor = next_cursor;
-                }
-                _ => return Err(FsClientError::UnexpectedReply("expected Readdir")),
-            }
-        }
-        Ok(all)
+        self.run_machine(ReaddirMachine::new(path))
     }
 
     /// Unlink a directory entry and return any orphaned chunk IDs ready for GC.
@@ -491,46 +336,10 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
         };
         match self.call_shard(src_shard, req)? {
             FsResponse::Rename(replaced) => {
-                self.gc_replaced_extents(&replaced)?;
+                let _ = self.run_machine(GcReplacedExtentsMachine::from_extents(&replaced)?)?;
                 Ok(())
             }
             _ => Err(FsClientError::UnexpectedReply("expected Rename")),
-        }
-    }
-
-    fn gc_replaced_extents(&mut self, extents: &[FileExtent]) -> Result<(), FsClientError> {
-        let mut pending = Vec::new();
-        for ext in extents {
-            if ext.len > 0 {
-                let record = PendingGcRecord::new(ext.pool_id, ext.chunk_id, ext.protection.clone());
-                let key = record.kv_key();
-                let bytes = record.to_json_bytes()?;
-                self.cnode_put_kv(&key, &bytes)?;
-                pending.push((key, record));
-            }
-        }
-        let mut first_err: Option<FsClientError> = None;
-        for (key, record) in pending {
-            let prot = fs_prot_to_snode(&record.protection);
-            match self.snode_delete_protected(record.entry.pool_id, record.entry.chunk_id, prot) {
-                Ok(_) => {}
-                Err(ref err) if is_not_found_snode_err(err) => {}
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err.into());
-                    }
-                    continue;
-                }
-            }
-            if let Err(err) = self.cnode_delete_kv(&key) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
         }
     }
 
@@ -661,22 +470,6 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
         }
     }
 
-    fn snode_put_protected(&mut self, pool_id: PoolId, chunk_id: ChunkId, data: Vec<u8>, prot: ProtectionSpec) -> Result<(usize, bool), SnodeClientError> {
-        self.with_snode_retry(|h| h.put_protected(pool_id, chunk_id, data.clone(), prot))
-    }
-
-    fn snode_get_protected(&mut self, pool_id: PoolId, chunk_id: ChunkId, prot: ProtectionSpec) -> Result<Vec<u8>, SnodeClientError> {
-        self.with_snode_retry(|h| h.get_protected(pool_id, chunk_id, prot))
-    }
-
-    fn snode_get_range_protected(&mut self, pool_id: PoolId, chunk_id: ChunkId, offset: u64, len: u32, prot: ProtectionSpec) -> Result<Vec<u8>, SnodeClientError> {
-        self.with_snode_retry(|h| h.get_range_protected(pool_id, chunk_id, offset, len, prot))
-    }
-
-    fn snode_delete_protected(&mut self, pool_id: PoolId, chunk_id: ChunkId, prot: ProtectionSpec) -> Result<usize, SnodeClientError> {
-        self.with_snode_retry(|h| h.delete_protected(pool_id, chunk_id, prot))
-    }
-
     fn ensure_pool_encoding(&mut self, pool_id: PoolId, prot: ProtectionSpec) {
         if !matches!(
             self.api.yield_op(FsFiberOp::HasPoolEncoding { pool_id, prot }),
@@ -688,17 +481,7 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
 
     /// Read all extents of `path` directly from `snode` (`Replicate`, `Ec`, or `UniformLrc`).
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, FsClientError> {
-        let ino = self.stat(path)?;
-        let mut out = vec![0u8; checked_file_alloc_len(ino.meta.size)?];
-        for ext in &ino.extents {
-            if ext.len == 0 {
-                continue;
-            }
-            let prot = fs_prot_to_snode(&ext.protection);
-            let chunk = self.snode_get_protected(ext.pool_id, ext.chunk_id, prot)?;
-            copy_extent_into(&mut out, ext, &chunk, path)?;
-        }
-        Ok(out)
+        self.run_machine(ReadFileMachine::new(path))
     }
 
     /// Read byte range `[offset, offset + len)` from `path` directly from `snode`
@@ -709,34 +492,17 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, FsClientError> {
-        let ino = self.stat(path)?;
-        let (mut out, plan) = plan_range_reads(&ino, offset, len)?;
-        for (ext, chunk_off, req_len_u32, dst_start) in plan {
-            let prot = fs_prot_to_snode(&ext.protection);
-            let slice = self.snode_get_range_protected(
-                ext.pool_id,
-                ext.chunk_id,
-                chunk_off,
-                req_len_u32,
-                prot,
-            )?;
-            let req_len = req_len_u32 as usize;
-            if slice.len() < req_len {
-                return Err(FsClientError::Fs(format!(
-                    "chunk {} too short at offset {chunk_off}: need {req_len}, got {}",
-                    ext.chunk_id,
-                    slice.len()
-                )));
-            }
-            out[dst_start..dst_start + req_len].copy_from_slice(&slice[..req_len]);
-        }
-        Ok(out)
+        self.run_machine(ReadRangeMachine::new(path, offset, len))
     }
 
-    fn resolve_write_target(
-        &mut self,
-        path: &str,
-    ) -> Result<(FsShardId, InodeId, Inode, PoolId, ProtectionSpec), FsClientError> {
+    /// Write `data` to `path` as a sealed chunk under the directory's resolved
+    /// protection (`Replicate`, `Ec`, or `UniformLrc`), replacing existing extents.
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
+        self.run_machine(WriteFileMachine::new(path, data.to_vec()))
+    }
+
+    /// Append `data` to `path` as a new sealed extent (`Replicate`, `Ec`, or `UniformLrc`).
+    pub fn append_extent(&mut self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
         let (shard_id, inode) = self.resolve_path(path)?;
         let cur = match self.call_shard(shard_id, FsRequest::Stat { shard_id, inode })? {
             FsResponse::Stat(ino) => ino,
@@ -757,86 +523,6 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
             None => self.root_meta_pool_id()?,
         };
         let prot = fs_prot_to_snode(&resolved.default_protection);
-        Ok((shard_id, inode, cur, pool_id, prot))
-    }
-
-    /// Write `data` to `path` as a sealed chunk under the directory's resolved
-    /// protection (`Replicate`, `Ec`, or `UniformLrc`), replacing existing extents.
-    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
-        let (shard_id, inode, cur, pool_id, prot) = self.resolve_write_target(path)?;
-        let chunk_id = self.routing.borrow_mut().next_chunk_id(&prot);
-        let new_extents = if !data.is_empty() {
-            self.ensure_pool_encoding(pool_id, prot);
-            self.snode_put_protected(pool_id, chunk_id, data.to_vec(), prot)?;
-            vec![FileExtent {
-                file_offset: 0,
-                len: data.len() as u64,
-                pool_id,
-                chunk_id,
-                chunk_offset: 0,
-                protection: snode_prot_to_fs(&prot),
-                sealed: true,
-                shared: false,
-            }]
-        } else {
-            Vec::new()
-        };
-        if cur.extents.is_empty() {
-            if let Some(ext) = new_extents.into_iter().next() {
-                let req = FsRequest::CommitRollingAppend {
-                    shard_id,
-                    inode,
-                    extent: ext,
-                    mtime_ms: now_ms(),
-                    client_id: 0,
-                    request_id: 0,
-                };
-                match self.call_shard(shard_id, req) {
-                    Ok(FsResponse::CommitRollingAppend) => {}
-                    Ok(_) => {
-                        let _ = self.snode_delete_protected(pool_id, chunk_id, prot);
-                        return Err(FsClientError::UnexpectedReply("expected CommitRollingAppend"));
-                    }
-                    Err(e) => {
-                        if is_definitive_reject(&e) {
-                            let _ = self.snode_delete_protected(pool_id, chunk_id, prot);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-        } else {
-            let req = FsRequest::ReplaceExtents {
-                shard_id,
-                inode,
-                expected_extents_len: cur.extents.len(),
-                new_extents,
-                now_ms: now_ms(),
-                client_id: 0,
-                request_id: 0,
-            };
-            match self.call_shard(shard_id, req) {
-                Ok(FsResponse::ReplaceExtents(old)) => self.gc_replaced_extents(&old)?,
-                Ok(_) => {
-                    if !data.is_empty() {
-                        let _ = self.snode_delete_protected(pool_id, chunk_id, prot);
-                    }
-                    return Err(FsClientError::UnexpectedReply("expected ReplaceExtents"));
-                }
-                Err(e) => {
-                    if !data.is_empty() && is_definitive_reject(&e) {
-                        let _ = self.snode_delete_protected(pool_id, chunk_id, prot);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(data.len() as u64)
-    }
-
-    /// Append `data` to `path` as a new sealed extent (`Replicate`, `Ec`, or `UniformLrc`).
-    pub fn append_extent(&mut self, path: &str, data: &[u8]) -> Result<u64, FsClientError> {
-        let (shard_id, inode, cur, pool_id, prot) = self.resolve_write_target(path)?;
         let chunk_id = self.routing.borrow_mut().next_chunk_id(&prot);
         if !data.is_empty() {
             match prot {
@@ -847,7 +533,9 @@ impl<'a, 'b> FiberFsClient<'a, 'b> {
                 }
                 ProtectionSpec::Ec { .. } | ProtectionSpec::UniformLrc { .. } => {
                     self.ensure_pool_encoding(pool_id, prot);
-                    self.snode_put_protected(pool_id, chunk_id, data.to_vec(), prot)?;
+                    self.with_snode_retry(|h| {
+                        h.put_protected(pool_id, chunk_id, data.to_vec(), prot)
+                    })?;
                 }
             }
         }

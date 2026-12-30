@@ -7,7 +7,8 @@ pub use morze_lfs_proto::{PendingGcEntry, PENDING_GC_PREFIX};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{fs_prot_to_snode, is_not_found_snode_err, now_ms, split_path, FsClient, FsClientError};
+use crate::fs_machine::GcReplacedExtentsMachine;
+use crate::{now_ms, split_path, FsClient, FsClientError};
 
 /// Durable tombstone stored under `fs/pending_gc/{pool_id}/{chunk_id:032x}`.
 ///
@@ -147,16 +148,6 @@ impl FsClient {
         Ok(())
     }
 
-    pub(crate) fn delete_kv(&mut self, key: &str) -> Result<(), FsClientError> {
-        self.cnode.propose(&CnodeCommand::KvTxn {
-            compares: Vec::new(),
-            ops: vec![KvOp::Delete {
-                key: key.to_owned(),
-            }],
-        })?;
-        Ok(())
-    }
-
     /// Unlink a file and delete its non-empty orphaned data chunk extents from `snode`.
     ///
     /// Persists pending chunk GC tombstones under `fs/pending_gc/{pool_id}/{chunk_id:032x}`
@@ -171,26 +162,15 @@ impl FsClient {
             if ext.len > 0 && unlinked_chunks.contains(&ext.chunk_id) {
                 let record = PendingGcRecord::new(ext.pool_id, ext.chunk_id, ext.protection.clone());
                 let key = record.kv_key();
-                let bytes = record.to_json_bytes()?;
-                self.put_kv(&key, &bytes)?;
                 pending.push((key, record));
             }
         }
-        self.drain_pending_records(pending)
+        self.run_machine(GcReplacedExtentsMachine::from_records(pending, true))
     }
 
     pub(crate) fn gc_replaced_extents(&mut self, extents: &[FileExtent]) -> Result<(), FsClientError> {
-        let mut pending = Vec::new();
-        for ext in extents {
-            if ext.len > 0 {
-                let record = PendingGcRecord::new(ext.pool_id, ext.chunk_id, ext.protection.clone());
-                let key = record.kv_key();
-                let bytes = record.to_json_bytes()?;
-                self.put_kv(&key, &bytes)?;
-                pending.push((key, record));
-            }
-        }
-        let _ = self.drain_pending_records(pending)?;
+        let machine = GcReplacedExtentsMachine::from_extents(extents)?;
+        let _ = self.run_machine(machine)?;
         Ok(())
     }
 
@@ -209,42 +189,7 @@ impl FsClient {
             };
             pending.push((key, record));
         }
-        self.drain_pending_records(pending)
-    }
-
-    fn drain_pending_records(
-        &mut self,
-        pending: Vec<(String, PendingGcRecord)>,
-    ) -> Result<usize, FsClientError> {
-        let mut deleted = 0usize;
-        let mut first_err: Option<FsClientError> = None;
-        for (key, record) in pending {
-            let prot = fs_prot_to_snode(&record.protection);
-            match self
-                .snode
-                .delete_protected(record.entry.pool_id, record.entry.chunk_id, &prot)
-            {
-                Ok(_) => {}
-                Err(ref err) if is_not_found_snode_err(err) => {}
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err.into());
-                    }
-                    continue;
-                }
-            }
-            if let Err(err) = self.delete_kv(&key) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                continue;
-            }
-            deleted += 1;
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(deleted),
-        }
+        self.run_machine(GcReplacedExtentsMachine::from_records(pending, false))
     }
 }
 

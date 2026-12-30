@@ -747,14 +747,12 @@ impl FsClient {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, FsClientError> {
-        let handle = self.open_read(path)?;
-        handle.read_at(self, offset, len)
+        self.run_machine(crate::fs_machine::ReadRangeMachine::new(path, offset, len))
     }
 
     /// Read all extents of a file directly from `snode`.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, FsClientError> {
-        let ino = self.stat(path)?;
-        self.read_inode_bytes(path, &ino)
+        self.run_machine(crate::fs_machine::ReadFileMachine::new(path))
     }
 
     fn read_inode_bytes(&mut self, path: &str, ino: &Inode) -> Result<Vec<u8>, FsClientError> {
