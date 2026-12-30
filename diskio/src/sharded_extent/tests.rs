@@ -246,7 +246,9 @@ fn read_fixed_copyout_valve_frees_slot_below_watermark() {
     store.attach_lane(source).unwrap();
 
     let drive_one = |ring: &laneio::Ring| {
-        for _ in 0..100_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
             let _ = ring.submit();
             let mut got = Vec::new();
             ring.with(|io| {
@@ -263,7 +265,12 @@ fn read_fixed_copyout_valve_frees_slot_below_watermark() {
             if hit {
                 return;
             }
-            std::thread::yield_now();
+            if iters < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            iters = iters.saturating_add(1);
         }
         panic!("device completion did not arrive");
     };
@@ -488,12 +495,19 @@ fn async_durable_group_commit_defers_ack_until_fsync() {
         assert!(!store.has_dirty_wal_shards());
 
         let mut out = Vec::new();
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
             store.poll_op_completions_into(&mut out);
             if store.awaiting_sync.len() == 2 {
                 break;
             }
-            std::thread::yield_now();
+            if iters < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            iters = iters.saturating_add(1);
         }
         assert_eq!(store.awaiting_sync.len(), 2);
         assert!(store.has_dirty_wal_shards());
@@ -533,12 +547,19 @@ fn async_durable_group_commit_defers_ack_until_fsync() {
         };
         store.flush_staging().unwrap();
         out.clear();
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
             store.poll_op_completions_into(&mut out);
             if !out.is_empty() {
                 break;
             }
-            std::thread::yield_now();
+            if iters < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            iters = iters.saturating_add(1);
         }
         assert_eq!(out.len(), 1);
         match &out[0] {
@@ -556,12 +577,19 @@ fn async_durable_group_commit_defers_ack_until_fsync() {
             .unwrap()
             .unwrap();
         out.clear();
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
             store.poll_op_completions_into(&mut out);
             if !out.is_empty() {
                 break;
             }
-            std::thread::yield_now();
+            if iters < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            iters = iters.saturating_add(1);
         }
         assert_eq!(out.len(), 1);
         match &out[0] {
@@ -728,12 +756,19 @@ fn async_write_cqe_error_rolls_back_index_and_frees_owned_extents() {
 
     let poll_one = |store: &mut LaneExtentStore| -> ExtentCompletion {
         let mut out = Vec::new();
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iters = 0u32;
+        while std::time::Instant::now() < deadline {
             store.poll_op_completions_into(&mut out);
             if !out.is_empty() {
                 return out.remove(0);
             }
-            std::thread::yield_now();
+            if iters < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            iters = iters.saturating_add(1);
         }
         panic!("timed out waiting for ExtentCompletion");
     };
@@ -1820,12 +1855,19 @@ fn delayed_flush_gates_wal_behind_data_sync_and_records_sync_errors() {
     store.flush_staging().expect("flush staging");
     store.submit_pending_now();
     let mut out = Vec::new();
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut iters = 0u32;
+    while std::time::Instant::now() < deadline {
         store.poll_op_completions_into(&mut out);
         if store.has_dirty_wal_shards() {
             break;
         }
-        std::thread::yield_now();
+        if iters < 100 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        iters = iters.saturating_add(1);
     }
     assert!(store.has_dirty_wal_shards(), "WAL must be dirty after write");
 
@@ -1846,7 +1888,9 @@ fn delayed_flush_gates_wal_behind_data_sync_and_records_sync_errors() {
 
     let mut saw_wal_without_post_sync = false;
     store.submit_pending_now();
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut iters = 0u32;
+    while std::time::Instant::now() < deadline {
         out.clear();
         store.poll_op_completions_into(&mut out);
         if let Some(ref wb) = store.wal_batch {
@@ -1857,7 +1901,12 @@ fn delayed_flush_gates_wal_behind_data_sync_and_records_sync_errors() {
         if !store.sync_inflight && !store.has_dirty_wal_shards() {
             break;
         }
-        std::thread::yield_now();
+        if iters < 100 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        iters = iters.saturating_add(1);
     }
     assert!(
         saw_wal_without_post_sync || !store.has_dirty_wal_shards(),

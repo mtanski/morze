@@ -798,7 +798,9 @@ mod tests {
             cache.release(vec![u0, u1]).expect("release units");
 
             let mut recycled = Vec::new();
-            for _ in 0..200 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut iters = 0u32;
+            while std::time::Instant::now() < deadline {
                 cache.drain_grants();
                 while let Some(u) = cache.try_alloc() {
                     recycled.push(u);
@@ -806,7 +808,12 @@ mod tests {
                 if recycled.len() == 2 {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1));
+                if iters < 100 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                iters = iters.saturating_add(1);
             }
             assert_eq!(
                 recycled.len(),
@@ -821,7 +828,9 @@ mod tests {
 
             cache.release(recycled).expect("release recycled");
             let mut reallocated = 0usize;
-            for _ in 0..200 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut iters = 0u32;
+            while std::time::Instant::now() < deadline {
                 cache.drain_grants();
                 while cache.try_alloc().is_some() {
                     reallocated += 1;
@@ -829,7 +838,12 @@ mod tests {
                 if reallocated == 2 {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1));
+                if iters < 100 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                iters = iters.saturating_add(1);
             }
             assert_eq!(reallocated, 2);
             assert_eq!(

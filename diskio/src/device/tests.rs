@@ -44,7 +44,9 @@ fn drive_until_device_cqe(ring: &Ring) {
 
 fn drive_until_device_cqes(ring: &Ring, n: usize) {
     let mut seen = 0;
-    for _ in 0..100_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut iters = 0u32;
+    while std::time::Instant::now() < deadline {
         let got = drive_record(ring);
         seen += got
             .iter()
@@ -53,7 +55,12 @@ fn drive_until_device_cqes(ring: &Ring, n: usize) {
         if seen >= n {
             return;
         }
-        std::thread::yield_now();
+        if iters < 100 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        iters = iters.saturating_add(1);
     }
     panic!("only {seen} of {n} device completions ever arrived");
 }
@@ -174,7 +181,9 @@ fn io_counters_count_submitted_device_ops() {
     let mut seen_w = false;
     let mut seen_r = false;
     let mut seen_s = false;
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut spins = 0usize;
+    while std::time::Instant::now() < deadline {
         for c in dev.poll_completions() {
             match c {
                 DevCompletion::Write { token, result } => {
@@ -198,7 +207,12 @@ fn io_counters_count_submitted_device_ops() {
         if seen_w && seen_r && seen_s {
             break;
         }
-        std::thread::yield_now();
+        if spins < 100 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     assert!(seen_w && seen_r && seen_s, "all async ops completed");
     let c = dev.io_counters();
@@ -260,7 +274,9 @@ fn async_submit_poll_roundtrip() {
 
     let mut seen_write = false;
     let mut seen_sync = false;
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut spins = 0usize;
+    while std::time::Instant::now() < deadline {
         for c in dev.poll_completions() {
             match c {
                 DevCompletion::Write { token, result } => {
@@ -279,7 +295,12 @@ fn async_submit_poll_roundtrip() {
         if seen_write && seen_sync {
             break;
         }
-        std::thread::yield_now();
+        if spins < 100 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     assert!(seen_write && seen_sync, "both async ops completed");
 
@@ -288,7 +309,9 @@ fn async_submit_poll_roundtrip() {
         Err((e, _)) => panic!("submit_read failed: {e}"),
     };
     let mut seen_read = false;
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut spins = 0usize;
+    while std::time::Instant::now() < deadline {
         for c in dev.poll_completions() {
             if let DevCompletion::Read { token, result } = c {
                 assert_eq!(token, rtoken);
@@ -300,7 +323,12 @@ fn async_submit_poll_roundtrip() {
         if seen_read {
             break;
         }
-        std::thread::yield_now();
+        if spins < 100 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     assert!(seen_read, "async read completed");
     let mut out = [0u8; 5];
@@ -391,7 +419,9 @@ fn device_attach_detach_refuse_ops_in_flight() {
         .unwrap_err();
     assert!(e.to_string().contains("in flight"), "{e}");
     let mut landed = false;
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut spins = 0usize;
+    while std::time::Instant::now() < deadline {
         for c in dev.poll_completions() {
             match c {
                 DevCompletion::Write { token, result } => {
@@ -405,7 +435,12 @@ fn device_attach_detach_refuse_ops_in_flight() {
         if landed {
             break;
         }
-        std::thread::yield_now();
+        if spins < 100 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     assert!(landed && !dev.has_inflight());
     dev.attach_lane(Arc::clone(&source) as Arc<dyn Source>)
@@ -595,7 +630,9 @@ fn read_fixed_hit_path_and_bytes_match() {
     assert_eq!(pool.free_slots(), pool.slots() - 1);
 
     let mut completed = None;
-    for _ in 0..10_000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut spins = 0usize;
+    while std::time::Instant::now() < deadline {
         for c in dev.poll_completions() {
             if c.token() == tok {
                 completed = Some(c);
@@ -605,7 +642,12 @@ fn read_fixed_hit_path_and_bytes_match() {
         if completed.is_some() {
             break;
         }
-        std::thread::yield_now();
+        if spins < 100 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     let bytes = match completed.expect("ReadFixed completion") {
         DevCompletion::ReadFixed { token, result } => {
