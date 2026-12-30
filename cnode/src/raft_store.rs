@@ -124,10 +124,12 @@ impl RedbRaftStorage {
                         .map_err(store_err)?;
                 }
 
-                last_index = entries.last().unwrap().index;
-                meta_tbl
-                    .insert(KEY_LAST_INDEX, last_index.to_le_bytes().as_slice())
-                    .map_err(store_err)?;
+                if let Some(last) = entries.last() {
+                    last_index = last.index;
+                    meta_tbl
+                        .insert(KEY_LAST_INDEX, last_index.to_le_bytes().as_slice())
+                        .map_err(store_err)?;
+                }
             }
 
             if let Some(hs) = hs {
@@ -293,7 +295,10 @@ impl RedbRaftStorage {
         if bytes.len() < 4 {
             return Err(store_err_msg("corrupt peers in raft_meta"));
         }
-        let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let count_bytes: [u8; 4] = bytes[0..4]
+            .try_into()
+            .map_err(|_| store_err_msg("corrupt peers header in raft_meta"))?;
+        let count = u32::from_le_bytes(count_bytes) as usize;
         if count > (bytes.len() - 4) / 12 {
             return Err(store_err_msg("peers count exceeds buffer size in raft_meta"));
         }
@@ -303,9 +308,15 @@ impl RedbRaftStorage {
             if pos + 12 > bytes.len() {
                 return Err(store_err_msg("truncated peers entry in raft_meta"));
             }
-            let id = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+            let id_bytes: [u8; 8] = bytes[pos..pos + 8]
+                .try_into()
+                .map_err(|_| store_err_msg("truncated peer id in raft_meta"))?;
+            let id = u64::from_le_bytes(id_bytes);
             pos += 8;
-            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let len_bytes: [u8; 4] = bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| store_err_msg("truncated peer addr len in raft_meta"))?;
+            let len = u32::from_le_bytes(len_bytes) as usize;
             pos += 4;
             if pos + len > bytes.len() {
                 return Err(store_err_msg("truncated peer addr in raft_meta"));

@@ -1278,3 +1278,100 @@ fn three_node_cluster_with_raft_token_and_per_peer_secrets_elects_replicates_and
         h.join();
     }
 }
+
+#[test]
+fn flap_damping_grace_window_marks_devices_out_only_after_expiry() {
+    let dir = TempDir::new().unwrap();
+    let anchor = Anchor {
+        cluster_uuid: 0xF1AF_0001,
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: "127.0.0.1:0".to_string(),
+            raft_secret: None,
+        }],
+        auth_token: None,
+        raft_token: None,
+    };
+    let mut cfg = CnodeConfig::new(
+        1,
+        anchor,
+        dir.path().join("cnode.redb"),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    cfg.down_out_grace_ms = 250;
+    let mut srv = CnodeServer::new(cfg).expect("create CnodeServer");
+    let now_ms = super::unix_now_ms();
+    let dev = DeviceRecord {
+        device_id: 10,
+        udp_port: 9010,
+        caps: DriveCaps {
+            device_class: DeviceClass::Nvme,
+            alloc_unit_bytes: 4096,
+            lanes: 1,
+        },
+        shard_count: 1,
+        capacity_bytes: 1_000_000,
+        used_bytes: 0,
+        state: DeviceState::In,
+        rdma: None,
+    };
+
+    // Node 1 goes Down before grace expires and recovers via heartbeat -> device stays In.
+    srv.state
+        .apply(CnodeCommand::RegisterNode {
+            node_id: 1,
+            addr: "127.0.0.1:9001".to_string(),
+            failure_domain: FailureDomain::default(),
+            devices: vec![dev.clone()],
+            lease_until_ms: now_ms + 100,
+        })
+        .unwrap();
+    srv.state
+        .apply(CnodeCommand::ExpireLeases {
+            now_ms: now_ms + 100,
+            down_out_grace_ms: srv.down_out_grace_ms,
+        })
+        .unwrap();
+    assert_eq!(srv.state.map.nodes[&1].state, crate::map::NodeState::Down);
+    assert_eq!(srv.state.map.nodes[&1].down_since_ms, Some(now_ms + 100));
+    assert_eq!(srv.state.map.nodes[&1].devices[&10].state, DeviceState::In);
+
+    srv.state
+        .apply(CnodeCommand::Heartbeat {
+            node_id: 1,
+            lease_until_ms: now_ms + 10_000,
+            device_used: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(srv.state.map.nodes[&1].state, crate::map::NodeState::Up);
+    assert_eq!(srv.state.map.nodes[&1].down_since_ms, None);
+    assert_eq!(srv.state.map.nodes[&1].devices[&10].state, DeviceState::In);
+
+    // Node 2 stays Down past down_out_grace_ms -> device transitions In -> Out.
+    srv.state
+        .apply(CnodeCommand::RegisterNode {
+            node_id: 2,
+            addr: "127.0.0.1:9002".to_string(),
+            failure_domain: FailureDomain::default(),
+            devices: vec![DeviceRecord {
+                device_id: 20,
+                ..dev
+            }],
+            lease_until_ms: now_ms + 100,
+        })
+        .unwrap();
+    srv.state
+        .apply(CnodeCommand::ExpireLeases {
+            now_ms: now_ms + 100,
+            down_out_grace_ms: srv.down_out_grace_ms,
+        })
+        .unwrap();
+    assert_eq!(srv.state.map.nodes[&2].devices[&20].state, DeviceState::In);
+    srv.state
+        .apply(CnodeCommand::ExpireLeases {
+            now_ms: now_ms + 100 + srv.down_out_grace_ms,
+            down_out_grace_ms: srv.down_out_grace_ms,
+        })
+        .unwrap();
+    assert_eq!(srv.state.map.nodes[&2].devices[&20].state, DeviceState::Out);
+}

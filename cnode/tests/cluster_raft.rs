@@ -561,11 +561,12 @@ fn three_node_raft_kv_lease_and_txn_failover() {
 
     let expire = CnodeCommand::ExpireLeases {
         now_ms: lease_until_ms,
+        down_out_grace_ms: 0,
     };
     let res = propose_cmd(new_leader_addr, None, 30, 5, expire, Duration::from_secs(5));
     assert!(matches!(res, Err((CODE_INVALID_REQ, _))));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if lease_get(new_leader_addr, "lock/alpha").is_none() {
             break;

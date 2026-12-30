@@ -10,7 +10,7 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -28,7 +28,7 @@ use shinkansen::rpc::dispatch::{Event, HandlerOutcome, Reply};
 use shinkansen::transport::Budget;
 use slog::{o, Logger};
 
-use crate::map::{CnodeCommand, MapDelta, NodeState};
+use crate::map::{CnodeCommand, DeviceState, MapDelta, NodeState};
 use crate::raft_store::RedbRaftStorage;
 use crate::state::{CnodeState, ProposeEnvelope};
 use crate::wire::{
@@ -46,6 +46,8 @@ pub(super) const CLIENT_FRAME_SIZE: usize = 65_507;
 pub(super) const RPC_TIMEOUT_MS: u64 = 5_000;
 pub(super) const SNAPSHOT_INTERVAL: u64 = 2048;
 pub(super) const MAX_LEASE_MS: u64 = 60_000;
+/// Default grace window before a `Down` node's `In` devices are marked `Out` (5 minutes).
+pub const DEFAULT_DOWN_OUT_GRACE_MS: u64 = 300_000;
 pub(super) const MAX_OUTBOUND_QUEUE_PER_PEER: usize = 256;
 pub(super) const PROPOSAL_CTX_LEN: usize = 24;
 pub(super) const MAX_MAP_DELTAS: usize = 256;
@@ -183,6 +185,9 @@ pub struct CnodeConfig {
     pub election_tick: usize,
     /// Raft heartbeat tick count (each tick is 50 ms). Default: 3 (150 ms).
     pub heartbeat_tick: usize,
+    /// Grace window in ms before a `Down` node's `In` devices are automatically
+    /// marked `Out`. `0` disables automatic `Down -> Out`.
+    pub down_out_grace_ms: u64,
     /// Optional Prometheus registry for Raft drop/error counters.
     pub metrics: Option<Arc<MetricsRegistry>>,
     /// Optional structured logger for Raft/RPC diagnostics.
@@ -200,6 +205,7 @@ impl CnodeConfig {
             auth_token,
             election_tick: 10,
             heartbeat_tick: 3,
+            down_out_grace_ms: DEFAULT_DOWN_OUT_GRACE_MS,
             metrics: None,
             logger: None,
         }
@@ -271,6 +277,7 @@ pub struct CnodeServer {
     pub(super) next_proposal_id: u64,
     pub(super) applied_index: u64,
     pub(super) last_snapshot_index: u64,
+    pub(super) down_out_grace_ms: u64,
     pub(super) fatal_err: Option<String>,
     pub(super) counters: Arc<CnodeCounters>,
     pub(super) logger: Option<LaneLogger>,
@@ -462,6 +469,7 @@ impl CnodeServer {
             next_proposal_id: 1,
             applied_index: initial_applied,
             last_snapshot_index: initial_applied,
+            down_out_grace_ms: config.down_out_grace_ms,
             fatal_err: None,
             counters,
             logger: config.logger,
@@ -563,16 +571,26 @@ impl CnodeServer {
                 .nodes
                 .values()
                 .any(|n| n.state == NodeState::Up && n.lease_until_ms <= now_ms);
+            let has_grace_expired_device = self.down_out_grace_ms > 0
+                && self.state.map.nodes.values().any(|n| {
+                    n.state == NodeState::Down
+                        && n.down_since_ms
+                            .is_some_and(|ds| now_ms.saturating_sub(ds) >= self.down_out_grace_ms)
+                        && n.devices.values().any(|d| d.state == DeviceState::In)
+                });
             let has_expired_kv_lease = self
                 .state
                 .leases
                 .values()
                 .any(|l| l.owner.is_some() && l.lease_until_ms <= now_ms);
-            if has_expired_node || has_expired_kv_lease {
+            if has_expired_node || has_grace_expired_device || has_expired_kv_lease {
                 let env = ProposeEnvelope {
                     client_id: 0,
                     proposal_seq: 0,
-                    command: CnodeCommand::ExpireLeases { now_ms },
+                    command: CnodeCommand::ExpireLeases {
+                        now_ms,
+                        down_out_grace_ms: self.down_out_grace_ms,
+                    },
                 };
                 let data = env.to_capnp_packed();
                 let _ = self.raw_node.propose(Vec::new(), data);
@@ -659,10 +677,14 @@ impl CnodeServer {
 
 pub(super) fn peer_client_bind_addr(target: SocketAddr) -> SocketAddr {
     match target {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
-        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-        SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0".parse().unwrap(),
-        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        }
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+        }
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     }
 }
 

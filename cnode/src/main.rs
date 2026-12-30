@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use cnode::node::{CnodeConfig, CnodeServer, CNODE_COUNTER_DEFS};
+use cnode::node::{CnodeConfig, CnodeServer, CNODE_COUNTER_DEFS, DEFAULT_DOWN_OUT_GRACE_MS};
 use cnode::wire::{Anchor, AnchorPeer};
 use morze_logging::{LogFormat, LogLevel, LogOutput, LoggerConfig, LoggerSystem, TAG_LIFECYCLE};
 use morze_metrics::{
@@ -102,6 +102,9 @@ enum Command {
         /// Optional log file path (defaults to stderr).
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Grace window in ms before a `Down` node's `In` devices are marked `Out` (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_DOWN_OUT_GRACE_MS)]
+        down_out_grace_ms: u64,
     },
 }
 
@@ -165,6 +168,7 @@ struct ServeArgs {
     http_tls_client_ca: Option<PathBuf>,
     log_level: String,
     log_file: Option<PathBuf>,
+    down_out_grace_ms: u64,
 }
 
 fn validate_serve_auth(
@@ -236,8 +240,12 @@ fn serve(args: ServeArgs) -> Result<(), String> {
     })
     .map_err(|e| format!("failed to start logger: {e}"))?;
     let logger = Arc::new(logger_sys);
-    let mut lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
-    let raft_log = lane_loggers.pop().expect("raft logger present");
+    let mut lifecycle_log = lane_loggers
+        .pop()
+        .ok_or_else(|| "logger started without lifecycle logger".to_string())?;
+    let raft_log = lane_loggers
+        .pop()
+        .ok_or_else(|| "logger started without raft logger".to_string())?;
 
     let registry = Arc::new(MetricsRegistry::new(
         "cnode",
@@ -292,6 +300,7 @@ fn serve(args: ServeArgs) -> Result<(), String> {
 
     let mut cfg = CnodeConfig::new(args.id, anchor, args.data, args.bind);
     cfg.auth_token = auth_token;
+    cfg.down_out_grace_ms = args.down_out_grace_ms;
     cfg.metrics = Some(Arc::clone(&registry));
     cfg.logger = Some(raft_log);
     let mut srv = match CnodeServer::new(cfg) {
@@ -492,6 +501,7 @@ fn main() -> ExitCode {
             http_tls_client_ca,
             log_level,
             log_file,
+            down_out_grace_ms,
         } => match serve(ServeArgs {
             id,
             anchor_path: anchor,
@@ -506,6 +516,7 @@ fn main() -> ExitCode {
             http_tls_client_ca,
             log_level,
             log_file,
+            down_out_grace_ms,
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
