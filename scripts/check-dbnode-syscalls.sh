@@ -261,6 +261,35 @@ for line in lines:
             print(f"ERROR: strace error detected: {line.strip()}", file=sys.stderr)
             sys.exit(1)
 
+# Reassemble per-TID `<unfinished ...>` / `<... <syscall> resumed>` lines so
+# multi-threaded strace interleaving does not break single-line matchers.
+unfinished_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+(.*?)\s*<unfinished \.\.\.>\s*$')
+resumed_re = re.compile(r'^(\d+)\s+(\d+\.\d+)\s+<\.\.\.\s+\S+\s+resumed>(.*)$')
+pending = {}
+assembled = []
+for line in lines:
+    um = unfinished_re.match(line)
+    if um:
+        tid, ts_str, prefix = um.group(1), um.group(2), um.group(3)
+        if tid in pending:
+            prev_ts, prev_prefix = pending.pop(tid)
+            assembled.append(f"{tid} {prev_ts} {prev_prefix} <unfinished ...>\n")
+        pending[tid] = (ts_str, prefix)
+        continue
+    rm = resumed_re.match(line)
+    if rm:
+        tid, rest = rm.group(1), rm.group(3)
+        if tid in pending:
+            orig_ts, prefix = pending.pop(tid)
+            assembled.append(f"{tid} {orig_ts} {prefix}{rest}\n")
+        else:
+            assembled.append(line)
+        continue
+    assembled.append(line)
+for tid, (orig_ts, prefix) in pending.items():
+    assembled.append(f"{tid} {orig_ts} {prefix} <unfinished ...>\n")
+lines = assembled
+
 prctl_re = re.compile(r'^(\d+)\s+\d+\.\d+\s+prctl\(PR_SET_NAME,\s*"(dbnode-lane-[^"]*)"')
 banned = (
     "pread64|pwrite64|preadv|pwritev|preadv2|pwritev2|"
