@@ -141,6 +141,33 @@ pub(crate) fn sync_table_bindings(db: &LaneDbHandle, catalog: &mut Catalog) -> R
     Ok(())
 }
 
+/// Register per-CF [`morzedb_turso_lsm::SqliteRecordCodec`] instances on `lsm`
+/// from an authoritative shard [`Catalog`] (used by off-lane compaction).
+pub(crate) fn register_codecs_from_catalog(
+    lsm: &mut morze_lsm::LsmEngine,
+    catalog: &Catalog,
+) {
+    let mut by_cf: BTreeMap<u32, Vec<TableBinding>> = BTreeMap::new();
+    for group in catalog.groups() {
+        for meta in group.tables.values() {
+            if !meta.strict_col_types.is_empty() {
+                let has_rowid = !meta.normalized_ddl.to_ascii_uppercase().contains("WITHOUT ROWID");
+                by_cf
+                    .entry(meta.cf_id)
+                    .or_default()
+                    .push(meta.to_binding(&[], has_rowid));
+            }
+        }
+    }
+    for (cf_id, bindings) in by_cf {
+        if let Some(codec) =
+            morzedb_turso_lsm::SqliteRecordCodec::from_bindings(cf_id, bindings.iter())
+        {
+            lsm.register_cf_row_codec(cf_id, Arc::new(codec));
+        }
+    }
+}
+
 fn restore_sqlite_schema(
     db: &LaneDbHandle,
     wal_sink: &LaneWalSink,

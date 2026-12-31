@@ -11,7 +11,7 @@ and `shinkansen` (unified UDP RPC transport).
 | --- | --- |
 | [architecture.md](architecture.md) | Layer stack, lane reactor, `LaneLfsBridge`, multi-lane DDL, `reflink` shard splits, and failover |
 | [sql.md](sql.md) | Morze SQL extensions, restrictions relative to SQLite, and protocol, query, and storage limits |
-| [storage-format.md](storage-format.md) | `MZST` v2 SSTables, `MDBC` v2 WAL frames, LFS directory layout, manifests, `ShardZero`, and deferred garbage collection |
+| [storage-format.md](storage-format.md) | `MZST` v3 SSTables, `MDBC` v2 WAL frames, LFS directory layout, manifests, `ShardZero`, and deferred garbage collection |
 | [client-and-cli.md](client-and-cli.md) | Rust clients (`MorzeDbClient`, `FiberDbReactor`, `TokioDbClient`), `morzedb-cli`, and `morzedb-bench` |
 | [operations.md](operations.md) | `dbnode` command-line reference, fail-closed authentication, failover tuning, compaction, WAL trimming, metrics, and syscall verification |
 | `dbnode.example.toml` | Validated example TOML configuration file for `dbnode` |

@@ -1,21 +1,53 @@
 //! Merged overlay + `morze-lsm` cursor, point lookup, batch scan, and
 //! O(1) table-clear helpers.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 
+use morze_lsm::{CursorEntryRef, CursorStepRef};
 use turso_core::{LimboError, Result};
 
 use super::EngineState;
-use crate::async_io::AsyncSstIo;
-use crate::overlay::OverlayEntry;
+use crate::async_io::{AsyncSstIo, SstReadKind};
+use crate::overlay::{OverlayEntry, TxnOverlay};
 use crate::store::{
     drive_cursor_batch_backward_with_scratch, drive_cursor_batch_forward_with_scratch,
-    drive_cursor_op, drive_get_cf, step_cursor_op_async, step_get_cf_async, AsyncStep,
-    SstChunkStore,
+    drive_get_cf, record_seen_block, record_seen_meta, step_cursor_op_async, step_get_cf_async,
+    AsyncStep, SstChunkStore,
 };
 
 const COUNT_BATCH_SIZE: usize = 64;
+
+#[inline]
+fn is_masked_in_lsm_parts(
+    overlay: &TxnOverlay,
+    cleared_prefixes: &BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>>,
+    cf_id: u32,
+    key: &[u8],
+) -> bool {
+    if overlay.is_key_prefix_cleared(cf_id, key) {
+        return true;
+    }
+    if let Some(cf_cleared) = cleared_prefixes.get(&cf_id) {
+        for (prefix, live) in cf_cleared {
+            if key.starts_with(prefix.as_slice()) && !live.contains(key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn should_skip_lsm_key_parts(
+    overlay: &TxnOverlay,
+    cleared_prefixes: &BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>>,
+    cf_id: u32,
+    key: &[u8],
+) -> bool {
+    overlay.get(cf_id, key).is_some()
+        || is_masked_in_lsm_parts(overlay, cleared_prefixes, cf_id, key)
+}
 
 impl EngineState {
     /// Direct point lookup checking `overlay`, `cleared_prefixes`, and
@@ -135,22 +167,73 @@ impl EngineState {
         } else {
             probe.clear();
             probe.extend_from_slice(start_key);
+            let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
+            let mut seen_metas: HashSet<(u64, u64, u32)> = HashSet::new();
+            let overlay = &self.overlay;
+            let cleared_prefixes = &self.cleared_prefixes;
+            let lsm = &mut self.lsm;
+            enum NextAction {
+                Done(Option<(Vec<u8>, Vec<u8>)>),
+                Retry,
+                NeedMeta(u64, u128, u64, u32),
+                NeedBlock(u64, u128, u64, u32),
+            }
             loop {
-                let candidate = drive_cursor_op(&mut self.lsm, cf_id, store, |c| c.seek_ge(probe))
-                    .map_err(LimboError::InternalError)?;
-                match candidate {
-                    None => break None,
-                    Some((k, v)) => {
-                        if !k.starts_with(prefix) {
-                            break None;
+                let action = {
+                    let mut cursor = lsm.cursor_cf(cf_id);
+                    match cursor
+                        .seek_ge_ref(probe)
+                        .map_err(|e| LimboError::InternalError(e.to_string()))?
+                    {
+                        CursorStepRef::Ready(None) => NextAction::Done(None),
+                        CursorStepRef::Ready(Some(CursorEntryRef { key: k, value: v })) => {
+                            if !k.starts_with(prefix) {
+                                NextAction::Done(None)
+                            } else if should_skip_lsm_key_parts(overlay, cleared_prefixes, cf_id, k)
+                            {
+                                probe.clear();
+                                probe.extend_from_slice(k);
+                                probe.push(0x00);
+                                NextAction::Retry
+                            } else {
+                                NextAction::Done(Some((k.to_vec(), v.to_vec())))
+                            }
                         }
-                        if self.should_skip_lsm_key(cf_id, &k) {
-                            probe.clear();
-                            probe.extend_from_slice(&k);
-                            probe.push(0x00);
-                            continue;
-                        }
-                        break Some((k, v));
+                        CursorStepRef::NeedMeta {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => NextAction::NeedMeta(sst_id, chunk_id, offset, len),
+                        CursorStepRef::NeedBlock {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => NextAction::NeedBlock(sst_id, chunk_id, offset, len),
+                    }
+                };
+                match action {
+                    NextAction::Done(res) => break res,
+                    NextAction::Retry => continue,
+                    NextAction::NeedMeta(sst_id, chunk_id, offset, len) => {
+                        record_seen_meta(&mut seen_metas, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        seen_blocks.clear();
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_meta_loaded(sst_id, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
+                    NextAction::NeedBlock(sst_id, chunk_id, offset, len) => {
+                        record_seen_block(&mut seen_blocks, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_block_loaded(sst_id, offset, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
                     }
                 }
             }
@@ -262,21 +345,72 @@ impl EngineState {
             if inclusive {
                 probe.push(0x00);
             }
+            let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
+            let mut seen_metas: HashSet<(u64, u64, u32)> = HashSet::new();
+            let overlay = &self.overlay;
+            let cleared_prefixes = &self.cleared_prefixes;
+            let lsm = &mut self.lsm;
+            enum PrevAction {
+                Done(Option<(Vec<u8>, Vec<u8>)>),
+                Retry,
+                NeedMeta(u64, u128, u64, u32),
+                NeedBlock(u64, u128, u64, u32),
+            }
             loop {
-                let candidate = drive_cursor_op(&mut self.lsm, cf_id, store, |c| c.seek_lt(probe))
-                    .map_err(LimboError::InternalError)?;
-                match candidate {
-                    None => break None,
-                    Some((k, v)) => {
-                        if !k.starts_with(prefix) {
-                            break None;
+                let action = {
+                    let mut cursor = lsm.cursor_cf(cf_id);
+                    match cursor
+                        .seek_lt_ref(probe)
+                        .map_err(|e| LimboError::InternalError(e.to_string()))?
+                    {
+                        CursorStepRef::Ready(None) => PrevAction::Done(None),
+                        CursorStepRef::Ready(Some(CursorEntryRef { key: k, value: v })) => {
+                            if !k.starts_with(prefix) {
+                                PrevAction::Done(None)
+                            } else if should_skip_lsm_key_parts(overlay, cleared_prefixes, cf_id, k)
+                            {
+                                probe.clear();
+                                probe.extend_from_slice(k);
+                                PrevAction::Retry
+                            } else {
+                                PrevAction::Done(Some((k.to_vec(), v.to_vec())))
+                            }
                         }
-                        if self.should_skip_lsm_key(cf_id, &k) {
-                            probe.clear();
-                            probe.extend_from_slice(&k);
-                            continue;
-                        }
-                        break Some((k, v));
+                        CursorStepRef::NeedMeta {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => PrevAction::NeedMeta(sst_id, chunk_id, offset, len),
+                        CursorStepRef::NeedBlock {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => PrevAction::NeedBlock(sst_id, chunk_id, offset, len),
+                    }
+                };
+                match action {
+                    PrevAction::Done(res) => break res,
+                    PrevAction::Retry => continue,
+                    PrevAction::NeedMeta(sst_id, chunk_id, offset, len) => {
+                        record_seen_meta(&mut seen_metas, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        seen_blocks.clear();
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_meta_loaded(sst_id, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
+                    PrevAction::NeedBlock(sst_id, chunk_id, offset, len) => {
+                        record_seen_block(&mut seen_blocks, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_block_loaded(sst_id, offset, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
                     }
                 }
             }
@@ -489,21 +623,78 @@ impl EngineState {
         let lsm_last = if self.overlay.is_cf_dropped(cf_id) {
             None
         } else {
-            let mut candidate = drive_cursor_op(&mut self.lsm, cf_id, store, |c| c.last())
-                .map_err(LimboError::InternalError)?;
+            let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
+            let mut seen_metas: HashSet<(u64, u64, u32)> = HashSet::new();
+            let mut use_probe = false;
+            let overlay = &self.overlay;
+            let cleared_prefixes = &self.cleared_prefixes;
+            let lsm = &mut self.lsm;
+            enum LastAction {
+                Done(Option<(Vec<u8>, Vec<u8>)>),
+                Retry,
+                NeedMeta(u64, u128, u64, u32),
+                NeedBlock(u64, u128, u64, u32),
+            }
             loop {
-                match candidate {
-                    None => break None,
-                    Some((k, _)) if !k.starts_with(prefix) => break None,
-                    Some((k, _)) if self.should_skip_lsm_key(cf_id, &k) => {
-                        probe.clear();
-                        probe.extend_from_slice(&k);
-                        candidate = drive_cursor_op(&mut self.lsm, cf_id, store, |c| {
-                            c.seek_lt(probe)
-                        })
-                        .map_err(LimboError::InternalError)?;
+                let action = {
+                    let mut cursor = lsm.cursor_cf(cf_id);
+                    let step = if use_probe {
+                        cursor.seek_lt_ref(probe)
+                    } else {
+                        cursor.last_ref()
                     }
-                    Some(entry) => break Some(entry),
+                    .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    match step {
+                        CursorStepRef::Ready(None) => LastAction::Done(None),
+                        CursorStepRef::Ready(Some(CursorEntryRef { key: k, value: v })) => {
+                            if !k.starts_with(prefix) {
+                                LastAction::Done(None)
+                            } else if should_skip_lsm_key_parts(overlay, cleared_prefixes, cf_id, k)
+                            {
+                                probe.clear();
+                                probe.extend_from_slice(k);
+                                use_probe = true;
+                                LastAction::Retry
+                            } else {
+                                LastAction::Done(Some((k.to_vec(), v.to_vec())))
+                            }
+                        }
+                        CursorStepRef::NeedMeta {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => LastAction::NeedMeta(sst_id, chunk_id, offset, len),
+                        CursorStepRef::NeedBlock {
+                            sst_id,
+                            chunk_id,
+                            offset,
+                            len,
+                        } => LastAction::NeedBlock(sst_id, chunk_id, offset, len),
+                    }
+                };
+                match action {
+                    LastAction::Done(res) => break res,
+                    LastAction::Retry => continue,
+                    LastAction::NeedMeta(sst_id, chunk_id, offset, len) => {
+                        record_seen_meta(&mut seen_metas, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        seen_blocks.clear();
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_meta_loaded(sst_id, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
+                    LastAction::NeedBlock(sst_id, chunk_id, offset, len) => {
+                        record_seen_block(&mut seen_blocks, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_block_loaded(sst_id, offset, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
                 }
             }
         };
@@ -748,36 +939,88 @@ impl EngineState {
         if self.overlay.is_cf_dropped(cf_id) {
             return Ok(AsyncStep::Ready(*count));
         }
+        let overlay = &self.overlay;
+        let cleared_prefixes = &self.cleared_prefixes;
+        let lsm = &mut self.lsm;
+        enum StepAction {
+            Continue,
+            Done,
+            NeedMeta(u64, u128, u64, u32),
+            NeedBlock(u64, u128, u64, u32),
+        }
         loop {
-            match step_cursor_op_async(
-                &mut self.lsm,
-                cf_id,
-                async_io,
-                seen_metas,
-                seen_blocks,
-                |c| c.seek_ge(resume),
-            )
-            .map_err(LimboError::InternalError)?
-            {
-                AsyncStep::Pending(req) => return Ok(AsyncStep::Pending(req)),
-                AsyncStep::Ready(None) => return Ok(AsyncStep::Ready(*count)),
-                AsyncStep::Ready(Some((k, _))) => {
-                    if !k.starts_with(prefix) {
-                        return Ok(AsyncStep::Ready(*count));
+            let action = {
+                let mut cursor = lsm.cursor_cf(cf_id);
+                match cursor
+                    .seek_ge_ref(resume)
+                    .map_err(|e| LimboError::InternalError(e.to_string()))?
+                {
+                    CursorStepRef::Ready(None) => StepAction::Done,
+                    CursorStepRef::Ready(Some(CursorEntryRef { key: k, .. })) => {
+                        seen_metas.clear();
+                        seen_blocks.clear();
+                        if !k.starts_with(prefix) {
+                            StepAction::Done
+                        } else {
+                            if !should_skip_lsm_key_parts(overlay, cleared_prefixes, cf_id, k) {
+                                *count += 1;
+                            }
+                            resume.clear();
+                            resume.extend_from_slice(k);
+                            resume.push(0x00);
+                            StepAction::Continue
+                        }
                     }
-                    if !self.should_skip_lsm_key(cf_id, &k) {
-                        *count += 1;
-                    }
-                    resume.clear();
-                    resume.extend_from_slice(&k);
-                    resume.push(0x00);
+                    CursorStepRef::NeedMeta {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => StepAction::NeedMeta(sst_id, chunk_id, offset, len),
+                    CursorStepRef::NeedBlock {
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    } => StepAction::NeedBlock(sst_id, chunk_id, offset, len),
+                }
+            };
+            match action {
+                StepAction::Continue => continue,
+                StepAction::Done => {
+                    seen_metas.clear();
+                    seen_blocks.clear();
+                    return Ok(AsyncStep::Ready(*count));
+                }
+                StepAction::NeedMeta(sst_id, chunk_id, offset, len) => {
+                    record_seen_meta(seen_metas, sst_id, offset, len)
+                        .map_err(LimboError::InternalError)?;
+                    seen_blocks.clear();
+                    return Ok(AsyncStep::Pending(async_io.submit_read(
+                        SstReadKind::Meta,
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    )));
+                }
+                StepAction::NeedBlock(sst_id, chunk_id, offset, len) => {
+                    record_seen_block(seen_blocks, sst_id, offset, len)
+                        .map_err(LimboError::InternalError)?;
+                    return Ok(AsyncStep::Pending(async_io.submit_read(
+                        SstReadKind::Block,
+                        sst_id,
+                        chunk_id,
+                        offset,
+                        len,
+                    )));
                 }
             }
         }
     }
 
-    /// Count all live merged keys matching `prefix` using batched `LsmCursor`
-    /// forward iteration.
+    /// Count all live merged keys matching `prefix` using borrowed `LsmCursor`
+    /// forward iteration (zero per-row key/value allocations).
     pub(crate) fn count_merged(
         &mut self,
         cf_id: u32,
@@ -786,27 +1029,86 @@ impl EngineState {
     ) -> Result<usize> {
         let mut count = self.count_overlay_prefix(cf_id, prefix);
         if !self.overlay.is_cf_dropped(cf_id) {
-            let mut batch = Vec::with_capacity(COUNT_BATCH_SIZE);
             let mut resume = prefix.to_vec();
+            let mut seen_blocks: HashSet<(u64, u64, u32)> = HashSet::new();
+            let mut seen_metas: HashSet<(u64, u64, u32)> = HashSet::new();
+            let overlay = &self.overlay;
+            let cleared_prefixes = &self.cleared_prefixes;
+            let lsm = &mut self.lsm;
             loop {
-                batch.clear();
-                let exhausted = drive_cursor_batch_forward_with_scratch(
-                    &mut self.lsm,
-                    cf_id,
-                    prefix,
-                    COUNT_BATCH_SIZE,
-                    store,
-                    &mut resume,
-                    &mut batch,
-                )
-                .map_err(LimboError::InternalError)?;
-                for (k, _) in &batch {
-                    if !self.should_skip_lsm_key(cf_id, k) {
-                        count += 1;
+                let mut need_io = None;
+                let mut exhausted = false;
+                {
+                    let mut cursor = lsm.cursor_cf(cf_id);
+                    let mut step = cursor
+                        .seek_ge_ref(&resume)
+                        .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    loop {
+                        match step {
+                            CursorStepRef::Ready(None) => {
+                                exhausted = true;
+                                break;
+                            }
+                            CursorStepRef::Ready(Some(CursorEntryRef { key: k, .. })) => {
+                                seen_blocks.clear();
+                                seen_metas.clear();
+                                if !k.starts_with(prefix) {
+                                    exhausted = true;
+                                    break;
+                                }
+                                if !should_skip_lsm_key_parts(overlay, cleared_prefixes, cf_id, k) {
+                                    count += 1;
+                                }
+                                resume.clear();
+                                resume.extend_from_slice(k);
+                                resume.push(0x00);
+                                step = cursor
+                                    .next_ref()
+                                    .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                            }
+                            CursorStepRef::NeedMeta {
+                                sst_id,
+                                chunk_id,
+                                offset,
+                                len,
+                            } => {
+                                need_io = Some((true, sst_id, chunk_id, offset, len));
+                                break;
+                            }
+                            CursorStepRef::NeedBlock {
+                                sst_id,
+                                chunk_id,
+                                offset,
+                                len,
+                            } => {
+                                need_io = Some((false, sst_id, chunk_id, offset, len));
+                                break;
+                            }
+                        }
                     }
                 }
-                if exhausted || batch.is_empty() {
-                    break;
+                match need_io {
+                    None if exhausted => break,
+                    None => continue,
+                    Some((true, sst_id, chunk_id, offset, len)) => {
+                        record_seen_meta(&mut seen_metas, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        seen_blocks.clear();
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_meta_loaded(sst_id, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
+                    Some((false, sst_id, chunk_id, offset, len)) => {
+                        record_seen_block(&mut seen_blocks, sst_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        let bytes = store
+                            .get_range(chunk_id, offset, len)
+                            .map_err(LimboError::InternalError)?;
+                        lsm.on_block_loaded(sst_id, offset, &bytes)
+                            .map_err(|e| LimboError::InternalError(e.to_string()))?;
+                    }
                 }
             }
         }

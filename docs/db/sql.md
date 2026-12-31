@@ -64,10 +64,17 @@ Extension semantics:
   declared strategy. Mismatched strategies are rejected.
 - `CREATE TABLE ... WITHOUT ROWID` and `STRICT` (comma-separated) are
   accepted and preserved in the normalized SQLite DDL.
+- Strict typing is enforced by default on inserts for declared `INT`, `REAL`,
+  `TEXT`, and `BLOB` columns (`NULL` and `INT` into `REAL` are permitted;
+  mismatched types are rejected with `ErrorCode::SqlError`).
 - `INTERLEAVE IN PARENT <parent>` assigns the child a CF-scoped `table_id`
-  (`0x0400..=0xFBFF`) inside the parent's column family and sets `inlined` on
-  the parent CF. Rows share the column family under per-table ID prefixes
-  rather than interleaving parent and child rows under a common key prefix.
+  (`0x0400..=0xFBFF`) inside the parent's column family and latches `inlined`
+  on the parent CF. Keys use the interleaved layout
+  `encode(parent_pk) || table_id (u16 BE) || encode(child_pk)` so parent rows
+  and their children are physically adjacent. Attaching a child to a non-empty
+  parent that was not already inlined is rejected. `WITHOUT ROWID` interleaved
+  hierarchies support parent-boundary shard splits; `SHARD BY HASH` groups with
+  tables and tables with secondary or implicit auto-indexes fail closed.
 - `TRUNCATE TABLE` emits `DropCf` when the table owns its column family
   exclusively, and `ClearPrefix` when the column family is shared with
   interleaved tables or secondary indexes.
@@ -138,7 +145,7 @@ two-phase commit is not implemented; cross-shard propagation uses
 
 `morzedb` does not store a local SQLite `.db` file or SQLite journal. Schema
 metadata resides in the shard manifest (`MDMF`), and rows and indexes reside
-in `morze-lsm` (`MZST` v2 SSTables and the `MDBC` v2 WAL).
+in `morze-lsm` (`MZST` v3 SSTables and the `MDBC` v2 WAL).
 
 `Ddl` acquires a bounded-TTL prepared DDL lock (`DEFAULT_DDL_LOCK_TTL_MS = 5000`)
 across all local lanes owning active shards of the target table group.
@@ -155,7 +162,7 @@ succeeds.
 | `MAX_BATCH_STMTS` | `1,024` | `db/crates/proto/src/lib.rs` |
 | `MAX_ROWS_PER_PAGE` | `10,000` | `db/crates/proto/src/lib.rs` |
 | `MAX_COLUMNS` | `1,024` | `db/crates/proto/src/lib.rs` |
-| `MAX_QUERY_CURSOR_OFFSET` | `1,000,000` | `db/crates/dbnode/src/lane/sql_helpers.rs` |
+| `MAX_QUERY_CURSOR_OFFSET` | `10,000` | `db/crates/dbnode/src/lane/sql_helpers.rs` |
 | `DbnodeConfig::max_vm_steps` (default) | `1,000,000` | `db/crates/dbnode/src/config.rs` |
 | `MAX_KEY_BYTES` / `MAX_KEY_LEN` | `64 KiB` | `db/crates/proto/src/lib.rs`, `db/crates/turso-lsm/src/wal.rs` |
 | `MAX_VAL_BYTES` (wire) / `MAX_VAL_LEN` (WAL) | `4 MiB` / `16 MiB` | `db/crates/proto/src/lib.rs`, `db/crates/turso-lsm/src/wal.rs` |

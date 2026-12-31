@@ -11,16 +11,23 @@ WAL segments and immutable SSTable files rather than in-place pages. Full
 manifests and catalog JSON reside in LFS, while `cnode` stores fixed 32-byte
 CRC-protected pointers updated with linearizable compare-and-swap operations.
 
-## 1. SSTables (`blocks/lsm`, `MZST` v2)
+## 1. SSTables (`blocks/lsm`, `MZST` v3)
 
-Each immutable SSTable file uses the `MZST` v2 layout defined in
+Each immutable SSTable file uses the `MZST` v3 PAX layout defined in
 [../blocks/lsm.md](../blocks/lsm.md):
 
-- Prefix-delta data blocks with restart points every 16 keys, per-block
+- Prefix-delta key sections with restart points every 16 keys, a 3-mode
+  tombstone bitmap, 32 KiB target block size (`MAX_BLOCK_ROWS = 256`), per-block
   compression (`None`, `Lz4`, or `Zstd`), and a trailing CRC32.
-- A shortest-separator index block with a trailing CRC32.
+- `BlockKind::RawKv` (`0`) for raw KV column families (including system
+  metadata) and blocks containing indexes or typeless rows.
+- `BlockKind::ColumnarPax` (`1`) via `SqliteRecordCodec` for strict-typed SQL
+  tables, storing RLE `table_id` runs, a per-table column directory, and typed
+  column streams decoded lazily using schemas embedded in the SST index.
+- A shortest-separator index block with embedded `TableSchema`s and a trailing
+  CRC32.
 - An `xxh3_128` double-hashing Bloom filter.
-- A fixed 64-byte `MZST` footer containing `version = 2`, offsets, lengths,
+- A fixed 64-byte `MZST` footer containing `version = 3`, offsets, lengths,
   entry and block counts, and a CRC32 over bytes `[0..60]`.
 
 The 128-bit `SstFileId` packs three fields:

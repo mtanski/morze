@@ -34,7 +34,7 @@ class characteristics.
 | `lfsnode` | `max_cached_inodes` / `DedupeCache` | `DEFAULT_MAX_CACHED_INODES = 1,000,000` (configurable via `--max-cached-inodes`, `0` for unbounded); `65,536`/lane dedupe | `lfsnode/src/server/mod.rs`, `lfsnode/src/main.rs` |
 | `rnode` | Cap'n Proto traversal limit | `64K` words | `rnode/src/codec.rs` |
 | Clients | `MAX_CLIENT_SESSIONS` / `MUX_QUEUE_CAP` / `GpuMrPool` | `4,096` sessions (`client/snode/src/lib.rs`), `256` datagrams/slot (`shinkansen/src/bearer/mux.rs`), `256` GPU MR pool cap | `client/snode/src/lib.rs`, `shinkansen/src/bearer/mux.rs` |
-| `morzedb` | `dbnode` backing store | Layered directly on `lfsnode` (manifests, reflinks, `MZST` v2 SSTs, `MDBC` v2 WAL) | `docs/db/architecture.md` |
+| `morzedb` | `dbnode` backing store | Layered directly on `lfsnode` (manifests, reflinks, `MZST` v3 SSTs, `MDBC` v2 WAL) | `docs/db/architecture.md` |
 
 ### Cluster Topology, `UniformLrc`, and 200k-Drive Placement
 

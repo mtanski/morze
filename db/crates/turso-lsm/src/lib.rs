@@ -5,6 +5,7 @@ pub mod cursor;
 pub mod engine;
 pub mod memcmp;
 pub mod overlay;
+pub mod record_codec;
 pub mod store;
 pub mod wal;
 
@@ -19,6 +20,7 @@ pub use memcmp::{
     xxh3_64_be, Collation, KeyCol, KeyError, KeySpec, OwnedKeyCol,
 };
 pub use overlay::{OverlayEntry, OverlayError, TxnOverlay, DEFAULT_MAX_TX_BYTES};
+pub use record_codec::{to_pax_column_type, SqliteRecordCodec};
 pub use store::{
     drive_cursor_batch_backward, drive_cursor_batch_backward_with_scratch,
     drive_cursor_batch_forward, drive_cursor_batch_forward_with_scratch, drive_cursor_op,

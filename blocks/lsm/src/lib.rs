@@ -31,7 +31,7 @@ pub use column_codec::{
     BytesEncoding, ColumnType, ColumnValue, FloatEncoding, IntEncoding, NullMode,
     OwnedColumnValue, RowCodec, TableSchema, MAX_BLOCK_ROWS, MAX_DICT_ENTRIES, MAX_SCHEMA_COLUMNS,
 };
-pub use cursor::{CursorStep, LsmCursor, MAX_CURSOR_SEEN_BLOCKS};
+pub use cursor::{CursorEntryRef, CursorStep, CursorStepRef, LsmCursor, MAX_CURSOR_SEEN_BLOCKS};
 pub use manifest::{
     LsmManifest, ManifestError, SplitManifestResult, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION,
     MAX_CFS, MAX_KEY_BYTES, MAX_LEVELS, MAX_SSTS_PER_LEVEL,

@@ -517,6 +517,11 @@ impl WorkerState {
         now: u64,
     ) -> Result<(u64, u64, Option<PendingReloadManifest>), String> {
         let mut lsm = LsmEngine::open(self.cfg.lsm.clone(), base_manifest);
+        if !catalog_bytes.is_empty() {
+            let catalog = crate::lane::shard::serde_json_decode_catalog(&catalog_bytes)
+                .map_err(|e| format!("decode shard catalog for off-lane compaction: {e}"))?;
+            crate::lane::open::register_codecs_from_catalog(&mut lsm, &catalog);
+        }
         let cfs = match cf_id {
             Some(c) => vec![c],
             None => {

@@ -83,11 +83,13 @@ impl MorzeRowEngine {
     pub fn register_binding(&self, root_page: i64, binding: TableBinding) {
         let mut guard = self.state.lock().expect("row engine lock poisoned");
         guard.bindings.insert(root_page, binding);
+        guard.rebuild_row_codecs_from_bindings();
     }
 
     pub fn replace_bindings(&self, bindings: BTreeMap<i64, TableBinding>) {
         let mut guard = self.state.lock().expect("row engine lock poisoned");
         guard.bindings = bindings;
+        guard.rebuild_row_codecs_from_bindings();
         guard.bump_epoch();
     }
 
@@ -341,12 +343,14 @@ impl LaneRowEngine {
     pub fn register_binding(&self, root_page: i64, binding: TableBinding) {
         let _ = self.state.with_state_mut(|s| {
             s.bindings.insert(root_page, binding);
+            s.rebuild_row_codecs_from_bindings();
         });
     }
 
     pub fn replace_bindings(&self, bindings: BTreeMap<i64, TableBinding>) {
         let _ = self.state.with_state_mut(|s| {
             s.bindings = bindings;
+            s.rebuild_row_codecs_from_bindings();
             s.bump_epoch();
         });
     }
@@ -438,6 +442,7 @@ impl LaneRowEngine {
         self.state.with_state_mut(|s| {
             let cfg = s.lsm.config().clone();
             s.lsm = LsmEngine::open(cfg, manifest);
+            s.rebuild_row_codecs_from_bindings();
             s.overlay.clear();
             s.cf_memtable_bytes.clear();
             s.cleared_prefixes.clear();

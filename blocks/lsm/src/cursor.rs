@@ -52,6 +52,62 @@ pub enum CursorStep {
     },
 }
 
+/// Borrowed key-value entry returned by [`LsmCursor`]'s zero-copy API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorEntryRef<'a> {
+    /// Borrowed key bytes.
+    pub key: &'a [u8],
+    /// Borrowed value bytes.
+    pub value: &'a [u8],
+}
+
+/// Borrowed step result returned by [`LsmCursor`]'s zero-copy API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStepRef<'a> {
+    /// Operation completed (`Some(entry)` for a live entry, or `None` at boundary).
+    Ready(Option<CursorEntryRef<'a>>),
+    /// Caller must load the SSTable metadata region (index + Bloom) and call
+    /// [`LsmEngine::on_meta_loaded`] before retrying.
+    NeedMeta {
+        /// SSTable identifier.
+        sst_id: u64,
+        /// Full 128-bit chunk identifier hosting the SSTable.
+        chunk_id: u128,
+        /// Byte offset of the metadata region.
+        offset: u64,
+        /// Byte length of the metadata region.
+        len: u32,
+    },
+    /// Caller must load the SSTable data block and call
+    /// [`LsmEngine::on_block_loaded`] before retrying.
+    NeedBlock {
+        /// SSTable identifier.
+        sst_id: u64,
+        /// Full 128-bit chunk identifier hosting the SSTable.
+        chunk_id: u128,
+        /// Byte offset of the data block.
+        offset: u64,
+        /// Byte length of the data block.
+        len: u32,
+    },
+}
+
+enum RawStep {
+    Ready(bool),
+    NeedMeta {
+        sst_id: u64,
+        chunk_id: u128,
+        offset: u64,
+        len: u32,
+    },
+    NeedBlock {
+        sst_id: u64,
+        chunk_id: u128,
+        offset: u64,
+        len: u32,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingSeek {
     None,
@@ -89,6 +145,7 @@ pub struct LsmCursor<'a> {
     engine: &'a mut LsmEngine,
     cf_id: u32,
     current_key: Vec<u8>,
+    current_val_buf: Vec<u8>,
     scratch_key: Vec<u8>,
     bound_key: Vec<u8>,
     valid: bool,
@@ -102,7 +159,7 @@ pub struct LsmCursor<'a> {
 enum ProbeResult {
     None,
     Pruned(Vec<u8>),
-    Found(ValueEntry),
+    Found(bool),
     NeedMeta {
         sst_id: u64,
         chunk_id: u128,
@@ -124,6 +181,7 @@ impl<'a> LsmCursor<'a> {
             engine,
             cf_id,
             current_key: Vec::new(),
+            current_val_buf: Vec::new(),
             scratch_key: Vec::new(),
             bound_key: Vec::new(),
             valid: false,
@@ -154,13 +212,88 @@ impl<'a> LsmCursor<'a> {
         }
     }
 
+    /// Borrow the current live key-value entry, if valid.
+    pub fn current_ref(&self) -> Option<CursorEntryRef<'_>> {
+        if self.valid {
+            Some(CursorEntryRef {
+                key: &self.current_key,
+                value: &self.current_val_buf,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn finish_step_ref(&self, step: RawStep) -> CursorStepRef<'_> {
+        match step {
+            RawStep::Ready(true) => CursorStepRef::Ready(Some(CursorEntryRef {
+                key: &self.current_key,
+                value: &self.current_val_buf,
+            })),
+            RawStep::Ready(false) => CursorStepRef::Ready(None),
+            RawStep::NeedMeta {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            } => CursorStepRef::NeedMeta {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            },
+            RawStep::NeedBlock {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            } => CursorStepRef::NeedBlock {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            },
+        }
+    }
+
+    fn finish_step_owned(&self, step: RawStep) -> CursorStep {
+        match step {
+            RawStep::Ready(true) => {
+                CursorStep::Ready(Some((self.current_key.clone(), self.current_val_buf.clone())))
+            }
+            RawStep::Ready(false) => CursorStep::Ready(None),
+            RawStep::NeedMeta {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            } => CursorStep::NeedMeta {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            },
+            RawStep::NeedBlock {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            } => CursorStep::NeedBlock {
+                sst_id,
+                chunk_id,
+                offset,
+                len,
+            },
+        }
+    }
+
     fn record_need_block(
         &mut self,
         sst_id: u64,
         chunk_id: u128,
         offset: u64,
         len: u32,
-    ) -> Result<CursorStep, LsmError> {
+    ) -> Result<RawStep, LsmError> {
         if !self.seen_blocks.insert((chunk_id, offset))
             || self.seen_blocks.len() > MAX_CURSOR_SEEN_BLOCKS
         {
@@ -170,7 +303,7 @@ impl<'a> LsmCursor<'a> {
                 offset,
             });
         }
-        Ok(CursorStep::NeedBlock {
+        Ok(RawStep::NeedBlock {
             sst_id,
             chunk_id,
             offset,
@@ -178,8 +311,7 @@ impl<'a> LsmCursor<'a> {
         })
     }
 
-    /// Position at the first live key `>= key`.
-    pub fn seek_ge(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+    fn seek_ge_raw(&mut self, key: &[u8]) -> Result<RawStep, LsmError> {
         if self.pending_seek != PendingSeek::SeekGe || self.bound_key.as_slice() != key {
             self.seen_blocks.clear();
             self.pending_seek = PendingSeek::SeekGe;
@@ -189,8 +321,7 @@ impl<'a> LsmCursor<'a> {
         self.step_forward_with_bound(true, false)
     }
 
-    /// Position at the last live key strictly `< key`.
-    pub fn seek_lt(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+    fn seek_lt_raw(&mut self, key: &[u8]) -> Result<RawStep, LsmError> {
         if self.pending_seek != PendingSeek::SeekLt || self.bound_key.as_slice() != key {
             self.seen_blocks.clear();
             self.pending_seek = PendingSeek::SeekLt;
@@ -200,8 +331,7 @@ impl<'a> LsmCursor<'a> {
         self.step_reverse_with_bound(true, true)
     }
 
-    /// Position at the smallest live key in the column family.
-    pub fn first(&mut self) -> Result<CursorStep, LsmError> {
+    fn first_raw(&mut self) -> Result<RawStep, LsmError> {
         if self.pending_seek != PendingSeek::First {
             self.seen_blocks.clear();
             self.pending_seek = PendingSeek::First;
@@ -209,8 +339,7 @@ impl<'a> LsmCursor<'a> {
         self.step_forward_with_bound(false, false)
     }
 
-    /// Position at the largest live key in the column family.
-    pub fn last(&mut self) -> Result<CursorStep, LsmError> {
+    fn last_raw(&mut self) -> Result<RawStep, LsmError> {
         if self.pending_seek != PendingSeek::Last {
             self.seen_blocks.clear();
             self.pending_seek = PendingSeek::Last;
@@ -218,11 +347,9 @@ impl<'a> LsmCursor<'a> {
         self.step_reverse_with_bound(false, false)
     }
 
-    /// Advance to the next live key strictly greater than the current position.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<CursorStep, LsmError> {
+    fn next_raw(&mut self) -> Result<RawStep, LsmError> {
         if !self.valid {
-            return Ok(CursorStep::Ready(None));
+            return Ok(RawStep::Ready(false));
         }
         self.pending_seek = PendingSeek::None;
         self.bound_key.clear();
@@ -230,15 +357,87 @@ impl<'a> LsmCursor<'a> {
         self.step_forward_with_bound(true, true)
     }
 
-    /// Retreat to the previous live key strictly less than the current position.
-    pub fn prev(&mut self) -> Result<CursorStep, LsmError> {
+    fn prev_raw(&mut self) -> Result<RawStep, LsmError> {
         if !self.valid {
-            return Ok(CursorStep::Ready(None));
+            return Ok(RawStep::Ready(false));
         }
         self.pending_seek = PendingSeek::None;
         self.bound_key.clear();
         self.bound_key.extend_from_slice(&self.current_key);
         self.step_reverse_with_bound(true, true)
+    }
+
+    /// Position at the first live key `>= key`, borrowing from cursor scratch buffers.
+    pub fn seek_ge_ref(&mut self, key: &[u8]) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.seek_ge_raw(key)?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Position at the last live key strictly `< key`, borrowing from cursor scratch buffers.
+    pub fn seek_lt_ref(&mut self, key: &[u8]) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.seek_lt_raw(key)?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Position at the smallest live key in the column family, borrowing from cursor scratch buffers.
+    pub fn first_ref(&mut self) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.first_raw()?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Position at the largest live key in the column family, borrowing from cursor scratch buffers.
+    pub fn last_ref(&mut self) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.last_raw()?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Advance to the next live key strictly greater than the current position, borrowing from cursor scratch buffers.
+    pub fn next_ref(&mut self) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.next_raw()?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Retreat to the previous live key strictly less than the current position, borrowing from cursor scratch buffers.
+    pub fn prev_ref(&mut self) -> Result<CursorStepRef<'_>, LsmError> {
+        let step = self.prev_raw()?;
+        Ok(self.finish_step_ref(step))
+    }
+
+    /// Position at the first live key `>= key`.
+    pub fn seek_ge(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+        let step = self.seek_ge_raw(key)?;
+        Ok(self.finish_step_owned(step))
+    }
+
+    /// Position at the last live key strictly `< key`.
+    pub fn seek_lt(&mut self, key: &[u8]) -> Result<CursorStep, LsmError> {
+        let step = self.seek_lt_raw(key)?;
+        Ok(self.finish_step_owned(step))
+    }
+
+    /// Position at the smallest live key in the column family.
+    pub fn first(&mut self) -> Result<CursorStep, LsmError> {
+        let step = self.first_raw()?;
+        Ok(self.finish_step_owned(step))
+    }
+
+    /// Position at the largest live key in the column family.
+    pub fn last(&mut self) -> Result<CursorStep, LsmError> {
+        let step = self.last_raw()?;
+        Ok(self.finish_step_owned(step))
+    }
+
+    /// Advance to the next live key strictly greater than the current position.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<CursorStep, LsmError> {
+        let step = self.next_raw()?;
+        Ok(self.finish_step_owned(step))
+    }
+
+    /// Retreat to the previous live key strictly less than the current position.
+    pub fn prev(&mut self) -> Result<CursorStep, LsmError> {
+        let step = self.prev_raw()?;
+        Ok(self.finish_step_owned(step))
     }
 
     /// Jump directly to the first live key `>= next_prefix(&current_key[..prefix_len])`.
@@ -255,7 +454,8 @@ impl<'a> LsmCursor<'a> {
             return Ok(CursorStep::Ready(None));
         };
         self.bound_key = upper;
-        self.step_forward_with_bound(true, false)
+        let step = self.step_forward_with_bound(true, false)?;
+        Ok(self.finish_step_owned(step))
     }
 
     fn probe_sst_forward(
@@ -265,6 +465,7 @@ impl<'a> LsmCursor<'a> {
         is_excluded: bool,
         best_key: Option<&[u8]>,
         candidate_key: &mut Vec<u8>,
+        candidate_val: &mut Vec<u8>,
     ) -> ProbeResult {
         if meta.is_empty_effective_range() {
             return ProbeResult::None;
@@ -339,13 +540,14 @@ impl<'a> LsmCursor<'a> {
                     len: ie.len,
                 };
             };
-            if let Some(entry) = block.first_entry_ge(
+            if let Some(is_live) = block.first_entry_ge_into_buf(
                 bound,
                 meta.clamp_low.as_deref(),
                 meta.clamp_high.as_deref(),
                 candidate_key,
+                candidate_val,
             ) {
-                return ProbeResult::Found(entry);
+                return ProbeResult::Found(is_live);
             }
         }
         ProbeResult::None
@@ -358,6 +560,7 @@ impl<'a> LsmCursor<'a> {
         is_excluded: bool,
         best_key: Option<&[u8]>,
         candidate_key: &mut Vec<u8>,
+        candidate_val: &mut Vec<u8>,
     ) -> ProbeResult {
         if meta.is_empty_effective_range() {
             return ProbeResult::None;
@@ -458,13 +661,15 @@ impl<'a> LsmCursor<'a> {
                     len: ie.len,
                 };
             };
-            if let Some(entry) = block.last_entry_le(
+            if let Some(is_live) = block.last_entry_le_into_buf(
                 bound,
                 meta.clamp_low.as_deref(),
                 meta.clamp_high.as_deref(),
+                &mut self.scratch_key,
                 candidate_key,
+                candidate_val,
             ) {
-                return ProbeResult::Found(entry);
+                return ProbeResult::Found(is_live);
             }
             if idx == 0 {
                 break;
@@ -478,8 +683,9 @@ impl<'a> LsmCursor<'a> {
         &mut self,
         mut has_bound: bool,
         mut is_excluded: bool,
-    ) -> Result<CursorStep, LsmError> {
+    ) -> Result<RawStep, LsmError> {
         let mut candidate_key = Vec::new();
+        let mut candidate_val = Vec::new();
         let snapshot = Arc::clone(&self.sst_snapshot);
         let frozen_len = self
             .engine
@@ -497,7 +703,9 @@ impl<'a> LsmCursor<'a> {
             let replace = match *best_rank {
                 None => true,
                 Some(br) => {
-                    let bk = heads[br].key().expect("best_rank points to Ready head");
+                    let Some(bk) = heads[br].key() else {
+                        return;
+                    };
                     match k.cmp(bk) {
                         std::cmp::Ordering::Less => true,
                         std::cmp::Ordering::Equal => rank < br,
@@ -510,7 +718,7 @@ impl<'a> LsmCursor<'a> {
             }
         };
 
-        let result = (|| -> Result<CursorStep, LsmError> {
+        let result = (|| -> Result<RawStep, LsmError> {
             loop {
                 let bound: Bound<&[u8]> = if !has_bound {
                     Bound::Unbounded
@@ -572,10 +780,16 @@ impl<'a> LsmCursor<'a> {
                             is_excluded,
                             best_k,
                             &mut candidate_key,
+                            &mut candidate_val,
                         ) {
                             ProbeResult::None => heads[rank] = SourceHead::Exhausted,
                             ProbeResult::Pruned(limit) => heads[rank] = SourceHead::Deferred(limit),
-                            ProbeResult::Found(entry) => {
+                            ProbeResult::Found(is_live) => {
+                                let entry = if is_live {
+                                    ValueEntry::Put(std::mem::take(&mut candidate_val))
+                                } else {
+                                    ValueEntry::Tombstone
+                                };
                                 heads[rank] = SourceHead::Ready {
                                     key: std::mem::take(&mut candidate_key),
                                     entry,
@@ -587,7 +801,7 @@ impl<'a> LsmCursor<'a> {
                                 offset,
                                 len,
                             } => {
-                                return Ok(CursorStep::NeedMeta {
+                                return Ok(RawStep::NeedMeta {
                                     sst_id,
                                     chunk_id,
                                     offset,
@@ -650,13 +864,19 @@ impl<'a> LsmCursor<'a> {
                                 is_excluded,
                                 best_k,
                                 &mut candidate_key,
+                                &mut candidate_val,
                             ) {
                                 ProbeResult::None => {}
                                 ProbeResult::Pruned(limit) => {
                                     next_head = SourceHead::Deferred(limit);
                                     break;
                                 }
-                                ProbeResult::Found(entry) => {
+                                ProbeResult::Found(is_live) => {
+                                    let entry = if is_live {
+                                        ValueEntry::Put(std::mem::take(&mut candidate_val))
+                                    } else {
+                                        ValueEntry::Tombstone
+                                    };
                                     next_head = SourceHead::Ready {
                                         key: std::mem::take(&mut candidate_key),
                                         entry,
@@ -669,7 +889,7 @@ impl<'a> LsmCursor<'a> {
                                     offset,
                                     len,
                                 } => {
-                                    return Ok(CursorStep::NeedMeta {
+                                    return Ok(RawStep::NeedMeta {
                                         sst_id,
                                         chunk_id,
                                         offset,
@@ -696,7 +916,7 @@ impl<'a> LsmCursor<'a> {
                     self.valid = false;
                     self.seen_blocks.clear();
                     self.pending_seek = PendingSeek::None;
-                    return Ok(CursorStep::Ready(None));
+                    return Ok(RawStep::Ready(false));
                 };
                 match std::mem::replace(&mut heads[win_rank], SourceHead::Unprobed) {
                     SourceHead::Ready {
@@ -716,15 +936,15 @@ impl<'a> LsmCursor<'a> {
                         }
                     }
                     SourceHead::Ready {
-                        key,
-                        entry: ValueEntry::Put(value),
+                        mut key,
+                        entry: ValueEntry::Put(mut value),
                     } => {
-                        self.current_key.clear();
-                        self.current_key.extend_from_slice(&key);
+                        std::mem::swap(&mut self.current_key, &mut key);
+                        std::mem::swap(&mut self.current_val_buf, &mut value);
                         self.valid = true;
                         self.seen_blocks.clear();
                         self.pending_seek = PendingSeek::None;
-                        return Ok(CursorStep::Ready(Some((key, value))));
+                        return Ok(RawStep::Ready(true));
                     }
                     _ => unreachable!("best_rank always references a Ready head"),
                 }
@@ -738,8 +958,9 @@ impl<'a> LsmCursor<'a> {
         &mut self,
         mut has_bound: bool,
         mut is_excluded: bool,
-    ) -> Result<CursorStep, LsmError> {
+    ) -> Result<RawStep, LsmError> {
         let mut candidate_key = Vec::new();
+        let mut candidate_val = Vec::new();
         let snapshot = Arc::clone(&self.sst_snapshot);
         let frozen_len = self
             .engine
@@ -757,7 +978,9 @@ impl<'a> LsmCursor<'a> {
             let replace = match *best_rank {
                 None => true,
                 Some(br) => {
-                    let bk = heads[br].key().expect("best_rank points to Ready head");
+                    let Some(bk) = heads[br].key() else {
+                        return;
+                    };
                     match k.cmp(bk) {
                         std::cmp::Ordering::Greater => true,
                         std::cmp::Ordering::Equal => rank < br,
@@ -770,7 +993,7 @@ impl<'a> LsmCursor<'a> {
             }
         };
 
-        let result = (|| -> Result<CursorStep, LsmError> {
+        let result = (|| -> Result<RawStep, LsmError> {
             loop {
                 let bound: Bound<&[u8]> = if !has_bound {
                     Bound::Unbounded
@@ -832,10 +1055,16 @@ impl<'a> LsmCursor<'a> {
                             is_excluded,
                             best_k,
                             &mut candidate_key,
+                            &mut candidate_val,
                         ) {
                             ProbeResult::None => heads[rank] = SourceHead::Exhausted,
                             ProbeResult::Pruned(limit) => heads[rank] = SourceHead::Deferred(limit),
-                            ProbeResult::Found(entry) => {
+                            ProbeResult::Found(is_live) => {
+                                let entry = if is_live {
+                                    ValueEntry::Put(std::mem::take(&mut candidate_val))
+                                } else {
+                                    ValueEntry::Tombstone
+                                };
                                 heads[rank] = SourceHead::Ready {
                                     key: std::mem::take(&mut candidate_key),
                                     entry,
@@ -847,7 +1076,7 @@ impl<'a> LsmCursor<'a> {
                                 offset,
                                 len,
                             } => {
-                                return Ok(CursorStep::NeedMeta {
+                                return Ok(RawStep::NeedMeta {
                                     sst_id,
                                     chunk_id,
                                     offset,
@@ -910,13 +1139,19 @@ impl<'a> LsmCursor<'a> {
                                 is_excluded,
                                 best_k,
                                 &mut candidate_key,
+                                &mut candidate_val,
                             ) {
                                 ProbeResult::None => {}
                                 ProbeResult::Pruned(limit) => {
                                     next_head = SourceHead::Deferred(limit);
                                     break;
                                 }
-                                ProbeResult::Found(entry) => {
+                                ProbeResult::Found(is_live) => {
+                                    let entry = if is_live {
+                                        ValueEntry::Put(std::mem::take(&mut candidate_val))
+                                    } else {
+                                        ValueEntry::Tombstone
+                                    };
                                     next_head = SourceHead::Ready {
                                         key: std::mem::take(&mut candidate_key),
                                         entry,
@@ -929,7 +1164,7 @@ impl<'a> LsmCursor<'a> {
                                     offset,
                                     len,
                                 } => {
-                                    return Ok(CursorStep::NeedMeta {
+                                    return Ok(RawStep::NeedMeta {
                                         sst_id,
                                         chunk_id,
                                         offset,
@@ -956,7 +1191,7 @@ impl<'a> LsmCursor<'a> {
                     self.valid = false;
                     self.seen_blocks.clear();
                     self.pending_seek = PendingSeek::None;
-                    return Ok(CursorStep::Ready(None));
+                    return Ok(RawStep::Ready(false));
                 };
                 match std::mem::replace(&mut heads[win_rank], SourceHead::Unprobed) {
                     SourceHead::Ready {
@@ -976,15 +1211,15 @@ impl<'a> LsmCursor<'a> {
                         }
                     }
                     SourceHead::Ready {
-                        key,
-                        entry: ValueEntry::Put(value),
+                        mut key,
+                        entry: ValueEntry::Put(mut value),
                     } => {
-                        self.current_key.clear();
-                        self.current_key.extend_from_slice(&key);
+                        std::mem::swap(&mut self.current_key, &mut key);
+                        std::mem::swap(&mut self.current_val_buf, &mut value);
                         self.valid = true;
                         self.seen_blocks.clear();
                         self.pending_seek = PendingSeek::None;
-                        return Ok(CursorStep::Ready(Some((key, value))));
+                        return Ok(RawStep::Ready(true));
                     }
                     _ => unreachable!("best_rank always references a Ready head"),
                 }

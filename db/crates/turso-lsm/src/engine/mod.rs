@@ -210,6 +210,25 @@ impl EngineState {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 
+    /// Rebuild and register per-CF [`crate::record_codec::SqliteRecordCodec`]
+    /// instances on `self.lsm` from current non-index table bindings.
+    pub(crate) fn rebuild_row_codecs_from_bindings(&mut self) {
+        self.lsm.clear_cf_row_codecs();
+        let cf_ids: BTreeSet<u32> = self
+            .bindings
+            .values()
+            .filter(|b| !b.is_index && !b.col_types.is_empty())
+            .map(|b| b.cf_id)
+            .collect();
+        for cf_id in cf_ids {
+            if let Some(codec) =
+                crate::record_codec::SqliteRecordCodec::from_bindings(cf_id, self.bindings.values())
+            {
+                self.lsm.register_cf_row_codec(cf_id, Arc::new(codec));
+            }
+        }
+    }
+
     pub(crate) fn record_clear_gen(&mut self, cf_id: u32, prefix: Vec<u8>) {
         self.next_clear_gen = self.next_clear_gen.wrapping_add(1).max(1);
         let gen = self.next_clear_gen;

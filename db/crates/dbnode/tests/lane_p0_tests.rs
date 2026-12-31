@@ -4644,3 +4644,194 @@ fn strict_typing_enforced_on_rowid_and_without_rowid_tables() {
         "expected ok WITHOUT ROWID insert, got {ok_wr:?}"
     );
 }
+
+#[test]
+fn interleaved_tables_flush_and_compact_to_columnar_pax_ssts() {
+    let mut h = make_harness(|_| {});
+    setup_shard_and_table(
+        &mut h,
+        SHARD_1,
+        "range",
+        "CREATE TABLE objects (id INT PRIMARY KEY, score REAL, name TEXT, tag BLOB) WITHOUT ROWID; \
+         CREATE TABLE object_chunks (id INT, seq INT, data BLOB, PRIMARY KEY (id, seq)) WITHOUT ROWID INTERLEAVE IN PARENT objects",
+    );
+
+    let cf_id = {
+        let s = h.lane.shards.get(SHARD_1).expect("shard open");
+        let (_, obj_meta) = s.catalog.find_table("objects").expect("objects meta");
+        let (_, chunk_meta) = s
+            .catalog
+            .find_table("object_chunks")
+            .expect("object_chunks meta");
+        assert_eq!(
+            obj_meta.cf_id, chunk_meta.cf_id,
+            "interleaved parent and child must share cf_id"
+        );
+        obj_meta.cf_id
+    };
+
+    assert!(matches!(
+        exec_sql(
+            &mut h,
+            SHARD_1,
+            1,
+            1,
+            "INSERT INTO objects VALUES (1, 3.25, 'alpha', X'0102'); \
+             INSERT INTO object_chunks VALUES (1, 0, X'AABB'); \
+             INSERT INTO objects VALUES (2, 42, NULL, NULL); \
+             INSERT INTO object_chunks VALUES (2, 1, NULL);"
+        ),
+        RpcResponse::Exec { .. }
+    ));
+
+    // Flush to SST and inspect the actual flushed SST bytes for ColumnarPax.
+    let flush_report = h
+        .lane
+        .flush_shard_sync(SHARD_1, NOW)
+        .expect("flush shard")
+        .expect("flush produced report");
+    assert!(
+        flush_report.ssts_flushed >= 1,
+        "expected flush to produce SSTs, got {flush_report:?}"
+    );
+
+    let sst_meta_from_flush = {
+        let s = h.lane.shards.get(SHARD_1).expect("shard open");
+        s.db.engine
+            .with_lsm(|lsm| {
+                lsm.manifest()
+                    .extra_cfs
+                    .get(&cf_id)
+                    .and_then(|levels| levels.iter().flat_map(|lv| lv.iter()).next().cloned())
+            })
+            .expect("with_lsm")
+            .expect("flushed SST for interleaved CF")
+    };
+    let sst_fid = morzedb_dbnode::paths::SstFileId::from_u128(sst_meta_from_flush.chunk_id_128());
+    let sst_path = morzedb_dbnode::paths::shard_sst_path(&h.lane.cfg.tenant_id, SHARD_1, sst_fid);
+    let sst_bytes = h.backend.read_file(&sst_path).expect("read flushed SST");
+    let flush_idx = morze_lsm::sstable::SstIndex::decode(
+        &sst_bytes[sst_meta_from_flush.index_off as usize
+            ..(sst_meta_from_flush.index_off as usize + sst_meta_from_flush.index_len as usize)],
+    )
+    .expect("decode flushed index");
+    let flush_ie = &flush_idx.entries()[0];
+    let block_bytes =
+        &sst_bytes[flush_ie.offset as usize..(flush_ie.offset as usize + flush_ie.len as usize)];
+    let block = morze_lsm::sstable::SstBlock::decode(block_bytes).expect("decode flushed block");
+    assert_eq!(
+        block.block_kind(),
+        morze_lsm::sstable::BlockKind::ColumnarPax,
+        "flushed interleaved SST data block must be ColumnarPax"
+    );
+
+    // Run major compaction and verify the compacted SST is ALSO ColumnarPax.
+    let compact_resp = h.lane.dispatch_rpc_immediate(
+        PEER,
+        RpcRequest::Compact {
+            shard_id: SHARD_1,
+            cf_id: Some(cf_id),
+            major: true,
+            force_rewrite_clamped: false,
+        },
+        0,
+        NOW,
+    );
+    assert!(
+        matches!(compact_resp, RpcResponse::Compact { files_compacted, .. } if files_compacted >= 1),
+        "expected compaction to rewrite SSTs, got {compact_resp:?}"
+    );
+
+    let compacted_meta = {
+        let s = h.lane.shards.get(SHARD_1).expect("shard open");
+        s.db.engine
+            .with_lsm(|lsm| {
+                lsm.manifest()
+                    .extra_cfs
+                    .get(&cf_id)
+                    .and_then(|levels| levels.iter().flat_map(|lv| lv.iter()).next().cloned())
+            })
+            .expect("with_lsm")
+            .expect("compacted SST for interleaved CF")
+    };
+    let cmp_fid = morzedb_dbnode::paths::SstFileId::from_u128(compacted_meta.chunk_id_128());
+    let cmp_path = morzedb_dbnode::paths::shard_sst_path(&h.lane.cfg.tenant_id, SHARD_1, cmp_fid);
+    let cmp_bytes = h.backend.read_file(&cmp_path).expect("read compacted SST");
+    let cmp_idx = morze_lsm::sstable::SstIndex::decode(
+        &cmp_bytes[compacted_meta.index_off as usize
+            ..(compacted_meta.index_off as usize + compacted_meta.index_len as usize)],
+    )
+    .expect("decode compacted index");
+    let cmp_ie = &cmp_idx.entries()[0];
+    let cmp_block_bytes =
+        &cmp_bytes[cmp_ie.offset as usize..(cmp_ie.offset as usize + cmp_ie.len as usize)];
+    let cmp_block =
+        morze_lsm::sstable::SstBlock::decode(cmp_block_bytes).expect("decode compacted block");
+    assert_eq!(
+        cmp_block.block_kind(),
+        morze_lsm::sstable::BlockKind::ColumnarPax,
+        "compacted interleaved SST data block must stay ColumnarPax"
+    );
+
+    // Evict and reopen the shard on a fresh lane; verify all rows read back identically.
+    assert!(h.lane.shards.remove(SHARD_1).is_some());
+    h.lane.ensure_shard_open(SHARD_1, NOW).expect("reopen shard");
+
+    let q_obj = query_sql(
+        &mut h,
+        SHARD_1,
+        "SELECT id, score, name, tag FROM objects ORDER BY id",
+        10,
+        Vec::new(),
+    );
+    match q_obj {
+        RpcResponse::Query { rows, .. } => {
+            assert_eq!(rows.len(), 2, "expected 2 parent rows: {rows:?}");
+            assert_eq!(
+                rows[0].values,
+                vec![
+                    SqlValue::Int(1),
+                    SqlValue::Real(3.25),
+                    SqlValue::Text("alpha".to_string()),
+                    SqlValue::Blob(vec![0x01, 0x02]),
+                ]
+            );
+            assert_eq!(
+                rows[1].values,
+                vec![
+                    SqlValue::Int(2),
+                    SqlValue::Real(42.0),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                ]
+            );
+        }
+        other => panic!("expected Query response for objects, got {other:?}"),
+    }
+
+    let q_chunks = query_sql(
+        &mut h,
+        SHARD_1,
+        "SELECT id, seq, data FROM object_chunks ORDER BY id, seq",
+        10,
+        Vec::new(),
+    );
+    match q_chunks {
+        RpcResponse::Query { rows, .. } => {
+            assert_eq!(rows.len(), 2, "expected 2 child rows: {rows:?}");
+            assert_eq!(
+                rows[0].values,
+                vec![
+                    SqlValue::Int(1),
+                    SqlValue::Int(0),
+                    SqlValue::Blob(vec![0xAA, 0xBB]),
+                ]
+            );
+            assert_eq!(
+                rows[1].values,
+                vec![SqlValue::Int(2), SqlValue::Int(1), SqlValue::Null]
+            );
+        }
+        other => panic!("expected Query response for object_chunks, got {other:?}"),
+    }
+}
