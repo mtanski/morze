@@ -237,7 +237,11 @@ fn repair_ec_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
     let mut repaired = 0u64;
     for (shard_idx, dst) in placements {
         renewer.maybe_renew(coord)?;
-        let shard_bytes = shards[shard_idx].as_deref().expect("reconstructed shard");
+        let Some(shard_bytes) = shards[shard_idx].as_deref() else {
+            return Err(RepairError::Execution(format!(
+                "EC({k},{m}) missing reconstructed shard {shard_idx} for pool {pool_id} chunk {chunk_id}"
+            )));
+        };
         store.put_to_device(pool_id, dst, chunk_id, encoding_id, shard_bytes)?;
         if !store.verify_chunk(pool_id, dst, chunk_id, shard_bytes) {
             return Err(RepairError::Execution(format!(

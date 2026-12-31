@@ -42,6 +42,49 @@ pub fn cnode_get_map(
     }
 }
 
+/// Suspend the current fiber to incrementally synchronize `current` with the
+/// `cnode` leader using `Unchanged`, multi-epoch `Deltas`, or full-snapshot
+/// fallback on cold start or cache gap.
+///
+/// Returns `Ok(true)` if `current` was updated, or `Ok(false)` if unchanged.
+pub fn cnode_sync_map(
+    api: &mut GenericFiberApi<'_, CnodeOp, CnodeOutcome>,
+    current: &mut Option<ClusterMap>,
+) -> Result<bool, CnodeClientError> {
+    let Some(cached) = current.as_mut() else {
+        let map = cnode_get_map(api, 0)?;
+        *current = Some(map);
+        return Ok(true);
+    };
+    match api.yield_op(CnodeOp::SyncMap {
+        since_epoch: cached.map_epoch,
+    }) {
+        CnodeOutcome::MapOpt(None) => Ok(false),
+        CnodeOutcome::MapOpt(Some(full)) => {
+            *cached = full;
+            Ok(true)
+        }
+        CnodeOutcome::MapDeltas { map_epoch, deltas } => {
+            let mut patched = cached.clone();
+            let mut ok = true;
+            for d in &deltas {
+                if patched.apply_delta(d).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && patched.map_epoch == map_epoch {
+                *cached = patched;
+            } else {
+                *cached = cnode_get_map(api, 0)?;
+            }
+            Ok(true)
+        }
+        CnodeOutcome::Error(e) => Err(e),
+        _ => Err(CnodeClientError::UnexpectedReply("expected SyncMap")),
+    }
+}
+
 /// Suspend the current fiber to read a KV entry from `cnode`.
 pub fn cnode_kv_get(
     api: &mut GenericFiberApi<'_, CnodeOp, CnodeOutcome>,

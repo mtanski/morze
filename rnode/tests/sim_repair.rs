@@ -870,7 +870,10 @@ fn in_progress_job_reclaimed_after_expire_leases_clears_owner() {
     // Simulate cnode sweeping expired leases (removes expired lease record).
     coord
         .state
-        .apply(CnodeCommand::ExpireLeases { now_ms: 700 })
+        .apply(CnodeCommand::ExpireLeases {
+            now_ms: 700,
+            down_out_grace_ms: 0,
+        })
         .unwrap();
     assert!(coord
         .lease_get(&job_lease_key("expired-owner-none"))

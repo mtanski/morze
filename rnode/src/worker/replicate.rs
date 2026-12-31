@@ -88,7 +88,15 @@ fn read_replicate_versioned<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         }
     }
 
-    let data = winning_data.expect("best_ver implies at least one winning replica");
+    let Some(data) = winning_data else {
+        return Err(RepairError::Unrecoverable(
+            job_id.to_string(),
+            format!(
+                "no winning replica data at version ({}, {}) for pool {pool_id} chunk {chunk_id}",
+                winning_ver.0, winning_ver.1
+            ),
+        ));
+    };
     Ok(Some(VersionedWinner {
         ver_epoch: winning_ver.0,
         ver_seq: winning_ver.1,

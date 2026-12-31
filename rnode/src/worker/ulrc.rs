@@ -223,7 +223,11 @@ fn repair_ulrc_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
         ));
     }
 
-    let orig_len = orig_len.expect("have_shards >= k >= 1 ensures orig_len is Some");
+    let orig_len = orig_len.ok_or_else(|| {
+        RepairError::Execution(format!(
+            "ULRC({k},{l},{g}) missing orig_len despite {have_shards} shards for pool {pool_id} chunk {chunk_id}"
+        ))
+    })?;
     let header_template = ShardHeader {
         version: MZEC_VERSION,
         shard_idx: 0,
@@ -278,7 +282,10 @@ fn repair_ulrc_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
             let strip_len = (payload_len - strip_off).min(ULRC_REPAIR_STRIP_BYTES);
             helper_strips.clear();
             for &h_idx in &local_helpers {
-                let h_dev = present_device[h_idx].expect("verified present");
+                let Some(h_dev) = present_device[h_idx] else {
+                    local_ok = false;
+                    break;
+                };
                 let read_off = (MZEC_HEADER_LEN + strip_off) as u64;
                 let buf = match store.get_range_from_device(
                     pool_id,
@@ -362,7 +369,10 @@ fn repair_ulrc_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
                 if shards[h].is_some() {
                     continue;
                 }
-                let dev = present_device[h].expect("planned helper must be present");
+                let Some(dev) = present_device[h] else {
+                    helper_failed = true;
+                    break;
+                };
                 match store.get_from_device(pool_id, dev, chunk_id) {
                     Ok(Some(bytes)) => shards[h] = Some(bytes),
                     Ok(None) => {
@@ -418,7 +428,11 @@ fn repair_ulrc_chunk<C: RepairCoord + ?Sized, S: RepairStore + ?Sized>(
     let mut repaired = 0u64;
     for (shard_idx, dst) in placements {
         renewer.maybe_renew(coord)?;
-        let shard_bytes = shards[shard_idx].as_deref().expect("reconstructed shard");
+        let Some(shard_bytes) = shards[shard_idx].as_deref() else {
+            return Err(RepairError::Execution(format!(
+                "ULRC({k},{l},{g}) missing reconstructed shard {shard_idx} for pool {pool_id} chunk {chunk_id}"
+            )));
+        };
         store.put_to_device(pool_id, dst, chunk_id, encoding_id, shard_bytes)?;
         if !store.verify_chunk(pool_id, dst, chunk_id, shard_bytes) {
             return Err(RepairError::Execution(format!(

@@ -20,7 +20,7 @@ const DEFAULT_LIST_LIMIT: usize = 1024;
 /// `RepairCoord` adapter backed by a live `CnodeClient`.
 pub struct CnodeRepairCoord {
     client: RefCell<CnodeClient>,
-    map: Option<ClusterMap>,
+    map: ClusterMap,
     map_dirty: bool,
 }
 
@@ -31,7 +31,7 @@ impl CnodeRepairCoord {
             .map_err(|e| RepairError::Execution(format!("cnode get_map failed: {e}")))?;
         Ok(Self {
             client: RefCell::new(client),
-            map: Some(map),
+            map,
             map_dirty: false,
         })
     }
@@ -43,10 +43,12 @@ impl CnodeRepairCoord {
     }
 
     fn sync_cached_map(&mut self, context: &str) -> Result<(), RepairError> {
-        self.client
-            .borrow_mut()
-            .sync_map(&mut self.map)
-            .map_err(|e| RepairError::Execution(format!("cnode sync_map {context} failed: {e}")))?;
+        let mut opt = Some(std::mem::replace(&mut self.map, ClusterMap::new(0)));
+        let res = self.client.borrow_mut().sync_map(&mut opt);
+        if let Some(updated) = opt {
+            self.map = updated;
+        }
+        res.map_err(|e| RepairError::Execution(format!("cnode sync_map {context} failed: {e}")))?;
         self.map_dirty = false;
         Ok(())
     }
@@ -59,12 +61,12 @@ impl CnodeRepairCoord {
         if self.map_dirty {
             self.sync_cached_map("refresh_if_dirty")?;
         }
-        Ok(self.map.as_ref().expect("cached map present"))
+        Ok(&self.map)
     }
 
     pub fn refresh(&mut self) -> Result<&ClusterMap, RepairError> {
         self.sync_cached_map("refresh")?;
-        Ok(self.map.as_ref().expect("cached map present"))
+        Ok(&self.map)
     }
 
     pub fn client(&self) -> &RefCell<CnodeClient> {
@@ -74,7 +76,7 @@ impl CnodeRepairCoord {
 
 impl RepairCoord for CnodeRepairCoord {
     fn get_map(&self) -> &ClusterMap {
-        self.map.as_ref().expect("cached map present")
+        &self.map
     }
 
     fn propose(&mut self, cmd: CnodeCommand) -> Result<MapEpoch, RepairError> {
@@ -97,8 +99,7 @@ impl RepairCoord for CnodeRepairCoord {
                 } => RepairError::Map(MapError::TxnFailed(message)),
                 other => RepairError::Execution(format!("cnode propose failed: {other}")),
             })?;
-        let cached_epoch = self.map.as_ref().map(|m| m.map_epoch).unwrap_or(0);
-        if epoch > cached_epoch {
+        if epoch > self.map.map_epoch {
             self.map_dirty = true;
         }
         Ok(epoch)
@@ -225,10 +226,9 @@ impl RepairStore for SnodeRepairStore {
                         "list_pg_chunks_from_device failed on device {device_id} ({addr}) pool {pool_id} pg {pg_id}: {e}"
                     ))
                 })?;
-            if batch.is_empty() {
+            let Some(&(last, _)) = batch.last() else {
                 break;
-            }
-            let last = batch.last().expect("non-empty batch").0;
+            };
             let count = batch.len();
             out.extend(batch);
             if count < DEFAULT_LIST_LIMIT || last == u128::MAX {

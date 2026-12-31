@@ -108,6 +108,10 @@ morze_integration_test(
         "//snode:snode",
     ],
     edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+    },
     deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
 )
 
@@ -121,6 +125,11 @@ morze_integration_test(
         "//snode:snode-fsck",
     ],
     edition = "2021",
+    env = {
+        "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
+        "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
+        "MORZE_SNODE_FSCK_BIN": "$(rootpath //snode:snode-fsck)",
+    },
     deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
 )
 

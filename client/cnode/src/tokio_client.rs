@@ -112,6 +112,48 @@ impl TokioCnodeClient {
         }
     }
 
+    /// Incrementally synchronize `current` with the leader using `Unchanged`,
+    /// multi-epoch `Deltas`, or chunked full-map sync on cold start or cache gap.
+    ///
+    /// Returns `Ok(true)` if `current` was updated, or `Ok(false)` if unchanged.
+    pub async fn sync_map(&self, current: &mut Option<ClusterMap>) -> Result<bool, CnodeClientError> {
+        let Some(cached) = current.as_mut() else {
+            let map = self.get_map(0).await?;
+            *current = Some(map);
+            return Ok(true);
+        };
+        match self
+            .call(CnodeOp::SyncMap {
+                since_epoch: cached.map_epoch,
+            })
+            .await?
+        {
+            CnodeOutcome::MapOpt(None) => Ok(false),
+            CnodeOutcome::MapOpt(Some(full)) => {
+                *cached = full;
+                Ok(true)
+            }
+            CnodeOutcome::MapDeltas { map_epoch, deltas } => {
+                let mut patched = cached.clone();
+                let mut ok = true;
+                for d in &deltas {
+                    if patched.apply_delta(d).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && patched.map_epoch == map_epoch {
+                    *cached = patched;
+                } else {
+                    *cached = self.get_map(0).await?;
+                }
+                Ok(true)
+            }
+            CnodeOutcome::Error(e) => Err(e),
+            _ => Err(CnodeClientError::UnexpectedReply("expected SyncMap")),
+        }
+    }
+
     /// Read a KV entry by key.
     pub async fn kv_get(&self, key: String) -> Result<Option<(String, KvEntry)>, CnodeClientError> {
         match self.call(CnodeOp::KvGet { key }).await? {

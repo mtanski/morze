@@ -233,7 +233,12 @@ fn validate_cli(cli: &Cli) -> Result<(), RunError> {
 
 fn run(cli: Cli) -> Result<(), RunError> {
     validate_cli(&cli)?;
-    let parsed_level = LogLevel::parse_level(&cli.log_level).expect("validated");
+    let parsed_level = LogLevel::parse_level(&cli.log_level).ok_or_else(|| {
+        RunError::Usage(format!(
+            "invalid --log-level {:?}: expected off|error|warn|info|debug|trace",
+            cli.log_level
+        ))
+    })?;
     let log_output = match cli.log_file.clone() {
         Some(path) => LogOutput::File(path),
         None => LogOutput::Stderr,
@@ -246,7 +251,9 @@ fn run(cli: Cli) -> Result<(), RunError> {
     })
     .map_err(|e| RunError::Runtime(format!("failed to start logger: {e}")))?;
     let logger = Arc::new(logger_sys);
-    let mut lifecycle_log = lane_loggers.pop().expect("lifecycle logger present");
+    let mut lifecycle_log = lane_loggers
+        .pop()
+        .ok_or_else(|| RunError::Runtime("logger started without lifecycle logger".to_string()))?;
 
     unsafe {
         libc::signal(
