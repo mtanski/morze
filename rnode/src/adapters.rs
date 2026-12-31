@@ -503,6 +503,7 @@ mod tests {
                 owner: 1,
                 lease_until_ms: now_ms.saturating_add(60_000),
                 now_ms,
+                ttl_ms: 60_000,
             })
             .unwrap();
         assert!(!coord.is_map_dirty());

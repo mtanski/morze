@@ -202,6 +202,7 @@ impl LogManifestStore for ShardLogManifestStore<'_> {
                 value,
                 lease_key: Some(lkey.clone()),
             }],
+            now_ms: 0,
         };
         match self.coord.propose(cmd) {
             Ok(_) => Ok(()),

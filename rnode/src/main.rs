@@ -83,6 +83,7 @@ fn register_worker_heartbeat(
         owner: worker_id,
         lease_until_ms: now.saturating_add(lease_ttl_ms),
         now_ms: now,
+        ttl_ms: lease_ttl_ms,
     }) {
         lifecycle_log.warn(
             now.saturating_mul(1000),
@@ -105,6 +106,7 @@ fn register_worker_heartbeat(
             value,
             lease_key: Some(lease_key),
         }],
+        now_ms: 0,
     }) {
         lifecycle_log.warn(
             now.saturating_mul(1000),

@@ -357,6 +357,7 @@ impl CnodeState {
                 owner,
                 lease_until_ms,
                 now_ms,
+                ttl_ms: _,
             } => {
                 // Leases and KV transactions do not alter cluster topology or
                 // placement, so they must not bump map_epoch.
@@ -369,6 +370,23 @@ impl CnodeState {
                     now_ms,
                 )?;
             }
+            CnodeCommand::RenewLease {
+                key,
+                owner,
+                expected_epoch,
+                lease_until_ms,
+                now_ms,
+                ttl_ms: _,
+            } => {
+                let _ = crate::kv::renew_lease(
+                    &mut self.leases,
+                    key,
+                    owner,
+                    expected_epoch,
+                    lease_until_ms,
+                    now_ms,
+                )?;
+            }
             CnodeCommand::ReleaseLease {
                 key,
                 owner,
@@ -376,19 +394,20 @@ impl CnodeState {
             } => {
                 let _ = crate::kv::release_lease(&mut self.leases, &key, owner, lease_epoch);
             }
-            CnodeCommand::KvTxn { compares, ops } => {
-                // `CnodeCommand::KvTxn` has no wall-clock `now_ms` field on the
-                // wire, so pass 0 here to keep Raft replica apply deterministic
-                // (rejecting released leases with `lease_until_ms == 0`).
-                // Leader admission in `cnode` checks `lease_until_ms > now_ms`
-                // before proposing into the Raft log.
+            CnodeCommand::KvTxn {
+                compares,
+                ops,
+                now_ms,
+            } => {
+                // `now_ms` is stamped by the Raft leader at propose time so
+                // every replica evaluates lease expiry deterministically.
                 let _ = crate::kv::kv_txn(
                     &mut self.kv,
                     &mut self.next_kv_version,
                     &self.leases,
                     compares,
                     ops,
-                    0,
+                    now_ms,
                 )?;
             }
             CnodeCommand::NoOp => {}
@@ -487,6 +506,7 @@ mod tests {
                     value: b"v1".to_vec(),
                     lease_key: None,
                 }],
+                now_ms: 0,
             },
         };
         let (txn_ep1, txn_d1) = state.apply_envelope(txn_env.clone()).unwrap();

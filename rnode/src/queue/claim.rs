@@ -251,6 +251,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
             owner: worker_id,
             lease_until_ms,
             now_ms,
+            ttl_ms: lease_ttl_ms,
         }) {
             Ok(_) => {}
             Err(RepairError::Map(MapError::LeaseHeld { .. })) => continue,
@@ -353,6 +354,7 @@ pub fn claim_next_job<C: RepairCoord + ?Sized>(
                 },
             ],
             ops,
+            now_ms: 0,
         }) {
             Ok(_) => return Ok(Some(job)),
             Err(RepairError::Map(MapError::TxnFailed(_))) => {
@@ -412,6 +414,7 @@ pub fn requeue_job<C: RepairCoord + ?Sized>(
                     },
                 ],
                 ops,
+                now_ms: 0,
             }) {
                 txn_err = Some(e);
             }
@@ -496,6 +499,7 @@ fn transition_terminal<C: RepairCoord + ?Sized>(
             },
         ],
         ops,
+        now_ms: 0,
     })?;
 
     if let Some(owner) = job.assigned_worker {

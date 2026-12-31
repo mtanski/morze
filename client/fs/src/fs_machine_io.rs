@@ -300,6 +300,7 @@ impl GcReplacedExtentsMachine {
                 value: bytes,
                 lease_key: None,
             }],
+            now_ms: 0,
         })))
     }
 
@@ -327,6 +328,7 @@ impl GcReplacedExtentsMachine {
         FsStep::Need(FsNeed::Cnode(CnodeOp::Propose(CnodeCommand::KvTxn {
             compares: Vec::new(),
             ops: vec![KvOp::Delete { key }],
+            now_ms: 0,
         })))
     }
 }

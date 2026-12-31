@@ -166,6 +166,7 @@ impl LogManifestStore for CnodeManifestStore {
             owner: owner_id,
             lease_until_ms: now_ms.saturating_add(ttl_ms),
             now_ms,
+            ttl_ms,
         };
         let mut client = self.client.borrow_mut();
         if let Err(err) = client.propose(&cmd) {
@@ -227,6 +228,7 @@ impl LogManifestStore for CnodeManifestStore {
                 value,
                 lease_key: Some(lease_key.clone()),
             }],
+            now_ms: 0,
         };
 
         let mut client = self.client.borrow_mut();

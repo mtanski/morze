@@ -131,6 +131,7 @@ impl LogManifestStore for LfsManifestStore {
                 value: payload,
                 lease_key: Some(lock_key.clone()),
             }],
+            now_ms: 0,
         }) {
             Ok(_) => Ok(()),
             Err(CnodeClientError::Rpc { code, .. }) if code == CODE_TXN_FAILED => {
@@ -139,6 +140,7 @@ impl LogManifestStore for LfsManifestStore {
                     .lease_get(&lock_key)
                     .ok()
                     .flatten()
+                    .filter(|l| l.owner.is_some())
                     .map(|l| l.lease_epoch)
                     .unwrap_or(0);
                 Err(LogError::StaleEpoch {
@@ -239,7 +241,7 @@ mod tests {
         let mut store2 = LfsManifestStore::new(fs2, "/s3", 202);
 
         let epoch1 = store1
-            .acquire_epoch("wal-fence", 101, 200, 0)
+            .acquire_epoch("wal-fence", 101, 1_000, 0)
             .expect("owner 101 acquire");
 
         let m1 = sample_manifest("wal-fence", epoch1, 1);
@@ -257,13 +259,13 @@ mod tests {
 
         // Let owner 101's short lease expire and verify its zombie write is rejected before takeover.
         let lock_key = store1.lock_key("wal-fence").expect("lock key");
-        let exp_deadline = Instant::now() + Duration::from_secs(5);
+        let exp_deadline = Instant::now() + Duration::from_secs(10);
         while store2
             .fs_mut()
             .cnode
             .lease_get(&lock_key)
             .expect("lease_get")
-            .is_some()
+            .is_some_and(|l| l.owner.is_some())
         {
             assert!(Instant::now() < exp_deadline, "lease did not expire");
             std::thread::sleep(Duration::from_millis(50));

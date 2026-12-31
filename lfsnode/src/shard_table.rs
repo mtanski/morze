@@ -137,6 +137,7 @@ pub fn init_fs_root(
             value: encode_record(&rec)?,
             lease_key: Some(lease_key(0)),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -162,6 +163,7 @@ pub fn acquire_shard_lease(
         owner: lfsnode_id,
         lease_until_ms,
         now_ms,
+        ttl_ms: 0,
     })?;
 
     let lease = coord
@@ -190,6 +192,7 @@ pub fn acquire_shard_lease(
                 value: encode_record(&rec)?,
                 lease_key: Some(lkey),
             }],
+            now_ms: 0,
         })?;
     }
 
@@ -220,6 +223,7 @@ pub fn update_shard_checkpoint(
             value: encode_record(&rec)?,
             lease_key: Some(lkey),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -252,6 +256,7 @@ pub fn begin_split(
             value: encode_record(&parent)?,
             lease_key: Some(lkey),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -279,6 +284,7 @@ pub fn abort_split(
             value: encode_record(&parent)?,
             lease_key: Some(lkey),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -340,6 +346,7 @@ pub fn commit_split(
                 lease_key: Some(c_lkey),
             },
         ],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -382,6 +389,7 @@ pub fn begin_merge(
             value: encode_record(&child)?,
             lease_key: Some(lkey),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -424,6 +432,7 @@ pub fn abort_merge(
             value: encode_record(&child)?,
             lease_key: Some(lkey),
         }],
+        now_ms: 0,
     })?;
     Ok(())
 }
@@ -479,6 +488,7 @@ pub fn abort_expired_merge(
             value: encode_record(&rec)?,
             lease_key: Some(lkey.clone()),
         }],
+        now_ms: 0,
     }) {
         if let Ok(Some(lease)) = coord.lease_get(&lkey) {
             if lease.lease_epoch != lease_epoch {
@@ -535,6 +545,7 @@ pub fn commit_merge(
                 key: crate::lsm_store::lsm_wal_key(child_shard),
             },
         ],
+        now_ms: 0,
     })?;
     Ok(())
 }

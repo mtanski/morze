@@ -306,6 +306,7 @@ fn e2e_multi_lfsnode_active_active_shards() {
             owner: owner1,
             lease_until_ms: now + lease_ttl_ms,
             now_ms: now,
+            ttl_ms: lease_ttl_ms,
         })
         .expect("pin shard 1 lease");
 

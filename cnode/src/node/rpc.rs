@@ -267,7 +267,12 @@ impl CnodeServer {
                     }
                     let reply = match LeaseGetReq::from_capnp(&payload) {
                         Ok(req) => {
-                            let record = self.state.leases.get(&req.key).cloned();
+                            let record = self.state.leases.get(&req.key).cloned().map(|mut rec| {
+                                if rec.lease_until_ms <= now_ms {
+                                    rec.owner = None;
+                                }
+                                rec
+                            });
                             Reply::ok(LeaseGetResp { record }.to_capnp())
                         }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
@@ -283,7 +288,9 @@ impl CnodeServer {
                         continue;
                     }
                     let reply = match LeaseListReq::from_capnp(&payload) {
-                        Ok(req) => Reply::ok(paginate_leases(&self.state.leases, &req).to_capnp()),
+                        Ok(req) => {
+                            Reply::ok(paginate_leases(&self.state.leases, &req, now_ms).to_capnp())
+                        }
                         Err(e) => Reply::err_owned(CODE_INVALID_REQ, e.to_string()),
                     };
                     self.complete(peer_key, request_id, reply, now_ms);
@@ -602,6 +609,14 @@ impl CnodeServer {
                 key,
                 lease_until_ms,
                 now_ms: cmd_now_ms,
+                ttl_ms,
+                ..
+            }
+            | CnodeCommand::RenewLease {
+                key,
+                lease_until_ms,
+                now_ms: cmd_now_ms,
+                ttl_ms,
                 ..
             } => {
                 if key.is_empty() {
@@ -617,11 +632,18 @@ impl CnodeServer {
                     return;
                 }
                 *cmd_now_ms = now_ms;
-                if *lease_until_ms > max_lease {
-                    *lease_until_ms = max_lease;
+                if *ttl_ms > 0 {
+                    *lease_until_ms = now_ms.saturating_add(*ttl_ms).min(max_lease);
+                } else {
+                    *lease_until_ms = (*lease_until_ms).min(max_lease);
                 }
             }
-            CnodeCommand::KvTxn { compares, ops } => {
+            CnodeCommand::KvTxn {
+                compares,
+                ops,
+                now_ms: cmd_now_ms,
+            } => {
+                *cmd_now_ms = now_ms;
                 if ops.iter().any(|op| {
                     matches!(op, morze_cnode_proto::KvOp::Put { key, .. } if key.is_empty())
                 }) {
@@ -911,6 +933,7 @@ pub(super) fn paginate_kv(map: &BTreeMap<String, KvEntry>, req: &KvListReq) -> K
 pub(super) fn paginate_leases(
     map: &BTreeMap<String, LeaseRecord>,
     req: &LeaseListReq,
+    now_ms: u64,
 ) -> LeaseListResp {
     let limit = if req.limit == 0 {
         DEFAULT_LIST_LIMIT
@@ -929,7 +952,11 @@ pub(super) fn paginate_leases(
             break;
         }
         approx_bytes += rec_bytes;
-        records.push(v.clone());
+        let mut rec = v.clone();
+        if rec.lease_until_ms <= now_ms {
+            rec.owner = None;
+        }
+        records.push(rec);
     }
     let next_cursor = if has_more {
         records.last().map(|r| r.key.clone()).unwrap_or_default()

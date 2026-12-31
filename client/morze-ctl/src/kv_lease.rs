@@ -88,6 +88,7 @@ pub(crate) fn handle_kv(
                         value: bytes,
                         lease_key: lease_key.clone(),
                     }],
+                    now_ms: 0,
                 })
                 .map_err(|e| CliError::runtime(format!("kv put failed: {e}")))?;
             if json {
@@ -108,6 +109,7 @@ pub(crate) fn handle_kv(
                 .propose(&CnodeCommand::KvTxn {
                     compares: Vec::new(),
                     ops: vec![KvOp::Delete { key: key.clone() }],
+                    now_ms: 0,
                 })
                 .map_err(|e| CliError::runtime(format!("kv delete failed: {e}")))?;
             if json {
@@ -207,6 +209,7 @@ pub(crate) fn handle_lease(
                     owner: *owner,
                     lease_until_ms,
                     now_ms: now,
+                    ttl_ms: *ttl_ms,
                 })
                 .map_err(|e| CliError::runtime(format!("lease acquire failed: {e}")))?;
             let rec = client

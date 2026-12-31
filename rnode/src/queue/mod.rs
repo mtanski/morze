@@ -392,6 +392,7 @@ pub fn enqueue_or_escalate_job<C: RepairCoord + ?Sized>(
     coord.propose(CnodeCommand::KvTxn {
         compares: prepared.compares,
         ops: prepared.ops,
+        now_ms: 0,
     })?;
     Ok(prepared.job)
 }
@@ -430,7 +431,11 @@ pub fn enqueue_or_escalate_batch<C: RepairCoord + ?Sized>(
         }
         let compares = std::mem::take(batch_compares);
         let ops = std::mem::take(batch_ops);
-        match coord.propose(CnodeCommand::KvTxn { compares, ops }) {
+        match coord.propose(CnodeCommand::KvTxn {
+            compares,
+            ops,
+            now_ms: 0,
+        }) {
             Ok(_) => {
                 results.extend(batch_jobs.drain(..));
                 batch_items.clear();
@@ -587,7 +592,11 @@ pub fn gc_terminal_jobs<C: RepairCoord + ?Sized>(
                 ops.push(KvOp::Delete { key: prio.clone() });
             }
         }
-        match coord.propose(CnodeCommand::KvTxn { compares, ops }) {
+        match coord.propose(CnodeCommand::KvTxn {
+            compares,
+            ops,
+            now_ms: 0,
+        }) {
             Ok(_) => {
                 *deleted += batch.len();
             }
@@ -603,6 +612,7 @@ pub fn gc_terminal_jobs<C: RepairCoord + ?Sized>(
                             version: *version,
                         }],
                         ops: single_ops,
+                        now_ms: 0,
                     }) {
                         Ok(_) => *deleted += 1,
                         Err(RepairError::Map(MapError::TxnFailed(_))) => {}

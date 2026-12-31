@@ -450,6 +450,17 @@ pub enum CnodeCommand {
         owner: NodeId,
         lease_until_ms: u64,
         now_ms: u64,
+        #[serde(default)]
+        ttl_ms: u64,
+    },
+    RenewLease {
+        key: String,
+        owner: NodeId,
+        expected_epoch: u64,
+        lease_until_ms: u64,
+        now_ms: u64,
+        #[serde(default)]
+        ttl_ms: u64,
     },
     ReleaseLease {
         key: String,
@@ -459,6 +470,8 @@ pub enum CnodeCommand {
     KvTxn {
         compares: Vec<crate::kv::KvCompare>,
         ops: Vec<crate::kv::KvOp>,
+        #[serde(default)]
+        now_ms: u64,
     },
     NoOp,
 }

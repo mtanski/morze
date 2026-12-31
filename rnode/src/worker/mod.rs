@@ -64,6 +64,7 @@ impl<'a> LeaseRenewer<'a> {
             owner: self.owner,
             lease_until_ms: now.saturating_add(self.lease_ttl_ms),
             now_ms: now,
+            ttl_ms: self.lease_ttl_ms,
         })?;
         let current_epoch = coord.lease_get(&lkey)?.map(|l| l.lease_epoch).unwrap_or(0);
         if current_epoch != self.lease_epoch {

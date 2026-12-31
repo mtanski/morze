@@ -91,6 +91,7 @@ impl FsClient {
             owner: owner_id,
             lease_until_ms: now.saturating_add(ttl_ms),
             now_ms: now,
+            ttl_ms,
         })?;
         let lease = self
             .cnode
@@ -144,6 +145,7 @@ impl FsClient {
                 value: value.to_vec(),
                 lease_key: None,
             }],
+            now_ms: 0,
         })?;
         Ok(())
     }

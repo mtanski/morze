@@ -391,6 +391,7 @@ fn paginate_kv_and_leases_respect_limit_and_byte_budget() {
                 cursor: cursor.clone(),
                 limit: 3,
             },
+            1_000,
         );
         lease_pages += 1;
         got_leases.extend(resp.records);
@@ -733,6 +734,7 @@ fn acquire_lease_clamps_client_now_ms_and_rejects_steal() {
                 owner: 101,
                 lease_until_ms: now.saturating_add(5_000),
                 now_ms: now,
+                ttl_ms: 0,
             },
         };
         match rpc_call(OP_PROPOSE, &acq.to_capnp()) {
@@ -752,10 +754,224 @@ fn acquire_lease_clamps_client_now_ms_and_rejects_steal() {
             owner: 202,
             lease_until_ms: u64::MAX,
             now_ms: u64::MAX,
+            ttl_ms: 0,
         },
     };
     let _ = rpc_call(OP_PROPOSE, &steal.to_capnp())
         .expect_err("AcquireLease with now_ms=u64::MAX must not steal active lease");
+
+    // RenewLease with spoofed client now_ms=u64::MAX still succeeds because leader stamps now_ms.
+    let renew = ProposeEnvelope {
+        client_id: 1,
+        proposal_seq: 2,
+        command: CnodeCommand::RenewLease {
+            key: "lock/adv".to_string(),
+            owner: 101,
+            expected_epoch: 1,
+            lease_until_ms: now.saturating_add(10_000),
+            now_ms: u64::MAX,
+            ttl_ms: 0,
+        },
+    };
+    rpc_call(OP_PROPOSE, &renew.to_capnp())
+        .expect("RenewLease with spoofed now_ms=u64::MAX must use leader now_ms");
+
+    // RenewLease with empty key is rejected.
+    let bad_renew = ProposeEnvelope {
+        client_id: 1,
+        proposal_seq: 3,
+        command: CnodeCommand::RenewLease {
+            key: String::new(),
+            owner: 101,
+            expected_epoch: 1,
+            lease_until_ms: now.saturating_add(10_000),
+            now_ms: now,
+            ttl_ms: 0,
+        },
+    };
+    let _ = rpc_call(OP_PROPOSE, &bad_renew.to_capnp())
+        .expect_err("RenewLease with empty key must be rejected");
+
+    // KvTxn with spoofed now_ms=u64::MAX still succeeds because leader stamps now_ms.
+    let txn_ok = ProposeEnvelope {
+        client_id: 1,
+        proposal_seq: 4,
+        command: CnodeCommand::KvTxn {
+            compares: vec![KvCompare::LeaseEpochEq {
+                lease_key: "lock/adv".to_string(),
+                epoch: 1,
+            }],
+            ops: vec![KvOp::Put {
+                key: "k/adv".to_string(),
+                value: b"stamped".to_vec(),
+                lease_key: Some("lock/adv".to_string()),
+            }],
+            now_ms: u64::MAX,
+        },
+    };
+    rpc_call(OP_PROPOSE, &txn_ok.to_capnp())
+        .expect("KvTxn with spoofed now_ms=u64::MAX must use leader now_ms");
+
+    // Acquire a short-lived lease and wait for natural expiry to verify authoritative server-side
+    // expiry on LeaseGet and LeaseList, plus RenewLease/KvTxn rejection with spoofed now_ms=0.
+    let short_until = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64)
+        .saturating_add(200);
+    let short_acq = ProposeEnvelope {
+        client_id: 3,
+        proposal_seq: 1,
+        command: CnodeCommand::AcquireLease {
+            key: "lock/short".to_string(),
+            owner: 303,
+            lease_until_ms: short_until,
+            now_ms: 0,
+            ttl_ms: 0,
+        },
+    };
+    rpc_call(OP_PROPOSE, &short_acq.to_capnp()).expect("short AcquireLease");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let lg_bytes = rpc_call(
+        crate::wire::OP_LEASE_GET,
+        &crate::capnp_codec::LeaseGetReq {
+            key: "lock/short".to_string(),
+        }
+        .to_capnp(),
+    )
+    .expect("LeaseGet");
+    let lg_resp = crate::capnp_codec::LeaseGetResp::from_capnp(&lg_bytes).expect("decode LeaseGetResp");
+    if let Some(rec) = lg_resp.record {
+        assert_eq!(rec.owner, None, "expired LeaseGet must clear owner");
+        assert_eq!(rec.lease_epoch, 2);
+        assert_eq!(rec.lease_until_ms, short_until);
+    }
+
+    let ll_bytes = rpc_call(
+        crate::wire::OP_LEASE_LIST,
+        &LeaseListReq {
+            prefix: "lock/short".to_string(),
+            cursor: String::new(),
+            limit: 10,
+        }
+        .to_capnp(),
+    )
+    .expect("LeaseList");
+    let ll_resp = crate::capnp_codec::LeaseListResp::from_capnp(&ll_bytes).expect("decode LeaseListResp");
+    for rec in ll_resp.records {
+        assert_eq!(rec.owner, None, "expired LeaseList must clear owner");
+        assert_eq!(rec.lease_epoch, 2);
+        assert_eq!(rec.lease_until_ms, short_until);
+    }
+
+    // Spoofed now_ms=0 on RenewLease and KvTxn must NOT resurrect the expired lease.
+    let expired_renew = ProposeEnvelope {
+        client_id: 3,
+        proposal_seq: 2,
+        command: CnodeCommand::RenewLease {
+            key: "lock/short".to_string(),
+            owner: 303,
+            expected_epoch: 2,
+            lease_until_ms: short_until.saturating_add(5_000),
+            now_ms: 0,
+            ttl_ms: 0,
+        },
+    };
+    let _ = rpc_call(OP_PROPOSE, &expired_renew.to_capnp())
+        .expect_err("expired RenewLease with spoofed now_ms=0 must fail");
+
+    let expired_txn = ProposeEnvelope {
+        client_id: 3,
+        proposal_seq: 3,
+        command: CnodeCommand::KvTxn {
+            compares: vec![KvCompare::LeaseEpochEq {
+                lease_key: "lock/short".to_string(),
+                epoch: 2,
+            }],
+            ops: vec![KvOp::Put {
+                key: "k/short".to_string(),
+                value: b"zombie".to_vec(),
+                lease_key: Some("lock/short".to_string()),
+            }],
+            now_ms: 0,
+        },
+    };
+    let _ = rpc_call(OP_PROPOSE, &expired_txn.to_capnp())
+        .expect_err("expired KvTxn with spoofed now_ms=0 must fail");
+
+    // Relative ttl_ms on AcquireLease and RenewLease with zero client clock fields.
+    let before_rel = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let rel_acq = ProposeEnvelope {
+        client_id: 4,
+        proposal_seq: 1,
+        command: CnodeCommand::AcquireLease {
+            key: "lock/rel".to_string(),
+            owner: 404,
+            lease_until_ms: 0,
+            now_ms: 0,
+            ttl_ms: 5_000,
+        },
+    };
+    rpc_call(OP_PROPOSE, &rel_acq.to_capnp())
+        .expect("AcquireLease with ttl_ms > 0, lease_until_ms=0, now_ms=0 must succeed");
+    let rel_get = rpc_call(
+        crate::wire::OP_LEASE_GET,
+        &crate::capnp_codec::LeaseGetReq {
+            key: "lock/rel".to_string(),
+        }
+        .to_capnp(),
+    )
+    .expect("LeaseGet lock/rel after acquire");
+    let rel_rec = crate::capnp_codec::LeaseGetResp::from_capnp(&rel_get)
+        .expect("decode LeaseGetResp")
+        .record
+        .expect("lock/rel record present");
+    assert_eq!(rel_rec.owner, Some(404));
+    assert!(
+        rel_rec.lease_until_ms > before_rel,
+        "AcquireLease with ttl_ms must set lease_until_ms ({}) > cnode now_ms ({})",
+        rel_rec.lease_until_ms,
+        before_rel
+    );
+
+    let rel_renew = ProposeEnvelope {
+        client_id: 4,
+        proposal_seq: 2,
+        command: CnodeCommand::RenewLease {
+            key: "lock/rel".to_string(),
+            owner: 404,
+            expected_epoch: rel_rec.lease_epoch,
+            lease_until_ms: 0,
+            now_ms: 0,
+            ttl_ms: 15_000,
+        },
+    };
+    rpc_call(OP_PROPOSE, &rel_renew.to_capnp())
+        .expect("RenewLease with ttl_ms > 0, lease_until_ms=0, now_ms=0 must succeed");
+    let rel_get2 = rpc_call(
+        crate::wire::OP_LEASE_GET,
+        &crate::capnp_codec::LeaseGetReq {
+            key: "lock/rel".to_string(),
+        }
+        .to_capnp(),
+    )
+    .expect("LeaseGet lock/rel after renew");
+    let rel_rec2 = crate::capnp_codec::LeaseGetResp::from_capnp(&rel_get2)
+        .expect("decode LeaseGetResp")
+        .record
+        .expect("lock/rel record present after renew");
+    assert_eq!(rel_rec2.owner, Some(404));
+    assert_eq!(rel_rec2.lease_epoch, rel_rec.lease_epoch);
+    assert!(
+        rel_rec2.lease_until_ms > rel_rec.lease_until_ms,
+        "RenewLease with longer ttl_ms must extend lease_until_ms ({}) > {}",
+        rel_rec2.lease_until_ms,
+        rel_rec.lease_until_ms
+    );
 
     server.join();
 }
@@ -773,6 +989,7 @@ fn kv_compare_lease_epoch_eq_rejects_unowned_lease() {
             value: b"v1".to_vec(),
             lease_key: None,
         }],
+        now_ms: 0,
     };
     assert!(map.apply(txn).is_err());
 }

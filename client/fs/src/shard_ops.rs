@@ -58,6 +58,7 @@ impl FsClient {
                 value,
                 lease_key: Some(lease_key(ROOT_SHARD_ID)),
             }],
+            now_ms: 0,
         })?;
         Ok(())
     }

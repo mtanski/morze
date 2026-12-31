@@ -252,6 +252,15 @@ struct CnodeCommand {
       owner @24 :UInt64;
       leaseUntilMs @25 :UInt64;
       nowMs @26 :UInt64;
+      ttlMs @40 :UInt64;
+    }
+    renewLease :group {
+      key @35 :Text;
+      owner @36 :UInt64;
+      expectedEpoch @37 :UInt64;
+      leaseUntilMs @38 :UInt64;
+      nowMs @39 :UInt64;
+      ttlMs @41 :UInt64;
     }
     releaseLease :group {
       key @27 :Text;
@@ -261,6 +270,7 @@ struct CnodeCommand {
     kvTxn :group {
       compares @30 :List(KvCompare);
       ops @31 :List(KvOp);
+      nowMs @34 :UInt64;
     }
     noOp @32 :Void;
   }

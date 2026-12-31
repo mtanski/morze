@@ -151,6 +151,7 @@ pub fn try_register(coord: &CnodeCoordClient, id: u64, lane_addrs: &[SocketAddr]
                 value,
                 lease_key: None,
             }],
+            now_ms: 0,
         })
         .is_ok()
 }

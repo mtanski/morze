@@ -176,12 +176,30 @@ fn write_cnode_command(cmd: &CnodeCommand, mut root: cp::cnode_command::Builder<
             owner,
             lease_until_ms,
             now_ms,
+            ttl_ms,
         } => {
             let mut b = root.init_acquire_lease();
             b.set_key(key.as_str());
             b.set_owner(*owner);
             b.set_lease_until_ms(*lease_until_ms);
             b.set_now_ms(*now_ms);
+            b.set_ttl_ms(*ttl_ms);
+        }
+        CnodeCommand::RenewLease {
+            key,
+            owner,
+            expected_epoch,
+            lease_until_ms,
+            now_ms,
+            ttl_ms,
+        } => {
+            let mut b = root.init_renew_lease();
+            b.set_key(key.as_str());
+            b.set_owner(*owner);
+            b.set_expected_epoch(*expected_epoch);
+            b.set_lease_until_ms(*lease_until_ms);
+            b.set_now_ms(*now_ms);
+            b.set_ttl_ms(*ttl_ms);
         }
         CnodeCommand::ReleaseLease {
             key,
@@ -193,8 +211,13 @@ fn write_cnode_command(cmd: &CnodeCommand, mut root: cp::cnode_command::Builder<
             b.set_owner(*owner);
             b.set_lease_epoch(*lease_epoch);
         }
-        CnodeCommand::KvTxn { compares, ops } => {
+        CnodeCommand::KvTxn {
+            compares,
+            ops,
+            now_ms,
+        } => {
             let mut b = root.init_kv_txn();
+            b.set_now_ms(*now_ms);
             let mut clist = b.reborrow().init_compares(compares.len() as u32);
             for (i, cmp) in compares.iter().enumerate() {
                 let mut cb = clist.reborrow().get(i as u32);
@@ -319,6 +342,15 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
             owner: c.get_owner(),
             lease_until_ms: c.get_lease_until_ms(),
             now_ms: c.get_now_ms(),
+            ttl_ms: c.get_ttl_ms(),
+        },
+        cp::cnode_command::RenewLease(c) => CnodeCommand::RenewLease {
+            key: read_text(c.get_key())?,
+            owner: c.get_owner(),
+            expected_epoch: c.get_expected_epoch(),
+            lease_until_ms: c.get_lease_until_ms(),
+            now_ms: c.get_now_ms(),
+            ttl_ms: c.get_ttl_ms(),
         },
         cp::cnode_command::ReleaseLease(c) => CnodeCommand::ReleaseLease {
             key: read_text(c.get_key())?,
@@ -326,6 +358,7 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
             lease_epoch: c.get_lease_epoch(),
         },
         cp::cnode_command::KvTxn(c) => {
+            let now_ms = c.get_now_ms();
             let clist = c.get_compares().map_err(|e| capnp_err(e.to_string()))?;
             let c_len = check_list_len(clist.len(), MAX_LIST_LEN, "kv_txn.compares")?;
             let mut compares = Vec::with_capacity(c_len);
@@ -368,7 +401,11 @@ fn read_cnode_command(r: cp::cnode_command::Reader<'_>) -> Result<CnodeCommand, 
                     },
                 });
             }
-            CnodeCommand::KvTxn { compares, ops }
+            CnodeCommand::KvTxn {
+                compares,
+                ops,
+                now_ms,
+            }
         }
         cp::cnode_command::NoOp(()) => CnodeCommand::NoOp,
     })

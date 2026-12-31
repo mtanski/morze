@@ -174,6 +174,7 @@ mod tests {
             owner: 1,
             lease_until_ms: 9000,
             now_ms: 1000,
+            ttl_ms: 0,
         })
         .unwrap();
         st.apply(CnodeCommand::KvTxn {
@@ -183,6 +184,7 @@ mod tests {
                 value: vec![0, 1, 2, 255],
                 lease_key: Some("l/1".to_string()),
             }],
+            now_ms: 1000,
         })
         .unwrap();
         st
@@ -370,6 +372,15 @@ mod tests {
                 owner: 7,
                 lease_until_ms: 9999,
                 now_ms: 1000,
+                ttl_ms: 8999,
+            },
+            CnodeCommand::RenewLease {
+                key: "l/1".to_string(),
+                owner: 7,
+                expected_epoch: 1,
+                lease_until_ms: 12000,
+                now_ms: 2000,
+                ttl_ms: 10000,
             },
             CnodeCommand::ReleaseLease {
                 key: "l/1".to_string(),
@@ -399,6 +410,7 @@ mod tests {
                         key: "k/1".to_string(),
                     },
                 ],
+                now_ms: 1234,
             },
             CnodeCommand::NoOp,
         ];

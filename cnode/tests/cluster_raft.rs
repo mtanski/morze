@@ -480,6 +480,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
         owner: 101,
         lease_until_ms,
         now_ms,
+        ttl_ms: 0,
     };
     assert!(propose_cmd(leader_addr, None, 30, 1, acq, Duration::from_secs(5)).is_ok());
 
@@ -488,6 +489,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
         owner: 102,
         lease_until_ms: lease_until_ms + 5_000,
         now_ms: now_ms + 100,
+        ttl_ms: 0,
     };
     assert!(propose_cmd(leader_addr, None, 31, 1, steal, Duration::from_secs(5)).is_err());
 
@@ -508,6 +510,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
                 lease_key: None,
             },
         ],
+        now_ms: 0,
     };
     assert!(propose_cmd(leader_addr, None, 30, 2, txn1, Duration::from_secs(5)).is_ok());
 
@@ -521,6 +524,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
             value: b"v1-updated".to_vec(),
             lease_key: Some("lock/alpha".to_string()),
         }],
+        now_ms: 0,
     };
     assert!(propose_cmd(leader_addr, None, 30, 3, txn2, Duration::from_secs(5)).is_ok());
 
@@ -534,6 +538,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
             value: b"zombie".to_vec(),
             lease_key: Some("lock/alpha".to_string()),
         }],
+        now_ms: 0,
     };
     assert!(propose_cmd(leader_addr, None, 30, 4, zombie_txn, Duration::from_secs(5)).is_err());
 
@@ -580,6 +585,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
         owner: 102,
         lease_until_ms: lease_until_ms + 10_000,
         now_ms: lease_until_ms,
+        ttl_ms: 0,
     };
     assert!(propose_cmd(new_leader_addr, None, 31, 2, takeover, Duration::from_secs(5)).is_ok());
     let lease = lease_get(new_leader_addr, "lock/alpha").expect("lease missing after takeover");
@@ -596,6 +602,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
             value: b"stale-owner-101".to_vec(),
             lease_key: Some("lock/alpha".to_string()),
         }],
+        now_ms: 0,
     };
     assert!(propose_cmd(new_leader_addr, None, 30, 6, fenced_txn, Duration::from_secs(5)).is_err());
 
@@ -609,6 +616,7 @@ fn three_node_raft_kv_lease_and_txn_failover() {
             value: b"owner-102".to_vec(),
             lease_key: Some("lock/alpha".to_string()),
         }],
+        now_ms: 0,
     };
     assert!(propose_cmd(new_leader_addr, None, 31, 3, fresh_txn, Duration::from_secs(5)).is_ok());
     let k1 = kv_get(new_leader_addr, "k1").expect("k1 missing after fresh txn");
@@ -730,6 +738,7 @@ fn duplicate_propose_envelope_replays_original_epoch_across_failover() {
             value: b"once".to_vec(),
             lease_key: None,
         }],
+        now_ms: 0,
     };
     let kv_epoch = propose_cmd(
         leader_addr,

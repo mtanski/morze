@@ -51,14 +51,15 @@ fn cnode_acquire_lease(
     key: &str,
     owner: u64,
     ttl_ms: u64,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Result<LeaseInfo, DbStorageError> {
     cnode
         .propose(&CnodeCommand::AcquireLease {
             key: key.to_string(),
             owner,
-            lease_until_ms: now_ms.saturating_add(ttl_ms),
-            now_ms,
+            lease_until_ms: 0,
+            now_ms: 0,
+            ttl_ms,
         })
         .map_err(map_cnode_err)?;
     let rec = cnode
@@ -87,32 +88,25 @@ fn cnode_renew_lease(
     owner: u64,
     expected_epoch: u64,
     ttl_ms: u64,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Result<LeaseInfo, DbStorageError> {
-    let before = cnode
-        .lease_get(key)
-        .map_err(map_cnode_err)?
-        .ok_or_else(|| DbStorageError::LeaseLost(format!("lease '{key}' missing")))?;
-    if before.owner != Some(owner) || before.lease_epoch != expected_epoch {
-        return Err(DbStorageError::LeaseLost(format!(
-            "lease '{key}' mismatch: owner={:?} epoch={}, expected owner={owner} epoch={expected_epoch}",
-            before.owner, before.lease_epoch
-        )));
-    }
-    if before.lease_until_ms <= now_ms {
-        return Err(DbStorageError::LeaseLost(format!(
-            "lease '{key}' expired at {} (now {now_ms})",
-            before.lease_until_ms
-        )));
-    }
     cnode
-        .propose(&CnodeCommand::AcquireLease {
+        .propose(&CnodeCommand::RenewLease {
             key: key.to_string(),
             owner,
-            lease_until_ms: now_ms.saturating_add(ttl_ms),
-            now_ms,
+            expected_epoch,
+            lease_until_ms: 0,
+            now_ms: 0,
+            ttl_ms,
         })
-        .map_err(map_cnode_err)?;
+        .map_err(|err| match err {
+            CnodeClientError::Rpc { code, message }
+                if code == CODE_TXN_FAILED || code == CODE_LEASE_HELD =>
+            {
+                DbStorageError::LeaseLost(message)
+            }
+            other => map_cnode_err(other),
+        })?;
     let after = cnode
         .lease_get(key)
         .map_err(map_cnode_err)?
@@ -200,6 +194,7 @@ struct LfsFsInner {
 /// Lane hot-path reads and WAL appends use the lock-free `LaneLfsBridge` instead.
 pub struct LfsFsBackend {
     inner: LaneCell<LfsFsInner>,
+    owner_thread: std::thread::ThreadId,
 }
 
 impl LfsFsBackend {
@@ -209,8 +204,24 @@ impl LfsFsBackend {
         let fs = FsClient::from_anchor(&anchor).map_err(map_fs_err)?;
         Ok(Self {
             inner: LaneCell::new(LfsFsInner { fs, cnode }),
+            owner_thread: std::thread::current().id(),
         })
     }
+
+    #[inline]
+    fn with_inner<R>(&self, f: impl FnOnce(&mut LfsFsInner) -> R) -> R {
+        assert_owner_thread(self.owner_thread);
+        self.inner.with_mut(f)
+    }
+}
+
+#[inline]
+fn assert_owner_thread(owner_thread: std::thread::ThreadId) {
+    assert_eq!(
+        std::thread::current().id(),
+        owner_thread,
+        "LfsFsBackend accessed from non-owner thread"
+    );
 }
 
 impl DbFsBackend for LfsFsBackend {
@@ -219,7 +230,7 @@ impl DbFsBackend for LfsFsBackend {
         if parts.is_empty() {
             return Ok(());
         }
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let mut cur = String::new();
             for part in parts {
                 cur.push('/');
@@ -248,7 +259,7 @@ impl DbFsBackend for LfsFsBackend {
     }
 
     fn put_file(&self, path: &str, data: &[u8]) -> Result<(), DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             match st.fs.stat(path) {
                 Ok(_) => {
                     let _ = st.fs.unlink_and_gc(path).map_err(map_fs_err)?;
@@ -266,7 +277,7 @@ impl DbFsBackend for LfsFsBackend {
         if data.is_empty() {
             return Ok(());
         }
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             match st.fs.stat(path) {
                 Ok(_) => {}
                 Err(FsClientError::NotFound(_)) => {
@@ -285,36 +296,33 @@ impl DbFsBackend for LfsFsBackend {
     }
 
     fn seal_file(&self, path: &str) -> Result<(), DbStorageError> {
-        self.inner
-            .with_mut(|st| st.fs.seal_file(path).map_err(map_fs_err))
+        self.with_inner(|st| st.fs.seal_file(path).map_err(map_fs_err))
     }
 
     fn read_file(&self, path: &str) -> Result<Vec<u8>, DbStorageError> {
-        self.inner
-            .with_mut(|st| st.fs.read_file(path).map_err(map_fs_err))
+        self.with_inner(|st| st.fs.read_file(path).map_err(map_fs_err))
     }
 
     fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, DbStorageError> {
-        self.inner
-            .with_mut(|st| st.fs.read_range(path, offset, len).map_err(map_fs_err))
+        self.with_inner(|st| st.fs.read_range(path, offset, len).map_err(map_fs_err))
     }
 
     fn readdir_names(&self, path: &str) -> Result<Vec<String>, DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let entries = st.fs.readdir(path).map_err(map_fs_err)?;
             Ok(entries.into_iter().map(|(name, _)| name).collect())
         })
     }
 
     fn reflink(&self, src: &str, dst: &str) -> Result<(), DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let _ = st.fs.reflink(src, dst, 0, None).map_err(map_fs_err)?;
             Ok(())
         })
     }
 
     fn unlink_and_gc(&self, path: &str) -> Result<(), DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let _ = st.fs.unlink_and_gc(path).map_err(map_fs_err)?;
             Ok(())
         })
@@ -325,12 +333,11 @@ impl DbFsBackend for LfsFsBackend {
             pool_id: Some(pool_id),
             ..Default::default()
         };
-        self.inner
-            .with_mut(|st| st.fs.set_dir_settings(path, settings).map_err(map_fs_err))
+        self.with_inner(|st| st.fs.set_dir_settings(path, settings).map_err(map_fs_err))
     }
 
     fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let entry = st.cnode.kv_get(key).map_err(map_cnode_err)?;
             Ok(entry.map(|e| e.value))
         })
@@ -343,7 +350,7 @@ impl DbFsBackend for LfsFsBackend {
         new_value: &[u8],
         required_lease: Option<&LeaseFence>,
     ) -> CasOutcome {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             let mut compares = Vec::with_capacity(2);
             let mut lease_key_opt = None;
 
@@ -395,6 +402,7 @@ impl DbFsBackend for LfsFsBackend {
                     value: new_value.to_vec(),
                     lease_key: lease_key_opt,
                 }],
+                now_ms: 0,
             };
 
             match st.cnode.propose(&cmd) {
@@ -416,8 +424,7 @@ impl DbFsBackend for LfsFsBackend {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<LeaseInfo, DbStorageError> {
-        self.inner
-            .with_mut(|st| cnode_acquire_lease(&mut st.cnode, key, owner, ttl_ms, now_ms))
+        self.with_inner(|st| cnode_acquire_lease(&mut st.cnode, key, owner, ttl_ms, now_ms))
     }
 
     fn renew_lease(
@@ -428,7 +435,7 @@ impl DbFsBackend for LfsFsBackend {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<LeaseInfo, DbStorageError> {
-        self.inner.with_mut(|st| {
+        self.with_inner(|st| {
             cnode_renew_lease(&mut st.cnode, key, owner, expected_epoch, ttl_ms, now_ms)
         })
     }
@@ -439,26 +446,42 @@ impl DbFsBackend for LfsFsBackend {
         owner: u64,
         expected_epoch: u64,
     ) -> Result<(), DbStorageError> {
-        self.inner
-            .with_mut(|st| cnode_release_lease(&mut st.cnode, key, owner, expected_epoch))
+        self.with_inner(|st| cnode_release_lease(&mut st.cnode, key, owner, expected_epoch))
     }
 
-    fn list_leases(&self, prefix: &str, now_ms: u64) -> Result<Vec<LeaseInfo>, DbStorageError> {
-        self.inner.with_mut(|st| {
+    fn list_leases(&self, prefix: &str, _now_ms: u64) -> Result<Vec<LeaseInfo>, DbStorageError> {
+        self.with_inner(|st| {
             let map = st.cnode.lease_list(prefix).map_err(map_cnode_err)?;
             Ok(map
                 .into_values()
                 .map(|rec| LeaseInfo {
                     key: rec.key,
-                    owner: if rec.lease_until_ms > now_ms {
-                        rec.owner
-                    } else {
-                        None
-                    },
+                    owner: rec.owner,
                     lease_epoch: rec.lease_epoch,
                     lease_until_ms: rec.lease_until_ms,
                 })
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_thread_confinement_panics_from_other_thread() {
+        let owner_thread = std::thread::current().id();
+        assert_owner_thread(owner_thread);
+        let handle = std::thread::spawn(move || {
+            assert_owner_thread(owner_thread);
+        });
+        let err = handle.join().expect_err("non-owner thread must panic");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("LfsFsBackend accessed from non-owner thread"));
     }
 }

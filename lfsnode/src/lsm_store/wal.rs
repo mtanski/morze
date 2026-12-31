@@ -199,6 +199,7 @@ pub fn cas_lsm_wal_state(
             value,
             lease_key: Some(lkey.clone()),
         }],
+        now_ms: 0,
     };
     coord.propose(cmd).map(|_| ()).map_err(|e| {
         let msg = e.to_string();
@@ -441,6 +442,7 @@ pub fn cas_lsm_manifest(
             value,
             lease_key: Some(lkey.clone()),
         }],
+        now_ms: 0,
     };
     coord.propose(cmd).map(|_| ()).map_err(|e| {
         let msg = e.to_string();

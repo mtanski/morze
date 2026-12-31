@@ -129,6 +129,44 @@ pub(crate) fn acquire_lease_with_cap(
     Ok(true)
 }
 
+/// Atomically renew an active lease held by `owner` at `expected_epoch`.
+///
+/// Extends `lease_until_ms` to `rec.lease_until_ms.max(lease_until_ms)` without
+/// modifying `lease_epoch` or `next_lease_epoch`, returning `Ok(false)`.
+/// Rejects expired, missing, or mismatched owner/epoch leases with
+/// `Err(MapError::TxnFailed(..))` without mutating state.
+pub fn renew_lease(
+    leases: &mut BTreeMap<String, LeaseRecord>,
+    key: String,
+    owner: NodeId,
+    expected_epoch: u64,
+    lease_until_ms: u64,
+    now_ms: u64,
+) -> Result<bool, MapError> {
+    if lease_until_ms <= now_ms {
+        return Err(MapError::TxnFailed(format!(
+            "lease_until_ms ({lease_until_ms}) must be > now_ms ({now_ms})"
+        )));
+    }
+    let Some(rec) = leases.get_mut(&key) else {
+        return Err(MapError::TxnFailed(format!("lease {key:?} does not exist")));
+    };
+    if rec.owner != Some(owner) || rec.lease_epoch != expected_epoch {
+        return Err(MapError::TxnFailed(format!(
+            "lease {key:?} owner/epoch mismatch: actual owner={:?} epoch={}, expected owner={owner} epoch={expected_epoch}",
+            rec.owner, rec.lease_epoch
+        )));
+    }
+    if rec.lease_until_ms <= now_ms {
+        return Err(MapError::TxnFailed(format!(
+            "lease {key:?} expired at {} (now_ms={now_ms})",
+            rec.lease_until_ms
+        )));
+    }
+    rec.lease_until_ms = rec.lease_until_ms.max(lease_until_ms);
+    Ok(false)
+}
+
 fn alloc_monotonic_id(counter: &mut u64, label: &str) -> Result<u64, MapError> {
     let id = *counter;
     let next = id
@@ -319,6 +357,7 @@ mod tests {
                 owner: 10,
                 lease_until_ms: 1000,
                 now_ms: 100,
+                ttl_ms: 0,
             })
             .unwrap();
         assert_eq!(e1, 0);
@@ -332,6 +371,7 @@ mod tests {
                 owner: 20,
                 lease_until_ms: 2000,
                 now_ms: 500,
+                ttl_ms: 0,
             })
             .unwrap_err();
         assert!(matches!(
@@ -350,6 +390,7 @@ mod tests {
                 owner: 10,
                 lease_until_ms: 1500,
                 now_ms: 500,
+                ttl_ms: 0,
             })
             .unwrap();
         assert_eq!(e_renew, 0);
@@ -383,6 +424,7 @@ mod tests {
                 owner: 20,
                 lease_until_ms: 3000,
                 now_ms: 2000,
+                ttl_ms: 0,
             })
             .unwrap();
         assert_eq!(e_take, 0);
@@ -407,6 +449,7 @@ mod tests {
             owner: 10,
             lease_until_ms: 4000,
             now_ms: 2500,
+            ttl_ms: 0,
         })
         .unwrap();
         assert_eq!(map.leases["shard/0"].owner, Some(10));
@@ -421,6 +464,7 @@ mod tests {
             owner: 1,
             lease_until_ms: 1000,
             now_ms: 0,
+            ttl_ms: 0,
         })
         .unwrap();
         map.apply(CnodeCommand::ExpireLeases {
@@ -433,6 +477,7 @@ mod tests {
             owner: 2,
             lease_until_ms: 2000,
             now_ms: 1000,
+            ttl_ms: 0,
         })
         .unwrap();
         assert_eq!(map.leases["lock/a"].lease_epoch, 2);
@@ -449,6 +494,7 @@ mod tests {
                     value: b"stale".to_vec(),
                     lease_key: Some("lock/a".to_string()),
                 }],
+                now_ms: 0,
             })
             .unwrap_err();
         assert!(matches!(err, MapError::TxnFailed(_)));
@@ -465,6 +511,7 @@ mod tests {
                 value: b"fresh".to_vec(),
                 lease_key: Some("lock/a".to_string()),
             }],
+            now_ms: 0,
         })
         .unwrap();
         assert_eq!(map.kv["data/a"].value, b"fresh");
@@ -493,6 +540,7 @@ mod tests {
                     lease_key: None,
                 },
             ],
+            now_ms: 0,
         })
         .unwrap();
         assert_eq!(map.kv["k1"].version, 1);
@@ -518,6 +566,7 @@ mod tests {
                         key: "k2".to_string(),
                     },
                 ],
+                now_ms: 0,
             })
             .unwrap_err();
         assert!(matches!(err, MapError::TxnFailed(_)));
@@ -544,6 +593,7 @@ mod tests {
                     key: "k2".to_string(),
                 },
             ],
+            now_ms: 0,
         })
         .unwrap();
         assert_eq!(map.kv["k1"].value, b"v1-new");
@@ -637,6 +687,7 @@ mod tests {
                     value: b"v1".to_vec(),
                     lease_key: None,
                 }],
+                now_ms: 0,
             })
             .unwrap();
         let old_ver = state.kv["k/aba"].version;
@@ -651,6 +702,7 @@ mod tests {
                 ops: vec![KvOp::Delete {
                     key: "k/aba".to_string(),
                 }],
+                now_ms: 0,
             })
             .unwrap();
         assert!(!state.kv.contains_key("k/aba"));
@@ -663,6 +715,7 @@ mod tests {
                     value: b"v2".to_vec(),
                     lease_key: None,
                 }],
+                now_ms: 0,
             })
             .unwrap();
         let new_ver = state.kv["k/aba"].version;
@@ -683,6 +736,7 @@ mod tests {
                     value: b"stale".to_vec(),
                     lease_key: None,
                 }],
+                now_ms: 0,
             })
             .unwrap_err();
         assert!(matches!(err, MapError::TxnFailed(_)));
@@ -833,5 +887,150 @@ mod tests {
         assert!(matches!(err, MapError::TxnFailed(_)));
         assert_eq!(kv["a"].value, b"1");
         assert_eq!(exhausted_ver, u64::MAX);
+    }
+
+    #[test]
+    fn state_apply_kv_txn_uses_command_now_ms() {
+        let mut state = CnodeState::new(77);
+        state
+            .apply(CnodeCommand::AcquireLease {
+                key: "lock/ts".to_string(),
+                owner: 5,
+                lease_until_ms: 1000,
+                now_ms: 100,
+                ttl_ms: 0,
+            })
+            .unwrap();
+
+        // Active at now_ms = 999 succeeds.
+        state
+            .apply(CnodeCommand::KvTxn {
+                compares: vec![KvCompare::LeaseEpochEq {
+                    lease_key: "lock/ts".to_string(),
+                    epoch: 1,
+                }],
+                ops: vec![KvOp::Put {
+                    key: "k/ts".to_string(),
+                    value: b"ok".to_vec(),
+                    lease_key: Some("lock/ts".to_string()),
+                }],
+                now_ms: 999,
+            })
+            .unwrap();
+        assert_eq!(state.kv["k/ts"].value, b"ok");
+
+        // Expired at now_ms = 1000 fails without mutation.
+        let err = state
+            .apply(CnodeCommand::KvTxn {
+                compares: vec![KvCompare::LeaseEpochEq {
+                    lease_key: "lock/ts".to_string(),
+                    epoch: 1,
+                }],
+                ops: vec![KvOp::Put {
+                    key: "k/ts".to_string(),
+                    value: b"stale".to_vec(),
+                    lease_key: Some("lock/ts".to_string()),
+                }],
+                now_ms: 1000,
+            })
+            .unwrap_err();
+        assert!(matches!(err, MapError::TxnFailed(_)));
+        assert_eq!(state.kv["k/ts"].value, b"ok");
+    }
+
+    #[test]
+    fn renew_lease_atomic_checks_and_preserves_epoch() {
+        let mut state = CnodeState::new(88);
+        state
+            .apply(CnodeCommand::AcquireLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                lease_until_ms: 1000,
+                now_ms: 100,
+                ttl_ms: 0,
+            })
+            .unwrap();
+        assert_eq!(state.leases["lock/r"].lease_epoch, 1);
+        assert_eq!(state.next_lease_epoch, 2);
+
+        // Active + matching owner/epoch extends lease_until_ms without bumping epoch.
+        state
+            .apply(CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                expected_epoch: 1,
+                lease_until_ms: 2000,
+                now_ms: 500,
+                ttl_ms: 0,
+            })
+            .unwrap();
+        assert_eq!(state.leases["lock/r"].lease_epoch, 1);
+        assert_eq!(state.leases["lock/r"].lease_until_ms, 2000);
+        assert_eq!(state.next_lease_epoch, 2);
+
+        // Shorter lease_until_ms never shrinks an existing lease.
+        state
+            .apply(CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                expected_epoch: 1,
+                lease_until_ms: 1500,
+                now_ms: 500,
+                ttl_ms: 0,
+            })
+            .unwrap();
+        assert_eq!(state.leases["lock/r"].lease_until_ms, 2000);
+
+        // Missing key, mismatched owner, mismatched epoch, non-future deadline, and expired lease all fail
+        // without mutating lease_epoch, lease_until_ms, or next_lease_epoch.
+        for bad in [
+            CnodeCommand::RenewLease {
+                key: "lock/missing".to_string(),
+                owner: 10,
+                expected_epoch: 1,
+                lease_until_ms: 3000,
+                now_ms: 500,
+                ttl_ms: 0,
+            },
+            CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 99,
+                expected_epoch: 1,
+                lease_until_ms: 3000,
+                now_ms: 500,
+                ttl_ms: 0,
+            },
+            CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                expected_epoch: 2,
+                lease_until_ms: 3000,
+                now_ms: 500,
+                ttl_ms: 0,
+            },
+            CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                expected_epoch: 1,
+                lease_until_ms: 500,
+                now_ms: 500,
+                ttl_ms: 0,
+            },
+            CnodeCommand::RenewLease {
+                key: "lock/r".to_string(),
+                owner: 10,
+                expected_epoch: 1,
+                lease_until_ms: 3000,
+                now_ms: 2000,
+                ttl_ms: 0,
+            },
+        ] {
+            let err = state.apply(bad).unwrap_err();
+            assert!(matches!(err, MapError::TxnFailed(_)));
+            assert_eq!(state.leases["lock/r"].owner, Some(10));
+            assert_eq!(state.leases["lock/r"].lease_epoch, 1);
+            assert_eq!(state.leases["lock/r"].lease_until_ms, 2000);
+            assert_eq!(state.next_lease_epoch, 2);
+        }
     }
 }
