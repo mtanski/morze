@@ -3,10 +3,12 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::column_codec::RowCodec;
 use crate::manifest::{LsmManifest, SstMeta};
 use crate::sstable::{
-    SstBlock, SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntryRef,
+    BlockKind, SstBlock, SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntryRef,
     SST_FOOTER_SIZE,
 };
 use crate::{LsmEngine, LsmError};
@@ -426,6 +428,7 @@ impl LsmEngine {
                 .then_with(|| b.sst_id.cmp(&a.sst_id))
         });
 
+        let row_codec = self.cf_row_codec(cf_id);
         let mut readers: Vec<StreamingSstReader<'_>> = Vec::with_capacity(ordered_inputs.len());
         let mut heap = MinRankHeap::with_capacity(ordered_inputs.len());
 
@@ -434,6 +437,7 @@ impl LsmEngine {
                 bytes,
                 meta.clamp_low.as_deref(),
                 meta.clamp_high.as_deref(),
+                row_codec.clone(),
             )?;
             let rank = readers.len();
             if reader.advance()? {
@@ -453,7 +457,8 @@ impl LsmEngine {
             self.config.block_size,
             self.config.bits_per_key,
             target_codec,
-        );
+        )
+        .with_row_codec(row_codec.clone());
         let mut last_key = Vec::new();
 
         while let Some(winner_rank) = heap.pop(&readers) {
@@ -500,7 +505,8 @@ impl LsmEngine {
                     self.config.block_size,
                     self.config.bits_per_key,
                     target_codec,
-                );
+                )
+                .with_row_codec(row_codec.clone());
             }
         }
 
@@ -565,11 +571,12 @@ impl LsmEngine {
                 .then_with(|| b.sst_id.cmp(&a.sst_id))
         });
 
+        let row_codec = self.cf_row_codec(cf_id);
         let mut readers: Vec<RangeSstReader<'_>> = Vec::with_capacity(ordered_inputs.len());
         let mut heap = MinRankHeap::with_capacity(ordered_inputs.len());
 
         for meta in &ordered_inputs {
-            let mut reader = RangeSstReader::new(meta, &mut read_range)?;
+            let mut reader = RangeSstReader::new(meta, row_codec.clone(), &mut read_range)?;
             let rank = readers.len();
             if reader.advance(&mut read_range)? {
                 readers.push(reader);
@@ -588,7 +595,8 @@ impl LsmEngine {
             self.config.block_size,
             self.config.bits_per_key,
             target_codec,
-        );
+        )
+        .with_row_codec(row_codec.clone());
         let mut last_key = Vec::new();
 
         while let Some(winner_rank) = heap.pop(&readers) {
@@ -639,7 +647,8 @@ impl LsmEngine {
                     self.config.block_size,
                     self.config.bits_per_key,
                     target_codec,
-                );
+                )
+                .with_row_codec(row_codec.clone());
             }
         }
 
@@ -901,12 +910,14 @@ struct StreamingSstReader<'a> {
     index: SstIndex,
     next_block_idx: usize,
     current_block: Option<SstBlock>,
+    current_pax_values: Option<(Vec<u8>, Vec<u32>)>,
     block_cursor: usize,
     block_entry_idx: u32,
     key_buf: Vec<u8>,
     current_val_range: Option<(usize, usize)>,
     clamp_low: Option<&'a [u8]>,
     clamp_high: Option<&'a [u8]>,
+    row_codec: Option<Arc<dyn RowCodec>>,
     done: bool,
 }
 
@@ -915,6 +926,7 @@ impl<'a> StreamingSstReader<'a> {
         bytes: &'a [u8],
         clamp_low: Option<&'a [u8]>,
         clamp_high: Option<&'a [u8]>,
+        row_codec: Option<Arc<dyn RowCodec>>,
     ) -> Result<Self, LsmError> {
         if bytes.len() < SST_FOOTER_SIZE {
             return Err(LsmError::Sst(SstError::Truncated));
@@ -939,12 +951,14 @@ impl<'a> StreamingSstReader<'a> {
             index,
             next_block_idx,
             current_block: None,
+            current_pax_values: None,
             block_cursor: 0,
             block_entry_idx: 0,
             key_buf: Vec::new(),
             current_val_range: None,
             clamp_low,
             clamp_high,
+            row_codec,
             done: false,
         })
     }
@@ -961,8 +975,15 @@ impl<'a> StreamingSstReader<'a> {
 
     #[inline]
     fn current_value_ref(&self) -> ValueEntryRef<'_> {
-        match (self.current_block.as_ref(), self.current_val_range) {
-            (Some(block), Some((start, end))) => ValueEntryRef::Put(&block.raw_data()[start..end]),
+        match (
+            self.current_block.as_ref(),
+            self.current_pax_values.as_ref(),
+            self.current_val_range,
+        ) {
+            (_, Some((vals, _)), Some((start, end))) => ValueEntryRef::Put(&vals[start..end]),
+            (Some(block), None, Some((start, end))) => {
+                ValueEntryRef::Put(&block.decoded_values()[start..end])
+            }
             _ => ValueEntryRef::Tombstone,
         }
     }
@@ -973,11 +994,12 @@ impl<'a> StreamingSstReader<'a> {
         }
         loop {
             if let Some(ref block) = self.current_block {
-                while let Some((next_cur, val_range)) = block.decode_entry_offsets_at(
+                while let Some((next_cur, raw_val_range)) = block.decode_entry_offsets_at(
                     self.block_cursor,
                     self.block_entry_idx,
                     &mut self.key_buf,
                 ) {
+                    let row_idx = self.block_entry_idx as usize;
                     self.block_cursor = next_cur;
                     self.block_entry_idx += 1;
                     let k = self.key_buf.as_slice();
@@ -985,6 +1007,7 @@ impl<'a> StreamingSstReader<'a> {
                         if k >= hi {
                             self.done = true;
                             self.current_block = None;
+                            self.current_pax_values = None;
                             self.current_val_range = None;
                             return Ok(false);
                         }
@@ -994,10 +1017,19 @@ impl<'a> StreamingSstReader<'a> {
                             continue;
                         }
                     }
-                    self.current_val_range = val_range;
+                    self.current_val_range = if let Some((_, ref offs)) = self.current_pax_values {
+                        block.live_index_for_row(row_idx).and_then(|live_idx| {
+                            let s = *offs.get(live_idx)? as usize;
+                            let e = *offs.get(live_idx + 1)? as usize;
+                            Some((s, e))
+                        })
+                    } else {
+                        raw_val_range
+                    };
                     return Ok(true);
                 }
                 self.current_block = None;
+                self.current_pax_values = None;
                 self.current_val_range = None;
             }
 
@@ -1015,7 +1047,17 @@ impl<'a> StreamingSstReader<'a> {
             if b_end > self.footer_start {
                 return Err(LsmError::Sst(SstError::Truncated));
             }
-            self.current_block = Some(SstBlock::decode(&self.bytes[b_start..b_end])?);
+            let block = SstBlock::decode_with_codec_and_schemas(
+                &self.bytes[b_start..b_end],
+                self.row_codec.clone(),
+                self.index.schemas(),
+            )?;
+            self.current_pax_values = if block.block_kind() == BlockKind::ColumnarPax {
+                Some(block.materialize_pax_block()?)
+            } else {
+                None
+            };
+            self.current_block = Some(block);
             self.block_cursor = 0;
             self.block_entry_idx = 0;
             self.key_buf.clear();
@@ -1036,12 +1078,14 @@ struct RangeSstReader<'a> {
     index: SstIndex,
     next_block_idx: usize,
     current_block: Option<SstBlock>,
+    current_pax_values: Option<(Vec<u8>, Vec<u32>)>,
     block_cursor: usize,
     block_entry_idx: u32,
     key_buf: Vec<u8>,
     current_val_range: Option<(usize, usize)>,
     clamp_low: Option<&'a [u8]>,
     clamp_high: Option<&'a [u8]>,
+    row_codec: Option<Arc<dyn RowCodec>>,
     done: bool,
 }
 
@@ -1055,6 +1099,7 @@ impl<'a> KeyedReader for RangeSstReader<'a> {
 impl<'a> RangeSstReader<'a> {
     fn new<R, E>(
         meta: &'a SstMeta,
+        row_codec: Option<Arc<dyn RowCodec>>,
         read_range: &mut R,
     ) -> Result<Self, StreamingCompactionError<E>>
     where
@@ -1098,12 +1143,14 @@ impl<'a> RangeSstReader<'a> {
             index,
             next_block_idx,
             current_block: None,
+            current_pax_values: None,
             block_cursor: 0,
             block_entry_idx: 0,
             key_buf: Vec::new(),
             current_val_range: None,
             clamp_low,
             clamp_high,
+            row_codec,
             done: false,
         })
     }
@@ -1115,8 +1162,15 @@ impl<'a> RangeSstReader<'a> {
 
     #[inline]
     fn current_value_ref(&self) -> ValueEntryRef<'_> {
-        match (self.current_block.as_ref(), self.current_val_range) {
-            (Some(block), Some((start, end))) => ValueEntryRef::Put(&block.raw_data()[start..end]),
+        match (
+            self.current_block.as_ref(),
+            self.current_pax_values.as_ref(),
+            self.current_val_range,
+        ) {
+            (_, Some((vals, _)), Some((start, end))) => ValueEntryRef::Put(&vals[start..end]),
+            (Some(block), None, Some((start, end))) => {
+                ValueEntryRef::Put(&block.decoded_values()[start..end])
+            }
             _ => ValueEntryRef::Tombstone,
         }
     }
@@ -1130,11 +1184,12 @@ impl<'a> RangeSstReader<'a> {
         }
         loop {
             if let Some(ref block) = self.current_block {
-                while let Some((next_cur, val_range)) = block.decode_entry_offsets_at(
+                while let Some((next_cur, raw_val_range)) = block.decode_entry_offsets_at(
                     self.block_cursor,
                     self.block_entry_idx,
                     &mut self.key_buf,
                 ) {
+                    let row_idx = self.block_entry_idx as usize;
                     self.block_cursor = next_cur;
                     self.block_entry_idx += 1;
                     let k = self.key_buf.as_slice();
@@ -1142,6 +1197,7 @@ impl<'a> RangeSstReader<'a> {
                         if k >= hi {
                             self.done = true;
                             self.current_block = None;
+                            self.current_pax_values = None;
                             self.current_val_range = None;
                             return Ok(false);
                         }
@@ -1151,10 +1207,19 @@ impl<'a> RangeSstReader<'a> {
                             continue;
                         }
                     }
-                    self.current_val_range = val_range;
+                    self.current_val_range = if let Some((_, ref offs)) = self.current_pax_values {
+                        block.live_index_for_row(row_idx).and_then(|live_idx| {
+                            let s = *offs.get(live_idx)? as usize;
+                            let e = *offs.get(live_idx + 1)? as usize;
+                            Some((s, e))
+                        })
+                    } else {
+                        raw_val_range
+                    };
                     return Ok(true);
                 }
                 self.current_block = None;
+                self.current_pax_values = None;
                 self.current_val_range = None;
             }
 
@@ -1178,10 +1243,22 @@ impl<'a> RangeSstReader<'a> {
             }
             let block_bytes = read_range(self.chunk_id, b_start, ie.len)
                 .map_err(StreamingCompactionError::Io)?;
-            self.current_block = Some(
-                SstBlock::decode(&block_bytes)
-                    .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?,
-            );
+            let block = SstBlock::decode_with_codec_and_schemas(
+                &block_bytes,
+                self.row_codec.clone(),
+                self.index.schemas(),
+            )
+            .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?;
+            self.current_pax_values = if block.block_kind() == BlockKind::ColumnarPax {
+                Some(
+                    block
+                        .materialize_pax_block()
+                        .map_err(|e| StreamingCompactionError::Lsm(LsmError::Sst(e)))?,
+                )
+            } else {
+                None
+            };
+            self.current_block = Some(block);
             self.block_cursor = 0;
             self.block_entry_idx = 0;
             self.key_buf.clear();

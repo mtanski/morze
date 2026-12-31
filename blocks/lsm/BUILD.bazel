@@ -54,6 +54,18 @@ rust_test(
     deps = [":lsm"],
 )
 
+rust_test(
+    name = "column_codec_tests",
+    srcs = ["tests/column_codec_tests.rs"],
+    deps = [":lsm"],
+)
+
+rust_test(
+    name = "pax_sstable_tests",
+    srcs = ["tests/pax_sstable_tests.rs"],
+    deps = [":lsm"],
+)
+
 morze_integration_test(
     name = "torture",
     srcs = ["tests/torture.rs"],

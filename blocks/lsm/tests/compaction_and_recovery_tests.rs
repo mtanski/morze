@@ -99,7 +99,7 @@ impl TestStore {
 
 #[test]
 fn prefix_delta_restart_fuzz_10k_keys() {
-    assert_eq!(SST_VERSION, 2);
+    assert_eq!(SST_VERSION, 3);
     let mut rng = Rng(0x5eed_1234_5678_9abc);
     let mut entries: Vec<(Vec<u8>, ValueEntry)> = Vec::with_capacity(10_000);
 
@@ -209,9 +209,11 @@ fn lz4_compression_shrinks_repetitive_sst_and_tracks_estimated_bytes() {
         est_lz4 < est_none,
         "expected LZ4 estimated_bytes ({est_lz4}) < uncompressed ({est_none})"
     );
+    // Note: MZST v3's column_codec already dictionary-encodes repetitive values even
+    // with CompressionCodec::None, so LZ4 compresses the remaining key/metadata bytes.
     assert!(
-        r_lz4.bytes.len() * 4 < r_none.bytes.len(),
-        "expected LZ4 SST ({} bytes) to be <25% of uncompressed ({} bytes)",
+        r_lz4.bytes.len() * 2 < r_none.bytes.len(),
+        "expected LZ4 SST ({} bytes) to be <50% of uncompressed ({} bytes)",
         r_lz4.bytes.len(),
         r_none.bytes.len()
     );
@@ -599,10 +601,15 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // restarts[0] != 0.
     let mut r0_nonzero = Vec::new();
-    r0_nonzero.extend_from_slice(&[0, 1, 2, b'k', b'v']);
-    r0_nonzero.extend_from_slice(&1u32.to_le_bytes()); // restarts[0] = 1 != 0
-    r0_nonzero.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
-    r0_nonzero.extend_from_slice(&1u32.to_le_bytes()); // num_entries = 1
+    let mut key_sec = Vec::new();
+    key_sec.extend_from_slice(&[0, 1, b'k']);
+    key_sec.extend_from_slice(&1u32.to_le_bytes()); // restarts[0] = 1 != 0
+    key_sec.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
+    r0_nonzero.extend_from_slice(&1u16.to_le_bytes()); // num_rows = 1
+    r0_nonzero.push(0u8); // RawKv
+    r0_nonzero.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    r0_nonzero.extend_from_slice(&key_sec);
+    r0_nonzero.push(1u8); // AllNull tombstone header
     let framed = wrap_framed(0, r0_nonzero.len() as u32, &r0_nonzero);
     assert!(matches!(
         SstBlock::decode(&framed),
@@ -611,11 +618,16 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // Non-ascending restart offsets.
     let mut r_non_asc = Vec::new();
-    r_non_asc.extend_from_slice(&[0, 1, 2, b'k', b'v']);
-    r_non_asc.extend_from_slice(&0u32.to_le_bytes()); // restarts[0] = 0
-    r_non_asc.extend_from_slice(&0u32.to_le_bytes()); // restarts[1] = 0 (not strictly ascending)
-    r_non_asc.extend_from_slice(&2u32.to_le_bytes()); // restart_count = 2
-    r_non_asc.extend_from_slice(&2u32.to_le_bytes()); // num_entries = 2
+    let mut key_sec = Vec::new();
+    key_sec.extend_from_slice(&[0, 1, b'k']);
+    key_sec.extend_from_slice(&0u32.to_le_bytes()); // restarts[0] = 0
+    key_sec.extend_from_slice(&0u32.to_le_bytes()); // restarts[1] = 0 (not strictly ascending)
+    key_sec.extend_from_slice(&2u32.to_le_bytes()); // restart_count = 2
+    r_non_asc.extend_from_slice(&2u16.to_le_bytes()); // num_rows = 2
+    r_non_asc.push(0u8); // RawKv
+    r_non_asc.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    r_non_asc.extend_from_slice(&key_sec);
+    r_non_asc.push(1u8);
     let framed = wrap_framed(0, r_non_asc.len() as u32, &r_non_asc);
     assert!(matches!(
         SstBlock::decode(&framed),
@@ -624,10 +636,15 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // Restart offset >= data_end.
     let mut r_oob = Vec::new();
-    r_oob.extend_from_slice(&[0, 1, 2, b'k', b'v']);
-    r_oob.extend_from_slice(&5u32.to_le_bytes()); // data_end == 5 -> OOB
-    r_oob.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
-    r_oob.extend_from_slice(&1u32.to_le_bytes()); // num_entries = 1
+    let mut key_sec = Vec::new();
+    key_sec.extend_from_slice(&[0, 1, b'k']);
+    key_sec.extend_from_slice(&3u32.to_le_bytes()); // data_end == 3 -> OOB
+    key_sec.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
+    r_oob.extend_from_slice(&1u16.to_le_bytes());
+    r_oob.push(0u8);
+    r_oob.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    r_oob.extend_from_slice(&key_sec);
+    r_oob.push(1u8);
     let framed = wrap_framed(0, r_oob.len() as u32, &r_oob);
     assert!(matches!(
         SstBlock::decode(&framed),
@@ -636,9 +653,14 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // restart_count == 0 on non-empty block.
     let mut r_empty = Vec::new();
-    r_empty.extend_from_slice(&[0, 1, 2, b'k', b'v']);
-    r_empty.extend_from_slice(&0u32.to_le_bytes()); // restart_count = 0
-    r_empty.extend_from_slice(&1u32.to_le_bytes()); // num_entries = 1
+    let mut key_sec = Vec::new();
+    key_sec.extend_from_slice(&[0, 1, b'k']);
+    key_sec.extend_from_slice(&0u32.to_le_bytes()); // restart_count = 0
+    r_empty.extend_from_slice(&1u16.to_le_bytes());
+    r_empty.push(0u8);
+    r_empty.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    r_empty.extend_from_slice(&key_sec);
+    r_empty.push(1u8);
     let framed = wrap_framed(0, r_empty.len() as u32, &r_empty);
     assert!(matches!(
         SstBlock::decode(&framed),
@@ -647,8 +669,12 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // Trailer overflow (restart_count = u32::MAX).
     let mut r_overflow = Vec::new();
-    r_overflow.extend_from_slice(&u32::MAX.to_le_bytes()); // restart_count
-    r_overflow.extend_from_slice(&1u32.to_le_bytes()); // num_entries
+    let key_sec = u32::MAX.to_le_bytes();
+    r_overflow.extend_from_slice(&1u16.to_le_bytes());
+    r_overflow.push(0u8);
+    r_overflow.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    r_overflow.extend_from_slice(&key_sec);
+    r_overflow.push(1u8);
     let framed = wrap_framed(0, r_overflow.len() as u32, &r_overflow);
     assert!(matches!(
         SstBlock::decode(&framed),
@@ -657,10 +683,15 @@ fn block_decode_rejects_bad_codec_and_restart_corruption() {
 
     // Truncated / overflowing varint at a restart offset is rejected strictly on decode.
     let mut bad_varint = Vec::new();
-    bad_varint.extend_from_slice(&[0x80; 11]); // 11 continuation bytes -> varint too long
-    bad_varint.extend_from_slice(&0u32.to_le_bytes()); // restarts[0] = 0
-    bad_varint.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
-    bad_varint.extend_from_slice(&1u32.to_le_bytes()); // num_entries = 1
+    let mut key_sec = Vec::new();
+    key_sec.extend_from_slice(&[0x80; 11]); // 11 continuation bytes -> varint too long
+    key_sec.extend_from_slice(&0u32.to_le_bytes()); // restarts[0] = 0
+    key_sec.extend_from_slice(&1u32.to_le_bytes()); // restart_count = 1
+    bad_varint.extend_from_slice(&1u16.to_le_bytes());
+    bad_varint.push(0u8);
+    bad_varint.extend_from_slice(&(key_sec.len() as u32).to_le_bytes());
+    bad_varint.extend_from_slice(&key_sec);
+    bad_varint.push(1u8);
     let framed = wrap_framed(0, bad_varint.len() as u32, &bad_varint);
     assert!(matches!(
         SstBlock::decode(&framed),

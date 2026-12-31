@@ -27,27 +27,44 @@ runs do not corrupt live state.
   `commit_compaction*`.
 - `cursor.rs` and `scan.rs`: bidirectional `LsmCursor` (scanning L0 newest
   first and binary-searching disjoint `L1+` levels) and `scan_prefix`.
-- `sstable.rs` and `sstable_builder.rs`: `MZST` v2 SSTable data blocks,
-  shortest-separator index, and 64-byte footer.
+- `column_codec.rs`: strict `ColumnType` (`Int64`, `Float64`, `Text`, `Blob`),
+  `TableSchema`, `RowCodec`, 3-mode `POPCNT` dense-packed null bitmaps, and
+  typed column encoders (`Rle`, `DeltaForBitpack`, `Dict`, `PrefixDelta`,
+  `Raw`).
+- `sstable.rs` and `sstable_builder.rs`: `MZST` v3 PAX SSTable data blocks
+  (`RawKv` and `ColumnarPax`), shortest-separator index with embedded
+  `TableSchema`s, and 64-byte footer.
 - `bloom.rs`: double-hashing `BloomFilter` using `xxhash_rust::xxh3::xxh3_128`.
 - `cache.rs`: `GenericBlockCache<K>` (`BlockCache`, `SharedBlockCache`, and
   `LaneBlockCache`) backed by `morze_cache::S3FifoCache` with dual
   `(max_blocks, max_bytes)` limits, plus `ByteMetaCache<V>`.
 - `manifest.rs`: compact binary `MZMF` v2 manifest with range-clamped splitting.
 
-### `MZST` v2 SSTable Layout
+### `MZST` v3 SSTable Layout
 
 ```text
-[Data Block 0 (prefix-delta + codec + CRC32)] ... [Index Block + CRC32][Bloom + CRC32][Footer 64B]
+[Data Block 0 (keys + tombstones + RawKv/ColumnarPax + codec + CRC32)] ... [Index + Schemas + CRC32][Bloom + CRC32][Footer 64B]
 ```
 
-Data blocks use prefix-delta keys, LEB128 varints, restart points every 16
-entries, optional `Lz4` (`1`) or `Zstd` (`2`, selectable for `L2+` via
+Data blocks target `32 KiB` (`DEFAULT_BLOCK_SIZE = 32 * 1024`) and cap at
+`256` rows (`MAX_BLOCK_ROWS = 256`). Each block carries prefix-delta keys with
+LEB128 varints and restart points every 16 entries, a 3-mode tombstone bitmap,
+optional `Lz4` (`1`) or `Zstd` (`2`, selectable for `L2+` via
 `LsmConfig::l2_compression`), and a 4-byte `crc32fast` trailer. Blocks that do
 not shrink under compression fall back to `CompressionCodec::None` (`0`).
 
-The 64-byte footer contains magic `b"MZST"`, `version = 2`, index and bloom
-offsets and lengths, `num_entries`, `num_blocks`, and a CRC32 over `[0..60]`.
+- `BlockKind::RawKv` (`0`): single dense-packed `Blob` column (`Dict`,
+  `PrefixDelta`, or `Raw`). Decoded flat without per-row heap allocations and
+  without retaining the redundant raw `value_section` in cache.
+- `BlockKind::ColumnarPax` (`1`): RLE-encoded `table_id` stream, per-table
+  column directory (`[col_len: u32 LE]`), and typed column streams. Readers
+  resolve schemas from `SstIndex::schemas()` first so `ALTER TABLE ADD COLUMN`
+  remains readable on older SSTs, decode matching rows lazily on `get_into_buf`,
+  and skip unprojected columns via `SstBlock::get_projected`.
+
+The 64-byte footer contains magic `b"MZST"`, `version = 3` (older versions are
+rejected with `SstError::UnsupportedVersion`), index and bloom offsets and
+lengths, `num_entries`, `num_blocks`, and a CRC32 over `[0..60]`.
 
 ### Formal Model
 

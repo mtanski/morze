@@ -1,12 +1,18 @@
-//! SSTable index, footer, and zero-copy streaming builder.
+//! SSTable index (with embedded table schemas), footer, and zero-copy MZST v3 PAX builder.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::bloom::{BloomFilter, DEFAULT_BITS_PER_KEY};
+use crate::column_codec::{
+    encode_column, ColumnType, ColumnValue, OwnedColumnValue, RowCodec, TableSchema,
+    MAX_BLOCK_ROWS, MAX_SCHEMA_COLUMNS,
+};
 use crate::sstable::{
-    common_prefix_len, crc32, decode_framed_block, encode_framed_block, find_shortest_separator,
-    next_prefix, put_varint, CompressionCodec, SstError, ValueEntry, ValueEntryRef,
-    RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
+    common_prefix_len, crc32, decode_framed_block, encode_framed_block, encode_tombstone_header,
+    find_shortest_separator, next_prefix, put_varint, BlockKind, CompressionCodec, SstError,
+    ValueEntry, ValueEntryRef, RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
 };
 
 /// Single entry inside an SSTable index block.
@@ -21,10 +27,12 @@ pub struct IndexEntry {
     pub len: u32,
 }
 
-/// Decoded SSTable index block mapping `separator_key -> (offset, len)`.
+/// Decoded SSTable index block mapping `separator_key -> (offset, len)` plus any
+/// deduplicated [`TableSchema`] descriptors referenced by `ColumnarPax` blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SstIndex {
     entries: Vec<IndexEntry>,
+    schemas: Vec<TableSchema>,
 }
 
 impl SstIndex {
@@ -33,11 +41,19 @@ impl SstIndex {
         &self.entries
     }
 
+    /// Borrow all [`TableSchema`] descriptors embedded in this SSTable index.
+    pub fn schemas(&self) -> &[TableSchema] {
+        &self.schemas
+    }
+
     /// Approximate heap memory footprint in bytes (for byte-weighted meta cache).
     pub fn estimated_bytes(&self) -> usize {
         let keys_bytes: usize = self.entries.iter().map(|e| e.last_key.len()).sum();
+        let schema_bytes: usize = self.schemas.iter().map(|s| 4 + s.columns.len()).sum();
         keys_bytes
+            + schema_bytes
             + self.entries.len() * std::mem::size_of::<IndexEntry>()
+            + self.schemas.len() * std::mem::size_of::<TableSchema>()
             + std::mem::size_of::<Self>()
     }
 
@@ -82,18 +98,28 @@ impl SstIndex {
         Self::encode_into_compressed(entries, CompressionCodec::None, out);
     }
 
-    /// Encode the index block with `codec` and a CRC32 trailer.
+    /// Encode the index block with `codec` and a CRC32 trailer (no embedded schemas).
     pub fn encode_into_compressed(
         entries: &[IndexEntry],
         codec: CompressionCodec,
         out: &mut Vec<u8>,
     ) {
-        Self::try_encode_into_compressed(entries, codec, out).expect("index block exceeds 4 GiB");
+        let _ = Self::try_encode_into_compressed_with_schemas(entries, &[], codec, out);
     }
 
-    /// Encode the index block with `codec` and a CRC32 trailer.
+    /// Encode the index block with `codec` and a CRC32 trailer (no embedded schemas).
     pub fn try_encode_into_compressed(
         entries: &[IndexEntry],
+        codec: CompressionCodec,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SstError> {
+        Self::try_encode_into_compressed_with_schemas(entries, &[], codec, out)
+    }
+
+    /// Encode the index block including embedded [`TableSchema`] descriptors.
+    pub fn try_encode_into_compressed_with_schemas(
+        entries: &[IndexEntry],
+        schemas: &[TableSchema],
         codec: CompressionCodec,
         out: &mut Vec<u8>,
     ) -> Result<(), SstError> {
@@ -108,6 +134,12 @@ impl SstIndex {
             raw.extend_from_slice(&entry.last_key);
             raw.extend_from_slice(&entry.offset.to_le_bytes());
             raw.extend_from_slice(&entry.len.to_le_bytes());
+        }
+        let schema_count = u16::try_from(schemas.len())
+            .map_err(|_| SstError::InvalidEncoding("schema count exceeds u16::MAX"))?;
+        raw.extend_from_slice(&schema_count.to_le_bytes());
+        for schema in schemas {
+            schema.encode_into(&mut raw)?;
         }
         encode_framed_block(&raw, codec, out)
     }
@@ -165,10 +197,21 @@ impl SstIndex {
             });
             cursor = end_entry;
         }
+        if cursor + 2 > payload.len() {
+            return Err(SstError::Truncated);
+        }
+        let schema_count = u16::from_le_bytes([payload[cursor], payload[cursor + 1]]) as usize;
+        cursor += 2;
+        let mut schemas = Vec::with_capacity(schema_count.min(256));
+        for _ in 0..schema_count {
+            let (schema, consumed) = TableSchema::decode(&payload[cursor..])?;
+            schemas.push(schema);
+            cursor += consumed;
+        }
         if cursor != payload.len() {
             return Err(SstError::InvalidEncoding("trailing bytes in index block"));
         }
-        Ok(Self { entries })
+        Ok(Self { entries, schemas })
     }
 }
 
@@ -274,19 +317,26 @@ pub struct SstBuildResult {
     pub bloom_len: u32,
 }
 
-/// Incremental builder for immutable `MZST` v2 SSTables.
-///
-/// Encodes prefix-delta entries directly into a reusable raw block buffer so
-/// callers using [`Self::add_borrowed`] avoid cloning keys and values.
+/// Incremental builder for immutable `MZST` v3 SSTables (supporting `RawKv` and `ColumnarPax`).
 pub struct SstBuilder {
     block_size: usize,
     bits_per_key: usize,
     codec: CompressionCodec,
+    row_codec: Option<Arc<dyn RowCodec>>,
+    schemas: BTreeMap<u16, TableSchema>,
     buf: Vec<u8>,
-    block_raw: Vec<u8>,
+    // Pending block key section (prefix-delta keys only).
+    block_keys: Vec<u8>,
     block_restarts: Vec<u32>,
     block_entries: u32,
     block_prev_key: Vec<u8>,
+    // Pending block tombstone flags and live row values (contiguous scratch buffers).
+    block_is_live: Vec<bool>,
+    block_live_key_buf: Vec<u8>,
+    block_live_key_ranges: Vec<(usize, usize)>,
+    block_val_buf: Vec<u8>,
+    block_val_ranges: Vec<(usize, usize)>,
+    // Index & bloom state.
     index_entries: Vec<IndexEntry>,
     pending_index_entry: Option<(Vec<u8>, u64, u32)>,
     key_hashes: Vec<(u64, u64)>,
@@ -314,11 +364,18 @@ impl SstBuilder {
             block_size: block_size.max(64),
             bits_per_key: bits_per_key.max(1),
             codec,
+            row_codec: None,
+            schemas: BTreeMap::new(),
             buf: Vec::new(),
-            block_raw: Vec::new(),
+            block_keys: Vec::new(),
             block_restarts: Vec::new(),
             block_entries: 0,
             block_prev_key: Vec::new(),
+            block_is_live: Vec::with_capacity(MAX_BLOCK_ROWS),
+            block_live_key_buf: Vec::new(),
+            block_live_key_ranges: Vec::with_capacity(MAX_BLOCK_ROWS),
+            block_val_buf: Vec::new(),
+            block_val_ranges: Vec::with_capacity(MAX_BLOCK_ROWS),
             index_entries: Vec::new(),
             pending_index_entry: None,
             key_hashes: Vec::new(),
@@ -328,6 +385,13 @@ impl SstBuilder {
             num_entries: 0,
             tombstone_count: 0,
         }
+    }
+
+    /// Attach an optional [`RowCodec`] so matching data blocks are written as
+    /// [`BlockKind::ColumnarPax`].
+    pub fn with_row_codec(mut self, row_codec: Option<Arc<dyn RowCodec>>) -> Self {
+        self.row_codec = row_codec;
+        self
     }
 
     /// Return `true` if no entries have been added yet.
@@ -343,7 +407,8 @@ impl SstBuilder {
     /// Actual compressed bytes emitted so far plus the unflushed block estimate.
     pub fn estimated_bytes(&self) -> usize {
         self.buf.len()
-            + self.block_raw.len()
+            + self.block_keys.len()
+            + self.block_val_buf.len()
             + self.block_restarts.len() * 4
             + SST_FOOTER_SIZE
     }
@@ -372,8 +437,11 @@ impl SstBuilder {
             }
         };
         let entry_size = 3 + key.len() + val_bytes;
+        let est_block = self.block_keys.len() + self.block_val_buf.len() + entry_size;
 
-        if self.block_entries > 0 && self.block_raw.len() + entry_size > self.block_size {
+        if self.block_entries > 0
+            && (self.block_entries as usize >= MAX_BLOCK_ROWS || est_block > self.block_size)
+        {
             self.flush_current_block()?;
         }
 
@@ -387,24 +455,34 @@ impl SstBuilder {
         }
 
         let shared = if (self.block_entries as usize).is_multiple_of(RESTART_INTERVAL) {
-            let off = u32::try_from(self.block_raw.len())
-                .map_err(|_| SstError::InvalidEncoding("block exceeds 4 GiB"))?;
+            let off = u32::try_from(self.block_keys.len())
+                .map_err(|_| SstError::InvalidEncoding("key section exceeds 4 GiB"))?;
             self.block_restarts.push(off);
             0
         } else {
             common_prefix_len(&self.block_prev_key, key)
         };
         let unshared = &key[shared..];
-        let val_len_plus_1: u64 = match value {
-            ValueEntryRef::Tombstone => 0,
-            ValueEntryRef::Put(val) => (val.len() as u64) + 1,
-        };
-        put_varint(shared as u64, &mut self.block_raw);
-        put_varint(unshared.len() as u64, &mut self.block_raw);
-        put_varint(val_len_plus_1, &mut self.block_raw);
-        self.block_raw.extend_from_slice(unshared);
-        if let ValueEntryRef::Put(val) = value {
-            self.block_raw.extend_from_slice(val);
+        put_varint(shared as u64, &mut self.block_keys);
+        put_varint(unshared.len() as u64, &mut self.block_keys);
+        self.block_keys.extend_from_slice(unshared);
+
+        match value {
+            ValueEntryRef::Put(val) => {
+                self.block_is_live.push(true);
+                if self.row_codec.is_some() {
+                    let ks = self.block_live_key_buf.len();
+                    self.block_live_key_buf.extend_from_slice(key);
+                    self.block_live_key_ranges
+                        .push((ks, self.block_live_key_buf.len()));
+                }
+                let vs = self.block_val_buf.len();
+                self.block_val_buf.extend_from_slice(val);
+                self.block_val_ranges.push((vs, self.block_val_buf.len()));
+            }
+            ValueEntryRef::Tombstone => {
+                self.block_is_live.push(false);
+            }
         }
 
         self.block_prev_key.clear();
@@ -418,35 +496,190 @@ impl SstBuilder {
         Ok(())
     }
 
+    fn try_encode_pax_value_section(
+        &mut self,
+        codec: &dyn RowCodec,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, SstError> {
+        let live_count = self.block_val_ranges.len();
+        if live_count == 0 {
+            return Ok(false);
+        }
+
+        // Decode every live row; bail out to RawKv if any row does not match a registered schema.
+        let mut runs: Vec<(u16, u64)> = Vec::new();
+        let mut table_cols: BTreeMap<u16, Vec<Vec<Option<OwnedColumnValue>>>> = BTreeMap::new();
+        let mut row_cols: Vec<Option<ColumnValue<'_>>> = Vec::new();
+        let mut used_schemas: Vec<(u16, TableSchema)> = Vec::new();
+
+        for i in 0..live_count {
+            let (ks, ke) = self.block_live_key_ranges[i];
+            let key = &self.block_live_key_buf[ks..ke];
+            let Some(tid) = codec.table_id_for_key(key) else {
+                return Ok(false);
+            };
+            let Some(schema) = codec.schema(tid) else {
+                return Ok(false);
+            };
+            if schema.columns.len() > MAX_SCHEMA_COLUMNS {
+                return Ok(false);
+            }
+            let (vs, ve) = self.block_val_ranges[i];
+            let val = &self.block_val_buf[vs..ve];
+            row_cols.clear();
+            if codec.decode_row(tid, val, &mut row_cols).is_err() {
+                return Ok(false);
+            }
+            if row_cols.len() != schema.columns.len() {
+                return Ok(false);
+            }
+            for (c, opt) in row_cols.iter().enumerate() {
+                if let Some(cv) = opt {
+                    if cv.column_type() != schema.columns[c] {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            if let Some(last) = runs.last_mut() {
+                if last.0 == tid {
+                    last.1 += 1;
+                } else {
+                    runs.push((tid, 1));
+                }
+            } else {
+                runs.push((tid, 1));
+            }
+
+            let cols = table_cols.entry(tid).or_insert_with(|| {
+                used_schemas.push((tid, schema.clone()));
+                (0..schema.columns.len()).map(|_| Vec::new()).collect()
+            });
+            for (c, opt) in row_cols.iter().enumerate() {
+                cols[c].push(opt.map(|cv| cv.to_owned_value()));
+            }
+        }
+
+        // Write RLE-encoded table_id stream.
+        put_varint(runs.len() as u64, out);
+        for &(tid, run_len) in &runs {
+            out.extend_from_slice(&tid.to_le_bytes());
+            put_varint(run_len, out);
+        }
+
+        let num_tables = u16::try_from(table_cols.len())
+            .map_err(|_| SstError::InvalidEncoding("PAX table count overflows u16"))?;
+        out.extend_from_slice(&num_tables.to_le_bytes());
+
+        // Write each sorted table's header, column directory, and concatenated column payloads.
+        let mut col_payloads: Vec<u8> = Vec::new();
+        let mut col_lens: Vec<u32> = Vec::new();
+        let mut borrowed_col: Vec<Option<ColumnValue<'_>>> = Vec::new();
+        for (tid, cols) in &table_cols {
+            let schema = codec
+                .schema(*tid)
+                .ok_or(SstError::InvalidEncoding("schema disappeared during flush"))?;
+            let row_count_usize = cols.first().map_or(0, Vec::len);
+            let row_count = u16::try_from(row_count_usize)
+                .map_err(|_| SstError::InvalidEncoding("PAX table row_count overflows u16"))?;
+            let num_cols = u16::try_from(cols.len())
+                .map_err(|_| SstError::InvalidEncoding("PAX num_cols overflows u16"))?;
+
+            col_payloads.clear();
+            col_lens.clear();
+            for (c, col_vec) in cols.iter().enumerate() {
+                borrowed_col.clear();
+                for opt in col_vec {
+                    borrowed_col.push(opt.as_ref().map(|ov| ov.as_borrowed()));
+                }
+                let start = col_payloads.len();
+                encode_column(schema.columns[c], &borrowed_col, &mut col_payloads)?;
+                let clen = u32::try_from(col_payloads.len() - start)
+                    .map_err(|_| SstError::InvalidEncoding("PAX column exceeds 4 GiB"))?;
+                col_lens.push(clen);
+            }
+
+            out.extend_from_slice(&tid.to_le_bytes());
+            out.extend_from_slice(&row_count.to_le_bytes());
+            out.extend_from_slice(&num_cols.to_le_bytes());
+            for clen in &col_lens {
+                out.extend_from_slice(&clen.to_le_bytes());
+            }
+            out.extend_from_slice(&col_payloads);
+        }
+
+        for (tid, schema) in used_schemas {
+            self.schemas.entry(tid).or_insert(schema);
+        }
+        Ok(true)
+    }
+
     fn flush_current_block(&mut self) -> Result<(), SstError> {
         if self.block_entries == 0 {
             return Ok(());
         }
+        let num_rows = u16::try_from(self.block_entries)
+            .map_err(|_| SstError::InvalidEncoding("block row count exceeds u16::MAX"))?;
         let offset = self.buf.len() as u64;
         let last_key = self.block_prev_key.clone();
 
         for off in &self.block_restarts {
-            self.block_raw.extend_from_slice(&off.to_le_bytes());
+            self.block_keys.extend_from_slice(&off.to_le_bytes());
         }
         let num_restarts = u32::try_from(self.block_restarts.len())
             .map_err(|_| SstError::InvalidEncoding("restart count exceeds u32"))?;
-        self.block_raw
+        self.block_keys
             .extend_from_slice(&num_restarts.to_le_bytes());
-        self.block_raw
-            .extend_from_slice(&self.block_entries.to_le_bytes());
 
-        encode_framed_block(&self.block_raw, self.codec, &mut self.buf)?;
+        let key_section_len = u32::try_from(self.block_keys.len())
+            .map_err(|_| SstError::InvalidEncoding("key section exceeds 4 GiB"))?;
+
+        let mut raw = Vec::with_capacity(7 + self.block_keys.len() + self.block_val_buf.len() + 16);
+        raw.extend_from_slice(&num_rows.to_le_bytes());
+        raw.push(BlockKind::RawKv as u8);
+        raw.extend_from_slice(&key_section_len.to_le_bytes());
+        raw.extend_from_slice(&self.block_keys);
+        encode_tombstone_header(&self.block_is_live, &mut raw);
+        let value_payload_start = raw.len();
+
+        let wrote_pax = if let Some(rc) = self.row_codec.clone() {
+            let ok = self.try_encode_pax_value_section(rc.as_ref(), &mut raw)?;
+            if !ok {
+                raw.truncate(value_payload_start);
+            }
+            ok
+        } else {
+            false
+        };
+
+        if wrote_pax {
+            raw[2] = BlockKind::ColumnarPax as u8;
+        } else if !self.block_val_ranges.is_empty() {
+            let mut live_vals = Vec::with_capacity(self.block_val_ranges.len());
+            for &(vs, ve) in &self.block_val_ranges {
+                live_vals.push(Some(ColumnValue::Blob(&self.block_val_buf[vs..ve])));
+            }
+            encode_column(ColumnType::Blob, &live_vals, &mut raw)?;
+        }
+
+        encode_framed_block(&raw, self.codec, &mut self.buf)?;
         let len = u32::try_from(self.buf.len() as u64 - offset)
             .map_err(|_| SstError::InvalidEncoding("encoded block exceeds 4 GiB"))?;
         self.pending_index_entry = Some((last_key, offset, len));
-        self.block_raw.clear();
+        self.block_keys.clear();
         self.block_restarts.clear();
         self.block_prev_key.clear();
         self.block_entries = 0;
+        self.block_is_live.clear();
+        self.block_live_key_buf.clear();
+        self.block_live_key_ranges.clear();
+        self.block_val_buf.clear();
+        self.block_val_ranges.clear();
         Ok(())
     }
 
-    /// Finalize the SSTable, appending the index block, Bloom filter, and 64-byte footer.
+    /// Finalize the SSTable, appending the index block (with schemas), Bloom filter,
+    /// and 64-byte footer.
     pub fn finish(mut self) -> Result<SstBuildResult, SstError> {
         if self.num_entries == 0 {
             return Err(SstError::InvalidEncoding("cannot build empty SSTable"));
@@ -460,8 +693,14 @@ impl SstBuilder {
             });
         }
 
+        let schema_list: Vec<TableSchema> = self.schemas.into_values().collect();
         let index_off = self.buf.len() as u64;
-        SstIndex::try_encode_into_compressed(&self.index_entries, self.codec, &mut self.buf)?;
+        SstIndex::try_encode_into_compressed_with_schemas(
+            &self.index_entries,
+            &schema_list,
+            self.codec,
+            &mut self.buf,
+        )?;
         let index_len = u32::try_from(self.buf.len() as u64 - index_off)
             .map_err(|_| SstError::InvalidEncoding("index block exceeds 4 GiB"))?;
 
@@ -487,10 +726,13 @@ impl SstBuilder {
         let footer_off = self.buf.len() as u64;
         self.buf.extend_from_slice(&footer.encode());
 
+        let min_key = self
+            .min_key
+            .ok_or(SstError::InvalidEncoding("non-empty SSTable missing min_key"))?;
         Ok(SstBuildResult {
             bytes: self.buf,
             footer,
-            min_key: self.min_key.expect("non-empty SSTable has min_key"),
+            min_key,
             max_key: self.last_key,
             num_entries: self.num_entries,
             tombstone_count: self.tombstone_count,

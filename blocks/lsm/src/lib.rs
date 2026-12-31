@@ -7,6 +7,7 @@
 pub mod bloom;
 pub mod cache;
 pub mod codec;
+pub mod column_codec;
 pub mod compaction;
 pub mod cursor;
 pub mod manifest;
@@ -25,15 +26,20 @@ pub use cache::{
 #[allow(unused_imports)]
 pub(crate) use codec::{push_u32_len, try_with_cap_capped};
 pub use compaction::{CompactionJob, CompactionResult};
+pub use column_codec::{
+    decode_column, decode_column_value, dense_index, encode_column, is_present, null_bitmap_len,
+    BytesEncoding, ColumnType, ColumnValue, FloatEncoding, IntEncoding, NullMode,
+    OwnedColumnValue, RowCodec, TableSchema, MAX_BLOCK_ROWS, MAX_DICT_ENTRIES, MAX_SCHEMA_COLUMNS,
+};
 pub use cursor::{CursorStep, LsmCursor, MAX_CURSOR_SEEN_BLOCKS};
 pub use manifest::{
     LsmManifest, ManifestError, SplitManifestResult, SstMeta, MANIFEST_MAGIC, MANIFEST_VERSION,
     MAX_CFS, MAX_KEY_BYTES, MAX_LEVELS, MAX_SSTS_PER_LEVEL,
 };
 pub use sstable::{
-    find_shortest_separator, next_prefix, CompressionCodec, IndexEntry, SstBlock, SstBlockIter,
-    SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntry, ValueEntryRef,
-    DEFAULT_BLOCK_SIZE, RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
+    find_shortest_separator, next_prefix, BlockKind, CompressionCodec, IndexEntry, SstBlock,
+    SstBlockIter, SstBuildResult, SstBuilder, SstError, SstFooter, SstIndex, ValueEntry,
+    ValueEntryRef, DEFAULT_BLOCK_SIZE, RESTART_INTERVAL, SST_FOOTER_SIZE, SST_MAGIC, SST_VERSION,
 };
 
 use cursor::CursorSstSnapshot;
@@ -291,6 +297,7 @@ pub struct LsmEngine {
     pub(crate) meta_cache: ByteMetaCache<CachedSstMeta>,
     pub(crate) cursor_sst_snapshots: HashMap<u32, (u64, Arc<CursorSstSnapshot>)>,
     pub(crate) scan_state: Option<ScanState>,
+    pub(crate) cf_row_codecs: BTreeMap<u32, Arc<dyn RowCodec>>,
 }
 
 impl LsmEngine {
@@ -328,7 +335,24 @@ impl LsmEngine {
             meta_cache: ByteMetaCache::new(meta_bytes, 1),
             cursor_sst_snapshots: HashMap::new(),
             scan_state: None,
+            cf_row_codecs: BTreeMap::new(),
         }
+    }
+
+    /// Register a [`RowCodec`] for `cf_id` so flushed and compacted SSTables encode
+    /// matching data blocks in [`BlockKind::ColumnarPax`] layout.
+    pub fn register_cf_row_codec(&mut self, cf_id: u32, codec: Arc<dyn RowCodec>) {
+        self.cf_row_codecs.insert(cf_id, codec);
+    }
+
+    /// Remove all registered column-family [`RowCodec`] instances.
+    pub fn clear_cf_row_codecs(&mut self) {
+        self.cf_row_codecs.clear();
+    }
+
+    /// Return the registered [`RowCodec`] for `cf_id`, if any.
+    pub fn cf_row_codec(&self, cf_id: u32) -> Option<Arc<dyn RowCodec>> {
+        self.cf_row_codecs.get(&cf_id).cloned()
     }
 
     /// Open an engine sharing a lane-local [`LaneBlockCache`] keyed by
@@ -718,7 +742,8 @@ impl LsmEngine {
             self.config.block_size,
             self.config.bits_per_key,
             self.config.compression_for_level(0),
-        );
+        )
+        .with_row_codec(self.cf_row_codec(cf_id));
         for (k, v) in &frozen.entries {
             builder
                 .add_borrowed(k.as_slice(), v.as_ref())
@@ -845,13 +870,50 @@ impl LsmEngine {
             .find_sst(sst_id)
             .ok_or(LsmError::UnknownSst(sst_id))?;
         let chunk_id = meta.chunk_id_128();
-        let block = SstBlock::decode(bytes)?;
+        let codec_opt = if self.cf_row_codecs.is_empty() {
+            None
+        } else {
+            self.find_cf_for_sst(sst_id)
+                .and_then(|cf_id| self.cf_row_codecs.get(&cf_id).cloned())
+        };
+        let block = if let Some(cached_meta) = self.meta_cache.get_arc(sst_id) {
+            SstBlock::decode_with_codec_and_schemas(
+                bytes,
+                codec_opt,
+                cached_meta.index.schemas(),
+            )?
+        } else {
+            match codec_opt {
+                Some(codec) => SstBlock::decode_with_codec(bytes, codec)?,
+                None => SstBlock::decode(bytes)?,
+            }
+        };
         if let Some(ref sc) = self.shared_block_cache {
             sc.with_cache_mut(|c| c.insert((chunk_id, offset), block));
         } else {
             self.block_cache.insert((sst_id, offset), block);
         }
         Ok(())
+    }
+
+    fn find_cf_for_sst(&self, sst_id: u64) -> Option<u32> {
+        if self
+            .manifest
+            .levels
+            .iter()
+            .any(|lvl| lvl.iter().any(|m| m.sst_id == sst_id))
+        {
+            return Some(0);
+        }
+        for (&cf_id, levels) in &self.manifest.extra_cfs {
+            if levels
+                .iter()
+                .any(|lvl| lvl.iter().any(|m| m.sst_id == sst_id))
+            {
+                return Some(cf_id);
+            }
+        }
+        None
     }
 
     /// Perform a sans-IO point lookup for `key` in CF `0`.
@@ -888,6 +950,7 @@ impl LsmEngine {
         };
 
         let mut key_buf = Vec::new();
+        let mut val_buf = Vec::new();
 
         if let Some(l0) = levels.first() {
             for meta in l0.iter().rev().filter(|m| m.overlaps_key(key)) {
@@ -898,6 +961,7 @@ impl LsmEngine {
                     meta,
                     key,
                     &mut key_buf,
+                    &mut val_buf,
                 ) {
                     SstLookup::Miss => continue,
                     SstLookup::Hit(val) => return LsmGet::Hit(val),
@@ -934,6 +998,7 @@ impl LsmEngine {
                     meta,
                     key,
                     &mut key_buf,
+                    &mut val_buf,
                 ) {
                     SstLookup::Miss => continue,
                     SstLookup::Hit(val) => return LsmGet::Hit(val),
@@ -1003,6 +1068,7 @@ fn lookup_in_sst(
     meta: &SstMeta,
     key: &[u8],
     key_buf: &mut Vec<u8>,
+    val_buf: &mut Vec<u8>,
 ) -> SstLookup {
     let Some(cached_meta) = meta_cache.get_arc(meta.sst_id) else {
         let (offset, len) = meta.meta_region();
@@ -1027,9 +1093,9 @@ fn lookup_in_sst(
             len: block_len,
         };
     };
-    match block.get_into(key, key_buf) {
-        Some(Some(val)) => SstLookup::Hit(Some(val.to_vec())),
-        Some(None) => SstLookup::Hit(None),
+    match block.get_into_buf(key, key_buf, val_buf) {
+        Some(true) => SstLookup::Hit(Some(std::mem::take(val_buf))),
+        Some(false) => SstLookup::Hit(None),
         None => SstLookup::Miss,
     }
 }
