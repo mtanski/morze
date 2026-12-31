@@ -172,6 +172,7 @@ morze_integration_test(
     data = [
         ":dbnode_bin",
         "//cnode:cnode",
+        "//db/crates/cli:morzedb_cli_bin",
         "//lfsnode:lfsnode",
         "//snode:snode",
     ],
@@ -180,6 +181,7 @@ morze_integration_test(
         "MORZE_CNODE_BIN": "$(rootpath //cnode:cnode)",
         "MORZE_DBNODE_BIN": "$(rootpath :dbnode_bin)",
         "MORZE_LFSNODE_BIN": "$(rootpath //lfsnode:lfsnode)",
+        "MORZE_MORZEDB_CLI_BIN": "$(rootpath //db/crates/cli:morzedb_cli_bin)",
         "MORZE_SNODE_BIN": "$(rootpath //snode:snode)",
     },
     deps = _DBNODE_TEST_DEPS,

@@ -728,3 +728,575 @@ fn multiprocess_cluster_e2e_and_sigkill_failover() {
     };
     assert_eq!(got_orders2, vec![(10, 500), (20, 900), (30, 1200)]);
 }
+
+fn connect_dbnode_with_retry(addr: SocketAddr, timeout: Duration) -> DbnodeRpcClient {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(mut client) = DbnodeRpcClient::connect(addr, Some(AUTH_TOKEN.as_bytes().to_vec()))
+        {
+            if let Ok(RpcResponse::Hello {
+                authenticated: true,
+                ..
+            }) = client.hello(AUTH_TOKEN.as_bytes().to_vec(), TENANT, Duration::from_secs(5))
+            {
+                return client;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out connecting/authenticating to dbnode at {addr}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn blob_val(v: &SqlValue) -> &[u8] {
+    match v {
+        SqlValue::Blob(b) => b.as_slice(),
+        other => panic!("expected SqlValue::Blob, got {other:?}"),
+    }
+}
+
+fn hex_lit(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2 + 3);
+    s.push_str("X'");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s.push('\'');
+    s
+}
+
+#[test]
+fn openxet_interleaved_split_compaction_restart_and_fsck() {
+    use morzedb_turso_lsm::memcmp::{encode_key, KeyCol};
+
+    let cnode_bin = require_env_bin("MORZE_CNODE_BIN");
+    let snode_bin = require_env_bin("MORZE_SNODE_BIN");
+    let lfsnode_bin = require_env_bin("MORZE_LFSNODE_BIN");
+    let dbnode_bin = require_env_bin("MORZE_DBNODE_BIN");
+    let cli_bin = require_env_bin("MORZE_MORZEDB_CLI_BIN");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "morzedb_openxet_e2e_{}_{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let mut guard = ChildGuard::new(tmp_dir.clone());
+
+    let cnode_port = free_udp_port();
+    let anchor = Anchor {
+        cluster_uuid: 0x09E7_0000_0000_0001_u128 ^ (std::process::id() as u128),
+        peers: vec![AnchorPeer {
+            id: 1,
+            addr: format!("127.0.0.1:{cnode_port}"),
+            raft_secret: None,
+        }],
+        auth_token: Some(AUTH_TOKEN.to_string()),
+        raft_token: None,
+    };
+    let anchor_path = tmp_dir.join("anchor.json");
+    anchor.save(&anchor_path).expect("save anchor.json");
+
+    // 1. Spawn cnode serve.
+    let cnode_child = Command::new(&cnode_bin)
+        .args([
+            "serve",
+            "--id",
+            "1",
+            "--anchor",
+            anchor_path.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{cnode_port}"),
+            "--data",
+            tmp_dir.join("cnode-1.redb").to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cnode");
+    guard.push("cnode", cnode_child);
+
+    let mut cnode_client = CnodeClient::from_anchor(&anchor).expect("cnode client");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(st) = cnode_client.status() {
+            if st.leader_id != 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cnode leader timeout");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2. Spawn 3 --mem snodes and create pool 1.
+    for i in 1..=3u64 {
+        let port = free_udp_port();
+        let child = Command::new(&snode_bin)
+            .args([
+                "--mem",
+                "--bearer",
+                "udp",
+                "--lanes",
+                "1",
+                "--mtu",
+                "4096",
+                "--bind-ip",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--cnode-anchor",
+                anchor_path.to_str().unwrap(),
+                "--node-id",
+                &i.to_string(),
+                "--rack",
+                &format!("rack-{i}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn snode");
+        guard.push(format!("snode-{i}"), child);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(map) = cnode_client.get_map(0) {
+            if map.nodes.len() == 3 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "snodes failed to register");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let rep32 = ProtectionSpec::Replicate { n: 3, w: 2 };
+    let policy = PoolPolicy {
+        device_class: None,
+        failure_domain_level: "rack".to_string(),
+        flush_policy: FlushPolicy::Fsync,
+        default_protection: rep32,
+        allowed_protections: vec![rep32],
+        max_bytes: None,
+        domain_constraints: Vec::new(),
+        is_meta: false,
+    };
+    cnode_client
+        .create_pool(1, "db-pool".to_string(), policy, 64)
+        .expect("create pool 1");
+
+    // 3. Spawn lfsnode and init root.
+    let lfs_port = free_udp_port();
+    let mut lfs_child = Command::new(&lfsnode_bin)
+        .args([
+            "--id",
+            "1",
+            "--bind",
+            &format!("127.0.0.1:{lfs_port}"),
+            "--cnode-anchor",
+            anchor_path.to_str().unwrap(),
+            "--lanes",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lfsnode");
+    wait_for_ready_line(
+        &mut lfs_child,
+        "lfsnode",
+        "ready lfsnode ",
+        Duration::from_secs(15),
+    );
+    guard.push("lfsnode", lfs_child);
+
+    let mut fs = FsClient::from_anchor(&anchor).expect("fs client");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(nodes) = fs.discover_nodes() {
+            if !nodes.is_empty() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "lfsnode failed to register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs.init_root(1).expect("init_root");
+
+    // 4. Spawn dbnode-1 with auto-bootstrapped range-sharded `default` group (shard 1).
+    let db1_addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
+    let db1_cfg = tmp_dir.join("dbnode-1.toml");
+    let toml = format!(
+        r#"bind_addr = "{db1_addr}"
+lanes = 2
+lease_ttl_ms = 5000
+failover_poll_ms = 0
+bootstrap_default_shard = true
+auth_token = "{AUTH_TOKEN}"
+
+[lsm]
+num_levels = 4
+block_size = 1024
+l0_compaction_trigger = 2
+level_size_base_bytes = 65536
+target_sst_bytes = 8192
+max_cached_bytes = 1048576
+max_meta_cache_bytes = 1048576
+"#
+    );
+    std::fs::write(&db1_cfg, toml).expect("write dbnode-1.toml");
+
+    let mut db1_child = Command::new(&dbnode_bin)
+        .args([
+            "--node-id",
+            "1",
+            "--tenant",
+            TENANT,
+            "--cnode-anchor",
+            anchor_path.to_str().unwrap(),
+            "--config",
+            db1_cfg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dbnode-1");
+    wait_for_ready_line(
+        &mut db1_child,
+        "dbnode-1",
+        "ready dbnode 1 ",
+        Duration::from_secs(20),
+    );
+    guard.push("dbnode-1", db1_child);
+
+    let mut client = connect_dbnode_with_retry(db1_addr, Duration::from_secs(15));
+
+    // 5. Create OpenXet-style interleaved schema in the range-sharded `default` group.
+    assert!(matches!(
+        client
+            .call(
+                RpcRequest::Ddl {
+                    group_name: "default".to_string(),
+                    ddl_sql: "CREATE TABLE objects (bucket_id TEXT, object_id TEXT, size_bytes BIGINT, content_hash BLOB, PRIMARY KEY ((bucket_id, object_id))) WITHOUT ROWID".to_string(),
+                    client_instance_id: 1,
+                    request_id: 1,
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("ddl objects"),
+        RpcResponse::Ddl { .. }
+    ));
+    assert!(matches!(
+        client
+            .call(
+                RpcRequest::Ddl {
+                    group_name: "default".to_string(),
+                    ddl_sql: "CREATE TABLE object_chunks (bucket_id TEXT, object_id TEXT, chunk_idx BIGINT, xorb_hash BLOB, byte_offset BIGINT, byte_len BIGINT, PRIMARY KEY ((bucket_id, object_id), chunk_idx)) WITHOUT ROWID INTERLEAVE IN PARENT objects".to_string(),
+                    client_instance_id: 1,
+                    request_id: 2,
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("ddl object_chunks"),
+        RpcResponse::Ddl { .. }
+    ));
+
+    // Helper to build parent + child inserts deterministically.
+    let mut next_req = 10u64;
+    let insert_object = |cli: &mut DbnodeRpcClient,
+                         shard_id: u64,
+                         bucket: &str,
+                         obj: &str,
+                         seed: u8,
+                         chunks: &[(i64, i64, i64)],
+                         req_id: &mut u64| {
+        let total_size: i64 = chunks.iter().map(|(_, _, l)| *l).sum();
+        let content_hash = vec![seed; 32];
+        let sql = format!(
+            "INSERT INTO objects VALUES ('{bucket}', '{obj}', {total_size}, {})",
+            hex_lit(&content_hash)
+        );
+        let r = *req_id;
+        *req_id += 1;
+        assert!(matches!(
+            cli.call(
+                RpcRequest::Exec {
+                    shard_id,
+                    route_epoch: 0,
+                    client_instance_id: 1,
+                    request_id: r,
+                    sql,
+                    params: Vec::new(),
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("insert object"),
+            RpcResponse::Exec { rows_affected: 1, .. }
+        ));
+        for &(cidx, off, len) in chunks {
+            let xorb_hash: Vec<u8> = (0..32u8).map(|i| seed.wrapping_add(cidx as u8).wrapping_add(i)).collect();
+            let csql = format!(
+                "INSERT INTO object_chunks VALUES ('{bucket}', '{obj}', {cidx}, {}, {off}, {len})",
+                hex_lit(&xorb_hash)
+            );
+            let cr = *req_id;
+            *req_id += 1;
+            assert!(matches!(
+                cli.call(
+                    RpcRequest::Exec {
+                        shard_id,
+                        route_epoch: 0,
+                        client_instance_id: 1,
+                        request_id: cr,
+                        sql: csql,
+                        params: Vec::new(),
+                    },
+                    RPC_TIMEOUT,
+                )
+                .expect("insert object_chunk"),
+                RpcResponse::Exec { rows_affected: 1, .. }
+            ));
+        }
+        (
+            (bucket.to_string(), obj.to_string(), total_size, content_hash),
+            chunks
+                .iter()
+                .map(|&(cidx, off, len)| {
+                    let xorb_hash: Vec<u8> = (0..32u8)
+                        .map(|i| seed.wrapping_add(cidx as u8).wrapping_add(i))
+                        .collect();
+                    (bucket.to_string(), obj.to_string(), cidx, xorb_hash, off, len)
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let mut left_objects = Vec::new();
+    let mut left_chunks = Vec::new();
+    let mut right_objects = Vec::new();
+    let mut right_chunks = Vec::new();
+
+    // 6. Insert initial objects + chunks across bucket-a and bucket-b on shard 1.
+    for (bucket, obj, seed, chunks, is_right) in [
+        ("bucket-a", "obj-1", 0x11u8, &[(0, 0, 1024), (1, 1024, 2048), (2, 3072, 512)][..], false),
+        ("bucket-a", "obj-2", 0x22u8, &[(0, 0, 4096), (1, 4096, 1024)][..], false),
+        ("bucket-b", "obj-1", 0x33u8, &[(0, 0, 512), (1, 512, 1536), (2, 2048, 2048)][..], true),
+        ("bucket-b", "obj-2", 0x44u8, &[(0, 0, 8192), (1, 8192, 4096)][..], true),
+    ] {
+        let (o, cs) = insert_object(&mut client, 1, bucket, obj, seed, chunks, &mut next_req);
+        if is_right {
+            right_objects.push(o);
+            right_chunks.extend(cs);
+        } else {
+            left_objects.push(o);
+            left_chunks.extend(cs);
+        }
+    }
+
+    // 7. Compact shard 1 to flush memtable into MZST v3 ColumnarPax SSTs.
+    assert!(matches!(
+        client
+            .call(
+                RpcRequest::Compact {
+                    shard_id: 1,
+                    cf_id: None,
+                    force_rewrite_clamped: false,
+                    major: false,
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("compact shard 1"),
+        RpcResponse::Compact { .. }
+    ));
+
+    // 8. Execute parent-boundary Split on (bucket-b, obj-1).
+    let split_key = encode_key(&[KeyCol::Text("bucket-b"), KeyCol::Text("obj-1")], &[]);
+    let (left_shard_id, right_shard_id) = match client
+        .call(
+            RpcRequest::Split {
+                shard_id: 1,
+                split_key,
+                client_instance_id: 1,
+                request_id: next_req,
+            },
+            RPC_TIMEOUT,
+        )
+        .expect("split shard 1")
+    {
+        RpcResponse::Split {
+            left_shard_id,
+            right_shard_id,
+            ..
+        } => (left_shard_id, right_shard_id),
+        other => panic!("expected Split response, got {other:?}"),
+    };
+    next_req += 1;
+
+    // 9. Write additional parent + child rows to BOTH left and right child shards.
+    let (lo3, lc3) = insert_object(
+        &mut client,
+        left_shard_id,
+        "bucket-a",
+        "obj-3",
+        0x55u8,
+        &[(0, 0, 2048), (1, 2048, 2048)],
+        &mut next_req,
+    );
+    left_objects.push(lo3);
+    left_chunks.extend(lc3);
+
+    let (ro3, rc3) = insert_object(
+        &mut client,
+        right_shard_id,
+        "bucket-b",
+        "obj-3",
+        0x66u8,
+        &[(0, 0, 1024), (1, 1024, 3072), (2, 4096, 1024)],
+        &mut next_req,
+    );
+    right_objects.push(ro3);
+    right_chunks.extend(rc3);
+
+    // 10. Compact both child shards.
+    for sid in [left_shard_id, right_shard_id] {
+        assert!(matches!(
+            client
+                .call(
+                    RpcRequest::Compact {
+                        shard_id: sid,
+                        cf_id: None,
+                        force_rewrite_clamped: false,
+                        major: true,
+                    },
+                    RPC_TIMEOUT,
+                )
+                .expect("compact child shard"),
+            RpcResponse::Compact { .. }
+        ));
+    }
+
+    // 11. Cold-restart dbnode-1 from cnode + lfsnode.
+    drop(client);
+    guard.kill_and_wait("dbnode-1");
+
+    let mut db1_child_2 = Command::new(&dbnode_bin)
+        .args([
+            "--node-id",
+            "1",
+            "--tenant",
+            TENANT,
+            "--cnode-anchor",
+            anchor_path.to_str().unwrap(),
+            "--config",
+            db1_cfg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("respawn dbnode-1");
+    wait_for_ready_line(
+        &mut db1_child_2,
+        "dbnode-1",
+        "ready dbnode 1 ",
+        Duration::from_secs(20),
+    );
+    guard.push("dbnode-1", db1_child_2);
+
+    let mut client2 = connect_dbnode_with_retry(db1_addr, Duration::from_secs(15));
+
+    // 12. Verify EVERY parent row and EVERY child chunk row on exact expected shard.
+    left_objects.sort();
+    right_objects.sort();
+    left_chunks.sort();
+    right_chunks.sort();
+
+    for (sid, exp_objs, exp_chunks, label) in [
+        (left_shard_id, &left_objects, &left_chunks, "left"),
+        (right_shard_id, &right_objects, &right_chunks, "right"),
+    ] {
+        let got_objs: Vec<(String, String, i64, Vec<u8>)> = match client2
+            .call(
+                RpcRequest::Query {
+                    shard_id: sid,
+                    route_epoch: 0,
+                    sql: "SELECT bucket_id, object_id, size_bytes, content_hash FROM objects ORDER BY bucket_id ASC, object_id ASC".to_string(),
+                    params: Vec::new(),
+                    limit: 100,
+                    cursor: Vec::new(),
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("query objects")
+        {
+            RpcResponse::Query { rows, .. } => rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        text_val(&r.values[0]).to_string(),
+                        text_val(&r.values[1]).to_string(),
+                        int_val(&r.values[2]),
+                        blob_val(&r.values[3]).to_vec(),
+                    )
+                })
+                .collect(),
+            other => panic!("expected Query objects on {label}, got {other:?}"),
+        };
+        assert_eq!(&got_objs, exp_objs, "objects mismatch on {label} shard {sid}");
+
+        let got_chunks: Vec<(String, String, i64, Vec<u8>, i64, i64)> = match client2
+            .call(
+                RpcRequest::Query {
+                    shard_id: sid,
+                    route_epoch: 0,
+                    sql: "SELECT bucket_id, object_id, chunk_idx, xorb_hash, byte_offset, byte_len FROM object_chunks ORDER BY bucket_id ASC, object_id ASC, chunk_idx ASC".to_string(),
+                    params: Vec::new(),
+                    limit: 100,
+                    cursor: Vec::new(),
+                },
+                RPC_TIMEOUT,
+            )
+            .expect("query object_chunks")
+        {
+            RpcResponse::Query { rows, .. } => rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        text_val(&r.values[0]).to_string(),
+                        text_val(&r.values[1]).to_string(),
+                        int_val(&r.values[2]),
+                        blob_val(&r.values[3]).to_vec(),
+                        int_val(&r.values[4]),
+                        int_val(&r.values[5]),
+                    )
+                })
+                .collect(),
+            other => panic!("expected Query object_chunks on {label}, got {other:?}"),
+        };
+        assert_eq!(
+            &got_chunks, exp_chunks,
+            "object_chunks mismatch on {label} shard {sid}"
+        );
+    }
+
+    // 13. Run morzedb-cli fsck and assert healthy metadata.
+    let cli_out = Command::new(&cli_bin)
+        .args([
+            "fsck",
+            "--cnode-anchor",
+            anchor_path.to_str().unwrap(),
+            "--tenant",
+            TENANT,
+        ])
+        .output()
+        .expect("run morzedb-cli fsck");
+    assert!(
+        cli_out.status.success(),
+        "morzedb-cli fsck failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        cli_out.status,
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+}
