@@ -26,7 +26,6 @@ _SNODE_DEPS = [
     "@crates//:serde",
     "@crates//:serde_json",
     "@crates//:signal-hook",
-    "@crates//:tikv-jemallocator",
 ]
 
 _SNODE_DEV_DEPS = [
@@ -55,8 +54,9 @@ rust_library(
 rust_binary(
     name = "snode",
     srcs = ["src/main.rs"],
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":snode_lib"] + _SNODE_DEPS,
+    deps = [":snode_lib"] + _SNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 rust_binary(
@@ -65,15 +65,17 @@ rust_binary(
         "src/bin/snode-bench.rs",
         "src/bin/bench/**/*.rs",
     ]),
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":snode_lib"] + _SNODE_DEPS,
+    deps = [":snode_lib"] + _SNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 rust_binary(
     name = "snode-fsck",
     srcs = ["src/bin/snode-fsck.rs"],
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":snode_lib"] + _SNODE_DEPS,
+    deps = [":snode_lib"] + _SNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 rust_test(

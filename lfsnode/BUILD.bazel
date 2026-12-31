@@ -60,8 +60,9 @@ rust_binary(
     name = "lfsnode",
     srcs = ["src/main.rs"],
     aliases = _LFSNODE_ALIASES,
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":lfsnode_lib"] + _LFSNODE_DEPS,
+    deps = [":lfsnode_lib"] + _LFSNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 rust_binary(

@@ -68,8 +68,9 @@ rust_binary(
     name = "rnode",
     srcs = ["src/main.rs"],
     aliases = _RNODE_ALIASES,
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":rnode_lib"] + _RNODE_DEPS,
+    deps = [":rnode_lib"] + _RNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 rust_test(

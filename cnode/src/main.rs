@@ -4,6 +4,10 @@
 //! - `cnode init --peers 1=127.0.0.1:9201,... --out anchor.json`
 //! - `cnode serve --id <u64> --anchor anchor.json --data <path.redb> --bind <ip:port>`
 
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

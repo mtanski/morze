@@ -63,8 +63,9 @@ rust_binary(
     name = "dbnode_bin",
     srcs = ["src/main.rs"],
     aliases = _DBNODE_ALIASES,
+    crate_features = ["jemalloc"],
     edition = "2021",
-    deps = [":dbnode"] + _DBNODE_DEPS,
+    deps = [":dbnode"] + _DBNODE_DEPS + ["@crates//:tikv-jemallocator"],
 )
 
 _DBNODE_TEST_ALIASES = {

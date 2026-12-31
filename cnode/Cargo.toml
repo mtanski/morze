@@ -20,6 +20,11 @@ shinkansen = { path = "../shinkansen" }
 signal-hook = "0.3"
 slog = "2"
 thiserror = "2"
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
 
 [dev-dependencies]
 tempfile = "3"

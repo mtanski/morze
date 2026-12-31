@@ -11,6 +11,7 @@
 //! go to stderr. SIGINT/SIGTERM trigger graceful shutdown; SIGUSR1 dumps the
 //! trace ring to stderr when `--trace` is active.
 
+#[cfg(feature = "jemalloc")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

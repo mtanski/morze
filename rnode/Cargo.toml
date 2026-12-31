@@ -19,6 +19,11 @@ morze-placement = { path = "../blocks/placement" }
 morze-snode-client = { path = "../client/snode" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
 
 [build-dependencies]
 capnpc = "0.28"
