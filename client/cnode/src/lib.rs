@@ -9,8 +9,8 @@ pub mod tokio_client;
 
 #[cfg(feature = "fiber")]
 pub use fiber_client::{
-    cnode_get_map, cnode_kv_get, cnode_lease_get, cnode_propose, cnode_status, AsyncCnodeClient,
-    CnodeFiberReactor,
+    cnode_get_map, cnode_kv_get, cnode_lease_get, cnode_propose, cnode_status, cnode_sync_map,
+    AsyncCnodeClient, CnodeFiberReactor,
 };
 pub use morze_client_core::unix_now_ms;
 pub use sansio::{CnodeClientCore, CnodeCompletion, CnodeOp, CnodeOpId, CnodeOutcome};

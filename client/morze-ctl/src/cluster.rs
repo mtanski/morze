@@ -4,7 +4,7 @@ use cnode::wire::{Anchor, ConfChangeReq};
 use cnode::{
     place_chunk, CnodeCommand, DomainConstraint, PoolPolicy, ProtectionSpec,
 };
-use diskio::FlushPolicy;
+use morze_placement::FlushPolicy;
 use morze_cnode_client::CnodeClient;
 use morze_snode_client::SnodeClient;
 

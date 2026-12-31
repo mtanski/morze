@@ -15,17 +15,17 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
-cnode-server = { package = "cnode", path = "../../../cnode" }
+cnode-server = { package = "cnode", path = "../../../cnode", default-features = false }
 diskio = { path = "../../../diskio" }
-lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
+lfsnode-server = { package = "lfsnode", path = "../../../lfsnode", default-features = false }
 morze-cli-args = { path = "../../../client/cli-args" }
 morze-cnode-client = { path = "../../../client/cnode" }
 morze-fs-client = { path = "../../../client/fs" }
 morze-metrics = { path = "../../../blocks/metrics" }
 morzedb-client = { path = "../client" }
-morzedb-dbnode = { path = "../dbnode" }
+morzedb-dbnode = { path = "../dbnode", default-features = false }
 morzedb-proto = { path = "../proto" }
 serde.workspace = true
 serde_json = "1"
 shinkansen = { path = "../../../shinkansen" }
-snode = { path = "../../../snode" }
+snode = { path = "../../../snode", default-features = false }

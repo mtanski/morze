@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use diskio::DeviceClass;
+use morze_placement::DeviceClass;
 use prost::Message as ProstMessage;
 use raft::eraftpb::{ConfState, Message as RaftMessage, MessageType, Snapshot};
 use ring::hmac;
@@ -1119,7 +1119,7 @@ fn three_node_cluster_with_raft_token_and_per_peer_secrets_elects_replicates_and
             policy: PoolPolicy {
                 device_class: Some(DeviceClass::Nvme),
                 failure_domain_level: "rack".to_string(),
-                flush_policy: diskio::FlushPolicy::Durable { commit_ms: 1 },
+                flush_policy: morze_placement::FlushPolicy::Durable { commit_ms: 1 },
                 default_protection: prot,
                 allowed_protections: vec![prot],
                 max_bytes: None,

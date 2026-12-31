@@ -206,7 +206,7 @@ fn sansio_cnode_propose_wraps_envelope_with_monotonic_seq() {
     let policy = PoolPolicy {
         device_class: None,
         failure_domain_level: "rack".to_string(),
-        flush_policy: diskio::FlushPolicy::Fsync,
+        flush_policy: cnode::FlushPolicy::Fsync,
         default_protection: spec,
         allowed_protections: vec![spec],
         max_bytes: None,

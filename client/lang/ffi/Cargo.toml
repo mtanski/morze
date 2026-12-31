@@ -10,7 +10,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
 lfsnode = { package = "morze-lfs-proto", path = "../../../proto/lfsnode" }
-lfsnode-server = { package = "lfsnode", path = "../../../lfsnode" }
+lfsnode-server = { package = "lfsnode", path = "../../../lfsnode", default-features = false }
 morze-client-core = { path = "../../core" }
 morze-cnode-client = { path = "../../cnode" }
 morze-fs-client = { path = "../../fs" }

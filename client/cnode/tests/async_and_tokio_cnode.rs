@@ -96,7 +96,7 @@ fn single_replica_policy() -> PoolPolicy {
     PoolPolicy {
         device_class: None,
         failure_domain_level: "rack".to_string(),
-        flush_policy: diskio::FlushPolicy::Fsync,
+        flush_policy: cnode::FlushPolicy::Fsync,
         default_protection: spec,
         allowed_protections: vec![spec],
         max_bytes: None,

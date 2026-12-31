@@ -15,7 +15,7 @@ use cnode::wire::{
     Anchor, AnchorPeer, CnodeStatus, ConfChangeReq, CODE_INVALID_REQ, CODE_NOT_LEADER,
     OP_CONF_CHANGE, OP_GET_MAP, OP_KV_GET, OP_LEASE_GET, OP_PROPOSE, OP_RAFT_STEP, OP_STATUS,
 };
-use diskio::{DeviceClass, FlushPolicy};
+use morze_placement::{DeviceClass, FlushPolicy};
 use shinkansen::bearer::BatchIoUring;
 use shinkansen::client::Session;
 use shinkansen::rpc::dispatch::{Event, Reply};

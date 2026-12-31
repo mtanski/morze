@@ -18,7 +18,7 @@ cnode = { package = "morze-cnode-proto", path = "../../../proto/cnode" }
 morze-cli-args = { path = "../../../client/cli-args" }
 morze-lsm.workspace = true
 morzedb-client = { path = "../client" }
-morzedb-dbnode = { path = "../dbnode" }
+morzedb-dbnode = { path = "../dbnode", default-features = false }
 morzedb-proto = { path = "../proto" }
 morzedb-sql = { path = "../sql" }
 morzedb-turso-lsm = { path = "../turso-lsm" }

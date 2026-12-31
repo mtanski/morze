@@ -233,7 +233,7 @@ mod tests {
     use cnode::{
         CnodeCommand, CnodeState, KvEntry, LeaseRecord, MapEpoch, PoolPolicy, ProtectionSpec,
     };
-    use diskio::FlushPolicy;
+    use morze_placement::FlushPolicy;
     use rnode::RepairError;
 
     use super::*;

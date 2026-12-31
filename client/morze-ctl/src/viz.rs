@@ -6,7 +6,7 @@ use cnode::{
     chunk_pg, ClusterMap, DeviceState, DomainConstraint, DriveCaps, FailureDomain, NodeRecord,
     NodeState, ProtectionSpec,
 };
-use diskio::DeviceClass;
+use morze_placement::DeviceClass;
 use morze_placement::{audit_placement, rank_candidates, PlacementCandidate};
 
 use crate::format::{format_bytes, format_device_state, format_node_state, format_protection, parse_protection};
@@ -69,6 +69,7 @@ fn build_synthetic_map(args: &VizArgs) -> ClusterMap {
                     ]),
                     state: NodeState::Up,
                     lease_until_ms: 60_000,
+                    down_since_ms: None,
                     devices,
                 },
             );

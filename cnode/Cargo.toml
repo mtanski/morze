@@ -7,7 +7,6 @@ description = "Cluster control plane for morze: ClusterMap, Pools, ranked HRW pl
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-diskio = { path = "../diskio" }
 morze-cnode-proto = { path = "../proto/cnode" }
 morze-logging = { path = "../blocks/logging" }
 morze-metrics = { path = "../blocks/metrics" }

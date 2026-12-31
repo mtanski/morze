@@ -37,7 +37,6 @@ rust_test(
     name = "cnode_unit_test",
     crate = ":cnode",
     deps = [
-        "//diskio",
         "@crates//:bytes",
     ],
 )
@@ -59,7 +58,6 @@ rust_test(
         ":cnode",
         "//client/core",
         "//cnode:cnode_lib",
-        "//diskio",
         "//proto/cnode",
         "@crates//:tempfile",
         "@crates//:tokio",

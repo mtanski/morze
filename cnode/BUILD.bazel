@@ -17,7 +17,6 @@ _CNODE_DEPS = [
     "//blocks/logging",
     "//blocks/metrics",
     "//blocks/placement",
-    "//diskio",
     "//proto/cnode",
     "//shinkansen",
     "@crates//:clap",
