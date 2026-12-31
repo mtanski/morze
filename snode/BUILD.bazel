@@ -44,6 +44,7 @@ rust_library(
         ["src/**/*.rs"],
         exclude = [
             "src/main.rs",
+            "src/main_*.rs",
             "src/bin/**",
         ],
     ),
@@ -53,7 +54,12 @@ rust_library(
 
 rust_binary(
     name = "snode",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/main_cli.rs",
+        "src/main_obs.rs",
+        "src/main_runtime.rs",
+    ],
     crate_features = ["jemalloc"],
     edition = "2021",
     deps = [":snode_lib"] + _SNODE_DEPS + ["@crates//:tikv-jemallocator"],
@@ -131,6 +137,7 @@ morze_integration_test(
 morze_integration_test(
     name = "rdma_lane_tests",
     srcs = ["tests/rdma_lane_tests.rs"],
+    args = ["--test-threads=1"],
     edition = "2021",
     deps = [":snode_lib"] + _SNODE_DEPS + _SNODE_DEV_DEPS,
 )

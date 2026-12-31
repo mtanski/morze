@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::pool_table::{
     PoolChunkTable, ENCODING_ID_ANY, OP_POOL_LIST_PG, OP_POOL_RETAG, OP_POOL_STAT,
 };
+use crate::wire_decode::{read_arr16, read_u128_le, read_u32_le, read_u64_le};
 use crate::{cluster_caps, FsBackend, PendingReply, Submit, CODE_BAD_REQUEST, CODE_FS_ERR};
 
 /// Pool-scoped PG-filtered LIST handler (tag `0x1F`).
@@ -37,12 +38,21 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolListPg
             )
             .into();
         }
-        let pool_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
-        let pg_id = u64::from_le_bytes(req.payload[4..12].try_into().unwrap());
-        let pg_count = u64::from_le_bytes(req.payload[12..20].try_into().unwrap());
+        let (Some(pool_id), Some(pg_id), Some(pg_count), Some(cursor), Some(limit_u32)) = (
+            read_u32_le(req.payload, 0),
+            read_u64_le(req.payload, 4),
+            read_u64_le(req.payload, 12),
+            read_u128_le(req.payload, 21),
+            read_u32_le(req.payload, 37),
+        ) else {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_list_pg expects [pool_id:4][pg_id:8][pg_count:8][encoding_filter:1][cursor:16][limit:4]",
+            )
+            .into();
+        };
         let enc_byte = req.payload[20];
-        let cursor = u128::from_le_bytes(req.payload[21..37].try_into().unwrap());
-        let limit = u32::from_le_bytes(req.payload[37..41].try_into().unwrap()) as usize;
+        let limit = limit_u32 as usize;
         if pg_count == 0 || !pg_count.is_power_of_two() || pg_id >= pg_count {
             return Reply::err(
                 CODE_BAD_REQUEST,
@@ -135,8 +145,16 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolRetag<
             )
             .into();
         }
-        let pool_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
-        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let (Some(pool_id), Some(chunk_id)) = (
+            read_u32_le(req.payload, 0),
+            read_arr16(req.payload, 4),
+        ) else {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_retag expects [pool_id:4][chunk_id:16][encoding_id:1]",
+            )
+            .into();
+        };
         let encoding_id = req.payload[20];
         if encoding_id == ENCODING_ID_ANY {
             return Reply::err(
@@ -216,8 +234,16 @@ impl<B: FsBackend + ?Sized> shinkansen::rpc::dispatch::RpcHandler for PoolStat<B
             )
             .into();
         }
-        let pool_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
-        let chunk_id: [u8; 16] = req.payload[4..20].try_into().unwrap();
+        let (Some(pool_id), Some(chunk_id)) = (
+            read_u32_le(req.payload, 0),
+            read_arr16(req.payload, 4),
+        ) else {
+            return Reply::err(
+                CODE_BAD_REQUEST,
+                "pool_stat expects [pool_id:4][chunk_id:16]",
+            )
+            .into();
+        };
         let entry = if self.fs.supports_durable_pools() {
             match self.fs.pool_stat(pool_id, &chunk_id) {
                 Ok(v) => v,

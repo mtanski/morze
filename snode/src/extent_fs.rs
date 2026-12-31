@@ -213,13 +213,17 @@ impl ExtentFs {
             };
             match res {
                 Ok(ExtentSubmit::Pending(store_tok)) => {
-                    let qp = st.pending_puts.pop_front().unwrap();
+                    let Some(qp) = st.pending_puts.pop_front() else {
+                        break;
+                    };
                     Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     st.token_alias.insert(store_tok, qp.admission_token);
                 }
                 Ok(ExtentSubmit::Done(outcome)) => {
-                    let qp = st.pending_puts.pop_front().unwrap();
+                    let Some(qp) = st.pending_puts.pop_front() else {
+                        break;
+                    };
                     Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Ok(n) = outcome {
@@ -238,7 +242,9 @@ impl ExtentFs {
                     break;
                 }
                 Err(e) => {
-                    let qp = st.pending_puts.pop_front().unwrap();
+                    let Some(qp) = st.pending_puts.pop_front() else {
+                        break;
+                    };
                     Self::dec_pending_put_key(st, qp.pool_id, qp.cid);
                     st.pending_put_bytes = st.pending_put_bytes.saturating_sub(qp.body.byte_len());
                     if let Some((pk, rid, reply)) = st.registry.remove(&qp.admission_token) {

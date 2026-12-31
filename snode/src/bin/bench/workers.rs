@@ -4,8 +4,10 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use reactor::LaneCell;
 
 use shinkansen::bearer::{BatchIoUring, Bearer};
 use shinkansen::client::session::SubmitError;
@@ -130,7 +132,9 @@ fn submit_get<T: Bearer>(
     let rc = RANGE_CHUNKS.load(Ordering::Relaxed);
     let mut range_payload = [0u8; 28];
     let payload: &[u8] = if rc > 0 {
-        let idx = u64::from_le_bytes(id[..8].try_into().unwrap());
+        let idx = u64::from_le_bytes([
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+        ]);
         let shard = (idx as usize) % 8;
         let per_shard = (rc as usize / 8).max(1);
         let c = (((idx as usize / 8) % per_shard) * 8 + shard) as u32;
@@ -520,7 +524,11 @@ pub fn client_worker<T: Bearer + 'static>(
         let mut submitted_any = false;
 
         for (lane_idx, peer) in ports.iter().enumerate() {
-            let session = sessions.get_mut(peer).expect("lane session pre-created");
+            let Some(session) = sessions.get_mut(peer) else {
+                result.failures += 1;
+                result.failures_detail.push(format!("missing session for peer {peer}"));
+                continue;
+            };
             events_buf.clear();
             session.poll_into(now, &mut events_buf);
             for ev in events_buf.drain(..) {
@@ -614,7 +622,12 @@ pub fn client_worker<T: Bearer + 'static>(
                     )
                 };
                 let peer = ports[lane];
-                let session = sessions.get_mut(&peer).expect("lane session pre-created");
+                let Some(session) = sessions.get_mut(&peer) else {
+                    result.failures += 1;
+                    result.failures_detail.push(format!("missing session for peer {peer}"));
+                    held_back.remove(i);
+                    continue;
+                };
                 let (submitted, streamed) = if retry_get {
                     (submit_get(session, &id, size, now_ms()), false)
                 } else {
@@ -664,7 +677,11 @@ pub fn client_worker<T: Bearer + 'static>(
             let lane = lane_for(&id, lanes as u32) as usize;
             let peer = ports[lane];
             submit_body[..16].copy_from_slice(&id);
-            let session = sessions.get_mut(&peer).expect("lane session pre-created");
+            let Some(session) = sessions.get_mut(&peer) else {
+                result.failures += 1;
+                result.failures_detail.push(format!("missing session for peer {peer}"));
+                continue;
+            };
             let orig_submit = Instant::now();
             let (submitted, streamed) = if get_only {
                 (submit_get(session, &id, size, now_ms()), false)
@@ -764,7 +781,7 @@ pub fn fiber_client_worker(
     let bridge = SessionBridge::new(session, |a: SocketAddr| a);
     let shared = bridge.shared();
     let handle = bridge.spawn_handle();
-    let stats = Arc::new(Mutex::new(WorkerResult::default()));
+    let stats = Arc::new(LaneCell::new(WorkerResult::default()));
     let mut ex = Executor::new();
     ex.spawn(bridge);
     let mut next = 0usize;
@@ -820,16 +837,16 @@ pub fn fiber_client_worker(
                     match res {
                         Ok(()) => break true,
                         Err(Some(CODE_OVERLOADED)) if put_retries < FIBER_MAX_REFUSAL_RETRIES => {
-                            stats2.lock().unwrap().refusals += 1;
+                            stats2.with_mut(|s| s.refusals += 1);
                             put_retries += 1;
                             continue;
                         }
                         Err(Some(CODE_OVERLOADED)) => {
-                            stats2.lock().unwrap().refusals += 1;
+                            stats2.with_mut(|s| s.refusals += 1);
                             break false;
                         }
                         Err(_) => {
-                            stats2.lock().unwrap().failures += 1;
+                            stats2.with_mut(|s| s.failures += 1);
                             break false;
                         }
                     }
@@ -848,16 +865,16 @@ pub fn fiber_client_worker(
                         Err(FiberRpcError::Server { code: CODE_OVERLOADED, .. })
                             if get_retries < FIBER_MAX_REFUSAL_RETRIES =>
                         {
-                            stats2.lock().unwrap().refusals += 1;
+                            stats2.with_mut(|s| s.refusals += 1);
                             get_retries += 1;
                             continue;
                         }
                         Err(FiberRpcError::Server { code: CODE_OVERLOADED, .. }) => {
-                            stats2.lock().unwrap().refusals += 1;
+                            stats2.with_mut(|s| s.refusals += 1);
                             return Ok(());
                         }
                         Err(_) => {
-                            stats2.lock().unwrap().failures += 1;
+                            stats2.with_mut(|s| s.failures += 1);
                             return Ok(());
                         }
                     };
@@ -885,7 +902,7 @@ pub fn fiber_client_worker(
                         }
                     }
                     if overloaded {
-                        stats2.lock().unwrap().refusals += 1;
+                        stats2.with_mut(|s| s.refusals += 1);
                         if get_retries < FIBER_MAX_REFUSAL_RETRIES {
                             get_retries += 1;
                             continue;
@@ -895,18 +912,19 @@ pub fn fiber_client_worker(
                     break (got, bad);
                 };
 
-                let mut st = stats2.lock().unwrap();
-                if !bad && got == size {
-                    st.successes += 1;
-                    st.put_ms.push(put_ms);
-                    st.get_ms.push(get_t0.elapsed().as_secs_f64() * 1000.0);
-                    st.latencies
-                        .push((lane_idx, orig_chunk_submit.elapsed().as_secs_f64() * 1000.0));
-                } else {
-                    st.failures += 1;
-                    st.failures_detail
-                        .push(format!("chunk {chunk}: got {got} bytes, bad={bad}"));
-                }
+                stats2.with_mut(|st| {
+                    if !bad && got == size {
+                        st.successes += 1;
+                        st.put_ms.push(put_ms);
+                        st.get_ms.push(get_t0.elapsed().as_secs_f64() * 1000.0);
+                        st.latencies
+                            .push((lane_idx, orig_chunk_submit.elapsed().as_secs_f64() * 1000.0));
+                    } else {
+                        st.failures += 1;
+                        st.failures_detail
+                            .push(format!("chunk {chunk}: got {got} bytes, bad={bad}"));
+                    }
+                });
                 Ok(())
             }));
         }
@@ -925,8 +943,7 @@ pub fn fiber_client_worker(
             }
         }
     }
-    let result = std::mem::take(&mut *stats.lock().unwrap());
-    result
+    stats.with_mut(std::mem::take)
 }
 
 struct StacklessDriver {
@@ -944,7 +961,7 @@ struct StacklessDriver {
     events_buf: Vec<Event>,
     result: WorkerResult,
     start: Instant,
-    out: Arc<Mutex<WorkerResult>>,
+    out: Arc<LaneCell<WorkerResult>>,
     done: Arc<AtomicBool>,
 }
 
@@ -1039,7 +1056,7 @@ impl PollTask for StacklessDriver {
                 self.pending.len()
             ));
             self.pending.clear();
-            *self.out.lock().unwrap() = std::mem::take(&mut self.result);
+            self.out.with_mut(|o| *o = std::mem::take(&mut self.result));
             self.done.store(true, Ordering::Relaxed);
             return TaskStatus::Done;
         }
@@ -1150,7 +1167,7 @@ impl PollTask for StacklessDriver {
         }
 
         if self.next >= self.owned.len() && self.pending.is_empty() && self.held_back.is_empty() {
-            *self.out.lock().unwrap() = std::mem::take(&mut self.result);
+            self.out.with_mut(|o| *o = std::mem::take(&mut self.result));
             self.done.store(true, Ordering::Relaxed);
             TaskStatus::Done
         } else {
@@ -1170,7 +1187,7 @@ pub fn stackless_client_worker(
 ) -> WorkerResult {
     let _ = shinkansen::reactor::pin_next_thread();
     let done = Arc::new(AtomicBool::new(false));
-    let out = Arc::new(Mutex::new(WorkerResult::default()));
+    let out = Arc::new(LaneCell::new(WorkerResult::default()));
     let driver = StacklessDriver {
         session,
         owned,
@@ -1212,6 +1229,5 @@ pub fn stackless_client_worker(
             }
         }
     }
-    let result = std::mem::take(&mut *out.lock().unwrap());
-    result
+    out.with_mut(std::mem::take)
 }

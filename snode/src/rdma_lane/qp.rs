@@ -631,7 +631,13 @@ impl<B: RdmaBackend + Send + 'static> RpcHandler for RdmaDisconnectHandler<B> {
             )
             .into();
         }
-        let qp_id = u32::from_le_bytes(req.payload[0..4].try_into().unwrap());
+        let Some(qp_id) = crate::wire_decode::read_u32_le(req.payload, 0) else {
+            return Reply::err(
+                CODE_RDMA_BAD_REQUEST,
+                "disconnect payload must be exactly 4 bytes",
+            )
+            .into();
+        };
         match self.lane.handle_disconnect(req.peer_key, qp_id) {
             Ok(()) => Reply::ok_bytes(bytes::Bytes::from_static(b"ok")).into(),
             Err(e) => {

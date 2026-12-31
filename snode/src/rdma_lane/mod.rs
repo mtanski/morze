@@ -128,7 +128,8 @@ pub(crate) fn decode_shard_desc(payload: &[u8]) -> Result<ShardGetRequest, &'sta
     let pool_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let mut chunk_id = [0u8; 16];
     chunk_id.copy_from_slice(&payload[4..20]);
-    let payload_offset = u64::from_le_bytes(payload[20..28].try_into().unwrap());
+    let payload_offset = crate::wire_decode::read_u64_le(payload, 20)
+        .ok_or("RDMA shard desc payload has invalid length")?;
     let k = payload[28];
     let m = payload[29];
     let shard_idx = payload[30];
@@ -174,7 +175,7 @@ pub fn parse_mzec_header(raw: &[u8]) -> Result<(u8, u8, u8, u64), &'static str> 
     if k == 0 || m == 0 || shard_idx >= total {
         return Err("invalid MZEC shard geometry");
     }
-    let orig_len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let orig_len = crate::wire_decode::read_u64_le(raw, 8).ok_or("truncated MZEC header")?;
     Ok((shard_idx, k, m, orig_len))
 }
 
@@ -200,7 +201,8 @@ pub(crate) fn decode_offset_desc(
     let pool_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let mut chunk_id = [0u8; 16];
     chunk_id.copy_from_slice(&payload[4..20]);
-    let offset = u64::from_le_bytes(payload[20..28].try_into().unwrap());
+    let offset = crate::wire_decode::read_u64_le(payload, 20)
+        .ok_or("RDMA offset+desc payload has invalid length")?;
     let desc = RdmaDesc::decode(&payload[28..48]).map_err(|_| "invalid RdmaDesc")?;
     Ok((pool_id, chunk_id, offset, desc))
 }

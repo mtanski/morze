@@ -6,6 +6,7 @@
 //! `MuxBearer<BatchIoUring>` inside the thread with one slot per target
 //! server lane (no cross-thread `MuxBearer` sharing).
 
+#[cfg(feature = "jemalloc")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -273,7 +274,10 @@ fn round3(v: f64) -> f64 {
 }
 
 fn hist_from_ms(samples: &[f64]) -> Histogram<u64> {
-    let mut h = Histogram::<u64>::new_with_bounds(1, 600_000_000, 3).expect("valid histogram");
+    let mut h = match Histogram::<u64>::new_with_bounds(1, 600_000_000, 3) {
+        Ok(h) => h,
+        Err(_) => return Histogram::<u64>::new(3).unwrap_or_else(|_| unreachable!()),
+    };
     for &ms in samples {
         let us = (ms * 1000.0).round() as u64;
         if us >= 1 {
@@ -381,7 +385,7 @@ fn result_json(
         put_only: args.put_only,
         get_only: args.get_only,
     };
-    serde_json::to_string(&line).expect("serialize result line")
+    serde_json::to_string(&line).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
 }
 
 fn resolve_session_mtu(addr: SocketAddr, local_mtu: u32, mtu_override: Option<u32>) -> u32 {
@@ -565,7 +569,10 @@ fn main() {
             let lane_idx = w % ports.len();
             let addr = ports[lane_idx];
             if args.stackless {
-                let session = sessions.remove(&addr).expect("own-lane session pre-created");
+                let Some(session) = sessions.remove(&addr) else {
+                    eprintln!("snode-bench: missing own-lane session for {addr}");
+                    std::process::exit(1);
+                };
                 handles.push(std::thread::spawn(move || {
                     stackless_client_worker(
                         session,
@@ -578,7 +585,10 @@ fn main() {
                     )
                 }));
             } else if args.fiber {
-                let session = sessions.remove(&addr).expect("own-lane session pre-created");
+                let Some(session) = sessions.remove(&addr) else {
+                    eprintln!("snode-bench: missing own-lane session for {addr}");
+                    std::process::exit(1);
+                };
                 handles.push(std::thread::spawn(move || {
                     fiber_client_worker(session, owned, args.size as usize, args.inflight, lane_idx)
                 }));

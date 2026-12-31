@@ -18,6 +18,7 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use diskio::device::IoCounters;
@@ -33,6 +34,7 @@ pub mod lane;
 mod pool_pg_ops;
 pub mod pool_table;
 pub mod rdma_lane;
+pub(crate) mod wire_decode;
 
 #[cfg(test)]
 mod pool_tests;
@@ -157,7 +159,9 @@ pub const OP_LIST: u64 = 8;
 
 /// Trace request id for a chunk id: its first 8 bytes as a little-endian `u64`.
 pub fn rid_of(id: &[u8; 16]) -> u64 {
-    u64::from_le_bytes(id[..8].try_into().unwrap())
+    u64::from_le_bytes([
+        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+    ])
 }
 
 /// Backend storage for one lane. Accessed exclusively from the single owning
@@ -826,15 +830,15 @@ impl FsBackend for TestFs {
 struct MemFsInner {
     map: diskio::FxHashMap<[u8; 16], bytes::Bytes>,
     ordered: std::collections::BTreeSet<u128>,
-    puts: u64,
-    put_bytes: u64,
-    gets: u64,
-    get_bytes: u64,
 }
 
 /// In-memory backend for unit tests.
 pub struct MemFs {
     cells: reactor::LaneCell<MemFsInner>,
+    puts: AtomicU64,
+    put_bytes: AtomicU64,
+    gets: AtomicU64,
+    get_bytes: AtomicU64,
 }
 
 impl MemFs {
@@ -843,11 +847,11 @@ impl MemFs {
             cells: reactor::LaneCell::new(MemFsInner {
                 map: diskio::FxHashMap::default(),
                 ordered: std::collections::BTreeSet::new(),
-                puts: 0,
-                put_bytes: 0,
-                gets: 0,
-                get_bytes: 0,
             }),
+            puts: AtomicU64::new(0),
+            put_bytes: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            get_bytes: AtomicU64::new(0),
         }
     }
 }
@@ -863,33 +867,28 @@ impl FsBackend for MemFs {
         self.cells.with_mut(|inner| {
             inner.map.insert(*id, bytes::Bytes::copy_from_slice(body));
             inner.ordered.insert(u128::from_le_bytes(*id));
-            inner.puts = inner.puts.wrapping_add(1);
-            inner.put_bytes = inner.put_bytes.wrapping_add(body.len() as u64);
         });
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.put_bytes
+            .fetch_add(body.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
     fn get(&self, id: &[u8; 16]) -> io::Result<Option<Vec<u8>>> {
-        let res = self.cells.with_mut(|inner| {
-            let res = inner.map.get(id).map(|b| b.to_vec());
-            inner.gets = inner.gets.wrapping_add(1);
-            if let Some(ref v) = res {
-                inner.get_bytes = inner.get_bytes.wrapping_add(v.len() as u64);
-            }
-            res
-        });
+        let res = self.cells.with(|inner| inner.map.get(id).map(|b| b.to_vec()));
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref v) = res {
+            self.get_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
         Ok(res)
     }
 
     fn submit_get(&self, id: [u8; 16]) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        let res = self.cells.with_mut(|inner| {
-            let res = inner.map.get(&id).cloned();
-            inner.gets = inner.gets.wrapping_add(1);
-            if let Some(ref b) = res {
-                inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
-            }
-            res
-        });
+        let res = self.cells.with(|inner| inner.map.get(&id).cloned());
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref b) = res {
+            self.get_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        }
         Ok(Submit::Done(Ok(res)))
     }
 
@@ -899,18 +898,17 @@ impl FsBackend for MemFs {
         offset: u64,
         len: usize,
     ) -> io::Result<Submit<Option<bytes::Bytes>>> {
-        let res = self.cells.with_mut(|inner| {
-            let res = inner.map.get(&id).map(|b| {
+        let res = self.cells.with(|inner| {
+            inner.map.get(&id).map(|b| {
                 let start = (offset as usize).min(b.len());
                 let end = start.saturating_add(len).min(b.len());
                 b.slice(start..end)
-            });
-            inner.gets = inner.gets.wrapping_add(1);
-            if let Some(ref b) = res {
-                inner.get_bytes = inner.get_bytes.wrapping_add(b.len() as u64);
-            }
-            res
+            })
         });
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref b) = res {
+            self.get_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        }
         Ok(Submit::Done(Ok(res)))
     }
 
@@ -938,8 +936,12 @@ impl FsBackend for MemFs {
     }
 
     fn payload_counters(&self) -> (u64, u64, u64, u64) {
-        self.cells
-            .with(|inner| (inner.puts, inner.put_bytes, inner.gets, inner.get_bytes))
+        (
+            self.puts.load(Ordering::Relaxed),
+            self.put_bytes.load(Ordering::Relaxed),
+            self.gets.load(Ordering::Relaxed),
+            self.get_bytes.load(Ordering::Relaxed),
+        )
     }
 }
 

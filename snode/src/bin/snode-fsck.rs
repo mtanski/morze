@@ -10,6 +10,7 @@
 //!
 //! Exit codes: 0 ok, 1 verification problems / io error, 2 usage.
 
+#[cfg(feature = "jemalloc")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
