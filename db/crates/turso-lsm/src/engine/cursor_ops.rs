@@ -829,6 +829,11 @@ impl EngineState {
         let cf_id = binding.cf_id;
         if self.is_exclusive_cf(root_page, cf_id) {
             self.overlay.drop_cf(cf_id);
+        } else if matches!(binding.key_layout, crate::engine::KeyLayout::Interleaved { .. }) {
+            return Err(LimboError::InternalError(
+                "clearing a single table inside a shared interleaved CF is not supported"
+                    .to_string(),
+            ));
         } else {
             let prefix = binding.full_prefix();
             self.overlay.clear_prefix(cf_id, prefix);

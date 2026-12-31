@@ -19,7 +19,7 @@ use turso_core::{
 pub(super) type IOResultOr<T> = std::result::Result<IOResult<T>, Box<LimboError>>;
 
 use crate::async_io::{AsyncSstIo, PendingSstRead};
-use crate::engine::{EngineState, LaneState, MutexState, StateAccess, TableBinding};
+use crate::engine::{EngineState, KeyLayout, LaneState, MutexState, StateAccess, TableBinding};
 use crate::memcmp::{decode_single_i64, encode_col_into, Collation, KeyCol, KeySpec};
 use crate::store::{AsyncStep, SstChunkStore};
 
@@ -79,6 +79,7 @@ pub struct MorzeCursor<S: StateAccess> {
     ov_resume_buf: Vec<u8>,
     lsm_batch_buf: Vec<(Vec<u8>, Vec<u8>)>,
     batch_buf: Vec<(Vec<u8>, Vec<u8>)>,
+    interleaved_raw_buf: Vec<(Vec<u8>, Vec<u8>)>,
     cached_record: Option<ImmutableRecord>,
     has_record: bool,
     null_flag: bool,
@@ -125,6 +126,7 @@ impl<S: StateAccess> MorzeCursor<S> {
             ov_resume_buf: Vec::new(),
             lsm_batch_buf: Vec::with_capacity(PREFETCH_BATCH),
             batch_buf: Vec::with_capacity(PREFETCH_BATCH),
+            interleaved_raw_buf: Vec::new(),
             cached_record: None,
             has_record: false,
             null_flag: false,
@@ -160,10 +162,30 @@ impl<S: StateAccess> MorzeCursor<S> {
         self.last_deleted_key = None;
     }
 
+    #[inline]
+    pub(super) fn is_interleaved(&self) -> bool {
+        matches!(self.binding.key_layout, KeyLayout::Interleaved { .. })
+    }
+
     fn encode_rowid_key_into(&mut self, rowid: i64) {
         self.key_buf.clear();
         self.key_buf.extend_from_slice(&self.prefix);
-        encode_col_into(&mut self.key_buf, &KeyCol::Int(rowid), KeySpec::asc());
+        match self.binding.key_layout {
+            KeyLayout::Prefixed => {
+                encode_col_into(&mut self.key_buf, &KeyCol::Int(rowid), KeySpec::asc());
+            }
+            KeyLayout::Interleaved { parent_pk_cols } => {
+                if parent_pk_cols == 0 {
+                    self.key_buf
+                        .extend_from_slice(&self.binding.table_id.to_be_bytes());
+                    encode_col_into(&mut self.key_buf, &KeyCol::Int(rowid), KeySpec::asc());
+                } else {
+                    encode_col_into(&mut self.key_buf, &KeyCol::Int(rowid), KeySpec::asc());
+                    self.key_buf
+                        .extend_from_slice(&self.binding.table_id.to_be_bytes());
+                }
+            }
+        }
     }
 
     fn value_ref_to_key_col<'a>(v: &ValueRef<'a>) -> KeyCol<'a> {
@@ -188,10 +210,22 @@ impl<S: StateAccess> MorzeCursor<S> {
         let values = record.get_values()?;
         self.key_buf.clear();
         self.key_buf.extend_from_slice(&self.prefix);
+        let tid_at = match self.binding.key_layout {
+            KeyLayout::Prefixed => None,
+            KeyLayout::Interleaved { parent_pk_cols } => Some(parent_pk_cols),
+        };
         for (i, v) in values.iter().enumerate() {
+            if tid_at == Some(i) {
+                self.key_buf
+                    .extend_from_slice(&self.binding.table_id.to_be_bytes());
+            }
             let col = Self::value_ref_to_key_col(v);
             let spec = self.effective_key_spec(i);
             encode_col_into(&mut self.key_buf, &col, spec);
+        }
+        if tid_at == Some(values.len()) {
+            self.key_buf
+                .extend_from_slice(&self.binding.table_id.to_be_bytes());
         }
         Ok(())
     }
@@ -199,7 +233,15 @@ impl<S: StateAccess> MorzeCursor<S> {
     fn encode_registers_key_into(&mut self, registers: &[Register]) {
         self.key_buf.clear();
         self.key_buf.extend_from_slice(&self.prefix);
+        let tid_at = match self.binding.key_layout {
+            KeyLayout::Prefixed => None,
+            KeyLayout::Interleaved { parent_pk_cols } => Some(parent_pk_cols),
+        };
         for (i, reg) in registers.iter().enumerate() {
+            if tid_at == Some(i) {
+                self.key_buf
+                    .extend_from_slice(&self.binding.table_id.to_be_bytes());
+            }
             let spec = self.effective_key_spec(i);
             let val = reg.get_value();
             let col = match val {
@@ -210,6 +252,10 @@ impl<S: StateAccess> MorzeCursor<S> {
                 Value::Blob(b) => KeyCol::Blob(b.as_slice()),
             };
             encode_col_into(&mut self.key_buf, &col, spec);
+        }
+        if tid_at == Some(registers.len()) {
+            self.key_buf
+                .extend_from_slice(&self.binding.table_id.to_be_bytes());
         }
     }
 
@@ -282,13 +328,51 @@ impl<S: StateAccess> MorzeCursor<S> {
         let cf_id = self.binding.cf_id;
         let prefix = &self.prefix;
         let is_index = self.binding.is_index;
+        let binding = &self.binding;
+        let is_interleaved = self.is_interleaved();
         let store = self.store.as_ref();
         let mut probe = std::mem::take(&mut self.probe_buf);
         let mut scratch = std::mem::take(&mut self.lsm_resume_buf);
         let res = self.state.with_state_mut(|s| -> Result<_> {
+            let filter_fwd =
+                |s: &mut EngineState,
+                 mut found: Option<(Vec<u8>, Vec<u8>)>,
+                 probe: &mut Vec<u8>|
+                 -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+                    if !is_interleaved {
+                        return Ok(found);
+                    }
+                    while let Some((ref k, _)) = found {
+                        if binding.matches_key(k) {
+                            break;
+                        }
+                        let mut next_start = k.clone();
+                        next_start.push(0x00);
+                        found = s.next_merged_ge(cf_id, prefix, &next_start, store, probe)?;
+                    }
+                    Ok(found)
+                };
+            let filter_bwd =
+                |s: &mut EngineState,
+                 mut found: Option<(Vec<u8>, Vec<u8>)>,
+                 probe: &mut Vec<u8>|
+                 -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+                    if !is_interleaved {
+                        return Ok(found);
+                    }
+                    while let Some((ref k, _)) = found {
+                        if binding.matches_key(k) {
+                            break;
+                        }
+                        let prev_bound = k.clone();
+                        found = s.prev_merged_le(cf_id, prefix, &prev_bound, false, store, probe)?;
+                    }
+                    Ok(found)
+                };
             match op {
                 SeekOp::GE { eq_only } => {
                     let found = s.next_merged_ge(cf_id, prefix, seek_key, store, &mut probe)?;
+                    let found = filter_fwd(s, found, &mut probe)?;
                     let matched = found
                         .as_ref()
                         .is_some_and(|e| !eq_only || e.0.starts_with(seek_key));
@@ -296,7 +380,8 @@ impl<S: StateAccess> MorzeCursor<S> {
                 }
                 SeekOp::GT => {
                     let found = if async_ops::write_gt_start(seek_key, is_index, &mut probe) {
-                        s.next_merged_ge(cf_id, prefix, &probe, store, &mut scratch)?
+                        let raw = s.next_merged_ge(cf_id, prefix, &probe, store, &mut scratch)?;
+                        filter_fwd(s, raw, &mut scratch)?
                     } else {
                         None
                     };
@@ -312,7 +397,9 @@ impl<S: StateAccess> MorzeCursor<S> {
                             None => s.last_merged(cf_id, prefix, store, &mut probe)?,
                         }
                     } else {
-                        s.prev_merged_le(cf_id, prefix, seek_key, true, store, &mut probe)?
+                        let raw =
+                            s.prev_merged_le(cf_id, prefix, seek_key, true, store, &mut probe)?;
+                        filter_bwd(s, raw, &mut probe)?
                     };
                     let matched = found
                         .as_ref()
@@ -320,8 +407,9 @@ impl<S: StateAccess> MorzeCursor<S> {
                     Ok((found, matched))
                 }
                 SeekOp::LT => {
-                    let found =
+                    let raw =
                         s.prev_merged_le(cf_id, prefix, seek_key, false, store, &mut probe)?;
+                    let found = filter_bwd(s, raw, &mut probe)?;
                     let matched = found.is_some();
                     Ok((found, matched))
                 }
@@ -353,14 +441,33 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
         if let Some(aio) = self.async_io.clone() {
             return self.step_last_async(&aio);
         }
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
         let mut probe = std::mem::take(&mut self.probe_buf);
-        let res = self.state.with_state_mut(|s| {
-            s.last_merged(
-                self.binding.cf_id,
+        let res = self.state.with_state_mut(|s| -> Result<_> {
+            let mut found = s.last_merged(
+                binding.cf_id,
                 &self.prefix,
                 self.store.as_ref(),
                 &mut probe,
-            )
+            )?;
+            if is_interleaved {
+                while let Some((ref k, _)) = found {
+                    if binding.matches_key(k) {
+                        break;
+                    }
+                    let prev_bound = k.clone();
+                    found = s.prev_merged_le(
+                        binding.cf_id,
+                        &self.prefix,
+                        &prev_bound,
+                        false,
+                        self.store.as_ref(),
+                        &mut probe,
+                    )?;
+                }
+            }
+            Ok(found)
         });
         self.probe_buf = probe;
         self.set_current(res??);
@@ -404,25 +511,69 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
             return out;
         }
 
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
         let mut batch = std::mem::take(&mut self.batch_buf);
         let mut lsm_batch = std::mem::take(&mut self.lsm_batch_buf);
         let mut lsm_resume = std::mem::take(&mut self.lsm_resume_buf);
         let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
+        let mut raw_batch = std::mem::take(&mut self.interleaved_raw_buf);
         batch.clear();
         let res = self.state.with_state_mut(|s| -> Result<u64> {
-            s.fetch_merged_forward_batch(
-                self.binding.cf_id,
-                &self.prefix,
-                &self.key_buf,
-                PREFETCH_BATCH,
-                self.store.as_ref(),
-                &mut lsm_batch,
-                &mut lsm_resume,
-                &mut ov_resume,
-                &mut batch,
-            )?;
+            if !is_interleaved {
+                s.fetch_merged_forward_batch(
+                    binding.cf_id,
+                    &self.prefix,
+                    &self.key_buf,
+                    PREFETCH_BATCH,
+                    self.store.as_ref(),
+                    &mut lsm_batch,
+                    &mut lsm_resume,
+                    &mut ov_resume,
+                    &mut batch,
+                )?;
+            } else {
+                let mut cursor_start = self.key_buf.clone();
+                while batch.len() < PREFETCH_BATCH {
+                    raw_batch.clear();
+                    s.fetch_merged_forward_batch(
+                        binding.cf_id,
+                        &self.prefix,
+                        &cursor_start,
+                        PREFETCH_BATCH,
+                        self.store.as_ref(),
+                        &mut lsm_batch,
+                        &mut lsm_resume,
+                        &mut ov_resume,
+                        &mut raw_batch,
+                    )?;
+                    if raw_batch.is_empty() {
+                        break;
+                    }
+                    let got = raw_batch.len();
+                    let next_start = raw_batch.last().map(|(k, _)| {
+                        let mut ns = k.clone();
+                        ns.push(0x00);
+                        ns
+                    });
+                    for entry in raw_batch.drain(..) {
+                        if binding.matches_key(&entry.0) {
+                            batch.push(entry);
+                        }
+                    }
+                    if got < PREFETCH_BATCH || batch.len() >= PREFETCH_BATCH {
+                        break;
+                    }
+                    let Some(ns) = next_start else {
+                        break;
+                    };
+                    cursor_start = ns;
+                }
+            }
             Ok(s.mutation_epoch)
         });
+        raw_batch.clear();
+        self.interleaved_raw_buf = raw_batch;
         self.lsm_batch_buf = lsm_batch;
         self.lsm_resume_buf = lsm_resume;
         self.ov_resume_buf = ov_resume;
@@ -489,25 +640,65 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
             return out;
         }
 
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
         let mut batch = std::mem::take(&mut self.batch_buf);
         let mut lsm_batch = std::mem::take(&mut self.lsm_batch_buf);
         let mut lsm_resume = std::mem::take(&mut self.lsm_resume_buf);
         let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
+        let mut raw_batch = std::mem::take(&mut self.interleaved_raw_buf);
         batch.clear();
         let res = self.state.with_state_mut(|s| -> Result<u64> {
-            s.fetch_merged_backward_batch(
-                self.binding.cf_id,
-                &self.prefix,
-                &self.key_buf,
-                PREFETCH_BATCH,
-                self.store.as_ref(),
-                &mut lsm_batch,
-                &mut lsm_resume,
-                &mut ov_resume,
-                &mut batch,
-            )?;
+            if !is_interleaved {
+                s.fetch_merged_backward_batch(
+                    binding.cf_id,
+                    &self.prefix,
+                    &self.key_buf,
+                    PREFETCH_BATCH,
+                    self.store.as_ref(),
+                    &mut lsm_batch,
+                    &mut lsm_resume,
+                    &mut ov_resume,
+                    &mut batch,
+                )?;
+            } else {
+                let mut cursor_max = self.key_buf.clone();
+                while batch.len() < PREFETCH_BATCH {
+                    raw_batch.clear();
+                    s.fetch_merged_backward_batch(
+                        binding.cf_id,
+                        &self.prefix,
+                        &cursor_max,
+                        PREFETCH_BATCH,
+                        self.store.as_ref(),
+                        &mut lsm_batch,
+                        &mut lsm_resume,
+                        &mut ov_resume,
+                        &mut raw_batch,
+                    )?;
+                    if raw_batch.is_empty() {
+                        break;
+                    }
+                    let got = raw_batch.len();
+                    let next_max = raw_batch.last().map(|(k, _)| k.clone());
+                    for entry in raw_batch.drain(..) {
+                        if binding.matches_key(&entry.0) {
+                            batch.push(entry);
+                        }
+                    }
+                    if got < PREFETCH_BATCH || batch.len() >= PREFETCH_BATCH {
+                        break;
+                    }
+                    let Some(nm) = next_max else {
+                        break;
+                    };
+                    cursor_max = nm;
+                }
+            }
             Ok(s.mutation_epoch)
         });
+        raw_batch.clear();
+        self.interleaved_raw_buf = raw_batch;
         self.lsm_batch_buf = lsm_batch;
         self.lsm_resume_buf = lsm_resume;
         self.ov_resume_buf = ov_resume;
@@ -547,7 +738,23 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
         };
         if !self.binding.is_index && self.binding.has_rowid {
             let suffix = &key[self.prefix.len()..];
-            let id = decode_single_i64(suffix)
+            let encoded_rowid = match self.binding.key_layout {
+                KeyLayout::Prefixed => suffix,
+                KeyLayout::Interleaved { parent_pk_cols: 0 } => suffix.get(2..).ok_or_else(|| {
+                    Box::new(LimboError::InternalError(
+                        "interleaved rowid key shorter than table_id".to_string(),
+                    ))
+                })?,
+                KeyLayout::Interleaved { .. } => {
+                    if suffix.len() < 2 {
+                        return Err(Box::new(LimboError::InternalError(
+                            "interleaved rowid key shorter than table_id".to_string(),
+                        )));
+                    }
+                    &suffix[..suffix.len() - 2]
+                }
+            };
+            let id = decode_single_i64(encoded_rowid)
                 .map_err(|e| Box::new(LimboError::InternalError(e.to_string())))?;
             return Ok(IOResult::Done(Some(id)));
         }
@@ -698,9 +905,56 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
         if let Some(aio) = self.async_io.clone() {
             return self.step_count_async(&aio);
         }
-        let count = self.state.with_state_mut(|s| {
-            s.count_merged(self.binding.cf_id, &self.prefix, self.store.as_ref())
-        })??;
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
+        let mut lsm_batch = std::mem::take(&mut self.lsm_batch_buf);
+        let mut lsm_resume = std::mem::take(&mut self.lsm_resume_buf);
+        let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
+        let mut raw_batch = std::mem::take(&mut self.interleaved_raw_buf);
+        let count_res = self.state.with_state_mut(|s| -> Result<usize> {
+            if !is_interleaved {
+                return s.count_merged(binding.cf_id, &self.prefix, self.store.as_ref());
+            }
+            let mut total = 0usize;
+            let mut start = self.prefix.clone();
+            loop {
+                raw_batch.clear();
+                s.fetch_merged_forward_batch(
+                    binding.cf_id,
+                    &self.prefix,
+                    &start,
+                    PREFETCH_BATCH,
+                    self.store.as_ref(),
+                    &mut lsm_batch,
+                    &mut lsm_resume,
+                    &mut ov_resume,
+                    &mut raw_batch,
+                )?;
+                if raw_batch.is_empty() {
+                    break;
+                }
+                for (k, _) in &raw_batch {
+                    if binding.matches_key(k) {
+                        total += 1;
+                    }
+                }
+                if raw_batch.len() < PREFETCH_BATCH {
+                    break;
+                }
+                let Some((last_k, _)) = raw_batch.last() else {
+                    break;
+                };
+                start = last_k.clone();
+                start.push(0x00);
+            }
+            Ok(total)
+        });
+        raw_batch.clear();
+        self.interleaved_raw_buf = raw_batch;
+        self.lsm_batch_buf = lsm_batch;
+        self.lsm_resume_buf = lsm_resume;
+        self.ov_resume_buf = ov_resume;
+        let count = count_res??;
         Ok(IOResult::Done(count))
     }
 
@@ -762,25 +1016,69 @@ impl<S: StateAccess> CursorTrait for MorzeCursor<S> {
             return out;
         }
 
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
         let mut batch = std::mem::take(&mut self.batch_buf);
         let mut lsm_batch = std::mem::take(&mut self.lsm_batch_buf);
         let mut lsm_resume = std::mem::take(&mut self.lsm_resume_buf);
         let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
+        let mut raw_batch = std::mem::take(&mut self.interleaved_raw_buf);
         batch.clear();
         let res = self.state.with_state_mut(|s| -> Result<u64> {
-            s.fetch_merged_forward_batch(
-                self.binding.cf_id,
-                &self.prefix,
-                &self.prefix,
-                PREFETCH_BATCH,
-                self.store.as_ref(),
-                &mut lsm_batch,
-                &mut lsm_resume,
-                &mut ov_resume,
-                &mut batch,
-            )?;
+            if !is_interleaved {
+                s.fetch_merged_forward_batch(
+                    binding.cf_id,
+                    &self.prefix,
+                    &self.prefix,
+                    PREFETCH_BATCH,
+                    self.store.as_ref(),
+                    &mut lsm_batch,
+                    &mut lsm_resume,
+                    &mut ov_resume,
+                    &mut batch,
+                )?;
+            } else {
+                let mut cursor_start = self.prefix.clone();
+                while batch.len() < PREFETCH_BATCH {
+                    raw_batch.clear();
+                    s.fetch_merged_forward_batch(
+                        binding.cf_id,
+                        &self.prefix,
+                        &cursor_start,
+                        PREFETCH_BATCH,
+                        self.store.as_ref(),
+                        &mut lsm_batch,
+                        &mut lsm_resume,
+                        &mut ov_resume,
+                        &mut raw_batch,
+                    )?;
+                    if raw_batch.is_empty() {
+                        break;
+                    }
+                    let got = raw_batch.len();
+                    let next_start = raw_batch.last().map(|(k, _)| {
+                        let mut ns = k.clone();
+                        ns.push(0x00);
+                        ns
+                    });
+                    for entry in raw_batch.drain(..) {
+                        if binding.matches_key(&entry.0) {
+                            batch.push(entry);
+                        }
+                    }
+                    if got < PREFETCH_BATCH || batch.len() >= PREFETCH_BATCH {
+                        break;
+                    }
+                    let Some(ns) = next_start else {
+                        break;
+                    };
+                    cursor_start = ns;
+                }
+            }
             Ok(s.mutation_epoch)
         });
+        raw_batch.clear();
+        self.interleaved_raw_buf = raw_batch;
         self.lsm_batch_buf = lsm_batch;
         self.lsm_resume_buf = lsm_resume;
         self.ov_resume_buf = ov_resume;

@@ -6,6 +6,7 @@ use morzedb_sql::{
     MIN_INLINED_TABLE_ID,
 };
 use morzedb_turso_lsm::memcmp::{encode_key, KeyCol, KeySpec};
+use morzedb_turso_lsm::KeyLayout;
 
 #[test]
 fn split_at_50_point_correlated_oracle_and_refcounts() {
@@ -318,6 +319,7 @@ fn table_meta_to_binding_inlined_and_colocated() {
     let t_bind = tenants.to_binding(&part_prefix, false);
     assert_eq!(t_bind.table_id, 0);
     assert_eq!(t_bind.key_specs, vec![KeySpec::asc()]);
+    assert_eq!(t_bind.key_layout, KeyLayout::Prefixed);
 
     let o_bind = orders.to_binding(&part_prefix, false);
     assert_eq!(o_bind.cf_id, tenants.cf_id);
@@ -325,22 +327,25 @@ fn table_meta_to_binding_inlined_and_colocated() {
     assert_eq!(o_bind.table_id, MIN_INLINED_TABLE_ID + 1);
     assert_eq!(o_bind.key_specs, vec![KeySpec::asc(), KeySpec::desc()]);
     assert_eq!(
-        o_bind.full_prefix(),
-        cat.encode_row_prefix("app", "orders", &[KeyCol::Int(42)])
-            .unwrap()
+        o_bind.key_layout,
+        KeyLayout::Interleaved { parent_pk_cols: 1 }
     );
+    assert_eq!(o_bind.full_prefix(), part_prefix);
 
     let a_bind = audit.to_binding(&part_prefix, true);
     assert_ne!(a_bind.cf_id, tenants.cf_id);
     assert_eq!(a_bind.table_id, 0);
     assert!(a_bind.has_rowid);
+    assert_eq!(a_bind.key_layout, KeyLayout::Prefixed);
 
     let group = cat.get_group("app").unwrap().clone();
     let tenants_inlined = cat.get_table("app", "tenants").unwrap().clone();
     assert!(tenants_inlined.inlined);
+    let ti_bind = tenants_inlined.to_binding(&part_prefix, false);
+    assert_eq!(ti_bind.table_id, MIN_INLINED_TABLE_ID);
     assert_eq!(
-        tenants_inlined.to_binding(&part_prefix, false).table_id,
-        MIN_INLINED_TABLE_ID
+        ti_bind.key_layout,
+        KeyLayout::Interleaved { parent_pk_cols: 1 }
     );
     let mut parent_inlined_split = cat
         .encode_row_prefix("app", "tenants", &[KeyCol::Int(42)])

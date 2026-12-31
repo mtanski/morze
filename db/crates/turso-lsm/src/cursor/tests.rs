@@ -6,7 +6,7 @@ use turso_core::{BTreeKey, CursorTrait, RowStorageEngine, Value, ValueRef};
 
 use crate::async_io::{AsyncSstIo, PendingSstRead, SstReadHandle, SstReadKind};
 use crate::cursor::MorzeCursor;
-use crate::engine::{LaneDbHandle, MorzeRowEngine, MutexState, TableBinding};
+use crate::engine::{KeyLayout, LaneDbHandle, MorzeRowEngine, MutexState, TableBinding};
 use crate::memcmp::KeySpec;
 use crate::store::{InMemoryChunkStore, InMemoryWalSink, SstChunkStore};
 
@@ -695,6 +695,7 @@ fn shard_key_range_rejects_out_of_range_writes_and_allows_sys_meta() {
             has_rowid: true,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         },
     );
     // System metadata CF (`cf_id = 0`) is exempt from range checks.
@@ -708,6 +709,7 @@ fn shard_key_range_rejects_out_of_range_writes_and_allows_sys_meta() {
             has_rowid: true,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         },
     );
 
@@ -719,6 +721,7 @@ fn shard_key_range_rejects_out_of_range_writes_and_allows_sys_meta() {
         has_rowid: true,
         key_specs: Vec::new(),
         col_types: Vec::new(),
+        key_layout: KeyLayout::Prefixed,
     };
     let mut cur_for_bounds = MorzeCursor::new(
         engine.state.clone(),
@@ -798,4 +801,206 @@ fn shard_key_range_rejects_out_of_range_writes_and_allows_sys_meta() {
         let _ = scan.next().unwrap();
     }
     assert_eq!(rowids, vec![10, 19]);
+}
+
+#[test]
+fn interleaved_key_layout_physical_adjacency_and_single_table_scans() {
+    let store = Arc::new(InMemoryChunkStore::new());
+    let wal = Arc::new(InMemoryWalSink::new());
+    let engine = MorzeRowEngine::new(LsmConfig::default(), store, wal);
+    const CF: u32 = 4;
+    const PARENT_TID: u16 = 0x0400;
+    const CHILD_TID: u16 = 0x0401;
+
+    engine.register_binding(
+        10,
+        TableBinding {
+            cf_id: CF,
+            key_prefix: Vec::new(),
+            table_id: PARENT_TID,
+            is_index: false,
+            has_rowid: false,
+            key_specs: vec![KeySpec::asc()],
+            col_types: Vec::new(),
+            key_layout: KeyLayout::Interleaved { parent_pk_cols: 1 },
+        },
+    );
+    engine.register_binding(
+        11,
+        TableBinding {
+            cf_id: CF,
+            key_prefix: Vec::new(),
+            table_id: CHILD_TID,
+            is_index: false,
+            has_rowid: false,
+            key_specs: vec![KeySpec::asc(), KeySpec::asc()],
+            col_types: Vec::new(),
+            key_layout: KeyLayout::Interleaved { parent_pk_cols: 1 },
+        },
+    );
+
+    let mut parent = engine.open_cursor(10, false, false, 1, false).unwrap();
+    let mut child = engine.open_cursor(11, false, false, 1, false).unwrap();
+
+    for pid in [2i64, 1i64] {
+        let rec = ImmutableRecord::from_values(&[Value::from_i64(pid)], 1).unwrap();
+        let rec_ref = rec.as_record_ref();
+        assert!(matches!(
+            parent.insert(&BTreeKey::IndexKey(rec_ref)).unwrap(),
+            IOResult::Done(())
+        ));
+    }
+    for (pid, cid) in [(2i64, 5i64), (1i64, 20i64), (1i64, 10i64)] {
+        let rec =
+            ImmutableRecord::from_values(&[Value::from_i64(pid), Value::from_i64(cid)], 2).unwrap();
+        let rec_ref = rec.as_record_ref();
+        assert!(matches!(
+            child.insert(&BTreeKey::IndexKey(rec_ref)).unwrap(),
+            IOResult::Done(())
+        ));
+    }
+    engine.commit().unwrap();
+
+    // Verify exact physical order in CF 4:
+    // parent(1) < child(1, 10) < child(1, 20) < parent(2) < child(2, 5)
+    let raw_keys: Vec<Vec<u8>> = {
+        let mut s = engine.state.lock().unwrap();
+        let mut cur = s.lsm.cursor_cf(CF);
+        let mut out = Vec::new();
+        let mut step = cur.seek_ge(&[]).unwrap();
+        while let morze_lsm::CursorStep::Ready(Some((k, _))) = step {
+            out.push(k);
+            step = cur.next().unwrap();
+        }
+        out
+    };
+    assert_eq!(raw_keys.len(), 5, "expected 5 interleaved keys in CF");
+    let extract_tid = |k: &[u8]| -> (i64, u16) {
+        let p_len = crate::memcmp::encoded_key_prefix_len_with_specs(k, 1, &[KeySpec::asc()])
+            .expect("parent pk len");
+        let pid = crate::memcmp::decode_single_i64(&k[..p_len]).expect("parent pk");
+        let tid = u16::from_be_bytes([k[p_len], k[p_len + 1]]);
+        (pid, tid)
+    };
+    let ordered: Vec<(i64, u16)> = raw_keys.iter().map(|k| extract_tid(k)).collect();
+    assert_eq!(
+        ordered,
+        vec![
+            (1, PARENT_TID),
+            (1, CHILD_TID),
+            (1, CHILD_TID),
+            (2, PARENT_TID),
+            (2, CHILD_TID),
+        ]
+    );
+
+    // Single-table scans and counts must see only their own table_id.
+    let mut p_scan = engine.open_cursor(10, false, false, 1, false).unwrap();
+    assert!(matches!(p_scan.count().unwrap(), IOResult::Done(2)));
+    let mut p_ids = Vec::new();
+    let _ = p_scan.rewind().unwrap();
+    while let IOResult::Done(Some(rec)) = p_scan.record().unwrap() {
+        let vals = rec.get_values().unwrap();
+        match vals[0] {
+            ValueRef::Numeric(turso_core::Numeric::Integer(i)) => p_ids.push(i),
+            _ => panic!("unexpected value"),
+        }
+        let _ = p_scan.next().unwrap();
+    }
+    assert_eq!(p_ids, vec![1, 2]);
+
+    // Backward scan on parent.
+    let mut p_rev = Vec::new();
+    let _ = p_scan.last().unwrap();
+    while let IOResult::Done(Some(rec)) = p_scan.record().unwrap() {
+        let vals = rec.get_values().unwrap();
+        match vals[0] {
+            ValueRef::Numeric(turso_core::Numeric::Integer(i)) => p_rev.push(i),
+            _ => panic!("unexpected value"),
+        }
+        let _ = p_scan.prev().unwrap();
+    }
+    assert_eq!(p_rev, vec![2, 1]);
+
+    // Single-table scan and count on child.
+    let mut c_scan = engine.open_cursor(11, false, false, 1, false).unwrap();
+    assert!(matches!(c_scan.count().unwrap(), IOResult::Done(3)));
+    let mut c_rows = Vec::new();
+    let _ = c_scan.rewind().unwrap();
+    while let IOResult::Done(Some(rec)) = c_scan.record().unwrap() {
+        let vals = rec.get_values().unwrap();
+        match (vals[0], vals[1]) {
+            (
+                ValueRef::Numeric(turso_core::Numeric::Integer(p)),
+                ValueRef::Numeric(turso_core::Numeric::Integer(c)),
+            ) => c_rows.push((p, c)),
+            _ => panic!("unexpected child values"),
+        }
+        let _ = c_scan.next().unwrap();
+    }
+    assert_eq!(c_rows, vec![(1, 10), (1, 20), (2, 5)]);
+
+    // Prefix seek on parent_id = 2 returns child(2, 5), skipping parent(2).
+    let seek_rec = ImmutableRecord::from_values(&[Value::from_i64(2)], 1).unwrap();
+    let seek_ref = seek_rec.as_record_ref();
+    assert!(matches!(
+        c_scan
+            .seek(SeekKey::IndexKey(seek_ref), SeekOp::GE { eq_only: true })
+            .unwrap(),
+        IOResult::Done(SeekResult::Found)
+    ));
+    let vals = match c_scan.record().unwrap() {
+        IOResult::Done(Some(r)) => r.get_values().unwrap(),
+        _ => panic!("expected child row"),
+    };
+    assert!(matches!(
+        (vals[0], vals[1]),
+        (
+            ValueRef::Numeric(turso_core::Numeric::Integer(2)),
+            ValueRef::Numeric(turso_core::Numeric::Integer(5))
+        )
+    ));
+}
+
+#[test]
+fn interleaved_rowid_cursor_decodes_rowid_correctly() {
+    let store = Arc::new(InMemoryChunkStore::new());
+    let wal = Arc::new(InMemoryWalSink::new());
+    let engine = MorzeRowEngine::new(LsmConfig::default(), store, wal);
+    const CF: u32 = 5;
+    const PARENT_TID: u16 = 0x0400;
+
+    engine.register_binding(
+        20,
+        TableBinding {
+            cf_id: CF,
+            key_prefix: Vec::new(),
+            table_id: PARENT_TID,
+            is_index: false,
+            has_rowid: true,
+            key_specs: vec![KeySpec::asc()],
+            col_types: Vec::new(),
+            key_layout: KeyLayout::Interleaved { parent_pk_cols: 1 },
+        },
+    );
+
+    let mut cur = engine.open_cursor(20, false, true, 1, false).unwrap();
+    for rid in [42i64, 7i64] {
+        let rec = ImmutableRecord::from_values(&[Value::from_i64(rid)], 1).unwrap();
+        assert!(matches!(
+            cur.insert(&BTreeKey::TableRowId((rid, Some(&rec))))
+                .unwrap(),
+            IOResult::Done(())
+        ));
+    }
+    engine.commit().unwrap();
+
+    let mut scan = engine.open_cursor(20, false, true, 1, false).unwrap();
+    let _ = scan.rewind().unwrap();
+    let mut rowids = Vec::new();
+    while let IOResult::Done(Some(rid)) = scan.rowid().unwrap() {
+        rowids.push(rid);
+        let _ = scan.next().unwrap();
+    }
+    assert_eq!(rowids, vec![7, 42]);
 }

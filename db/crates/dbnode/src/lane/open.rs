@@ -46,6 +46,7 @@ pub(crate) fn index_table_binding(cf_id: u32, index_id: u16) -> TableBinding {
         has_rowid: false,
         key_specs: Vec::new(),
         col_types: Vec::new(),
+        key_layout: morzedb_turso_lsm::KeyLayout::Prefixed,
     }
 }
 
@@ -105,6 +106,7 @@ pub(crate) fn sync_table_bindings(db: &LaneDbHandle, catalog: &mut Catalog) -> R
                             has_rowid: true,
                             key_specs: Vec::new(),
                             col_types: Vec::new(),
+                            key_layout: morzedb_turso_lsm::KeyLayout::Prefixed,
                         },
                     );
                 } else if let Some((_group, meta)) = catalog.find_table(name) {

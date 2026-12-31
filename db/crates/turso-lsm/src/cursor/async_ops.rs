@@ -10,7 +10,7 @@ use turso_core::{LimboError, Result};
 
 use super::{IOResultOr, MorzeCursor, PrefetchDir, PREFETCH_BATCH};
 use crate::async_io::{AsyncSstIo, SstReadKind};
-use crate::engine::{EngineState, StateAccess};
+use crate::engine::{EngineState, StateAccess, TableBinding};
 use crate::overlay::OverlayEntry;
 use crate::store::AsyncStep;
 
@@ -41,13 +41,18 @@ fn find_overlay_ge<'a>(
     cf_id: u32,
     prefix: &[u8],
     start_key: &[u8],
+    filter_binding: Option<&TableBinding>,
 ) -> Option<(&'a [u8], &'a [u8])> {
     overlay.cf_map(cf_id).and_then(|map| {
         map.range::<[u8], _>((Bound::Included(start_key), Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
             .find_map(|(k, v)| match v {
-                OverlayEntry::Put(val) => Some((k.as_slice(), val.as_slice())),
-                OverlayEntry::Delete => None,
+                OverlayEntry::Put(val)
+                    if filter_binding.is_none_or(|b| b.matches_key(k.as_slice())) =>
+                {
+                    Some((k.as_slice(), val.as_slice()))
+                }
+                _ => None,
             })
     })
 }
@@ -57,6 +62,7 @@ fn find_overlay_le<'a>(
     cf_id: u32,
     prefix: &[u8],
     max_key: &[u8],
+    filter_binding: Option<&TableBinding>,
 ) -> Option<(&'a [u8], &'a [u8])> {
     if max_key <= prefix {
         return None;
@@ -66,8 +72,12 @@ fn find_overlay_le<'a>(
             .rev()
             .take_while(|(k, _)| k.starts_with(prefix))
             .find_map(|(k, v)| match v {
-                OverlayEntry::Put(val) => Some((k.as_slice(), val.as_slice())),
-                OverlayEntry::Delete => None,
+                OverlayEntry::Put(val)
+                    if filter_binding.is_none_or(|b| b.matches_key(k.as_slice())) =>
+                {
+                    Some((k.as_slice(), val.as_slice()))
+                }
+                _ => None,
             })
     })
 }
@@ -138,6 +148,11 @@ impl<S: StateAccess> MorzeCursor<S> {
         let cf_id = self.binding.cf_id;
         let prefix = &self.prefix;
         let is_index = self.binding.is_index;
+        let filter_binding = if self.is_interleaved() {
+            Some(&self.binding)
+        } else {
+            None
+        };
         let mut probe = std::mem::take(&mut self.probe_buf);
         let mut skip_key = std::mem::take(&mut self.async_skip_key);
         let mut skip_active = self.async_skip_active;
@@ -147,16 +162,35 @@ impl<S: StateAccess> MorzeCursor<S> {
         let res = self.state.with_state_mut(|s| -> Result<_> {
             let step = match op {
                 SeekOp::GE { eq_only } => {
-                    let s_res = s.step_next_merged_ge_async(
-                        cf_id,
-                        prefix,
-                        seek_key,
-                        aio.as_ref(),
-                        &mut skip_key,
-                        &mut skip_active,
-                        &mut seen_metas,
-                        &mut seen_blocks,
-                    )?;
+                    let s_res = loop {
+                        let start_owned = if skip_active {
+                            Some(skip_key.clone())
+                        } else {
+                            None
+                        };
+                        let start = start_owned.as_deref().unwrap_or(seek_key);
+                        let step = s.step_next_merged_ge_async(
+                            cf_id,
+                            prefix,
+                            start,
+                            aio.as_ref(),
+                            &mut skip_key,
+                            &mut skip_active,
+                            &mut seen_metas,
+                            &mut seen_blocks,
+                        )?;
+                        match step {
+                            AsyncStep::Ready(Some((ref k, _)))
+                                if filter_binding.is_some_and(|b| !b.matches_key(k)) =>
+                            {
+                                skip_key.clear();
+                                skip_key.extend_from_slice(k);
+                                skip_key.push(0x00);
+                                skip_active = true;
+                            }
+                            other => break other,
+                        }
+                    };
                     return Ok(match s_res {
                         AsyncStep::Pending(req) => AsyncStep::Pending(req),
                         AsyncStep::Ready(found) => {
@@ -169,16 +203,35 @@ impl<S: StateAccess> MorzeCursor<S> {
                 }
                 SeekOp::GT => {
                     if write_gt_start(seek_key, is_index, &mut probe) {
-                        s.step_next_merged_ge_async(
-                            cf_id,
-                            prefix,
-                            &probe,
-                            aio.as_ref(),
-                            &mut skip_key,
-                            &mut skip_active,
-                            &mut seen_metas,
-                            &mut seen_blocks,
-                        )?
+                        loop {
+                            let start_owned = if skip_active {
+                                Some(skip_key.clone())
+                            } else {
+                                None
+                            };
+                            let start = start_owned.as_deref().unwrap_or(probe.as_slice());
+                            let step = s.step_next_merged_ge_async(
+                                cf_id,
+                                prefix,
+                                start,
+                                aio.as_ref(),
+                                &mut skip_key,
+                                &mut skip_active,
+                                &mut seen_metas,
+                                &mut seen_blocks,
+                            )?;
+                            match step {
+                                AsyncStep::Ready(Some((ref k, _)))
+                                    if filter_binding.is_some_and(|b| !b.matches_key(k)) =>
+                                {
+                                    skip_key.clear();
+                                    skip_key.extend_from_slice(k);
+                                    skip_key.push(0x00);
+                                    skip_active = true;
+                                }
+                                other => break other,
+                            }
+                        }
                     } else {
                         skip_active = false;
                         AsyncStep::Ready(None)
@@ -211,18 +264,35 @@ impl<S: StateAccess> MorzeCursor<S> {
                             )?,
                         }
                     } else {
-                        s.step_prev_merged_le_async(
-                            cf_id,
-                            prefix,
-                            seek_key,
-                            true,
-                            aio.as_ref(),
-                            &mut probe,
-                            &mut skip_key,
-                            &mut skip_active,
-                            &mut seen_metas,
-                            &mut seen_blocks,
-                        )?
+                        loop {
+                            let (bound, inclusive) = if skip_active {
+                                (skip_key.clone(), false)
+                            } else {
+                                (seek_key.to_vec(), true)
+                            };
+                            let step = s.step_prev_merged_le_async(
+                                cf_id,
+                                prefix,
+                                &bound,
+                                inclusive,
+                                aio.as_ref(),
+                                &mut probe,
+                                &mut skip_key,
+                                &mut skip_active,
+                                &mut seen_metas,
+                                &mut seen_blocks,
+                            )?;
+                            match step {
+                                AsyncStep::Ready(Some((ref k, _)))
+                                    if filter_binding.is_some_and(|b| !b.matches_key(k)) =>
+                                {
+                                    skip_key.clear();
+                                    skip_key.extend_from_slice(k);
+                                    skip_active = true;
+                                }
+                                other => break other,
+                            }
+                        }
                     };
                     return Ok(match s_res {
                         AsyncStep::Pending(req) => AsyncStep::Pending(req),
@@ -234,18 +304,35 @@ impl<S: StateAccess> MorzeCursor<S> {
                         }
                     });
                 }
-                SeekOp::LT => s.step_prev_merged_le_async(
-                    cf_id,
-                    prefix,
-                    seek_key,
-                    false,
-                    aio.as_ref(),
-                    &mut probe,
-                    &mut skip_key,
-                    &mut skip_active,
-                    &mut seen_metas,
-                    &mut seen_blocks,
-                )?,
+                SeekOp::LT => loop {
+                    let bound = if skip_active {
+                        skip_key.clone()
+                    } else {
+                        seek_key.to_vec()
+                    };
+                    let step = s.step_prev_merged_le_async(
+                        cf_id,
+                        prefix,
+                        &bound,
+                        false,
+                        aio.as_ref(),
+                        &mut probe,
+                        &mut skip_key,
+                        &mut skip_active,
+                        &mut seen_metas,
+                        &mut seen_blocks,
+                    )?;
+                    match step {
+                        AsyncStep::Ready(Some((ref k, _)))
+                            if filter_binding.is_some_and(|b| !b.matches_key(k)) =>
+                        {
+                            skip_key.clear();
+                            skip_key.extend_from_slice(k);
+                            skip_active = true;
+                        }
+                        other => break other,
+                    }
+                },
             };
             Ok(match step {
                 AsyncStep::Pending(req) => AsyncStep::Pending(req),
@@ -286,22 +373,67 @@ impl<S: StateAccess> MorzeCursor<S> {
     }
 
     pub(super) fn step_last_async(&mut self, aio: &Arc<dyn AsyncSstIo>) -> IOResultOr<()> {
+        let filter_binding = if self.is_interleaved() {
+            Some(&self.binding)
+        } else {
+            None
+        };
         let mut probe = std::mem::take(&mut self.probe_buf);
         let mut skip_key = std::mem::take(&mut self.async_skip_key);
         let mut skip_active = self.async_skip_active;
         let mut seen_metas = std::mem::take(&mut self.seen_metas);
         let mut seen_blocks = std::mem::take(&mut self.seen_blocks);
-        let res = self.state.with_state_mut(|s| {
-            s.step_last_merged_async(
-                self.binding.cf_id,
-                &self.prefix,
-                aio.as_ref(),
-                &mut probe,
-                &mut skip_key,
-                &mut skip_active,
-                &mut seen_metas,
-                &mut seen_blocks,
-            )
+        let res = self.state.with_state_mut(|s| -> Result<_> {
+            let mut step = if skip_active && filter_binding.is_some() {
+                let bound = skip_key.clone();
+                s.step_prev_merged_le_async(
+                    self.binding.cf_id,
+                    &self.prefix,
+                    &bound,
+                    false,
+                    aio.as_ref(),
+                    &mut probe,
+                    &mut skip_key,
+                    &mut skip_active,
+                    &mut seen_metas,
+                    &mut seen_blocks,
+                )?
+            } else {
+                s.step_last_merged_async(
+                    self.binding.cf_id,
+                    &self.prefix,
+                    aio.as_ref(),
+                    &mut probe,
+                    &mut skip_key,
+                    &mut skip_active,
+                    &mut seen_metas,
+                    &mut seen_blocks,
+                )?
+            };
+            while let Some(fb) = filter_binding {
+                match step {
+                    AsyncStep::Ready(Some((ref k, _))) if !fb.matches_key(k) => {
+                        let bound = k.clone();
+                        skip_key.clear();
+                        skip_key.extend_from_slice(&bound);
+                        skip_active = true;
+                        step = s.step_prev_merged_le_async(
+                            self.binding.cf_id,
+                            &self.prefix,
+                            &bound,
+                            false,
+                            aio.as_ref(),
+                            &mut probe,
+                            &mut skip_key,
+                            &mut skip_active,
+                            &mut seen_metas,
+                            &mut seen_blocks,
+                        )?;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(step)
         });
         self.seen_metas = seen_metas;
         self.seen_blocks = seen_blocks;
@@ -333,10 +465,14 @@ impl<S: StateAccess> MorzeCursor<S> {
             return Ok(IOResult::IO(io));
         }
         let cf_id = self.binding.cf_id;
+        let is_interleaved = self.is_interleaved();
+        let binding = &self.binding;
         let mut resume = std::mem::take(&mut self.lsm_resume_buf);
         let mut seen_metas = std::mem::take(&mut self.seen_metas);
         let mut seen_blocks = std::mem::take(&mut self.seen_blocks);
         let mut count = self.count_accum.take();
+        let mut skip_key = std::mem::take(&mut self.async_skip_key);
+        let mut skip_active = self.async_skip_active;
         let res = self.state.with_state_mut(|s| -> Result<_> {
             let cur_epoch = s.mutation_epoch;
             let acc = match count {
@@ -346,24 +482,60 @@ impl<S: StateAccess> MorzeCursor<S> {
                     seen_blocks.clear();
                     resume.clear();
                     resume.extend_from_slice(&self.prefix);
-                    (s.count_overlay_prefix(cf_id, &self.prefix), cur_epoch)
+                    skip_active = false;
+                    let init = if is_interleaved {
+                        0
+                    } else {
+                        s.count_overlay_prefix(cf_id, &self.prefix)
+                    };
+                    (init, cur_epoch)
                 }
             };
             count = Some(acc);
             let (c_ref, _) = count.as_mut().expect("initialized above");
-            s.step_count_lsm_async(
-                cf_id,
-                &self.prefix,
-                aio.as_ref(),
-                &mut resume,
-                c_ref,
-                &mut seen_metas,
-                &mut seen_blocks,
-            )
+            if is_interleaved {
+                loop {
+                    let step = s.step_next_merged_ge_async(
+                        cf_id,
+                        &self.prefix,
+                        &resume,
+                        aio.as_ref(),
+                        &mut skip_key,
+                        &mut skip_active,
+                        &mut seen_metas,
+                        &mut seen_blocks,
+                    )?;
+                    match step {
+                        AsyncStep::Pending(req) => return Ok(AsyncStep::Pending(req)),
+                        AsyncStep::Ready(None) => return Ok(AsyncStep::Ready(*c_ref)),
+                        AsyncStep::Ready(Some((k, _))) => {
+                            if binding.matches_key(&k) {
+                                *c_ref += 1;
+                            }
+                            resume.clear();
+                            resume.extend_from_slice(&k);
+                            resume.push(0x00);
+                            skip_active = false;
+                        }
+                    }
+                }
+            } else {
+                s.step_count_lsm_async(
+                    cf_id,
+                    &self.prefix,
+                    aio.as_ref(),
+                    &mut resume,
+                    c_ref,
+                    &mut seen_metas,
+                    &mut seen_blocks,
+                )
+            }
         });
         self.lsm_resume_buf = resume;
         self.seen_metas = seen_metas;
         self.seen_blocks = seen_blocks;
+        self.async_skip_key = skip_key;
+        self.async_skip_active = matches!(res, Ok(Ok(AsyncStep::Pending(_)))) && skip_active;
         match res {
             Ok(Ok(AsyncStep::Pending(req))) => {
                 self.count_accum = count;
@@ -394,6 +566,11 @@ impl<S: StateAccess> MorzeCursor<S> {
     ) -> IOResultOr<()> {
         let cf_id = self.binding.cf_id;
         let prefix = &self.prefix;
+        let filter_binding = if self.is_interleaved() {
+            Some(&self.binding)
+        } else {
+            None
+        };
         let mut batch = std::mem::take(&mut self.batch_buf);
         let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
         let mut skip_key = std::mem::take(&mut self.async_skip_key);
@@ -446,6 +623,7 @@ impl<S: StateAccess> MorzeCursor<S> {
                                 }
                                 if overlay.get(cf_id, &k).is_some()
                                     || is_masked_in_parts(overlay, cleared_prefixes, cf_id, &k)
+                                    || filter_binding.is_some_and(|b| !b.matches_key(&k))
                                 {
                                     skip_key.clear();
                                     skip_key.extend_from_slice(&k);
@@ -522,7 +700,7 @@ impl<S: StateAccess> MorzeCursor<S> {
                 let ov_next = if overlay_done {
                     None
                 } else {
-                    find_overlay_ge(overlay, cf_id, prefix, ov_resume.as_slice())
+                    find_overlay_ge(overlay, cf_id, prefix, ov_resume.as_slice(), filter_binding)
                         .map(|(k, v)| (k.to_vec(), v.to_vec()))
                 };
                 if ov_next.is_none() {
@@ -608,6 +786,11 @@ impl<S: StateAccess> MorzeCursor<S> {
     ) -> IOResultOr<()> {
         let cf_id = self.binding.cf_id;
         let prefix = &self.prefix;
+        let filter_binding = if self.is_interleaved() {
+            Some(&self.binding)
+        } else {
+            None
+        };
         let mut batch = std::mem::take(&mut self.batch_buf);
         let mut ov_resume = std::mem::take(&mut self.ov_resume_buf);
         let mut skip_key = std::mem::take(&mut self.async_skip_key);
@@ -660,6 +843,7 @@ impl<S: StateAccess> MorzeCursor<S> {
                                 }
                                 if overlay.get(cf_id, &k).is_some()
                                     || is_masked_in_parts(overlay, cleared_prefixes, cf_id, &k)
+                                    || filter_binding.is_some_and(|b| !b.matches_key(&k))
                                 {
                                     skip_key.clear();
                                     skip_key.extend_from_slice(&k);
@@ -735,7 +919,7 @@ impl<S: StateAccess> MorzeCursor<S> {
                 let ov_prev = if overlay_done {
                     None
                 } else {
-                    find_overlay_le(overlay, cf_id, prefix, ov_resume.as_slice())
+                    find_overlay_le(overlay, cf_id, prefix, ov_resume.as_slice(), filter_binding)
                         .map(|(k, v)| (k.to_vec(), v.to_vec()))
                 };
                 if ov_prev.is_none() {

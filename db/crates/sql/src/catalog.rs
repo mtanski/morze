@@ -6,7 +6,7 @@ use morzedb_turso_lsm::memcmp::{
     encode_key, encoded_key_prefix_len_with_specs, is_valid_column_lead_byte, xxh3_64_be, KeyCol,
     KeySpec,
 };
-use morzedb_turso_lsm::{ColumnType, TableBinding};
+use morzedb_turso_lsm::{ColumnType, KeyLayout, TableBinding};
 use serde::{Deserialize, Serialize};
 
 use crate::ddl::CreateTableStmt;
@@ -63,6 +63,7 @@ impl TablePlacement {
         key_specs: Vec<KeySpec>,
         inlined: bool,
         col_types: Vec<ColumnType>,
+        key_layout: KeyLayout,
     ) -> TableBinding {
         let (cf_id, table_id) = match self {
             TablePlacement::Inlined {
@@ -80,6 +81,7 @@ impl TablePlacement {
             has_rowid,
             key_specs,
             col_types,
+            key_layout,
         }
     }
 }
@@ -111,10 +113,15 @@ pub struct TableMeta {
     pub normalized_ddl: String,
     pub placement: TablePlacement,
     /// Sticky flag indicating whether this table's CF uses a 2-byte `table_id`
-    /// prefix. Once latched `true` by attaching an interleaved child table, it
-    /// never flips back to `false` even if all children are later dropped.
+    /// tag in the interleaved key layout. Once latched `true` by attaching an
+    /// interleaved child table, it never flips back to `false` even if all
+    /// children are later dropped.
     #[serde(default)]
     pub inlined: bool,
+    /// Number of leading primary key columns belonging to the root parent
+    /// table for interleaved children (used to locate the 2-byte `table_id`).
+    #[serde(default)]
+    pub parent_pk_cols: Option<usize>,
     #[serde(default)]
     pub local_indexes: Vec<LocalIndexMeta>,
     /// Persisted CF-scoped IDs assigned to SQLite-managed auto-indexes
@@ -137,12 +144,24 @@ impl TableMeta {
                 }
             }))
             .collect();
+        let key_layout = if self.inlined || matches!(self.placement, TablePlacement::Inlined { .. })
+        {
+            let pk_cols = self
+                .parent_pk_cols
+                .unwrap_or_else(|| self.partition_cols.len() + self.clustering_cols.len());
+            KeyLayout::Interleaved {
+                parent_pk_cols: pk_cols,
+            }
+        } else {
+            KeyLayout::Prefixed
+        };
         self.placement.to_binding(
             shard_prefix,
             has_rowid,
             key_specs,
             self.inlined,
             self.strict_col_types.clone(),
+            key_layout,
         )
     }
 }
@@ -320,6 +339,9 @@ impl Catalog {
             validate_interleave_prefix(&stmt.name, &stmt.partition_cols, &col_types, parent)?;
 
             let cf_id = parent.cf_id;
+            let parent_pk_cols = parent
+                .parent_pk_cols
+                .unwrap_or_else(|| parent.partition_cols.len() + parent.clustering_cols.len());
             let table_id = alloc_cf_object_id_in_group(group, cf_id)?;
             group.schema_version += 1;
             // Latch `inlined = true` permanently on the parent and root CF table.
@@ -349,6 +371,7 @@ impl Catalog {
                     table_id,
                 },
                 inlined: true,
+                parent_pk_cols: Some(parent_pk_cols),
                 local_indexes: Vec::new(),
                 auto_indexes: BTreeMap::new(),
             }
@@ -382,6 +405,7 @@ impl Catalog {
                 normalized_ddl: stmt.normalized_sqlite_ddl.clone(),
                 placement: TablePlacement::ColocatedCf { cf_id },
                 inlined: false,
+                parent_pk_cols: None,
                 local_indexes: Vec::new(),
                 auto_indexes: BTreeMap::new(),
             }

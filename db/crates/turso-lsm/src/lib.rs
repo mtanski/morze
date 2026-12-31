@@ -11,7 +11,7 @@ pub mod wal;
 pub use async_io::{AsyncSstIo, PendingSstRead, SstReadHandle, SstReadKind};
 pub use cursor::{LaneLsmCursor, MorzeCursor, MorzeLsmCursor};
 pub use engine::{
-    set_max_vm_steps, ClearedPrefixesSnapshot, ColumnType, EngineState, LaneDbHandle,
+    set_max_vm_steps, ClearedPrefixesSnapshot, ColumnType, EngineState, KeyLayout, LaneDbHandle,
     LaneRowEngine, LaneState, MorzeDbLocal, MorzeRowEngine, MutexState, StateAccess, TableBinding,
 };
 pub use memcmp::{

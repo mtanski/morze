@@ -2275,6 +2275,7 @@ fn apply_completed_flush_installs_tombstone_on_reclear_and_skips_on_cf_drop() {
                 has_rowid: true,
                 key_specs: Vec::new(),
                 col_types: Vec::new(),
+                key_layout: morzedb_turso_lsm::KeyLayout::Prefixed,
             },
         );
         s.db.engine
@@ -3433,12 +3434,14 @@ fn split_rejects_secondary_index_and_interleaved_tables() {
         RpcResponse::Error(e) => {
             assert_eq!(e.code, ErrorCode::InvalidArgument);
             assert!(
-                e.message.contains("interleaved"),
+                e.message.contains("secondary or auto indexes"),
                 "unexpected error message: {}",
                 e.message
             );
         }
-        other => panic!("expected InvalidArgument for interleaved split, got {other:?}"),
+        other => panic!(
+            "expected InvalidArgument for interleaved rowid table with implicit auto index, got {other:?}"
+        ),
     }
 
     let mut h3 = make_harness(|_| {});
@@ -3469,6 +3472,257 @@ fn split_rejects_secondary_index_and_interleaved_tables() {
             );
         }
         other => panic!("expected InvalidArgument for auto-index split, got {other:?}"),
+    }
+}
+
+#[test]
+fn split_interleaved_without_rowid_routes_parent_and_children_per_shard() {
+    let mut h = make_harness(|_| {});
+    setup_shard_and_table(
+        &mut h,
+        SHARD_1,
+        "range",
+        "CREATE TABLE il_parent (id INTEGER, name TEXT, PRIMARY KEY ((id))) WITHOUT ROWID",
+    );
+    assert!(matches!(
+        h.lane.dispatch_rpc_immediate(
+            PEER,
+            RpcRequest::Ddl {
+                group_name: "grp".to_string(),
+                ddl_sql: "CREATE TABLE il_child (id INTEGER, cid INTEGER, note TEXT, \
+                          PRIMARY KEY ((id), cid)) WITHOUT ROWID INTERLEAVE IN PARENT il_parent"
+                    .to_string(),
+                client_instance_id: 1,
+                request_id: 1,
+            },
+            0,
+            NOW,
+        ),
+        RpcResponse::Ddl { .. }
+    ));
+
+    let stmts = [
+        "INSERT INTO il_parent (id, name) VALUES (1, 'p1')",
+        "INSERT INTO il_child (id, cid, note) VALUES (1, 10, 'c1_10')",
+        "INSERT INTO il_child (id, cid, note) VALUES (1, 20, 'c1_20')",
+        "INSERT INTO il_parent (id, name) VALUES (2, 'p2')",
+        "INSERT INTO il_child (id, cid, note) VALUES (2, 5, 'c2_5')",
+        "INSERT INTO il_child (id, cid, note) VALUES (2, 9, 'c2_9')",
+    ];
+    for (i, sql) in stmts.iter().enumerate() {
+        let r = exec_sql(&mut h, SHARD_1, 1, 10 + i as u64, sql);
+        assert!(matches!(r, RpcResponse::Exec { .. }), "failed '{sql}': {r:?}");
+    }
+
+    let split_key = valid_split_key(2);
+    let (left_id, right_id) = match h.lane.dispatch_rpc_immediate(
+        PEER,
+        RpcRequest::Split {
+            shard_id: SHARD_1,
+            split_key,
+            client_instance_id: 1,
+            request_id: 100,
+        },
+        0,
+        NOW,
+    ) {
+        RpcResponse::Split {
+            left_shard_id,
+            right_shard_id,
+            ..
+        } => (left_shard_id, right_shard_id),
+        other => panic!("expected interleaved Split to succeed, got {other:?}"),
+    };
+
+    let query_i64_pairs = |h: &mut Harness, shard_id: u64, sql: &str| -> Vec<Vec<i64>> {
+        match h.lane.dispatch_rpc_immediate(
+            PEER,
+            RpcRequest::Query {
+                shard_id,
+                route_epoch: 0,
+                sql: sql.to_string(),
+                params: Vec::new(),
+                cursor: Vec::new(),
+                limit: 100,
+            },
+            0,
+            NOW,
+        ) {
+            RpcResponse::Query { rows, .. } => rows
+                .into_iter()
+                .map(|r| {
+                    r.values
+                        .into_iter()
+                        .map(|v| match v {
+                            morzedb_proto::SqlValue::Int(i) => i,
+                            other => panic!("expected Int, got {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect(),
+            other => panic!("expected Query rows for shard {shard_id}, got {other:?}"),
+        }
+    };
+
+    assert_eq!(
+        query_i64_pairs(&mut h, left_id, "SELECT id FROM il_parent ORDER BY id"),
+        vec![vec![1]]
+    );
+    assert_eq!(
+        query_i64_pairs(
+            &mut h,
+            left_id,
+            "SELECT id, cid FROM il_child ORDER BY id, cid"
+        ),
+        vec![vec![1, 10], vec![1, 20]]
+    );
+    assert_eq!(
+        query_i64_pairs(&mut h, right_id, "SELECT id FROM il_parent ORDER BY id"),
+        vec![vec![2]]
+    );
+    assert_eq!(
+        query_i64_pairs(
+            &mut h,
+            right_id,
+            "SELECT id, cid FROM il_child ORDER BY id, cid"
+        ),
+        vec![vec![2, 5], vec![2, 9]]
+    );
+
+    // Reopen a fresh lane and verify both child shards serve the exact same rows.
+    let mut lane2 = reopen_lane(&h);
+    let query_on_lane = |lane: &mut LaneState, shard_id: u64, sql: &str| -> Vec<Vec<i64>> {
+        match lane.dispatch_rpc_immediate(
+            PEER,
+            RpcRequest::Query {
+                shard_id,
+                route_epoch: 0,
+                sql: sql.to_string(),
+                params: Vec::new(),
+                cursor: Vec::new(),
+                limit: 100,
+            },
+            0,
+            NOW,
+        ) {
+            RpcResponse::Query { rows, .. } => rows
+                .into_iter()
+                .map(|r| {
+                    r.values
+                        .into_iter()
+                        .map(|v| match v {
+                            morzedb_proto::SqlValue::Int(i) => i,
+                            other => panic!("expected Int, got {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect(),
+            other => panic!("expected Query rows for shard {shard_id}, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        query_on_lane(&mut lane2, left_id, "SELECT id FROM il_parent ORDER BY id"),
+        vec![vec![1]]
+    );
+    assert_eq!(
+        query_on_lane(
+            &mut lane2,
+            left_id,
+            "SELECT id, cid FROM il_child ORDER BY id, cid"
+        ),
+        vec![vec![1, 10], vec![1, 20]]
+    );
+    assert_eq!(
+        query_on_lane(&mut lane2, right_id, "SELECT id FROM il_parent ORDER BY id"),
+        vec![vec![2]]
+    );
+    assert_eq!(
+        query_on_lane(
+            &mut lane2,
+            right_id,
+            "SELECT id, cid FROM il_child ORDER BY id, cid"
+        ),
+        vec![vec![2, 5], vec![2, 9]]
+    );
+}
+
+#[test]
+fn split_rejects_hash_sharded_table_with_tables() {
+    let mut h = make_harness(|_| {});
+    setup_shard_and_table(
+        &mut h,
+        SHARD_1,
+        "hash",
+        "CREATE TABLE h_items (id INTEGER, val TEXT, PRIMARY KEY ((id))) WITHOUT ROWID",
+    );
+    let r = exec_sql(
+        &mut h,
+        SHARD_1,
+        1,
+        1,
+        "INSERT INTO h_items (id, val) VALUES (1, 'a')",
+    );
+    assert!(matches!(r, RpcResponse::Exec { .. }), "insert failed: {r:?}");
+
+    let split_key = vec![0x80, 0, 0, 0, 0, 0, 0, 0];
+    let resp = h.lane.dispatch_rpc_immediate(
+        PEER,
+        RpcRequest::Split {
+            shard_id: SHARD_1,
+            split_key,
+            client_instance_id: 1,
+            request_id: 2,
+        },
+        0,
+        NOW,
+    );
+    assert_eq!(
+        err_code(&resp),
+        Some(ErrorCode::InvalidArgument),
+        "expected hash Split with tables to fail closed, got {resp:?}"
+    );
+}
+
+#[test]
+fn interleave_rejects_attaching_child_to_non_empty_non_inlined_parent() {
+    let mut h = make_harness(|_| {});
+    setup_shard_and_table(
+        &mut h,
+        SHARD_1,
+        "range",
+        "CREATE TABLE p_nonempty (id INTEGER, PRIMARY KEY ((id))) WITHOUT ROWID",
+    );
+    let r = exec_sql(
+        &mut h,
+        SHARD_1,
+        1,
+        1,
+        "INSERT INTO p_nonempty (id) VALUES (1)",
+    );
+    assert!(matches!(r, RpcResponse::Exec { .. }), "insert failed: {r:?}");
+
+    let ddl_resp = h.lane.dispatch_rpc_immediate(
+        PEER,
+        RpcRequest::Ddl {
+            group_name: "grp".to_string(),
+            ddl_sql: "CREATE TABLE c_bad (id INTEGER, cid INTEGER, PRIMARY KEY ((id), cid)) \
+                      WITHOUT ROWID INTERLEAVE IN PARENT p_nonempty"
+                .to_string(),
+            client_instance_id: 1,
+            request_id: 2,
+        },
+        0,
+        NOW,
+    );
+    match ddl_resp {
+        RpcResponse::Error(e) => {
+            assert!(
+                e.message.contains("non-empty parent"),
+                "unexpected error message: {}",
+                e.message
+            );
+        }
+        other => panic!("expected error attaching child to non-empty parent, got {other:?}"),
     }
 }
 

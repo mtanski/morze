@@ -5,7 +5,7 @@ use morze_auth::AuthError;
 use morzedb_proto::{ErrorCode, RpcErrorPayload, RpcResponse};
 use morzedb_sql::{
     parse_statements, validate_split_key_for_group, MorzeStmt, ShardStrategy, TableGroupMeta,
-    TableMeta, TablePlacement,
+    TableMeta,
 };
 use morzedb_turso_lsm::RESP_DDL;
 use turso_core::RowStorageEngine;
@@ -17,9 +17,9 @@ use super::{
 };
 
 /// Validate that splitting a table group at `split_key` is supported by the
-/// current physical key layout (fail closed for hash-sharded tables,
-/// interleaved hierarchies, and secondary indexes until prefix-aware split
-/// clamping handles them).
+/// current physical key layout (allows interleaved hierarchies and composite /
+/// TEXT / BLOB PKs; fails closed for hash-sharded groups with tables, secondary
+/// indexes, and implicit auto-indexes).
 pub(crate) fn validate_supported_split(
     group_meta: &TableGroupMeta,
     tables: &[TableMeta],
@@ -27,13 +27,9 @@ pub(crate) fn validate_supported_split(
 ) -> Result<(), String> {
     validate_split_key_for_group(group_meta, tables, split_key).map_err(|e| e.to_string())?;
     if group_meta.strategy == ShardStrategy::Hash && !tables.is_empty() {
-        return Err("splitting hash-sharded table groups with tables is not yet supported".to_string());
-    }
-    if tables
-        .iter()
-        .any(|t| t.inlined || matches!(t.placement, TablePlacement::Inlined { .. }))
-    {
-        return Err("splitting interleaved tables is not yet supported".to_string());
+        return Err(
+            "splitting hash-sharded table groups with tables is not yet supported".to_string(),
+        );
     }
     if tables
         .iter()
@@ -364,6 +360,32 @@ impl LaneState {
                             && shard.catalog.find_table(&ct.name).is_some()
                         {
                             continue;
+                        }
+                        if let Some(ref parent_name) = ct.interleave_parent {
+                            let parent_not_inlined = shard
+                                .catalog
+                                .find_table(parent_name)
+                                .is_some_and(|(_, p)| !p.inlined);
+                            if parent_not_inlined {
+                                let q_parent = morzedb_sql::quote_ident(parent_name);
+                                let check_sql = format!("SELECT 1 FROM {q_parent} LIMIT 1");
+                                match shard.db.query_rows(&check_sql) {
+                                    Ok(rows) if !rows.is_empty() => {
+                                        apply_err = Some(format!(
+                                            "cannot interleave table '{}' in non-empty parent '{}' that was not already inlined",
+                                            ct.name, parent_name
+                                        ));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        apply_err = Some(format!(
+                                            "failed to check parent table '{parent_name}' emptiness before interleaving: {e}"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         let meta = match shard.catalog.create_table(ct) {
                             Ok(m) => m,

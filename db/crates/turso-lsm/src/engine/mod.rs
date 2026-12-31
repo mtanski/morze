@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use morze_lsm::{LsmConfig, LsmEngine};
 use turso_core::{Connection, LimboError, Numeric, Pager, Result, ValueRef};
 
-use crate::memcmp::KeySpec;
+use crate::memcmp::{encoded_key_prefix_len_with_specs, KeySpec};
 use crate::overlay::TxnOverlay;
 use crate::wal::RESP_EXEC;
 
@@ -26,6 +26,17 @@ pub enum ColumnType {
     Blob,
 }
 
+/// Physical key layout for a table or index binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum KeyLayout {
+    /// Leading 2-byte big-endian `table_id` prefix: `key_prefix || table_id || encode(pk)`.
+    #[default]
+    Prefixed,
+    /// Interleaved layout placing `table_id` immediately after `parent_pk_cols`
+    /// memcomparable key columns: `key_prefix || encode(parent_pk) || table_id || encode(child_pk)`.
+    Interleaved { parent_pk_cols: usize },
+}
+
 /// Physical mapping for a SQL table or index `root_page`.
 #[derive(Debug, Clone)]
 pub struct TableBinding {
@@ -36,15 +47,52 @@ pub struct TableBinding {
     pub has_rowid: bool,
     pub key_specs: Vec<KeySpec>,
     pub col_types: Vec<ColumnType>,
+    pub key_layout: KeyLayout,
 }
 
 impl TableBinding {
-    /// Full physical prefix: `key_prefix || table_id (u16 BE)`.
+    /// Full physical scan prefix shared by all rows under this binding.
+    ///
+    /// - For [`KeyLayout::Prefixed`]: `key_prefix || table_id (u16 BE)`.
+    /// - For [`KeyLayout::Interleaved`]: `key_prefix` (callers filter by
+    ///   [`Self::matches_key`] since sibling tables share the leading parent PK).
     pub fn full_prefix(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.key_prefix.len() + 2);
-        out.extend_from_slice(&self.key_prefix);
-        out.extend_from_slice(&self.table_id.to_be_bytes());
-        out
+        match self.key_layout {
+            KeyLayout::Prefixed => {
+                let mut out = Vec::with_capacity(self.key_prefix.len() + 2);
+                out.extend_from_slice(&self.key_prefix);
+                out.extend_from_slice(&self.table_id.to_be_bytes());
+                out
+            }
+            KeyLayout::Interleaved { .. } => self.key_prefix.clone(),
+        }
+    }
+
+    /// Return `true` if `key` belongs to this binding's table.
+    pub fn matches_key(&self, key: &[u8]) -> bool {
+        match self.key_layout {
+            KeyLayout::Prefixed => {
+                if key.len() < self.key_prefix.len() + 2 {
+                    return false;
+                }
+                key.starts_with(&self.key_prefix)
+                    && key[self.key_prefix.len()..self.key_prefix.len() + 2]
+                        == self.table_id.to_be_bytes()
+            }
+            KeyLayout::Interleaved { parent_pk_cols } => {
+                if !key.starts_with(&self.key_prefix) {
+                    return false;
+                }
+                let rest = &key[self.key_prefix.len()..];
+                let Ok(parent_len) =
+                    encoded_key_prefix_len_with_specs(rest, parent_pk_cols, &self.key_specs)
+                else {
+                    return false;
+                };
+                rest.len() >= parent_len + 2
+                    && rest[parent_len..parent_len + 2] == self.table_id.to_be_bytes()
+            }
+        }
     }
 
     /// Return `true` if inserts under this binding must validate declared strict column types.
@@ -68,6 +116,7 @@ impl TableBinding {
             has_rowid,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         })
     }
 }
@@ -306,10 +355,10 @@ impl EngineState {
         if low_key.is_empty() && high_key.is_empty() {
             return Ok(());
         }
-        let effective_key = if binding.table_id == 0 && key.len() >= 2 {
-            &key[2..]
-        } else {
-            key
+        let effective_key = match binding.key_layout {
+            KeyLayout::Interleaved { .. } => key,
+            KeyLayout::Prefixed if binding.table_id == 0 && key.len() >= 2 => &key[2..],
+            KeyLayout::Prefixed => key,
         };
         let below_low = !low_key.is_empty() && effective_key < low_key.as_slice();
         let at_or_above_high = !high_key.is_empty() && effective_key >= high_key.as_slice();

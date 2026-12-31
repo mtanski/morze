@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use morze_lsm::{LsmConfig, LsmEngine, LsmManifest};
 use morzedb_turso_lsm::{
     decode_batch, encode_batch, materialize_cleared_prefixes_into_lsm, InMemoryChunkStore,
-    InMemoryWalSink, LaneRowEngine, MorzeDbLocal, MorzeRowEngine, OverlayEntry, SstChunkStore,
-    TableBinding, TxnOverlay, WalBatch, WalOp, WalSink, RESP_EXEC,
+    InMemoryWalSink, KeyLayout, LaneRowEngine, MorzeDbLocal, MorzeRowEngine, OverlayEntry,
+    SstChunkStore, TableBinding, TxnOverlay, WalBatch, WalOp, WalSink, RESP_EXEC,
 };
 use turso_core::types::{IOResult, ImmutableRecord, SeekKey, SeekOp, SeekResult};
 use turso_core::{BTreeKey, RowStorageEngine, SavepointAction, Value};
@@ -96,6 +96,7 @@ fn clear_table_uses_drop_cf_for_exclusive_cf_and_clear_prefix_for_shared_cf() {
             has_rowid: true,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         },
     );
     let mut cur = engine.open_cursor(10, false, true, 1, true).unwrap();
@@ -125,6 +126,7 @@ fn clear_table_uses_drop_cf_for_exclusive_cf_and_clear_prefix_for_shared_cf() {
             has_rowid: true,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         },
     );
     engine.register_binding(
@@ -137,6 +139,7 @@ fn clear_table_uses_drop_cf_for_exclusive_cf_and_clear_prefix_for_shared_cf() {
             has_rowid: true,
             key_specs: Vec::new(),
             col_types: Vec::new(),
+            key_layout: KeyLayout::Prefixed,
         },
     );
     let mut c2 = engine.open_cursor(2, false, true, 1, true).unwrap();
